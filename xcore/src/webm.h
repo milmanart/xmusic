@@ -17,10 +17,12 @@ class ByteStore;
  * -pre_skip. Snapping to that grid (instead of `round(T * 48) - pre_skip`) is what makes a decode from a mid-file
  * cluster line up exactly with a sequential decode — the old formula drifted by up to half a frame (lead, 30.11.2026).
  */
-inline int64_t sample_start(int64_t ticks, long double samples_per_tick, int pre_skip) {
-    constexpr int64_t kFrame = 960;  // 20 ms at 48 kHz
+inline int64_t sample_start(int64_t ticks, long double samples_per_tick, int pre_skip, int64_t frame = 960) {
+    if (frame <= 0) frame = 960;
     const long double s = static_cast<long double>(ticks) * samples_per_tick;
-    return static_cast<int64_t>(std::llround((s + pre_skip) / kFrame)) * kFrame - pre_skip;
+    // floor, not round: a block timecode that lands mid-frame belongs to the frame that is already playing
+    // (the tail of its frame), and floor also keeps T=0 at -pre_skip for pre_skip >= 480 (lead/Neon, 30.11.2026).
+    return static_cast<int64_t>(std::floor((s + pre_skip) / frame)) * frame - pre_skip;
 }
 
 namespace ebml {

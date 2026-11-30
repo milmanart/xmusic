@@ -122,7 +122,7 @@ fun SharedTransitionScope.PlayerOverlay(
                     // Stretched in (scaleY .6 → 1 with a low damping) and squeezed out.
                     val stretch by animateFloatAsState(if (song != null) 1f else .6f,
                         spring(dampingRatio = .6f, stiffness = 420f))
-                    CompactPlayerBar(ui, player, haze, container, cover, this@AnimatedContent, onExpand,
+                    CompactPlayerBar(ui, player, container, cover, this@AnimatedContent, onExpand,
                         Modifier.fillMaxWidth()
                             .graphicsLayer { scaleY = stretch }
                             .onSizeChanged { if (it.height > chrome.playerHeightPx) chrome.playerHeightPx = it.height })
@@ -138,7 +138,6 @@ fun SharedTransitionScope.PlayerOverlay(
 private fun SharedTransitionScope.CompactPlayerBar(
     ui: PlayerUi,
     player: Player,
-    haze: HazeState,
     container: SharedTransitionScope.SharedContentState,
     cover: SharedTransitionScope.SharedContentState,
     avs: AnimatedVisibilityScope,
@@ -359,7 +358,7 @@ private fun SeekRow(player: Player) {
 
 /** `nav.rail.glass.soft` at the bottom: the five desktop pages, icons only (the desktop's narrow layout). */
 @Composable
-fun Rail(active: Page, enabled: Boolean = true, haze: HazeState? = null, onGo: (Page) -> Unit) {
+fun Rail(active: Page, enabled: Boolean = true, onGo: (Page) -> Unit) {
     val x = LocalX.current
     val items = listOf(
         Page.HOME to (XIcons.Home to "Главная"), Page.SEARCH to (XIcons.Search to "Поиск"),
@@ -368,7 +367,8 @@ fun Rail(active: Page, enabled: Boolean = true, haze: HazeState? = null, onGo: (
     )
     BoxWithConstraints(
         Modifier.fillMaxWidth()
-            .then(if (haze != null) Modifier.glassLive(RoundedCornerShape(28.dp), haze, x.glassFillStrong) else Modifier.glass(RoundedCornerShape(28.dp), x.glassFillStrong))
+            // Opaque on a phone: a blur behind an opaque fill is invisible work (owner, 30.11.2026).
+            .glass(RoundedCornerShape(28.dp), x.glassFillStrong)
             .padding(6.dp).testTag("rail"),
     ) {
         val itemW = maxWidth / items.size

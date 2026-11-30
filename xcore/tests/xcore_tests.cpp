@@ -179,6 +179,11 @@ static void test_webm() {
         CHECK(c2.packets[0].start == 62 * 960 - 312);
         CHECK(c2.packets[1].start == 63 * 960 - 312);
     }
+    // floor, not round: T=0 stays at -pre_skip even for a legal 80 ms pre-skip, and a 10 ms frame is
+    // placed on its own 480-sample grid (Neon, 30.11.2026).
+    CHECK(xc::sample_start(0, 48.0L, 480) == -480);
+    CHECK(xc::sample_start(20, 48.0L, 480) == 480);
+    CHECK(xc::sample_start(10, 48.0L, 312, 480) == 168);
     if (!e.empty()) std::printf("webm error: %s\n", e.c_str());
 }
 
@@ -246,6 +251,12 @@ static void test_track_seek() {
         if (run < 48000 - 960) std::printf("  seek to %lld: ready run %lld\n", static_cast<long long>(need), static_cast<long long>(run));
         CHECK(run >= 48000 - 960);
     }
+    // The very end of the track is a whole 20 ms block even when Duration is not block aligned; without this
+    // the player stalls at the end instead of ending (Neon, 30.11.2026).
+    t.orig.clear(&sh->retirer, 0);
+    for (int i = 0; i < 40 && t.decode_some(48000 * 10 - 960, 48000 * 10, 50); ++i) {
+    }
+    CHECK(t.orig.ready_run(48000 * 10 - 960, 960) == 960);
     xc_track_info ti;
     t.info(&ti);
     CHECK(ti.header_ready && ti.clusters == 2 && ti.channels == 2);

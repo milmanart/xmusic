@@ -161,6 +161,9 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String) {
         val railScale by animateFloatAsState(if (chrome.railShown) 1f else .6f, lively())
         val railAlpha by animateFloatAsState(if (chrome.railShown) 1f else 0f, soft())
         val chromeHeight = chrome.height()
+        // The scrim follows the same spring as the player card; `chrome.height()` alone jumps while the rail
+        // tucks away, which would expose the list for a few frames (Neon, 30.11.2026).
+        val scrimHeight = (if (chrome.playerHeightPx > 0) with(density) { chrome.playerHeightPx.toDp() } + 8.dp else 0.dp) + railOffset
 
         CompositionLocalProvider(LocalChrome provides chrome) {
             SharedTransitionLayout {
@@ -218,14 +221,13 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String) {
                     // A solid scrim behind the whole bottom chrome: the page never peeks between the player
                     // card and the rail, and the rail's rounded corners do not show list fragments (owner, 30.11.2026).
                     Box(
-                        Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(chromeHeight)
+                        Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(scrimHeight)
                             .background(x.bg),
                     )
                     // `nav.rail.glass.soft`, floating: it slides under the player card when the page scrolls down.
                     Box(
                         Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                             .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
-                            .background(x.glassFillStrong, RoundedCornerShape(28.dp))
                             .graphicsLayer {
                                 scaleY = railScale
                                 alpha = railAlpha
@@ -233,7 +235,7 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String) {
                             }
                             .onSizeChanged { chrome.railHeightPx = it.height },
                     ) {
-                        Rail(rail, chrome.railShown, haze) { p -> route = Route(p) }
+                        Rail(rail, chrome.railShown) { p -> route = Route(p) }
                     }
                     // The player card floats above the rail and morphs into the full-screen player.
                     PlayerOverlay(

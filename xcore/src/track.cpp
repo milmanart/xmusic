@@ -75,6 +75,10 @@ void Track::try_header_locked() {
     orig.init(cap);
     inst.init(cap);
     int64_t est = dur_ms > 0 ? dur_ms * 48 - h_.pre_skip : cap;
+    // Round the estimated end up to a whole 20 ms mixer block. Otherwise a track whose duration is not block
+    // aligned leaves its last block without all 960 samples, PcmStore never marks it ready, and playback
+    // stalls at the end instead of firing TRACK_ENDED (Neon, 30.11.2026).
+    if (est > 0) est = (est + 959) / 960 * 960;
     end_samples.store(std::max<int64_t>(est, 1), std::memory_order_release);
     header_done_.store(true, std::memory_order_release);
     ready.store(true, std::memory_order_release);
@@ -121,6 +125,8 @@ bool Track::ensure_parsed_locked(size_t i) {
     if (!h_.have_cues && i + 1 == h_.clusters.size() && c.end < h_.segment_end) {
         Cluster n;
         n.offset = c.end;
+        // Inverse of sample_start: a sample position maps back to the block timecode with +pre_skip. This is
+        // not a double-add — sample_start adds pre_skip once when it goes forward again.
         n.time_ms = c.packets.empty() ? c.time_ms : (c.packets.back().start + c.packets.back().frames + h_.pre_skip) / 48;
         h_.clusters.push_back(n);
     }

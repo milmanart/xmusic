@@ -418,7 +418,14 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
         }
 
         int64_t units = (cluster_tc < 0 ? 0 : cluster_tc) + rel;
-        int64_t start = sample_start(units, samples_per_unit, h.pre_skip);
+        // The grid is the first packet's real Opus frame length, not a hardcoded 20 ms: 10/5/2.5 ms streams
+        // exist in the wild (Neon, 30.11.2026). For YouTube Music it is 960 samples (20 ms).
+        int64_t first_frame = 960;
+        if (!frames.empty()) {
+            int nb = opus_packet_get_nb_samples(frames[0].first, static_cast<opus_int32>(frames[0].second), 48000);
+            if (nb > 0) first_frame = nb;
+        }
+        int64_t start = sample_start(units, samples_per_unit, h.pre_skip, first_frame);
         if (prev_end != INT64_MIN && std::llabs(start - prev_end) <= 48) start = prev_end;  // keep sample continuity
         for (size_t i = 0; i < frames.size(); ++i) {
             OpusPacket pk;
