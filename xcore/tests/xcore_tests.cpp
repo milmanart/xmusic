@@ -169,6 +169,16 @@ static void test_webm() {
         CHECK(c.packets[0].start == -312 && c.packets[1].start == 960 - 312 && c.packets[2].start == 1920 - 312);
         CHECK(c.packets[0].frames == 960 && c.packets[1].size == pk[1].size());
     }
+    // A cluster whose timecode is off the 20 ms frame grid must snap to it (lead, 30.11.2026): 1234 ms is
+    // frame 62, sample 62*960 - 312 = 59208, and the next frame is one block later. The old formula gave 58920.
+    auto late = el(kCluster, cat({uint_el(kTimecode, 1234, 2), block(0, pk[0]), block(20, pk[1])}));
+    xc::Cluster c2;
+    CHECK(xc::parse_cluster(late.data(), late.size(), h, &c2));
+    CHECK(c2.packets.size() == 2);
+    if (c2.packets.size() == 2) {
+        CHECK(c2.packets[0].start == 62 * 960 - 312);
+        CHECK(c2.packets[1].start == 63 * 960 - 312);
+    }
     if (!e.empty()) std::printf("webm error: %s\n", e.c_str());
 }
 

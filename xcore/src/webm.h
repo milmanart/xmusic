@@ -1,6 +1,7 @@
 // Minimal WebM (Matroska) reader for one Opus audio track: header (Info, Tracks, Cues) and clusters.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -8,6 +9,19 @@
 namespace xc {
 
 class ByteStore;
+
+/**
+ * The start sample of a WebM block whose timecode is `ticks`.
+ *
+ * YouTube's block timecodes already have CodecDelay removed; Opus frames sit on the 20 ms grid that starts at
+ * -pre_skip. Snapping to that grid (instead of `round(T * 48) - pre_skip`) is what makes a decode from a mid-file
+ * cluster line up exactly with a sequential decode — the old formula drifted by up to half a frame (lead, 30.11.2026).
+ */
+inline int64_t sample_start(int64_t ticks, long double samples_per_tick, int pre_skip) {
+    constexpr int64_t kFrame = 960;  // 20 ms at 48 kHz
+    const long double s = static_cast<long double>(ticks) * samples_per_tick;
+    return static_cast<int64_t>(std::llround((s + pre_skip) / kFrame)) * kFrame - pre_skip;
+}
 
 namespace ebml {
 constexpr uint32_t kEBML = 0x1A45DFA3;

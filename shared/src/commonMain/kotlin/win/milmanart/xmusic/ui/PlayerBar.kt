@@ -1,7 +1,22 @@
 package win.milmanart.xmusic.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.BoundsTransform
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -12,6 +27,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,11 +36,13 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,79 +52,239 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.TextUnitType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
+import kotlinx.coroutines.launch
+import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.player.PlayerUi
 
-/** `footer.player.glass`: the desktop player bar, laid out in two rows for a phone. */
+/** The container transform stretches a little on its way (as the desktop's springs do). */
+private val MorphBounds = BoundsTransform { _, _ -> spring<Rect>(dampingRatio = .78f, stiffness = 380f) }
+
+/**
+ * The floating player: a compact one-row card that hangs over the page and morphs into the full-screen
+ * player (shared bounds for the container, a shared element for the cover).
+ */
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-fun PlayerBar(ui: PlayerUi, player: Player) {
+fun SharedTransitionScope.PlayerOverlay(
+    ui: PlayerUi,
+    player: Player,
+    expanded: Boolean,
+    bottom: Dp,
+    chrome: ChromeState,
+    haze: HazeState,
+    onExpand: () -> Unit,
+    onCollapse: () -> Unit,
+) {
+    val song = ui.current
+    val container = rememberSharedContentState("player")
+    val cover = rememberSharedContentState("player-cover")
+    AnimatedContent(
+        targetState = expanded && song != null,
+        modifier = Modifier.fillMaxSize(),
+        transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(220)) },
+        label = "player",
+    ) { open ->
+        if (open) {
+            ExpandedPlayer(ui, player, haze, container, cover, this@AnimatedContent, onCollapse)
+        } else {
+            Box(Modifier.fillMaxSize()) {
+                AnimatedVisibility(
+                    visible = song != null,
+                    enter = expandVertically(spring(dampingRatio = .6f, stiffness = 460f)) + fadeIn(tween(120)),
+                    exit = shrinkVertically(spring(dampingRatio = .95f, stiffness = 600f)) + fadeOut(tween(140)),
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                        .padding(start = 12.dp, end = 12.dp, bottom = bottom),
+                ) {
+                    // Stretched in (scaleY .6 → 1 with a low damping) and squeezed out.
+                    val stretch by animateFloatAsState(if (song != null) 1f else .6f,
+                        spring(dampingRatio = .6f, stiffness = 420f))
+                    CompactPlayerBar(ui, player, haze, container, cover, this@AnimatedContent, onExpand,
+                        Modifier.fillMaxWidth()
+                            .graphicsLayer { scaleY = stretch }
+                            .onSizeChanged { if (it.height > chrome.playerHeightPx) chrome.playerHeightPx = it.height })
+                }
+            }
+        }
+    }
+}
+
+/** `.footer.player`: one row — cover, title + badge / artist line, play, next, a 2 dp progress line inside. */
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun SharedTransitionScope.CompactPlayerBar(
+    ui: PlayerUi,
+    player: Player,
+    haze: HazeState,
+    container: SharedTransitionScope.SharedContentState,
+    cover: SharedTransitionScope.SharedContentState,
+    avs: AnimatedVisibilityScope,
+    onExpand: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val x = LocalX.current
     val song = ui.current
-    val shape = RoundedCornerShape(20.dp)
-    Box(Modifier.fillMaxWidth().glass(shape).testTag("player")) {
-        // `.player-glow`: the cover, blurred and grey, at 16 % behind the bar.
+    val p by player.progress.collectAsStateWithLifecycle()
+    val frac = if (p.durationMs > 0) (p.positionMs.toFloat() / p.durationMs).coerceIn(0f, 1f) else 0f
+    Box(
+        modifier.fillMaxWidth()
+            .sharedBounds(container, avs, enter = fadeIn(tween(160)), exit = fadeOut(tween(140)), boundsTransform = MorphBounds)
+            .pressable(.985f, .97f, onClick = onExpand)
+            // Solid on a phone: the list must not show through the bottom card (owner, 30.11.2026).
+            .background(x.glassFillStrong, RoundedCornerShape(20.dp))
+            .glass(RoundedCornerShape(20.dp), x.glassFillStrong)
+            .testTag("player"),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // `.np`
+            Box(
+                Modifier.size(44.dp).sharedElement(cover, avs, boundsTransform = MorphBounds)
+                    .shadow(4.dp, RoundedCornerShape(10.dp), spotColor = Color.Black.copy(alpha = .35f))
+                    .clip(RoundedCornerShape(10.dp)).background(x.surfaceContainer),
+            ) {
+                if (song?.thumb != null) {
+                    AsyncImage(model = song.thumb, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(song?.title ?: "", style = t(14, FontWeight.SemiBold), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    val badge = ui.badge
+                    if (song != null && badge != null) QualityBadge(badge, ui.premium)
+                }
+                Text(statusLine(ui, song), style = t(13, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            PlayBtn(ui.wantPlay, size = 52.dp) { player.toggle() }
+            IconBtn(XIcons.Next, "Дальше", size = 52.dp, iconSize = 30.dp,
+                enabled = ui.index + 1 < ui.queue.size) { player.next() }
+        }
+        // The played part of the track, along the card's bottom inside.
+        Box(
+            Modifier.align(Alignment.BottomCenter).padding(start = 14.dp, end = 14.dp, bottom = 6.dp)
+                .fillMaxWidth().height(2.dp).clip(RoundedCornerShape(999.dp)).background(x.surfaceContainerHigh),
+        ) {
+            Box(Modifier.fillMaxHeight().fillMaxWidth(frac).clip(RoundedCornerShape(999.dp)).background(x.primary))
+        }
+    }
+}
+
+/** The full-screen player: the same glass, the blurred grey cover glow, the seek row and the transport. */
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun SharedTransitionScope.ExpandedPlayer(
+    ui: PlayerUi,
+    player: Player,
+    haze: HazeState,
+    container: SharedTransitionScope.SharedContentState,
+    cover: SharedTransitionScope.SharedContentState,
+    avs: AnimatedVisibilityScope,
+    onCollapse: () -> Unit,
+) {
+    val x = LocalX.current
+    val song = ui.current
+    Box(
+        Modifier.fillMaxSize()
+            .sharedBounds(container, avs, enter = fadeIn(tween(220)), exit = fadeOut(tween(160)), boundsTransform = MorphBounds)
+            .hazeEffect(haze, HazeStyle(
+                backgroundColor = x.glassFillStrong,
+                tints = listOf(HazeTint(x.glassFillStrong)),
+                blurRadius = 24.dp,
+                noiseFactor = 0f,
+            ))
+            .background(x.glassFillStrong)
+            // The page and the rail behind must not react while the player is open.
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                }
+            }
+            .testTag("player-full"),
+    ) {
         if (song?.thumb != null) {
             AsyncImage(
                 model = song.thumb, contentDescription = null, contentScale = ContentScale.Crop,
                 colorFilter = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) }),
-                modifier = Modifier.matchParentSize().graphicsLayer { scaleX = 1.8f; scaleY = 1.8f; alpha = .16f }.blur(60.dp),
+                modifier = Modifier.matchParentSize().graphicsLayer { scaleX = 1.7f; scaleY = 1.7f; alpha = .18f }.blur(70.dp),
             )
         }
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                // .np
-                Box(
-                    Modifier.size(56.dp).shadow(4.dp, RoundedCornerShape(12.dp), spotColor = Color.Black.copy(alpha = .35f))
-                        .clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer),
-                ) {
-                    if (song?.thumb != null) {
-                        AsyncImage(model = song.thumb, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    }
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(song?.title ?: "Ничего не играет", style = t(14, FontWeight.SemiBold), maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                        val badge = ui.badge
-                        if (song != null && badge != null) QualityBadge(badge, ui.premium)
-                    }
-                    // The artist line doubles as the loading status (as on the PC).
-                    val line = if (song == null) "Найдите песню в поиске" else when (val l = ui.load) {
-                        is Load.Error -> "Ошибка: " + l.message
-                        is Load.Ad -> "Реклама YouTube · ${l.secondsLeft} с"
-                        is Load.Resolving -> "Получаю поток…"
-                        is Load.Waiting -> if (ui.wantPlay) "Загрузка…" else song.artistLine
-                        else -> song.artistLine
-                    }
-                    Text(line, style = t(13, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant), maxLines = 1,
-                        overflow = TextOverflow.Ellipsis)
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            IconBtn(XIcons.Down, "Свернуть", size = 48.dp, iconSize = 28.dp) { onCollapse() }
+            Box(
+                Modifier.padding(top = 4.dp, bottom = 18.dp).fillMaxWidth()
+                    .sharedElement(cover, avs, boundsTransform = MorphBounds)
+                    .aspectRatio(1f).shadow(12.dp, RoundedCornerShape(20.dp), spotColor = Color.Black.copy(alpha = .45f))
+                    .clip(RoundedCornerShape(20.dp)).background(x.surfaceContainer),
+            ) {
+                if (song?.thumb != null) {
+                    AsyncImage(model = song.thumb, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 }
             }
-            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                Text(song?.title ?: "", style = t(22, FontWeight.SemiBold).copy(lineHeight = TextUnit(27f, TextUnitType.Sp)),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                val badge = ui.badge
+                if (song != null && badge != null) {
+                    Spacer(Modifier.width(8.dp))
+                    QualityBadge(badge, ui.premium)
+                }
+            }
+            Text(statusLine(ui, song), style = t(15, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
+                maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+            Spacer(Modifier.height(18.dp))
             SeekRow(player)
-            // .buttons — finger-sized on a phone: 52 dp side buttons, 64 dp play.
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically) {
-                IconBtn(XIcons.Prev, "Назад", size = 52.dp, iconSize = 30.dp, enabled = song != null) { player.prev() }
-                PlayBtn(ui.wantPlay, size = 64.dp) { player.toggle() }
-                IconBtn(XIcons.Next, "Дальше", size = 52.dp, iconSize = 30.dp, enabled = ui.index + 1 < ui.queue.size) { player.next() }
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(32.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconBtn(XIcons.Prev, "Назад", size = 64.dp, iconSize = 34.dp, enabled = song != null) { player.prev() }
+                PlayBtn(ui.wantPlay, size = 76.dp) { player.toggle() }
+                IconBtn(XIcons.Next, "Дальше", size = 64.dp, iconSize = 34.dp,
+                    enabled = ui.index + 1 < ui.queue.size) { player.next() }
             }
+            Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+/** The artist line doubles as the loading status (as on the PC). */
+private fun statusLine(ui: PlayerUi, song: Song?): String {
+    if (song == null) return ""
+    return when (val l = ui.load) {
+        is Load.Error -> "Ошибка: " + l.message
+        is Load.Ad -> "Реклама YouTube · ${l.secondsLeft} с"
+        is Load.Resolving -> "Получаю поток…"
+        is Load.Waiting -> if (ui.wantPlay) "Загрузка…" else song.artistLine
+        else -> song.artistLine
     }
 }
 
@@ -116,7 +294,7 @@ private fun QualityBadge(text: String, hi: Boolean) {
     val x = LocalX.current
     Text(
         text,
-        style = t(10, FontWeight.SemiBold, if (hi) x.bg else x.onSurfaceVariant, spacing = .03f).copy(lineHeight = androidx.compose.ui.unit.TextUnit(16f, androidx.compose.ui.unit.TextUnitType.Sp)),
+        style = t(10, FontWeight.SemiBold, if (hi) x.bg else x.onSurfaceVariant, spacing = .03f).copy(lineHeight = TextUnit(16f, TextUnitType.Sp)),
         maxLines = 1,
         modifier = Modifier.clip(RoundedCornerShape(8.dp))
             .then(if (hi) Modifier.background(x.onSurface) else Modifier.border(1.dp, x.outlineVariant, RoundedCornerShape(8.dp)))
@@ -181,7 +359,7 @@ private fun SeekRow(player: Player) {
 
 /** `nav.rail.glass.soft` at the bottom: the five desktop pages, icons only (the desktop's narrow layout). */
 @Composable
-fun Rail(active: Page, onGo: (Page) -> Unit) {
+fun Rail(active: Page, enabled: Boolean = true, haze: HazeState? = null, onGo: (Page) -> Unit) {
     val x = LocalX.current
     val items = listOf(
         Page.HOME to (XIcons.Home to "Главная"), Page.SEARCH to (XIcons.Search to "Поиск"),
@@ -189,19 +367,36 @@ fun Rail(active: Page, onGo: (Page) -> Unit) {
         Page.SETTINGS to (XIcons.Settings to "Настройки"),
     )
     BoxWithConstraints(
-        Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp), x.glassFillSoft).padding(6.dp).testTag("rail"),
+        Modifier.fillMaxWidth()
+            .then(if (haze != null) Modifier.glassLive(RoundedCornerShape(28.dp), haze, x.glassFillStrong) else Modifier.glass(RoundedCornerShape(28.dp), x.glassFillStrong))
+            .padding(6.dp).testTag("rail"),
     ) {
         val itemW = maxWidth / items.size
         val idx = items.indexOfFirst { it.first == active }.coerceAtLeast(0)
-        val dropX by animateDpAsState(itemW * idx, lively())
-        // `.rail-drop`: the pill that springs to the active page.
-        Box(Modifier.offset(x = dropX).width(itemW).height(48.dp).clip(RoundedCornerShape(999.dp)).background(x.secondaryContainer))
+        // `.rail-drop`: the edge on the side of travel runs ahead (a stiff spring), the trailing edge follows (a soft
+        // one) — the pill stretches towards the page and settles back to its width when the target arrives.
+        val lead = spring<Dp>(dampingRatio = .8f, stiffness = 900f)
+        val trail = spring<Dp>(dampingRatio = .75f, stiffness = 260f)
+        val left = remember { Animatable(itemW * idx, Dp.VectorConverter) }
+        val right = remember { Animatable(itemW * (idx + 1), Dp.VectorConverter) }
+        LaunchedEffect(idx, itemW) {
+            val l = itemW * idx
+            val r = itemW * (idx + 1)
+            val rightward = l >= left.value
+            launch { left.animateTo(l, if (rightward) trail else lead) }
+            launch { right.animateTo(r, if (rightward) lead else trail) }
+        }
+        Box(
+            Modifier.offset(x = left.value).width((right.value - left.value).coerceAtLeast(0.dp)).height(48.dp)
+                .clip(RoundedCornerShape(999.dp)).background(x.secondaryContainer),
+        )
         Row(Modifier.fillMaxWidth()) {
             for ((page, iconLabel) in items) {
                 val (icon, label) = iconLabel
                 val on = page == active
                 Box(
-                    Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(999.dp)).pressable(1.03f, .92f) { onGo(page) },
+                    Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(999.dp))
+                        .pressable(1.03f, .92f, enabled = enabled) { onGo(page) },
                     contentAlignment = Alignment.Center,
                 ) {
                     androidx.compose.material3.Icon(icon, label, Modifier.size(24.dp),

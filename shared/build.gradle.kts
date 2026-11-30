@@ -33,6 +33,7 @@ kotlin {
             implementation(libs.coil.compose)
             implementation(libs.coil.network.ktor)
             implementation(libs.lifecycle.runtime.compose)
+            implementation(libs.haze)
         }
         androidMain.dependencies {
             implementation(libs.kotlinx.coroutines.android)

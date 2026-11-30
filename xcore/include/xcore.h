@@ -10,7 +10,8 @@
  *   - decoder: one worker per engine (demux + Opus decode, page eviction).
  *
  * Timeline: samples at the track's sample rate (48000 for Opus). Sample 0 is the first sample after the
- * OpusHead pre-skip; a block with timecode T ms starts at round(T * sr / 1000) - pre_skip.
+ * OpusHead pre-skip; a block with timecode T ms starts at round((T * 48 + pre_skip) / 960) * 960 - pre_skip
+ * (the 20 ms Opus frame grid, not a free-running rounding).
  */
 #ifndef XCORE_H
 #define XCORE_H

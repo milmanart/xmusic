@@ -83,7 +83,7 @@ void Track::try_header_locked() {
 int64_t Track::cluster_start_locked(size_t i) const {
     const Cluster& c = h_.clusters[i];
     if (c.parsed && !c.packets.empty()) return c.packets.front().start;
-    return c.time_ms * 48 - h_.pre_skip;
+    return sample_start(c.time_ms, 48.0L, h_.pre_skip);
 }
 
 size_t Track::cluster_for_sample_locked(int64_t s) const {

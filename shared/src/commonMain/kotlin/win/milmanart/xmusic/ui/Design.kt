@@ -49,6 +49,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.Tile
 
@@ -64,6 +68,27 @@ fun Modifier.glass(shape: Shape, fill: Color = LocalX.current.glassFill): Modifi
         .background(fill)
         .background(Brush.verticalGradient(0f to x.glassRim, .55f to Color.Transparent))
         .border(1.dp, x.glassEdge, shape)
+}
+
+/**
+ * A floating card: the page behind it is blurred for real (Haze, 24 dp) and tinted with the card's glass fill,
+ * then the usual glass fill, rim, edge and shadow go on top. Where the platform cannot blur, Haze draws the
+ * opaque [XColors.glassFillStrong] scrim instead, so the card stays readable.
+ */
+@Composable
+fun Modifier.glassLive(shape: Shape, haze: HazeState, fill: Color = LocalX.current.glassFill): Modifier {
+    val x = LocalX.current
+    return this
+        .hazeEffect(
+            haze,
+            HazeStyle(
+                tints = listOf(HazeTint(fill.copy(alpha = fill.alpha * .5f))),
+                blurRadius = 24.dp,
+                noiseFactor = 0f,
+                fallbackTint = HazeTint(x.glassFillStrong),
+            ),
+        )
+        .glass(shape, fill)
 }
 
 /** Press feedback of the desktop (`:active { transform: scale(...) }` on --spring-lively). */
@@ -151,10 +176,10 @@ fun <T> Segment(options: List<Pair<T, String>>, value: T, onChange: (T) -> Unit)
 
 // ---- page pieces -------------------------------------------------------------------------------------------------
 
-/** `.page-title`: 30 / 700, tight tracking. */
+/** `.page-title`: 26 / 700, tight tracking. */
 @Composable
 fun PageTitle(text: String) {
-    Text(text, style = t(30, FontWeight.Bold, spacing = -.02f), modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 14.dp, bottom = 18.dp))
+    Text(text, style = t(26, FontWeight.Bold, spacing = -.02f), modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 12.dp))
 }
 
 /** `.section-title`: 18 / 600. */

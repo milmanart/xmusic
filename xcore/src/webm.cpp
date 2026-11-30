@@ -418,7 +418,7 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
         }
 
         int64_t units = (cluster_tc < 0 ? 0 : cluster_tc) + rel;
-        int64_t start = static_cast<int64_t>(std::llround(static_cast<long double>(units) * samples_per_unit)) - h.pre_skip;
+        int64_t start = sample_start(units, samples_per_unit, h.pre_skip);
         if (prev_end != INT64_MIN && std::llabs(start - prev_end) <= 48) start = prev_end;  // keep sample continuity
         for (size_t i = 0; i < frames.size(); ++i) {
             OpusPacket pk;

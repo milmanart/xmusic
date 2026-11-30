@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -38,8 +40,12 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -67,11 +73,45 @@ class PageCache {
     var home by mutableStateOf<List<Shelf>?>(null)
 }
 
-/** `.stage`: a page column with the desktop's paddings. */
+/** `.stage`: a page column with the desktop's paddings; the last rows can scroll above the floating chrome. */
 @Composable
 fun Stage(tag: String, content: LazyListScope.() -> Unit) {
-    LazyColumn(Modifier.fillMaxSize().testTag(tag), contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 24.dp),
-        content = content)
+    val chrome = LocalChrome.current
+    val list = rememberLazyListState()
+    val connection = remember(chrome, list) { RailScrollConnection(chrome, list) }
+    LazyColumn(
+        Modifier.fillMaxSize().testTag(tag).nestedScroll(connection),
+        state = list,
+        contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 0.dp, bottom = chrome.contentInset()),
+        content = content,
+    )
+}
+
+/** Hides the rail while the page scrolls down and brings it back on the way up or at the very top. */
+private class RailScrollConnection(
+    private val chrome: ChromeState,
+    private val list: LazyListState,
+) : NestedScrollConnection {
+    private var travelled = 0f
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput) return Offset.Zero
+        // The rail is there for navigation: it never goes away while there is no player card to tuck under.
+        if (chrome.playerHeightPx == 0) {
+            chrome.railVisible = true
+            return Offset.Zero
+        }
+        travelled += consumed.y
+        if (travelled <= -24f) {
+            chrome.railVisible = false
+            travelled = 0f
+        } else if (travelled >= 24f) {
+            chrome.railVisible = true
+            travelled = 0f
+        }
+        if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) chrome.railVisible = true
+        return Offset.Zero
+    }
 }
 
 /** `.row-scroll` of tiles. */
@@ -154,7 +194,7 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
             // `.search-box .field`: 52 dp pill, outline, focus ring in the primary colour.
             val shape = RoundedCornerShape(999.dp)
             Row(
-                Modifier.padding(start = 4.dp, end = 4.dp, bottom = 22.dp).fillMaxWidth().height(52.dp)
+                Modifier.padding(start = 4.dp, end = 4.dp, bottom = 14.dp).fillMaxWidth().height(52.dp)
                     .then(if (focused) Modifier.shadow(0.dp, shape).border(3.dp, x.primary.copy(alpha = .22f), shape) else Modifier)
                     .clip(shape).background(x.surfaceContainer)
                     .border(1.dp, if (focused) x.primary else x.outlineVariant, shape)
