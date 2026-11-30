@@ -198,6 +198,12 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets) {
         if (target > 0) {
             ci = cluster_for_sample_locked(target);
             if (!ensure_parsed_locked(ci)) return false;
+            // Cue times are only a hint: if this cluster's first packet starts after the target, the pre-roll
+            // begins in the previous cluster (step back until a packet covers the target).
+            while (ci > 0 && (h_.clusters[ci].packets.empty() || h_.clusters[ci].packets.front().start > target)) {
+                --ci;
+                if (!ensure_parsed_locked(ci)) return false;
+            }
             const auto& pk = h_.clusters[ci].packets;
             if (!pk.empty()) {
                 auto it = std::upper_bound(pk.begin(), pk.end(), target,
@@ -229,6 +235,8 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets) {
             continue;
         }
         const OpusPacket& pk = cl.packets[dec_packet_];
+        // Bytes evicted (long streams) or not fetched yet: wait for the loader instead of decoding silence.
+        if (pk.size > 0 && !bytes_.has(pk.offset, pk.offset + pk.size)) break;
         pkt_.resize(pk.size);
         int n = -1;
         if (pk.size > 0 && bytes_.read(pk.offset, pkt_.data(), pk.size))
@@ -263,6 +271,8 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets) {
     }
     return done > 0;
 }
+
+void Track::forget_bytes_for_test(int64_t a, int64_t b) { bytes_.forget(a, b); }
 
 void Track::evict(int64_t cursor) {
     if (!ready.load(std::memory_order_acquire)) return;

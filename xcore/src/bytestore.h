@@ -29,6 +29,8 @@ public:
     int64_t resident() const;
     // Drops whole pages outside [keep_from, keep_to) (long tracks only).
     void evict_outside(int64_t keep_from, int64_t keep_to);
+    // Marks [a, b) as missing (pages stay allocated); used by tests to simulate eviction.
+    void forget(int64_t a, int64_t b);
 
 private:
     const int64_t length_;

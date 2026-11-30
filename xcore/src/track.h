@@ -69,6 +69,8 @@ public:
     // Decodes up to max_packets toward having [from, to) ready. Returns true if it did any work.
     bool decode_some(int64_t from, int64_t to, int max_packets);
     void evict(int64_t cursor);
+    // Test hook: marks a byte range as missing, as eviction of a long stream does.
+    void forget_bytes_for_test(int64_t a, int64_t b);
 
     // ---- shared with the audio callback ----
     std::atomic<bool> ready{false};        // header parsed, stores initialized

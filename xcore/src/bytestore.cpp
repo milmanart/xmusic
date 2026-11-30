@@ -61,6 +61,11 @@ int64_t ByteStore::resident() const {
     return resident_;
 }
 
+void ByteStore::forget(int64_t a, int64_t b) {
+    std::lock_guard<std::mutex> lk(mu_);
+    present_.remove(a, b);
+}
+
 void ByteStore::evict_outside(int64_t keep_from, int64_t keep_to) {
     std::lock_guard<std::mutex> lk(mu_);
     for (size_t i = 1; i < pages_.size(); ++i) {  // page 0 holds the header (offload SRC_INIT)

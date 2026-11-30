@@ -197,7 +197,8 @@ static std::vector<uint8_t> tone_webm() {
     std::vector<int16_t> pcm(960 * 2);
     for (int i = 0; i < 500; ++i) {  // 10 s of a 440 Hz tone
         for (int s = 0; s < 960; ++s) {
-            int16_t v = static_cast<int16_t>(8000 * __builtin_sin((i * 960 + s) * 2 * 3.14159265 * 440 / 48000));
+            const double tt = (i * 960 + s) / 48000.0;  // a chirp: every lag looks different
+            int16_t v = static_cast<int16_t>(8000 * __builtin_sin(2 * 3.14159265 * (200 * tt + 60 * tt * tt)));
             pcm[2 * s] = pcm[2 * s + 1] = v;
         }
         uint8_t buf[1500];
@@ -307,12 +308,88 @@ static void test_mixer_rules() {
     CHECK(st.state == XC_PAUSED);
 }
 
+// Decoding from byte 0 and from the middle of a cluster must land on the same timeline: lag 0 (lead, 30.11.2026).
+static void test_mid_cluster_lag() {
+    auto file = tone_webm();
+    auto sh = std::make_shared<xc::Shared>();
+    xc::Track t(1, sh, static_cast<int64_t>(file.size()), 0);
+    t.feed(0, file.data(), file.size());
+    t.role.store(xc::kRoleCurrent);
+    const int64_t A = 48000 * 6 + 123, N = 48000 / 2;  // inside the second cluster (it starts at 5 s)
+    for (int i = 0; i < 200 && t.decode_some(0, A + N + 960, 50); ++i) {
+    }
+    std::vector<int16_t> seq(N * 2), mid(N * 2);
+    CHECK(t.orig.ready_run(A, N) == N);
+    t.orig.read(A, N, seq.data());
+    t.orig.clear(&sh->retirer, 0);
+    for (int i = 0; i < 40 && t.decode_some(A, A + N + 960, 50); ++i) {
+    }
+    CHECK(t.orig.ready_run(A, N) == N);
+    t.orig.read(A, N, mid.data());
+    // best lag in ±300 samples by squared error
+    int best_lag = 999;
+    double best = 1e300;
+    for (int lag = -300; lag <= 300; ++lag) {
+        double e = 0;
+        for (int64_t k = 400; k < N - 400; ++k) {
+            double d = double(seq[2 * k]) - double(mid[2 * (k + lag)]);
+            e += d * d;
+        }
+        if (e < best) { best = e; best_lag = lag; }
+    }
+    int maxdiff = 0, early = 0;
+    for (int64_t k = 0; k < N * 2; ++k) {
+        int d = std::abs(int(seq[k]) - int(mid[k]));
+        if (k < 2 * 4800) early = std::max(early, d); else maxdiff = std::max(maxdiff, d);
+    }
+    std::printf("  mid-cluster decode: lag %d, max diff first 100 ms %d, after %d (of 32768)\n", best_lag, early, maxdiff);
+    CHECK(best_lag == 0);
+    CHECK(maxdiff <= 328);  // < 1 % of full scale after the 80 ms pre-roll
+    sh->retirer.collect(~0ull, true);
+}
+
+// Evicted bytes (streams > 48 MB) are fetched again; the decoder waits instead of writing silence.
+static void test_evicted_bytes_refetch() {
+    auto file = tone_webm();
+    auto sh = std::make_shared<xc::Shared>();
+    xc::Track t(1, sh, static_cast<int64_t>(file.size()), 0);
+    t.feed(0, file.data(), file.size());
+    t.role.store(xc::kRoleCurrent);
+    for (int i = 0; i < 200 && t.decode_some(0, 48000 * 10, 50); ++i) {
+    }
+    // forget the bytes of the 7..8 s region and its decoded audio
+    int64_t off = 0, cs = 0, ce = 0;
+    CHECK(t.cluster_at(48000 * 7, &off, &cs, &ce) == XC_OK);
+    const int64_t a = off + (ce - off) / 2, b = ce;  // second half of the second cluster
+    t.forget_bytes_for_test(a, b);
+    t.orig.clear(&sh->retirer, 0);
+    t.playhead.store(48000 * 7);
+    for (int i = 0; i < 40 && t.decode_some(48000 * 7, 48000 * 10, 50); ++i) {
+    }
+    const int64_t ready = t.orig.ready_run(48000 * 7, 48000 * 3);
+    CHECK(ready < 48000 * 3);  // stopped at the hole, no silence written over it
+    int64_t from = 0, to = 0;
+    CHECK(t.next_fetch(1 << 20, &from, &to) && from <= a && to >= b - 1);
+    t.feed(a, file.data() + a, static_cast<size_t>(b - a));
+    for (int i = 0; i < 80 && t.decode_some(48000 * 7, 48000 * 10, 50); ++i) {
+    }
+    CHECK(t.orig.ready_run(48000 * 7, 48000 * 3 - 960) >= 48000 * 3 - 960);
+    std::vector<int16_t> pcm(2 * 4800);
+    t.orig.read(48000 * 9, 4800, pcm.data());
+    int peak = 0;
+    for (int16_t v : pcm) peak = std::max(peak, std::abs(int(v)));
+    CHECK(peak > 2000);  // real audio, not silence
+    sh->retirer.collect(~0ull, true);
+}
+
 int main() {
     test_intervals();
     test_bytestore();
     test_pcmstore();
     test_webm();
     test_track_seek();
+    test_mid_cluster_lag();
+    test_evicted_bytes_refetch();
     test_mixer_rules();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
