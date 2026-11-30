@@ -1,0 +1,37 @@
+package win.milmanart.xmusic.audio
+
+/** JNI bindings to libxcore.so (xcore/android/xcore_jni.cpp). Handles are native pointers. */
+internal object XCoreNative {
+    init {
+        System.loadLibrary("xcore")
+    }
+
+    external fun version(): String
+    external fun engineCreate(sampleRate: Int, periodMs: Int): Long
+    external fun engineDestroy(e: Long)
+    external fun engineStart(e: Long): Int
+    external fun engineStop(e: Long): Int
+    external fun engineSetTrack(e: Long, t: Long, startSample: Long): Int
+    external fun engineSetNext(e: Long, t: Long): Int
+    external fun enginePlay(e: Long, fadeMs: Int): Int
+    external fun enginePause(e: Long, fadeMs: Int): Int
+    external fun engineSeek(e: Long, sample: Long): Int
+    external fun engineSetVolume(e: Long, v: Float)
+    external fun engineSetVocalOff(e: Long, on: Boolean)
+    external fun engineStatus(e: Long, out: LongArray)
+    external fun enginePollEvent(e: Long, out: LongArray): Boolean
+
+    external fun trackCreate(e: Long, contentLength: Long, indexEnd: Long): Long
+    external fun trackRelease(t: Long)
+    external fun trackId(t: Long): Long
+    external fun trackFeed(t: Long, offset: Long, data: ByteArray, off: Int, len: Int): Int
+    external fun trackNextFetch(t: Long, maxLen: Int, out: LongArray): Boolean
+    external fun trackSetFetchLimitMs(t: Long, ms: Long)
+    external fun trackInfo(t: Long, out: LongArray)
+    external fun trackReadBytes(t: Long, offset: Long, dst: ByteArray, len: Int): Int
+    external fun trackClusterAt(t: Long, sample: Long, out: LongArray): Boolean
+    external fun trackInitSize(t: Long): Long
+    external fun trackInstWrite(t: Long, epoch: Int, first: Long, pcm: ShortArray, frames: Int): Int
+    external fun trackInstReset(t: Long): Int
+    external fun trackInstReadyUntil(t: Long, from: Long): Long
+}

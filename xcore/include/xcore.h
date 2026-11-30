@@ -1,0 +1,141 @@
+/*
+ * xcore — the xMusic mobile audio core (C ABI, shared by Android JNI and iOS cinterop).
+ *
+ * Everything lives in RAM: compressed stream bytes in a sparse ByteStore, decoded PCM in pages around the
+ * playhead. Nothing is ever written to disk.
+ *
+ * Threads:
+ *   - control: any thread calling this API (calls are thread-safe);
+ *   - audio:   miniaudio's device callback (lock-free, never blocks);
+ *   - decoder: one worker per engine (demux + Opus decode, page eviction).
+ *
+ * Timeline: samples at the track's sample rate (48000 for Opus). Sample 0 is the first sample after the
+ * OpusHead pre-skip; a block with timecode T ms starts at round(T * sr / 1000) - pre_skip.
+ */
+#ifndef XCORE_H
+#define XCORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define XC_OK 0
+#define XC_ERR_ARG -1
+#define XC_ERR_STATE -2
+#define XC_ERR_DEVICE -3
+#define XC_ERR_FORMAT -4
+
+typedef struct xc_engine xc_engine;
+typedef struct xc_track xc_track;
+
+typedef enum xc_play_state {
+    XC_STOPPED = 0,   /* no track */
+    XC_PAUSED = 1,
+    XC_PLAYING = 2,
+    XC_ENDED = 3      /* reached the end of the current track and no next track was set */
+} xc_play_state;
+
+typedef enum xc_event_type {
+    XC_EV_NONE = 0,
+    XC_EV_TRACK_ENDED = 1,    /* track = the track that ended; nothing follows it */
+    XC_EV_TRACK_CHANGED = 2,  /* track = the new current track (the "next" track started gaplessly) */
+    XC_EV_BUFFERING = 3,      /* arg = 1 started waiting for data, 0 data arrived again */
+    XC_EV_DEVICE_ERROR = 4    /* arg = miniaudio result code */
+} xc_event_type;
+
+typedef struct xc_event {
+    int32_t type;
+    int64_t arg;
+    int64_t track_id;         /* xc_track_id() of the track the event is about */
+} xc_event;
+
+typedef struct xc_engine_status {
+    int32_t state;            /* xc_play_state */
+    int32_t buffering;        /* 1 while the playhead waits for decoded audio */
+    int64_t cursor;           /* playhead of the current track, samples */
+    int64_t frames_played;    /* total frames written to the device */
+    int64_t underruns;        /* output blocks that had to be (partly) silent while playing */
+    int32_t sample_rate;      /* device rate */
+    int32_t vocal_mix;        /* current instrumental gain g * 1000 (0 = original, 1000 = instrumental) */
+    int64_t track_id;         /* current track (xc_track_id) or 0 */
+    int64_t soft_pauses;      /* smooth pauses because data ran low (§4.3) */
+} xc_engine_status;
+
+typedef struct xc_track_info {
+    int32_t header_ready;     /* EBML header, Tracks and Cues parsed */
+    int32_t error;            /* XC_ERR_FORMAT if the stream is not Opus/WebM */
+    int32_t sample_rate;
+    int32_t channels;
+    int32_t pre_skip;
+    int32_t clusters;
+    int64_t duration_samples; /* 0 while unknown */
+    int64_t content_length;
+    int64_t bytes_resident;   /* compressed bytes in RAM */
+    int64_t pcm_bytes;        /* decoded PCM in RAM (original + instrumental) */
+    int64_t decoded_until;    /* first sample at/after the playhead that is not decoded yet */
+} xc_track_info;
+
+/* ---- engine ---- */
+
+/* sample_rate: device rate (48000 recommended); period_ms: 0 = backend default. */
+xc_engine* xc_engine_create(int32_t sample_rate, int32_t period_ms);
+void xc_engine_destroy(xc_engine* e);
+int xc_engine_start(xc_engine* e);    /* opens + starts the output device */
+int xc_engine_stop(xc_engine* e);     /* stops and closes it (e.g. app fully paused for a long time) */
+
+/* Makes `t` the current track starting at `start_sample` (playback state is kept: playing stays playing). */
+int xc_engine_set_track(xc_engine* e, xc_track* t, int64_t start_sample);
+/* Track to start gaplessly after the current one ends (NULL clears). */
+int xc_engine_set_next(xc_engine* e, xc_track* t);
+int xc_engine_play(xc_engine* e, int32_t fade_ms);
+int xc_engine_pause(xc_engine* e, int32_t fade_ms);
+int xc_engine_seek(xc_engine* e, int64_t sample);
+void xc_engine_set_volume(xc_engine* e, float volume);       /* 0..1, smoothed over 20 ms */
+void xc_engine_set_vocal_off(xc_engine* e, int32_t on);      /* instrumental when ready, 25 ms ramp */
+int xc_engine_status_get(xc_engine* e, xc_engine_status* out);
+/* Returns 1 and fills `out` if an event was pending, 0 otherwise. */
+int xc_engine_poll_event(xc_engine* e, xc_event* out);
+
+/* ---- tracks ---- */
+
+/* content_length: exact byte size of the stream; index_end: end (exclusive) of the WebM Cues if known
+ * (InnerTube indexRange.end + 1), else 0. The engine keeps its own reference while the track is current/next. */
+xc_track* xc_track_create(xc_engine* e, int64_t content_length, int64_t index_end);
+void xc_track_release(xc_track* t);
+
+/* Bytes from the network, any offset, any order. Returns XC_OK or an error. */
+int xc_track_feed(xc_track* t, int64_t offset, const uint8_t* data, size_t len);
+/* Next byte range the loader should fetch: [*from, *to). Returns 1 if something is needed, 0 if not. */
+int xc_track_next_fetch(xc_track* t, int32_t max_len, int64_t* from, int64_t* to);
+/* Limits fetching to the first `ms` of audio (preloading the next track); 0 = no limit. */
+void xc_track_set_fetch_limit_ms(xc_track* t, int64_t ms);
+int xc_track_info_get(xc_track* t, xc_track_info* out);
+/* Stable id of the track (never reused in the process), used by events and status. */
+int64_t xc_track_id(xc_track* t);
+
+/* ---- offload / NPU (M3/M4) ---- */
+
+/* Copies compressed bytes [offset, offset+len) if all present; returns bytes copied (0 if any missing). */
+size_t xc_track_read_bytes(xc_track* t, int64_t offset, uint8_t* dst, size_t len);
+/* Byte offset and first sample of the WebM cluster that contains `sample`. Returns XC_OK or XC_ERR_STATE. */
+int xc_track_cluster_at(xc_track* t, int64_t sample, int64_t* offset, int64_t* cluster_sample, int64_t* cluster_end);
+/* Byte length of the WebM init region (EBML .. Cues, up to the first Cluster). 0 while unknown. */
+int64_t xc_track_init_size(xc_track* t);
+/* Instrumental PCM from the GPU host or NPU: s16 interleaved, track channels, on the track timeline.
+ * Frames written with an epoch older than the current one are dropped. */
+int xc_track_inst_write(xc_track* t, uint32_t epoch, int64_t first_sample, const int16_t* pcm, size_t frames);
+/* Starts a new instrumental epoch (seek/skip/cancel): drops all instrumental audio. Returns the epoch. */
+uint32_t xc_track_inst_reset(xc_track* t);
+/* First sample >= from that has no instrumental yet (== from if none ready). */
+int64_t xc_track_inst_ready_until(xc_track* t, int64_t from);
+
+const char* xc_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* XCORE_H */

@@ -1,0 +1,278 @@
+package win.milmanart.xmusic.ui
+
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
+import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.innertube.Tile
+
+// ---- material ----------------------------------------------------------------------------------------------------
+
+/** `.glass`: matte fill, a light rim at the top, a 1 px edge and a small tight shadow. */
+@Composable
+fun Modifier.glass(shape: Shape, fill: Color = LocalX.current.glassFill): Modifier {
+    val x = LocalX.current
+    return this
+        .shadow(4.dp, shape, ambientColor = Color.Black.copy(alpha = .06f), spotColor = Color.Black.copy(alpha = .14f))
+        .clip(shape)
+        .background(fill)
+        .background(Brush.verticalGradient(0f to x.glassRim, .55f to Color.Transparent))
+        .border(1.dp, x.glassEdge, shape)
+}
+
+/** Press feedback of the desktop (`:active { transform: scale(...) }` on --spring-lively). */
+@Composable
+fun Modifier.pressable(sx: Float, sy: Float = sx, enabled: Boolean = true, onClick: () -> Unit): Modifier {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val px by animateFloatAsState(if (pressed) sx else 1f, lively())
+    val py by animateFloatAsState(if (pressed) sy else 1f, lively())
+    return this
+        .graphicsLayer { scaleX = px; scaleY = py }
+        .clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
+}
+
+// ---- controls ----------------------------------------------------------------------------------------------------
+
+/** `.icon-btn`: 40 dp circle, on-surface-variant icon. */
+@Composable
+fun IconBtn(icon: ImageVector, desc: String, size: Dp = 40.dp, iconSize: Dp = 24.dp, on: Boolean = false,
+            enabled: Boolean = true, onClick: () -> Unit) {
+    val x = LocalX.current
+    Box(
+        Modifier.size(size).clip(CircleShape).pressable(.88f, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, desc, Modifier.size(iconSize),
+            tint = when { on -> x.primary; enabled -> x.onSurfaceVariant; else -> x.outlineVariant })
+    }
+}
+
+/** `.play-btn`: 46 dp primary circle with a soft shadow. */
+@Composable
+fun PlayBtn(playing: Boolean, size: Dp = 46.dp, onClick: () -> Unit) {
+    val x = LocalX.current
+    Box(
+        Modifier.size(size).pressable(1.08f, .88f, onClick = onClick)
+            .shadow(6.dp, CircleShape, ambientColor = x.primary.copy(alpha = .5f), spotColor = x.primary.copy(alpha = .5f))
+            .clip(CircleShape).background(x.primary).testTag("play"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(if (playing) XIcons.Pause else XIcons.Play, if (playing) "Пауза" else "Играть", Modifier.size(size * 0.5f), tint = x.onPrimary)
+    }
+}
+
+/** `.btn.primary` / `.btn.tonal`: 40 dp pill, 600 weight. */
+@Composable
+fun Btn(text: String, icon: ImageVector?, primary: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    val x = LocalX.current
+    val bg = if (primary) x.primary else x.tonalFill
+    val fg = if (primary) x.onPrimary else x.onSecondaryContainer
+    Row(
+        Modifier.height(40.dp).pressable(1.05f, .9f, enabled = enabled, onClick = onClick)
+            .graphicsLayer { alpha = if (enabled) 1f else .5f }
+            .clip(RoundedCornerShape(999.dp)).background(bg).padding(horizontal = 22.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = fg)
+        Text(text, style = t(14, FontWeight.SemiBold, fg))
+    }
+}
+
+/** `.segment`: tonal track with a sliding pill under the selected option. */
+@Composable
+fun <T> Segment(options: List<Pair<T, String>>, value: T, onChange: (T) -> Unit) {
+    val x = LocalX.current
+    Row(
+        Modifier.clip(RoundedCornerShape(999.dp)).background(x.surfaceContainerHigh).padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(0.dp),
+    ) {
+        for ((v, label) in options) {
+            val sel = v == value
+            val bg by androidx.compose.animation.animateColorAsState(if (sel) x.secondaryContainer else Color.Transparent, soft())
+            Box(
+                Modifier.height(34.dp).pressable(1.05f, .9f) { onChange(v) }
+                    .then(if (sel) Modifier.shadow(1.dp, RoundedCornerShape(999.dp)) else Modifier)
+                    .clip(RoundedCornerShape(999.dp)).background(bg).padding(horizontal = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label, style = t(13, FontWeight.SemiBold, if (sel) x.onSecondaryContainer else x.onSurfaceVariant), maxLines = 1)
+            }
+        }
+    }
+}
+
+// ---- page pieces -------------------------------------------------------------------------------------------------
+
+/** `.page-title`: 30 / 700, tight tracking. */
+@Composable
+fun PageTitle(text: String) {
+    Text(text, style = t(30, FontWeight.Bold, spacing = -.02f), modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 14.dp, bottom = 18.dp))
+}
+
+/** `.section-title`: 18 / 600. */
+@Composable
+fun SectionTitle(text: String) {
+    Text(text, style = t(18, FontWeight.SemiBold), modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 12.dp))
+}
+
+/** `.empty.glass.card`: centred big line, muted line, optional button. */
+@Composable
+fun EmptyCard(big: String, muted: String? = null, button: (@Composable () -> Unit)? = null) {
+    val x = LocalX.current
+    Column(
+        Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(horizontal = 24.dp, vertical = 56.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(big, style = t(20, FontWeight.SemiBold), textAlign = TextAlign.Center)
+        if (muted != null) Text(muted, style = t(14, color = x.onSurfaceVariant), textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 6.dp))
+        if (button != null) {
+            Spacer(Modifier.height(18.dp))
+            button()
+        }
+    }
+}
+
+@Composable
+fun ErrorCard(message: String) = EmptyCard("Не получилось", message)
+
+/** `.skeleton` rows inside a `.tracks.glass` card while a page loads. */
+@Composable
+fun SkeletonRows(n: Int) {
+    val x = LocalX.current
+    val tr = rememberInfiniteTransition()
+    val shift by tr.animateFloat(0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart))
+    Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(6.dp)) {
+        repeat(n) {
+            Box(
+                Modifier.padding(6.dp).fillMaxWidth().height(52.dp).clip(RoundedCornerShape(14.dp)).background(
+                    Brush.linearGradient(
+                        listOf(x.surfaceContainer, x.surfaceContainerHigh, x.surfaceContainer),
+                        start = androidx.compose.ui.geometry.Offset(-600f + 1200f * shift, 0f),
+                        end = androidx.compose.ui.geometry.Offset(600f + 1200f * shift, 0f),
+                    ),
+                ),
+            )
+        }
+    }
+}
+
+/** A square cover with the `.art` placeholder fill. */
+@Composable
+fun Art(url: String?, modifier: Modifier, radius: Dp) {
+    val x = LocalX.current
+    Box(modifier.clip(RoundedCornerShape(radius)).background(x.surfaceContainer)) {
+        if (url != null) AsyncImage(model = url, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+    }
+}
+
+/** `.trow`: number, 44 dp thumb, title + artists, duration. The current track gets the secondary container. */
+@Composable
+fun TrackRow(n: Int, song: Song, current: Boolean, onClick: () -> Unit) {
+    val x = LocalX.current
+    val fg = if (current) x.onSecondaryContainer else x.onSurface
+    val sub = if (current) x.onSecondaryContainer.copy(alpha = .8f) else x.onSurfaceVariant
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(14.dp))
+            .background(if (current) x.secondaryContainer else Color.Transparent)
+            .clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("$n", style = t(13, color = sub), textAlign = TextAlign.End, modifier = Modifier.width(28.dp))
+        Art(song.thumb, Modifier.size(44.dp), 10.dp)
+        Column(Modifier.weight(1f)) {
+            Text(song.title, style = t(14, FontWeight.SemiBold, fg), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(song.artistLine, style = t(13, color = sub), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text(if (song.durationMs > 0) fmtTime(song.durationMs) else "", style = t(13, color = sub), textAlign = TextAlign.End,
+            modifier = Modifier.width(50.dp))
+    }
+}
+
+/** `.tracks.glass`: the card that holds the rows. */
+@Composable
+fun TrackList(songs: List<Song>, currentId: String?, onPlay: (Int) -> Unit) {
+    Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(6.dp).testTag("tracks")) {
+        songs.forEachIndexed { i, s -> TrackRow(i + 1, s, s.videoId == currentId) { onPlay(i) } }
+    }
+}
+
+/** `.tile.glass.lift`: 172 px card, 12 px-rounded square art, title 600, subtitle 12. */
+@Composable
+fun TileCard(tile: Tile, width: Dp = 160.dp, onClick: () -> Unit) {
+    val x = LocalX.current
+    Column(
+        Modifier.width(width).pressable(.985f, .97f, onClick = onClick).glass(RoundedCornerShape(18.dp)).padding(10.dp),
+    ) {
+        Art(tile.thumb, Modifier.fillMaxWidth().aspectRatio(1f),
+            if (tile.kind == Tile.Kind.ARTIST) 999.dp else 12.dp)
+        Spacer(Modifier.height(10.dp))
+        Text(tile.title, style = t(14, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(tile.subtitle, style = t(12, color = x.onSurfaceVariant), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+fun fmtTime(ms: Long): String {
+    val s = (ms / 1000).coerceAtLeast(0)
+    val h = s / 3600
+    val m = (s % 3600) / 60
+    val sec = s % 60
+    return if (h > 0) "$h:${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}"
+    else "$m:${sec.toString().padStart(2, '0')}"
+}
+
+fun greeting(hour: Int): String = when {
+    hour < 5 -> "Доброй ночи"
+    hour < 12 -> "Доброе утро"
+    hour < 18 -> "Добрый день"
+    else -> "Добрый вечер"
+}

@@ -1,0 +1,118 @@
+// JNI bridge: win.milmanart.xmusic.audio.XCoreNative <-> xcore C API. Handles are raw pointers in jlong.
+#include <jni.h>
+
+#include "xcore.h"
+
+#define FN(name) Java_win_milmanart_xmusic_audio_XCoreNative_##name
+
+static inline xc_engine* E(jlong h) { return reinterpret_cast<xc_engine*>(h); }
+static inline xc_track* T(jlong h) { return reinterpret_cast<xc_track*>(h); }
+
+extern "C" {
+
+JNIEXPORT jstring JNICALL FN(version)(JNIEnv* env, jobject) { return env->NewStringUTF(xc_version()); }
+
+JNIEXPORT jlong JNICALL FN(engineCreate)(JNIEnv*, jobject, jint sr, jint period_ms) {
+    return reinterpret_cast<jlong>(xc_engine_create(sr, period_ms));
+}
+JNIEXPORT void JNICALL FN(engineDestroy)(JNIEnv*, jobject, jlong e) { xc_engine_destroy(E(e)); }
+JNIEXPORT jint JNICALL FN(engineStart)(JNIEnv*, jobject, jlong e) { return xc_engine_start(E(e)); }
+JNIEXPORT jint JNICALL FN(engineStop)(JNIEnv*, jobject, jlong e) { return xc_engine_stop(E(e)); }
+JNIEXPORT jint JNICALL FN(engineSetTrack)(JNIEnv*, jobject, jlong e, jlong t, jlong start) {
+    return xc_engine_set_track(E(e), T(t), start);
+}
+JNIEXPORT jint JNICALL FN(engineSetNext)(JNIEnv*, jobject, jlong e, jlong t) { return xc_engine_set_next(E(e), T(t)); }
+JNIEXPORT jint JNICALL FN(enginePlay)(JNIEnv*, jobject, jlong e, jint fade) { return xc_engine_play(E(e), fade); }
+JNIEXPORT jint JNICALL FN(enginePause)(JNIEnv*, jobject, jlong e, jint fade) { return xc_engine_pause(E(e), fade); }
+JNIEXPORT jint JNICALL FN(engineSeek)(JNIEnv*, jobject, jlong e, jlong s) { return xc_engine_seek(E(e), s); }
+JNIEXPORT void JNICALL FN(engineSetVolume)(JNIEnv*, jobject, jlong e, jfloat v) { xc_engine_set_volume(E(e), v); }
+JNIEXPORT void JNICALL FN(engineSetVocalOff)(JNIEnv*, jobject, jlong e, jboolean on) {
+    xc_engine_set_vocal_off(E(e), on ? 1 : 0);
+}
+
+// out: [state, buffering, cursor, framesPlayed, underruns, sampleRate, vocalMix, trackId, softPauses]
+JNIEXPORT void JNICALL FN(engineStatus)(JNIEnv* env, jobject, jlong e, jlongArray out) {
+    xc_engine_status s;
+    if (xc_engine_status_get(E(e), &s) != XC_OK) return;
+    jlong v[9] = {s.state, s.buffering, s.cursor, s.frames_played, s.underruns, s.sample_rate, s.vocal_mix, s.track_id, s.soft_pauses};
+    env->SetLongArrayRegion(out, 0, 9, v);
+}
+
+// out: [type, arg, trackId]
+JNIEXPORT jboolean JNICALL FN(enginePollEvent)(JNIEnv* env, jobject, jlong e, jlongArray out) {
+    xc_event ev;
+    if (!xc_engine_poll_event(E(e), &ev)) return JNI_FALSE;
+    jlong v[3] = {ev.type, ev.arg, ev.track_id};
+    env->SetLongArrayRegion(out, 0, 3, v);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jlong JNICALL FN(trackCreate)(JNIEnv*, jobject, jlong e, jlong len, jlong index_end) {
+    return reinterpret_cast<jlong>(xc_track_create(E(e), len, index_end));
+}
+JNIEXPORT void JNICALL FN(trackRelease)(JNIEnv*, jobject, jlong t) { xc_track_release(T(t)); }
+JNIEXPORT jlong JNICALL FN(trackId)(JNIEnv*, jobject, jlong t) { return xc_track_id(T(t)); }
+
+JNIEXPORT jint JNICALL FN(trackFeed)(JNIEnv* env, jobject, jlong t, jlong offset, jbyteArray data, jint off, jint len) {
+    if (!data || off < 0 || len <= 0 || off + len > env->GetArrayLength(data)) return XC_ERR_ARG;
+    void* p = env->GetPrimitiveArrayCritical(data, nullptr);
+    if (!p) return XC_ERR_ARG;
+    int r = xc_track_feed(T(t), offset, static_cast<const uint8_t*>(p) + off, static_cast<size_t>(len));
+    env->ReleasePrimitiveArrayCritical(data, p, JNI_ABORT);
+    return r;
+}
+
+// out: [from, to]
+JNIEXPORT jboolean JNICALL FN(trackNextFetch)(JNIEnv* env, jobject, jlong t, jint max_len, jlongArray out) {
+    int64_t from = 0, to = 0;
+    if (!xc_track_next_fetch(T(t), max_len, &from, &to)) return JNI_FALSE;
+    jlong v[2] = {from, to};
+    env->SetLongArrayRegion(out, 0, 2, v);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL FN(trackSetFetchLimitMs)(JNIEnv*, jobject, jlong t, jlong ms) { xc_track_set_fetch_limit_ms(T(t), ms); }
+
+// out: [headerReady, error, sampleRate, channels, preSkip, clusters, durationSamples, contentLength,
+//       bytesResident, pcmBytes, decodedUntil]
+JNIEXPORT void JNICALL FN(trackInfo)(JNIEnv* env, jobject, jlong t, jlongArray out) {
+    xc_track_info i;
+    if (xc_track_info_get(T(t), &i) != XC_OK) return;
+    jlong v[11] = {i.header_ready, i.error, i.sample_rate, i.channels, i.pre_skip, i.clusters,
+                   i.duration_samples, i.content_length, i.bytes_resident, i.pcm_bytes, i.decoded_until};
+    env->SetLongArrayRegion(out, 0, 11, v);
+}
+
+JNIEXPORT jint JNICALL FN(trackReadBytes)(JNIEnv* env, jobject, jlong t, jlong offset, jbyteArray dst, jint len) {
+    if (!dst || len <= 0 || len > env->GetArrayLength(dst)) return 0;
+    void* p = env->GetPrimitiveArrayCritical(dst, nullptr);
+    if (!p) return 0;
+    size_t n = xc_track_read_bytes(T(t), offset, static_cast<uint8_t*>(p), static_cast<size_t>(len));
+    env->ReleasePrimitiveArrayCritical(dst, p, 0);
+    return static_cast<jint>(n);
+}
+
+// out: [offset, clusterSample, clusterEnd]
+JNIEXPORT jboolean JNICALL FN(trackClusterAt)(JNIEnv* env, jobject, jlong t, jlong sample, jlongArray out) {
+    int64_t off = 0, cs = 0, ce = 0;
+    if (xc_track_cluster_at(T(t), sample, &off, &cs, &ce) != XC_OK) return JNI_FALSE;
+    jlong v[3] = {off, cs, ce};
+    env->SetLongArrayRegion(out, 0, 3, v);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jlong JNICALL FN(trackInitSize)(JNIEnv*, jobject, jlong t) { return xc_track_init_size(T(t)); }
+
+JNIEXPORT jint JNICALL FN(trackInstWrite)(JNIEnv* env, jobject, jlong t, jint epoch, jlong first, jshortArray pcm, jint frames) {
+    if (!pcm || frames <= 0 || frames * 2 > env->GetArrayLength(pcm)) return XC_ERR_ARG;
+    void* p = env->GetPrimitiveArrayCritical(pcm, nullptr);
+    if (!p) return XC_ERR_ARG;
+    int r = xc_track_inst_write(T(t), static_cast<uint32_t>(epoch), first, static_cast<const int16_t*>(p), static_cast<size_t>(frames));
+    env->ReleasePrimitiveArrayCritical(pcm, p, JNI_ABORT);
+    return r;
+}
+
+JNIEXPORT jint JNICALL FN(trackInstReset)(JNIEnv*, jobject, jlong t) { return static_cast<jint>(xc_track_inst_reset(T(t))); }
+JNIEXPORT jlong JNICALL FN(trackInstReadyUntil)(JNIEnv*, jobject, jlong t, jlong from) { return xc_track_inst_ready_until(T(t), from); }
+
+}  // extern "C"

@@ -1,0 +1,254 @@
+package win.milmanart.xmusic.app
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
+import android.os.IBinder
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import io.ktor.client.request.get
+import io.ktor.client.statement.readRawBytes
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.R
+import win.milmanart.xmusic.player.Load
+import win.milmanart.xmusic.player.PlayerUi
+
+/**
+ * Foreground media service: keeps playback alive with the screen off, shows the media notification,
+ * owns audio focus and pauses when headphones are unplugged.
+ */
+class PlaybackService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var session: MediaSessionCompat
+    private lateinit var audio: AudioManager
+    private var focus: AudioFocusRequest? = null
+    private var foreground = false
+    private var art: Pair<String, Bitmap?>? = null
+    private var duckedPause = false
+
+    private val player get() = (application as XMusicApp).player
+
+    private val noisy = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (i.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) player.pause()
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        audio = getSystemService(AUDIO_SERVICE) as AudioManager
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Воспроизведение", NotificationManager.IMPORTANCE_LOW).apply {
+                setShowBadge(false)
+            },
+        )
+        session = MediaSessionCompat(this, "xMusic").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() { player.play() }
+                override fun onPause() { player.pause() }
+                override fun onSkipToNext() { player.next() }
+                override fun onSkipToPrevious() { player.prev() }
+                override fun onSeekTo(pos: Long) { player.seekTo(pos) }
+                override fun onStop() { player.pause() }
+            })
+            setSessionActivity(openAppIntent())
+            isActive = true
+        }
+        ContextCompat.registerReceiver(this, noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        scope.launch {
+            // The UI state ticks 10x/s; the notification only needs track/state changes (+ a position resync every 10 s).
+            kotlinx.coroutines.flow.combine(
+                player.ui.map { u -> listOf(u.current?.videoId, u.wantPlay, u.playing, u.load is Load.Waiting) }.distinctUntilChanged(),
+                player.progress.map { p -> p.durationMs to p.positionMs / 10_000 }.distinctUntilChanged(),
+            ) { a, b -> a to b }
+                .distinctUntilChanged()
+                .collectLatest { render(player.ui.value) }
+        }
+        scope.launch {
+            player.ui.map { it.wantPlay }.distinctUntilChanged().collect { want -> if (want) requestFocus() }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_TOGGLE -> player.toggle()
+            ACTION_NEXT -> player.next()
+            ACTION_PREV -> player.prev()
+        }
+        render(player.ui.value)
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swiping the app away while paused ends the session; while playing, music keeps going.
+        if (!player.ui.value.wantPlay) stopSelf()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        unregisterReceiver(noisy)
+        focus?.let { audio.abandonAudioFocusRequest(it) }
+        session.release()
+        super.onDestroy()
+    }
+
+    private fun requestFocus() {
+        val req = focus ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener { change ->
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS -> player.pause()
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (player.ui.value.wantPlay) {
+                        duckedPause = true
+                        player.pause()
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN -> if (duckedPause) {
+                        duckedPause = false
+                        player.play()
+                    }
+                }
+            }
+            .build().also { focus = it }
+        audio.requestAudioFocus(req)
+    }
+
+    private fun render(ui: PlayerUi) {
+        val song = ui.current
+        if (song == null) {
+            if (foreground) stopForegroundCompat()
+            return
+        }
+        val playing = ui.wantPlay
+        val pr = player.progress.value
+        session.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
+                    PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                    PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or PlaybackStateCompat.ACTION_SEEK_TO)
+                .setState(
+                    when {
+                        ui.load is Load.Waiting && playing -> PlaybackStateCompat.STATE_BUFFERING
+                        playing -> PlaybackStateCompat.STATE_PLAYING
+                        else -> PlaybackStateCompat.STATE_PAUSED
+                    },
+                    pr.positionMs, if (ui.playing) 1f else 0f,
+                ).build(),
+        )
+        val bmp = artFor(song.thumb)
+        session.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, song.title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, song.artistLine)
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, pr.durationMs)
+                .apply { if (bmp != null) putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, bmp) }
+                .build(),
+        )
+        val n = NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_note)
+            .setContentTitle(song.title)
+            .setContentText(song.artistLine)
+            .setLargeIcon(bmp)
+            .setContentIntent(openAppIntent())
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(playing)
+            .addAction(R.drawable.ic_stat_note, "Назад", action(ACTION_PREV))
+            .addAction(R.drawable.ic_stat_note, if (playing) "Пауза" else "Играть", action(ACTION_TOGGLE))
+            .addAction(R.drawable.ic_stat_note, "Вперёд", action(ACTION_NEXT))
+            .setStyle(androidx.media.app.NotificationCompat.MediaStyle()
+                .setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
+            .build()
+        if (!foreground) {
+            ServiceCompat.startForeground(this, NOTIF_ID, n,
+                if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+            foreground = true
+        } else {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, n)
+        }
+        if (!playing && foreground) {
+            // Paused: the notification stays but can be swiped away; the service may be stopped by the system.
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+            foreground = false
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        foreground = false
+    }
+
+    /** Cover for the notification, fetched once per track into memory. */
+    private fun artFor(url: String?): Bitmap? {
+        if (url == null) return null
+        art?.let { (u, b) -> if (u == url) return b }
+        art = url to null
+        scope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = Platform.httpClient().get(url).readRawBytes()
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }.getOrNull()
+            }
+            if (art?.first == url) {
+                art = url to bmp
+                render(player.ui.value)
+            }
+        }
+        return null
+    }
+
+    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
+        this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun action(a: String): PendingIntent = PendingIntent.getService(
+        this, a.hashCode(), Intent(this, PlaybackService::class.java).setAction(a),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    companion object {
+        private const val CHANNEL = "playback"
+        private const val NOTIF_ID = 1
+        private const val ACTION_TOGGLE = "xmusic.toggle"
+        private const val ACTION_NEXT = "xmusic.next"
+        private const val ACTION_PREV = "xmusic.prev"
+
+        fun start(c: Context) {
+            ContextCompat.startForegroundService(c, Intent(c, PlaybackService::class.java))
+        }
+    }
+}
