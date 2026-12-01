@@ -49,7 +49,8 @@ class UpdateManifestTest {
     @Test
     fun badSignaturesAreRejected() {
         assertNull(parse(VALID_JSON, OTHER_KEY_SIG))       // signed by another key
-        assertNull(parse(VALID_JSON, SIG_TRUNC))           // truncated
+        assertNull(parse(VALID_JSON, SIG_TRUNC))           // truncated (60 bytes)
+        assertNull(parse(VALID_JSON, VALID_SIG.dropLast(1)))  // truncated to an odd number of hex digits
         assertNull(parse(VALID_JSON, SIG_NONHEX))          // not hex
         assertNull(parse(VALID_JSON, ""))                  // empty
         assertNull(parse(VALID_JSON, SIG_S_GE_L))          // S >= L

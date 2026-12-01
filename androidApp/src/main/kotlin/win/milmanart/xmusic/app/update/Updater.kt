@@ -89,16 +89,17 @@ class Updater(context: Context) : UpdateControl {
     override val ui: StateFlow<UpdateUi> = _ui.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    // Dedicated client for the feed: no cache, nothing on disk. The engine is the one on the classpath (the OkHttp
-    // engine that :shared already ships for Android); the timeouts are per rule 5 and the APK download relaxes the
-    // request timeout for itself.
-    private val http = HttpClient {
-        install(HttpTimeout) {
-            connectTimeoutMillis = MANIFEST_TIMEOUT_MS
-            requestTimeoutMillis = MANIFEST_TIMEOUT_MS
-            socketTimeoutMillis = MANIFEST_TIMEOUT_MS
+    // Dedicated client for the feed: no cache, nothing on disk, and it is only built when a check really runs (a
+    // debug build never gets here). The engine is the one on the classpath — the OkHttp engine that :shared ships.
+    private val http by lazy {
+        HttpClient {
+            install(HttpTimeout) {
+                connectTimeoutMillis = MANIFEST_TIMEOUT_MS
+                requestTimeoutMillis = MANIFEST_TIMEOUT_MS
+                socketTimeoutMillis = MANIFEST_TIMEOUT_MS
+            }
+            expectSuccess = false
         }
-        expectSuccess = false
     }
 
     /** Rule 4: only our release-signed APK updates itself (a debug build is signed with the debug key). */
@@ -109,6 +110,7 @@ class Updater(context: Context) : UpdateControl {
     @Volatile private var manifest: UpdateManifest? = null
     @Volatile private var verified: File? = null  // downloaded and checked, waiting for the install session
     @Volatile private var busy = false            // downloading or installing: no new checks meanwhile
+    @Volatile private var awaitingPermission = false  // the user is in the unknown-sources settings
     private var started = false
     @Volatile private var lastCheckAt = 0L
 
@@ -137,13 +139,14 @@ class Updater(context: Context) : UpdateControl {
         if (!releaseSigned) return
         val m = manifest
         val apk = verified
-        if (!busy && m != null && apk != null && apk.isFile) {
+        if (!busy && awaitingPermission && m != null && apk != null && apk.isFile) {
             if (canInstall()) {
                 busy = true
                 _ui.update { it.copy(state = UpdateState.INSTALLING, progress = 0f, error = null) }
                 scope.launch {
                     try {
-                        commit(apk, m)
+                        // The file is re-checked against the manifest the check may have refreshed meanwhile.
+                        commit(prepared(m), m)
                     } catch (e: CancellationException) {
                         busy = false
                         throw e
@@ -153,6 +156,7 @@ class Updater(context: Context) : UpdateControl {
                     }
                 }
             } else {
+                // Back from the settings screen without the permission: the offer waits again.
                 _ui.update { it.copy(state = UpdateState.AVAILABLE, progress = 0f) }
             }
         }
@@ -303,6 +307,7 @@ class Updater(context: Context) : UpdateControl {
     // ---- install ----
 
     private fun commit(apk: File, m: UpdateManifest) {
+        awaitingPermission = false
         _ui.update { it.copy(state = UpdateState.INSTALLING, progress = 0f, error = null) }
         saveResume()
         val installer = pm.packageInstaller
@@ -340,6 +345,7 @@ class Updater(context: Context) : UpdateControl {
     private fun canInstall(): Boolean = pm.canRequestPackageInstalls()
 
     private fun openUnknownSources() {
+        awaitingPermission = true
         runCatching {
             app.startActivity(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$pkg"))
@@ -350,6 +356,7 @@ class Updater(context: Context) : UpdateControl {
 
     private fun fail(m: UpdateManifest, e: Exception) {
         val message = (e as? UpdateError)?.message ?: ERR_INSTALL
+        awaitingPermission = false
         _ui.value = UpdateUi(UpdateState.ERROR, m.version, m.notes, 0f, message)
         xlog("update: install failed (${e.javaClass.simpleName})")
     }
@@ -357,8 +364,9 @@ class Updater(context: Context) : UpdateControl {
     /** Installer callbacks (see [InstallReceiver]). */
     internal fun onInstallFailed() {
         busy = false
+        awaitingPermission = false
         val m = manifest
-        _ui.value = UpdateUi(UpdateState.ERROR, m?.version.orEmpty(), m?.notes.orEmpty(), 0f, ERR_INSTALL)
+        _ui.value = if (m == null) UpdateUi() else UpdateUi(UpdateState.ERROR, m.version, m.notes, 0f, ERR_INSTALL)
     }
 
     internal fun onInstallSucceeded() {
@@ -487,6 +495,7 @@ internal object Resume {
 // ---- signatures ----
 
 internal val signatureFlags: Int
+    @Suppress("DEPRECATION")
     get() = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
 
 /** SHA-256 (lowercase hex) of every signer of [info]; empty when the platform hands us nothing. */
@@ -495,7 +504,9 @@ internal fun signerSha256(info: PackageInfo): List<String> {
         val signing = info.signingInfo ?: return emptyList()
         if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
     } else {
-        @Suppress("DEPRECATION") info.signatures ?: return emptyList()
+        @Suppress("DEPRECATION")
+        val legacy = info.signatures
+        legacy ?: return emptyList()
     }
     return sigs.orEmpty().map { bytes -> MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()).toHex() }
 }
@@ -506,5 +517,8 @@ internal fun isReleaseSigned(info: PackageInfo): Boolean {
     return shas.isNotEmpty() && shas.all { it == RELEASE_CERT_SHA256 }
 }
 
-internal fun longVersionCode(info: PackageInfo): Long =
-    if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+internal fun longVersionCode(info: PackageInfo): Long {
+    if (Build.VERSION.SDK_INT >= 28) return info.longVersionCode
+    @Suppress("DEPRECATION")
+    return info.versionCode.toLong()
+}
