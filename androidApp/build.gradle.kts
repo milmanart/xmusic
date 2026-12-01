@@ -27,8 +27,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // Bumped per release; -Pxmusic.versionCode=2 -Pxmusic.versionName=0.1.1 overrides for test builds.
-        versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 1
-        versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.0"
+        versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 2
+        versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.1"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild {
             cmake {
