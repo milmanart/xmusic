@@ -224,6 +224,23 @@ class ConnectClient(
         }
     }
 
+    /**
+     * WebRTC signalling (§6.10): `{"t":t,"to":to,"sid":sid, ...extra}` on the broker, fire and forget. The payload is
+     * never logged — it carries the SDP and ICE candidates.
+     */
+    fun sendRtc(t: String, to: String, sid: String, extra: JsonObject = JsonObject(emptyMap())) {
+        scope.launch {
+            try {
+                if (!_ui.value.ready) return@launch
+                send(JsonObject(buildJsonObject { put("t", t); put("to", to); put("sid", sid) } + extra))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log("rtc $t failed: ${e.message ?: e::class.simpleName}")
+            }
+        }
+    }
+
     /** `state.put` with the current revision; retries once when the broker answers `stale_rev` (§6.4). */
     fun publish(patch: JsonObject, queue: RemoteQueue? = null) {
         if (!_ui.value.ready) return

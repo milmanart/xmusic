@@ -70,13 +70,20 @@ private class XCoreEngine : AudioEngine {
     }
 }
 
+/**
+ * Every call into the native track and [release] hold this object's monitor: the loader, the player and the offload
+ * client (M3) call from different threads, and a call racing [release] would use freed native memory. The calls are
+ * short (no I/O), so the monitor is never held for long.
+ */
 private class XCoreTrack(handle: Long) : AudioTrack {
     private val ptr = AtomicLong(handle)
     val handle: Long get() = ptr.get()
     override val id: Long = XCoreNative.trackId(handle)
     private val out = LongArray(11)
     private val range = LongArray(2)
+    private val cluster = LongArray(3)
 
+    @Synchronized
     override fun feed(offset: Long, data: ByteArray, off: Int, len: Int): Int {
         val p = ptr.get()
         return if (p == 0L) -1 else XCoreNative.trackFeed(p, offset, data, off, len)
@@ -89,6 +96,7 @@ private class XCoreTrack(handle: Long) : AudioTrack {
         return range[0] until range[1]
     }
 
+    @Synchronized
     override fun setFetchLimitMs(ms: Long) {
         val p = ptr.get()
         if (p != 0L) XCoreNative.trackSetFetchLimitMs(p, ms)
@@ -102,9 +110,43 @@ private class XCoreTrack(handle: Long) : AudioTrack {
             out[6], out[7], out[8], out[9], out[10])
     }
 
+    @Synchronized
     override fun release() {
         val p = ptr.getAndSet(0L)
         if (p != 0L) XCoreNative.trackRelease(p)
+    }
+
+    @Synchronized
+    override fun readBytes(offset: Long, dst: ByteArray, len: Int): Int {
+        val p = ptr.get()
+        if (p == 0L || len <= 0) return 0
+        return XCoreNative.trackReadBytes(p, offset, dst, minOf(len, dst.size))
+    }
+
+    @Synchronized
+    override fun clusterAt(sample: Long): ClusterInfo? {
+        val p = ptr.get()
+        if (p == 0L || !XCoreNative.trackClusterAt(p, sample, cluster)) return null
+        return ClusterInfo(cluster[0], cluster[1], cluster[2])
+    }
+
+    @Synchronized
+    override fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int): Boolean {
+        val p = ptr.get()
+        if (p == 0L || frames <= 0) return false
+        return XCoreNative.trackInstWrite(p, epoch, firstSample, pcm, frames) == 0
+    }
+
+    @Synchronized
+    override fun instReset(): Int {
+        val p = ptr.get()
+        return if (p == 0L) 0 else XCoreNative.trackInstReset(p)
+    }
+
+    @Synchronized
+    override fun instReadyUntil(from: Long): Long {
+        val p = ptr.get()
+        return if (p == 0L) from else XCoreNative.trackInstReadyUntil(p, from)
     }
 }
 

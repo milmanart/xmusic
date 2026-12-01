@@ -30,6 +30,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
@@ -42,6 +43,8 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.StreamInfo
+import win.milmanart.xmusic.offload.OffloadClient
+import win.milmanart.xmusic.offload.OffloadNow
 import win.milmanart.xmusic.xlog
 
 /** What the stream is doing right now; the player bar shows it in place of the artist line (as on the PC). */
@@ -64,6 +67,10 @@ data class PlayerUi(
     val premium: Boolean = false,
     /** Set while another device of the account plays: the queue and the position are the remote ones. */
     val remoteDevice: String? = null,
+    /** Vocal removal is on (a mode, as on the PC: it stays on across tracks). */
+    val vocalOff: Boolean = false,
+    /** The engine is playing the instrumental, not the original (its `vocalMix` reached the top). */
+    val vocalReady: Boolean = false,
 ) {
     val current: Song? get() = queue.getOrNull(index)
 }
@@ -106,8 +113,9 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         }
     }
 
-    private var cur: Slot? = null
-    private var nxt: Slot? = null
+    // Read from the offload client's own thread too (§7), so the slots are published, not copied.
+    @Volatile private var cur: Slot? = null
+    @Volatile private var nxt: Slot? = null
     private var preloading: Job? = null
     private var opening: Job? = null
     private var radioFor: String? = null
@@ -119,6 +127,11 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private var localSnapshot: PlayerUi? = null
     private var publishedQueueIds: List<String> = emptyList()
     private var lastPublishAt = 0L
+
+    // Vocal removal (phase M3): the mode lives here, the offload link lives in OffloadClient.
+    private var offload: OffloadClient? = null
+    private var vocalOff = false
+    private var vocalOnAt = 0L       // when the mode went on (for the «instrumental after N ms» log line)
 
     // measurements for the logcat checks
     private var openedAt = 0L
@@ -149,6 +162,63 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private fun isRemote(): Boolean = connect?.ui?.value?.remoteActive == true
 
     /**
+     * Wires the vocal-removal offload (phase M3): the client reads what is playing here and feeds the instrumental
+     * back into the current track (docs/ARCHITECTURE.md §5, §7).
+     */
+    fun attachOffload(o: OffloadClient) {
+        offload = o
+        o.now = { offloadNow() }
+        o.toast = { message -> _toasts.tryEmit(message) }
+        if (vocalOff) o.setEnabled(true)
+    }
+
+    /** What the offload client needs to know about the current track, or null while nothing is open. */
+    private fun offloadNow(): OffloadNow? {
+        val slot = cur ?: return null
+        val st = engine.status()
+        if (st.trackId != slot.track.id) return null
+        val info = slot.track.info()
+        if (!info.headerReady) return null
+        val pre = nxt?.takeIf { it.track.info().headerReady }
+        return OffloadNow(
+            track = slot.track,
+            trackId = slot.song.videoId,
+            itag = slot.stream.itag.toString(),
+            durationSamples = info.durationSamples,
+            cursor = st.cursor.coerceAtLeast(0),
+            playing = st.state == PlayState.PLAYING,
+            next = pre?.track,
+            nextTrackId = pre?.song?.videoId.orEmpty(),
+            nextItag = pre?.stream?.itag?.toString().orEmpty(),
+            nextDurationSamples = pre?.track?.info()?.durationSamples ?: 0,
+        )
+    }
+
+    /** The mic button: local mode flips the engine and the offload; a remote player gets a `set_vocal_off` (§5). */
+    fun toggleVocal() {
+        val c = connect
+        if (c != null && c.ui.value.remoteActive) {
+            c.sendCmd("set_vocal_off", buildJsonObject { put("on", !c.state.value.vocalOff) })
+            return
+        }
+        scope.launch { setVocalMode(!vocalOff) }
+    }
+
+    private fun setVocalMode(on: Boolean) {
+        if (on == vocalOff) {
+            if (on) offload?.setEnabled(true)
+            return
+        }
+        vocalOff = on
+        vocalOnAt = if (on) Platform.monoMs() else 0L
+        engine.setVocalOff(on)
+        offload?.setEnabled(on)
+        _ui.update { it.copy(vocalOff = on, vocalReady = on && engine.status().vocalMix >= 1000) }
+        xlog("vocal off: ${if (on) "on" else "off"}")
+        publishState()
+    }
+
+    /**
      * `state.put` (§6.4): makes this device the active one when nobody plays. The queue goes along whenever the list
      * changed since the last publish.
      */
@@ -163,7 +233,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             put("position_ms", positionMs ?: (st.cursor / 48).coerceAtLeast(0))
             put("is_playing", playingOverride ?: (st.state == PlayState.PLAYING))
             put("volume", 1.0)
-            put("vocal_off", false)
+            put("vocal_off", vocalOff)
             put("quality", qualityName())
         }
         val ids = u.queue.map { it.videoId }
@@ -346,6 +416,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         seekTarget = target * 48
         xlog("seek -> $target ms (in RAM before: ${slot.track.info().bytesResident} of ${slot.stream.contentLength} bytes)")
         engine.seek(target * 48)
+        offload?.onSeek()
         slot.loader.kick()
         _progress.update { it.copy(positionMs = target) }
         publishState(positionMs = target)
@@ -360,6 +431,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val u = _ui.value
         if (_progress.value.positionMs > 3000 || u.index <= 0) {
             engine.seek(0)
+            offload?.onSeek()
             cur?.loader?.kick()
             _progress.update { it.copy(positionMs = 0) }
             publishState(positionMs = 0)
@@ -433,6 +505,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (old !== slot) old?.close()
         _ui.update { it.copy(load = Load.Waiting, badge = slot.stream.label, premium = slot.stream.itag == 774) }
         if (slot.stream.durationMs > 0) _progress.update { it.copy(durationMs = slot.stream.durationMs) }
+        offload?.onTrackClosed()  // the offload client reopens a job for the new track on its next tick
     }
 
     private suspend fun open(song: Song, fetchLimitMs: Long): Slot {
@@ -556,6 +629,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 publishState()
                 true
             }
+            "set_vocal_off" -> {
+                setVocalMode(args.optBool("on") ?: false)
+                true
+            }
             else -> false
         }
     }
@@ -600,6 +677,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         dropNext()
         engine.setTrack(null, 0)
         old?.close()
+        offload?.onTrackClosed()
         _ui.update { it.copy(playing = false, wantPlay = false, load = Load.Idle) }
         buildJsonObject {
             put("position_ms", pos)
@@ -646,6 +724,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                         n.track.setFetchLimitMs(0)
                         n.loader.kick()
                         old?.close()
+                        offload?.onTrackChanged(n.track.id)
                         _ui.update { it.copy(index = it.index + 1, badge = n.stream.label, premium = n.stream.itag == 774) }
                         _progress.value = Progress(0, n.stream.durationMs, 0f)
                         publishState(positionMs = 0, playingOverride = true)
@@ -698,7 +777,18 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             (st.buffering || !info.headerReady) && _ui.value.wantPlay -> Load.Waiting
             else -> Load.Idle
         }
-        _ui.update { it.copy(playing = st.state == PlayState.PLAYING, load = load) }
+        val vocalReady = vocalOff && st.vocalMix >= 1000
+        if (vocalReady && vocalOnAt > 0) {
+            xlog("vocal off: instrumental after ${now - vocalOnAt} ms")
+            vocalOnAt = 0L
+        }
+        _ui.update {
+            it.copy(
+                playing = st.state == PlayState.PLAYING,
+                load = load,
+                vocalReady = vocalReady,
+            )
+        }
         // Checkpoint every 30 s while playing (§6.4); nothing is published while another device is active.
         if (connect != null && st.state == PlayState.PLAYING && _ui.value.wantPlay && now - lastPublishAt >= 30_000) {
             publishState()
@@ -726,6 +816,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             val snap = localSnapshot
             localSnapshot = null
             if (snap != null) _ui.update { it.copy(queue = snap.queue, index = snap.index, remoteDevice = null) }
+            _ui.update { it.copy(vocalOff = vocalOff) }
             if (cur == null) _progress.value = Progress(0, _ui.value.current?.durationMs ?: 0, 0f)
         }
     }
@@ -747,6 +838,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             remoteDevice = c.ui.value.remoteDeviceName,
             load = Load.Idle,
             badge = null,
+            vocalOff = st.vocalOff,
+            vocalReady = false,
         )
         if (next != _ui.value) _ui.value = next
         var pos = c.positionNowMs()

@@ -11,6 +11,7 @@ import win.milmanart.xmusic.connect.KeystoreSecretStore
 import win.milmanart.xmusic.connect.connectHttpClient
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.offload.OffloadClient
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.app.update.Updater
 
@@ -26,7 +27,12 @@ class SharedPrefs(c: Context) : Prefs {
 class XMusicApp : Application() {
     val prefs: Prefs by lazy { SharedPrefs(this) }
     val yt: InnerTube by lazy { InnerTube(Platform.httpClient(), prefs) }
-    val player: Player by lazy { Player(yt, Platform.httpClient(), createAudioEngine()) }
+
+    /** Vocal removal offloaded to the desktop host (M3): one per app, wired into the player. */
+    val offload: OffloadClient by lazy { OffloadClient { connect } }
+    val player: Player by lazy {
+        Player(yt, Platform.httpClient(), createAudioEngine()).also { it.attachOffload(offload) }
+    }
     val version: String by lazy { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }
 
     /** In-app updates (U1): the check loop, the install and the playback point across a replaced APK. */

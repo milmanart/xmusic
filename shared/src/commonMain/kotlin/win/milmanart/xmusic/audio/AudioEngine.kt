@@ -25,7 +25,30 @@ interface AudioTrack {
     fun setFetchLimitMs(ms: Long)
     fun info(): TrackInfo
     fun release()
+
+    // ---- phase M3: the vocal-removal offload (§7) ----
+
+    /** Bytes already in RAM from [offset]: exactly [len] of them, or 0 when the range is not all there yet. */
+    fun readBytes(offset: Long, dst: ByteArray, len: Int): Int
+
+    /** The fragment (WebM Cluster / MP4 moof) that contains [sample], or null while the header is not ready. */
+    fun clusterAt(sample: Long): ClusterInfo?
+
+    /** Instrumental PCM (s16le stereo) from the computer, starting at track sample [firstSample]. */
+    fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int): Boolean
+
+    /** Drops everything received so far and returns the new epoch (frames of older epochs are refused). */
+    fun instReset(): Int
+
+    /** The first sample at or after [from] that has no instrumental yet. */
+    fun instReadyUntil(from: Long): Long
 }
+
+/**
+ * One fragment of the source as the engine's index knows it: [offset] is its first byte, [firstSample] the first
+ * sample it decodes to and [endByte] the byte offset just past it (the next fragment or the end of the file).
+ */
+data class ClusterInfo(val offset: Long, val firstSample: Long, val endByte: Long)
 
 enum class PlayState { STOPPED, PAUSED, PLAYING, ENDED }
 

@@ -182,6 +182,7 @@ private fun SharedTransitionScope.CompactPlayerBar(
                 Text(statusLine(ui, song), style = t(13, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            VocalBtn(ui.vocalOff, size = 48.dp, iconSize = 26.dp) { player.toggleVocal() }
             PlayBtn(ui.wantPlay, size = 52.dp) { player.toggle() }
             IconBtn(XIcons.Next, "Дальше", size = 52.dp, iconSize = 30.dp,
                 enabled = ui.index + 1 < ui.queue.size) { player.next() }
@@ -255,6 +256,8 @@ private fun SharedTransitionScope.ExpandedPlayer(
                     Spacer(Modifier.width(8.dp))
                     QualityBadge(badge, ui.premium)
                 }
+                Spacer(Modifier.width(8.dp))
+                VocalBtn(ui.vocalOff, size = 52.dp, iconSize = 28.dp) { player.toggleVocal() }
             }
             Text(statusLine(ui, song), style = t(15, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
                 maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
@@ -283,7 +286,25 @@ private fun statusLine(ui: PlayerUi, song: Song?): String {
         is Load.Ad -> "Реклама YouTube · ${l.secondsLeft} с"
         is Load.Resolving -> "Получаю поток…"
         is Load.Waiting -> if (ui.wantPlay) "Загрузка…" else song.artistLine
-        else -> song.artistLine
+        // Vocal removal on but the instrumental is not ready yet (the desktop's wording).
+        else -> if (ui.vocalOff && !ui.vocalReady && ui.playing) "Готовлю минус…" else song.artistLine
+    }
+}
+
+/** The mic button: plain `Mic` off, `MicOff` in the primary colour on a primary-container circle when on. */
+@Composable
+private fun VocalBtn(on: Boolean, size: Dp, iconSize: Dp, onClick: () -> Unit) {
+    val x = LocalX.current
+    if (!on) {
+        IconBtn(XIcons.Mic, "Убрать вокал", size = size, iconSize = iconSize, onClick = onClick)
+    } else {
+        Box(
+            Modifier.size(size).clip(CircleShape).pressable(.88f, onClick = onClick)
+                .background(x.primary.copy(alpha = .14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            androidx.compose.material3.Icon(XIcons.MicOff, "Вернуть вокал", Modifier.size(iconSize), tint = x.primary)
+        }
     }
 }
 

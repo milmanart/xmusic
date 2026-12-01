@@ -14,6 +14,8 @@ kotlin {
         }
         minSdk = 26
         androidResources { enable = true }
+        // Unit tests of the offload protocol (XaFrame, window math) run on the host JVM: :shared:testAndroidHostTest.
+        withHostTestBuilder {}.configure {}
     }
     // iOS (phase M5) is built on macOS only; on Windows these targets are skipped.
     iosArm64()
@@ -39,9 +41,14 @@ kotlin {
             implementation(libs.kotlinx.coroutines.android)
             implementation(libs.ktor.client.okhttp)
             implementation(libs.androidx.activity.compose)
+            // M3: libwebrtc for the offload DataChannels (docs/ARCHITECTURE.md §7).
+            implementation(libs.webrtc.kmp)
         }
         iosMain.dependencies {
             implementation(libs.ktor.client.darwin)
+        }
+        commonTest.dependencies {
+            implementation(kotlin("test"))
         }
     }
 }
