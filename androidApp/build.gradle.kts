@@ -1,7 +1,18 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
 }
+
+// Release signing: a permanent key outside the repo (updates install only over the same signature).
+// Default ~/xMusic/signing/android-release.properties (storeFile, storePassword, keyAlias, keyPassword);
+// override with -Pxmusic.signing=<path>. Never commit or log its contents.
+val signingFile = file(
+    providers.gradleProperty("xmusic.signing").orNull
+        ?: "${System.getProperty("user.home")}/xMusic/signing/android-release.properties",
+)
+val signingProps = Properties().apply { if (signingFile.isFile) signingFile.inputStream().use { load(it) } }
 
 android {
     namespace = "win.milmanart.xmusic"
@@ -14,8 +25,9 @@ android {
         applicationId = "win.milmanart.xmusic"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // Bumped per release; -Pxmusic.versionCode=2 -Pxmusic.versionName=0.1.1 overrides for test builds.
+        versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 1
+        versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.0"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild {
             cmake {
@@ -31,10 +43,29 @@ android {
         }
     }
 
+    signingConfigs {
+        if (signingProps.containsKey("storeFile")) {
+            create("release") {
+                storeFile = file(signingProps.getProperty("storeFile"))
+                storePassword = signingProps.getProperty("storePassword")
+                keyAlias = signingProps.getProperty("keyAlias")
+                keyPassword = signingProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            signingConfig = signingConfigs.findByName("release")
+        }
+        // Local test build only, never published: release key (so it updates like the real app) but debuggable,
+        // so the dev PC's TLS-scanning antivirus root from dev-ca/ is trusted on the emulator.
+        create("qa") {
+            initWith(getByName("release"))
+            isDebuggable = true
+            matchingFallbacks += "release"
         }
     }
 
@@ -57,7 +88,22 @@ dependencies {
 // antivirus (Norton on the owner's PC also intercepts the emulator's traffic) put its public root in
 // androidApp/dev-ca/res/raw/dev_extra_ca.pem (git-ignored); dev-ca's config then also carries the cleartext rule.
 val debugNet = if (file("dev-ca/res/raw/dev_extra_ca.pem").exists()) "dev-ca" else "debug-net"
-android.sourceSets.getByName("debug") {
-    res.srcDir("$debugNet/res")
-    manifest.srcFile("$debugNet/AndroidManifest.xml")
+for (type in listOf("debug", "qa")) {
+    android.sourceSets.getByName(type) {
+        res.srcDir("$debugNet/res")
+        manifest.srcFile("$debugNet/AndroidManifest.xml")
+    }
 }
+
+// Release and qa builds need the permanent key; fail early with a clear message instead of an unsigned APK.
+val signingPath = signingFile.path
+val signingReady = signingProps.containsKey("storeFile")
+val checkReleaseSigning by tasks.registering {
+    doLast {
+        if (!signingReady) throw GradleException(
+            "Release signing is not set up: $signingPath is missing. Create it (storeFile, storePassword, keyAlias, " +
+                "keyPassword) or pass -Pxmusic.signing=<path>.",
+        )
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" || it.name == "preQaBuild" }.configureEach { dependsOn(checkReleaseSigning) }
