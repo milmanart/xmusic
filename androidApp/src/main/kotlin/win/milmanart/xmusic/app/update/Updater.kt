@@ -1,0 +1,510 @@
+package win.milmanart.xmusic.app.update
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutConfig
+import io.ktor.client.plugins.timeout
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.readRawBytes
+import io.ktor.http.HttpHeaders
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.app.PlaybackService
+import win.milmanart.xmusic.app.XMusicApp
+import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.player.ResumePoint
+import win.milmanart.xmusic.update.State as UpdateState
+import win.milmanart.xmusic.update.UpdateControl
+import win.milmanart.xmusic.update.UpdateUi
+import win.milmanart.xmusic.xlog
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+
+/** The APK feed of the Android app. Nothing there is trusted before [parseVerified]. */
+private const val FEED = "https://xmusic.milmanart.win/updates/android/"
+/** The pinned Ed25519 key of the feed (hex, 32 bytes). */
+private const val PUBLIC_KEY_HEX = "937a2a4a0086e3065dd197e9a7e91f88c8e116217147328d9abaf5c6306263dd"
+/** SHA-256 of the release signing certificate: only an APK signed with it may update itself. */
+private const val RELEASE_CERT_SHA256 = "803ed5af8d5442ace1084252e6a8725198a3a3cd6afada559786ddafa1971ff8"
+
+private const val START_DELAY_MS = 5_000L
+private const val CHECK_EVERY_MS = 4 * 60 * 60 * 1000L
+private const val FOREGROUND_GAP_MS = 10 * 60 * 1000L
+private const val MANIFEST_TIMEOUT_MS = 15_000L
+private const val APK_SOCKET_TIMEOUT_MS = 30_000L
+private const val MAX_MANIFEST_BYTES = 64 * 1024
+private const val DIR = "updates"
+
+private const val ERR_DOWNLOAD = "Не удалось скачать обновление"
+private const val ERR_DAMAGED = "Файл обновления повреждён"
+private const val ERR_FOREIGN = "Обновление не подходит для этого устройства"
+private const val ERR_INSTALL = "Не удалось установить обновление"
+
+internal const val ACTION_INSTALL_STATUS = "win.milmanart.xmusic.app.update.INSTALL_STATUS"
+
+/** A failure whose message is short, Russian and safe to show in the card. */
+private class UpdateError(message: String) : Exception(message)
+
+/**
+ * In-app updates (U1), the Android side: the check loop, the download and its checks, the install session and the
+ * playback point that survives the APK being replaced. One instance lives in [XMusicApp]; the UI only reads [ui].
+ *
+ * Nothing is offered unless the running APK is signed with the release key, so a debug build never talks to the feed.
+ */
+class Updater(context: Context) : UpdateControl {
+    private val app: Context = context.applicationContext
+    private val pm: PackageManager = app.packageManager
+    private val pkg: String = app.packageName
+    private val versionName: String = runCatching { pm.getPackageInfo(pkg, 0).versionName }.getOrNull().orEmpty()
+    private val userAgent = "xMusic/$versionName (android)"
+
+    private val _ui = MutableStateFlow(UpdateUi())
+    override val ui: StateFlow<UpdateUi> = _ui.asStateFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Dedicated client for the feed: no cache, nothing on disk. The engine is the one on the classpath (the OkHttp
+    // engine that :shared already ships for Android); the timeouts are per rule 5 and the APK download relaxes the
+    // request timeout for itself.
+    private val http = HttpClient {
+        install(HttpTimeout) {
+            connectTimeoutMillis = MANIFEST_TIMEOUT_MS
+            requestTimeoutMillis = MANIFEST_TIMEOUT_MS
+            socketTimeoutMillis = MANIFEST_TIMEOUT_MS
+        }
+        expectSuccess = false
+    }
+
+    /** Rule 4: only our release-signed APK updates itself (a debug build is signed with the debug key). */
+    val releaseSigned: Boolean = runCatching { isReleaseSigned(pm.getPackageInfo(pkg, signatureFlags)) }
+        .getOrDefault(false)
+
+    // Read from the main thread (onResume, the button, the installer receiver) and written on Dispatchers.IO.
+    @Volatile private var manifest: UpdateManifest? = null
+    @Volatile private var verified: File? = null  // downloaded and checked, waiting for the install session
+    @Volatile private var busy = false            // downloading or installing: no new checks meanwhile
+    private var started = false
+    @Volatile private var lastCheckAt = 0L
+
+    /** Called once from [XMusicApp.onCreate]. */
+    fun start() {
+        if (started) return
+        started = true
+        if (!releaseSigned) {
+            xlog("update: disabled (not release-signed)")
+            return
+        }
+        cleanCache()
+        // The app-start check is the delayed one below; the first onResume must not pull it forward.
+        lastCheckAt = Platform.nowMs()
+        scope.launch {
+            delay(START_DELAY_MS)
+            while (isActive) {
+                check()
+                delay(CHECK_EVERY_MS)
+            }
+        }
+    }
+
+    /** MainActivity.onResume: finish a pending install once the user allowed it, and re-check after 10 minutes. */
+    fun onForeground() {
+        if (!releaseSigned) return
+        val m = manifest
+        val apk = verified
+        if (!busy && m != null && apk != null && apk.isFile) {
+            if (canInstall()) {
+                busy = true
+                _ui.update { it.copy(state = UpdateState.INSTALLING, progress = 0f, error = null) }
+                scope.launch {
+                    try {
+                        commit(apk, m)
+                    } catch (e: CancellationException) {
+                        busy = false
+                        throw e
+                    } catch (e: Exception) {
+                        busy = false
+                        fail(m, e)
+                    }
+                }
+            } else {
+                _ui.update { it.copy(state = UpdateState.AVAILABLE, progress = 0f) }
+            }
+        }
+        if (Platform.nowMs() - lastCheckAt >= FOREGROUND_GAP_MS) scope.launch { check() }
+    }
+
+    /** The user tapped the button: fetch, verify, then install. Only this tap starts an install. */
+    override fun install() {
+        val m = manifest ?: return
+        if (busy) return
+        val state = _ui.value.state
+        if (state != UpdateState.AVAILABLE && state != UpdateState.ERROR) return
+        busy = true
+        _ui.update { it.copy(state = UpdateState.DOWNLOADING, progress = 0f, error = null) }
+        scope.launch {
+            try {
+                val apk = prepared(m)
+                verified = apk
+                if (!canInstall()) {
+                    _ui.update { it.copy(state = UpdateState.AVAILABLE, progress = 0f) }
+                    busy = false
+                    openUnknownSources()
+                    return@launch
+                }
+                commit(apk, m)  // from here on the process is replaced; busy stays true
+            } catch (e: CancellationException) {
+                busy = false
+                throw e
+            } catch (e: Exception) {
+                busy = false
+                fail(m, e)
+            }
+        }
+    }
+
+    // ---- checking ----
+
+    private suspend fun check() {
+        if (busy) return
+        lastCheckAt = Platform.nowMs()
+        try {
+            val m = fetch()
+            if (busy) return
+            val installed = longVersionCode(pm.getPackageInfo(pkg, 0))
+            val next = m?.takeIf { offer(it, installed, Build.VERSION.SDK_INT) }
+            manifest = next
+            _ui.value = if (next == null) UpdateUi() else UpdateUi(UpdateState.AVAILABLE, next.version, next.notes)
+            if (next != null) xlog("update: ${next.version} available (${installed} -> ${next.versionCode})")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Silently: the feed being down must never bother anyone. A stale offer stays, an error clears.
+            xlog("update: check failed (${e.javaClass.simpleName})")
+            if (_ui.value.state == UpdateState.ERROR) _ui.value = UpdateUi()
+        }
+    }
+
+    private suspend fun fetch(): UpdateManifest? {
+        val raw = getBytes(FEED + "latest.json")
+        val sig = String(getBytes(FEED + "latest.json.sig"), Charsets.UTF_8)
+        if (raw.size > MAX_MANIFEST_BYTES) return null
+        return parseVerified(raw, sig, PUBLIC_KEY_HEX)
+    }
+
+    private suspend fun getBytes(url: String): ByteArray {
+        val response = http.get(url) {
+            header(HttpHeaders.UserAgent, userAgent)
+            timeout {
+                connectTimeoutMillis = MANIFEST_TIMEOUT_MS
+                requestTimeoutMillis = MANIFEST_TIMEOUT_MS
+                socketTimeoutMillis = MANIFEST_TIMEOUT_MS
+            }
+        }
+        if (response.status.value !in 200..299) throw UpdateError(ERR_DOWNLOAD)
+        return response.readRawBytes()
+    }
+
+    // ---- download and checks ----
+
+    /** The verified APK: one downloaded a moment ago, or a fresh one. */
+    private suspend fun prepared(m: UpdateManifest): File {
+        verified?.let { if (it.isFile && checkFile(it, m.size, m.sha256)) return it }
+        return download(m)
+    }
+
+    /** Rule 7: into `cacheDir/updates/<file>.part`, then size, SHA-256 and the archive's own signature. */
+    private suspend fun download(m: UpdateManifest): File {
+        val dir = File(app.cacheDir, DIR).apply { mkdirs() }
+        val part = File(dir, m.file + ".part")
+        val response = http.get(FEED + m.file) {
+            header(HttpHeaders.UserAgent, userAgent)
+            timeout {
+                connectTimeoutMillis = MANIFEST_TIMEOUT_MS
+                requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS  // a large APK may take as long as it takes
+                socketTimeoutMillis = APK_SOCKET_TIMEOUT_MS
+            }
+        }
+        if (response.status.value !in 200..299) throw UpdateError(ERR_DOWNLOAD)
+        val body = response.bodyAsChannel()
+        try {
+            FileOutputStream(part).use { out ->
+                val buf = ByteArray(64 * 1024)
+                var got = 0L
+                var pct = -1
+                while (true) {
+                    val n = body.readAvailable(buf, 0, buf.size)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    got += n
+                    if (got > m.size) throw UpdateError(ERR_DAMAGED)
+                    val p = (got * 100 / m.size).toInt()
+                    if (p != pct) {
+                        pct = p
+                        _ui.update { it.copy(progress = p / 100f) }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            part.delete()
+            throw e
+        } finally {
+            runCatching { body.cancel(null) }
+        }
+        if (!checkFile(part, m.size, m.sha256)) {
+            part.delete()
+            throw UpdateError(ERR_DAMAGED)
+        }
+        val apk = File(dir, m.file)
+        apk.delete()
+        if (!part.renameTo(apk)) {
+            part.delete()
+            throw UpdateError(ERR_DAMAGED)
+        }
+        if (!archiveMatches(apk, m)) {
+            apk.delete()
+            throw UpdateError(ERR_FOREIGN)
+        }
+        xlog("update: ${m.version} downloaded and verified (${m.size} bytes)")
+        return apk
+    }
+
+    /** Same package, same version code and the release certificate inside the file itself. */
+    private fun archiveMatches(apk: File, m: UpdateManifest): Boolean {
+        val info = runCatching { pm.getPackageArchiveInfo(apk.absolutePath, signatureFlags) }.getOrNull() ?: return false
+        return info.packageName == pkg && longVersionCode(info) == m.versionCode && isReleaseSigned(info)
+    }
+
+    // ---- install ----
+
+    private fun commit(apk: File, m: UpdateManifest) {
+        _ui.update { it.copy(state = UpdateState.INSTALLING, progress = 0f, error = null) }
+        saveResume()
+        val installer = pm.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(pkg)
+            // The system still asks when it has to (rule 8).
+            if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        }
+        val id = installer.createSession(params)
+        try {
+            installer.openSession(id).use { session ->
+                apk.inputStream().use { input ->
+                    session.openWrite("base.apk", 0, apk.length()).use { out ->
+                        input.copyTo(out)
+                        session.fsync(out)
+                    }
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                val callback = PendingIntent.getBroadcast(
+                    app, id,
+                    Intent(app, InstallReceiver::class.java).setAction(ACTION_INSTALL_STATUS),
+                    flags,
+                )
+                session.commit(callback.intentSender)
+            }
+        } catch (e: Exception) {
+            runCatching { installer.abandonSession(id) }
+            throw e
+        }
+        verified = null
+        xlog("update: ${m.version} handed to PackageInstaller")
+    }
+
+    private fun canInstall(): Boolean = pm.canRequestPackageInstalls()
+
+    private fun openUnknownSources() {
+        runCatching {
+            app.startActivity(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$pkg"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.onFailure { xlog("update: unknown-sources screen unavailable (${it.javaClass.simpleName})") }
+    }
+
+    private fun fail(m: UpdateManifest, e: Exception) {
+        val message = (e as? UpdateError)?.message ?: ERR_INSTALL
+        _ui.value = UpdateUi(UpdateState.ERROR, m.version, m.notes, 0f, message)
+        xlog("update: install failed (${e.javaClass.simpleName})")
+    }
+
+    /** Installer callbacks (see [InstallReceiver]). */
+    internal fun onInstallFailed() {
+        busy = false
+        val m = manifest
+        _ui.value = UpdateUi(UpdateState.ERROR, m?.version.orEmpty(), m?.notes.orEmpty(), 0f, ERR_INSTALL)
+    }
+
+    internal fun onInstallSucceeded() {
+        busy = true
+        verified = null
+    }
+
+    // ---- playback point (rule 9) and leftovers (rule 10) ----
+
+    /** Saved right before the session is committed; the new process restores it. */
+    private fun saveResume() {
+        val x = app as? XMusicApp ?: return
+        runCatching {
+            val point = x.player.resumePoint()
+            if (point != null) {
+                Resume.save(x.prefs, point)
+                xlog("update: resume point saved (${point.queue.size} tracks, ${point.positionMs} ms)")
+            }
+        }.onFailure { xlog("update: resume point not saved (${it.javaClass.simpleName})") }
+    }
+
+    private fun cleanCache() {
+        val dir = File(app.cacheDir, DIR)
+        if (!dir.isDirectory) return
+        var removed = 0
+        for (f in dir.listFiles().orEmpty()) if (f.delete()) removed++
+        if (removed > 0) xlog("update: cache cleaned ($removed files)")
+    }
+}
+
+/** PackageInstaller status and the system's confirmation dialog. Not exported; only our PendingIntent reaches it. */
+class InstallReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != ACTION_INSTALL_STATUS) return
+        val updater = (context.applicationContext as? XMusicApp)?.updates ?: return
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirm = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirm == null) {
+                    updater.onInstallFailed()
+                } else {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(confirm) }.onFailure { updater.onInstallFailed() }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> updater.onInstallSucceeded()
+            else -> updater.onInstallFailed()
+        }
+        xlog("update: installer status $status")
+    }
+}
+
+/** The APK was replaced: the queue, the track and the position come back (rule 9). */
+class PackageReplacedReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        val app = context.applicationContext as? XMusicApp ?: return
+        Resume.restore(app, afterUpdate = true)
+    }
+}
+
+/**
+ * The playback point written before the updater commits an install, in `Prefs` under `resume.*`: the queue as JSON,
+ * the index, the position, whether it was playing and when it was saved. Written once, read once, then cleared.
+ */
+internal object Resume {
+    private const val K_QUEUE = "resume.queue"
+    private const val K_INDEX = "resume.index"
+    private const val K_POSITION = "resume.position"
+    private const val K_PLAYING = "resume.playing"
+    private const val K_AT = "resume.at"
+
+    private const val MAX_AGE_MS = 24 * 60 * 60 * 1000L
+    private const val FRESH_MS = 30 * 60 * 1000L
+
+    private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
+
+    fun save(prefs: Prefs, point: ResumePoint) {
+        if (point.queue.isEmpty()) return
+        prefs.put(K_QUEUE, json.encodeToString(ListSerializer(Song.serializer()), point.queue))
+        prefs.put(K_INDEX, point.index.toString())
+        prefs.put(K_POSITION, point.positionMs.toString())
+        prefs.put(K_PLAYING, if (point.playing) "1" else "0")
+        prefs.put(K_AT, Platform.nowMs().toString())
+    }
+
+    /** Reads the save and clears the keys; null when there is nothing (or nothing usable) to restore. */
+    fun take(prefs: Prefs): Pair<ResumePoint, Long>? {
+        val raw = prefs.get(K_QUEUE) ?: return null
+        val index = prefs.get(K_INDEX)?.toIntOrNull()
+        val position = prefs.get(K_POSITION)?.toLongOrNull()
+        val playing = prefs.get(K_PLAYING) == "1"
+        val at = prefs.get(K_AT)?.toLongOrNull()
+        for (key in listOf(K_QUEUE, K_INDEX, K_POSITION, K_PLAYING, K_AT)) prefs.put(key, null)
+        if (index == null || position == null || at == null) return null
+        val queue = runCatching { json.decodeFromString(ListSerializer(Song.serializer()), raw) }.getOrNull()
+        if (queue.isNullOrEmpty()) return null
+        return ResumePoint(queue, index, position, playing) to at
+    }
+
+    /**
+     * [afterUpdate] is the MY_PACKAGE_REPLACED receiver: the save is fresh and playback starts again (or stays paused
+     * if the system refuses the foreground service). On a plain app start a save older than 30 minutes comes back
+     * paused. A save older than 24 hours is dropped.
+     */
+    fun restore(app: XMusicApp, afterUpdate: Boolean) {
+        val (point, at) = take(app.prefs) ?: return
+        if (Platform.nowMs() - at > MAX_AGE_MS) return
+        val playing = point.playing && (afterUpdate || Platform.nowMs() - at < FRESH_MS)
+        app.player.restore(point.copy(playing = playing))
+        if (!playing || !afterUpdate) return  // on a plain start the page's own collector starts the service
+        try {
+            PlaybackService.start(app)
+        } catch (e: Exception) {
+            xlog("update: resumed without the foreground service (${e.javaClass.simpleName})")
+            app.player.pause()
+        }
+    }
+}
+
+// ---- signatures ----
+
+internal val signatureFlags: Int
+    get() = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+
+/** SHA-256 (lowercase hex) of every signer of [info]; empty when the platform hands us nothing. */
+internal fun signerSha256(info: PackageInfo): List<String> {
+    val sigs = if (Build.VERSION.SDK_INT >= 28) {
+        val signing = info.signingInfo ?: return emptyList()
+        if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
+    } else {
+        @Suppress("DEPRECATION") info.signatures ?: return emptyList()
+    }
+    return sigs.orEmpty().map { bytes -> MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()).toHex() }
+}
+
+/** Rule 4 / rule 7: every signer is the release key. */
+internal fun isReleaseSigned(info: PackageInfo): Boolean {
+    val shas = signerSha256(info)
+    return shas.isNotEmpty() && shas.all { it == RELEASE_CERT_SHA256 }
+}
+
+internal fun longVersionCode(info: PackageInfo): Long =
+    if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()

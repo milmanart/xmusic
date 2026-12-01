@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -68,6 +69,15 @@ data class PlayerUi(
 }
 
 data class Progress(val positionMs: Long = 0, val durationMs: Long = 0, val loaded: Float = 0f)
+
+/** The playback point carried across an in-app update (U1): queue, index, position and whether it was playing. */
+@Serializable
+data class ResumePoint(
+    val queue: List<Song>,
+    val index: Int,
+    val positionMs: Long,
+    val playing: Boolean,
+)
 
 /**
  * Queue, transport and preloading. All state changes run on one serial dispatcher, so the class needs no locks.
@@ -298,6 +308,26 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             return
         }
         scope.launch { jumpNow(index) }
+    }
+
+    // ---- in-app update (U1): the point to come back to after the APK is replaced ----
+
+    /** The current queue and the engine's cursor, or null while nothing is queued. */
+    fun resumePoint(): ResumePoint? {
+        val u = _ui.value
+        if (u.queue.isEmpty()) return null
+        val posMs = (engine.status().cursor / 48).coerceAtLeast(0)
+        return ResumePoint(u.queue, u.index.coerceIn(0, u.queue.lastIndex), posMs, u.wantPlay)
+    }
+
+    /** Puts the saved queue back and starts it at the saved index and position ([ResumePoint.playing] decides autoplay). */
+    fun restore(p: ResumePoint) {
+        if (p.queue.isEmpty()) return
+        val index = p.index.coerceIn(0, p.queue.lastIndex)
+        scope.launch {
+            radioFor = null
+            setQueue(p.queue, index, p.positionMs.coerceAtLeast(0), p.playing)
+        }
     }
 
     // ---- internals (serial dispatcher) ----

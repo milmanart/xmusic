@@ -63,6 +63,7 @@ import win.milmanart.xmusic.innertube.Shelf
 import win.milmanart.xmusic.innertube.Tile
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.player.PlayerUi
+import win.milmanart.xmusic.update.UpdateUi
 
 enum class Page { HOME, SEARCH, LIBRARY, QUEUE, SETTINGS, COLLECTION }
 
@@ -127,7 +128,8 @@ private fun LazyListScope.tileRow(key: String, tiles: List<Tile>, open: (Tile) -
 // ---- Главная ----
 
 @Composable
-fun HomePage(cache: PageCache, yt: InnerTube, open: (Tile) -> Unit) {
+fun HomePage(cache: PageCache, yt: InnerTube, open: (Tile) -> Unit,
+             update: UpdateUi = UpdateUi(), onInstall: () -> Unit = {}) {
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         if (cache.home == null) {
@@ -140,6 +142,7 @@ fun HomePage(cache: PageCache, yt: InnerTube, open: (Tile) -> Unit) {
     }
     Stage("home") {
         item { PageTitle(greeting(Platform.localHour())) }
+        item("update") { UpdateBanner(update, onInstall) }
         val home = cache.home
         when {
             error != null -> item { ErrorCard(error!!) }
@@ -288,10 +291,12 @@ private val QUALITY_INFO = mapOf(
 )
 
 @Composable
-fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQuality: (Quality) -> Unit, version: String) {
+fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQuality: (Quality) -> Unit,
+                 version: String, update: UpdateUi = UpdateUi(), onInstall: () -> Unit = {}) {
     val x = LocalX.current
     Stage("settings") {
         item { PageTitle("Настройки") }
+        item("update") { UpdateBanner(update, onInstall) }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Card("Качество звука") {

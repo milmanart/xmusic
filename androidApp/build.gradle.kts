@@ -3,6 +3,7 @@ import java.util.Properties
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
+    alias(libs.plugins.kotlin.serialization)
 }
 
 // Release signing: a permanent key outside the repo (updates install only over the same signature).
@@ -81,6 +82,10 @@ dependencies {
     implementation(libs.androidx.media)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.ktor.client.core)
+    // U1: the feed manifest is parsed with kotlinx.serialization (the plugin is above).
+    implementation(libs.kotlinx.serialization.json)
+    testImplementation(kotlin("test-junit"))
+    testImplementation("junit:junit:4.13.2")
 }
 
 // Debug builds only (release never sees these directories): cleartext ws:// to the local Connect broker
@@ -99,11 +104,10 @@ for (type in listOf("debug", "qa")) {
 val signingPath = signingFile.path
 val signingReady = signingProps.containsKey("storeFile")
 val checkReleaseSigning by tasks.registering {
-    doLast {
-        if (!signingReady) throw GradleException(
-            "Release signing is not set up: $signingPath is missing. Create it (storeFile, storePassword, keyAlias, " +
-                "keyPassword) or pass -Pxmusic.signing=<path>.",
-        )
-    }
+    // Plain values only: the configuration cache cannot keep references to the build script.
+    val ready = signingReady
+    val message = "Release signing is not set up: $signingPath is missing. Create it (storeFile, storePassword, " +
+        "keyAlias, keyPassword) or pass -Pxmusic.signing=<path>."
+    doLast { if (!ready) throw GradleException(message) }
 }
 tasks.matching { it.name == "preReleaseBuild" || it.name == "preQaBuild" }.configureEach { dependsOn(checkReleaseSigning) }

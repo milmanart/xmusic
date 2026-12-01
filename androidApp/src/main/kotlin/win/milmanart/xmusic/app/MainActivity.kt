@@ -14,6 +14,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import win.milmanart.xmusic.app.update.Resume
 import win.milmanart.xmusic.ui.App
 import win.milmanart.xmusic.xlog
 
@@ -31,6 +32,8 @@ class MainActivity : ComponentActivity() {
         }
         // Idempotent: creates the link, attaches the player and starts the connection on first use.
         app.connect.start()
+        // U1: if the MY_PACKAGE_REPLACED receiver did not run, the queue saved before the update comes back here.
+        Resume.restore(app, afterUpdate = false)
         // Debug builds only, until the Connect settings card exists: `--es connect_pair <code>` links this device.
         // The code is never logged; only the outcome is.
         if (isDebuggable()) {
@@ -41,7 +44,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        setContent { App(app.yt, app.player, app.prefs, app.version) }
+        setContent { App(app.yt, app.player, app.prefs, app.version, app.updates) }
 
         // The media notification (and background playback) starts with the first play.
         lifecycleScope.launch {
@@ -52,6 +55,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // U1: finish an install the user allowed in the system settings; re-check after 10 minutes away.
+        (application as XMusicApp).updates.onForeground()
     }
 
     private fun isDebuggable(): Boolean =

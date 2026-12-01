@@ -56,12 +56,15 @@ import coil3.network.ktor3.KtorNetworkFetcherFactory
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Tile
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.update.UpdateControl
+import win.milmanart.xmusic.update.UpdateUi
 
 /** Back navigation from the platform (Android back gesture). */
 @Composable
@@ -108,7 +111,7 @@ private data class Route(val page: Page, val tile: Tile? = null, val from: Page 
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String) {
+fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String, updates: UpdateControl? = null) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
             .components { add(KtorNetworkFetcherFactory(httpClient = { Platform.httpClient() })) }
@@ -123,6 +126,8 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String) {
     XTheme(theme) {
         val x = LocalX.current
         val ui by player.ui.collectAsStateWithLifecycle()
+        // U1: the update card is idle everywhere except on Android, where the Updater feeds it.
+        val update by remember(updates) { updates?.ui ?: MutableStateFlow(UpdateUi()) }.collectAsStateWithLifecycle()
         PlatformSystemBars(dark = x.dark)
         val cache = remember { PageCache() }
         var route by remember { mutableStateOf(Route(Page.HOME)) }
@@ -182,15 +187,15 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String) {
                             },
                         ) { r ->
                             when (r.page) {
-                                Page.HOME -> HomePage(cache, yt, ::open)
+                                Page.HOME -> HomePage(cache, yt, ::open, update) { updates?.install() }
                                 Page.SEARCH -> SearchPage(cache, yt, player, ui, ::open)
                                 Page.LIBRARY -> LibraryPage()
                                 Page.QUEUE -> QueuePage(ui, player)
                                 Page.SETTINGS -> SettingsPage(
                                     theme, { theme = it; prefs.put("ui.theme", it) },
                                     quality, { quality = it; prefs.put("audio.quality", it.name) },
-                                    version,
-                                )
+                                    version, update,
+                                ) { updates?.install() }
                                 Page.COLLECTION -> CollectionPage(r.tile!!, yt, player, ui)
                             }
                         }

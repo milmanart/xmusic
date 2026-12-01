@@ -12,6 +12,7 @@ import win.milmanart.xmusic.connect.connectHttpClient
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.app.update.Updater
 
 /** Service data only (theme, quality, YouTube visitorData); audio never goes here. */
 class SharedPrefs(c: Context) : Prefs {
@@ -27,6 +28,15 @@ class XMusicApp : Application() {
     val yt: InnerTube by lazy { InnerTube(Platform.httpClient(), prefs) }
     val player: Player by lazy { Player(yt, Platform.httpClient(), createAudioEngine()) }
     val version: String by lazy { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }
+
+    /** In-app updates (U1): the check loop, the install and the playback point across a replaced APK. */
+    val updates: Updater by lazy { Updater(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        // Debug builds are not release-signed: the updater logs one line and stays idle.
+        updates.start()
+    }
 
     /** The Connect link (docs/ARCHITECTURE.md §6): one per app, created and started with the first access. */
     val connect: ConnectClient by lazy {
