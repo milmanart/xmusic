@@ -75,6 +75,7 @@ import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
 import kotlinx.coroutines.launch
+import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.Player
@@ -98,6 +99,9 @@ fun SharedTransitionScope.PlayerOverlay(
     haze: HazeState,
     onExpand: () -> Unit,
     onCollapse: () -> Unit,
+    connectUi: ConnectUi = ConnectUi(),
+    onOpenDevices: (() -> Unit)? = null,
+    onSwitchHere: (() -> Unit)? = null,
 ) {
     val song = ui.current
     val container = rememberSharedContentState("player")
@@ -109,7 +113,8 @@ fun SharedTransitionScope.PlayerOverlay(
         label = "player",
     ) { open ->
         if (open) {
-            ExpandedPlayer(ui, player, haze, container, cover, this@AnimatedContent, onCollapse)
+            ExpandedPlayer(ui, player, haze, container, cover, this@AnimatedContent, onCollapse,
+                connectUi, onOpenDevices, onSwitchHere)
         } else {
             Box(Modifier.fillMaxSize()) {
                 AnimatedVisibility(
@@ -122,10 +127,23 @@ fun SharedTransitionScope.PlayerOverlay(
                     // Stretched in (scaleY .6 → 1 with a low damping) and squeezed out.
                     val stretch by animateFloatAsState(if (song != null) 1f else .6f,
                         spring(dampingRatio = .6f, stiffness = 420f))
-                    CompactPlayerBar(ui, player, container, cover, this@AnimatedContent, onExpand,
+                    Column(
                         Modifier.fillMaxWidth()
                             .graphicsLayer { scaleY = stretch }
-                            .onSizeChanged { if (it.height > chrome.playerHeightPx) chrome.playerHeightPx = it.height })
+                            .onSizeChanged { if (it.height > chrome.playerHeightPx) chrome.playerHeightPx = it.height },
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (ui.remoteDevice != null && onOpenDevices != null) {
+                            RemoteBanner(
+                                deviceName = ui.remoteDevice,
+                                canSwitchHere = onSwitchHere != null && connectUi.ready,
+                                onSwitchHere = { onSwitchHere?.invoke() },
+                                onOpenDevices = onOpenDevices,
+                            )
+                        }
+                        CompactPlayerBar(ui, player, container, cover, this@AnimatedContent, onExpand,
+                            Modifier.fillMaxWidth())
+                    }
                 }
             }
         }
@@ -208,6 +226,9 @@ private fun SharedTransitionScope.ExpandedPlayer(
     cover: SharedTransitionScope.SharedContentState,
     avs: AnimatedVisibilityScope,
     onCollapse: () -> Unit,
+    connectUi: ConnectUi = ConnectUi(),
+    onOpenDevices: (() -> Unit)? = null,
+    onSwitchHere: (() -> Unit)? = null,
 ) {
     val x = LocalX.current
     val song = ui.current
@@ -237,7 +258,23 @@ private fun SharedTransitionScope.ExpandedPlayer(
             )
         }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            IconBtn(XIcons.Down, "Свернуть", size = 48.dp, iconSize = 28.dp) { onCollapse() }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconBtn(XIcons.Down, "Свернуть", size = 48.dp, iconSize = 28.dp) { onCollapse() }
+                Spacer(Modifier.weight(1f))
+                if (onOpenDevices != null) {
+                    IconBtn(XIcons.Devices, "Устройства", size = 48.dp, iconSize = 26.dp,
+                        on = connectUi.ready || ui.remoteDevice != null) { onOpenDevices() }
+                }
+            }
+            if (ui.remoteDevice != null && onOpenDevices != null) {
+                RemoteBanner(
+                    deviceName = ui.remoteDevice,
+                    canSwitchHere = onSwitchHere != null && connectUi.ready,
+                    onSwitchHere = { onSwitchHere?.invoke() },
+                    onOpenDevices = onOpenDevices,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
+                )
+            }
             Box(
                 Modifier.padding(top = 4.dp, bottom = 18.dp).fillMaxWidth()
                     .sharedElement(cover, avs, boundsTransform = MorphBounds)

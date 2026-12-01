@@ -44,7 +44,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        setContent { App(app.yt, app.player, app.prefs, app.version, app.updates) }
+        setContent { App(app.yt, app.player, app.prefs, app.version, app.updates, app.connect, { signInWithGoogle(this@MainActivity) }) }
 
         // The media notification (and background playback) starts with the first play.
         lifecycleScope.launch {

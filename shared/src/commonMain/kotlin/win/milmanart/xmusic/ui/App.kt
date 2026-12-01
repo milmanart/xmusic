@@ -58,6 +58,8 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
@@ -111,7 +113,15 @@ private data class Route(val page: Page, val tile: Tile? = null, val from: Page 
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String, updates: UpdateControl? = null) {
+fun App(
+    yt: InnerTube,
+    player: Player,
+    prefs: Prefs,
+    version: String,
+    updates: UpdateControl? = null,
+    connect: ConnectClient? = null,
+    onGoogleSignIn: (suspend () -> Result<String>)? = null,
+) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
             .components { add(KtorNetworkFetcherFactory(httpClient = { Platform.httpClient() })) }
@@ -126,17 +136,20 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String, updates: U
     XTheme(theme) {
         val x = LocalX.current
         val ui by player.ui.collectAsStateWithLifecycle()
+        val connectUi by remember(connect) { connect?.ui ?: MutableStateFlow(ConnectUi()) }.collectAsStateWithLifecycle()
         // U1: the update card is idle everywhere except on Android, where the Updater feeds it.
         val update by remember(updates) { updates?.ui ?: MutableStateFlow(UpdateUi()) }.collectAsStateWithLifecycle()
         PlatformSystemBars(dark = x.dark)
         val cache = remember { PageCache() }
         var route by remember { mutableStateOf(Route(Page.HOME)) }
+        var showDevices by remember { mutableStateOf(false) }
         val rail = if (route.page == Page.COLLECTION) route.from else route.page
         fun open(tile: Tile) {
             if (tile.kind == Tile.Kind.SONG) tile.song?.let { player.playSong(it) }
             else if (tile.kind != Tile.Kind.ARTIST) route = Route(Page.COLLECTION, tile, rail)
         }
-        PlatformBackHandler(enabled = route.page == Page.COLLECTION) { route = Route(route.from) }
+        PlatformBackHandler(enabled = showDevices) { showDevices = false }
+        PlatformBackHandler(enabled = !showDevices && route.page == Page.COLLECTION) { route = Route(route.from) }
 
         val toasts = remember { mutableStateListOf<Pair<Long, String>>() }
         LaunchedEffect(Unit) {
@@ -147,7 +160,7 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String, updates: U
         val haze = rememberHazeState()
         val chrome = remember { ChromeState() }
         var expanded by remember { mutableStateOf(false) }
-        PlatformBackHandler(enabled = expanded) { expanded = false }
+        PlatformBackHandler(enabled = !showDevices && expanded) { expanded = false }
         LaunchedEffect(ui.current) {
             if (ui.current == null) {
                 chrome.playerHeightPx = 0
@@ -194,8 +207,10 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String, updates: U
                                 Page.SETTINGS -> SettingsPage(
                                     theme, { theme = it; prefs.put("ui.theme", it) },
                                     quality, { quality = it; prefs.put("audio.quality", it.name) },
-                                    version, update,
-                                ) { updates?.install() }
+                                    version, update, { updates?.install() },
+                                    connect, connectUi, onGoogleSignIn,
+                                    onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
+                                )
                                 Page.COLLECTION -> CollectionPage(r.tile!!, yt, player, ui)
                             }
                         }
@@ -252,7 +267,21 @@ fun App(yt: InnerTube, player: Player, prefs: Prefs, version: String, updates: U
                         haze = haze,
                         onExpand = { if (ui.current != null) expanded = true },
                         onCollapse = { expanded = false },
+                        connectUi = connectUi,
+                        onOpenDevices = if (connect != null) {
+                            { if (connectUi.linked) showDevices = true else { expanded = false; route = Route(Page.SETTINGS) } }
+                        } else null,
+                        onSwitchHere = if (connect != null) { { player.takeOverHere() } } else null,
                     )
+                    if (showDevices && connect != null) {
+                        DevicesSheet(
+                            ui = connectUi,
+                            connect = connect,
+                            onClose = { showDevices = false },
+                            onOpenSettings = { showDevices = false; expanded = false; route = Route(Page.SETTINGS) },
+                            onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
+                        )
+                    }
                 }
             }
         }

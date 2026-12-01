@@ -262,6 +262,11 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         }
     }
 
+    /** Switches active Connect playback to this phone. */
+    fun takeOverHere() {
+        connect?.let { takeOver(it) }
+    }
+
     private fun sendSetQueue(
         c: ConnectClient,
         items: List<Song>,

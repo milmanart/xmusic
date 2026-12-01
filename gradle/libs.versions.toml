@@ -12,6 +12,9 @@ media = "1.8.0"
 lifecycle-mp = "2.10.0"
 haze = "1.7.3"
 webrtc-kmp = "0.125.11"
+credentials = "1.5.0"
+googleid = "1.1.1"
+fragment = "1.8.5"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -29,6 +32,10 @@ androidx-media = { module = "androidx.media:media", version.ref = "media" }
 lifecycle-runtime-compose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle-mp" }
 haze = { module = "dev.chrisbanes.haze:haze", version.ref = "haze" }
 webrtc-kmp = { module = "com.shepeliev:webrtc-kmp", version.ref = "webrtc-kmp" }
+androidx-credentials = { module = "androidx.credentials:credentials", version.ref = "credentials" }
+androidx-credentials-play = { module = "androidx.credentials:credentials-play-services-auth", version.ref = "credentials" }
+googleid = { module = "com.google.android.libraries.identity.googleid:googleid", version.ref = "googleid" }
+androidx-fragment = { module = "androidx.fragment:fragment", version.ref = "fragment" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

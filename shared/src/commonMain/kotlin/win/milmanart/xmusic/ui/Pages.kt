@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.Collection
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Quality
@@ -292,13 +294,18 @@ private val QUALITY_INFO = mapOf(
 
 @Composable
 fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQuality: (Quality) -> Unit,
-                 version: String, update: UpdateUi = UpdateUi(), onInstall: () -> Unit = {}) {
+                 version: String, update: UpdateUi = UpdateUi(), onInstall: () -> Unit = {},
+                 connect: ConnectClient? = null, connectUi: ConnectUi = ConnectUi(),
+                 onGoogleSignIn: (suspend () -> Result<String>)? = null, onToast: (String) -> Unit = {}) {
     val x = LocalX.current
     Stage("settings") {
         item { PageTitle("Настройки") }
         item("update") { UpdateBanner(update, onInstall) }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                if (connect != null) {
+                    ConnectSettingsCard(connectUi, connect, onGoogleSignIn, onToast)
+                }
                 Card("Качество звука") {
                     SetRow("Поток", "Новое качество включится со следующего трека") {
                         Segment(listOf(Quality.AUTO to "Авто", Quality.HIGH to "Высокое", Quality.LOW to "Экономия"), quality, onQuality)
@@ -321,7 +328,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
 
 /** `.card.glass` with an `h2`. */
 @Composable
-private fun Card(title: String, content: @Composable () -> Unit) {
+internal fun Card(title: String, content: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(20.dp)) {
         Text(title, style = t(18, FontWeight.SemiBold), modifier = Modifier.padding(bottom = 6.dp))
         content()
@@ -330,7 +337,7 @@ private fun Card(title: String, content: @Composable () -> Unit) {
 
 /** `.set-row`: label (bold + muted line) and its control; on a phone the control goes under the label. */
 @Composable
-private fun SetRow(title: String, sub: String?, control: @Composable () -> Unit) {
+internal fun SetRow(title: String, sub: String?, control: @Composable () -> Unit) {
     val x = LocalX.current
     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column {
@@ -343,7 +350,7 @@ private fun SetRow(title: String, sub: String?, control: @Composable () -> Unit)
 
 /** `.status-line`. */
 @Composable
-private fun StatusLine(text: String) {
+internal fun StatusLine(text: String) {
     val x = LocalX.current
     Text(text, style = t(13, color = x.onSurfaceVariant),
         modifier = Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer)
