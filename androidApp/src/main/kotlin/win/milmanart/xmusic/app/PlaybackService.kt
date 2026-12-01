@@ -52,10 +52,13 @@ class PlaybackService : Service() {
     private var duckedPause = false
 
     private val player get() = (application as XMusicApp).player
+    /** False while another device of the account plays (Connect): this phone is only a remote then, so audio
+     *  focus, calls and unplugged headphones must not pause the other device. */
+    private val local get() = player.ui.value.remoteDevice == null
 
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (i.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) player.pause()
+            if (i.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && local) player.pause()
         }
     }
 
@@ -93,7 +96,9 @@ class PlaybackService : Service() {
                 .collectLatest { render(player.ui.value) }
         }
         scope.launch {
-            player.ui.map { it.wantPlay }.distinctUntilChanged().collect { want -> if (want) requestFocus() }
+            player.ui.map { it.wantPlay to (it.remoteDevice == null) }.distinctUntilChanged().collect { (want, isLocal) ->
+                if (!isLocal) abandonFocus() else if (want) requestFocus()
+            }
         }
     }
 
@@ -122,6 +127,11 @@ class PlaybackService : Service() {
         super.onDestroy()
     }
 
+    private fun abandonFocus() {
+        duckedPause = false
+        focus?.let { audio.abandonAudioFocusRequest(it) }
+    }
+
     private fun requestFocus() {
         val req = focus ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
@@ -129,12 +139,12 @@ class PlaybackService : Service() {
             .setWillPauseWhenDucked(false)
             .setOnAudioFocusChangeListener { change ->
                 when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS -> player.pause()
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (player.ui.value.wantPlay) {
+                    AudioManager.AUDIOFOCUS_LOSS -> if (local) player.pause()
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (local && player.ui.value.wantPlay) {
                         duckedPause = true
                         player.pause()
                     }
-                    AudioManager.AUDIOFOCUS_GAIN -> if (duckedPause) {
+                    AudioManager.AUDIOFOCUS_GAIN -> if (duckedPause && local) {
                         duckedPause = false
                         player.play()
                     }

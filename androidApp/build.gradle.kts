@@ -52,12 +52,12 @@ dependencies {
     implementation(libs.ktor.client.core)
 }
 
-// Dev PCs behind a TLS-scanning antivirus (Norton on the owner's PC also intercepts the emulator's traffic):
-// put its public root in androidApp/dev-ca/res/raw/dev_extra_ca.pem (git-ignored) and debug builds trust it.
-// Release builds never see this directory.
-if (file("dev-ca/res/raw/dev_extra_ca.pem").exists()) {
-    android.sourceSets.getByName("debug") {
-        res.srcDir("dev-ca/res")
-        manifest.srcFile("dev-ca/AndroidManifest.xml")
-    }
+// Debug builds only (release never sees these directories): cleartext ws:// to the local Connect broker
+// (10.0.2.2 = the dev PC from the emulator, 127.0.0.1 with `adb reverse`). Dev PCs behind a TLS-scanning
+// antivirus (Norton on the owner's PC also intercepts the emulator's traffic) put its public root in
+// androidApp/dev-ca/res/raw/dev_extra_ca.pem (git-ignored); dev-ca's config then also carries the cleartext rule.
+val debugNet = if (file("dev-ca/res/raw/dev_extra_ca.pem").exists()) "dev-ca" else "debug-net"
+android.sourceSets.getByName("debug") {
+    res.srcDir("$debugNet/res")
+    manifest.srcFile("$debugNet/AndroidManifest.xml")
 }
