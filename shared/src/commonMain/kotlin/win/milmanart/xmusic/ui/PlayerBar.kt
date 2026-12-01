@@ -323,24 +323,24 @@ private fun statusLine(ui: PlayerUi, song: Song?): String {
         is Load.Ad -> "Реклама YouTube · ${l.secondsLeft} с"
         is Load.Resolving -> "Получаю поток…"
         is Load.Waiting -> if (ui.wantPlay) "Загрузка…" else song.artistLine
-        // Vocal removal on but the instrumental is not ready yet (the desktop's wording).
-        else -> if (ui.vocalOff && !ui.vocalReady && ui.playing) "Готовлю минус…" else song.artistLine
+        // Focus mode on while the instrumental stream is still preparing.
+        else -> if (ui.vocalOff && !ui.vocalReady && ui.playing) "Включаю фокус…" else song.artistLine
     }
 }
 
-/** The mic button: plain `Mic` off, `MicOff` in the primary colour on a primary-container circle when on. */
+/** The Focus toggle: concentric ring + dot off, bold core in the primary colour on a tinted circle when on. */
 @Composable
 private fun VocalBtn(on: Boolean, size: Dp, iconSize: Dp, onClick: () -> Unit) {
     val x = LocalX.current
     if (!on) {
-        IconBtn(XIcons.Mic, "Убрать вокал", size = size, iconSize = iconSize, onClick = onClick)
+        IconBtn(XIcons.Focus, "Режим фокуса", size = size, iconSize = iconSize, onClick = onClick)
     } else {
         Box(
             Modifier.size(size).clip(CircleShape).pressable(.88f, onClick = onClick)
                 .background(x.primary.copy(alpha = .14f)),
             contentAlignment = Alignment.Center,
         ) {
-            androidx.compose.material3.Icon(XIcons.MicOff, "Вернуть вокал", Modifier.size(iconSize), tint = x.primary)
+            androidx.compose.material3.Icon(XIcons.FocusOn, "Выключить фокус", Modifier.size(iconSize), tint = x.primary)
         }
     }
 }

@@ -289,7 +289,7 @@ fun QueuePage(ui: PlayerUi, player: Player) {
 private val QUALITY_INFO = mapOf(
     Quality.AUTO to "Подстраивается под интернет: на быстром — максимум, при медленном или затыках — легче, чтобы не прерывалось.",
     Quality.HIGH to "Максимум, что YouTube отдаёт вашему аккаунту.",
-    Quality.LOW to "Экономит трафик. Минус из такого потока звучит заметно хуже.",
+    Quality.LOW to "Экономит трафик. В режиме фокуса звук из такого потока заметно проще.",
 )
 
 @Composable

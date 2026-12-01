@@ -602,7 +602,7 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         setStatus(OffloadStatus.UNAVAILABLE)
         if (!toastShown) {
             toastShown = true
-            toast?.invoke("Минус сейчас недоступен")
+            toast?.invoke("Режим фокуса сейчас недоступен")
             xlog("offload: unavailable ($reason)")
         }
     }

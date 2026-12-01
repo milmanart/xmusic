@@ -26,9 +26,9 @@ android {
         applicationId = "win.milmanart.xmusic"
         minSdk = 26
         targetSdk = 36
-        // Bumped per release; -Pxmusic.versionCode=3 -Pxmusic.versionName=0.1.2 overrides for test builds.
-        versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 3
-        versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.2"
+        // Bumped per release; -Pxmusic.versionCode=4 -Pxmusic.versionName=0.1.3 overrides for test builds.
+        versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 4
+        versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.3"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild {
             cmake {
