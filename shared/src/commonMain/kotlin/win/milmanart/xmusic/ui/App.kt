@@ -137,11 +137,12 @@ fun App(
         val x = LocalX.current
         val ui by player.ui.collectAsStateWithLifecycle()
         val connectUi by remember(connect) { connect?.ui ?: MutableStateFlow(ConnectUi()) }.collectAsStateWithLifecycle()
-        // One Google sign-in per app run, and only when this device has no Connect token yet: the account is
-        // created from the Google identity by the broker, there is no separate Connect login.
+        // One Google sign-in per app run, and only when this device has no Connect token yet and the user
+        // did not explicitly unlink: the account is created from the Google identity by the broker.
         var autoGoogleTried by remember { mutableStateOf(false) }
         LaunchedEffect(connect) {
-            if (!autoGoogleTried && connect != null && !connectUi.linked && onGoogleSignIn != null) {
+            if (!autoGoogleTried && connect != null && !connectUi.linked && onGoogleSignIn != null &&
+                prefs.get("connect.manual.unlink") != "1") {
                 autoGoogleTried = true
                 onGoogleSignIn().getOrNull()?.let { tok -> connect.signInGoogle(tok) }
             }

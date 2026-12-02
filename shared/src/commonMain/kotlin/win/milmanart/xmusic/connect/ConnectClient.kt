@@ -114,6 +114,7 @@ class ConnectClient(
     private var accountId: String? = null
     private var deviceId: String? = null
     private var deviceToken: String? = null
+    private var googleSub: String? = null
     private var profileName: String? = null
     private var profileEmail: String? = null
     private var devices: List<Device> = emptyList()
@@ -136,6 +137,7 @@ class ConnectClient(
                 deviceToken = token
                 accountId = obj.str("account_id")
                 deviceId = obj.str("device_id")
+                googleSub = obj.str("google_sub")
             }
         }
         profileName = prefs.get(KEY_PROFILE_NAME)
@@ -168,12 +170,54 @@ class ConnectClient(
         return authenticate(buildJsonObject { put("t", "auth.pair"); put("code", clean) })
     }
 
-    /** Links with a Google ID token (`auth.google`); the broker creates the account on the first sign-in. */
+    /** Links with a Google ID token (`auth.google`); the broker creates the account on the first sign-in.
+     * The account follows the Google identity: a different `sub` revokes the old device first. */
     suspend fun signInGoogle(idToken: String): Result<Unit> {
         val tok = idToken.trim()
         if (tok.isEmpty()) return Result.failure(ConnectException("bad_google_token", "Empty token"))
-        return authenticate(buildJsonObject { put("t", "auth.google"); put("id_token", tok) })
+        val sub = googleSubFromIdToken(tok)
+        val stored = withLock { googleSub }
+        val linked = withLock { deviceToken != null }
+        if (linked && stored != null && sub != null && stored != sub) {
+            log("google identity changed: revoking old device before relink")
+            runCatching { signOut() }
+        }
+        return authenticate(buildJsonObject { put("t", "auth.google"); put("id_token", tok) }).also { r ->
+            if (r.isSuccess && sub != null) {
+                mutate { googleSub = sub }
+                persistGoogleSub(sub)
+                prefs.put(KEY_MANUAL_UNLINK, null)
+            }
+        }
     }
+
+    /** Local, unverified `sub` from the token payload (comparison only; the broker verifies). */
+    internal fun googleSubFromIdToken(tok: String): String? = runCatching {
+        val payload = tok.split(".").getOrNull(1) ?: return null
+        val bytes = b64urlDecode(payload) ?: return null
+        val obj = json.parseToJsonElement(bytes.decodeToString()) as? JsonObject
+        obj?.str("sub")
+    }.getOrNull()
+
+    private fun b64urlDecode(s: String): ByteArray? = runCatching {
+        val table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        var t = s.replace('-', '+').replace('_', '/')
+        repeat((4 - t.length % 4) % 4) { t += "=" }
+        val out = mutableListOf<Byte>()
+        var i = 0
+        while (i < t.length) {
+            val c0 = table.indexOf(t[i]); val c1 = table.indexOf(t[i + 1])
+            val c2 = if (t[i + 2] == '=') 0 else table.indexOf(t[i + 2])
+            val c3 = if (t[i + 3] == '=') 0 else table.indexOf(t[i + 3])
+            if (c0 < 0 || c1 < 0) return null
+            val b0 = (c0 shl 2) or (c1 shr 4)
+            out.add(b0.toByte())
+            if (t[i + 2] != '=') out.add((((c1 and 0xF) shl 4) or (c2 shr 2)).toByte())
+            if (t[i + 3] != '=') out.add((((c2 and 0x3) shl 6) or c3).toByte())
+            i += 4
+        }
+        out.toByteArray()
+    }.getOrNull()
 
     /** A fresh 6-digit code for pairing another device (valid 5 minutes). */
     suspend fun createPairCode(): Result<String> = runCatching {
@@ -199,6 +243,8 @@ class ConnectClient(
         val me = selfId()
         if (me != null) runCatching { revoke(me) }
         runCatching { clearCreds() }
+        // An explicit unlink must not auto-link again on the next launch: the Google button stays.
+        prefs.put(KEY_MANUAL_UNLINK, "1")
     }
 
     /** Hands playback to [to] (`transfer`); the target starts playing when [play]. */
@@ -656,8 +702,19 @@ class ConnectClient(
                 put("account_id", accountId)
                 put("device_id", deviceId)
                 put("device_token", deviceToken)
+                googleSub?.let { put("google_sub", it) }
             }.toString(),
         )
+    }
+
+    private fun persistGoogleSub(sub: String) {
+        val cur = runCatching { secrets.get() }.getOrNull()
+        val obj = cur?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+        val merged = buildJsonObject {
+            obj?.entries?.forEach { (k, v) -> if (k != "google_sub") put(k, v) }
+            put("google_sub", sub)
+        }
+        runCatching { secrets.put(merged.toString()) }
     }
 
     private suspend fun clearCreds() {
@@ -668,6 +725,7 @@ class ConnectClient(
             accountId = null
             deviceId = null
             deviceToken = null
+            googleSub = null
             profileName = null
             profileEmail = null
             devices = emptyList()
@@ -779,5 +837,6 @@ class ConnectClient(
         val RECONNECT_DELAYS_MS = longArrayOf(500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000)
         const val KEY_PROFILE_NAME = "connect.profile.name"
         const val KEY_PROFILE_EMAIL = "connect.profile.email"
+        const val KEY_MANUAL_UNLINK = "connect.manual.unlink"
     }
 }
