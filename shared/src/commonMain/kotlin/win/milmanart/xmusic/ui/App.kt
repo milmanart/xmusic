@@ -137,6 +137,15 @@ fun App(
         val x = LocalX.current
         val ui by player.ui.collectAsStateWithLifecycle()
         val connectUi by remember(connect) { connect?.ui ?: MutableStateFlow(ConnectUi()) }.collectAsStateWithLifecycle()
+        // One Google sign-in per app run, and only when this device has no Connect token yet: the account is
+        // created from the Google identity by the broker, there is no separate Connect login.
+        var autoGoogleTried by remember { mutableStateOf(false) }
+        LaunchedEffect(connect) {
+            if (!autoGoogleTried && connect != null && !connectUi.linked && onGoogleSignIn != null) {
+                autoGoogleTried = true
+                onGoogleSignIn().getOrNull()?.let { tok -> connect.signInGoogle(tok) }
+            }
+        }
         // U1: the update card is idle everywhere except on Android, where the Updater feeds it.
         val update by remember(updates) { updates?.ui ?: MutableStateFlow(UpdateUi()) }.collectAsStateWithLifecycle()
         PlatformSystemBars(dark = x.dark)

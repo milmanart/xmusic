@@ -49,7 +49,7 @@ import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.Device
 
-/** Settings card for xMusic Connect: Google sign-in / 6-digit pair code, device list, transfer & unlink. */
+/** Settings card for xMusic Connect: the Google identity, device list, transfer and this-device unlink. */
 @Composable
 fun ConnectSettingsCard(
     ui: ConnectUi,
@@ -66,7 +66,7 @@ fun ConnectSettingsCard(
     var focused by remember { mutableStateOf(false) }
 
     val statusText = when {
-        !ui.linked -> "Не подключено — войдите через Google или введите 6-значный код с ПК"
+        !ui.linked -> "Не подключено — войдите через Google"
         ui.ready -> buildString {
             append("Подключено")
             val who = ui.profileEmail?.takeIf { it.isNotBlank() } ?: ui.profileName?.takeIf { it.isNotBlank() }
@@ -103,84 +103,17 @@ fun ConnectSettingsCard(
                     }
                 }
             }
-            SetRow("Подключить по коду", "Введите 6-значный код из настроек xMusic на ПК") {
-                fun submitPair() {
-                    if (code.length != 6 || busy) return
-                    focus.clearFocus()
-                    keyboard?.hide()
-                    scope.launch {
-                        busy = true
-                        try {
-                            connect.pair(code).fold(
-                                onSuccess = {
-                                    code = ""
-                                    onToast("Устройство подключено")
-                                },
-                                onFailure = { onToast(it.message ?: "Неверный код") },
-                            )
-                        } finally {
-                            busy = false
-                        }
-                    }
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val shape = RoundedCornerShape(999.dp)
-                    Box(
-                        Modifier.weight(1f).height(46.dp)
-                            .clip(shape).background(x.surfaceContainer)
-                            .border(1.dp, if (focused) x.primary else x.outlineVariant, shape)
-                            .padding(horizontal = 16.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        if (code.isEmpty()) Text("Код из 6 цифр", style = t(15, color = x.outline), maxLines = 1)
-                        BasicTextField(
-                            value = code,
-                            onValueChange = { raw -> code = raw.filter { it.isDigit() }.take(6) },
-                            singleLine = true,
-                            textStyle = t(16, FontWeight.SemiBold),
-                            cursorBrush = SolidColor(x.primary),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                            keyboardActions = KeyboardActions(onDone = { submitPair() }),
-                            modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.testTag("pair-code-input"),
-                        )
-                    }
-                    Btn("Подключить", null, primary = false, enabled = code.length == 6 && !busy) { submitPair() }
-                }
-            }
         } else {
-            SetRow("Добавить устройство", "Код действует 5 минут") {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Btn("Код для ПК", null, primary = false, enabled = ui.ready && !busy) {
-                        scope.launch {
-                            busy = true
-                            try {
-                                connect.createPairCode().onFailure { onToast(it.message ?: "Не удалось создать код") }
-                            } finally {
-                                busy = false
-                            }
-                        }
+            Spacer(Modifier.height(10.dp))
+            Btn("Отвязать это устройство", null, primary = false, enabled = !busy) {
+                scope.launch {
+                    busy = true
+                    try {
+                        connect.signOut()
+                        onToast("Отключено от Connect")
+                    } finally {
+                        busy = false
                     }
-                    Btn("Выйти", null, primary = false, enabled = !busy) {
-                        scope.launch {
-                            busy = true
-                            try {
-                                connect.signOut()
-                                onToast("Отключено от Connect")
-                            } finally {
-                                busy = false
-                            }
-                        }
-                    }
-                }
-            }
-            val pairCode = ui.pairCode
-            if (pairCode != null) {
-                Box(
-                    Modifier.fillMaxWidth().padding(vertical = 6.dp)
-                        .clip(RoundedCornerShape(16.dp)).background(x.surfaceContainerHigh).padding(vertical = 14.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(pairCode, style = t(28, FontWeight.Bold, x.onSurface, spacing = .14f))
                 }
             }
             if (ui.devices.isNotEmpty()) {
