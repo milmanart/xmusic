@@ -18,9 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -33,15 +30,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -49,7 +39,7 @@ import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.Device
 
-/** Settings card for xMusic Connect: the Google identity, device list, transfer and this-device unlink. */
+/** Settings card for the Google account, connected devices, transfer and sign-out. */
 @Composable
 fun ConnectSettingsCard(
     ui: ConnectUi,
@@ -57,26 +47,18 @@ fun ConnectSettingsCard(
     onGoogleSignIn: (suspend () -> Result<String>)?,
     onToast: (String) -> Unit,
 ) {
-    val x = LocalX.current
     val scope = rememberCoroutineScope()
-    val focus = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    var code by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var focused by remember { mutableStateOf(false) }
 
+    val who = ui.profileEmail?.takeIf { it.isNotBlank() } ?: ui.profileName?.takeIf { it.isNotBlank() }
     val statusText = when {
-        !ui.linked -> "Не подключено — войдите через Google"
-        ui.ready -> buildString {
-            append("Подключено")
-            val who = ui.profileEmail?.takeIf { it.isNotBlank() } ?: ui.profileName?.takeIf { it.isNotBlank() }
-            if (who != null) append(" · ").append(who)
-        }
+        !ui.linked -> "Войдите через Google для синхронизации устройств и режима фокуса с ПК"
+        ui.ready -> who ?: "Аккаунт Google"
         ui.error != null -> ui.error
-        else -> "Нет связи с сервером — переподключение…"
+        else -> if (who != null) "$who · переподключение…" else "Нет связи с сервером — переподключение…"
     }
 
-    Card("xMusic Connect") {
+    Card("Аккаунт") {
         StatusLine(statusText)
         if (!ui.linked) {
             if (onGoogleSignIn != null) {
@@ -88,8 +70,8 @@ fun ConnectSettingsCard(
                             onGoogleSignIn().fold(
                                 onSuccess = { idTok ->
                                     connect.signInGoogle(idTok).fold(
-                                        onSuccess = { onToast("Connect подключён") },
-                                        onFailure = { onToast(it.message ?: "Ошибка Connect") },
+                                        onSuccess = { onToast("Вы вошли") },
+                                        onFailure = { onToast(it.message ?: "Ошибка входа") },
                                     )
                                 },
                                 onFailure = { err ->
@@ -105,12 +87,12 @@ fun ConnectSettingsCard(
             }
         } else {
             Spacer(Modifier.height(10.dp))
-            Btn("Отвязать это устройство", null, primary = false, enabled = !busy) {
+            Btn("Выйти", null, primary = false, enabled = !busy) {
                 scope.launch {
                     busy = true
                     try {
                         connect.signOut()
-                        onToast("Отключено от Connect")
+                        onToast("Вы вышли")
                     } finally {
                         busy = false
                     }
@@ -253,7 +235,7 @@ fun DevicesSheet(
                 .padding(18.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Устройства Connect", style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
+                Text("Устройства", style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
                 IconBtn(XIcons.Close, "Закрыть", size = 44.dp, iconSize = 20.dp, onClick = onClose)
             }
             Spacer(Modifier.height(10.dp))
@@ -284,7 +266,7 @@ fun DevicesSheet(
                 }
             }
             Spacer(Modifier.height(14.dp))
-            Btn("Настройки Connect", XIcons.Settings, primary = false) {
+            Btn("Настройки", XIcons.Settings, primary = false) {
                 onClose()
                 onOpenSettings()
             }
