@@ -41,6 +41,9 @@ kotlin {
             implementation(libs.kotlinx.coroutines.android)
             implementation(libs.ktor.client.okhttp)
             implementation(libs.androidx.activity.compose)
+            implementation(libs.kotlinx.coroutines.play.services)
+            implementation(libs.mlkit.translate)
+            implementation(libs.mlkit.language.id)
             // M3: libwebrtc for the offload DataChannels (docs/ARCHITECTURE.md §7).
             implementation(libs.webrtc.kmp)
         }

@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.offload
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -56,13 +57,31 @@ class OffloadNow(
  *
  * Never logs SDP, ICE candidates, addresses or tokens.
  */
-class OffloadClient(private val connect: () -> ConnectClient?) {
+class OffloadClient(
+    private val connect: () -> ConnectClient?,
+    private val localFocus: LocalFocus? = null,
+) {
     // One thread of execution for all state below: the tick loop, the link's incoming frames, the signalling from
     // Connect and the player's hooks all run here, so nothing needs a lock.
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
     private val _status = MutableStateFlow(OffloadStatus.IDLE)
     val status: StateFlow<OffloadStatus> = _status.asStateFlow()
+    val localState: StateFlow<LocalFocusState> =
+        localFocus?.state ?: MutableStateFlow<LocalFocusState>(LocalFocusState.Idle).asStateFlow()
+
+    /** Short badge showing which Focus compute source is active (`Транс с компа`, `НПУ`, `CPU`, etc.). */
+    fun focusBadge(): String? {
+        if (!enabled) return null
+        if (link?.state?.value == LinkState.OPEN && current?.track?.hostInstSelected() == true) return if (Platform.language() == "ru") "Трансляция с ПК" else "Streaming from PC"
+        return when (val ls = localFocus?.state?.value) {
+            is LocalFocusState.Downloading -> "НПУ · ${ls.pct}%"
+            LocalFocusState.Loading -> "НПУ…"
+            is LocalFocusState.Active -> ls.backend
+            is LocalFocusState.Unavailable -> "Фокус недоступен"
+            else -> "Поиск хоста…"
+        }
+    }
 
     /** Set by the player: the current track, cursor and preload; null while nothing is open. */
     var now: (() -> OffloadNow?)? = null
@@ -78,11 +97,22 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
     private var retryAt = 0L
     private var toastShown = false
     private var ackLogged = false
+    private var lastConnectReady = false
+    private var lastHostSig = ""
     private var lastJobAt = 0L
     private var jobSeq = 0
     private var current: OffloadJob? = null
     private val jobs = LinkedHashMap<Long, OffloadJob>()  // by AudioTrack id
     private var seekPending = false
+    private var npuFallbackTrack: Long? = null
+    private val hostEvents = MutableStateFlow<List<String>>(emptyList())
+
+    fun hostDiagnosticsReport(): String = hostEvents.value.joinToString("\n")
+
+    private fun hostEvent(text: String) {
+        hostEvents.value = (hostEvents.value + text).takeLast(8)
+        xlog("offload: $text")
+    }
 
     init {
         scope.launch {
@@ -110,15 +140,21 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         if (on == enabled) return
         enabled = on
         seekPending = false
+        npuFallbackTrack = null
         toastShown = false
         if (on) {
             retryAt = 0L
             setStatus(OffloadStatus.CONNECTING)
             xlog("offload: on")
         } else {
+            localFocus?.setActive(false) { now?.invoke() }
             // Drop the instrumental the engine still holds: turned on again later, the mode must wait for fresh audio
             // of the new job instead of jumping onto the old one and back when the new job resets it.
-            for (j in jobs.values) j.track.instReset()
+            for (j in jobs.values) j.track.instReset(host = true)
+            now?.invoke()?.track?.let { track ->
+                if (!jobs.containsKey(track.id)) track.instReset(host = true)
+                track.instReset()
+            }
             closeJobs()
             setStatus(if (link == null) OffloadStatus.IDLE else status.value)
             xlog("offload: off")
@@ -127,12 +163,22 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
 
     /** The playhead jumped inside the current track: a new epoch, the host drops what it was computing. */
     fun onSeek() {
-        scope.launch { if (enabled) seekPending = true }
+        scope.launch {
+            if (enabled) {
+                seekPending = true
+                npuFallbackTrack = null
+                if (current == null) now?.invoke()?.track?.instReset(host = true)
+                localFocus?.onSeek()
+            }
+        }
     }
 
     /** No track is open any more (yield, stop): everything the host was doing for it is stale. */
     fun onTrackClosed() {
-        scope.launch { current?.let { closeJob(it) } }
+        scope.launch {
+            current?.let { closeJob(it) }
+            localFocus?.onTrackChanged()
+        }
     }
 
     /**
@@ -141,44 +187,113 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
      */
     fun onTrackChanged(newTrackId: Long) {
         scope.launch {
-            val cur = current ?: return@launch
-            if (cur.track.id != newTrackId) closeJob(cur)
+            val cur = current
+            if (cur != null && cur.track.id != newTrackId) closeJob(cur)
+            localFocus?.onTrackChanged()
+        }
+    }
+
+    /** Clears cooldown backoff immediately after Wi-Fi/network changes so PC GPU host reconnects right away. */
+    fun onNetworkChanged() {
+        scope.launch {
+            retryAt = 0L
+            toastShown = false
+            if (link != null) {
+                connect()?.let { dropLink(it) }
+                if (enabled && now?.invoke() != null) localFocus?.setActive(true) { now?.invoke() }
+            }
         }
     }
 
     private suspend fun step() {
         val c = connect()
         if (!enabled) {
+            localFocus?.setActive(false) { now?.invoke() }
             closeJobs()
             idleCloseLink(c)
             return
         }
-        if (c == null) {
-            unavailable("no connect")
-            return
-        }
         val n = now?.invoke()
         if (n == null) {
+            localFocus?.setActive(false) { now?.invoke() }
             closeJobs()
             idleCloseLink(c)
             if (link == null) setStatus(OffloadStatus.IDLE)
             return
         }
+        val playingTrack = n.track.id
+        val remaining = (n.durationSamples - n.cursor).coerceAtLeast(0)
+        if (npuFallbackTrack == playingTrack && npuBuffered(n, min(NPU_KEEP_BUFFER_SAMPLES, remaining))) {
+            localFocus?.setActive(true) { now?.invoke() }
+            setStatus(OffloadStatus.ACTIVE)
+            return
+        }
+        npuFallbackTrack = null
+        if (c == null) {
+            unavailable("no connect")
+            return
+        }
         val l = link
         if (l == null) {
+            val ui = c.ui.value
+            val sig = hostSignature(ui.devices, ui.deviceId)
+            if ((!lastConnectReady && ui.ready) || (ui.ready && sig.isNotEmpty() && sig != lastHostSig)) {
+                retryAt = 0L
+            }
+            lastConnectReady = ui.ready
+            lastHostSig = sig
+            localFocus?.setActive(true) { now?.invoke() }
             if (Platform.monoMs() < retryAt) return
             connectLink(c)
+            return
+        }
+        val ui = c.ui.value
+        if (ui.ready && ui.devices.none { it.deviceId == hostId && it.online && it.capFlag("gpu_host") }) {
+            failLink(c, "host went offline or stopped sharing")
             return
         }
         when (l.state.value) {
             LinkState.FAILED, LinkState.CLOSED -> failLink(c, "link lost")
             LinkState.OPEN -> {
-                setStatus(OffloadStatus.ACTIVE)
-                sync(c, n)
+                sync(n)
+                val job = current?.takeIf { it.track.id == n.track.id }
+                val hostSelected = job != null && n.track.hostInstSelected()
+                val switched = job != null && n.playing && checkHostGap(job, n, hostSelected, remaining)
+                val ahead = (job?.track?.instReadyUntil(n.cursor, host = true) ?: n.cursor) - n.cursor
+                val backupLead = if (job?.backupActive != false) HOST_BACKUP_RELEASE_SAMPLES else HOST_BACKUP_LEAD_SAMPLES
+                val backup = switched || !hostSelected || ahead < min(backupLead, remaining)
+                if (job != null) job.backupActive = backup
+                localFocus?.setActive(backup) { now?.invoke() }
+                setStatus(if (hostSelected || switched) OffloadStatus.ACTIVE else OffloadStatus.CONNECTING)
                 idleCloseLink(c)
             }
             else -> setStatus(OffloadStatus.CONNECTING)
         }
+    }
+
+    private fun npuBuffered(n: OffloadNow, lead: Long): Boolean =
+        lead > 0 && (localState.value as? LocalFocusState.Active)?.npu == true &&
+            n.track.instReadyUntil(n.cursor) - n.cursor >= lead
+
+    private fun checkHostGap(job: OffloadJob, n: OffloadNow, hostSelected: Boolean, remaining: Long): Boolean {
+        if (hostSelected) job.hadHostAudio = true
+        val ahead = (n.track.instReadyUntil(n.cursor, host = true) - n.cursor).coerceAtLeast(0)
+        val starved = job.hadHostAudio && !hostSelected && n.cursor >= job.floor &&
+            ahead < min(HOST_GAP_SAMPLES, remaining)
+        val nowMs = Platform.monoMs()
+        while (job.gapTimes.firstOrNull()?.let { nowMs - it > HOST_GAP_WINDOW_MS } == true) job.gapTimes.removeFirst()
+        if (starved && !job.starved) {
+            job.gapTimes.addLast(nowMs)
+            val sentAhead = (job.hostSentUntil - n.cursor).coerceAtLeast(0)
+            hostEvent("Провал буфера ПК: получено ${ahead / 48} мс, отправлено ${sentAhead / 48} мс, позиция ${n.cursor / 48} мс")
+        }
+        job.starved = starved
+        if (!starved || job.gapTimes.size < 2 || !npuBuffered(n, min(NPU_SWITCH_BUFFER_SAMPLES, remaining))) return false
+        npuFallbackTrack = n.track.id
+        closeJob(job)
+        n.track.instReset(host = true)
+        hostEvent("Переключено на НПУ после повторных провалов буфера ПК")
+        return true
     }
 
     // ---- jobs (§7.2) ---------------------------------------------------------------------------------------------
@@ -206,6 +321,12 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         var retryAt = 0L
         var lastWindowAt = 0L
         var lastWindowFrom = -1L
+        var lastLowBufferLog = 0L
+        var hostSentUntil = 0L
+        var hadHostAudio = false
+        var starved = false
+        var backupActive = true
+        val gapTimes = ArrayDeque<Long>()
         /** The host starts here ([START_LEAD_SAMPLES] past the playhead at open/seek); the window never goes back. */
         var floor = 0L
         var closed = false
@@ -220,7 +341,7 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         return s
     }
 
-    private fun sync(c: ConnectClient, n: OffloadNow) {
+    private fun sync(n: OffloadNow) {
         val cur = current
         if (cur == null || cur.track.id != n.track.id) {
             val pre = jobs[n.track.id]
@@ -229,6 +350,9 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
                 pre.lastWindowFrom = -1L
                 window(pre, n.cursor, force = true)
             } else {
+                if (n.durationSamples <= 0L || !n.track.info().headerReady) return
+                // The old host's buffered audio is still audible after a reconnect.
+                if (n.track.hostInstSelected()) return
                 val start = leadStart(n.cursor, n.durationSamples)
                 openJob(n.track, n.trackId, n.itag, n.durationSamples, start, windowUntil(start, n.durationSamples))
             }
@@ -242,7 +366,15 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
             seek(job, n.cursor)
         }
         window(job, n.cursor, force = false)
-        preloadNext(n)
+        val readyAhead = (n.track.instReadyUntil(n.cursor, host = true) - n.cursor).coerceAtLeast(0)
+        if (n.playing && n.cursor >= job.floor && readyAhead < OFFLOAD_SR &&
+            Platform.monoMs() - job.lastLowBufferLog >= LOW_BUFFER_LOG_INTERVAL_MS) {
+            job.lastLowBufferLog = Platform.monoMs()
+            xlog("offload: job ${job.id} e${job.epoch} cursor=${n.cursor / 48}ms " +
+                "instrumentalAhead=${readyAhead / 48}ms hostSentUntil=${job.hostSentUntil / 48}ms " +
+                "sentSource=${job.nextByte}B xaQueued=${link?.xaBuffered ?: 0}B")
+        }
+        preloadNext(n, readyAhead)
         for (j in jobs.values.toList()) {
             if (j !== current && j.track.id != n.next?.id) closeJob(j)
         }
@@ -259,7 +391,7 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         until: Long,
     ): OffloadJob? {
         val id = ++jobSeq
-        val epoch = track.instReset()
+        val epoch = track.instReset(host = true)
         val job = OffloadJob(id, track, trackId, itag, durationSamples)
         job.epoch = epoch
         job.from = from
@@ -289,7 +421,7 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
     }
 
     private fun seek(job: OffloadJob, cursor: Long) {
-        val epoch = job.track.instReset()
+        val epoch = job.track.instReset(host = true)
         job.epoch = epoch
         job.from = leadStart(cursor, job.durationSamples)
         job.floor = job.from
@@ -299,6 +431,11 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         job.endSent = false
         job.lastWindowAt = Platform.monoMs()
         job.lastWindowFrom = job.from
+        job.hostSentUntil = 0L
+        job.hadHostAudio = false
+        job.starved = false
+        job.backupActive = true
+        job.gapTimes.clear()
         sendCtrl(
             buildJsonObject {
                 put("t", "job.seek")
@@ -334,13 +471,14 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
     }
 
     /** 20 s before the end of the current track the first 6 s of the next one are computed (§4.4, §7.2). */
-    private fun preloadNext(n: OffloadNow) {
+    private fun preloadNext(n: OffloadNow, readyAhead: Long) {
         val nextTrack = n.next ?: return
         if (jobs.containsKey(nextTrack.id)) return
         if (n.durationSamples <= 0) return
         val left = n.durationSamples - n.cursor
         if (left > PRELOAD_LEAD_SAMPLES || left <= 0) return
-        if (!nextTrack.info().headerReady) return
+        if (readyAhead < min(PRELOAD_BUFFER_SAMPLES, left)) return
+        if (!nextTrack.info().headerReady || n.nextDurationSamples <= 0L) return
         val until = min(6L * OFFLOAD_SR, if (n.nextDurationSamples > 0) n.nextDurationSamples else 6L * OFFLOAD_SR)
         openJob(nextTrack, n.nextTrackId, n.nextItag, n.nextDurationSamples, 0, until)
     }
@@ -396,18 +534,8 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
             val c = job.cluster ?: return
             if (job.nextByte >= c.endByte) {
                 // the fragment is fully sent: the file ends here, or the next one starts
-                val contentEnd = if (info.contentLength > 0) info.contentLength else c.endByte
-                if (c.endByte >= contentEnd) {
-                    if (!job.endSent) {
-                        job.endSent = true
-                        l.sendXa(
-                            XaFrame.pack(XaFrame.KIND_SRC_END, XaFrame.FLAG_LAST, job.id, job.epoch, contentEnd, nextSeq(job), ByteArray(0)),
-                        )
-                        xlog("offload: job ${job.id} source end ($contentEnd B)")
-                    }
-                    return
-                }
-                if (c.endByte >= limit) return
+                if (c.endByte >= limit ||
+                    (info.contentLength > 0 && c.endByte >= info.contentLength)) break
                 job.cluster = nextCluster(track, c, job.durationSamples) ?: return
                 continue
             }
@@ -423,6 +551,13 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
             val payload = if (got == len) buf else buf.copyOf(got)
             if (!l.sendXa(XaFrame.pack(XaFrame.KIND_SRC_DATA, flags, job.id, job.epoch, job.nextByte, nextSeq(job), payload))) return
             job.nextByte += got
+        }
+        val contentEnd = info.contentLength
+        if (contentEnd > 0L && job.nextByte >= contentEnd && !job.endSent) {
+            job.endSent = l.sendXa(
+                XaFrame.pack(XaFrame.KIND_SRC_END, XaFrame.FLAG_LAST, job.id, job.epoch, contentEnd, nextSeq(job), ByteArray(0)),
+            )
+            if (job.endSent) xlog("offload: job ${job.id} source end ($contentEnd B)")
         }
     }
 
@@ -475,36 +610,62 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
 
     private suspend fun connectLink(c: ConnectClient) {
         val ui = c.ui.value
-        val host = ui.devices
-            .asSequence()
-            .filter { it.online && it.deviceId.isNotBlank() && it.deviceId != ui.deviceId }
-            .filter { it.capFlag("gpu_host") && it.capFlag("host_available") && it.sameLanHint }
-            .minByOrNull { it.capDouble("host_load") }
+        if (!ui.ready) {
+            unavailable("connect not ready", retryDelayMs = CONNECT_WAIT_RETRY_MS)
+            return
+        }
+        val host = pickBestHost(ui.devices, ui.deviceId)
         if (host == null) {
             unavailable("no host")
             return
         }
+        val p2p = host.capFlag("p2p_allowed")
+        val stunUrls = if (p2p) STUN_SERVERS else emptyList()
+        val timeoutMs = if (p2p) ICE_TIMEOUT_P2P_MS else ICE_TIMEOUT_LAN_MS
         hostId = host.deviceId
         sid = "s_" + Random.nextLong().toULong().toString(16)
-        val l = createRtcLink(emptyList())  // §5: LAN, host candidates only
+        xlog("offload: trying host=${host.name} sameLan=${host.sameLanHint} p2p=$p2p timeout=${timeoutMs}ms")
+        val l = createRtcLink(stunUrls)
         link = l
         c.onRtc = { msg -> scope.launch { onRtc(c, msg) } }
+        val to = hostId
+        val sessionId = sid
+        val offerSent = CompletableDeferred<Unit>()
         linkWatchers = scope.launch {
             launch { l.xaIn.collect { onXa(it) } }
             launch { l.xcIn.collect { onXc(c, it) } }
-            launch { l.localIce.collect { cand -> sendIce(c, cand) } }
+            launch {
+                offerSent.await()
+                try {
+                    l.localIce.collect { cand -> sendIce(c, to, sessionId, cand) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (link === l) failLink(c, "ICE signalling failed")
+                }
+            }
         }
-        setStatus(OffloadStatus.CONNECTING)
+        if (localFocus == null || localFocus.state.value !is LocalFocusState.Active) {
+            setStatus(OffloadStatus.CONNECTING)
+        }
         val opened = try {
-            withTimeoutOrNull(ICE_TIMEOUT_MS) {
+            withTimeoutOrNull(timeoutMs) {
                 val offer = l.offer()
-                c.sendRtc("rtc.offer", hostId, sid, buildJsonObject { put("sdp", offer) })
+                if (link !== l) return@withTimeoutOrNull LinkState.CLOSED
+                c.sendRtc("rtc.offer", to, sessionId, buildJsonObject { put("sdp", offer) })
+                offerSent.complete(Unit)
                 l.state.first { it == LinkState.OPEN || it == LinkState.FAILED || it == LinkState.CLOSED }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
+            xlog("offload: offer failed (${e::class.simpleName})")
             null
+        }
+        if (link !== l) return
+        if (!enabled) {
+            dropLink(c)
+            return
         }
         if (opened != LinkState.OPEN) {
             failLink(c, if (opened == null) "connect timeout" else "connect failed")
@@ -513,7 +674,7 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         ackLogged = false
         toastShown = false
         lastJobAt = Platform.monoMs()
-        setStatus(OffloadStatus.ACTIVE)
+        setStatus(OffloadStatus.CONNECTING)
         xlog("offload: link open with the host")
     }
 
@@ -531,7 +692,7 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
-                        failLink(c, "bad answer")
+                        if (link === l) failLink(c, "bad answer")
                     }
                 }
             }
@@ -545,12 +706,11 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         }
     }
 
-    private fun sendIce(c: ConnectClient, cand: IceCand?) {
-        if (link == null) return
+    private suspend fun sendIce(c: ConnectClient, to: String, sessionId: String, cand: IceCand?) {
         c.sendRtc(
             "rtc.ice",
-            hostId,
-            sid,
+            to,
+            sessionId,
             buildJsonObject {
                 put("candidate", cand?.candidate ?: "")
                 put("sdp_mid", cand?.sdpMid ?: "0")
@@ -581,7 +741,17 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         c.onRtc = null
         if (l != null) {
             runCatching { l.close() }
-            runCatching { c.sendRtc("rtc.close", hostId, sid, JsonObject(emptyMap())) }
+            val to = hostId
+            val sessionId = sid
+            scope.launch {
+                try {
+                    c.sendRtc("rtc.close", to, sessionId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // The Connect socket can already be gone after a network change.
+                }
+            }
             xlog("offload: link closed")
         }
         hostId = ""
@@ -597,8 +767,24 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         setStatus(OffloadStatus.IDLE)
     }
 
-    private fun unavailable(reason: String) {
-        retryAt = Platform.monoMs() + RETRY_MS
+    private fun unavailable(reason: String, retryDelayMs: Long = RETRY_MS) {
+        retryAt = Platform.monoMs() + retryDelayMs
+        val lf = localFocus
+        if (lf != null) {
+            lf.setActive(true) { now?.invoke() }
+            val lfs = lf.state.value
+            if (lfs is LocalFocusState.Unavailable) {
+                setStatus(OffloadStatus.UNAVAILABLE)
+                if (!toastShown) {
+                    toastShown = true
+                    toast?.invoke("Режим фокуса сейчас недоступен")
+                    xlog("offload: unavailable ($reason; local=${lfs.reason})")
+                }
+            } else {
+                setStatus(OffloadStatus.ACTIVE)
+            }
+            return
+        }
         setStatus(OffloadStatus.UNAVAILABLE)
         if (!toastShown) {
             toastShown = true
@@ -630,7 +816,7 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
             val hi = f.payload[2 * i + 1].toInt() and 0xFF
             pcm[i] = ((hi shl 8) or lo).toShort()
         }
-        job.track.instWrite(f.epoch, f.offset, pcm, frames)
+        job.track.instWrite(f.epoch, f.offset, pcm, frames, host = true)
     }
 
     private fun onXc(c: ConnectClient, text: String) {
@@ -641,12 +827,19 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
         } ?: return
         val jid = (msg["job"] as? JsonPrimitive)?.intOrNull
         val job = jid?.let { jobById(it) }
+        val epoch = (msg["epoch"] as? JsonPrimitive)?.intOrNull
+        if (jid != null && job == null) return
+        if (job != null && epoch != null && epoch != job.epoch) return
         when ((msg["t"] as? JsonPrimitive)?.contentOrNull) {
             "job.ack" -> if (!ackLogged) {
                 ackLogged = true
                 val model = (msg["model"] as? JsonPrimitive)?.contentOrNull ?: "?"
                 val device = (msg["device"] as? JsonPrimitive)?.contentOrNull ?: "?"
                 xlog("offload: host ack $model on $device")
+            }
+            "job.ready" -> {
+                val until = (msg["until"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: return
+                if (job != null) job.hostSentUntil = maxOf(job.hostSentUntil, until)
             }
             "job.need" -> {
                 if (job == null) return
@@ -674,17 +867,53 @@ class OffloadClient(private val connect: () -> ConnectClient?) {
     private fun Device.capDouble(name: String): Double =
         (caps[name] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull() ?: 0.0
 
-    private companion object {
+    internal companion object {
+        internal val STUN_SERVERS = listOf(
+            "stun:stun.l.google.com:19302",
+            "stun:stun1.l.google.com:19302",
+        )
+
+        internal fun pickBestHost(devices: List<Device>, selfId: String?): Device? = devices
+            .asSequence()
+            .filter { it.online && it.deviceId.isNotBlank() && it.deviceId != selfId }
+            .filter { (it.caps["gpu_host"] as? JsonPrimitive)?.booleanOrNull == true && (it.caps["host_available"] as? JsonPrimitive)?.booleanOrNull == true }
+            .sortedWith(compareByDescending<Device> { it.sameLanHint }.thenBy { (it.caps["host_load"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull() ?: 0.0 })
+            .firstOrNull()
+
+        internal fun hostSignature(devices: List<Device>, selfId: String?): String = devices
+            .asSequence()
+            .filter { it.online && it.deviceId.isNotBlank() && it.deviceId != selfId }
+            .filter { (it.caps["gpu_host"] as? JsonPrimitive)?.booleanOrNull == true && (it.caps["host_available"] as? JsonPrimitive)?.booleanOrNull == true }
+            .sortedBy { it.deviceId }
+            .joinToString(";") { d ->
+                val p2p = (d.caps["p2p_allowed"] as? JsonPrimitive)?.booleanOrNull == true
+                "${d.deviceId}:${d.sameLanHint}:$p2p"
+            }
+
+        internal fun stunServersFor(host: Device?): List<String> =
+            if (host != null && (host.caps["p2p_allowed"] as? JsonPrimitive)?.booleanOrNull == true) STUN_SERVERS else emptyList()
+
         const val TICK_MS = 100L
         const val IDLE_TICK_MS = 1_000L
         const val WINDOW_MS = 500L
         const val WINDOW_STEP_SAMPLES = 24_000L  // 0.5 s at 48 kHz
         const val PRELOAD_LEAD_SAMPLES = 20L * OFFLOAD_SR
-        const val START_LEAD_SAMPLES = 3L * OFFLOAD_SR / 2  // 1.5 s
-        const val AHEAD_SAMPLES = 2L * OFFLOAD_SR
+        const val PRELOAD_BUFFER_SAMPLES = 6L * OFFLOAD_SR
+        const val HOST_BACKUP_LEAD_SAMPLES = 4L * OFFLOAD_SR
+        const val HOST_BACKUP_RELEASE_SAMPLES = 7L * OFFLOAD_SR
+        const val HOST_GAP_SAMPLES = 300L * OFFLOAD_SR / 1000L
+        const val HOST_GAP_WINDOW_MS = 30_000L
+        const val NPU_SWITCH_BUFFER_SAMPLES = 3L * OFFLOAD_SR
+        const val NPU_KEEP_BUFFER_SAMPLES = OFFLOAD_SR.toLong()
+        const val LOW_BUFFER_LOG_INTERVAL_MS = 5_000L
+        const val START_LEAD_SAMPLES = 48_000L  // 1.0 s
+        // Include enough input past the requested window for a complete MDX inference block.
+        const val AHEAD_SAMPLES = 6L * OFFLOAD_SR
         const val MAX_CLUSTER_SAMPLES = 120L * OFFLOAD_SR
-        const val ICE_TIMEOUT_MS = 3_000L
-        const val RETRY_MS = 10_000L
+        const val ICE_TIMEOUT_LAN_MS = 3_500L
+        const val ICE_TIMEOUT_P2P_MS = 12_000L
+        const val RETRY_MS = 8_000L
+        const val CONNECT_WAIT_RETRY_MS = 1_000L
         const val MISSING_RETRY_MS = 200L
         const val IDLE_CLOSE_MS = 60_000L
         const val BUFFER_HIGH_WATER = 1024L * 1024L

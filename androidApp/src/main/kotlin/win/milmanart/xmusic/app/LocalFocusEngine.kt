@@ -1,0 +1,996 @@
+package win.milmanart.xmusic.app
+
+import android.content.Context
+import android.os.Build
+import android.system.Os
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtEpDevice
+import ai.onnxruntime.OrtHardwareDevice.OrtHardwareDeviceType
+import ai.onnxruntime.OrtException
+import ai.onnxruntime.OrtSession
+import ai.onnxruntime.providers.NNAPIFlags
+import ai.onnxruntime.qnnpluginep.getEpName
+import ai.onnxruntime.qnnpluginep.getLibraryPath
+import io.ktor.client.HttpClient
+import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.HttpHeaders
+import io.ktor.http.isSuccess
+import io.ktor.utils.io.readAvailable
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.security.MessageDigest
+import java.util.EnumSet
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.audio.MdxNative
+import win.milmanart.xmusic.offload.LocalFocus
+import win.milmanart.xmusic.offload.LocalFocusState
+import win.milmanart.xmusic.offload.OffloadNow
+import win.milmanart.xmusic.xlog
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * On-device MDX-Net Inst HQ 4 vocal remover (phase M4): fallback when Focus mode is enabled without a
+ * reachable PC GPU host. Model weights download once to app storage with SHA-256 verification; decoded
+ * and separated audio stay strictly in RAM via xcore.
+ */
+class LocalFocusEngine(
+    private val context: Context,
+    private val http: HttpClient,
+) : LocalFocus {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
+
+    private val _state = MutableStateFlow<LocalFocusState>(LocalFocusState.Idle)
+    override val state: StateFlow<LocalFocusState> = _state.asStateFlow()
+    private val hasPortableQnn: Boolean by lazy {
+        supportsQnnPlugin() &&
+            runCatching { context.assets.list("qnn-models")?.contains(QNN_CANDIDATE_ASSET.substringAfterLast('/')) == true }
+                .getOrDefault(false)
+    }
+
+    private var active = false
+    private var nowProvider: (() -> OffloadNow?)? = null
+    private var workerJob: Job? = null
+    private val workerLock = Mutex()
+    private var retryAt = 0L
+    private var idleUnloadJob: Job? = null
+
+    @Volatile
+    private var seekVersion = 0L
+
+    @Volatile
+    private var trackVersion = 0L
+
+    private var env: OrtEnvironment? = null
+    private var session: OrtSession? = null
+    private val acceleratorStarting = AtomicBoolean()
+    private var acceleratorStartTimedOut = false
+    private var qnnDevices: List<OrtEpDevice>? = null
+    private var candidatePreparation: Job? = null
+    private var candidateRejected = false
+    private var candidateRecoveryAttempted = false
+    private var activeModelFile: File? = null
+    private val candidateContext by lazy {
+        File(context.cacheDir, "$QNN_CONTEXT_CACHE_PREFIX${Build.FINGERPRINT.hashCode().toUInt().toString(16)}.onnx")
+    }
+    private var inputName: String = "input"
+    private var backendName: String = ""
+    private val diagnostics = FocusDiagnostics(REALTIME_DEMOTE_MS)
+    private var firstChunkForSession = true
+    private var candidateProfile: OrtSession? = null
+    private var candidateProfileBlocks = 0
+    private var backendTier = 0  // 0 = QNN HTP (strict), 1 = QNN GPU, 2 = QNN HTP (hybrid), 3 = NNAPI FP16, 4 = XNNPACK CPU
+
+    // Reusable work buffers kept off-GC between chunks inside the single worker coroutine.
+    private var pcm48Buf: ShortArray? = null
+    private var readBuf: ShortArray? = null
+    private var pcmOutBuf: ShortArray? = null
+    private var specArray: FloatArray? = null
+    private var outSpecArray: FloatArray? = null
+    private var directSpecBuf: FloatBuffer? = null
+
+    fun diagnosticsReport(version: String, source: String?): String =
+        diagnostics.report(version, android.os.Build.MODEL, android.os.Build.VERSION.SDK_INT, source)
+
+    private fun diagnostic(message: String) {
+        diagnostics.event(message)
+        xlog("localFocus: $message")
+    }
+
+    override fun setActive(active: Boolean, now: () -> OffloadNow?) {
+        scope.launch {
+            nowProvider = now
+            if (this@LocalFocusEngine.active == active) {
+                if (active && workerJob?.isActive != true && Platform.monoMs() >= retryAt) startWorker()
+                return@launch
+            }
+            this@LocalFocusEngine.active = active
+            if (active) {
+                idleUnloadJob?.cancel()
+                idleUnloadJob = null
+                retryAt = 0L
+                startWorker()
+            } else {
+                stopWorker()
+                _state.value = LocalFocusState.Idle
+                scheduleIdleUnload()
+            }
+        }
+    }
+
+    override fun onSeek() {
+        seekVersion += 1L
+    }
+
+    override fun onTrackChanged() {
+        trackVersion += 1L
+    }
+
+    private fun startWorker() {
+        workerJob?.cancel()
+        workerJob = scope.launch {
+            workerLock.withLock {
+                try {
+                    runLoop()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    val msg = "${t::class.simpleName}: ${t.message ?: "error"}"
+                    diagnostic(msg)
+                    closeSession()
+                    retryAt = Platform.monoMs() + ERROR_RETRY_MS
+                    if (active) _state.value = LocalFocusState.Unavailable(msg)
+                }
+            }
+        }
+    }
+
+    private fun stopWorker() {
+        workerJob?.cancel()
+    }
+
+    private fun scheduleIdleUnload() {
+        idleUnloadJob?.cancel()
+        idleUnloadJob = scope.launch {
+            delay(IDLE_UNLOAD_MS)
+            workerLock.withLock {
+                if (!active) closeSession()
+            }
+        }
+    }
+
+    private suspend fun runLoop() {
+        val rawModel = ensureModel()
+        if (!active) return
+        val staticModel = ensureStaticModel(rawModel)
+        activeModelFile = staticModel
+        if (!active) return
+        ensureSession(staticModel)
+        if (!active) return
+        _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+
+        var boundTrackId = -1L
+        var epoch = 0
+        var segStart = 0L
+        var lastChunkMs = 0L
+        var warmupDone = false
+        var slowChunks = 0
+        var lastTier = backendTier
+        var handledSeek = seekVersion
+        var handledTrack = trackVersion
+
+        while (active && scope.isActive) {
+            maybeUsePreparedQnn()
+            val n = nowProvider?.invoke()
+            if (n == null) {
+                boundTrackId = -1L
+                delay(120)
+                continue
+            }
+
+            val info = n.track.info()
+            if (n.track.id != boundTrackId || handledTrack != trackVersion || handledSeek != seekVersion) {
+                handledTrack = trackVersion
+                handledSeek = seekVersion
+                boundTrackId = n.track.id
+                epoch = n.track.instReset()
+                val leadStart = max(0L, n.cursor + START_LEAD_SAMPLES)
+                segStart = if (info.durationSamples > 0L) min(leadStart, info.durationSamples) else leadStart
+                xlog("localFocus: track=${boundTrackId} epoch=$epoch start=${segStart / 48}ms ($backendName)")
+            }
+
+            if (segStart >= n.cursor + AHEAD_SAMPLES) {
+                delay(120)
+                continue
+            }
+
+            if (info.durationSamples > 0L && segStart >= info.durationSamples) {
+                delay(250)
+                continue
+            }
+
+            // Never spend time rendering past audio if a chunk finished slower than real-time.
+            val computeLead = lastChunkMs.coerceIn(0L, 5_500L) * 48L
+            if (segStart + MdxNative.STEP_48 <= n.cursor + computeLead + START_LEAD_SAMPLES) {
+                val jumped = n.cursor + computeLead + START_LEAD_SAMPLES
+                if (info.durationSamples <= 0L || jumped < info.durationSamples) {
+                    segStart = jumped
+                    epoch = n.track.instReset()
+                    xlog("localFocus: catch up to ${segStart / 48}ms (chunk=${lastChunkMs}ms)")
+                }
+            }
+
+            val sv = seekVersion
+            val tv = trackVersion
+            val padLeft = if (segStart < MdxNative.TRIM_48) (MdxNative.TRIM_48 - segStart).toInt() else 0
+            val readFrom = max(0L, segStart - MdxNative.TRIM_48)
+            val need = MdxNative.CHUNK_48 - padLeft
+
+            val rBuf = readBuf ?: ShortArray(MdxNative.CHUNK_48 * 2).also { readBuf = it }
+            val got = n.track.origRead(readFrom, rBuf, need)
+            val atEof = (info.contentLength > 0L && info.bytesResident >= info.contentLength &&
+                readFrom + got >= info.decodedUntil) ||
+                (info.durationSamples > 0L && readFrom + got >= info.durationSamples)
+
+            if (got < need && !atEof) {
+                delay(80)
+                continue
+            }
+            if (got == 0 && atEof) {
+                delay(250)
+                continue
+            }
+
+            val pcm48 = pcm48Buf ?: ShortArray(MdxNative.CHUNK_48 * 2).also { pcm48Buf = it }
+            pcm48.fill(0)
+            if (got > 0) {
+                System.arraycopy(rBuf, 0, pcm48, padLeft * 2, got * 2)
+            }
+
+            val spec = specArray ?: FloatArray(MdxNative.SPEC_FLOATS).also { specArray = it }
+            val pcmOut = pcmOutBuf ?: ShortArray(MdxNative.STEP_48 * 2).also { pcmOutBuf = it }
+
+            val tChunk0 = Platform.monoMs()
+            val ok = withContext(Dispatchers.Default) {
+                inferChunk(pcm48, spec, pcmOut)
+            }
+            if (backendTier != lastTier) {
+                lastTier = backendTier
+                warmupDone = false
+                slowChunks = 0
+            }
+            if (ok) {
+                lastChunkMs = Platform.monoMs() - tChunk0
+                if (backendTier < 4) {
+                    if (!warmupDone) {
+                        warmupDone = true
+                        slowChunks = 0
+                    } else if (lastChunkMs > REALTIME_DEMOTE_MS) {
+                        slowChunks++
+                        if (slowChunks >= 2) {
+                            diagnostic("$backendName too slow (${lastChunkMs}ms per chunk), demoting")
+                            env?.let { ortEnv ->
+                                demoteBackend(ortEnv)
+                                _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+                            }
+                            lastTier = backendTier
+                            warmupDone = false
+                            slowChunks = 0
+                        }
+                    } else {
+                        slowChunks = 0
+                    }
+                }
+            }
+            if (!ok) {
+                delay(100)
+                continue
+            }
+            if (candidateProfile != null && ++candidateProfileBlocks >= 3) finishCandidateProfile()
+            if (!active || sv != seekVersion || tv != trackVersion) continue
+            val afterNow = nowProvider?.invoke()
+            if (afterNow == null || afterNow.track.id != boundTrackId) continue
+
+            val validEnd = if (atEof && info.decodedUntil > segStart) {
+                min(MdxNative.STEP_48.toLong(), info.decodedUntil - segStart).toInt()
+            } else {
+                MdxNative.STEP_48
+            }
+            if (validEnd > 0) {
+                if (!afterNow.track.instWrite(epoch, segStart, pcmOut, validEnd)) {
+                    // Epoch superseded elsewhere (e.g. PC WebRTC link became OPEN or seek raced).
+                    boundTrackId = -1L
+                    continue
+                }
+            }
+            segStart += MdxNative.STEP_48
+        }
+    }
+
+    private suspend fun inferChunk(pcm48: ShortArray, spec: FloatArray, pcmOut: ShortArray): Boolean {
+        val t0 = Platform.monoMs()
+        if (!MdxNative.forward(pcm48, MdxNative.CHUNK_48, spec)) return false
+        val tStft = Platform.monoMs()
+
+        val outSpec = outSpecArray ?: FloatArray(MdxNative.SPEC_FLOATS).also { outSpecArray = it }
+        val inRms = sampledRms(spec)
+
+        val buf = directSpecBuf ?: ByteBuffer.allocateDirect(MdxNative.SPEC_FLOATS * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .also { directSpecBuf = it }
+
+        var ok = false
+        var inferenceMs = 0L
+        for (attempt in 0..4) {
+            val ortEnv = env ?: return false
+            val sess = session ?: return false
+            buf.clear()
+            buf.put(spec)
+            buf.flip()
+            try {
+                OnnxTensor.createTensor(ortEnv, buf, INPUT_SHAPE).use { tensor ->
+                    val modelStart = Platform.monoMs()
+                    sess.run(mapOf(inputName to tensor)).use { result ->
+                        inferenceMs = Platform.monoMs() - modelStart
+                        val outTensor = result[0] as? OnnxTensor ?: error("unexpected ORT output type")
+                        val outBuf = outTensor.floatBuffer
+                        outBuf.rewind()
+                        outBuf.get(outSpec)
+                        val outRms = sampledRms(outSpec)
+                        if (outRms.isNaN() || outRms.isInfinite() || outRms > inRms * 4f + 1f) {
+                            throw OrtException("invalid output rms=$outRms (in=$inRms) on $backendName")
+                        }
+                        ok = true
+                    }
+                }
+                break
+            } catch (e: OrtException) {
+                if (backendTier < 4 && attempt < 4) {
+                    val failedContext = backendName == QNN_PORTABLE_BACKEND && e.code == OrtException.OrtErrorCode.ORT_EP_FAIL
+                    diagnostic("$backendName failed (${e.message}), demoting tier")
+                    demoteBackend(ortEnv)
+                    if (failedContext) rebuildFailedQnnContext(ortEnv)
+                    _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+                } else {
+                    throw e
+                }
+            }
+        }
+        if (!ok) return false
+        val tRun = Platform.monoMs()
+        if (!MdxNative.inverse(outSpec, COMPENSATE, pcmOut, MdxNative.STEP_48)) return false
+        val tEnd = Platform.monoMs()
+        val stftMs = tStft - t0
+        val istftMs = tEnd - tRun
+        val totalMs = tEnd - t0
+        diagnostics.chunk(backendName, firstChunkForSession, stftMs, inferenceMs, istftMs, totalMs)
+        xlog("localFocus: chunk stft=${stftMs}ms ort=${inferenceMs}ms istft=${istftMs}ms total=${totalMs}ms " +
+            "budget=${REALTIME_DEMOTE_MS}ms warmup=$firstChunkForSession ($backendName)")
+        firstChunkForSession = false
+        return true
+    }
+
+    private fun sampledRms(arr: FloatArray): Float {
+        var sum = 0.0
+        var count = 0
+        var i = 0
+        while (i < arr.size) {
+            val v = arr[i]
+            if (v.isNaN() || v.isInfinite()) return Float.NaN
+            sum += v.toDouble() * v.toDouble()
+            count++
+            i += 16
+        }
+        return if (count > 0) kotlin.math.sqrt(sum / count).toFloat() else 0f
+    }
+
+    private suspend fun ensureModel(): File = withContext(Dispatchers.IO) {
+        val dir = File(context.filesDir, "models").apply { mkdirs() }
+        val target = File(dir, MODEL_FILE)
+        if (target.isFile && target.length() == MODEL_SIZE) {
+            return@withContext target
+        }
+        val part = File(dir, "$MODEL_FILE.part")
+        part.delete()
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        var downloaded = 0L
+        var lastPct = -1
+        _state.value = LocalFocusState.Downloading(0, 0L, MODEL_SIZE)
+        xlog("localFocus: downloading $MODEL_FILE ($MODEL_SIZE bytes)")
+
+        try {
+            http.prepareGet(MODEL_URL) {
+                header(HttpHeaders.UserAgent, "xMusic-Android")
+            }.execute { resp ->
+                if (!resp.status.isSuccess()) {
+                    error("model download HTTP ${resp.status.value}")
+                }
+                val ch = resp.bodyAsChannel()
+                val buf = ByteArray(64 * 1024)
+                FileOutputStream(part).use { out ->
+                    while (true) {
+                        val n = ch.readAvailable(buf, 0, buf.size)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        out.write(buf, 0, n)
+                        digest.update(buf, 0, n)
+                        downloaded += n
+                        val pct = ((downloaded * 100L) / MODEL_SIZE).toInt().coerceIn(0, 100)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            _state.value = LocalFocusState.Downloading(pct, downloaded, MODEL_SIZE)
+                        }
+                    }
+                }
+            }
+            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            if (hex != MODEL_SHA256) {
+                error("model SHA-256 mismatch ($hex)")
+            }
+            if (!part.renameTo(target)) {
+                part.copyTo(target, overwrite = true)
+                part.delete()
+            }
+            xlog("localFocus: model ready (${target.length()} bytes)")
+            target
+        } catch (t: Throwable) {
+            part.delete()
+            throw t
+        }
+    }
+
+    private suspend fun ensureStaticModel(rawModelFile: File): File = withContext(Dispatchers.IO) {
+        val dir = rawModelFile.parentFile ?: File(context.filesDir, "models").apply { mkdirs() }
+        val target = File(dir, STATIC_MODEL_FILE)
+        val expectedSize = rawModelFile.length() - 20L
+        if (target.isFile && (target.length() == expectedSize || target.length() == rawModelFile.length())) {
+            return@withContext target
+        }
+        val t0 = Platform.monoMs()
+        val patched = runCatching { OnnxStaticPatcher.freezeBatchSize(rawModelFile, target) }
+            .onFailure {
+                target.delete()
+                xlog("localFocus: static model patch failed (${it.message})")
+            }
+            .getOrDefault(false)
+        if (patched && target.isFile) {
+            xlog("localFocus: static model ready (${target.length()} B) in ${Platform.monoMs() - t0}ms")
+            target
+        } else {
+            rawModelFile
+        }
+    }
+
+    private suspend fun ensureSession(modelFile: File) = withContext(Dispatchers.IO) {
+        if (session != null) return@withContext
+        _state.value = LocalFocusState.Loading
+        diagnostic("initializing ONNX Runtime")
+        val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
+        if (qnnDevices == null) qnnDevices = discoverQnnDevices(ortEnv)
+        if (hasPortableQnn && qnnDevice(OrtHardwareDeviceType.NPU) != null) {
+            backendTier = 4
+            if (candidateContext.isFile) maybeUsePreparedQnn()
+            if (session == null) {
+                createCpuSession(ortEnv, modelFile)
+                if (!candidateRejected) prepareQnnContext(ortEnv)
+            }
+        } else {
+            openTierSession(ortEnv, modelFile)
+        }
+    }
+
+    private fun supportsQnnPlugin(): Boolean =
+        Build.VERSION.SDK_INT >= 27 && Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a"
+
+    private fun discoverQnnDevices(ortEnv: OrtEnvironment): List<OrtEpDevice> {
+        if (!supportsQnnPlugin()) {
+            diagnostic("QNN plugin skipped (API ${Build.VERSION.SDK_INT}, ABI ${Build.SUPPORTED_ABIS.firstOrNull()})")
+            return emptyList()
+        }
+        return try {
+            // Let the QNN provider detect the device. Snapdragon firmware can advertise QTI.
+            if (Build.VERSION.SDK_INT >= 31) diagnostic("QNN SoC: ${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}")
+            diagnostic("preparing Qualcomm DSP libraries")
+            val qnnDir = ensureQnnSkelDir()
+            val natDir = context.applicationInfo.nativeLibraryDir
+            val qnnPrefix = if (qnnDir != null) "${qnnDir.absolutePath};" else ""
+            Os.setenv("ADSP_LIBRARY_PATH", "$qnnPrefix$natDir;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp", true)
+            val epName = getEpName()
+            ortEnv.registerExecutionProviderLibrary(epName, getLibraryPath())
+            ortEnv.epDevices.filter { it.epName == epName }.also { devices ->
+                diagnostic("QNN devices: ${devices.joinToString { it.device.type.name }.ifEmpty { "none" }}")
+            }
+        } catch (e: Exception) {
+            diagnostic("QNN plugin unavailable (${e.message})")
+            emptyList()
+        } catch (e: LinkageError) {
+            diagnostic("QNN plugin unavailable (${e.message})")
+            emptyList()
+        }
+    }
+
+    private fun qnnDevice(type: OrtHardwareDeviceType): OrtEpDevice? =
+        qnnDevices?.firstOrNull { it.device.type == type }
+
+    private fun OrtSession.SessionOptions.addQnnDevice(type: OrtHardwareDeviceType, options: Map<String, String>) {
+        val device = qnnDevice(type) ?: error("no Qualcomm $type device")
+        addExecutionProvider(listOf(device), options)
+    }
+
+    private fun ensureQnnSkelDir(): File? = runCatching {
+        val names = context.assets.list("qnn")?.filter { it.endsWith(".so") }.orEmpty()
+        if (names.isEmpty()) return null
+        val dir = File(context.filesDir, "qnn").apply { mkdirs() }
+        val pkgVer = runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode.toString()
+            else @Suppress("DEPRECATION") info.versionCode.toString()
+        }.getOrDefault("0")
+        val marker = File(dir, ".ver")
+        val fresh = marker.isFile && runCatching { marker.readText().trim() == pkgVer }.getOrDefault(false) &&
+            names.all { File(dir, it).let { f -> f.isFile && f.length() > 100_000L } }
+        if (fresh) return dir
+        for (name in names) {
+            val dst = File(dir, name)
+            val tmp = File(dir, "$name.tmp")
+            tmp.delete()
+            context.assets.open("qnn/$name").use { inp ->
+                FileOutputStream(tmp).use { out -> inp.copyTo(out) }
+            }
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+                tmp.delete()
+            }
+        }
+        marker.writeText(pkgVer)
+        xlog("localFocus: extracted ${names.size} QNN skels to ${dir.absolutePath}")
+        dir
+    }.onFailure { diagnostic("qnn skel extract failed (${it.message})") }.getOrNull()
+
+    private suspend fun demoteBackend(ortEnv: OrtEnvironment) {
+        val wasPortableQnn = backendName == QNN_PORTABLE_BACKEND
+        if (wasPortableQnn) candidateRejected = true
+        closeSession()
+        backendTier = if (wasPortableQnn) 4 else (backendTier + 1).coerceAtMost(4)
+        val modelDir = File(context.filesDir, "models")
+        val modelFile = activeModelFile
+            ?: File(modelDir, STATIC_MODEL_FILE).takeIf { it.isFile }
+            ?: File(modelDir, MODEL_FILE)
+        openTierSession(ortEnv, modelFile)
+    }
+
+    private fun rebuildFailedQnnContext(ortEnv: OrtEnvironment) {
+        if (candidateContext.exists() && !candidateContext.delete()) {
+            diagnostic("QNN U16/U8 failed context could not be removed")
+            return
+        }
+        if (candidateRecoveryAttempted) return
+        candidateRecoveryAttempted = true
+        candidatePreparation = null
+        candidateRejected = false
+        diagnostic("Rebuilding failed QNN U16/U8 context once in the background")
+        prepareQnnContext(ortEnv)
+    }
+
+    private fun extractQnnCandidate(): File? {
+        val input = try {
+            context.assets.open(QNN_CANDIDATE_ASSET)
+        } catch (_: java.io.FileNotFoundException) {
+            return null
+        }
+        val model = File(context.filesDir, "models/inst_hq_4_qnn_u16u8.qa.onnx")
+        val temp = File(model.parentFile, "${model.name}.tmp")
+        return try {
+            input.use { from -> temp.outputStream().use { to -> from.copyTo(to) } }
+            if (!temp.renameTo(model)) error("could not install QNN candidate")
+            model
+        } catch (e: Exception) {
+            diagnostic("QNN candidate extraction failed (${e.message})")
+            null
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private class AcceleratorStartDeferred(message: String, val timedOut: Boolean = false) : Exception(message)
+
+    private suspend fun createAcceleratedSession(
+        label: String,
+        timeoutMs: Long = ACCELERATOR_INIT_MS,
+        initialize: () -> OrtSession,
+    ): OrtSession {
+        diagnostic("starting $label")
+        var opened: OrtSession? = null
+        try {
+            // QNN can block in JNI. Keep the native call off the playback worker and
+            // allow only one such call in flight, even if the caller is cancelled.
+            val ready = withTimeoutOrNull(timeoutMs) {
+                opened = suspendCancellableCoroutine { continuation ->
+                    if (!acceleratorStarting.compareAndSet(false, true)) {
+                        continuation.resumeWithException(AcceleratorStartDeferred("previous accelerator startup still running"))
+                    } else {
+                        scope.launch(Dispatchers.IO) {
+                            val result = runCatching(initialize)
+                            acceleratorStarting.set(false)
+                            result.fold(
+                                onSuccess = { created ->
+                                    continuation.resume(created) { _, abandoned, _ -> closeAbandonedSession(abandoned) }
+                                },
+                                onFailure = continuation::resumeWithException,
+                            )
+                        }
+                    }
+                }
+                true
+            }
+            if (ready != true) {
+                throw AcceleratorStartDeferred("$label startup timed out after ${timeoutMs / 1000}s", timedOut = true)
+            }
+            return checkNotNull(opened).also { opened = null }
+        } finally {
+            opened?.let(::closeAbandonedSession)
+        }
+    }
+
+    private fun closeAbandonedSession(session: OrtSession) {
+        scope.launch(Dispatchers.IO) { runCatching { session.close() } }
+    }
+
+    private fun prepareQnnContext(ortEnv: OrtEnvironment) {
+        if (candidatePreparation != null || candidateContext.isFile) return
+        candidatePreparation = scope.launch(Dispatchers.IO) {
+            val temp = File(candidateContext.parentFile, "${candidateContext.name}.part")
+            try {
+                diagnostic("preparing portable QNN U16/U8 model")
+                val model = extractQnnCandidate() ?: return@launch
+                createAcceleratedSession("QNN U16/U8 device compilation", QNN_COMPILE_MS) {
+                    temp.delete()
+                    try {
+                        OrtSession.SessionOptions().use { opts ->
+                            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                            opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                            opts.addConfigEntry("ep.context_enable", "1")
+                            opts.addConfigEntry("ep.context_embed_mode", "1")
+                            opts.addConfigEntry("ep.context_file_path", temp.absolutePath)
+                            opts.addConfigEntry("ep.qnnexecutionprovider.enable_htp_prepare_only", "1")
+                            opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
+                                "backend_type" to "htp",
+                                "offload_graph_io_quantization" to "0",
+                                "htp_graph_finalization_optimization_mode" to "1",
+                            ))
+                            ortEnv.createSession(model.absolutePath, opts)
+                        }.also {
+                            if (temp.isFile && temp.length() > 1024L && temp.renameTo(candidateContext)) {
+                                diagnostic("QNN U16/U8 context saved")
+                            } else {
+                                diagnostic("QNN U16/U8 context was not saved")
+                            }
+                        }
+                    } finally {
+                        temp.delete()
+                    }
+                }.use { /* The context loads into a separate inference session. */ }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagnostic("QNN U16/U8 compilation unavailable (${e.message})")
+            } catch (e: LinkageError) {
+                diagnostic("QNN U16/U8 compilation unavailable (${e.message})")
+            }
+        }
+    }
+
+    private suspend fun maybeUsePreparedQnn() {
+        if (!hasPortableQnn || qnnDevice(OrtHardwareDeviceType.NPU) == null || backendTier != 4 || candidateRejected ||
+            qnnDevice(OrtHardwareDeviceType.NPU) == null || candidatePreparation?.isActive == true
+        ) return
+        val ortEnv = env ?: return
+        if (!candidateContext.isFile) return
+        val profile = File(context.cacheDir, "xmusic-qnn-profile-${System.nanoTime()}")
+        val prepared = try {
+            createAcceleratedSession("cached QNN U16/U8") {
+                OrtSession.SessionOptions().use { opts ->
+                    opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                    opts.enableProfiling(profile.absolutePath)
+                    opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
+                        "backend_type" to "htp",
+                        "htp_performance_mode" to HTP_PERFORMANCE_MODE,
+                    ))
+                    ortEnv.createSession(candidateContext.absolutePath, opts)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            diagnostic("QNN U16/U8 cache unavailable (${e.message})")
+            if (e is AcceleratorStartDeferred) {
+                candidateRejected = true
+            } else {
+                candidateContext.delete()
+                candidateRejected = candidatePreparation != null
+                if (!candidateRejected) prepareQnnContext(ortEnv)
+            }
+            return
+        } catch (e: LinkageError) {
+            candidateRejected = true
+            diagnostic("QNN U16/U8 cache unavailable (${e.message})")
+            return
+        }
+        closeSession()
+        useSession(prepared, QNN_PORTABLE_BACKEND)
+        backendTier = 0
+        candidateProfile = prepared
+        candidateProfileBlocks = 0
+        diagnostic("QNN U16/U8 ready from device context")
+        _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+    }
+
+    private suspend fun openTierSession(ortEnv: OrtEnvironment, modelFile: File) {
+        try {
+            if (!acceleratorStartTimedOut && openAcceleratedTier(ortEnv, modelFile)) return
+        } catch (e: AcceleratorStartDeferred) {
+            if (e.timedOut) acceleratorStartTimedOut = true
+            diagnostic("${e.message}, falling back to CPU")
+        }
+        backendTier = 4
+        diagnostic("starting CPU session")
+        createCpuSession(ortEnv, modelFile)
+    }
+
+    private suspend fun openAcceleratedTier(
+        ortEnv: OrtEnvironment,
+        modelFile: File,
+    ): Boolean {
+        if (backendTier == 0 && qnnDevice(OrtHardwareDeviceType.NPU) == null) backendTier = 1
+        if (backendTier == 0) {
+            val ctxFile = File(modelFile.parentFile, CTX_CACHE_FILE)
+            if (ctxFile.isFile && ctxFile.length() > 1024L) {
+                try {
+                    val t0 = Platform.monoMs()
+                    val cached = createAcceleratedSession("cached QNN HTP FP16") {
+                        OrtSession.SessionOptions().use { opts ->
+                            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                            opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                            opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
+                                "backend_type" to "htp",
+                                "htp_performance_mode" to HTP_PERFORMANCE_MODE,
+                                "profiling_level" to "off",
+                            ))
+                            ortEnv.createSession(ctxFile.absolutePath, opts)
+                        }
+                    }
+                    useSession(cached, "QNN HTP FP16")
+                    diagnostic("session loaded from ctx cache in ${Platform.monoMs() - t0}ms ($backendName)")
+                    return true
+                } catch (t: Throwable) {
+                    if (t is CancellationException || t is AcceleratorStartDeferred) throw t
+                    diagnostic("QNN ctx cache load failed (${t.message}), rebuilding")
+                    ctxFile.delete()
+                }
+            }
+            try {
+                val t0 = Platform.monoMs()
+                val compiled = createAcceleratedSession("QNN HTP FP16 compile") {
+                    val tmpCtx = File(modelFile.parentFile, "$CTX_CACHE_FILE.tmp").apply { delete() }
+                    try {
+                        OrtSession.SessionOptions().use { opts ->
+                            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                            opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                            opts.addConfigEntry("ep.context_enable", "1")
+                            opts.addConfigEntry("ep.context_embed_mode", "1")
+                            opts.addConfigEntry("ep.context_file_path", tmpCtx.absolutePath)
+                            opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
+                                "backend_type" to "htp",
+                                "enable_htp_fp16_precision" to "1",
+                                "htp_performance_mode" to HTP_PERFORMANCE_MODE,
+                                "htp_graph_finalization_optimization_mode" to "1",
+                                "profiling_level" to "off",
+                            ))
+                            ortEnv.createSession(modelFile.absolutePath, opts).also {
+                                if (tmpCtx.isFile && tmpCtx.length() > 1024L && !tmpCtx.renameTo(ctxFile)) {
+                                    diagnostic("could not save QNN context cache")
+                                }
+                            }
+                        }
+                    } finally {
+                        tmpCtx.delete()
+                    }
+                }
+                useSession(compiled, "QNN HTP FP16")
+                diagnostic("session compiled in ${Platform.monoMs() - t0}ms ($backendName)")
+                return true
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is AcceleratorStartDeferred) throw t
+                diagnostic("QNN HTP strict unavailable (${t.message}), trying QNN GPU")
+                backendTier = 1
+            }
+        }
+        if (backendTier == 1 && qnnDevice(OrtHardwareDeviceType.GPU) == null) backendTier = 2
+        if (backendTier == 1) {
+            try {
+                val t0 = Platform.monoMs()
+                val gpu = createAcceleratedSession("QNN GPU") {
+                    OrtSession.SessionOptions().use { opts ->
+                        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                        opts.addQnnDevice(OrtHardwareDeviceType.GPU, mapOf(
+                            "backend_type" to "gpu",
+                            "profiling_level" to "off",
+                        ))
+                        ortEnv.createSession(modelFile.absolutePath, opts)
+                    }
+                }
+                useSession(gpu, "QNN GPU")
+                diagnostic("session loaded in ${Platform.monoMs() - t0}ms ($backendName)")
+                return true
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is AcceleratorStartDeferred) throw t
+                diagnostic("QNN GPU unavailable (${t.message}), trying QNN HTP hybrid")
+                backendTier = 2
+            }
+        }
+        if (backendTier == 2 && qnnDevice(OrtHardwareDeviceType.NPU) == null) backendTier = 3
+        if (backendTier == 2) {
+            try {
+                val t0 = Platform.monoMs()
+                val hybrid = createAcceleratedSession("QNN HTP hybrid") {
+                    OrtSession.SessionOptions().use { opts ->
+                        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
+                            "backend_type" to "htp",
+                            "enable_htp_fp16_precision" to "1",
+                            "htp_performance_mode" to HTP_PERFORMANCE_MODE,
+                            "htp_graph_finalization_optimization_mode" to "1",
+                            "profiling_level" to "off",
+                        ))
+                        ortEnv.createSession(modelFile.absolutePath, opts)
+                    }
+                }
+                useSession(hybrid, "QNN HTP*")
+                diagnostic("session loaded in ${Platform.monoMs() - t0}ms ($backendName)")
+                return true
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is AcceleratorStartDeferred) throw t
+                diagnostic("QNN HTP hybrid unavailable (${t.message}), trying NNAPI FP16")
+                backendTier = 3
+            }
+        }
+        if (backendTier == 3) {
+            try {
+                val t0 = Platform.monoMs()
+                val nnapi = createAcceleratedSession("NNAPI FP16") {
+                    OrtSession.SessionOptions().use { opts ->
+                        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                    opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16, NNAPIFlags.CPU_DISABLED))
+                        ortEnv.createSession(modelFile.absolutePath, opts)
+                    }
+                }
+                useSession(nnapi, "NNAPI FP16")
+                diagnostic("session loaded in ${Platform.monoMs() - t0}ms ($backendName)")
+                return true
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is AcceleratorStartDeferred) throw t
+                diagnostic("NNAPI FP16 unavailable (${t.message}), falling back to XNNPACK/CPU")
+            }
+        }
+        return false
+    }
+
+    private fun useSession(opened: OrtSession, label: String) {
+        inputName = try {
+            opened.inputNames.first()
+        } catch (t: Throwable) {
+            runCatching { opened.close() }
+            throw t
+        }
+        session = opened
+        backendName = label
+    }
+
+    private fun createCpuSession(ortEnv: OrtEnvironment, modelFile: File) {
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        fun open(useXnnpack: Boolean): OrtSession = OrtSession.SessionOptions().use { opts ->
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            opts.setIntraOpNumThreads(threads)
+            if (useXnnpack) opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+            ortEnv.createSession(modelFile.absolutePath, opts)
+        }
+        val xnn = try {
+            open(useXnnpack = true)
+        } catch (e: OrtException) {
+            diagnostic("XNNPACK unavailable (${e.message}), using CPU")
+            null
+        }
+        useSession(xnn ?: open(useXnnpack = false), if (xnn != null) "XNNPACK ${threads}t" else "CPU ${threads}t")
+        diagnostic("session loaded ($backendName)")
+    }
+
+    private fun shortBackendName(): String = when (backendTier) {
+        0 -> when (backendName) {
+            QNN_PORTABLE_BACKEND -> "НПУ QNN U16/U8"
+            else -> "НПУ QNN"
+        }
+        1 -> "GPU QNN"
+        2 -> "НПУ QNN*"
+        3 -> "НПУ FP16"
+        else -> "CPU"
+    }
+
+    private fun finishCandidateProfile() {
+        val profiled = candidateProfile ?: return
+        candidateProfile = null
+        val path = runCatching { profiled.endProfiling() }
+            .onFailure { diagnostic("QNN profile unavailable (${it.message})") }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: return
+        val trace = File(path)
+        scope.launch(Dispatchers.IO) {
+            try {
+                summarizeOrtProfile(trace).forEach(::diagnostic)
+            } catch (e: Exception) {
+                diagnostic("QNN profile could not be read (${e.javaClass.simpleName})")
+            } finally {
+                trace.delete()
+            }
+        }
+    }
+
+    private fun closeSession() {
+        finishCandidateProfile()
+        runCatching { session?.close() }
+        session = null
+        firstChunkForSession = true
+    }
+
+    companion object {
+        private const val MODEL_URL =
+            "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_4.onnx"
+        private const val MODEL_FILE = "UVR-MDX-NET-Inst_HQ_4.onnx"
+        private const val STATIC_MODEL_FILE = "UVR-MDX-NET-Inst_HQ_4.static.onnx"
+        private const val QNN_CANDIDATE_ASSET = "qnn-models/inst_hq_4_u16u8.onnx"
+        private const val HTP_PERFORMANCE_MODE = "sustained_high_performance"
+        private const val ACCELERATOR_INIT_MS = 20_000L
+        private const val CTX_CACHE_FILE = "inst_hq_4_qnn_htp_qairt252.ctx.onnx"
+        private const val QNN_CONTEXT_CACHE_PREFIX = "inst_hq_4_qnn_u16u8_qairt252_v1_"
+        private const val QNN_PORTABLE_BACKEND = "QNN HTP U16/U8"
+        private const val QNN_COMPILE_MS = 120_000L
+        private const val MODEL_SIZE = 59_074_342L
+        private const val MODEL_SHA256 =
+            "3c4b5b9b05090fdf238f38ba5046813982d50e2a652e9cb3324ea79720c3c9c8"
+        private const val COMPENSATE = 1.019f
+        private const val START_LEAD_SAMPLES = 48_000L
+        private const val REALTIME_DEMOTE_MS = MdxNative.STEP_48 / 48L
+        private const val ERROR_RETRY_MS = 10_000L
+        private const val AHEAD_SAMPLES = 12L * 48_000L
+        private const val IDLE_UNLOAD_MS = 5 * 60_000L
+        private val INPUT_SHAPE = longArrayOf(1L, 4L, 2560L, 256L)
+    }
+}

@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.util.zip.ZipFile
 
 plugins {
     alias(libs.plugins.android.application)
@@ -27,8 +28,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // Bumped per release; -Pxmusic.versionCode=4 -Pxmusic.versionName=0.1.3 overrides for test builds.
-        versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 7
-        versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.6"
+        versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 34
+        versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.33"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild {
             cmake {
@@ -72,7 +73,64 @@ android {
 
     buildFeatures { compose = true }
 
-    packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
+    packaging {
+        resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+        jniLibs {
+            useLegacyPackaging = true
+            // Hexagon DSP skeletons are ELF32 QDSP6 (e_machine=164, 4KB-aligned) loaded by FastRPC from
+            // ADSP_LIBRARY_PATH, never by Android's dynamic linker. Keeping them in lib/arm64-v8a makes
+            // Android 15/16 PackageInstaller reject the APK; extract them into assets/qnn/ instead.
+            excludes += listOf(
+                "**/libQnn*Skel.so",
+                "**/libQnnDsp*.so",
+            )
+        }
+    }
+}
+
+val qnnSkelSource by configurations.creating {
+    isCanBeResolved = true
+    isCanBeConsumed = false
+}
+
+abstract class ExtractQnnSkelsTask : DefaultTask() {
+    @get:InputFiles
+    abstract val aarFiles: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun extract() {
+        val out = outputDir.get().asFile.resolve("qnn").apply { mkdirs() }
+        val skel = Regex("""jni/arm64-v8a/libQnnHtpV[0-9]+Skel[.]so""")
+        out.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
+        var extracted = 0
+        for (f in aarFiles.files) {
+            if (!f.name.endsWith(".aar") || !f.name.contains("qnn", ignoreCase = true)) continue
+            ZipFile(f).use { z ->
+                for (entry in z.entries().asSequence().filter { skel.matches(it.name) }) {
+                    val target = out.resolve(entry.name.substringAfterLast('/'))
+                    extracted++
+                    z.getInputStream(entry).use { inp ->
+                        target.outputStream().use { dst -> inp.copyTo(dst) }
+                    }
+                }
+            }
+        }
+        check(extracted > 0) { "No Hexagon HTP skeletons in the Qualcomm runtime AAR" }
+    }
+}
+
+val extractQnnSkels by tasks.registering(ExtractQnnSkelsTask::class) {
+    aarFiles.from(qnnSkelSource)
+    outputDir.set(layout.buildDirectory.dir("generated/qnnAssets"))
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(extractQnnSkels, ExtractQnnSkelsTask::outputDir)
+    }
 }
 
 dependencies {
@@ -88,6 +146,11 @@ dependencies {
     implementation(libs.androidx.credentials.play)
     implementation(libs.googleid)
     implementation(libs.androidx.fragment)
+    implementation(libs.play.services.code.scanner)
+    implementation(libs.onnxruntime.android)
+    implementation(libs.qnn.plugin)
+    implementation(libs.qnn.runtime)
+    qnnSkelSource(libs.qnn.runtime) { isTransitive = false }
     testImplementation(kotlin("test-junit"))
     testImplementation("junit:junit:4.13.2")
 }
@@ -101,6 +164,14 @@ for (type in listOf("debug", "qa")) {
     android.sourceSets.getByName(type) {
         res.srcDir("$debugNet/res")
         manifest.srcFile("$debugNet/AndroidManifest.xml")
+    }
+}
+
+for (type in listOf("qa", "release")) {
+    providers.gradleProperty("xmusic.$type.qnnAssetsDir").orNull?.let { dir ->
+        android.sourceSets.getByName(type) {
+            assets.srcDir(file(dir))
+        }
     }
 }
 
