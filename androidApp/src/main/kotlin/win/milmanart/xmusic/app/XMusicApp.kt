@@ -65,6 +65,8 @@ class XMusicApp : Application() {
         // Debug builds are not release-signed: the updater logs one line and stays idle.
         updates.start()
         watchNetwork()
+        // NPU caches of an older firmware / QAIRT / skel set would otherwise stay forever (~100 MB each).
+        Thread({ LocalFocusEngine.pruneStaleFiles(this) }, "xmusic-prune").apply { isDaemon = true }.start()
     }
 
     private fun watchNetwork() {

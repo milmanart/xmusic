@@ -96,9 +96,7 @@ class LocalFocusEngine(
     private var candidateRejected = false
     private var candidateRecoveryAttempted = false
     private var activeModelFile: File? = null
-    private val candidateContext by lazy {
-        File(context.cacheDir, "$QNN_CONTEXT_CACHE_PREFIX${Build.FINGERPRINT.hashCode().toUInt().toString(16)}.onnx")
-    }
+    private val candidateContext by lazy { File(context.cacheDir, candidateContextName()) }
     private var inputName: String = "input"
     private var backendName: String = ""
     private val diagnostics = FocusDiagnostics(REALTIME_DEMOTE_MS)
@@ -973,6 +971,63 @@ class LocalFocusEngine(
     companion object {
         private const val MODEL_URL =
             "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_4.onnx"
+        /** The compiled QNN context of this firmware: a new Android build (fingerprint) gets a new name. */
+        private fun candidateContextName(): String =
+            "$QNN_CONTEXT_CACHE_PREFIX${Build.FINGERPRINT.hashCode().toUInt().toString(16)}.onnx"
+
+        /** Files of these families with any other name are leftovers of an older firmware, QAIRT or skel set. */
+        private const val QNN_CACHE_FAMILY = "inst_hq_4_qnn_"
+        private const val PROFILE_PREFIX = "xmusic-qnn-profile-"
+        private const val STALE_TEMP_MS = 10 * 60_000L
+
+        /**
+         * Called once at app start (audit, 06.12.2026): removes NPU caches that no current name points to, so a
+         * firmware or QAIRT update never leaves ~100 MB behind. Keeps the current context, ctx cache, models and
+         * skels; a `.tmp`/`.part` file goes only when it is older than 10 minutes (never one being written).
+         */
+        fun pruneStaleFiles(context: Context) {
+            val now = System.currentTimeMillis()
+            fun old(f: File) = now - f.lastModified() > STALE_TEMP_MS
+            fun isTemp(name: String) = name.endsWith(".tmp") || name.endsWith(".part")
+            var freed = 0L
+            fun drop(f: File) {
+                val len = f.length()
+                if (f.isFile && f.delete()) freed += len
+            }
+            runCatching {
+                val current = candidateContextName()
+                for (f in context.cacheDir.listFiles().orEmpty()) {
+                    val n = f.name
+                    when {
+                        n.startsWith(QNN_CACHE_FAMILY) && n != current && (!isTemp(n) || old(f)) -> drop(f)
+                        n.startsWith(PROFILE_PREFIX) && old(f) -> drop(f)
+                    }
+                }
+            }
+            runCatching {
+                val keep = setOf(MODEL_FILE, STATIC_MODEL_FILE, CTX_CACHE_FILE, "inst_hq_4_qnn_u16u8.qa.onnx")
+                for (f in File(context.filesDir, "models").listFiles().orEmpty()) {
+                    val n = f.name
+                    when {
+                        isTemp(n) -> if (old(f)) drop(f)
+                        n.endsWith(".ctx.onnx") && n !in keep -> drop(f)
+                        n.startsWith(QNN_CACHE_FAMILY) && n !in keep -> drop(f)
+                    }
+                }
+            }
+            runCatching {
+                val skels = context.assets.list("qnn")?.filter { it.endsWith(".so") }?.toSet().orEmpty()
+                if (skels.isNotEmpty()) {
+                    for (f in File(context.filesDir, "qnn").listFiles().orEmpty()) {
+                        val n = f.name
+                        if (n == ".ver") continue
+                        if (isTemp(n)) { if (old(f)) drop(f) } else if (n !in skels) drop(f)
+                    }
+                }
+            }
+            if (freed > 0) xlog("localFocus: pruned stale NPU caches (${freed / 1_048_576} MB)")
+        }
+
         private const val MODEL_FILE = "UVR-MDX-NET-Inst_HQ_4.onnx"
         private const val STATIC_MODEL_FILE = "UVR-MDX-NET-Inst_HQ_4.static.onnx"
         private const val QNN_CANDIDATE_ASSET = "qnn-models/inst_hq_4_u16u8.onnx"
