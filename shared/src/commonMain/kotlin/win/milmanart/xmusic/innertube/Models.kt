@@ -17,6 +17,25 @@ data class Song(
     val artistLine: String get() = artists.joinToString(", ")
 }
 
+internal data class TrackMedia(
+    val clipId: String? = null,
+    val year: String? = null,
+    val liked: Boolean = false,
+    val lyricsId: String? = null,
+)
+internal data class TrackLyrics(val text: String, val source: String?, val cues: List<CaptionCue> = emptyList())
+internal data class TrackClip(val url: String, val userAgent: String)
+internal data class CaptionLanguage(val code: String, val name: String)
+internal data class TrackCaptions(val cues: List<CaptionCue>, val language: String)
+internal data class CaptionCue(val startMs: Long, val endMs: Long, val text: String)
+internal data class TrackArtist(
+    val portrait: String?,
+    val description: String?,
+    val name: String? = null,
+    val audience: String? = null,
+    val songs: List<Song> = emptyList(),
+)
+
 /** A tile: an album, a playlist, an artist or a single song (home shelves, search rows). */
 data class Tile(
     val kind: Kind,
@@ -25,11 +44,40 @@ data class Tile(
     val subtitle: String,
     val thumb: String?,
     val song: Song? = null,
+    val wide: Boolean = false,
 ) {
-    enum class Kind { SONG, ALBUM, PLAYLIST, ARTIST }
+    enum class Kind { SONG, ALBUM, PLAYLIST, ARTIST, PROFILE, PODCAST, UPLOAD }
 }
 
-data class Shelf(val title: String, val tiles: List<Tile>)
+data class Shelf(val title: String, val tiles: List<Tile>, val compact: Boolean = false)
+
+internal data class HomeFilter(val title: String, val params: String)
+internal data class HomeFeed(
+    val shelves: List<Shelf>,
+    val filters: List<HomeFilter>,
+    val continuation: String?,
+    val visitor: String?,
+    val seenContinuations: Set<String> = emptySet(),
+)
+
+internal data class DiscoveryTopic(val title: String, val params: String)
+internal enum class ExploreView(val browseId: String) {
+    ALL("FEmusic_explore"), RELEASES("FEmusic_new_releases_albums"),
+    CHARTS("FEmusic_charts"), MOODS("FEmusic_moods_and_genres")
+}
+internal data class TopicGroup(val title: String, val topics: List<DiscoveryTopic>)
+internal data class HomeDiscovery(val shelves: List<Shelf>, val groups: List<TopicGroup>)
+
+internal enum class LibraryCategory(val browseId: String) {
+    ALL("FEmusic_library_landing"), PLAYLISTS("FEmusic_liked_playlists"),
+    SONGS("FEmusic_liked_videos"), ALBUMS("FEmusic_liked_albums"),
+    ARTISTS("FEmusic_library_corpus_artists"), PROFILES("FEmusic_library_landing"),
+    PODCASTS("FEmusic_library_non_music_audio_list"), UPLOADS("FEmusic_library_privately_owned_tracks")
+}
+internal enum class LibraryOrder(val params: String?) {
+    ACTIVITY(null), ADDED("ggMGKgQIABAB"), TITLE("ggMGKgQIARAA"), REVERSE_TITLE("ggMGKgQIARAB")
+}
+internal data class LibraryPageData(val items: List<Tile>, val next: String?)
 
 data class Collection(
     val browseId: String,
@@ -69,7 +117,13 @@ data class StreamInfo(
     val label: String get() = if (kbps > 0) "Opus $kbps" else "Opus"
 }
 
-class InnerTubeException(message: String, val unplayable: Boolean = false) : Exception(message)
+class InnerTubeException(
+    message: String,
+    val unplayable: Boolean = false,
+    val playabilityStatus: String? = null,
+) : Exception(message) {
+    val loginRequired: Boolean get() = playabilityStatus == "LOGIN_REQUIRED"
+}
 
 /** Small persistent key-value store for service data only (never audio). */
 interface Prefs {

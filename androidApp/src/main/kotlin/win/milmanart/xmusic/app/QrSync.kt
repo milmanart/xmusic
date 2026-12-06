@@ -1,0 +1,111 @@
+package win.milmanart.xmusic.app
+
+import androidx.activity.ComponentActivity
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import java.net.URI
+import java.net.URLDecoder
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+
+data class YtSyncPayload(val deviceId: String, val sid: String, val key: ByteArray) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is YtSyncPayload) return false
+        return deviceId == other.deviceId && sid == other.sid && key.contentEquals(other.key)
+    }
+
+    override fun hashCode(): Int {
+        var r = deviceId.hashCode()
+        r = 31 * r + sid.hashCode()
+        r = 31 * r + key.contentHashCode()
+        return r
+    }
+}
+
+/** Parses `xmusic://yt-sync?d=<pc_device_id>&s=<sid>&k=<base64url_32B>` scanned from the PC QR modal. */
+fun parseYtSyncUri(raw: String): YtSyncPayload? = runCatching {
+    val uri = URI(raw.trim())
+    if (uri.scheme != "xmusic" || uri.host != "yt-sync") return null
+    val query = uri.rawQuery ?: return null
+    val params = LinkedHashMap<String, String>()
+    for (part in query.split('&')) {
+        val eq = part.indexOf('=')
+        if (eq > 0) {
+            val k = URLDecoder.decode(part.substring(0, eq), "UTF-8")
+            val v = URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+            params[k] = v
+        }
+    }
+    val deviceId = params["d"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val sid = params["s"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val keyB64 = params["k"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val key = Base64.getUrlDecoder().decode(keyB64)
+    if (key.size != 32) return null
+    YtSyncPayload(deviceId = deviceId, sid = sid, key = key)
+}.getOrNull()
+
+/** AES-256-GCM decrypts YouTube Music session cookies sent by the linked PC over the broker. */
+fun decryptYtSync(key: ByteArray, sid: String, myDeviceId: String, nonceB64: String, ctB64: String): String {
+    require(key.size == 32) { "Неверный ключ шифрования" }
+    val dec = Base64.getUrlDecoder()
+    val nonce = dec.decode(nonceB64.trim())
+    val ct = dec.decode(ctB64.trim())
+    require(nonce.size == 12 && ct.size >= 16) { "Повреждённые данные сессии" }
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+    cipher.updateAAD("$sid:$myDeviceId".toByteArray(Charsets.UTF_8))
+    val plain = String(cipher.doFinal(ct), Charsets.UTF_8)
+    require("__Secure-3PAPISID=" in plain || "SAPISID=" in plain) { "В ответе нет кук YouTube Music" }
+    return plain
+}
+
+/** Opens Google Play Services' no-permission QR scanner UI and returns the raw scanned string. */
+suspend fun scanQrCode(activity: ComponentActivity): Result<String> = suspendCancellableCoroutine { cont ->
+    val opts = GmsBarcodeScannerOptions.Builder()
+        .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+        .enableAutoZoom()
+        .build()
+    val scanner = GmsBarcodeScanning.getClient(activity, opts)
+    scanner.startScan()
+        .addOnSuccessListener { barcode ->
+            val raw = barcode.rawValue?.trim().orEmpty()
+            if (cont.isActive) {
+                if (raw.isEmpty()) cont.resume(Result.failure(IllegalStateException("Пустой QR-код")))
+                else cont.resume(Result.success(raw))
+            }
+        }
+        .addOnCanceledListener {
+            if (cont.isActive) cont.resume(Result.failure(IllegalStateException("Сканирование отменено")))
+        }
+        .addOnFailureListener { e ->
+            if (cont.isActive) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Не удалось открыть сканер QR"
+                cont.resume(Result.failure(IllegalStateException(msg)))
+            }
+        }
+}
+
+/** Scans a PC `xmusic://yt-sync` QR code, pulls E2E-encrypted YouTube Music cookies, and saves them locally. */
+suspend fun scanAndSyncYouTube(activity: ComponentActivity, app: XMusicApp): Result<Unit> {
+    val raw = scanQrCode(activity).getOrElse { return Result.failure(it) }
+    val payload = parseYtSyncUri(raw)
+        ?: return Result.failure(IllegalStateException("Это не QR-код xMusic"))
+    return try {
+        val (nonce, ct) = app.connect.requestYtSync(payload.deviceId, payload.sid).getOrThrow()
+        val myDid = app.connect.ui.value.deviceId?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalStateException("Устройство не привязано"))
+        val cookie = decryptYtSync(payload.key, payload.sid, myDid, nonce, ct)
+        app.saveYouTubeCookie(cookie)
+        Result.success(Unit)
+    } catch (e: Throwable) {
+        Result.failure(IllegalStateException(e.message ?: "Не удалось получить сессию с ПК"))
+    } finally {
+        payload.key.fill(0)
+    }
+}

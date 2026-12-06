@@ -19,20 +19,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.audio.AudioTrack
+import win.milmanart.xmusic.innertube.AudioNetworkSpeed
 import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.InnerTubeException
+import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.StreamInfo
 
 /**
  * Downloads one stream with HTTP Range requests straight into the native ByteStore (RAM only).
  * xcore decides which bytes are needed next (header + Cues, the cluster at the playhead, then the rest).
  */
-class StreamLoader(
+internal class StreamLoader(
     private val http: HttpClient,
     private val yt: InnerTube,
     initial: StreamInfo,
     private val track: AudioTrack,
     private val scope: CoroutineScope,
+    private val quality: Quality,
+    private val audioNetwork: AudioNetworkSpeed,
     private val onFatal: (Throwable) -> Unit,
+    private val onReplacement: (StreamInfo) -> Unit,
 ) {
     private class Refused(val code: Int) : Exception("googlevideo HTTP $code")
 
@@ -81,8 +87,12 @@ class StreamLoader(
                 withTimeoutOrNull(IDLE_POLL_MS) { kick.receive() }
                 continue
             }
+            val networkGeneration = audioNetwork.generation
+            val startedAt = Platform.monoMs()
+            val offsetBefore = bytes
             try {
                 fetch(r)
+                audioNetwork.record(networkGeneration, bytes - offsetBefore, Platform.monoMs() - startedAt)
                 failures = 0
                 chunk = CHUNK
                 if (firstAudioMs < 0 && track.info().decodedUntil > 0) firstAudioMs = Platform.monoMs() - t0
@@ -92,17 +102,45 @@ class StreamLoader(
                 // URL expired or this client got refused: resolve again, preferring another client.
                 refused += stream.client
                 stream = try {
-                    yt.stream(stream.videoId, refused)
+                    yt.stream(stream.videoId, quality, audioNetwork.tier(quality), refused, sameFileAs = stream)
                 } catch (e2: Exception) {
+                    if (e2 is CancellationException) throw e2
+                    if (e2 is InnerTubeException && e2.loginRequired) {
+                        onFatal(e2)
+                        return
+                    }
                     refused.clear()
                     delay(1500)
-                    runCatching { yt.stream(stream.videoId) }.getOrElse {
-                        onFatal(it)
-                        delay(5000)
-                        continue
+                    try {
+                        yt.stream(stream.videoId, quality, audioNetwork.tier(quality), sameFileAs = stream)
+                    } catch (e3: CancellationException) {
+                        throw e3
+                    } catch (e3: Exception) {
+                        if (e3 is InnerTubeException && e3.loginRequired) {
+                            onFatal(e3)
+                            return
+                        }
+                        val replacement = try {
+                            yt.stream(stream.videoId, quality, audioNetwork.tier(quality))
+                        } catch (e4: CancellationException) {
+                            throw e4
+                        } catch (e4: Exception) {
+                            onFatal(e4)
+                            if (e4 is InnerTubeException && e4.loginRequired) return
+                            delay(5000)
+                            continue
+                        }
+                        if (replacement.itag != stream.itag || replacement.contentLength != stream.contentLength ||
+                            replacement.indexEnd != stream.indexEnd) {
+                            // Byte offsets from a new representation belong in a new native track.
+                            onReplacement(replacement)
+                            return
+                        }
+                        replacement
                     }
                 }
             } catch (e: Exception) {
+                if (failures == 0) audioNetwork.stall(networkGeneration)
                 failures++
                 if (failures == 6) onFatal(e)
                 delay(minOf(10_000L, 300L shl minOf(failures, 5)))
@@ -119,7 +157,16 @@ class StreamLoader(
             val code = resp.status.value
             if (code == 403 || code == 410 || code == 401) throw Refused(code)
             if (code != 206 && code != 200) throw IllegalStateException("googlevideo HTTP $code")
-            var off = if (code == 206) r.first else 0L
+            if (code == 206) {
+                val range = resp.headers[HttpHeaders.ContentRange]?.let(CONTENT_RANGE::matchEntire)
+                if (range == null || range.groupValues[1].toLongOrNull() != r.first ||
+                    range.groupValues[3].toLongOrNull() != stream.contentLength) {
+                    throw IllegalStateException("googlevideo returned a different byte range")
+                }
+            } else if (r.first != 0L) {
+                throw IllegalStateException("googlevideo ignored the byte range")
+            }
+            var off = r.first
             val ch = resp.bodyAsChannel()
             val buf = ByteArray(64 * 1024)
             while (true) {
@@ -134,6 +181,7 @@ class StreamLoader(
     }
 
     private companion object {
+        val CONTENT_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+)""")
         const val FIRST_CHUNK = 256 * 1024   // header + Cues + the first seconds in one request
         const val CHUNK = 1024 * 1024
         const val IDLE_POLL_MS = 250L
