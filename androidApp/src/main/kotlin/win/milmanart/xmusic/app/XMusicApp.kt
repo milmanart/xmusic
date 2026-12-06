@@ -2,7 +2,11 @@ package win.milmanart.xmusic.app
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
+import android.webkit.CookieManager
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.audio.createAudioEngine
 import win.milmanart.xmusic.connect.ConnectClient
@@ -26,10 +30,28 @@ class SharedPrefs(c: Context) : Prefs {
 
 class XMusicApp : Application() {
     val prefs: Prefs by lazy { SharedPrefs(this) }
-    val yt: InnerTube by lazy { InnerTube(Platform.httpClient(), prefs) }
+    val ytSecrets: KeystoreSecretStore by lazy { KeystoreSecretStore(this, "yt_cookie") }
+    val yt: InnerTube by lazy {
+        InnerTube(Platform.httpClient(), prefs, WebViewJsSolver(this)).also { it.setCookie(ytSecrets.get()) }
+    }
 
-    /** Vocal removal offloaded to the desktop host (M3): one per app, wired into the player. */
-    val offload: OffloadClient by lazy { OffloadClient { connect } }
+    /** Saves or clears YouTube Music session cookies and updates InnerTube auth in RAM. */
+    fun saveYouTubeCookie(cookie: String?) {
+        if (cookie.isNullOrBlank()) {
+            ytSecrets.clear()
+            yt.setCookie(null)
+            runCatching { CookieManager.getInstance().removeAllCookies(null) }
+        } else {
+            ytSecrets.put(cookie)
+            yt.setCookie(cookie)
+        }
+    }
+
+    /** On-device neural vocal remover (M4 fallback when no PC GPU host is connected). */
+    val localFocus: LocalFocusEngine by lazy { LocalFocusEngine(this, Platform.httpClient()) }
+
+    /** Vocal removal offloaded to the desktop host (M3), falling back to on-device NPU/CPU (M4). */
+    val offload: OffloadClient by lazy { OffloadClient({ connect }, localFocus) }
     val player: Player by lazy {
         Player(yt, Platform.httpClient(), createAudioEngine()).also { it.attachOffload(offload) }
     }
@@ -42,6 +64,53 @@ class XMusicApp : Application() {
         super.onCreate()
         // Debug builds are not release-signed: the updater logs one line and stays idle.
         updates.start()
+        watchNetwork()
+    }
+
+    private fun watchNetwork() {
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            var initialized = false
+            var lastHandle: Long? = null
+            var lastTransport = 0
+
+            fun notifyIfChanged(handle: Long?, transport: Int) {
+                if (!initialized) {
+                    initialized = true
+                    lastHandle = handle
+                    lastTransport = transport
+                    return
+                }
+                if (handle != lastHandle || (transport != 0 && transport != lastTransport)) {
+                    lastHandle = handle
+                    if (transport != 0) lastTransport = transport
+                    connect.onNetworkChanged()
+                    player.onNetworkChanged()
+                    offload.onNetworkChanged()
+                }
+            }
+
+            fun transportBits(caps: NetworkCapabilities): Int {
+                var bits = 0
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) bits = bits or 1
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) bits = bits or 2
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) bits = bits or 4
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) bits = bits or 8
+                return bits
+            }
+
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                    val tr = if (caps != null) transportBits(caps) else lastTransport
+                    notifyIfChanged(network.networkHandle, tr)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    notifyIfChanged(network.networkHandle, transportBits(networkCapabilities))
+                }
+            })
+        }
     }
 
     /** The Connect link (docs/ARCHITECTURE.md §6): one per app, created and started with the first access. */

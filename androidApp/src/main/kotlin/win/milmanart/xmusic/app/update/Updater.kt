@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.app.update
 
+import android.app.Activity
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -16,6 +17,7 @@ import io.ktor.client.plugins.HttpTimeoutConfig
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.readRawBytes
 import io.ktor.http.HttpHeaders
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import win.milmanart.xmusic.Platform
@@ -45,6 +48,7 @@ import win.milmanart.xmusic.update.UpdateUi
 import win.milmanart.xmusic.xlog
 import java.io.File
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 
 /** The APK feed of the Android app. Nothing there is trusted before [parseVerified]. */
@@ -54,11 +58,13 @@ private const val PUBLIC_KEY_HEX = "937a2a4a0086e3065dd197e9a7e91f88c8e116217147
 /** SHA-256 of the release signing certificate: only an APK signed with it may update itself. */
 private const val RELEASE_CERT_SHA256 = "803ed5af8d5442ace1084252e6a8725198a3a3cd6afada559786ddafa1971ff8"
 
-private const val START_DELAY_MS = 5_000L
+private const val START_DELAY_MS = 3_000L
 private const val CHECK_EVERY_MS = 4 * 60 * 60 * 1000L
-private const val FOREGROUND_GAP_MS = 10 * 60 * 1000L
+private const val FOREGROUND_GAP_MS = 60_000L
+private const val AUTO_CHECK_GAP_MS = 15_000L
 private const val MANIFEST_TIMEOUT_MS = 15_000L
 private const val APK_SOCKET_TIMEOUT_MS = 30_000L
+private const val INSTALL_STATUS_TIMEOUT_MS = 180_000L
 private const val MAX_MANIFEST_BYTES = 64 * 1024
 private const val DIR = "updates"
 
@@ -68,6 +74,7 @@ private const val ERR_FOREIGN = "Обновление не подходит дл
 private const val ERR_INSTALL = "Не удалось установить обновление"
 
 internal const val ACTION_INSTALL_STATUS = "win.milmanart.xmusic.app.update.INSTALL_STATUS"
+private const val EXTRA_UPDATE_VERSION = "win.milmanart.xmusic.app.update.VERSION"
 
 /** A failure whose message is short, Russian and safe to show in the card. */
 private class UpdateError(message: String) : Exception(message)
@@ -88,7 +95,7 @@ class Updater(context: Context) : UpdateControl {
     private val _ui = MutableStateFlow(UpdateUi())
     override val ui: StateFlow<UpdateUi> = _ui.asStateFlow()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     // Dedicated client for the feed: no cache, nothing on disk, and it is only built when a check really runs (a
     // debug build never gets here). The engine is the one on the classpath — the OkHttp engine that :shared ships.
     private val http by lazy {
@@ -106,13 +113,18 @@ class Updater(context: Context) : UpdateControl {
     val releaseSigned: Boolean = runCatching { isReleaseSigned(pm.getPackageInfo(pkg, signatureFlags)) }
         .getOrDefault(false)
 
-    // Read from the main thread (onResume, the button, the installer receiver) and written on Dispatchers.IO.
-    @Volatile private var manifest: UpdateManifest? = null
-    @Volatile private var verified: File? = null  // downloaded and checked, waiting for the install session
-    @Volatile private var busy = false            // downloading or installing: no new checks meanwhile
-    @Volatile private var awaitingPermission = false  // the user is in the unknown-sources settings
+    // UI transitions and installer callbacks run on Main. Network and file work stay on IO.
+    private var foreground: WeakReference<Activity>? = null
+    private var manifest: UpdateManifest? = null
+    private var verified: File? = null
+    private var busy = false
+    private var awaitingPermission = false
     private var started = false
-    @Volatile private var lastCheckAt = 0L
+    private var lastCheckAt = 0L
+    private var checkingInProgress = false
+    private var installGeneration = 0L
+    private var activeSessionId: Int? = null
+    private var pendingConfirmation: Intent? = null
 
     /** Called once from [XMusicApp.onCreate]. */
     fun start() {
@@ -128,64 +140,74 @@ class Updater(context: Context) : UpdateControl {
         scope.launch {
             delay(START_DELAY_MS)
             while (isActive) {
-                check()
+                check(userInitiated = false)
                 delay(CHECK_EVERY_MS)
             }
         }
     }
 
-    /** MainActivity.onResume: finish a pending install once the user allowed it, and re-check after 10 minutes. */
-    fun onForeground() {
-        if (!releaseSigned) return
-        val m = manifest
-        val apk = verified
-        if (!busy && awaitingPermission && m != null && apk != null && apk.isFile) {
-            if (canInstall()) {
-                busy = true
-                _ui.update { it.copy(state = UpdateState.INSTALLING, progress = 0f, error = null) }
-                scope.launch {
-                    try {
-                        // The file is re-checked against the manifest the check may have refreshed meanwhile.
-                        commit(prepared(m), m)
-                    } catch (e: CancellationException) {
-                        busy = false
-                        throw e
-                    } catch (e: Exception) {
-                        busy = false
-                        fail(m, e)
-                    }
-                }
-            } else {
-                // Back from the settings screen without the permission: the offer waits again.
-                _ui.update { it.copy(state = UpdateState.AVAILABLE, progress = 0f) }
-            }
+    override fun checkNow(userInitiated: Boolean) {
+        if (!releaseSigned) {
+            if (userInitiated) _ui.update { it.copy(checkMessage = "Доступно только в релизной сборке") }
+            return
         }
-        if (Platform.nowMs() - lastCheckAt >= FOREGROUND_GAP_MS) scope.launch { check() }
+        if (!userInitiated && Platform.nowMs() - lastCheckAt < AUTO_CHECK_GAP_MS) return
+        if (checkingInProgress && userInitiated) {
+            _ui.update { it.copy(checking = true) }
+            return
+        }
+        scope.launch { check(userInitiated) }
     }
 
-    /** The user tapped the button: fetch, verify, then install. Only this tap starts an install. */
+    fun onForeground(activity: Activity) {
+        foreground = WeakReference(activity)
+        if (!releaseSigned) return
+        val m = manifest
+        if (!busy && awaitingPermission && canInstall() && m != null) {
+            beginInstall(m)
+        }
+        if (Platform.nowMs() - lastCheckAt >= FOREGROUND_GAP_MS) scope.launch { check(userInitiated = false) }
+    }
+
+    fun onBackground(activity: Activity) {
+        if (foreground?.get() === activity) foreground = null
+    }
+
     override fun install() {
-        val m = manifest ?: return
+        val confirmation = pendingConfirmation
+        if (confirmation != null) {
+            launchConfirmation(confirmation)
+            return
+        }
         if (busy) return
-        val state = _ui.value.state
-        if (state != UpdateState.AVAILABLE && state != UpdateState.ERROR) return
+        val m = manifest ?: return
+        if (!canInstall()) {
+            requestPermission(m)
+            return
+        }
+        beginInstall(m)
+    }
+
+    private fun beginInstall(m: UpdateManifest) {
+        installGeneration++
+        awaitingPermission = false
         busy = true
-        _ui.update { it.copy(state = UpdateState.DOWNLOADING, progress = 0f, error = null) }
+        _ui.value = UpdateUi(UpdateState.DOWNLOADING, m.version, m.notes)
+        xlog("update: ${m.version} install requested")
         scope.launch {
             try {
                 val apk = prepared(m)
                 verified = apk
                 if (!canInstall()) {
-                    _ui.update { it.copy(state = UpdateState.AVAILABLE, progress = 0f) }
                     busy = false
-                    openUnknownSources()
+                    requestPermission(m)
                     return@launch
                 }
-                commit(apk, m)  // from here on the process is replaced; busy stays true
+                commit(apk, m)
             } catch (e: CancellationException) {
                 busy = false
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 busy = false
                 fail(m, e)
             }
@@ -194,31 +216,49 @@ class Updater(context: Context) : UpdateControl {
 
     // ---- checking ----
 
-    private suspend fun check() {
-        if (busy) return
+    private suspend fun check(userInitiated: Boolean = false) {
+        if (busy || awaitingPermission || checkingInProgress) return
+        val generation = installGeneration
+        checkingInProgress = true
         lastCheckAt = Platform.nowMs()
+        _ui.update { it.copy(checking = true, checkMessage = if (userInitiated) null else it.checkMessage) }
         try {
-            val m = fetch()
-            if (busy) return
-            val installed = longVersionCode(pm.getPackageInfo(pkg, 0))
-            val next = m?.takeIf { offer(it, installed, Build.VERSION.SDK_INT) }
+            val (m, installed) = withContext(Dispatchers.IO) {
+                fetch() to longVersionCode(pm.getPackageInfo(pkg, 0))
+            }
+            if (busy || awaitingPermission || generation != installGeneration) return
+            val next = m.takeIf { offer(it, installed, Build.VERSION.SDK_INT) }
             manifest = next
-            _ui.value = if (next == null) UpdateUi() else UpdateUi(UpdateState.AVAILABLE, next.version, next.notes)
-            if (next != null) xlog("update: ${next.version} available (${installed} -> ${next.versionCode})")
+            _ui.value = if (next == null) {
+                UpdateUi(checkMessage = if (userInitiated) "Установлена последняя версия" else null)
+            } else {
+                val cur = _ui.value
+                if (cur.state == UpdateState.ERROR && cur.version == next.version && !userInitiated) {
+                    cur.copy(notes = next.notes)
+                } else {
+                    UpdateUi(UpdateState.AVAILABLE, next.version, next.notes)
+                }
+            }
+            if (next != null) xlog("update: ${next.version} available ($installed -> ${next.versionCode})")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Silently: the feed being down must never bother anyone. A stale offer stays, an error clears.
             xlog("update: check failed (${e.javaClass.simpleName})")
-            if (_ui.value.state == UpdateState.ERROR) _ui.value = UpdateUi()
+            if (!busy && !awaitingPermission && generation == installGeneration && userInitiated) {
+                _ui.update { it.copy(checkMessage = (e as? UpdateError)?.message ?: "Не удалось проверить обновление") }
+            }
+        } finally {
+            checkingInProgress = false
+            _ui.update { it.copy(checking = false) }
         }
     }
 
-    private suspend fun fetch(): UpdateManifest? {
+    private suspend fun fetch(): UpdateManifest {
         val raw = getBytes(FEED + "latest.json")
         val sig = String(getBytes(FEED + "latest.json.sig"), Charsets.UTF_8)
-        if (raw.size > MAX_MANIFEST_BYTES) return null
+        if (raw.size > MAX_MANIFEST_BYTES) throw UpdateError("Описание обновления повреждено")
         return parseVerified(raw, sig, PUBLIC_KEY_HEX)
+            ?: throw UpdateError("Подпись описания обновления не прошла проверку")
     }
 
     private suspend fun getBytes(url: String): ByteArray {
@@ -237,48 +277,49 @@ class Updater(context: Context) : UpdateControl {
     // ---- download and checks ----
 
     /** The verified APK: one downloaded a moment ago, or a fresh one. */
-    private suspend fun prepared(m: UpdateManifest): File {
-        verified?.let { if (it.isFile && checkFile(it, m.size, m.sha256)) return it }
-        return download(m)
+    private suspend fun prepared(m: UpdateManifest): File = withContext(Dispatchers.IO) {
+        verified?.let { if (it.isFile && checkFile(it, m.size, m.sha256)) return@withContext it }
+        download(m)
     }
 
     /** Rule 7: into `cacheDir/updates/<file>.part`, then size, SHA-256 and the archive's own signature. */
     private suspend fun download(m: UpdateManifest): File {
         val dir = File(app.cacheDir, DIR).apply { mkdirs() }
         val part = File(dir, m.file + ".part")
-        val response = http.get(FEED + m.file) {
-            header(HttpHeaders.UserAgent, userAgent)
-            timeout {
-                connectTimeoutMillis = MANIFEST_TIMEOUT_MS
-                requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS  // a large APK may take as long as it takes
-                socketTimeoutMillis = APK_SOCKET_TIMEOUT_MS
-            }
-        }
-        if (response.status.value !in 200..299) throw UpdateError(ERR_DOWNLOAD)
-        val body = response.bodyAsChannel()
+        part.delete()
         try {
-            FileOutputStream(part).use { out ->
-                val buf = ByteArray(64 * 1024)
-                var got = 0L
-                var pct = -1
-                while (true) {
-                    val n = body.readAvailable(buf, 0, buf.size)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    got += n
-                    if (got > m.size) throw UpdateError(ERR_DAMAGED)
-                    val p = (got * 100 / m.size).toInt()
-                    if (p != pct) {
-                        pct = p
-                        _ui.update { it.copy(progress = p / 100f) }
+            http.prepareGet(FEED + m.file) {
+                header(HttpHeaders.UserAgent, userAgent)
+                timeout {
+                    connectTimeoutMillis = MANIFEST_TIMEOUT_MS
+                    requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS  // a large APK may take as long as it takes
+                    socketTimeoutMillis = APK_SOCKET_TIMEOUT_MS
+                }
+            }.execute { response ->
+                if (response.status.value !in 200..299) throw UpdateError(ERR_DOWNLOAD)
+                val body = response.bodyAsChannel()
+                FileOutputStream(part).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    var got = 0L
+                    var pct = -1
+                    while (true) {
+                        val n = body.readAvailable(buf, 0, buf.size)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        out.write(buf, 0, n)
+                        got += n
+                        if (got > m.size) throw UpdateError(ERR_DAMAGED)
+                        val p = (got * 100 / m.size).toInt()
+                        if (p != pct) {
+                            pct = p
+                            _ui.update { it.copy(progress = p / 100f) }
+                        }
                     }
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             part.delete()
             throw e
-        } finally {
-            runCatching { body.cancel(null) }
         }
         if (!checkFile(part, m.size, m.sha256)) {
             part.delete()
@@ -306,72 +347,122 @@ class Updater(context: Context) : UpdateControl {
 
     // ---- install ----
 
-    private fun commit(apk: File, m: UpdateManifest) {
-        awaitingPermission = false
-        _ui.update { it.copy(state = UpdateState.INSTALLING, progress = 0f, error = null) }
+    private suspend fun commit(apk: File, m: UpdateManifest) {
+        _ui.value = UpdateUi(UpdateState.INSTALLING, m.version, m.notes)
         saveResume()
         val installer = pm.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(pkg)
-            // The system still asks when it has to (rule 8).
+            setSize(apk.length())
             if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
         }
-        val id = installer.createSession(params)
+        val id = withContext(Dispatchers.IO) { installer.createSession(params) }
+        activeSessionId = id
         try {
-            installer.openSession(id).use { session ->
-                apk.inputStream().use { input ->
-                    session.openWrite("base.apk", 0, apk.length()).use { out ->
-                        input.copyTo(out)
-                        session.fsync(out)
+            withContext(Dispatchers.IO) {
+                installer.openSession(id).use { session ->
+                    apk.inputStream().use { input ->
+                        session.openWrite("base.apk", 0, apk.length()).use { out ->
+                            input.copyTo(out)
+                            session.fsync(out)
+                        }
                     }
+                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                        (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                    val callback = PendingIntent.getBroadcast(
+                        app, id,
+                        Intent(app, InstallReceiver::class.java).setAction(ACTION_INSTALL_STATUS)
+                            .putExtra(EXTRA_UPDATE_VERSION, m.version),
+                        flags,
+                    )
+                    session.commit(callback.intentSender)
                 }
-                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                    (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
-                val callback = PendingIntent.getBroadcast(
-                    app, id,
-                    Intent(app, InstallReceiver::class.java).setAction(ACTION_INSTALL_STATUS),
-                    flags,
-                )
-                session.commit(callback.intentSender)
             }
         } catch (e: Exception) {
+            activeSessionId = null
             runCatching { installer.abandonSession(id) }
             throw e
         }
-        verified = null
-        xlog("update: ${m.version} handed to PackageInstaller")
+        xlog("update: ${m.version} handed to PackageInstaller (session $id)")
+        scope.launch {
+            delay(INSTALL_STATUS_TIMEOUT_MS)
+            if (activeSessionId == id && _ui.value.state == UpdateState.INSTALLING && pendingConfirmation == null) {
+                finishInstall(UpdateState.ERROR, "Android не ответил на запрос установки. Попробуй ещё раз.")
+                runCatching { installer.abandonSession(id) }
+            }
+        }
     }
 
     private fun canInstall(): Boolean = pm.canRequestPackageInstalls()
 
-    private fun openUnknownSources() {
+    private fun requestPermission(m: UpdateManifest) {
+        installGeneration++
         awaitingPermission = true
-        runCatching {
-            app.startActivity(
-                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$pkg"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-        }.onFailure { xlog("update: unknown-sources screen unavailable (${it.javaClass.simpleName})") }
+        _ui.value = UpdateUi(UpdateState.PERMISSION, m.version, m.notes)
+        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$pkg"))
+        if (!launchFromActivity(intent)) {
+            _ui.update { it.copy(error = "Открой разрешение для xMusic в настройках Android.") }
+        }
     }
 
-    private fun fail(m: UpdateManifest, e: Exception) {
-        val message = (e as? UpdateError)?.message ?: ERR_INSTALL
+    private fun launchFromActivity(intent: Intent): Boolean {
+        val host = foreground?.get() ?: return false
+        return runCatching { host.startActivity(intent) }
+            .onFailure { xlog("update: system screen unavailable (${it.javaClass.simpleName})") }
+            .isSuccess
+    }
+
+    private fun launchConfirmation(intent: Intent) {
+        val opened = launchFromActivity(intent)
+        _ui.update { it.copy(error = if (opened) null else "Не удалось открыть окно Android. Попробуй ещё раз.") }
+    }
+
+    private fun fail(m: UpdateManifest, e: Throwable) {
         awaitingPermission = false
-        _ui.value = UpdateUi(UpdateState.ERROR, m.version, m.notes, 0f, message)
+        pendingConfirmation = null
+        _ui.value = UpdateUi(UpdateState.ERROR, m.version, m.notes, error = (e as? UpdateError)?.message ?: ERR_INSTALL)
         xlog("update: install failed (${e.javaClass.simpleName})")
     }
 
-    /** Installer callbacks (see [InstallReceiver]). */
-    internal fun onInstallFailed() {
-        busy = false
-        awaitingPermission = false
-        val m = manifest
-        _ui.value = if (m == null) UpdateUi() else UpdateUi(UpdateState.ERROR, m.version, m.notes, 0f, ERR_INSTALL)
+    internal fun onInstallerStatus(id: Int, status: Int, version: String, confirm: Intent?) {
+        val owned = activeSessionId
+        if (id < 0 || (owned != null && id != owned)) return
+        if (owned == null && (status != PackageInstaller.STATUS_PENDING_USER_ACTION || busy)) return
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                if (confirm == null) {
+                    finishInstall(UpdateState.ERROR, ERR_INSTALL)
+                    return
+                }
+                activeSessionId = id
+                busy = true
+                pendingConfirmation = confirm
+                val m = manifest
+                _ui.value = UpdateUi(UpdateState.CONFIRMATION, m?.version ?: version, m?.notes.orEmpty())
+                if (foreground?.get() != null) launchConfirmation(confirm)
+            }
+            PackageInstaller.STATUS_SUCCESS -> finishInstall(UpdateState.IDLE)
+            PackageInstaller.STATUS_FAILURE_ABORTED -> finishInstall(UpdateState.AVAILABLE)
+            PackageInstaller.STATUS_FAILURE_BLOCKED ->
+                finishInstall(UpdateState.ERROR, "Android заблокировал установку обновления")
+            PackageInstaller.STATUS_FAILURE_STORAGE ->
+                finishInstall(UpdateState.ERROR, "Недостаточно места для установки обновления")
+            else -> finishInstall(UpdateState.ERROR, ERR_INSTALL)
+        }
     }
 
-    internal fun onInstallSucceeded() {
-        busy = true
-        verified = null
+    private fun finishInstall(state: UpdateState, error: String? = null) {
+        activeSessionId = null
+        pendingConfirmation = null
+        busy = false
+        awaitingPermission = false
+        if (state == UpdateState.IDLE) verified = null
+        val m = manifest
+        _ui.value = if (state == UpdateState.IDLE || m == null) {
+            UpdateUi(checkMessage = error)
+        } else {
+            UpdateUi(state, m.version, m.notes, error = error)
+        }
     }
 
     // ---- playback point (rule 9) and leftovers (rule 10) ----
@@ -403,24 +494,17 @@ class InstallReceiver : BroadcastReceiver() {
         if (intent.action != ACTION_INSTALL_STATUS) return
         val updater = (context.applicationContext as? XMusicApp)?.updates ?: return
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
-        when (status) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                val confirm = if (Build.VERSION.SDK_INT >= 33) {
-                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
-                } else {
-                    @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_INTENT)
-                }
-                if (confirm == null) {
-                    updater.onInstallFailed()
-                } else {
-                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(confirm) }.onFailure { updater.onInstallFailed() }
-                }
-            }
-            PackageInstaller.STATUS_SUCCESS -> updater.onInstallSucceeded()
-            else -> updater.onInstallFailed()
+        val confirm = if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            null
+        } else if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_INTENT)
         }
-        xlog("update: installer status $status")
+        val id = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        updater.onInstallerStatus(id, status, intent.getStringExtra(EXTRA_UPDATE_VERSION).orEmpty(), confirm)
+        val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
+        xlog("update: installer status $status${if (msg.isNotEmpty()) " ($msg)" else ""}")
     }
 }
 

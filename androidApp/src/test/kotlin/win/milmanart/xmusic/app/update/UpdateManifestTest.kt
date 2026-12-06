@@ -96,7 +96,21 @@ class UpdateManifestTest {
         assertNull(parseVerified(flipped, PY_SIG, PY_PUB))
     }
 
+    @Test
+    fun live0113ManifestVerifiesWithProductionKey() {
+        val raw = java.util.Base64.getDecoder().decode(LIVE_0113_B64)
+        val m = assertNotNull(parseVerified(raw, LIVE_0113_SIG, LIVE_PUB))
+        assertEquals("0.1.13", m.version)
+        assertEquals(14L, m.versionCode)
+        assertEquals("xMusic-0.1.13.apk", m.file)
+        assertTrue(offer(m, installedCode = 13L, sdk = 35))
+        assertFalse(offer(m, installedCode = 14L, sdk = 35))
+    }
+
     private companion object {
+        const val LIVE_PUB = "937a2a4a0086e3065dd197e9a7e91f88c8e116217147328d9abaf5c6306263dd"
+        const val LIVE_0113_B64 = "ewogICJ2ZXJzaW9uIjogIjAuMS4xMyIsCiAgInZlcnNpb25Db2RlIjogMTQsCiAgImZpbGUiOiAieE11c2ljLTAuMS4xMy5hcGsiLAogICJzaXplIjogODY0MjQzNzIsCiAgInNoYTI1NiI6ICIzYTNiZDI2YzNmZTBiNTM4NDgzNGZiZDdiYzAyMTJmM2JhN2I5MzE2ZGQ4M2Q4NTRiZDAyNjlkNWY0MmI2ODU1IiwKICAibm90ZXMiOiAi0J3Qn9CjOiDRgdGC0LDRgtC40YfQtdGB0LrQuNC5IGlucHV0ICsg0LrRjdGIIFFOTi3Qs9GA0LDRhNCwICjQsdGL0YHRgtGA0YvQuSDRgdGC0LDRgNGCINC/0L7RgdC70LUg0L/QtdGA0LLQvtC5INC60L7QvNC/0LjQu9GP0YbQuNC4KTsgWW91VHViZSBNdXNpYyBQcmVtaXVtIDI1NiDQutCx0LjRgi/RgSAoT3B1cyA3NzQpOyBQMlAg0YfQtdGA0LXQtyBTVFVOINC4INCw0LLRgtC+LdCy0L7Qt9Cy0YDQsNGCINC90LAg0J/QmiDQv9C+IFdpLUZpLiIsCiAgIm1pblNkayI6IDI2Cn0="
+        const val LIVE_0113_SIG = "71391269738af8be01282335df451818678817b0c7abd6505101679747d7b837907fe8fbb9461a27732ba60fd2df753f0c4d09cbe9a316f03ab2bc94e94c4202"
         const val PY_PUB = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
         const val PY_MANIFEST_B64 = "ewogICJ2ZXJzaW9uIjogIjAuMS4xIiwKICAidmVyc2lvbkNvZGUiOiAyLAogICJmaWxlIjogInhNdXNpYy0wLjEuMS5hcGsiLAogICJzaXplIjogMTIzNCwKICAic2hhMjU2IjogIjBiZTI3OWIwNDEwYzY2NWYyOTg3MTcyMzNiNDZlOWQwMTNjMGQyYTJmNWEyNjFhMmVjMWVmZmU2MmI3ZTI2MjciLAogICJub3RlcyI6ICLQotC10YHRgjog0L7QsdC90L7QstC70LXQvdC40LUiLAogICJtaW5TZGsiOiAyNgp9"
         const val PY_SIG = "59e55727eeea5398cdaba4bc5fd763ca46da3c9d4739ed47bfd51dc80f7b6b33fa7bd01e6dfd7ea17e7e0bc97b755f6e40ce1746cb255a3fe0c06bf4a7249609"

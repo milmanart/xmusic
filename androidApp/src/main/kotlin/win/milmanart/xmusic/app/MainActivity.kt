@@ -1,6 +1,9 @@
 package win.milmanart.xmusic.app
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
@@ -9,6 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.collectAsState
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -44,12 +48,47 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        setContent { App(app.yt, app.player, app.prefs, app.version, app.updates, app.connect, { signInWithGoogle(this@MainActivity) }) }
+        setContent {
+            App(
+                yt = app.yt,
+                player = app.player,
+                prefs = app.prefs,
+                version = app.version,
+                updates = app.updates,
+                connect = app.connect,
+                onGoogleSignIn = { signInWithGoogle(this@MainActivity) },
+                onYouTubeSignIn = { startActivity(Intent(this@MainActivity, YouTubeLoginActivity::class.java)) },
+                onYouTubeSignOut = { app.saveYouTubeCookie(null) },
+                onQrYouTubeSync = { scanAndSyncYouTube(this@MainActivity, app) },
+                onCopyText = { text ->
+                    val clipboard = getSystemService(ClipboardManager::class.java)
+                    runCatching {
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("xMusic", text))
+                        clipboard != null
+                    }.getOrDefault(false)
+                },
+                onCopyFocusDiagnostics = {
+                    val clipboard = getSystemService(ClipboardManager::class.java)
+                    val report = buildString {
+                        append(app.localFocus.diagnosticsReport(app.version, app.offload.focusBadge()))
+                        app.offload.hostDiagnosticsReport().takeIf(String::isNotBlank)?.let {
+                            appendLine()
+                            appendLine("Буфер Focus с ПК:")
+                            append(it)
+                        }
+                    }
+                    runCatching {
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("xMusic Focus", report))
+                        clipboard != null
+                    }.getOrDefault(false)
+                },
+            )
+        }
 
-        // The media notification (and background playback) starts with the first play.
+        // The media notification (and background playback / active Connect session) starts when playback begins.
         lifecycleScope.launch {
-            app.player.ui.map { it.wantPlay && it.current != null && it.remoteDevice == null }.distinctUntilChanged().collect { playing ->
-                if (playing) {
+            app.player.ui.map { (it.wantPlay || it.remoteDevice != null) && it.current != null }.distinctUntilChanged().collect { active ->
+                if (active) {
                     askNotificationsOnce()
                     PlaybackService.start(this@MainActivity)
                 }
@@ -59,8 +98,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // U1: finish an install the user allowed in the system settings; re-check after 10 minutes away.
-        (application as XMusicApp).updates.onForeground()
+        val app = application as XMusicApp
+        app.connect.onForeground()
+        app.updates.onForeground(this)
+    }
+
+    override fun onPause() {
+        (application as XMusicApp).updates.onBackground(this)
+        super.onPause()
     }
 
     private fun isDebuggable(): Boolean =

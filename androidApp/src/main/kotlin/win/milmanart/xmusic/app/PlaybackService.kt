@@ -26,8 +26,10 @@ import io.ktor.client.request.get
 import io.ktor.client.statement.readRawBytes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -50,6 +52,7 @@ class PlaybackService : Service() {
     private var foreground = false
     private var art: Pair<String, Bitmap?>? = null
     private var duckedPause = false
+    private var detachJob: Job? = null
 
     private val player get() = (application as XMusicApp).player
     /** False while another device of the account plays (Connect): this phone is only a remote then, so audio
@@ -89,8 +92,8 @@ class PlaybackService : Service() {
         scope.launch {
             // The UI state ticks 10x/s; the notification only needs track/state changes (+ a position resync every 10 s).
             kotlinx.coroutines.flow.combine(
-                player.ui.map { u -> listOf(u.current?.videoId, u.wantPlay, u.playing, u.load is Load.Waiting) }.distinctUntilChanged(),
-                player.progress.map { p -> p.durationMs to p.positionMs / 10_000 }.distinctUntilChanged(),
+                player.ui.map { u -> listOf(u.current?.videoId, u.wantPlay, u.playing, u.load::class, u.remoteDevice) }.distinctUntilChanged(),
+                player.progress.map { p -> Triple(p.durationMs, p.positionMs / 10_000, p.seekRevision) }.distinctUntilChanged(),
             ) { a, b -> a to b }
                 .distinctUntilChanged()
                 .collectLatest { render(player.ui.value) }
@@ -161,6 +164,7 @@ class PlaybackService : Service() {
             return
         }
         val playing = ui.wantPlay
+        val keepAlive = playing || ui.remoteDevice != null
         val pr = player.progress.value
         session.setPlaybackState(
             PlaybackStateCompat.Builder()
@@ -169,11 +173,11 @@ class PlaybackService : Service() {
                     PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or PlaybackStateCompat.ACTION_SEEK_TO)
                 .setState(
                     when {
-                        ui.load is Load.Waiting && playing -> PlaybackStateCompat.STATE_BUFFERING
+                        ui.load !is Load.Idle && playing -> PlaybackStateCompat.STATE_BUFFERING
                         playing -> PlaybackStateCompat.STATE_PLAYING
                         else -> PlaybackStateCompat.STATE_PAUSED
                     },
-                    pr.positionMs, if (ui.playing) 1f else 0f,
+                    pr.positionMs, if (ui.playing && ui.load is Load.Idle) 1f else 0f,
                 ).build(),
         )
         val bmp = artFor(song.thumb)
@@ -186,7 +190,7 @@ class PlaybackService : Service() {
                 .build(),
         )
         val n = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_stat_note)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(song.title)
             .setContentText(song.artistLine)
             .setLargeIcon(bmp)
@@ -194,13 +198,17 @@ class PlaybackService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setOngoing(playing)
+            .setOngoing(keepAlive)
             .addAction(R.drawable.ic_stat_note, "Назад", action(ACTION_PREV))
             .addAction(R.drawable.ic_stat_note, if (playing) "Пауза" else "Играть", action(ACTION_TOGGLE))
             .addAction(R.drawable.ic_stat_note, "Вперёд", action(ACTION_NEXT))
             .setStyle(androidx.media.app.NotificationCompat.MediaStyle()
                 .setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
             .build()
+        if (keepAlive) {
+            detachJob?.cancel()
+            detachJob = null
+        }
         if (!foreground) {
             ServiceCompat.startForeground(this, NOTIF_ID, n,
                 if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
@@ -208,14 +216,22 @@ class PlaybackService : Service() {
         } else {
             getSystemService(NotificationManager::class.java).notify(NOTIF_ID, n)
         }
-        if (!playing && foreground) {
-            // Paused: the notification stays but can be swiped away; the service may be stopped by the system.
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
-            foreground = false
+        if (!keepAlive && foreground && detachJob == null) {
+            // Keep foreground briefly so Android's App Freezer does not sever Connect right after a pause or transfer.
+            detachJob = scope.launch {
+                delay(180_000L)
+                detachJob = null
+                if (foreground && !player.ui.value.wantPlay && player.ui.value.remoteDevice == null) {
+                    ServiceCompat.stopForeground(this@PlaybackService, ServiceCompat.STOP_FOREGROUND_DETACH)
+                    foreground = false
+                }
+            }
         }
     }
 
     private fun stopForegroundCompat() {
+        detachJob?.cancel()
+        detachJob = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         foreground = false
     }

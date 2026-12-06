@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- QNN plugin registration is gated to API 27+ in LocalFocusEngine. -->
+    <uses-sdk tools:overrideLibrary="ai.onnxruntime.qnnpluginep" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -21,6 +25,15 @@
         android:theme="@style/Theme.XMusic"
         android:usesCleartextTraffic="false">
 
+        <!-- QNN uses the Qualcomm FastRPC library to access the DSP. -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="barcode_ui" />
+
         <activity
             android:name=".app.MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
@@ -32,6 +45,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".app.YouTubeLoginActivity"
+            android:exported="false"
+            android:theme="@style/Theme.XMusic"
+            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".app.PlaybackService"
