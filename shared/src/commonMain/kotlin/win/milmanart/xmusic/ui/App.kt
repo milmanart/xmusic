@@ -83,6 +83,8 @@ expect fun PlatformBackHandler(enabled: Boolean, onBack: () -> Unit)
 expect fun PlatformSystemBars(dark: Boolean)
 
 private val chromeGap = 4.dp
+/** How far the floating rail (and the player card above it) hangs above the gesture bar (owner, 06.12.2026). */
+private val chromeBottom = 12.dp
 
 /** The floating chrome at the bottom: how tall it is right now and whether the rail is tucked away. */
 class ChromeState {
@@ -99,7 +101,7 @@ class ChromeState {
         val d = LocalDensity.current
         val player = with(d) { playerHeightPx.toDp() }
         val rail = if (railShown) with(d) { railHeightPx.toDp() } else 0.dp
-        return (if (playerHeightPx > 0) player + (if (railShown) chromeGap else 0.dp) else 0.dp) + rail + chromeGap
+        return (if (playerHeightPx > 0) player + (if (railShown) chromeGap else 0.dp) else 0.dp) + rail + chromeBottom
     }
 
     /**
@@ -111,7 +113,7 @@ class ChromeState {
         val d = LocalDensity.current
         val player = with(d) { playerHeightPx.toDp() }
         val rail = with(d) { railHeightPx.toDp() }
-        return (if (playerHeightPx > 0) player + chromeGap else 0.dp) + rail + chromeGap * 2
+        return (if (playerHeightPx > 0) player + chromeGap else 0.dp) + rail + chromeGap + chromeBottom
     }
 }
 
@@ -275,7 +277,12 @@ fun App(
         val chromeHeight = chrome.height()
         // The scrim follows the same spring as the player card; `chrome.height()` alone jumps while the rail
         // tucks away, which would expose the list for a few frames (Neon, 30.11.2026).
-        val scrimHeight = with(density) { chrome.playerHeightPx.toDp() } + railOffset + chromeGap
+        // Opaque as before, but lower (owner, 06.12.2026): it reaches only the middle of the topmost floating element
+        // (the player card, or the rail when nothing plays), so the upper half floats over the page.
+        val topHalf = with(density) {
+            (if (chrome.playerHeightPx > 0) chrome.playerHeightPx else if (chrome.railShown) chrome.railHeightPx else 0).toDp()
+        } / 2
+        val scrimHeight = with(density) { chrome.playerHeightPx.toDp() } + railOffset + chromeBottom - topHalf
 
         CompositionLocalProvider(LocalChrome provides chrome) {
             SharedTransitionLayout {
@@ -382,7 +389,7 @@ fun App(
                     // `nav.rail.glass.soft`, floating: it slides under the player card when the page scrolls down.
                     Box(
                         Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                            .padding(start = 12.dp, end = 12.dp, bottom = chromeGap)
+                            .padding(start = 12.dp, end = 12.dp, bottom = chromeBottom)
                             .graphicsLayer {
                                 scaleY = railScale
                                 alpha = railAlpha
@@ -400,7 +407,7 @@ fun App(
                         ui = ui,
                         player = player,
                         expanded = expanded,
-                        bottom = chromeGap + railOffset,
+                        bottom = chromeBottom + railOffset,
                         chrome = chrome,
                         haze = haze,
                         onExpand = { if (ui.current != null) expanded = true },

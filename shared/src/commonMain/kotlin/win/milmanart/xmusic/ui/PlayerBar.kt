@@ -822,8 +822,9 @@ fun Rail(active: Page, enabled: Boolean = true, onGo: (Page) -> Unit) {
     BoxWithConstraints(
         Modifier.fillMaxWidth()
             // Opaque on a phone: a blur behind an opaque fill is invisible work (owner, 30.11.2026).
-            .glass(RoundedCornerShape(28.dp), x.glassFillStrong)
-            .padding(6.dp).testTag("rail"),
+            .glass(RoundedCornerShape(999.dp), x.glassFillStrong)
+            // 50 dp in all (owner, 06.12.2026: lower than before, same 24 dp icons, a pill like Instagram's).
+            .padding(5.dp).testTag("rail"),
     ) {
         val itemW = maxWidth / items.size
         val idx = items.indexOfFirst { it.first == active }.coerceAtLeast(0)
@@ -841,7 +842,7 @@ fun Rail(active: Page, enabled: Boolean = true, onGo: (Page) -> Unit) {
             launch { right.animateTo(r, if (rightward) lead else trail) }
         }
         Box(
-            Modifier.offset(x = left.value).width((right.value - left.value).coerceAtLeast(0.dp)).height(48.dp)
+            Modifier.offset(x = left.value).width((right.value - left.value).coerceAtLeast(0.dp)).height(40.dp)
                 .clip(RoundedCornerShape(999.dp)).background(x.secondaryContainer),
         )
         Row(Modifier.fillMaxWidth()) {
@@ -849,7 +850,7 @@ fun Rail(active: Page, enabled: Boolean = true, onGo: (Page) -> Unit) {
                 val (icon, label) = iconLabel
                 val on = page == active
                 Box(
-                    Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(999.dp))
+                    Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(999.dp))
                         .pressable(1.03f, .92f, enabled = enabled) { onGo(page) },
                     contentAlignment = Alignment.Center,
                 ) {
