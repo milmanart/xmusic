@@ -13,10 +13,12 @@ import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -39,11 +41,12 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.innertube.Prefs
-import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.xlog
+import kotlin.concurrent.Volatile
 import kotlin.random.Random
 
 /** A broker refusal: [code] is the protocol error code (`bad_code`, `stale_rev`, `no_active_device`, …). */
@@ -100,15 +103,22 @@ class ConnectClient(
 
     private val lock = Mutex()
     private val rpcLock = Mutex()
+    private val publishLock = Mutex()
     private val started = MutableStateFlow(false)
     private val established = MutableStateFlow(false)
     private val session = MutableStateFlow<DefaultClientWebSocketSession?>(null)
     private val clockOffset = MutableStateFlow(0L)
+    private val bufferingClock = MutableStateFlow(false)
+    val supportsBufferingClock: Boolean get() = bufferingClock.value
+    private val playbackMetadata = MutableStateFlow(false)
+    val supportsPlaybackMetadata: Boolean get() = playbackMetadata.value
     private val pendingAuth = MutableStateFlow<PendingAuth?>(null)
     private val pendingRpc = mutableMapOf<Int, CompletableDeferred<JsonObject>>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var nextId = 1
     private var loopJob: Job? = null
+    @Volatile
+    private var lastRxMs = 0L
 
     // guarded by [lock]
     private var accountId: String? = null
@@ -159,6 +169,37 @@ class ConnectClient(
         loopJob?.cancel()
         loopJob = null
         scope.launch { runCatching { session.value?.close(CloseReason(CloseReason.Codes.NORMAL, "client closing")) } }
+    }
+
+    /** Probes an open socket and wakes any reconnect backoff when returning to foreground. */
+    fun onForeground() {
+        scope.launch {
+            val s = session.value
+            if (s != null) {
+                runCatching { s.send(Frame.Text("""{"t":"ping"}""")) }
+                    .onFailure {
+                        runCatching { s.close(CloseReason(CloseReason.Codes.GOING_AWAY, "foreground probe failed")) }
+                    }
+            }
+            wake.trySend(Unit)
+        }
+    }
+
+    /** Keep a working control session while the audio offload opens a new path. */
+    fun onNetworkChanged() {
+        scope.launch {
+            if (!started.value) return@launch
+            wake.trySend(Unit)
+            val s = session.value ?: return@launch
+            if (!_ui.value.ready) return@launch
+            try {
+                rpc(buildJsonObject { put("t", "time"); put("c0", Platform.nowMs()) }, timeoutMs = 3_000)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (session.value === s) s.cancel(CancellationException("network probe failed"))
+            }
+        }
     }
 
     // ---- public API ----------------------------------------------------------------------------------------------
@@ -255,15 +296,64 @@ class ConnectClient(
         }.map { }
     }
 
+    /** Requests E2E-encrypted YouTube Music session cookies from a linked online PC (`yt.sync.req`). */
+    suspend fun requestYtSync(targetDeviceId: String, sid: String): Result<Pair<String, String>> {
+        if (withLock { deviceToken != null } && !_ui.value.ready) {
+            repeat(30) {
+                if (_ui.value.ready) return@repeat
+                delay(200)
+            }
+        }
+        if (!_ui.value.ready) return Result.failure(ConnectException("offline", "Нет связи с сервером"))
+        return runCatching {
+            val res = rpc(
+                buildJsonObject {
+                    put("t", "yt.sync.req")
+                    put("to", targetDeviceId)
+                    put("sid", sid)
+                },
+                12_000L,
+            )
+            when (val err = res.str("error")) {
+                "expired" -> throw ConnectException(err, "QR-код устарел — нажмите «Обновить» на ПК")
+                "not_signed_in" -> throw ConnectException(err, "На ПК не выполнен вход в YouTube Music")
+                null -> Unit
+                else -> throw ConnectException(err, err)
+            }
+            val nonce = res.str("nonce") ?: throw ConnectException("bad_response", "Пустой ответ от ПК")
+            val ct = res.str("ct") ?: throw ConnectException("bad_response", "Пустой ответ от ПК")
+            nonce to ct
+        }
+    }
+
     /** Fire and forget; a refusal lands in [ConnectUi.error] (as on the desktop). */
-    fun sendCmd(action: String, args: JsonObject = JsonObject(emptyMap())) {
+    fun sendCmd(
+        action: String,
+        args: JsonObject = JsonObject(emptyMap()),
+        onUnavailable: (() -> Unit)? = null,
+    ) {
+        val target = _ui.value.activeDeviceId
+        val knownDevices = _ui.value.devices
         scope.launch {
+            if (!_ui.value.remoteActive) {
+                onUnavailable?.invoke()
+                return@launch
+            }
+            if (_ui.value.activeDeviceId != target) return@launch
             try {
-                if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
                 rpc(buildJsonObject { put("t", "cmd"); put("action", action); put("args", args) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                if (e is ConnectException && e.code in setOf("active_offline", "no_active_device")) {
+                    mutate {
+                        if (_state.value.activeDeviceId == target && devices === knownDevices) {
+                            devices = devices.filterNot { it.deviceId == target }
+                        }
+                    }
+                    if (!_ui.value.remoteActive) onUnavailable?.invoke()
+                    return@launch
+                }
                 log("cmd $action failed: ${e.message ?: e::class.simpleName}")
                 setError(e)
             }
@@ -271,27 +361,18 @@ class ConnectClient(
     }
 
     /**
-     * WebRTC signalling (§6.10): `{"t":t,"to":to,"sid":sid, ...extra}` on the broker, fire and forget. The payload is
-     * never logged — it carries the SDP and ICE candidates.
+     * Sends signalling in caller order. SDP and ICE candidates stay out of logs.
      */
-    fun sendRtc(t: String, to: String, sid: String, extra: JsonObject = JsonObject(emptyMap())) {
-        scope.launch {
-            try {
-                if (!_ui.value.ready) return@launch
-                send(JsonObject(buildJsonObject { put("t", t); put("to", to); put("sid", sid) } + extra))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                log("rtc $t failed: ${e.message ?: e::class.simpleName}")
-            }
-        }
+    suspend fun sendRtc(t: String, to: String, sid: String, extra: JsonObject = JsonObject(emptyMap())) {
+        if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
+        send(JsonObject(buildJsonObject { put("t", t); put("to", to); put("sid", sid) } + extra))
     }
 
     /** `state.put` with the current revision; retries once when the broker answers `stale_rev` (§6.4). */
     fun publish(patch: JsonObject, queue: RemoteQueue? = null) {
         if (!_ui.value.ready) return
-        scope.launch {
-            runCatching { publishNow(patch, queue) }.onFailure {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { publishLock.withLock { publishNow(patch, queue) } }.onFailure {
                 if (it is ConnectException && it.code != "offline" && it.code != "disconnected") {
                     log("state.put failed (${it.code})")
                 }
@@ -303,10 +384,9 @@ class ConnectClient(
     fun serverNowMs(): Long = Platform.nowMs() + clockOffset.value
 
     /** The position to show for the shared state (§6.4): `position_ms + (is_playing ? server_now − server_ts : 0)`. */
-    fun positionNowMs(): Long {
-        val st = _state.value
+    fun positionNowMs(st: RemoteState = _state.value): Long {
         var pos = st.positionMs.coerceAtLeast(0)
-        if (st.isPlaying && st.serverTs > 0) pos += (serverNowMs() - st.serverTs).coerceAtLeast(0)
+        if (st.isPlaying && !st.isBuffering && st.serverTs > 0) pos += (serverNowMs() - st.serverTs).coerceAtLeast(0)
         return pos.coerceAtLeast(0)
     }
 
@@ -398,6 +478,7 @@ class ConnectClient(
             header(HttpHeaders.UserAgent, userAgent)
         }
         session.value = s
+        lastRxMs = Platform.monoMs()
         mutate { connected = true; error = null }
         try {
             coroutineScope {
@@ -450,13 +531,14 @@ class ConnectClient(
             }
         } finally {
             session.compareAndSet(s, null)
-            mutate { connected = false; ready = false }
+            mutate { connected = false; ready = false; devices = emptyList() }
         }
     }
 
     private suspend fun readLoop(s: DefaultClientWebSocketSession) {
         try {
             for (frame in s.incoming) {
+                lastRxMs = Platform.monoMs()
                 if (frame !is Frame.Text) continue
                 val msg = runCatching { json.parseToJsonElement(frame.readText()) as? JsonObject }.getOrNull()
                     ?: continue
@@ -499,7 +581,14 @@ class ConnectClient(
         val ping = buildJsonObject { put("t", "ping") }.toString()
         while (true) {
             delay(PING_INTERVAL_MS)
-            runCatching { s.send(Frame.Text(ping)) }.onFailure { return }
+            if (Platform.monoMs() - lastRxMs > 45_000L) {
+                runCatching { s.close(CloseReason(CloseReason.Codes.GOING_AWAY, "pong timeout")) }
+                return
+            }
+            runCatching { s.send(Frame.Text(ping)) }.onFailure {
+                runCatching { s.close(CloseReason(CloseReason.Codes.GOING_AWAY, "ping send failed")) }
+                return
+            }
         }
     }
 
@@ -527,6 +616,8 @@ class ConnectClient(
     // ---- pushes --------------------------------------------------------------------------------------------------
 
     private suspend fun applyWelcome(msg: JsonObject) {
+        bufferingClock.value = (msg["buffering_clock"] as? JsonPrimitive)?.booleanOrNull == true
+        playbackMetadata.value = (msg["playback_metadata"] as? JsonPrimitive)?.booleanOrNull == true
         val st = (msg["state"] as? JsonObject)?.let { parseState(it) }
         val q = (msg["queue"] as? JsonObject)?.let { parseQueue(it) }
         val devs = (msg["devices"] as? JsonArray)?.let { parseDevices(it) }
@@ -602,14 +693,24 @@ class ConnectClient(
     }
 
     private suspend fun execYield(msg: JsonObject) {
-        var patch = buildJsonObject { put("is_playing", false) }
+        var patch: JsonObject? = null
         val handler = onYield
         if (handler != null) {
-            runCatching { handler() }.getOrNull()?.let { p -> patch = JsonObject(patch + p) }
+            patch = runCatching { handler() }.getOrNull()
         }
-        runCatching { publishNow(patch, null) }
         runCatching {
-            send(buildJsonObject { put("t", "yielded"); msg["xfer"]?.let { put("xfer", it) } })
+            send(
+                buildJsonObject {
+                    put("t", "yielded")
+                    msg["xfer"]?.let { put("xfer", it) }
+                    patch?.let { p ->
+                        (p["position_ms"] as? JsonPrimitive)?.longOrNull?.let { put("position_ms", it) }
+                        if ("track_id" in p) p["track_id"]?.let { put("track_id", it) }
+                        (p["index"] as? JsonPrimitive)?.intOrNull?.let { put("index", it) }
+                        (p["queue"] as? JsonObject)?.let { put("queue", it) }
+                    }
+                },
+            )
         }
     }
 
@@ -681,7 +782,7 @@ class ConnectClient(
 
     private suspend fun teardown() {
         session.value = null
-        mutate { connected = false; ready = false }
+        mutate { connected = false; ready = false; devices = emptyList() }
         val lost = ConnectException("disconnected", "connection lost")
         val waiting = rpcLock.withLock {
             val all = pendingRpc.values.toList()
@@ -752,7 +853,7 @@ class ConnectClient(
     private fun snapshotUi(): ConnectUi {
         val active = _state.value.activeDeviceId
         val remote = ready && deviceId != null && active != null && active != deviceId &&
-            (devices.any { it.deviceId == active && it.online } || _state.value.trackId != null)
+            devices.any { it.deviceId == active && it.online }
         return ConnectUi(
             linked = deviceToken != null,
             connected = connected,
@@ -793,9 +894,7 @@ class ConnectClient(
             .getOrDefault(RemoteState())
 
     private fun parseQueue(obj: JsonObject): RemoteQueue {
-        val items = (obj["items"] as? JsonArray)?.mapNotNull { el ->
-            (el as? JsonObject)?.let { runCatching { json.decodeFromJsonElement(Song.serializer(), it) }.getOrNull() }
-        } ?: emptyList()
+        val items = (obj["items"] as? JsonArray)?.mapNotNull { json.decodeQueueSong(it) }.orEmpty()
         return RemoteQueue(ver = obj.int("ver") ?: 0, context = obj.str("context"), items = items)
     }
 
@@ -808,11 +907,13 @@ class ConnectClient(
         put("position_ms", positionMs)
         put("server_ts", serverTs)
         put("is_playing", isPlaying)
+        put("is_buffering", isBuffering)
         put("volume", volume)
         put("vocal_off", vocalOff)
         put("quality", quality)
         put("shuffle", shuffle)
         put("repeat", repeat)
+        playbackMeta?.let { put("playback_meta", json.encodeToJsonElement(PlaybackMetadata.serializer(), it)) }
     }
 
     private fun JsonObject.prim(key: String): JsonPrimitive? = this[key] as? JsonPrimitive
@@ -832,7 +933,7 @@ class ConnectClient(
         const val AUTH_WAIT_MS = 25_000L
         const val RPC_TIMEOUT_MS = 10_000L
         const val PAIR_TIMEOUT_MS = 15_000L
-        const val PING_INTERVAL_MS = 25_000L
+        const val PING_INTERVAL_MS = 20_000L
         const val CLOCK_SYNC_INTERVAL_MS = 10 * 60 * 1000L
         val RECONNECT_DELAYS_MS = longArrayOf(500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000)
         const val KEY_PROFILE_NAME = "connect.profile.name"

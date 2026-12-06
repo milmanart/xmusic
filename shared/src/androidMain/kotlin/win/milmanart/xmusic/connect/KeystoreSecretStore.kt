@@ -14,11 +14,14 @@ import javax.crypto.spec.GCMParameterSpec
  * AES-256-GCM key in the AndroidKeyStore (alias [ALIAS], no user authentication, so a background reconnect works).
  * The store holds the Base64 of the IV followed by the Base64 of the ciphertext in `xmusic.secure` preferences.
  */
-class KeystoreSecretStore(c: Context) : SecretStore {
+class KeystoreSecretStore(
+    c: Context,
+    private val prefKey: String = KEY,
+) : SecretStore {
     private val sp = c.applicationContext.getSharedPreferences("xmusic.secure", Context.MODE_PRIVATE)
 
     override fun get(): String? {
-        val packed = sp.getString(KEY, null) ?: return null
+        val packed = sp.getString(prefKey, null) ?: return null
         return try {
             val parts = packed.split(':')
             if (parts.size != 2) null else decrypt(parts[0], parts[1])
@@ -30,15 +33,15 @@ class KeystoreSecretStore(c: Context) : SecretStore {
     override fun put(json: String) {
         try {
             val (iv, ct) = encrypt(json)
-            sp.edit().putString(KEY, "$iv:$ct").apply()
+            sp.edit().putString(prefKey, "$iv:$ct").apply()
         } catch (e: Exception) {
             // A broken Keystore entry can only be replaced by dropping it; the next pair code creates a new token.
-            sp.edit().remove(KEY).apply()
+            sp.edit().remove(prefKey).apply()
         }
     }
 
     override fun clear() {
-        sp.edit().remove(KEY).apply()
+        sp.edit().remove(prefKey).apply()
     }
 
     private fun encrypt(plain: String): Pair<String, String> {

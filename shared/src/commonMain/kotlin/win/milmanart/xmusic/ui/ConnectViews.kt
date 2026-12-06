@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,32 +46,46 @@ fun ConnectSettingsCard(
     ui: ConnectUi,
     connect: ConnectClient,
     onGoogleSignIn: (suspend () -> Result<String>)?,
+    ytSignedIn: Boolean = false,
+    onYouTubeSignIn: (() -> Unit)? = null,
+    onYouTubeSignOut: (() -> Unit)? = null,
+    onQrYouTubeSync: (suspend () -> Result<Unit>)? = null,
+    onOpenQrSync: (() -> Unit)? = null,
     onToast: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
 
     val who = ui.profileEmail?.takeIf { it.isNotBlank() } ?: ui.profileName?.takeIf { it.isNotBlank() }
+    val signedIn = ytSignedIn && ui.linked
+    val anySigned = ui.linked || ytSignedIn
+    val onlineDevices = ui.devices.filter { it.online }
     val statusText = when {
-        !ui.linked -> "Войдите через Google для синхронизации устройств и режима фокуса с ПК"
+        !anySigned -> "Войдите через Google для рекомендаций YouTube Music, библиотеки и синхронизации устройств"
+        !ytSignedIn && ui.linked -> "${who ?: "Аккаунт Google"} · отсканируйте QR на ПК или войдите в браузере для YouTube Music"
         ui.ready -> who ?: "Аккаунт Google"
-        ui.error != null -> ui.error
-        else -> if (who != null) "$who · переподключение…" else "Нет связи с сервером — переподключение…"
+        ui.error != null -> "Синхронизация устройств временно недоступна"
+        ui.linked -> if (who != null) "$who · переподключение…" else "Нет связи с сервером — переподключение…"
+        else -> "YouTube Music подключён"
     }
 
     Card("Аккаунт") {
         StatusLine(statusText)
-        if (!ui.linked) {
-            if (onGoogleSignIn != null) {
+        if (!ytSignedIn && !ui.linked) {
+            if (onYouTubeSignIn != null) {
                 Spacer(Modifier.height(14.dp))
-                Btn("Войти через Google", XIcons.User, primary = true, enabled = !busy) {
+                Btn("Войти через Google", XIcons.User, primary = true, enabled = !busy) { onYouTubeSignIn() }
+            }
+            if (onGoogleSignIn != null && onQrYouTubeSync != null && onOpenQrSync != null) {
+                Spacer(Modifier.height(10.dp))
+                Btn("Быстрый вход (аккаунт + QR)", null, primary = onYouTubeSignIn == null, enabled = !busy) {
                     scope.launch {
                         busy = true
                         try {
                             onGoogleSignIn().fold(
                                 onSuccess = { idTok ->
                                     connect.signInGoogle(idTok).fold(
-                                        onSuccess = { onToast("Вы вошли") },
+                                        onSuccess = { onOpenQrSync() },
                                         onFailure = { onToast(it.message ?: "Ошибка входа") },
                                     )
                                 },
@@ -85,25 +100,59 @@ fun ConnectSettingsCard(
                     }
                 }
             }
-        } else {
+        } else if (ui.linked && !ytSignedIn) {
+            if (onOpenQrSync != null) {
+                Spacer(Modifier.height(14.dp))
+                Btn("Сканировать QR с ПК", null, primary = true, enabled = !busy) { onOpenQrSync() }
+            }
+            if (onYouTubeSignIn != null) {
+                Spacer(Modifier.height(10.dp))
+                Btn("Войти в браузере", XIcons.User, primary = onOpenQrSync == null, enabled = !busy) { onYouTubeSignIn() }
+            }
+        } else if (!ui.linked && onGoogleSignIn != null) {
+            Spacer(Modifier.height(14.dp))
+            Btn("Войти через Google", XIcons.User, primary = true, enabled = !busy) {
+                scope.launch {
+                    busy = true
+                    try {
+                        onGoogleSignIn().fold(
+                            onSuccess = { idTok ->
+                                connect.signInGoogle(idTok).fold(
+                                    onSuccess = { onToast("Вы вошли") },
+                                    onFailure = { onToast(it.message ?: "Ошибка входа") },
+                                )
+                            },
+                            onFailure = { err ->
+                                val msg = err.message ?: "Ошибка входа"
+                                if (msg != "Вход отменён") onToast(msg)
+                            },
+                        )
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        }
+        if (anySigned) {
             Spacer(Modifier.height(10.dp))
             Btn("Выйти", null, primary = false, enabled = !busy) {
                 scope.launch {
                     busy = true
                     try {
-                        connect.signOut()
+                        if (ui.linked) connect.signOut()
+                        onYouTubeSignOut?.invoke()
                         onToast("Вы вышли")
                     } finally {
                         busy = false
                     }
                 }
             }
-            if (ui.devices.isNotEmpty()) {
+            if (ui.linked && onlineDevices.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
                 Text("Устройства", style = t(14, FontWeight.SemiBold))
                 Spacer(Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (d in ui.devices) {
+                    for (d in onlineDevices) {
                         DeviceRow(
                             device = d,
                             isSelf = d.deviceId == ui.deviceId,
@@ -176,37 +225,18 @@ private fun DeviceRow(
     }
 }
 
-/** Compact monochrome banner above the player bar while controlling another Connect device. */
+/** Compact status line. The device picker owns transfers. */
 @Composable
-fun RemoteBanner(
-    deviceName: String,
-    canSwitchHere: Boolean,
-    onSwitchHere: () -> Unit,
-    onOpenDevices: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
+fun RemotePlaybackLabel(deviceName: String, onOpenDevices: () -> Unit, modifier: Modifier = Modifier) {
     val x = LocalX.current
-    val shape = RoundedCornerShape(16.dp)
     Row(
-        modifier.fillMaxWidth().heightIn(min = 40.dp)
-            .glass(shape, x.glassFillStrong)
-            .clickable(onClick = onOpenDevices)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+        modifier.clickable(onClick = onOpenDevices).padding(vertical = 1.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Icon(XIcons.Devices, null, Modifier.size(18.dp), tint = x.primary)
-        Text("Играет на $deviceName", style = t(13, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f))
-        if (canSwitchHere) {
-            Box(
-                Modifier.clip(RoundedCornerShape(999.dp)).background(x.tonalFill)
-                    .pressable(.95f, onClick = onSwitchHere)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text("Сюда", style = t(12, FontWeight.SemiBold, x.onSecondaryContainer))
-            }
-        }
+        Icon(XIcons.Devices, null, Modifier.size(13.dp), tint = x.onSurfaceVariant)
+        Text("Играет на $deviceName", style = t(11, color = x.onSurfaceVariant),
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -239,13 +269,14 @@ fun DevicesSheet(
                 IconBtn(XIcons.Close, "Закрыть", size = 44.dp, iconSize = 20.dp, onClick = onClose)
             }
             Spacer(Modifier.height(10.dp))
-            if (ui.devices.isEmpty()) {
-                Text("Нет подключённых устройств", style = t(14, color = x.onSurfaceVariant),
+            val onlineDevices = ui.devices.filter { it.online }
+            if (onlineDevices.isEmpty()) {
+                Text("Нет устройств в сети", style = t(14, color = x.onSurfaceVariant),
                     modifier = Modifier.padding(vertical = 12.dp))
             } else {
                 Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (d in ui.devices) {
+                    for (d in onlineDevices) {
                         DeviceRow(
                             device = d,
                             isSelf = d.deviceId == ui.deviceId,
@@ -269,6 +300,82 @@ fun DevicesSheet(
             Btn("Настройки", XIcons.Settings, primary = false) {
                 onClose()
                 onOpenSettings()
+            }
+        }
+    }
+}
+
+/** Bottom sheet shown right after 1-tap Google account selection to pull YouTube Music via PC QR code. */
+@Composable
+fun YtSyncSheet(
+    autoLaunch: Boolean,
+    onQrSync: suspend () -> Result<Unit>,
+    onBrowserSignIn: (() -> Unit)?,
+    onClose: () -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val x = LocalX.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+
+    suspend fun runScan() {
+        if (busy) return
+        busy = true
+        try {
+            onQrSync().fold(
+                onSuccess = {
+                    onToast("YouTube Music подключён")
+                    onClose()
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Не удалось прочитать QR"
+                    if (msg != "Сканирование отменено") onToast(msg)
+                },
+            )
+        } finally {
+            busy = false
+        }
+    }
+
+    LaunchedEffect(autoLaunch) {
+        if (autoLaunch) runScan()
+    }
+
+    val scrimInteraction = remember { MutableInteractionSource() }
+    Box(
+        Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f))
+            .clickable(interactionSource = scrimInteraction, indication = null, onClick = onClose),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        val cardInteraction = remember { MutableInteractionSource() }
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
+                .glass(RoundedCornerShape(24.dp), x.glassFillStrong)
+                .clickable(interactionSource = cardInteraction, indication = null) {}
+                .padding(18.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Подключить YouTube Music", style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
+                IconBtn(XIcons.Close, "Закрыть", size = 44.dp, iconSize = 20.dp, onClick = onClose)
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Откройте xMusic на ПК → Настройки → Показать QR и наведите камеру, чтобы не вводить пароль",
+                style = t(13, color = x.onSurfaceVariant),
+            )
+            Spacer(Modifier.height(14.dp))
+            Btn(if (busy) "Синхронизация…" else "Сканировать QR с ПК", null, primary = true, enabled = !busy) {
+                scope.launch { runScan() }
+            }
+            if (onBrowserSignIn != null) {
+                Spacer(Modifier.height(10.dp))
+                Btn("Войти в браузере", XIcons.User, primary = false, enabled = !busy) {
+                    onBrowserSignIn()
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Btn("Позже", null, primary = false, enabled = !busy) {
+                onClose()
             }
         }
     }
