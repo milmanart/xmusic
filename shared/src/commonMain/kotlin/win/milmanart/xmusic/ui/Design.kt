@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -53,6 +54,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
+import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.Tile
 
@@ -101,6 +103,21 @@ fun Modifier.pressable(sx: Float, sy: Float = sx, enabled: Boolean = true, onCli
     return this
         .graphicsLayer { scaleX = px; scaleY = py }
         .clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
+}
+
+internal fun Modifier.copyableText(
+    text: String,
+    onCopy: ((String) -> Unit)?,
+    onTap: (() -> Unit)? = null,
+): Modifier {
+    if (onCopy == null || text.isBlank()) return if (onTap == null) this else clickable(onClick = onTap)
+    return combinedClickable(
+        interactionSource = null,
+        indication = null,
+        onLongClickLabel = if (Platform.language() == "ru") "Копировать" else "Copy",
+        onLongClick = { onCopy(text) },
+        onClick = onTap ?: {},
+    )
 }
 
 // ---- controls ----------------------------------------------------------------------------------------------------
@@ -276,10 +293,10 @@ fun TrackList(songs: List<Song>, currentId: String?, onPlay: (Int) -> Unit) {
 fun TileCard(tile: Tile, width: Dp = 160.dp, onClick: () -> Unit) {
     val x = LocalX.current
     Column(
-        Modifier.width(width).pressable(.985f, .97f, onClick = onClick).glass(RoundedCornerShape(18.dp)).padding(10.dp),
+        Modifier.width(if (tile.wide && width == 160.dp) 220.dp else width).pressable(.985f, .97f, onClick = onClick).glass(RoundedCornerShape(18.dp)).padding(10.dp),
     ) {
-        Art(tile.thumb, Modifier.fillMaxWidth().aspectRatio(1f),
-            if (tile.kind == Tile.Kind.ARTIST) 999.dp else 12.dp)
+        Art(tile.thumb, Modifier.fillMaxWidth().aspectRatio(if (tile.wide) 16f / 9f else 1f),
+            if (tile.kind in setOf(Tile.Kind.ARTIST, Tile.Kind.PROFILE)) 999.dp else 12.dp)
         Spacer(Modifier.height(10.dp))
         Text(tile.title, style = t(14, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(tile.subtitle, style = t(12, color = x.onSurfaceVariant), maxLines = 1, overflow = TextOverflow.Ellipsis)

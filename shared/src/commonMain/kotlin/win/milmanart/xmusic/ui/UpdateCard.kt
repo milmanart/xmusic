@@ -35,7 +35,8 @@ fun UpdateCard(u: UpdateUi, onInstall: () -> Unit) {
         Modifier.fillMaxWidth().padding(bottom = 16.dp).glass(RoundedCornerShape(20.dp)).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("Доступна версия ${u.version}", style = t(18, FontWeight.SemiBold))
+        Text(if (u.version.isNotEmpty()) "Доступна версия ${u.version}" else "Обновление xMusic",
+            style = t(18, FontWeight.SemiBold))
         if (u.notes.isNotBlank()) {
             Text(u.notes, style = t(14, color = x.onSurfaceVariant), maxLines = 6, overflow = TextOverflow.Ellipsis)
         }
@@ -53,7 +54,16 @@ fun UpdateCard(u: UpdateUi, onInstall: () -> Unit) {
                 Text("Загрузка… ${(u.progress.coerceIn(0f, 1f) * 100).toInt()} %",
                     style = t(13, color = x.onSurfaceVariant))
             }
-            State.INSTALLING -> Text("Установка…", style = t(13, color = x.onSurfaceVariant))
+            State.INSTALLING -> Text("Подготовка установки…", style = t(13, color = x.onSurfaceVariant))
+            State.PERMISSION -> {
+                Text(u.error ?: "Разреши xMusic устанавливать обновления в настройках Android.",
+                    style = t(13, color = x.onSurfaceVariant))
+                Btn("Разрешить установку", null, primary = true) { onInstall() }
+            }
+            State.CONFIRMATION -> {
+                if (u.error != null) Text(u.error, style = t(13, color = x.err))
+                Btn("Подтвердить установку", null, primary = true) { onInstall() }
+            }
             else -> {
                 if (u.error != null) Text(u.error, style = t(13, color = x.err))
                 Btn("Обновить до ${u.version}", null, primary = true) { onInstall() }

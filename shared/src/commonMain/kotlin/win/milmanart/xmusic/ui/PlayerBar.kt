@@ -17,10 +17,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,12 +42,34 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.CancellationException
+import win.milmanart.xmusic.innertube.TrackMedia
+import win.milmanart.xmusic.innertube.TrackClip
+import win.milmanart.xmusic.innertube.TrackArtist
+import win.milmanart.xmusic.innertube.CaptionCue
+import win.milmanart.xmusic.innertube.CaptionLanguage
+import win.milmanart.xmusic.innertube.TrackCaptions
+import win.milmanart.xmusic.innertube.TrackLyrics
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,11 +84,19 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.TextUnitType
 import androidx.compose.ui.unit.dp
@@ -74,8 +106,14 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import org.jetbrains.compose.resources.painterResource
+import androidx.compose.ui.platform.LocalUriHandler
+import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectUi
+import win.milmanart.xmusic.res.Res
+import win.milmanart.xmusic.res.google_translate_attribution
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.Player
@@ -99,9 +137,14 @@ fun SharedTransitionScope.PlayerOverlay(
     haze: HazeState,
     onExpand: () -> Unit,
     onCollapse: () -> Unit,
+    onOpenArtist: (String, String) -> Unit,
+    onCopyText: ((String) -> Unit)?,
+    signedIn: Boolean,
+    onSignIn: (() -> Unit)?,
+    onLikeChanged: () -> Unit,
+    onOpenQueue: () -> Unit,
     connectUi: ConnectUi = ConnectUi(),
     onOpenDevices: (() -> Unit)? = null,
-    onSwitchHere: (() -> Unit)? = null,
 ) {
     val song = ui.current
     val container = rememberSharedContentState("player")
@@ -114,7 +157,7 @@ fun SharedTransitionScope.PlayerOverlay(
     ) { open ->
         if (open) {
             ExpandedPlayer(ui, player, haze, container, cover, this@AnimatedContent, onCollapse,
-                connectUi, onOpenDevices, onSwitchHere)
+                onOpenArtist, onCopyText, signedIn, onSignIn, onLikeChanged, onOpenQueue, connectUi, onOpenDevices)
         } else {
             Box(Modifier.fillMaxSize()) {
                 AnimatedVisibility(
@@ -130,18 +173,10 @@ fun SharedTransitionScope.PlayerOverlay(
                     Column(
                         Modifier.fillMaxWidth()
                             .graphicsLayer { scaleY = stretch }
-                            .onSizeChanged { if (it.height > chrome.playerHeightPx) chrome.playerHeightPx = it.height },
+                            .onSizeChanged { if (it.height > 0) chrome.playerHeightPx = it.height },
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (ui.remoteDevice != null && onOpenDevices != null) {
-                            RemoteBanner(
-                                deviceName = ui.remoteDevice,
-                                canSwitchHere = onSwitchHere != null && connectUi.ready,
-                                onSwitchHere = { onSwitchHere?.invoke() },
-                                onOpenDevices = onOpenDevices,
-                            )
-                        }
-                        CompactPlayerBar(ui, player, container, cover, this@AnimatedContent, onExpand,
+                        CompactPlayerBar(ui, player, container, cover, this@AnimatedContent, onExpand, onCopyText, onOpenDevices,
                             Modifier.fillMaxWidth())
                     }
                 }
@@ -160,6 +195,8 @@ private fun SharedTransitionScope.CompactPlayerBar(
     cover: SharedTransitionScope.SharedContentState,
     avs: AnimatedVisibilityScope,
     onExpand: () -> Unit,
+    onCopyText: ((String) -> Unit)?,
+    onOpenDevices: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val x = LocalX.current
@@ -192,13 +229,22 @@ private fun SharedTransitionScope.CompactPlayerBar(
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(song?.title ?: "", style = t(14, FontWeight.SemiBold), maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    val title = song?.title.orEmpty()
+                    Text(title, style = t(14, FontWeight.SemiBold), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false).copyableText(title, onCopyText, onExpand))
                     val badge = ui.badge
                     if (song != null && badge != null) QualityBadge(badge, ui.premium)
+                    if (song != null && ui.vocalOff && ui.focusBadge != null) QualityBadge(ui.focusBadge, ui.vocalReady)
                 }
-                Text(statusLine(ui, song), style = t(13, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val status = statusLine(ui, song)
+                val artist = song?.artistLine.orEmpty()
+                val artistText = if (status == artist) Modifier.copyableText(artist, onCopyText, onExpand) else Modifier
+                Text(status, style = t(13, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = artistText)
+                if (ui.remoteDevice != null && onOpenDevices != null) {
+                    RemotePlaybackLabel(ui.remoteDevice, onOpenDevices)
+                }
             }
             VocalBtn(ui.vocalOff, size = 48.dp, iconSize = 26.dp) { player.toggleVocal() }
             PlayBtn(ui.wantPlay, size = 52.dp) { player.toggle() }
@@ -226,12 +272,82 @@ private fun SharedTransitionScope.ExpandedPlayer(
     cover: SharedTransitionScope.SharedContentState,
     avs: AnimatedVisibilityScope,
     onCollapse: () -> Unit,
+    onOpenArtist: (String, String) -> Unit,
+    onCopyText: ((String) -> Unit)?,
+    signedIn: Boolean,
+    onSignIn: (() -> Unit)?,
+    onLikeChanged: () -> Unit,
+    onOpenQueue: () -> Unit,
     connectUi: ConnectUi = ConnectUi(),
     onOpenDevices: (() -> Unit)? = null,
-    onSwitchHere: (() -> Unit)? = null,
 ) {
     val x = LocalX.current
-    val song = ui.current
+    val song = ui.current ?: return
+    val artistId = song.artistIds.firstOrNull { it.isNotBlank() }
+    val loadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn) {
+        value = null
+        value = optionalTrackData { player.trackMedia(song.videoId) } ?: TrackMedia()
+    }
+    val media = loadedMedia ?: TrackMedia()
+    val artist by produceState<TrackArtist?>(null, artistId) {
+        value = null
+        if (artistId != null) value = optionalTrackData { player.trackArtist(artistId) }
+    }
+    var preferVideo by remember { mutableStateOf(false) }
+    var showInfo by remember { mutableStateOf(false) }
+    var likeOverride by remember(song.videoId, signedIn) { mutableStateOf<Boolean?>(null) }
+    var likeBusy by remember(song.videoId, signedIn) { mutableStateOf(false) }
+    var message by remember(song.videoId) { mutableStateOf<String?>(null) }
+    val liked = likeOverride ?: media.liked
+    val scope = rememberCoroutineScope()
+    var failedClip by remember(song.videoId) { mutableStateOf(false) }
+    val clipId = media.clipId.takeIf { trackVideoAvailable && preferVideo && !failedClip }
+    val clip by produceState<TrackClip?>(null, clipId) {
+        value = null
+        if (clipId != null) {
+            value = optionalTrackData { player.trackClip(clipId) }
+            if (value == null) failedClip = true
+        }
+    }
+    val scroll = rememberLazyListState()
+    val mediaReady = loadedMedia != null
+    val subtitles by produceState<TrackSubtitles?>(null, song.videoId, mediaReady, media.clipId, media.lyricsId) {
+        value = null
+        if (!mediaReady) return@produceState
+        snapshotFlow { scroll.canScrollBackward }.first { it }
+        value = retryCatalogRequest {
+            val lyrics = media.lyricsId?.let { player.trackLyrics(it) }
+            val track = if (lyrics == null) player.trackCaptions(song.videoId, media.clipId) else null
+            TrackSubtitles(track, lyrics)
+        }
+    }
+    val captionTrack = subtitles?.track
+    val originalCues = subtitles?.lyrics?.cues ?: captionTrack?.cues.orEmpty()
+    val originalLines = remember(subtitles) {
+        if (originalCues.isNotEmpty()) originalCues.map { it.text } else subtitles?.lyrics?.text?.lines().orEmpty()
+    }
+    var translation by remember(song.videoId, subtitles) { mutableStateOf<CaptionLanguage?>(null) }
+    val translated by key(subtitles, translation) {
+        produceState<List<String>?>(null) {
+            val target = translation
+            if (target != null) {
+                value = optionalTrackData { SubtitleTranslator.translate(originalLines, captionTrack?.language, target.code) }
+                    .orEmpty()
+            }
+        }
+    }
+    val translationLines = translated?.takeIf { it.size == originalLines.size && it.isNotEmpty() }
+    val cues = remember(originalCues, translationLines) {
+        if (translationLines == null) originalCues
+        else originalCues.mapIndexed { index, cue -> cue.copy(text = translationLines[index]) }
+    }
+    val progress = player.progress.collectAsStateWithLifecycle()
+    val activeCue by remember(cues, progress) {
+        derivedStateOf {
+            val position = progress.value.positionMs
+            cues.indexOfLast { it.startMs <= position && position < it.endMs }
+        }
+    }
     Box(
         Modifier.fillMaxSize()
             .sharedBounds(container, avs, enter = fadeIn(tween(220)), exit = fadeOut(tween(160)), boundsTransform = MorphBounds)
@@ -242,77 +358,335 @@ private fun SharedTransitionScope.ExpandedPlayer(
                 noiseFactor = 0f,
             ))
             .background(x.glassFillStrong)
-            // The page and the rail behind must not react while the player is open.
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
-                }
-            }
             .testTag("player-full"),
     ) {
-        if (song?.thumb != null) {
+        Box(Modifier.matchParentSize().pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) awaitPointerEvent().changes.forEach { it.consume() }
+            }
+        })
+        if (song.thumb != null) {
             AsyncImage(
                 model = song.thumb, contentDescription = null, contentScale = ContentScale.Crop,
                 colorFilter = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) }),
                 modifier = Modifier.matchParentSize().graphicsLayer { scaleX = 1.7f; scaleY = 1.7f; alpha = .18f }.blur(70.dp),
             )
         }
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconBtn(XIcons.Down, "Свернуть", size = 48.dp, iconSize = 28.dp) { onCollapse() }
-                Spacer(Modifier.weight(1f))
-                if (onOpenDevices != null) {
-                    IconBtn(XIcons.Devices, "Устройства", size = 48.dp, iconSize = 26.dp,
-                        on = connectUi.ready || ui.remoteDevice != null) { onOpenDevices() }
+        LazyColumn(
+            state = scroll,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+        ) {
+            item(key = "now-playing") {
+                Column(Modifier.fillParentMaxHeight().fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        IconBtn(XIcons.Down, "Свернуть", size = 44.dp, iconSize = 26.dp, onClick = onCollapse)
+                        Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                            Text(song.title, style = t(23, FontWeight.SemiBold).copy(lineHeight = TextUnit(27f, TextUnitType.Sp)),
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.copyableText(song.title, onCopyText))
+                            ArtistLinks(song, onCopyText, onOpenArtist)
+                        }
+                    }
+                    if (ui.remoteDevice != null && onOpenDevices != null) {
+                        RemotePlaybackLabel(ui.remoteDevice, onOpenDevices, Modifier.padding(start = 4.dp))
+                    }
+                    val focus = ui.focusBadge?.takeIf { ui.vocalOff }
+                    if (ui.badge != null || focus != null) {
+                        FlowRow(Modifier.padding(start = 4.dp, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ui.badge?.let { QualityBadge(it, ui.premium) }
+                            focus?.let { QualityBadge(it, ui.vocalReady) }
+                        }
+                    }
+                    val status = statusLine(ui, song)
+                    if (status != song.artistLine) {
+                        Text(status, style = t(12, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
+                            modifier = Modifier.padding(start = 4.dp))
+                    }
+                    if (ui.load == Load.YouTubeSignInRequired) {
+                        val uri = LocalUriHandler.current
+                        val label = if (Platform.language() == "ru") "Открыть в YouTube Music" else "Open in YouTube Music"
+                        if (song.videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) {
+                            Btn(label, null, primary = false) { uri.openUri("https://music.youtube.com/watch?v=${song.videoId}") }
+                        }
+                    }
+                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                        val ratio = if (clipId != null) 16f / 9f else 1f
+                        val width = minOf(maxWidth, maxHeight * ratio)
+                        if (width > 0.dp) {
+                            Box(
+                                Modifier.sharedElement(cover, avs, boundsTransform = MorphBounds).size(width, width / ratio)
+                                    .shadow(12.dp, RoundedCornerShape(20.dp), spotColor = Color.Black.copy(alpha = .45f))
+                                    .clip(RoundedCornerShape(20.dp)).background(x.surfaceContainer),
+                            ) {
+                                if (song.thumb != null) {
+                                    AsyncImage(song.thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                }
+                                clip?.takeIf { clipId != null }?.let {
+                                    TrackVideo(it, player.progress, ui.playing && ui.load == Load.Idle, Modifier.matchParentSize()) {
+                                        failedClip = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            val label = if (Platform.language() == "ru") "О треке" else "Track info"
+                            Row(
+                                Modifier.height(40.dp).clip(RoundedCornerShape(999.dp))
+                                    .pressable(.98f, onClick = { showInfo = true })
+                                    .semantics { role = Role.Button }.padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                androidx.compose.material3.Icon(XIcons.Info, null, Modifier.size(18.dp), tint = x.onSurface)
+                                Text(label, style = t(12, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (trackVideoAvailable && media.clipId != null) {
+                            Row(
+                                Modifier.clip(RoundedCornerShape(999.dp)).background(x.surfaceContainerHigh).padding(2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                MediaModeButton(XIcons.Cover, "Обложка", clipId == null) { preferVideo = false }
+                                MediaModeButton(XIcons.Video, "Видео", clipId != null) {
+                                    preferVideo = true
+                                    failedClip = false
+                                }
+                            }
+                        }
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End) {
+                            IconBtn(XIcons.Queue, if (Platform.language() == "ru") "Очередь" else "Queue",
+                                size = 40.dp, iconSize = 22.dp, onClick = onOpenQueue)
+                            if (onOpenDevices != null) {
+                                IconBtn(XIcons.Devices, "Устройства", size = 40.dp, iconSize = 22.dp,
+                                    on = connectUi.ready || ui.remoteDevice != null, onClick = onOpenDevices)
+                            }
+                        }
+                    }
+                    if (failedClip) Text("Клип недоступен", style = t(12, color = x.onSurfaceVariant))
+                    message?.let { Text(it, style = t(12, color = x.onSurfaceVariant), modifier = Modifier.padding(start = 4.dp)) }
+                    SeekRow(player)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconBtn(if (liked) XIcons.Heart else XIcons.HeartOutline,
+                            if (liked) "Убрать из понравившихся" else "Нравится", size = 44.dp, iconSize = 24.dp,
+                            on = liked, enabled = !likeBusy && (!signedIn || loadedMedia != null)) {
+                            if (!signedIn) {
+                                if (onSignIn != null) onSignIn() else message = "Войдите в YouTube Music"
+                            } else {
+                                likeBusy = true
+                                message = null
+                                scope.launch {
+                                    val updated = optionalTrackData {
+                                        player.setTrackLike(song.videoId, !liked)
+                                        true
+                                    } == true
+                                    likeBusy = false
+                                    if (updated) {
+                                        likeOverride = !liked
+                                        onLikeChanged()
+                                    } else message = "Не удалось изменить отметку"
+                                }
+                            }
+                        }
+                        IconBtn(XIcons.Prev, "Предыдущий трек", size = 48.dp, iconSize = 29.dp) { player.prev() }
+                        PlayBtn(ui.wantPlay, size = 62.dp) { player.toggle() }
+                        IconBtn(XIcons.Next, "Следующий трек", size = 48.dp, iconSize = 29.dp,
+                            enabled = ui.index + 1 < ui.queue.size) { player.next() }
+                        VocalBtn(ui.vocalOff, size = 44.dp, iconSize = 25.dp) { player.toggleVocal() }
+                    }
                 }
             }
-            if (ui.remoteDevice != null && onOpenDevices != null) {
-                RemoteBanner(
-                    deviceName = ui.remoteDevice,
-                    canSwitchHere = onSwitchHere != null && connectUi.ready,
-                    onSwitchHere = { onSwitchHere?.invoke() },
-                    onOpenDevices = onOpenDevices,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
-                )
-            }
-            Box(
-                Modifier.padding(top = 4.dp, bottom = 18.dp).fillMaxWidth()
-                    .sharedElement(cover, avs, boundsTransform = MorphBounds)
-                    .aspectRatio(1f).shadow(12.dp, RoundedCornerShape(20.dp), spotColor = Color.Black.copy(alpha = .45f))
-                    .clip(RoundedCornerShape(20.dp)).background(x.surfaceContainer),
-            ) {
-                if (song?.thumb != null) {
-                    AsyncImage(model = song.thumb, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            item(key = "subtitles-header") {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 4.dp, top = 24.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    val heading = if (subtitles?.track != null) "Субтитры YouTube" else "Текст песни"
+                    Text(heading, style = t(24, FontWeight.SemiBold), modifier = Modifier.weight(1f))
+                    val languages = SubtitleTranslator.languages
+                    if (originalLines.isNotEmpty() && languages.isNotEmpty()) {
+                        TranslationMenu(languages, translation) { translation = it }
+                    }
+                }
+                if (translation != null) {
+                    if (translated == null) SubtitleStatus("Загружаю перевод…")
+                    else if (translationLines == null) SubtitleStatus("Перевод недоступен")
+                    else Image(
+                        painterResource(Res.drawable.google_translate_attribution),
+                        contentDescription = "Powered by Google Translate",
+                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                            .background(Color.White, RoundedCornerShape(4.dp)).padding(4.dp).height(18.dp),
+                    )
                 }
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                Text(song?.title ?: "", style = t(22, FontWeight.SemiBold).copy(lineHeight = TextUnit(27f, TextUnitType.Sp)),
-                    maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                val badge = ui.badge
-                if (song != null && badge != null) {
-                    Spacer(Modifier.width(8.dp))
-                    QualityBadge(badge, ui.premium)
+            val transcript = subtitles
+            when {
+                transcript == null -> item { SubtitleStatus("Загружаю текст песни…") }
+                cues.isNotEmpty() -> itemsIndexed(cues) { index, cue ->
+                    SubtitleLine(cue, activeCue == index) { player.seekTo(cue.startMs) }
                 }
-                Spacer(Modifier.width(8.dp))
-                VocalBtn(ui.vocalOff, size = 52.dp, iconSize = 28.dp) { player.toggleVocal() }
+                transcript.lyrics != null -> item {
+                    Text(translationLines?.joinToString("\n") ?: transcript.lyrics.text, style = t(19, color = x.onSurface),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp))
+                }
+                else -> item { SubtitleStatus("Текст песни недоступен") }
             }
-            Text(statusLine(ui, song), style = t(15, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
-                maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
-            Spacer(Modifier.height(18.dp))
-            SeekRow(player)
-            Row(
-                Modifier.fillMaxWidth().padding(vertical = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(32.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconBtn(XIcons.Prev, "Назад", size = 64.dp, iconSize = 34.dp, enabled = song != null) { player.prev() }
-                PlayBtn(ui.wantPlay, size = 76.dp) { player.toggle() }
-                IconBtn(XIcons.Next, "Дальше", size = 64.dp, iconSize = 34.dp,
-                    enabled = ui.index + 1 < ui.queue.size) { player.next() }
+            transcript?.lyrics?.source?.let { source ->
+                item(key = "lyrics-source") {
+                    Text(source, style = t(12, color = x.onSurfaceVariant),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                }
             }
-            Spacer(Modifier.height(16.dp))
+            item(key = "subtitles-end") { Spacer(Modifier.height(20.dp)) }
+        }
+        if (showInfo) {
+            val openVideo: (() -> Unit)? = if (trackVideoAvailable && media.clipId != null) ({
+                failedClip = false
+                preferVideo = true
+                showInfo = false
+            }) else null
+            TrackInfoDialog(song, ui, media, artist, player, onOpenArtist, openVideo) { showInfo = false }
         }
     }
+}
+
+@Composable
+private fun MediaModeButton(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit) {
+    val x = LocalX.current
+    Box(
+        Modifier.size(width = 46.dp, height = 36.dp).semantics {
+            contentDescription = label
+            role = Role.Tab
+            this.selected = selected
+        }.clip(CircleShape)
+            .background(if (selected) x.secondaryContainer else Color.Transparent).pressable(.9f, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        androidx.compose.material3.Icon(icon, null, Modifier.size(19.dp),
+            tint = if (selected) x.onSecondaryContainer else x.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun ArtistLinks(song: Song, onCopyText: ((String) -> Unit)? = null, onOpenArtist: (String, String) -> Unit) {
+    val x = LocalX.current
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        song.artists.forEachIndexed { index, name ->
+            if (name.isNotBlank()) Text(name, style = t(14, FontWeight.Medium, x.onSurfaceVariant),
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.copyableText(name, onCopyText) { onOpenArtist(song.artistIds.getOrNull(index).orEmpty(), name) }
+                    .padding(vertical = 3.dp))
+        }
+    }
+}
+
+@Composable
+private fun TrackInfoDialog(
+    song: Song,
+    ui: PlayerUi,
+    media: TrackMedia,
+    artist: TrackArtist?,
+    player: Player,
+    onOpenArtist: (String, String) -> Unit,
+    onOpenVideo: (() -> Unit)?,
+    onClose: () -> Unit,
+) {
+    val x = LocalX.current
+    val russian = Platform.language() == "ru"
+    val progress by player.progress.collectAsStateWithLifecycle()
+    Dialog(onDismissRequest = onClose) {
+        Column(Modifier.fillMaxWidth().heightIn(max = 440.dp)
+            .glass(RoundedCornerShape(22.dp), x.glassFillStrong).verticalScroll(rememberScrollState()).padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (russian) "О треке" else "Track details", style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
+                IconBtn(XIcons.Close, "Закрыть", size = 36.dp, iconSize = 18.dp, onClick = onClose)
+            }
+            song.album?.let { TrackFact(if (russian) "Альбом" else "Album", it) }
+            if (progress.durationMs > 0) TrackFact(if (russian) "Длительность" else "Duration", fmtTime(progress.durationMs))
+            media.year?.let { TrackFact(if (russian) "Год" else "Year", it) }
+            ui.badge?.let { TrackFact(if (russian) "Качество звука" else "Audio quality", it) }
+            ui.focusBadge?.takeIf { ui.vocalOff }?.let { TrackFact(if (russian) "Фокус" else "Focus", it) }
+            if (onOpenVideo != null) {
+                Spacer(Modifier.height(8.dp))
+                Btn(if (russian) "Смотреть видео" else "Watch video", XIcons.Video, primary = false, onClick = onOpenVideo)
+            }
+            if (song.artistLine.isNotBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Text("Об исполнителе", style = t(16, FontWeight.SemiBold))
+                Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+                    artist?.portrait?.let { AsyncImage(it, null, Modifier.size(32.dp).clip(CircleShape), contentScale = ContentScale.Crop) }
+                    ArtistLinks(song) { id, name ->
+                        onClose()
+                        onOpenArtist(id, name)
+                    }
+                }
+                artist?.description?.let { Text(it, style = t(13, color = x.onSurfaceVariant)) }
+            }
+        }
+    }
+}
+
+private data class TrackSubtitles(val track: TrackCaptions?, val lyrics: TrackLyrics?)
+
+@Composable
+private fun TranslationMenu(
+    languages: List<CaptionLanguage>,
+    selected: CaptionLanguage?,
+    onSelect: (CaptionLanguage?) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        val label = if (Platform.language() == "ru") "Перевод с Google" else "Translate with Google"
+        Btn(selected?.name ?: label, null, primary = false) { open = true }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.heightIn(max = 360.dp)) {
+            DropdownMenuItem(text = { Text("Оригинал") }, onClick = { open = false; onSelect(null) })
+            for (language in languages) {
+                DropdownMenuItem(text = { Text(language.name) }, onClick = { open = false; onSelect(language) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubtitleStatus(text: String) {
+    val x = LocalX.current
+    Text(text, style = t(14, color = x.onSurfaceVariant), modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp))
+}
+
+@Composable
+private fun SubtitleLine(cue: CaptionCue, active: Boolean, onSeek: () -> Unit) {
+    val x = LocalX.current
+    Text(
+        cue.text, style = t(20, FontWeight.SemiBold, if (active) x.onSurface else x.onSurfaceVariant),
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(if (active) x.surfaceContainerHigh else Color.Transparent)
+            .pressable(.98f, onClick = onSeek)
+            .padding(horizontal = 8.dp, vertical = 9.dp)
+            .semantics { selected = active },
+    )
+}
+
+@Composable
+private fun TrackFact(label: String, value: String) {
+    val x = LocalX.current
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(label, style = t(13, color = x.onSurfaceVariant))
+        Text(value, style = t(13, FontWeight.Medium), textAlign = TextAlign.End, modifier = Modifier.weight(1f))
+    }
+}
+
+internal suspend fun <T> optionalTrackData(load: suspend () -> T): T? = try {
+    load()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    null
 }
 
 /** The artist line doubles as the loading status (as on the PC). */
@@ -320,11 +694,17 @@ private fun statusLine(ui: PlayerUi, song: Song?): String {
     if (song == null) return ""
     return when (val l = ui.load) {
         is Load.Error -> "Ошибка: " + l.message
+        Load.YouTubeSignInRequired ->
+            if (Platform.language() == "ru") "YouTube требует вход" else "YouTube requires sign-in"
         is Load.Ad -> "Реклама YouTube · ${l.secondsLeft} с"
         is Load.Resolving -> "Получаю поток…"
         is Load.Waiting -> if (ui.wantPlay) "Загрузка…" else song.artistLine
         // Focus mode on while the instrumental stream is still preparing.
-        else -> if (ui.vocalOff && !ui.vocalReady && ui.playing) "Включаю фокус…" else song.artistLine
+        else -> when {
+            ui.remoteDevice != null -> song.artistLine
+            ui.vocalOff && ui.vocalDownloadPct != null -> "Скачиваю модель · ${ui.vocalDownloadPct} %"
+            else -> song.artistLine
+        }
     }
 }
 
@@ -364,8 +744,12 @@ private fun QualityBadge(text: String, hi: Boolean) {
 private fun SeekRow(player: Player) {
     val x = LocalX.current
     val p by player.progress.collectAsStateWithLifecycle()  // stops while the app is not visible
-    var drag by remember { mutableStateOf<Float?>(null) }
+    val ui by player.ui.collectAsStateWithLifecycle()
+    val songId = ui.current?.videoId
+    var drag by remember(songId, ui.remoteDevice) { mutableStateOf<Float?>(null) }
     val dur = p.durationMs
+    val currentDuration by rememberUpdatedState(dur)
+    val leftToRight = LocalLayoutDirection.current == LayoutDirection.Ltr
     val frac = drag ?: if (dur > 0) (p.positionMs.toFloat() / dur).coerceIn(0f, 1f) else 0f
     val pos = if (drag != null) (drag!! * dur).toLong() else p.positionMs
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -374,29 +758,41 @@ private fun SeekRow(player: Player) {
         val thumb by animateFloatAsState(if (drag != null) 1f else 0f, lively())
         BoxWithConstraints(
             Modifier.weight(1f).height(36.dp).testTag("seek")
-                .pointerInput(dur) {
-                    if (dur <= 0) return@pointerInput
-                    detectTapGestures(
-                        onPress = { o ->
-                            drag = (o.x / size.width).coerceIn(0f, 1f)
-                            if (tryAwaitRelease()) {
-                                drag?.let { player.seekTo((it * dur).toLong()) }
+                .pointerInput(songId, ui.remoteDevice, leftToRight) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        val duration = currentDuration
+                        if (songId == null || duration <= 0 || size.width == 0) return@awaitEachGesture
+                        fun fraction(x: Float): Float {
+                            val value = (x / size.width).coerceIn(0f, 1f)
+                            return if (leftToRight) value else 1f - value
+                        }
+
+                        var horizontal = false
+                        drag = fraction(down.position.x)
+                        try {
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    player.seekTo((fraction(change.position.x) * duration).toLong())
+                                    break
+                                }
+                                val delta = change.position - down.position
+                                val dx = kotlin.math.abs(delta.x)
+                                val dy = kotlin.math.abs(delta.y)
+                                if (!horizontal && dy > viewConfiguration.touchSlop && dy >= dx) break
+                                if (horizontal || dx > viewConfiguration.touchSlop) {
+                                    horizontal = true
+                                    drag = fraction(change.position.x)
+                                    change.consume()
+                                }
                             }
+                        } finally {
                             drag = null
-                        },
-                    )
-                }
-                .pointerInput(dur) {
-                    if (dur <= 0) return@pointerInput
-                    detectHorizontalDragGestures(
-                        onDragStart = { o -> drag = (o.x / size.width).coerceIn(0f, 1f) },
-                        onHorizontalDrag = { c, _ -> drag = (c.position.x / size.width).coerceIn(0f, 1f) },
-                        onDragEnd = {
-                            drag?.let { player.seekTo((it * dur).toLong()) }
-                            drag = null
-                        },
-                        onDragCancel = { drag = null },
-                    )
+                        }
+                    }
                 },
             contentAlignment = Alignment.CenterStart,
         ) {
@@ -420,7 +816,7 @@ fun Rail(active: Page, enabled: Boolean = true, onGo: (Page) -> Unit) {
     val x = LocalX.current
     val items = listOf(
         Page.HOME to (XIcons.Home to "Главная"), Page.SEARCH to (XIcons.Search to "Поиск"),
-        Page.LIBRARY to (XIcons.Library to "Библиотека"), Page.QUEUE to (XIcons.Queue to "Очередь"),
+        Page.LIBRARY to (XIcons.Library to "Библиотека"),
         Page.SETTINGS to (XIcons.Settings to "Настройки"),
     )
     BoxWithConstraints(

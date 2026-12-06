@@ -37,6 +37,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -44,7 +45,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -57,6 +62,7 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
@@ -76,6 +82,8 @@ expect fun PlatformBackHandler(enabled: Boolean, onBack: () -> Unit)
 @Composable
 expect fun PlatformSystemBars(dark: Boolean)
 
+private val chromeGap = 4.dp
+
 /** The floating chrome at the bottom: how tall it is right now and whether the rail is tucked away. */
 class ChromeState {
     var railVisible by mutableStateOf(true)
@@ -85,13 +93,13 @@ class ChromeState {
     /** The rail stays while nothing plays: there is no player card to hide under. */
     val railShown: Boolean get() = railVisible || playerHeightPx == 0
 
-    /** The chrome from the top of the player card down to its 8 dp bottom margin. */
+    /** The floating controls and the margins around them. */
     @Composable
     fun height(): Dp {
         val d = LocalDensity.current
         val player = with(d) { playerHeightPx.toDp() }
         val rail = if (railShown) with(d) { railHeightPx.toDp() } else 0.dp
-        return (if (playerHeightPx > 0) player + 8.dp else 0.dp) + rail + 8.dp
+        return (if (playerHeightPx > 0) player + (if (railShown) chromeGap else 0.dp) else 0.dp) + rail + chromeGap
     }
 
     /**
@@ -103,7 +111,7 @@ class ChromeState {
         val d = LocalDensity.current
         val player = with(d) { playerHeightPx.toDp() }
         val rail = with(d) { railHeightPx.toDp() }
-        return (if (playerHeightPx > 0) player + 8.dp else 0.dp) + rail + 16.dp
+        return (if (playerHeightPx > 0) player + chromeGap else 0.dp) + rail + chromeGap * 2
     }
 }
 
@@ -121,6 +129,11 @@ fun App(
     updates: UpdateControl? = null,
     connect: ConnectClient? = null,
     onGoogleSignIn: (suspend () -> Result<String>)? = null,
+    onYouTubeSignIn: (() -> Unit)? = null,
+    onYouTubeSignOut: (() -> Unit)? = null,
+    onQrYouTubeSync: (suspend () -> Result<Unit>)? = null,
+    onCopyFocusDiagnostics: (() -> Boolean)? = null,
+    onCopyText: ((String) -> Boolean)? = null,
 ) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
@@ -131,37 +144,109 @@ fun App(
     }
     var theme by remember { mutableStateOf(prefs.get("ui.theme") ?: "system") }
     var quality by remember { mutableStateOf(prefs.get("audio.quality")?.let { runCatching { Quality.valueOf(it) }.getOrNull() } ?: Quality.AUTO) }
+    var developerMode by remember(prefs) { mutableStateOf(prefs.get("ui.developer_mode") == "1") }
     LaunchedEffect(quality) { player.quality = quality }
 
     XTheme(theme) {
         val x = LocalX.current
         val ui by player.ui.collectAsStateWithLifecycle()
         val connectUi by remember(connect) { connect?.ui ?: MutableStateFlow(ConnectUi()) }.collectAsStateWithLifecycle()
-        // One Google sign-in per app run, and only when this device has no Connect token yet and the user
-        // did not explicitly unlink: the account is created from the Google identity by the broker.
-        var autoGoogleTried by remember { mutableStateOf(false) }
-        LaunchedEffect(connect) {
-            if (!autoGoogleTried && connect != null && !connectUi.linked && onGoogleSignIn != null &&
-                prefs.get("connect.manual.unlink") != "1") {
-                autoGoogleTried = true
-                onGoogleSignIn().getOrNull()?.let { tok -> connect.signInGoogle(tok) }
-            }
-        }
+        val ytSignedIn by yt.signedIn.collectAsStateWithLifecycle()
         // U1: the update card is idle everywhere except on Android, where the Updater feeds it.
         val update by remember(updates) { updates?.ui ?: MutableStateFlow(UpdateUi()) }.collectAsStateWithLifecycle()
         PlatformSystemBars(dark = x.dark)
         val cache = remember { PageCache() }
+        var lastYtSignedIn by remember { mutableStateOf(ytSignedIn) }
+        LaunchedEffect(ytSignedIn) {
+            if (lastYtSignedIn != ytSignedIn) {
+                lastYtSignedIn = ytSignedIn
+                cache.home = null
+                cache.homeFilter = null
+                cache.filteredHome = null
+                cache.library = null
+            }
+        }
         var route by remember { mutableStateOf(Route(Page.HOME)) }
+        var artistReturn by remember { mutableStateOf<Route?>(null) }
+        var expanded by remember { mutableStateOf(false) }
+        var showQueue by remember { mutableStateOf(false) }
+        val catalogUri = LocalUriHandler.current
         var showDevices by remember { mutableStateOf(false) }
+        var showQrSyncSheet by remember { mutableStateOf(false) }
+        var qrAutoLaunch by remember { mutableStateOf(false) }
         val rail = if (route.page == Page.COLLECTION) route.from else route.page
         fun open(tile: Tile) {
-            if (tile.kind == Tile.Kind.SONG) tile.song?.let { player.playSong(it) }
-            else if (tile.kind != Tile.Kind.ARTIST) route = Route(Page.COLLECTION, tile, rail)
+            when (tile.kind) {
+                Tile.Kind.SONG -> tile.song?.let { player.playSong(it) }
+                Tile.Kind.PROFILE -> catalogUri.openUri("https://music.youtube.com/channel/${tile.id}")
+                Tile.Kind.PODCAST -> catalogUri.openUri("https://music.youtube.com/browse/${tile.id}")
+                Tile.Kind.UPLOAD -> catalogUri.openUri("https://music.youtube.com/watch?v=${tile.id}")
+                else -> {
+                artistReturn = null
+                    route = Route(Page.COLLECTION, tile, rail)
+                }
+            }
         }
-        PlatformBackHandler(enabled = showDevices) { showDevices = false }
-        PlatformBackHandler(enabled = !showDevices && route.page == Page.COLLECTION) { route = Route(route.from) }
+        fun leaveCollection() {
+            val previous = artistReturn
+            artistReturn = null
+            route = previous ?: Route(route.from)
+            if (previous != null && ui.current != null) expanded = true
+        }
+        PlatformBackHandler(enabled = showQrSyncSheet) { showQrSyncSheet = false }
+        PlatformBackHandler(enabled = !showQrSyncSheet && showDevices) { showDevices = false }
+        PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && route.page == Page.COLLECTION && !expanded) { leaveCollection() }
 
         val toasts = remember { mutableStateListOf<Pair<Long, String>>() }
+        var clipboardNotice by remember { mutableStateOf<Pair<Long, String>?>(null) }
+        val copyText: ((String) -> Unit)? = onCopyText?.let { copy ->
+            { text ->
+                val copied = copy(text)
+                val message = if (Platform.language() == "ru") {
+                    if (copied) "Скопировано" else "Не удалось скопировать"
+                } else {
+                    if (copied) "Copied" else "Could not copy"
+                }
+                clipboardNotice = Platform.monoMs() to message
+            }
+        }
+        LaunchedEffect(clipboardNotice) {
+            if (clipboardNotice != null) {
+                delay(2400)
+                clipboardNotice = null
+            }
+        }
+        val appScope = rememberCoroutineScope()
+        suspend fun runQuickGoogleQrSignIn(): Boolean {
+            val c = connect ?: return false
+            val picker = onGoogleSignIn ?: return false
+            val tok = picker().getOrElse { err ->
+                val msg = err.message ?: "Ошибка входа"
+                if (msg != "Вход отменён") toasts.add(Platform.monoMs() to msg)
+                return false
+            }
+            val res = c.signInGoogle(tok)
+            if (res.isFailure) {
+                toasts.add(Platform.monoMs() to (res.exceptionOrNull()?.message ?: "Ошибка входа"))
+                return false
+            }
+            if (!yt.signedIn.value) {
+                if (onQrYouTubeSync != null) {
+                    qrAutoLaunch = true
+                    showQrSyncSheet = true
+                } else {
+                    onYouTubeSignIn?.invoke()
+                }
+            }
+            return true
+        }
+        LaunchedEffect(connect, onGoogleSignIn) {
+            if (connect != null && onGoogleSignIn != null && !connect.ui.value.linked && !yt.signedIn.value &&
+                prefs.get("connect.manual.unlink") != "1"
+            ) {
+                runQuickGoogleQrSignIn()
+            }
+        }
         LaunchedEffect(Unit) {
             player.toasts.collect { msg -> toasts.add(Platform.monoMs() to msg) }
         }
@@ -169,7 +254,6 @@ fun App(
         // The page is the haze source: the floating cards blur whatever scrolls under them.
         val haze = rememberHazeState()
         val chrome = remember { ChromeState() }
-        var expanded by remember { mutableStateOf(false) }
         PlatformBackHandler(enabled = !showDevices && expanded) { expanded = false }
         LaunchedEffect(ui.current) {
             if (ui.current == null) {
@@ -183,7 +267,7 @@ fun App(
         val density = LocalDensity.current
         // The player card hangs over the rail; when the rail tucks away the card drops into the freed space.
         val railOffset by animateDpAsState(
-            if (chrome.railShown) with(density) { chrome.railHeightPx.toDp() } + 8.dp else 0.dp,
+            if (chrome.railShown) with(density) { chrome.railHeightPx.toDp() } + (if (chrome.playerHeightPx > 0) chromeGap else 0.dp) else 0.dp,
             spring(dampingRatio = .85f, stiffness = 380f),
         )
         val railScale by animateFloatAsState(if (chrome.railShown) 1f else .6f, lively())
@@ -191,12 +275,12 @@ fun App(
         val chromeHeight = chrome.height()
         // The scrim follows the same spring as the player card; `chrome.height()` alone jumps while the rail
         // tucks away, which would expose the list for a few frames (Neon, 30.11.2026).
-        val scrimHeight = (if (chrome.playerHeightPx > 0) with(density) { chrome.playerHeightPx.toDp() } + 8.dp else 0.dp) + railOffset
+        val scrimHeight = with(density) { chrome.playerHeightPx.toDp() } + railOffset + chromeGap
 
         CompositionLocalProvider(LocalChrome provides chrome) {
             SharedTransitionLayout {
                 Box(
-                    Modifier.fillMaxSize().background(x.bg)
+                    Modifier.fillMaxSize().background(if (expanded) x.glassFillStrong else x.bg)
                         // The keyboard covers the player and the rail (it does not push them up over the page).
                         .windowInsetsPadding(WindowInsets.safeDrawing.exclude(WindowInsets.ime)),
                 ) {
@@ -210,18 +294,59 @@ fun App(
                             },
                         ) { r ->
                             when (r.page) {
-                                Page.HOME -> HomePage(cache, yt, ::open, update) { updates?.install() }
+                                Page.HOME -> HomePage(cache, yt, ytSignedIn, ::open, update, { player.playQueue(it, 0) }) { updates?.install() }
                                 Page.SEARCH -> SearchPage(cache, yt, player, ui, ::open)
-                                Page.LIBRARY -> LibraryPage()
-                                Page.QUEUE -> QueuePage(ui, player)
+                                Page.LIBRARY -> LibraryPage(
+                                    cache = cache,
+                                    yt = yt,
+                                    ytSignedIn = ytSignedIn,
+                                    player = player,
+                                    ui = ui,
+                                    open = ::open,
+                                    onYouTubeSignIn = onYouTubeSignIn,
+                                    connectLinked = connectUi.linked,
+                                    onQrSyncClick = if (onQrYouTubeSync != null) {
+                                        { qrAutoLaunch = true; showQrSyncSheet = true }
+                                    } else null,
+                                    onQuickSignIn = if (connect != null && onGoogleSignIn != null && onQrYouTubeSync != null) {
+                                        { appScope.launch { runQuickGoogleQrSignIn() } }
+                                    } else null,
+                                )
                                 Page.SETTINGS -> SettingsPage(
                                     theme, { theme = it; prefs.put("ui.theme", it) },
                                     quality, { quality = it; prefs.put("audio.quality", it.name) },
                                     version, update, { updates?.install() },
+                                    onCheckUpdate = if (updates != null) { { updates.checkNow(true) } } else null,
+                                    onAutoCheckUpdate = if (updates != null) { { updates.checkNow(false) } } else null,
                                     connect, connectUi, onGoogleSignIn,
+                                    ytSignedIn, onYouTubeSignIn, onYouTubeSignOut,
+                                    onQrYouTubeSync = onQrYouTubeSync,
+                                    onOpenQrSync = if (onQrYouTubeSync != null) {
+                                        { qrAutoLaunch = true; showQrSyncSheet = true }
+                                    } else null,
                                     onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
+                                    developerMode = developerMode,
+                                    onDeveloperMode = {
+                                        prefs.put("ui.developer_mode", if (it) "1" else null)
+                                        developerMode = it
+                                    },
+                                    onCopyFocusDiagnostics = onCopyFocusDiagnostics,
+                                    onCopyPlaybackDiagnostics = copyText?.let { copy ->
+                                        {
+                                            val history = yt.playbackDiagnostics()
+                                            val empty = if (Platform.language() == "ru") "Пока нет событий" else "No events yet"
+                                            copy("xMusic $version | playback\n${history.ifBlank { empty }}")
+                                        }
+                                    },
                                 )
-                                Page.COLLECTION -> CollectionPage(r.tile!!, yt, player, ui)
+                                Page.COLLECTION -> {
+                                    val tile = r.tile ?: return@AnimatedContent
+                                    if (tile.kind == Tile.Kind.ARTIST) {
+                                        ArtistPage(tile, yt, player, ui, ::leaveCollection, copyText)
+                                    } else {
+                                        CollectionPage(tile, yt, player, ui)
+                                    }
+                                }
                             }
                         }
                     }
@@ -257,7 +382,7 @@ fun App(
                     // `nav.rail.glass.soft`, floating: it slides under the player card when the page scrolls down.
                     Box(
                         Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
+                            .padding(start = 12.dp, end = 12.dp, bottom = chromeGap)
                             .graphicsLayer {
                                 scaleY = railScale
                                 alpha = railAlpha
@@ -265,30 +390,68 @@ fun App(
                             }
                             .onSizeChanged { chrome.railHeightPx = it.height },
                     ) {
-                        Rail(rail, chrome.railShown) { p -> route = Route(p) }
+                        Rail(rail, chrome.railShown) { p ->
+                            artistReturn = null
+                            route = Route(p)
+                        }
                     }
                     // The player card floats above the rail and morphs into the full-screen player.
                     PlayerOverlay(
                         ui = ui,
                         player = player,
                         expanded = expanded,
-                        bottom = 8.dp + railOffset,
+                        bottom = chromeGap + railOffset,
                         chrome = chrome,
                         haze = haze,
                         onExpand = { if (ui.current != null) expanded = true },
                         onCollapse = { expanded = false },
+                        onOpenArtist = { id, name ->
+                            artistReturn = route
+                            route = Route(Page.COLLECTION, Tile(Tile.Kind.ARTIST, id, name, "", null), rail)
+                            expanded = false
+                        },
+                        onCopyText = copyText,
+                        signedIn = ytSignedIn,
+                        onSignIn = onYouTubeSignIn,
+                        onLikeChanged = { cache.library = null },
+                        onOpenQueue = { showQueue = true },
                         connectUi = connectUi,
                         onOpenDevices = if (connect != null) {
                             { if (connectUi.linked) showDevices = true else { expanded = false; route = Route(Page.SETTINGS) } }
                         } else null,
-                        onSwitchHere = if (connect != null) { { player.takeOverHere() } } else null,
                     )
+                    AnimatedContent(
+                        targetState = clipboardNotice?.second,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .padding(bottom = if (expanded) 76.dp else chromeHeight + 8.dp),
+                        transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(160)) },
+                        label = "clipboard",
+                    ) { notice ->
+                        if (notice != null) {
+                            Text(notice, style = t(13, FontWeight.Medium),
+                                modifier = Modifier.glass(RoundedCornerShape(16.dp), x.glassFillStrong)
+                                    .semantics { liveRegion = LiveRegionMode.Polite }
+                                    .padding(horizontal = 16.dp, vertical = 9.dp))
+                        }
+                    }
+                    if (showQueue) QueueSheet(ui, player) { showQueue = false }
                     if (showDevices && connect != null) {
                         DevicesSheet(
                             ui = connectUi,
                             connect = connect,
                             onClose = { showDevices = false },
                             onOpenSettings = { showDevices = false; expanded = false; route = Route(Page.SETTINGS) },
+                            onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
+                        )
+                    }
+                    if (showQrSyncSheet && onQrYouTubeSync != null) {
+                        YtSyncSheet(
+                            autoLaunch = qrAutoLaunch,
+                            onQrSync = onQrYouTubeSync,
+                            onBrowserSignIn = if (onYouTubeSignIn != null) {
+                                { showQrSyncSheet = false; qrAutoLaunch = false; onYouTubeSignIn() }
+                            } else null,
+                            onClose = { showQrSyncSheet = false; qrAutoLaunch = false },
                             onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
                         )
                     }
