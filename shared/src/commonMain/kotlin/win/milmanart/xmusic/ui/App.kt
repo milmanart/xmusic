@@ -145,6 +145,14 @@ fun App(
             .build()
     }
     var theme by remember { mutableStateOf(prefs.get("ui.theme") ?: "system") }
+    // The last open settings category is remembered (as on Windows).
+    var settingsTab by remember {
+        mutableStateOf(prefs.get("ui.settings_tab")?.let { runCatching { SettingsTab.valueOf(it) }.getOrNull() } ?: SettingsTab.GENERAL)
+    }
+    fun openSettingsTab(t: SettingsTab) {
+        settingsTab = t
+        prefs.put("ui.settings_tab", t.name)
+    }
     var quality by remember { mutableStateOf(prefs.get("audio.quality")?.let { runCatching { Quality.valueOf(it) }.getOrNull() } ?: Quality.AUTO) }
     var developerMode by remember(prefs) { mutableStateOf(prefs.get("ui.developer_mode") == "1") }
     LaunchedEffect(quality) { player.quality = quality }
@@ -345,6 +353,8 @@ fun App(
                                             copy("xMusic $version | playback\n${history.ifBlank { empty }}")
                                         }
                                     },
+                                    tab = settingsTab,
+                                    onTab = ::openSettingsTab,
                                 )
                                 Page.COLLECTION -> {
                                     val tile = r.tile ?: return@AnimatedContent
@@ -424,7 +434,10 @@ fun App(
                         onOpenQueue = { showQueue = true },
                         connectUi = connectUi,
                         onOpenDevices = if (connect != null) {
-                            { if (connectUi.linked) showDevices = true else { expanded = false; route = Route(Page.SETTINGS) } }
+                            {
+                                if (connectUi.linked) showDevices = true
+                                else { expanded = false; openSettingsTab(SettingsTab.GENERAL); route = Route(Page.SETTINGS) }
+                            }
                         } else null,
                     )
                     AnimatedContent(
@@ -447,7 +460,11 @@ fun App(
                             ui = connectUi,
                             connect = connect,
                             onClose = { showDevices = false },
-                            onOpenSettings = { showDevices = false; expanded = false; route = Route(Page.SETTINGS) },
+                            onOpenSettings = {
+                                showDevices = false; expanded = false
+                                openSettingsTab(SettingsTab.GENERAL)  // account and devices live under «Общие»
+                                route = Route(Page.SETTINGS)
+                            },
                             onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
                         )
                     }

@@ -1,5 +1,10 @@
 package win.milmanart.xmusic.ui
 
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -745,91 +750,112 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  developerMode: Boolean,
                  onDeveloperMode: (Boolean) -> Unit,
                  onCopyFocusDiagnostics: (() -> Boolean)? = null,
-                 onCopyPlaybackDiagnostics: (() -> Unit)? = null) {
+                 onCopyPlaybackDiagnostics: (() -> Unit)? = null,
+                 tab: SettingsTab = SettingsTab.GENERAL,
+                 onTab: (SettingsTab) -> Unit = {}) {
     val x = LocalX.current
     val uriHandler = LocalUriHandler.current
     LaunchedEffect(Unit) { onAutoCheckUpdate?.invoke() }
     Stage("settings") {
         item { PageTitle("Настройки") }
         item("update") { UpdateBanner(update, onInstall) }
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                if (connect != null) {
-                    ConnectSettingsCard(
-                        ui = connectUi,
-                        connect = connect,
-                        onGoogleSignIn = onGoogleSignIn,
-                        ytSignedIn = ytSignedIn,
-                        onYouTubeSignIn = onYouTubeSignIn,
-                        onYouTubeSignOut = onYouTubeSignOut,
-                        onQrYouTubeSync = onQrYouTubeSync,
-                        onOpenQrSync = onOpenQrSync,
-                        onToast = onToast,
-                    )
-                }
-                Card("Качество звука") {
-                    SetRow("Поток", "Новое качество включится со следующего трека") {
-                        Segment(listOf(Quality.AUTO to "Авто", Quality.HIGH to "Высокое", Quality.LOW to "Экономия"), quality, onQuality)
-                    }
-                    StatusLine(QUALITY_INFO.getValue(quality))
-                }
-                Card("Звук и оформление") {
-                    SetRow("Тема", null) {
-                        Segment(listOf("system" to "Как в системе", "light" to "Светлая", "dark" to "Тёмная"), theme, onTheme)
-                    }
-                }
-                Card("О программе") {
-                    Text("xMusic $version — открытый клиент YouTube Music для Android. Шрифт Onest (OFL).",
-                        style = t(14, color = x.onSurfaceVariant))
-                    if (SubtitleTranslator.languages.isNotEmpty()) {
-                        Text(
-                            "Перевод субтитров на устройстве с Google Translate",
-                            style = t(12, color = x.onSurfaceVariant),
-                            modifier = Modifier.pressable(.98f) {
-                                uriHandler.openUri("https://developers.google.com/ml-kit/language/translation")
-                            }.padding(top = 8.dp),
-                        )
-                    }
-                    if (onCheckUpdate != null) {
-                        Spacer(Modifier.height(12.dp))
-                        val canCheck = !update.checking && when (update.state) {
-                            UpdateState.IDLE, UpdateState.AVAILABLE, UpdateState.ERROR -> true
-                            else -> false
-                        }
-                        Btn(if (update.checking) "Проверка…" else "Проверить обновления", null,
-                            primary = false, enabled = canCheck, onClick = onCheckUpdate,
-                        )
-                        if (!update.checkMessage.isNullOrBlank()) {
-                            StatusLine(update.checkMessage)
-                        }
-                    }
-                }
+        // Categories as on Windows 0.3.33 (owner, 06.12.2026): the same segment as «Для вас / Навигатор» on Home.
+        // No «Горячие клавиши» on a phone: headset and notification buttons go through MediaSession.
+        item("settings-tabs") {
+            Box(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 16.dp)) {
+                Segment(listOf(SettingsTab.GENERAL to "Общие", SettingsTab.PLAYBACK to "Воспроизведение"), tab, onTab)
             }
         }
-        item("developer") {
-            Spacer(Modifier.height(16.dp))
-            Card("Режим разработчика") {
-                Btn(if (developerMode) "Выключить дев-мод" else "Включить дев-мод", null, primary = false) {
-                    onDeveloperMode(!developerMode)
-                }
-                if (developerMode && onCopyPlaybackDiagnostics != null) {
-                    Spacer(Modifier.height(16.dp))
-                    val label = if (Platform.language() == "ru") "Скопировать журнал воспроизведения" else "Copy playback log"
-                    Btn(label, null, primary = false, onClick = onCopyPlaybackDiagnostics)
-                }
-                if (developerMode && onCopyFocusDiagnostics != null) {
-                    Spacer(Modifier.height(16.dp))
-                    Text("Диагностика Focus", style = t(14, FontWeight.SemiBold))
-                    Spacer(Modifier.height(8.dp))
-                    Btn("Скопировать замеры", null, primary = false) {
-                        val copied = onCopyFocusDiagnostics()
-                        onToast(if (copied) "Замеры Focus скопированы" else "Не удалось скопировать замеры")
+        item("settings-panel") {
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = { fadeIn(soft()) togetherWith fadeOut(tween(90)) },
+                label = "settings-tab",
+            ) { shown ->
+                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    when (shown) {
+                        SettingsTab.GENERAL -> {
+                            if (connect != null) {
+                                ConnectSettingsCard(
+                                    ui = connectUi,
+                                    connect = connect,
+                                    onGoogleSignIn = onGoogleSignIn,
+                                    ytSignedIn = ytSignedIn,
+                                    onYouTubeSignIn = onYouTubeSignIn,
+                                    onYouTubeSignOut = onYouTubeSignOut,
+                                    onQrYouTubeSync = onQrYouTubeSync,
+                                    onOpenQrSync = onOpenQrSync,
+                                    onToast = onToast,
+                                )
+                            }
+                            Card("Оформление") {
+                                SetRow("Тема", null) {
+                                    Segment(listOf("system" to "Как в системе", "light" to "Светлая", "dark" to "Тёмная"), theme, onTheme)
+                                }
+                            }
+                            Card("О программе") {
+                                Text("xMusic $version — открытый клиент YouTube Music для Android. Шрифт Onest (OFL).",
+                                    style = t(14, color = x.onSurfaceVariant))
+                                if (SubtitleTranslator.languages.isNotEmpty()) {
+                                    Text(
+                                        "Перевод субтитров на устройстве с Google Translate",
+                                        style = t(12, color = x.onSurfaceVariant),
+                                        modifier = Modifier.pressable(.98f) {
+                                            uriHandler.openUri("https://developers.google.com/ml-kit/language/translation")
+                                        }.padding(top = 8.dp),
+                                    )
+                                }
+                                if (onCheckUpdate != null) {
+                                    Spacer(Modifier.height(12.dp))
+                                    val canCheck = !update.checking && when (update.state) {
+                                        UpdateState.IDLE, UpdateState.AVAILABLE, UpdateState.ERROR -> true
+                                        else -> false
+                                    }
+                                    Btn(if (update.checking) "Проверка…" else "Проверить обновления", null,
+                                        primary = false, enabled = canCheck, onClick = onCheckUpdate,
+                                    )
+                                    if (!update.checkMessage.isNullOrBlank()) {
+                                        StatusLine(update.checkMessage)
+                                    }
+                                }
+                            }
+                            Card("Режим разработчика") {
+                                Btn(if (developerMode) "Выключить дев-мод" else "Включить дев-мод", null, primary = false) {
+                                    onDeveloperMode(!developerMode)
+                                }
+                                if (developerMode && onCopyPlaybackDiagnostics != null) {
+                                    Spacer(Modifier.height(16.dp))
+                                    val label = if (Platform.language() == "ru") "Скопировать журнал воспроизведения" else "Copy playback log"
+                                    Btn(label, null, primary = false, onClick = onCopyPlaybackDiagnostics)
+                                }
+                                if (developerMode && onCopyFocusDiagnostics != null) {
+                                    Spacer(Modifier.height(16.dp))
+                                    Text("Диагностика Focus", style = t(14, FontWeight.SemiBold))
+                                    Spacer(Modifier.height(8.dp))
+                                    Btn("Скопировать замеры", null, primary = false) {
+                                        val copied = onCopyFocusDiagnostics()
+                                        onToast(if (copied) "Замеры Focus скопированы" else "Не удалось скопировать замеры")
+                                    }
+                                }
+                            }
+                        }
+                        SettingsTab.PLAYBACK -> {
+                            Card("Звук") {
+                                SetRow("Поток", "Новое качество включится со следующего трека") {
+                                    Segment(listOf(Quality.AUTO to "Авто", Quality.HIGH to "Высокое", Quality.LOW to "Экономия"), quality, onQuality)
+                                }
+                                StatusLine(QUALITY_INFO.getValue(quality))
+                            }
+                        }
                     }
                 }
             }
         }
     }
 }
+
+/** Settings categories (Windows has a third, «Горячие клавиши»). */
+enum class SettingsTab { GENERAL, PLAYBACK }
 
 /** `.card.glass` with an `h2`. */
 @Composable
