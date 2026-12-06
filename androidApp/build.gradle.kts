@@ -30,7 +30,7 @@ android {
         // Bumped per release; -Pxmusic.versionCode=4 -Pxmusic.versionName=0.1.3 overrides for test builds.
         versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 34
         versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.33"
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        // ABIs per build type (below): phones only in release, plus x86_64 for the emulator in debug/qa.
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_static", "-DXCORE_ANDROID_JNI=ON")
@@ -57,16 +57,25 @@ android {
     }
 
     buildTypes {
+        debug {
+            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             signingConfig = signingConfigs.findByName("release")
+            // Phones only: x86_64 is for the emulator and added ~28 MB to every published APK (audit, 06.12.2026).
+            ndk { abiFilters += listOf("arm64-v8a") }
         }
         // Local test build only, never published: release key (so it updates like the real app) but debuggable,
         // so the dev PC's TLS-scanning antivirus root from dev-ca/ is trusted on the emulator.
         create("qa") {
             initWith(getByName("release"))
             isDebuggable = true
+            ndk {
+                abiFilters.clear()
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
             matchingFallbacks += "release"
         }
     }
