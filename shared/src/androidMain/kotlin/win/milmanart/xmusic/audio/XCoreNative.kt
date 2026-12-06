@@ -31,7 +31,11 @@ internal object XCoreNative {
     external fun trackReadBytes(t: Long, offset: Long, dst: ByteArray, len: Int): Int
     external fun trackClusterAt(t: Long, sample: Long, out: LongArray): Boolean
     external fun trackInitSize(t: Long): Long
-    external fun trackInstWrite(t: Long, epoch: Int, first: Long, pcm: ShortArray, frames: Int): Int
-    external fun trackInstReset(t: Long): Int
-    external fun trackInstReadyUntil(t: Long, from: Long): Long
+    external fun trackInstWrite(t: Long, epoch: Int, first: Long, pcm: ShortArray, frames: Int, host: Boolean): Int
+    external fun trackInstReset(t: Long, host: Boolean): Int
+    external fun trackInstReadyUntil(t: Long, from: Long, host: Boolean): Long
+    external fun trackHostInstSelected(t: Long): Boolean
+    external fun trackOrigRead(t: Long, first: Long, dst: ShortArray, frames: Int): Int
+    external fun mdxForward(pcm48: ShortArray, n48: Int, specOut: FloatArray): Boolean
+    external fun mdxInverse(specIn: FloatArray, compensate: Float, pcm48Out: ShortArray, n48Out: Int): Boolean
 }

@@ -99,6 +99,23 @@ int64_t PcmStore::first_missing(int64_t from, int64_t to) {
     return g.first >= t ? to : g.first;
 }
 
+bool PcmStore::read_if_ready(int64_t pos, int64_t frames, int16_t* dst) {
+    std::lock_guard<std::mutex> lk(wmu_);
+    if (!inited_.load(std::memory_order_relaxed) || !dst || frames <= 0) return false;
+    int64_t req_end = pos + frames;
+    int64_t a = std::max<int64_t>(0, pos);
+    int64_t b = std::min<int64_t>(req_end, end_);
+    if (b > a) {
+        auto g = written_.first_gap(a, b);
+        if (g.first < b) return false;
+    }
+    std::memset(dst, 0, static_cast<size_t>(frames) * kChannels * sizeof(int16_t));
+    if (b > a) {
+        read(a, b - a, dst + (a - pos) * kChannels);
+    }
+    return true;
+}
+
 int64_t PcmStore::ready_run(int64_t pos, int64_t max) const {
     if (pos < 0 || max <= 0 || !inited_.load(std::memory_order_acquire)) return 0;
     int64_t n = 0;

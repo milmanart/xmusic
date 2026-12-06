@@ -92,6 +92,8 @@ private:
         bool starving = false;    // fading out because data runs low
         bool g_on = false;        // instrumental selected (hysteresis)
         bool inst_dropped = false;
+        bool host_on = false;
+        float host_mix = 0.f;
         Track* xf_track = nullptr;  // old position fading out (seek / track switch)
         int64_t xf_from = 0, xf_left = 0, xf_len = 1;
         float xf_gain = 1.f;

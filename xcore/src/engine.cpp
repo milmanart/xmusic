@@ -244,6 +244,8 @@ void Engine::apply(const Command& c) {
             cb_.g = 0.f;
             cb_.g_on = false;
             cb_.inst_dropped = false;
+            cb_.host_on = false;
+            cb_.host_mix = 0.f;
             cb_.primed = false;
             cb_.starving = false;
             if (!c.track) {
@@ -296,6 +298,8 @@ void Engine::apply(const Command& c) {
             cb_.starving = false;
             cb_.g = 0.f;
             cb_.g_on = false;
+            cb_.host_on = false;
+            cb_.host_mix = 0.f;
             const int64_t need = std::min(start_ahead, std::max<int64_t>(0, end - target));
             if (audible && cb_.cur->orig.ready_run(target, need) >= need) {
                 // Into decoded audio: instant, a 15 ms crossfade from the old position.
@@ -354,6 +358,7 @@ void Engine::render(float* out, uint32_t frames) {
     const float g_step = step(kVocalRampMs);
     int16_t o16[kChunk * 2];
     int16_t i16[kChunk * 2];
+    int16_t h16[kChunk * 2];
     int16_t x16[kChunk * 2];
     bool underrun = false;
     uint32_t pos = 0;
@@ -435,6 +440,8 @@ void Engine::render(float* out, uint32_t frames) {
                     cb_.g = 0.f;
                     cb_.g_on = false;
                     cb_.inst_dropped = false;
+                    cb_.host_on = false;
+                    cb_.host_mix = 0.f;
                     cb_.primed = false;
                     nx->role.store(kRoleCurrent);
                     nx->playhead.store(0);
@@ -489,9 +496,14 @@ void Engine::render(float* out, uint32_t frames) {
         if (xf) read_tail(got);
 
         // Instrumental with hysteresis (§4.4): on at >= 1 s ready, off below 0.3 s, back on only at >= 2 s.
-        int64_t inst_run = 0;
+        int64_t inst_run = 0, local_run = 0, host_run = 0;
         if (cb_.vocal || cb_.g > 0.f) {
-            inst_run = t->inst.ready_run(cb_.cursor, ms(kInstBackMs));
+            local_run = t->inst.ready_run(cb_.cursor, ms(kInstBackMs));
+            host_run = t->host_inst.ready_run(cb_.cursor, ms(kInstBackMs));
+            const int64_t host_threshold = ms(cb_.host_on ? kInstOffMs : kInstBackMs);
+            cb_.host_on = cb_.vocal && host_run >= std::min(host_threshold, remaining);
+            if (!cb_.host_on && cb_.host_mix == 0.f) host_run = 0;
+            inst_run = std::max(local_run, host_run);
             if (!cb_.vocal) {
                 cb_.g_on = false;
             } else if (cb_.g_on) {
@@ -503,8 +515,13 @@ void Engine::render(float* out, uint32_t frames) {
                 const int64_t thr = cb_.inst_dropped ? ms(kInstBackMs) : ms(kInstOnMs);
                 if (inst_run >= std::min(thr, remaining)) cb_.g_on = true;
             }
-            if (inst_run > 0) t->inst.read(cb_.cursor, std::min(inst_run, got), i16);
+            if (local_run > 0) t->inst.read(cb_.cursor, std::min(local_run, got), i16);
+            if (host_run > 0) t->host_inst.read(cb_.cursor, std::min(host_run, got), h16);
+        } else {
+            cb_.host_on = false;
+            cb_.host_mix = 0.f;
         }
+        t->host_inst_selected.store(cb_.host_on, std::memory_order_relaxed);
         const float g_target = cb_.g_on ? 1.f : 0.f;
 
         for (int64_t i = 0; i < got; ++i) {
@@ -516,9 +533,19 @@ void Engine::render(float* out, uint32_t frames) {
             vol_tick();
             float l = o16[2 * i];
             float r = o16[2 * i + 1];
+            if (cb_.host_on) cb_.host_mix = std::min(1.f, cb_.host_mix + g_step);
+            else cb_.host_mix = std::max(0.f, cb_.host_mix - g_step);
             if (g > 0.f) {
-                l += g * (static_cast<float>(i16[2 * i]) - l);
-                r += g * (static_cast<float>(i16[2 * i + 1]) - r);
+                const bool local_ready = i < local_run;
+                const bool host_ready = i < host_run;
+                float il = local_ready ? i16[2 * i] : h16[2 * i];
+                float ir = local_ready ? i16[2 * i + 1] : h16[2 * i + 1];
+                if (local_ready && host_ready) {
+                    il += cb_.host_mix * (h16[2 * i] - il);
+                    ir += cb_.host_mix * (h16[2 * i + 1] - ir);
+                }
+                l += g * (il - l);
+                r += g * (ir - r);
             }
             float a = cb_.fade;
             if (xf) {

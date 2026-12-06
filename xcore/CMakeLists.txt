@@ -22,6 +22,7 @@ set(XCORE_SOURCES
     src/bytestore.cpp
     src/webm.cpp
     src/pcmstore.cpp
+    src/mdx_stft.cpp
     src/track.cpp
     src/engine.cpp
     src/miniaudio_impl.c

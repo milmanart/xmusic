@@ -61,9 +61,10 @@ public:
     size_t read_bytes(int64_t offset, uint8_t* dst, size_t len) const;
     int cluster_at(int64_t sample, int64_t* offset, int64_t* cluster_sample, int64_t* cluster_end);
     int64_t init_size();
-    int inst_write(uint32_t epoch, int64_t first, const int16_t* pcm, size_t frames);
-    uint32_t inst_reset();
-    int64_t inst_ready_until(int64_t from);
+    int inst_write(uint32_t epoch, int64_t first, const int16_t* pcm, size_t frames, bool host = false);
+    uint32_t inst_reset(bool host = false);
+    int64_t inst_ready_until(int64_t from, bool host = false);
+    size_t orig_read(int64_t first, int16_t* dst, size_t frames);
 
     // ---- decoder thread ----
     // Decodes up to max_packets toward having [from, to) ready. Returns true if it did any work.
@@ -79,6 +80,8 @@ public:
     std::atomic<int> role{kRoleNone};
     PcmStore orig;
     PcmStore inst;
+    PcmStore host_inst;
+    std::atomic<bool> host_inst_selected{false};
 
 private:
     void try_header_locked();
@@ -98,7 +101,9 @@ private:
     int64_t need_to_ = 0;
     bool exact_end_ = false;
     std::atomic<int64_t> fetch_limit_ms_{0};
-    std::atomic<uint32_t> inst_epoch_{1};
+    std::mutex inst_mu_;
+    uint32_t inst_epoch_ = 1;
+    uint32_t host_inst_epoch_ = 1;
 
     // decoder state (decoder thread, under mu_)
     OpusDecoder* dec_ = nullptr;

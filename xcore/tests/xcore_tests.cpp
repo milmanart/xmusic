@@ -308,6 +308,70 @@ static void test_mixer_rules() {
     CHECK(st.state == XC_PAUSED);
 }
 
+// A connected host must buffer ahead before it can replace the local instrumental. If it stops
+// delivering, locally prepared audio takes over while the last host frames are still available.
+static void test_host_handoff() {
+    constexpr int64_t sr = 48000;
+    auto file = tone_webm();
+    xc::Engine engine(sr, 0);
+    auto track = std::make_shared<xc::Track>(engine.next_track_id(), engine.shared(), file.size(), 0);
+    CHECK(track->feed(0, file.data(), file.size()) == XC_OK);
+    engine.set_track(track, 0);
+    engine.play(0);
+    engine.set_vocal_off(true);
+    for (int i = 0; i < 100 && track->orig.ready_run(0, sr * 8) < sr * 8; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(track->orig.ready_run(0, sr * 8) == sr * 8);
+
+    std::vector<int16_t> local(sr * 8 * 2, 4096);
+    std::vector<int16_t> host(sr * 5 * 2, -4096);
+    auto local_epoch = track->inst_reset();
+    CHECK(track->inst_write(local_epoch, 0, local.data(), sr * 8) == XC_OK);
+    std::vector<float> out(960 * 2);
+    for (int i = 0; i < 4; ++i) engine.render(out.data(), 960);
+    CHECK(std::fabs(out.back() - 0.125f) < 0.001f);
+
+    auto host_epoch = track->inst_reset(true);
+    CHECK(track->inst_ready_until(0) == sr * 8);
+    CHECK(track->inst_write(host_epoch, 0, host.data(), sr, true) == XC_OK);
+    engine.render(out.data(), 960);
+    CHECK(!track->host_inst_selected.load());
+    CHECK(std::fabs(out.back() - 0.125f) < 0.001f);
+
+    CHECK(track->inst_write(host_epoch, sr, host.data() + sr * 2, sr * 4, true) == XC_OK);
+    float last = out.back(), jump = 0.f;
+    auto render = [&] {
+        engine.render(out.data(), 960);
+        for (size_t i = 0; i < out.size(); i += 2) {
+            jump = std::max(jump, std::fabs(out[i] - last));
+            last = out[i];
+        }
+    };
+    for (int i = 0; i < 5; ++i) render();
+    CHECK(track->host_inst_selected.load());
+    CHECK(std::fabs(out.back() + 0.125f) < 0.001f);
+
+    // Link stops delivering. The restarted local worker can reset and fill its own buffer
+    // without cutting the already-playing PC audio.
+    local_epoch = track->inst_reset();
+    CHECK(track->inst_ready_until(0, true) == sr * 5);
+    CHECK(track->inst_write(local_epoch, sr, local.data() + sr * 2, sr * 7) == XC_OK);
+    render();
+    CHECK(track->host_inst_selected.load());
+    for (int i = 0; i < 250; ++i) render();
+    CHECK(!track->host_inst_selected.load());
+    CHECK(std::fabs(out.back() - 0.125f) < 0.001f);
+    CHECK(jump < 0.003f);
+    xc_engine_status status;
+    engine.status(&status);
+    CHECK(status.underruns == 0);
+
+    track->inst_reset(true);
+    CHECK(track->inst_write(host_epoch, 0, host.data(), sr, true) == XC_ERR_STATE);
+    CHECK(track->inst_ready_until(sr) == sr * 8);
+}
+
 // Decoding from byte 0 and from the middle of a cluster must land on the same timeline: lag 0 (lead, 30.11.2026).
 static void test_mid_cluster_lag() {
     auto file = tone_webm();
@@ -391,6 +455,7 @@ int main() {
     test_mid_cluster_lag();
     test_evicted_bytes_refetch();
     test_mixer_rules();
+    test_host_handoff();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }

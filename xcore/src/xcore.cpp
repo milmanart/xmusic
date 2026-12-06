@@ -5,6 +5,7 @@
 #include <new>
 
 #include "engine.h"
+#include "mdx_stft.h"
 #include "track.h"
 
 struct xc_engine {
@@ -108,6 +109,27 @@ int xc_track_inst_write(xc_track* t, uint32_t epoch, int64_t first_sample, const
 
 uint32_t xc_track_inst_reset(xc_track* t) { return t ? t->t->inst_reset() : 0; }
 int64_t xc_track_inst_ready_until(xc_track* t, int64_t from) { return t ? t->t->inst_ready_until(from) : from; }
+
+int xc_track_host_inst_write(xc_track* t, uint32_t epoch, int64_t first_sample, const int16_t* pcm, size_t frames) {
+    if (!t || !pcm) return XC_ERR_ARG;
+    return t->t->inst_write(epoch, first_sample, pcm, frames, true);
+}
+
+uint32_t xc_track_host_inst_reset(xc_track* t) { return t ? t->t->inst_reset(true) : 0; }
+int64_t xc_track_host_inst_ready_until(xc_track* t, int64_t from) { return t ? t->t->inst_ready_until(from, true) : from; }
+int xc_track_host_inst_selected(xc_track* t) { return t && t->t->host_inst_selected.load(std::memory_order_relaxed); }
+
+size_t xc_track_orig_read(xc_track* t, int64_t first_sample, int16_t* dst, size_t frames) {
+    return t ? t->t->orig_read(first_sample, dst, frames) : 0;
+}
+
+int xc_mdx_forward(const int16_t* pcm48, size_t n48, float* spec_out) {
+    return xc::mdx::forward(pcm48, n48, spec_out) ? XC_OK : XC_ERR_ARG;
+}
+
+int xc_mdx_inverse(const float* spec_in, float compensate, int16_t* pcm48_out, size_t n48_out) {
+    return xc::mdx::inverse(spec_in, compensate, pcm48_out, n48_out) ? XC_OK : XC_ERR_ARG;
+}
 
 const char* xc_version(void) { return "xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)"; }
 

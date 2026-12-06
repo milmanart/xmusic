@@ -34,14 +34,20 @@ interface AudioTrack {
     /** The fragment (WebM Cluster / MP4 moof) that contains [sample], or null while the header is not ready. */
     fun clusterAt(sample: Long): ClusterInfo?
 
-    /** Instrumental PCM (s16le stereo) from the computer, starting at track sample [firstSample]. */
-    fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int): Boolean
+    /** Instrumental PCM (s16le stereo) on the track timeline, from [host] or the local separator. */
+    fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int, host: Boolean = false): Boolean
 
-    /** Drops everything received so far and returns the new epoch (frames of older epochs are refused). */
-    fun instReset(): Int
+    /** Drops one source's instrumental and advances its epoch. */
+    fun instReset(host: Boolean = false): Int
 
-    /** The first sample at or after [from] that has no instrumental yet. */
-    fun instReadyUntil(from: Long): Long
+    /** The first sample at or after [from] missing from this source's instrumental. */
+    fun instReadyUntil(from: Long, host: Boolean = false): Long
+
+    /** The mixer is using the PC buffer for this track. */
+    fun hostInstSelected(): Boolean
+
+    /** Copies up to [frames] decoded 48 kHz stereo int16 frames starting at [firstSample] into [dst]. */
+    fun origRead(firstSample: Long, dst: ShortArray, frames: Int): Int = 0
 }
 
 /**

@@ -74,6 +74,7 @@ void Track::try_header_locked() {
     int64_t cap = dur_ms > 0 ? (dur_ms + 10000) * 48 : bytes_.length() * 8 / 24000 * 48000 + 48000;
     orig.init(cap);
     inst.init(cap);
+    host_inst.init(cap);
     int64_t est = dur_ms > 0 ? dur_ms * 48 - h_.pre_skip : cap;
     // Round the estimated end up to a whole 20 ms mixer block. Otherwise a track whose duration is not block
     // aligned leaves its last block without all 960 samples, PcmStore never marks it ready, and playback
@@ -266,6 +267,7 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets) {
             end_samples.store(exact, std::memory_order_release);
             orig.set_end(exact);
             inst.set_end(exact);
+            host_inst.set_end(exact);
         }
         if (dec_next_ >= to) break;
     }
@@ -283,6 +285,7 @@ void Track::evict(int64_t cursor) {
     }
     orig.evict_outside(cursor - kKeepBehind, cursor + kKeepAhead, &sh_->retirer, gen);
     inst.evict_outside(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, gen);
+    host_inst.evict_outside(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, gen);
     if (bytes_.length() > kMaxResidentBytes) {
         std::lock_guard<std::mutex> lk(mu_);
         if (h_.clusters.empty()) return;
@@ -305,7 +308,7 @@ void Track::info(xc_track_info* out) {
     out->duration_samples = out->header_ready ? end_samples.load(std::memory_order_relaxed) : 0;
     out->content_length = bytes_.length();
     out->bytes_resident = bytes_.resident();
-    out->pcm_bytes = orig.bytes() + inst.bytes();
+    out->pcm_bytes = orig.bytes() + inst.bytes() + host_inst.bytes();
     int64_t p = playhead.load(std::memory_order_relaxed);
     out->decoded_until = out->header_ready ? orig.first_missing(p, end_samples.load()) : p;
 }
@@ -329,22 +332,33 @@ int64_t Track::init_size() {
     return header_done_.load(std::memory_order_relaxed) ? h_.first_cluster : 0;
 }
 
-int Track::inst_write(uint32_t epoch, int64_t first, const int16_t* pcm, size_t frames) {
-    if (epoch != inst_epoch_.load(std::memory_order_acquire)) return XC_ERR_STATE;
+int Track::inst_write(uint32_t epoch, int64_t first, const int16_t* pcm, size_t frames, bool host) {
+    std::lock_guard<std::mutex> lk(inst_mu_);
+    if (epoch != (host ? host_inst_epoch_ : inst_epoch_)) return XC_ERR_STATE;
     if (!ready.load(std::memory_order_acquire)) return XC_ERR_STATE;
-    inst.write(first, pcm, static_cast<int64_t>(frames));
+    auto& store = host ? host_inst : inst;
+    store.write(first, pcm, static_cast<int64_t>(frames));
     return XC_OK;
 }
 
-uint32_t Track::inst_reset() {
-    uint32_t e = inst_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (ready.load(std::memory_order_acquire)) inst.clear(&sh_->retirer, sh_->gen.load(std::memory_order_acquire));
-    return e;
+uint32_t Track::inst_reset(bool host) {
+    std::lock_guard<std::mutex> lk(inst_mu_);
+    auto& epoch = host ? host_inst_epoch_ : inst_epoch_;
+    auto& store = host ? host_inst : inst;
+    if (ready.load(std::memory_order_acquire)) store.clear(&sh_->retirer, sh_->gen.load(std::memory_order_acquire));
+    if (host) host_inst_selected.store(false, std::memory_order_relaxed);
+    return ++epoch;
 }
 
-int64_t Track::inst_ready_until(int64_t from) {
+int64_t Track::inst_ready_until(int64_t from, bool host) {
     if (!ready.load(std::memory_order_acquire)) return from;
-    return inst.first_missing(from, end_samples.load(std::memory_order_acquire));
+    auto& store = host ? host_inst : inst;
+    return store.first_missing(from, end_samples.load(std::memory_order_acquire));
+}
+
+size_t Track::orig_read(int64_t first, int16_t* dst, size_t frames) {
+    if (!ready.load(std::memory_order_acquire) || !dst || frames == 0) return 0;
+    return orig.read_if_ready(first, static_cast<int64_t>(frames), dst) ? frames : 0;
 }
 
 }  // namespace xc

@@ -1,5 +1,6 @@
 // JNI bridge: win.milmanart.xmusic.audio.XCoreNative <-> xcore C API. Handles are raw pointers in jlong.
 #include <jni.h>
+#include <vector>
 
 #include "xcore.h"
 
@@ -103,16 +104,58 @@ JNIEXPORT jboolean JNICALL FN(trackClusterAt)(JNIEnv* env, jobject, jlong t, jlo
 
 JNIEXPORT jlong JNICALL FN(trackInitSize)(JNIEnv*, jobject, jlong t) { return xc_track_init_size(T(t)); }
 
-JNIEXPORT jint JNICALL FN(trackInstWrite)(JNIEnv* env, jobject, jlong t, jint epoch, jlong first, jshortArray pcm, jint frames) {
+JNIEXPORT jint JNICALL FN(trackInstWrite)(JNIEnv* env, jobject, jlong t, jint epoch, jlong first, jshortArray pcm, jint frames, jboolean host) {
     if (!pcm || frames <= 0 || frames * 2 > env->GetArrayLength(pcm)) return XC_ERR_ARG;
     void* p = env->GetPrimitiveArrayCritical(pcm, nullptr);
     if (!p) return XC_ERR_ARG;
-    int r = xc_track_inst_write(T(t), static_cast<uint32_t>(epoch), first, static_cast<const int16_t*>(p), static_cast<size_t>(frames));
+    auto write = host ? xc_track_host_inst_write : xc_track_inst_write;
+    int r = write(T(t), static_cast<uint32_t>(epoch), first, static_cast<const int16_t*>(p), static_cast<size_t>(frames));
     env->ReleasePrimitiveArrayCritical(pcm, p, JNI_ABORT);
     return r;
 }
 
-JNIEXPORT jint JNICALL FN(trackInstReset)(JNIEnv*, jobject, jlong t) { return static_cast<jint>(xc_track_inst_reset(T(t))); }
-JNIEXPORT jlong JNICALL FN(trackInstReadyUntil)(JNIEnv*, jobject, jlong t, jlong from) { return xc_track_inst_ready_until(T(t), from); }
+JNIEXPORT jint JNICALL FN(trackInstReset)(JNIEnv*, jobject, jlong t, jboolean host) {
+    return static_cast<jint>(host ? xc_track_host_inst_reset(T(t)) : xc_track_inst_reset(T(t)));
+}
+
+JNIEXPORT jlong JNICALL FN(trackInstReadyUntil)(JNIEnv*, jobject, jlong t, jlong from, jboolean host) {
+    return host ? xc_track_host_inst_ready_until(T(t), from) : xc_track_inst_ready_until(T(t), from);
+}
+
+JNIEXPORT jboolean JNICALL FN(trackHostInstSelected)(JNIEnv*, jobject, jlong t) {
+    return xc_track_host_inst_selected(T(t)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL FN(trackOrigRead)(JNIEnv* env, jobject, jlong t, jlong first, jshortArray dst, jint frames) {
+    if (!dst || frames <= 0 || frames * 2 > env->GetArrayLength(dst)) return 0;
+    std::vector<int16_t> buf(static_cast<size_t>(frames) * 2);
+    size_t n = xc_track_orig_read(T(t), first, buf.data(), static_cast<size_t>(frames));
+    if (n > 0) env->SetShortArrayRegion(dst, 0, frames * 2, buf.data());
+    return static_cast<jint>(n);
+}
+
+JNIEXPORT jboolean JNICALL FN(mdxForward)(JNIEnv* env, jobject, jshortArray pcm48, jint n48, jfloatArray specOut) {
+    constexpr jint kSpecFloats = 4 * 2560 * 256;
+    if (!pcm48 || !specOut || n48 <= 0 || n48 * 2 > env->GetArrayLength(pcm48)
+        || env->GetArrayLength(specOut) < kSpecFloats) return JNI_FALSE;
+    std::vector<int16_t> in(static_cast<size_t>(n48) * 2);
+    env->GetShortArrayRegion(pcm48, 0, n48 * 2, in.data());
+    std::vector<float> spec(kSpecFloats);
+    if (xc_mdx_forward(in.data(), static_cast<size_t>(n48), spec.data()) != XC_OK) return JNI_FALSE;
+    env->SetFloatArrayRegion(specOut, 0, kSpecFloats, spec.data());
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL FN(mdxInverse)(JNIEnv* env, jobject, jfloatArray specIn, jfloat compensate, jshortArray pcm48Out, jint n48Out) {
+    constexpr jint kSpecFloats = 4 * 2560 * 256;
+    if (!specIn || !pcm48Out || n48Out <= 0 || env->GetArrayLength(specIn) < kSpecFloats
+        || n48Out * 2 > env->GetArrayLength(pcm48Out)) return JNI_FALSE;
+    std::vector<float> spec(kSpecFloats);
+    env->GetFloatArrayRegion(specIn, 0, kSpecFloats, spec.data());
+    std::vector<int16_t> out(static_cast<size_t>(n48Out) * 2);
+    if (xc_mdx_inverse(spec.data(), compensate, out.data(), static_cast<size_t>(n48Out)) != XC_OK) return JNI_FALSE;
+    env->SetShortArrayRegion(pcm48Out, 0, n48Out * 2, out.data());
+    return JNI_TRUE;
+}
 
 }  // extern "C"

@@ -125,13 +125,24 @@ size_t xc_track_read_bytes(xc_track* t, int64_t offset, uint8_t* dst, size_t len
 int xc_track_cluster_at(xc_track* t, int64_t sample, int64_t* offset, int64_t* cluster_sample, int64_t* cluster_end);
 /* Byte length of the WebM init region (EBML .. Cues, up to the first Cluster). 0 while unknown. */
 int64_t xc_track_init_size(xc_track* t);
-/* Instrumental PCM from the GPU host or NPU: s16 interleaved, track channels, on the track timeline.
+/* Instrumental PCM from the local separator: s16 interleaved, track channels, on the track timeline.
  * Frames written with an epoch older than the current one are dropped. */
 int xc_track_inst_write(xc_track* t, uint32_t epoch, int64_t first_sample, const int16_t* pcm, size_t frames);
 /* Starts a new instrumental epoch (seek/skip/cancel): drops all instrumental audio. Returns the epoch. */
 uint32_t xc_track_inst_reset(xc_track* t);
 /* First sample >= from that has no instrumental yet (== from if none ready). */
 int64_t xc_track_inst_ready_until(xc_track* t, int64_t from);
+/* The PC writes to a separate buffer while the audio callback still plays local instrumental. */
+int xc_track_host_inst_write(xc_track* t, uint32_t epoch, int64_t first_sample, const int16_t* pcm, size_t frames);
+uint32_t xc_track_host_inst_reset(xc_track* t);
+int64_t xc_track_host_inst_ready_until(xc_track* t, int64_t from);
+int xc_track_host_inst_selected(xc_track* t);
+/* Copies decoded original PCM (s16 stereo, 48 kHz) over [first_sample, first_sample+frames), zero-filling
+ * out-of-bounds (< 0 or >= end_samples). Returns `frames` if all in-bounds samples are decoded, else 0. */
+size_t xc_track_orig_read(xc_track* t, int64_t first_sample, int16_t* dst, size_t frames);
+/* On-device MDX-Net Inst HQ 4 STFT/iSTFT + 48 kHz <-> 44.1 kHz resampler. */
+int xc_mdx_forward(const int16_t* pcm48, size_t n48, float* spec_out);
+int xc_mdx_inverse(const float* spec_in, float compensate, int16_t* pcm48_out, size_t n48_out);
 
 const char* xc_version(void);
 

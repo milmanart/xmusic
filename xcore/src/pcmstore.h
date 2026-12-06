@@ -72,6 +72,8 @@ public:
     void clear(Retirer* r, uint64_t gen);
     // First frame in [from, to) that is not written (to if all are).
     int64_t first_missing(int64_t from, int64_t to);
+    // Thread-safe read under wmu_: zero-fills out-of-bounds [<0 or >=end_) if all in-bounds frames are written.
+    bool read_if_ready(int64_t pos, int64_t frames, int16_t* dst);
 
     // ---- audio callback (lock-free) ----
     // Number of contiguous ready frames starting at pos, up to max.

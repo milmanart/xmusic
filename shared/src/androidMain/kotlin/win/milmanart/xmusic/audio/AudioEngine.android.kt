@@ -131,22 +131,34 @@ private class XCoreTrack(handle: Long) : AudioTrack {
     }
 
     @Synchronized
-    override fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int): Boolean {
+    override fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int, host: Boolean): Boolean {
         val p = ptr.get()
         if (p == 0L || frames <= 0) return false
-        return XCoreNative.trackInstWrite(p, epoch, firstSample, pcm, frames) == 0
+        return XCoreNative.trackInstWrite(p, epoch, firstSample, pcm, frames, host) == 0
     }
 
     @Synchronized
-    override fun instReset(): Int {
+    override fun instReset(host: Boolean): Int {
         val p = ptr.get()
-        return if (p == 0L) 0 else XCoreNative.trackInstReset(p)
+        return if (p == 0L) 0 else XCoreNative.trackInstReset(p, host)
     }
 
     @Synchronized
-    override fun instReadyUntil(from: Long): Long {
+    override fun instReadyUntil(from: Long, host: Boolean): Long {
         val p = ptr.get()
-        return if (p == 0L) from else XCoreNative.trackInstReadyUntil(p, from)
+        return if (p == 0L) from else XCoreNative.trackInstReadyUntil(p, from, host)
+    }
+
+    @Synchronized
+    override fun hostInstSelected(): Boolean {
+        val p = ptr.get()
+        return p != 0L && XCoreNative.trackHostInstSelected(p)
+    }
+
+    @Synchronized
+    override fun origRead(firstSample: Long, dst: ShortArray, frames: Int): Int {
+        val p = ptr.get()
+        return if (p == 0L || frames <= 0) 0 else XCoreNative.trackOrigRead(p, firstSample, dst, frames)
     }
 }
 
