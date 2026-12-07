@@ -21,6 +21,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.R
+import win.milmanart.xmusic.tr
 
 /**
  * Keeps the phone serving the account's Focus while the screen is off (spec B4): the ongoing notification is the
@@ -40,7 +41,7 @@ class FocusHostService : Service() {
         super.onCreate()
         val nm = getSystemService(NotificationManager::class.java)
         nm?.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Хост Фокуса", NotificationManager.IMPORTANCE_LOW).apply {
+            NotificationChannel(CHANNEL, tr("Хост Фокуса", "Focus host"), NotificationManager.IMPORTANCE_LOW).apply {
                 setShowBadge(false)
             },
         )
@@ -98,12 +99,12 @@ class FocusHostService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_note)
-            .setContentTitle("xMusic — хост Фокуса")
+            .setContentTitle(tr("xMusic — хост Фокуса", "xMusic — Focus host"))
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .addAction(R.drawable.ic_stat_note, "Выключить", off)
+            .addAction(R.drawable.ic_stat_note, tr("Выключить", "Turn off"), off)
             .build()
     }
 

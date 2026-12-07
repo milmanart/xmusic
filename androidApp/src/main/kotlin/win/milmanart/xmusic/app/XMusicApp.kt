@@ -113,8 +113,16 @@ class XMusicApp : Application() {
     /** In-app updates (U1): the check loop, the install and the playback point across a replaced APK. */
     val updates: Updater by lazy { Updater(this) }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // The system language (or the per-app one in the system settings) changed.
+        win.milmanart.xmusic.AppLanguage.refresh()
+    }
+
     override fun onCreate() {
         super.onCreate()
+        // First: every later string (notification, InnerTube hl) reads the app language.
+        win.milmanart.xmusic.AppLanguage.init(this)
         // Debug builds are not release-signed: the updater logs one line and stays idle.
         updates.start()
         watchNetwork()

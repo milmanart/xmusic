@@ -53,6 +53,7 @@ import win.milmanart.xmusic.audio.MdxNative
 import win.milmanart.xmusic.offload.LocalFocus
 import win.milmanart.xmusic.offload.LocalFocusState
 import win.milmanart.xmusic.offload.OffloadNow
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 import kotlin.math.max
 import kotlin.math.min
@@ -1234,12 +1235,12 @@ class LocalFocusEngine(
 
     private fun shortBackendName(): String = when (backendTier) {
         0 -> when (backendName) {
-            QNN_PORTABLE_BACKEND -> "НПУ QNN U16/U8"
-            else -> "НПУ QNN"
+            QNN_PORTABLE_BACKEND -> tr("НПУ QNN U16/U8", "NPU QNN U16/U8")
+            else -> tr("НПУ QNN", "NPU QNN")
         }
         1 -> "GPU QNN"
-        2 -> "НПУ QNN*"
-        3 -> "НПУ FP16"
+        2 -> tr("НПУ QNN*", "NPU QNN*")
+        3 -> tr("НПУ FP16", "NPU FP16")
         else -> "CPU"
     }
 

@@ -12,6 +12,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
+import win.milmanart.xmusic.tr
 
 data class YtSyncPayload(val deviceId: String, val sid: String, val key: ByteArray) {
     override fun equals(other: Any?): Boolean {
@@ -52,16 +53,20 @@ fun parseYtSyncUri(raw: String): YtSyncPayload? = runCatching {
 
 /** AES-256-GCM decrypts YouTube Music session cookies sent by the linked PC over the broker. */
 fun decryptYtSync(key: ByteArray, sid: String, myDeviceId: String, nonceB64: String, ctB64: String): String {
-    require(key.size == 32) { "Неверный ключ шифрования" }
+    require(key.size == 32) { tr("Неверный ключ шифрования", "Invalid encryption key") }
     val dec = Base64.getUrlDecoder()
     val nonce = dec.decode(nonceB64.trim())
     val ct = dec.decode(ctB64.trim())
-    require(nonce.size == 12 && ct.size >= 16) { "Повреждённые данные сессии" }
+    require(nonce.size == 12 && ct.size >= 16) {
+        tr("Повреждённые данные сессии", "Corrupted session data")
+    }
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
     cipher.updateAAD("$sid:$myDeviceId".toByteArray(Charsets.UTF_8))
     val plain = String(cipher.doFinal(ct), Charsets.UTF_8)
-    require("__Secure-3PAPISID=" in plain || "SAPISID=" in plain) { "В ответе нет кук YouTube Music" }
+    require("__Secure-3PAPISID=" in plain || "SAPISID=" in plain) {
+        tr("В ответе нет кук YouTube Music", "The response has no YouTube Music cookies")
+    }
     return plain
 }
 
@@ -76,16 +81,19 @@ suspend fun scanQrCode(activity: ComponentActivity): Result<String> = suspendCan
         .addOnSuccessListener { barcode ->
             val raw = barcode.rawValue?.trim().orEmpty()
             if (cont.isActive) {
-                if (raw.isEmpty()) cont.resume(Result.failure(IllegalStateException("Пустой QR-код")))
+                if (raw.isEmpty()) cont.resume(Result.failure(IllegalStateException(tr("Пустой QR-код", "Empty QR code"))))
                 else cont.resume(Result.success(raw))
             }
         }
         .addOnCanceledListener {
-            if (cont.isActive) cont.resume(Result.failure(IllegalStateException("Сканирование отменено")))
+            if (cont.isActive) {
+                cont.resume(Result.failure(IllegalStateException(tr("Сканирование отменено", "Scan cancelled"))))
+            }
         }
         .addOnFailureListener { e ->
             if (cont.isActive) {
-                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Не удалось открыть сканер QR"
+                val msg = e.message?.takeIf { it.isNotBlank() }
+                    ?: tr("Не удалось открыть сканер QR", "Could not open the QR scanner")
                 cont.resume(Result.failure(IllegalStateException(msg)))
             }
         }
@@ -95,16 +103,19 @@ suspend fun scanQrCode(activity: ComponentActivity): Result<String> = suspendCan
 suspend fun scanAndSyncYouTube(activity: ComponentActivity, app: XMusicApp): Result<Unit> {
     val raw = scanQrCode(activity).getOrElse { return Result.failure(it) }
     val payload = parseYtSyncUri(raw)
-        ?: return Result.failure(IllegalStateException("Это не QR-код xMusic"))
+        ?: return Result.failure(IllegalStateException(tr("Это не QR-код xMusic", "This is not an xMusic QR code")))
     return try {
         val (nonce, ct) = app.connect.requestYtSync(payload.deviceId, payload.sid).getOrThrow()
         val myDid = app.connect.ui.value.deviceId?.takeIf { it.isNotBlank() }
-            ?: return Result.failure(IllegalStateException("Устройство не привязано"))
+            ?: return Result.failure(
+                IllegalStateException(tr("Устройство не привязано", "This device is not linked")),
+            )
         val cookie = decryptYtSync(payload.key, payload.sid, myDid, nonce, ct)
         app.saveYouTubeCookie(cookie)
         Result.success(Unit)
     } catch (e: Throwable) {
-        Result.failure(IllegalStateException(e.message ?: "Не удалось получить сессию с ПК"))
+        val msg = e.message ?: tr("Не удалось получить сессию с ПК", "Could not get the session from the PC")
+        Result.failure(IllegalStateException(msg))
     } finally {
         payload.key.fill(0)
     }

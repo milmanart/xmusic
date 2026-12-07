@@ -52,6 +52,7 @@ import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.StreamInfo
 import win.milmanart.xmusic.offload.OffloadClient
 import win.milmanart.xmusic.offload.OffloadNow
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 
 /** What the stream is doing right now; the player bar shows it in place of the artist line (as on the PC). */
@@ -363,7 +364,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val me = c.ui.value.deviceId ?: return
         scope.launch {
             c.transfer(me, play = true).onFailure { e ->
-                _toasts.tryEmit(e.message ?: "Не удалось перевести воспроизведение")
+                val msg = e.message ?: tr("Не удалось перевести воспроизведение", "Could not transfer playback")
+                _toasts.tryEmit(msg)
             }
         }
     }

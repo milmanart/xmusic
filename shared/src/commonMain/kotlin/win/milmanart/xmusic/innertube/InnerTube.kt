@@ -29,6 +29,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 
 /**
@@ -94,7 +95,8 @@ class InnerTube(
         clientDemotedUntil.clear()
     }
 
-    private val hl = Platform.language().let { if (it in SUPPORTED_HL) it else "en" }
+    // A getter: the language can change while the app runs (Settings → Язык / Language).
+    private val hl get() = Platform.language().let { if (it in SUPPORTED_HL) it else "en" }
     private val gl = Platform.region().ifBlank { "US" }
 
     // ---- catalog ----
@@ -344,7 +346,7 @@ class InnerTube(
     }
 
     internal suspend fun setTrackLike(videoId: String, liked: Boolean) {
-        check(signedIn.value) { "Войдите в YouTube Music" }
+        check(signedIn.value) { tr("Войдите в YouTube Music", "Sign in to YouTube Music") }
         require(videoIdPattern.matches(videoId))
         remix(if (liked) "like/like" else "like/removelike") {
             putJsonObject("target") { put("videoId", videoId) }

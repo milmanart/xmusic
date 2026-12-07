@@ -120,6 +120,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // The language may have been changed in the system settings while the app was in the background.
+        win.milmanart.xmusic.AppLanguage.refresh()
         val app = application as XMusicApp
         app.connect.onForeground()
         // A foreground host service start that Android refused in the background gets its second chance here.

@@ -42,6 +42,7 @@ import win.milmanart.xmusic.app.XMusicApp
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.ResumePoint
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.update.State as UpdateState
 import win.milmanart.xmusic.update.UpdateControl
 import win.milmanart.xmusic.update.UpdateUi
@@ -68,10 +69,13 @@ private const val INSTALL_STATUS_TIMEOUT_MS = 180_000L
 private const val MAX_MANIFEST_BYTES = 64 * 1024
 private const val DIR = "updates"
 
-private const val ERR_DOWNLOAD = "Не удалось скачать обновление"
-private const val ERR_DAMAGED = "Файл обновления повреждён"
-private const val ERR_FOREIGN = "Обновление не подходит для этого устройства"
-private const val ERR_INSTALL = "Не удалось установить обновление"
+private val ERR_DOWNLOAD: String get() = tr("Не удалось скачать обновление", "Could not download the update")
+private val ERR_DAMAGED: String get() = tr("Файл обновления повреждён", "The update file is damaged")
+private val ERR_FOREIGN: String get() = tr(
+    "Обновление не подходит для этого устройства",
+    "This update isn't for this device",
+)
+private val ERR_INSTALL: String get() = tr("Не удалось установить обновление", "Could not install the update")
 
 internal const val ACTION_INSTALL_STATUS = "win.milmanart.xmusic.app.update.INSTALL_STATUS"
 private const val EXTRA_UPDATE_VERSION = "win.milmanart.xmusic.app.update.VERSION"
@@ -148,7 +152,10 @@ class Updater(context: Context) : UpdateControl {
 
     override fun checkNow(userInitiated: Boolean) {
         if (!releaseSigned) {
-            if (userInitiated) _ui.update { it.copy(checkMessage = "Доступно только в релизной сборке") }
+            if (userInitiated) {
+                val msg = tr("Доступно только в релизной сборке", "Only available in the release build")
+                _ui.update { it.copy(checkMessage = msg) }
+            }
             return
         }
         if (!userInitiated && Platform.nowMs() - lastCheckAt < AUTO_CHECK_GAP_MS) return
@@ -192,7 +199,7 @@ class Updater(context: Context) : UpdateControl {
         installGeneration++
         awaitingPermission = false
         busy = true
-        _ui.value = UpdateUi(UpdateState.DOWNLOADING, m.version, m.notes)
+        _ui.value = UpdateUi(UpdateState.DOWNLOADING, m.version, m.notes, notesEn = m.notesEn)
         xlog("update: ${m.version} install requested")
         scope.launch {
             try {
@@ -230,13 +237,19 @@ class Updater(context: Context) : UpdateControl {
             val next = m.takeIf { offer(it, installed, Build.VERSION.SDK_INT) }
             manifest = next
             _ui.value = if (next == null) {
-                UpdateUi(checkMessage = if (userInitiated) "Установлена последняя версия" else null)
+                UpdateUi(
+                    checkMessage = if (userInitiated) {
+                        tr("Установлена последняя версия", "The latest version is installed")
+                    } else {
+                        null
+                    },
+                )
             } else {
                 val cur = _ui.value
                 if (cur.state == UpdateState.ERROR && cur.version == next.version && !userInitiated) {
-                    cur.copy(notes = next.notes)
+                    cur.copy(notes = next.notes, notesEn = next.notesEn)
                 } else {
-                    UpdateUi(UpdateState.AVAILABLE, next.version, next.notes)
+                    UpdateUi(UpdateState.AVAILABLE, next.version, next.notes, notesEn = next.notesEn)
                 }
             }
             if (next != null) xlog("update: ${next.version} available ($installed -> ${next.versionCode})")
@@ -245,7 +258,11 @@ class Updater(context: Context) : UpdateControl {
         } catch (e: Exception) {
             xlog("update: check failed (${e.javaClass.simpleName})")
             if (!busy && !awaitingPermission && generation == installGeneration && userInitiated) {
-                _ui.update { it.copy(checkMessage = (e as? UpdateError)?.message ?: "Не удалось проверить обновление") }
+                _ui.update {
+                    val msg = (e as? UpdateError)?.message
+                        ?: tr("Не удалось проверить обновление", "Could not check for updates")
+                    it.copy(checkMessage = msg)
+                }
             }
         } finally {
             checkingInProgress = false
@@ -256,9 +273,16 @@ class Updater(context: Context) : UpdateControl {
     private suspend fun fetch(): UpdateManifest {
         val raw = getBytes(FEED + "latest.json")
         val sig = String(getBytes(FEED + "latest.json.sig"), Charsets.UTF_8)
-        if (raw.size > MAX_MANIFEST_BYTES) throw UpdateError("Описание обновления повреждено")
+        if (raw.size > MAX_MANIFEST_BYTES) {
+            throw UpdateError(tr("Описание обновления повреждено", "The update manifest is damaged"))
+        }
         return parseVerified(raw, sig, PUBLIC_KEY_HEX)
-            ?: throw UpdateError("Подпись описания обновления не прошла проверку")
+            ?: throw UpdateError(
+                tr(
+                    "Подпись описания обновления не прошла проверку",
+                    "The update manifest signature did not verify",
+                ),
+            )
     }
 
     private suspend fun getBytes(url: String): ByteArray {
@@ -348,7 +372,7 @@ class Updater(context: Context) : UpdateControl {
     // ---- install ----
 
     private suspend fun commit(apk: File, m: UpdateManifest) {
-        _ui.value = UpdateUi(UpdateState.INSTALLING, m.version, m.notes)
+        _ui.value = UpdateUi(UpdateState.INSTALLING, m.version, m.notes, notesEn = m.notesEn)
         saveResume()
         val installer = pm.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -387,7 +411,11 @@ class Updater(context: Context) : UpdateControl {
         scope.launch {
             delay(INSTALL_STATUS_TIMEOUT_MS)
             if (activeSessionId == id && _ui.value.state == UpdateState.INSTALLING && pendingConfirmation == null) {
-                finishInstall(UpdateState.ERROR, "Android не ответил на запрос установки. Попробуй ещё раз.")
+                val msg = tr(
+                    "Android не ответил на запрос установки. Попробуй ещё раз.",
+                    "Android did not answer the install request. Try again.",
+                )
+                finishInstall(UpdateState.ERROR, msg)
                 runCatching { installer.abandonSession(id) }
             }
         }
@@ -398,10 +426,11 @@ class Updater(context: Context) : UpdateControl {
     private fun requestPermission(m: UpdateManifest) {
         installGeneration++
         awaitingPermission = true
-        _ui.value = UpdateUi(UpdateState.PERMISSION, m.version, m.notes)
+        _ui.value = UpdateUi(UpdateState.PERMISSION, m.version, m.notes, notesEn = m.notesEn)
         val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$pkg"))
         if (!launchFromActivity(intent)) {
-            _ui.update { it.copy(error = "Открой разрешение для xMusic в настройках Android.") }
+            val msg = tr("Открой разрешение для xMusic в настройках Android.", "Allow xMusic in the Android settings.")
+            _ui.update { it.copy(error = msg) }
         }
     }
 
@@ -414,13 +443,18 @@ class Updater(context: Context) : UpdateControl {
 
     private fun launchConfirmation(intent: Intent) {
         val opened = launchFromActivity(intent)
-        _ui.update { it.copy(error = if (opened) null else "Не удалось открыть окно Android. Попробуй ещё раз.") }
+        val msg = if (opened) {
+            null
+        } else {
+            tr("Не удалось открыть окно Android. Попробуй ещё раз.", "Could not open the Android window. Try again.")
+        }
+        _ui.update { it.copy(error = msg) }
     }
 
     private fun fail(m: UpdateManifest, e: Throwable) {
         awaitingPermission = false
         pendingConfirmation = null
-        _ui.value = UpdateUi(UpdateState.ERROR, m.version, m.notes, error = (e as? UpdateError)?.message ?: ERR_INSTALL)
+        _ui.value = UpdateUi(UpdateState.ERROR, m.version, m.notes, notesEn = m.notesEn, error = (e as? UpdateError)?.message ?: ERR_INSTALL)
         xlog("update: install failed (${e.javaClass.simpleName})")
     }
 
@@ -438,15 +472,19 @@ class Updater(context: Context) : UpdateControl {
                 busy = true
                 pendingConfirmation = confirm
                 val m = manifest
-                _ui.value = UpdateUi(UpdateState.CONFIRMATION, m?.version ?: version, m?.notes.orEmpty())
+                _ui.value = UpdateUi(UpdateState.CONFIRMATION, m?.version ?: version, m?.notes.orEmpty(), notesEn = m?.notesEn.orEmpty())
                 if (foreground?.get() != null) launchConfirmation(confirm)
             }
             PackageInstaller.STATUS_SUCCESS -> finishInstall(UpdateState.IDLE)
             PackageInstaller.STATUS_FAILURE_ABORTED -> finishInstall(UpdateState.AVAILABLE)
-            PackageInstaller.STATUS_FAILURE_BLOCKED ->
-                finishInstall(UpdateState.ERROR, "Android заблокировал установку обновления")
-            PackageInstaller.STATUS_FAILURE_STORAGE ->
-                finishInstall(UpdateState.ERROR, "Недостаточно места для установки обновления")
+            PackageInstaller.STATUS_FAILURE_BLOCKED -> finishInstall(
+                UpdateState.ERROR,
+                tr("Android заблокировал установку обновления", "Android blocked the update install"),
+            )
+            PackageInstaller.STATUS_FAILURE_STORAGE -> finishInstall(
+                UpdateState.ERROR,
+                tr("Недостаточно места для установки обновления", "Not enough space to install the update"),
+            )
             else -> finishInstall(UpdateState.ERROR, ERR_INSTALL)
         }
     }
@@ -461,7 +499,7 @@ class Updater(context: Context) : UpdateControl {
         _ui.value = if (state == UpdateState.IDLE || m == null) {
             UpdateUi(checkMessage = error)
         } else {
-            UpdateUi(state, m.version, m.notes, error = error)
+            UpdateUi(state, m.version, m.notes, notesEn = m.notesEn, error = error)
         }
     }
 

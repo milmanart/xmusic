@@ -21,6 +21,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import win.milmanart.xmusic.Lang
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.update.State
 import win.milmanart.xmusic.update.UpdateUi
 
@@ -35,10 +37,15 @@ fun UpdateCard(u: UpdateUi, onInstall: () -> Unit) {
         Modifier.fillMaxWidth().padding(bottom = 16.dp).glass(RoundedCornerShape(20.dp)).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(if (u.version.isNotEmpty()) "Доступна версия ${u.version}" else "Обновление xMusic",
-            style = t(18, FontWeight.SemiBold))
-        if (u.notes.isNotBlank()) {
-            Text(u.notes, style = t(14, color = x.onSurfaceVariant), maxLines = 6, overflow = TextOverflow.Ellipsis)
+        Text(
+            if (u.version.isNotEmpty()) tr("Доступна версия ${u.version}", "Version ${u.version} is available")
+            else tr("Обновление xMusic", "xMusic update"),
+            style = t(18, FontWeight.SemiBold),
+        )
+        // The release notes in the app's language only: no English notes means none in an English UI (no mixing).
+        val notes = if (Lang.isRu) u.notes else u.notesEn
+        if (notes.isNotBlank()) {
+            Text(notes, style = t(14, color = x.onSurfaceVariant), maxLines = 6, overflow = TextOverflow.Ellipsis)
         }
         when (u.state) {
             State.DOWNLOADING -> {
@@ -51,22 +58,29 @@ fun UpdateCard(u: UpdateUi, onInstall: () -> Unit) {
                             .clip(RoundedCornerShape(999.dp)).background(x.primary),
                     )
                 }
-                Text("Загрузка… ${(u.progress.coerceIn(0f, 1f) * 100).toInt()} %",
-                    style = t(13, color = x.onSurfaceVariant))
+                Text(
+                    tr(
+                        "Загрузка… ${(u.progress.coerceIn(0f, 1f) * 100).toInt()} %",
+                        "Downloading… ${(u.progress.coerceIn(0f, 1f) * 100).toInt()} %",
+                    ),
+                    style = t(13, color = x.onSurfaceVariant),
+                )
             }
-            State.INSTALLING -> Text("Подготовка установки…", style = t(13, color = x.onSurfaceVariant))
+            State.INSTALLING -> Text(tr("Подготовка установки…", "Preparing install…"), style = t(13, color = x.onSurfaceVariant))
             State.PERMISSION -> {
-                Text(u.error ?: "Разреши xMusic устанавливать обновления в настройках Android.",
-                    style = t(13, color = x.onSurfaceVariant))
-                Btn("Разрешить установку", null, primary = true) { onInstall() }
+                Text(u.error ?: tr(
+                    "Разреши xMusic устанавливать обновления в настройках Android.",
+                    "Allow xMusic to install updates in Android settings.",
+                ), style = t(13, color = x.onSurfaceVariant))
+                Btn(tr("Разрешить установку", "Allow install"), null, primary = true) { onInstall() }
             }
             State.CONFIRMATION -> {
                 if (u.error != null) Text(u.error, style = t(13, color = x.err))
-                Btn("Подтвердить установку", null, primary = true) { onInstall() }
+                Btn(tr("Подтвердить установку", "Confirm install"), null, primary = true) { onInstall() }
             }
             else -> {
                 if (u.error != null) Text(u.error, style = t(13, color = x.err))
-                Btn("Обновить до ${u.version}", null, primary = true) { onInstall() }
+                Btn(tr("Обновить до ${u.version}", "Update to ${u.version}"), null, primary = true) { onInstall() }
             }
         }
     }

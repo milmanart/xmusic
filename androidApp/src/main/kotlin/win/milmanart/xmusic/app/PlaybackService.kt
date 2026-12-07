@@ -39,6 +39,7 @@ import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.R
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
+import win.milmanart.xmusic.tr
 
 /**
  * Foreground media service: keeps playback alive with the screen off, shows the media notification,
@@ -70,7 +71,7 @@ class PlaybackService : Service() {
         audio = getSystemService(AUDIO_SERVICE) as AudioManager
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Воспроизведение", NotificationManager.IMPORTANCE_LOW).apply {
+            NotificationChannel(CHANNEL, tr("Воспроизведение", "Playback"), NotificationManager.IMPORTANCE_LOW).apply {
                 setShowBadge(false)
             },
         )
@@ -199,9 +200,9 @@ class PlaybackService : Service() {
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(keepAlive)
-            .addAction(R.drawable.ic_stat_note, "Назад", action(ACTION_PREV))
-            .addAction(R.drawable.ic_stat_note, if (playing) "Пауза" else "Играть", action(ACTION_TOGGLE))
-            .addAction(R.drawable.ic_stat_note, "Вперёд", action(ACTION_NEXT))
+            .addAction(R.drawable.ic_stat_note, tr("Назад", "Previous"), action(ACTION_PREV))
+            .addAction(R.drawable.ic_stat_note, if (playing) tr("Пауза", "Pause") else tr("Играть", "Play"), action(ACTION_TOGGLE))
+            .addAction(R.drawable.ic_stat_note, tr("Вперёд", "Next"), action(ACTION_NEXT))
             .setStyle(androidx.media.app.NotificationCompat.MediaStyle()
                 .setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
             .build()

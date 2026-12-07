@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.ui
 
 import androidx.compose.animation.core.tween
+import win.milmanart.xmusic.tr
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.fadeIn
@@ -72,7 +73,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.Collection
@@ -263,7 +263,6 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
     val discovery = cache.discovery
     val selected = cache.homeTopic
     val selectedShelves = cache.homeTopicShelves
-    val russian = Platform.language() == "ru"
     val exploreView = cache.exploreView
     val refreshPublic = rememberCatalogRefresh(Unit, publicFeed != null, enabled = !showingDiscovery) {
         cache.publicHome = yt.home(personalized = false)
@@ -305,11 +304,10 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
             else -> refreshPublic.refresh()
         }
     }) {
-        item { PageTitle(if (russian) "Главная" else "Home") }
+        item { PageTitle(tr("Главная", "Home")) }
         item("update") { UpdateBanner(update, onInstall) }
         item("home-views") {
-            val options = if (russian) listOf(false to "Для вас", true to "Навигатор")
-                else listOf(false to "For you", true to "Explore")
+            val options = listOf(false to tr("Для вас", "For you"), true to tr("Навигатор", "Explore"))
             Box(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 16.dp)) {
                 Segment(options, showingDiscovery) { cache.showingDiscovery = it }
             }
@@ -318,7 +316,7 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
         if (!showingDiscovery) {
             val filters = baseFeed?.filters.orEmpty()
             if (filters.isNotEmpty()) item("home-filters") {
-                HomeFilters(filters, filter, if (russian) "Все" else "All") { chosen ->
+                HomeFilters(filters, filter, tr("Все", "All")) { chosen ->
                     if (chosen != cache.homeFilter) {
                         cache.filteredHome = null
                         cache.homeFilter = chosen
@@ -348,9 +346,9 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
 
         item("explore-links") {
             val links = listOf(
-                Triple(ExploreView.RELEASES, if (russian) "Новинки" else "New releases", XIcons.Library),
-                Triple(ExploreView.CHARTS, if (russian) "Чарты" else "Charts", XIcons.Queue),
-                Triple(ExploreView.MOODS, if (russian) "Настроения и жанры" else "Moods and genres", XIcons.Search),
+                Triple(ExploreView.RELEASES, tr("Новинки", "New releases"), XIcons.Library),
+                Triple(ExploreView.CHARTS, tr("Чарты", "Charts"), XIcons.Queue),
+                Triple(ExploreView.MOODS, tr("Настроения и жанры", "Moods and genres"), XIcons.Search),
             )
             Row(Modifier.fillMaxWidth().padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for ((view, label, icon) in links) {
@@ -374,7 +372,7 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
         if (discovery == null) item("explore-loading") { SkeletonRows(4) }
         discovery?.shelves.orEmpty().forEachIndexed { index, shelf ->
             val title = if (shelf.title.isBlank() && exploreView == ExploreView.RELEASES) {
-                if (russian) "Новые альбомы и синглы" else "New albums and singles"
+                tr("Новые альбомы и синглы", "New albums and singles")
             } else shelf.title
             catalogShelf("explore-$index", shelf.copy(title = title), open, onPlay)
         }
@@ -435,7 +433,7 @@ private fun LazyListScope.catalogShelf(
         if (compact) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Box(Modifier.weight(1f)) { SectionTitle(shelf.title) }
-                val label = if (Platform.language() == "ru") "Слушать всё" else "Play all"
+                val label = tr("Слушать всё", "Play all")
                 IconBtn(XIcons.Play, label) { onPlay(songs) }
             }
         } else SectionTitle(shelf.title)
@@ -497,7 +495,7 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
     LaunchedEffect(Unit) { if (cache.search == null) requester.requestFocus() }
 
     Stage("search", refresh.refreshing, if (cache.query.isNotBlank()) ::run else null) {
-        item { PageTitle("Поиск") }
+        item { PageTitle(tr("Поиск", "Search")) }
         item {
             // `.search-box .field`: 52 dp pill, outline, focus ring in the primary colour.
             val shape = RoundedCornerShape(999.dp)
@@ -512,7 +510,7 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
                 Icon(XIcons.Search, null, Modifier.size(24.dp), tint = x.onSurfaceVariant)
                 Spacer(Modifier.width(10.dp))
                 Box(Modifier.weight(1f)) {
-                    if (cache.query.isEmpty()) Text("Песни, альбомы, исполнители", style = t(16, color = x.outline), maxLines = 1)
+                    if (cache.query.isEmpty()) Text(tr("Песни, альбомы, исполнители", "Songs, albums, artists"), style = t(16, color = x.outline), maxLines = 1)
                     BasicTextField(
                         value = cache.query,
                         onValueChange = { cache.query = it },
@@ -531,22 +529,22 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
         when {
             submitted.isNotBlank() && !resultsLoaded -> item { SkeletonRows(8) }
             r == null -> Unit
-            r.songs.isEmpty() && r.albums.isEmpty() && r.playlists.isEmpty() -> item { EmptyCard("Ничего не нашлось") }
+            r.songs.isEmpty() && r.albums.isEmpty() && r.playlists.isEmpty() -> item { EmptyCard(tr("Ничего не нашлось", "Nothing found")) }
             else -> {
                 if (r.songs.isNotEmpty()) {
-                    item("songs-t") { SectionTitle("Песни") }
+                    item("songs-t") { SectionTitle(tr("Песни", "Songs")) }
                     item("songs") {
                         TrackList(r.songs, ui.current?.videoId) { i -> player.playSong(r.songs[i]) }
                         Spacer(Modifier.height(26.dp))
                     }
                 }
                 if (r.albums.isNotEmpty()) {
-                    item("albums-t") { SectionTitle("Альбомы") }
+                    item("albums-t") { SectionTitle(tr("Альбомы", "Albums")) }
                     tileRow("albums", r.albums, open)
                     item("albums-s") { Spacer(Modifier.height(12.dp)) }
                 }
                 if (r.playlists.isNotEmpty()) {
-                    item("pl-t") { SectionTitle("Плейлисты") }
+                    item("pl-t") { SectionTitle(tr("Плейлисты", "Playlists")) }
                     tileRow("pl", r.playlists, open)
                 }
             }
@@ -572,7 +570,6 @@ fun LibraryPage(
     val tab = cache.libraryTab
     val category = if (tab == 2) LibraryCategory.UPLOADS else cache.libraryCategory
     val order = cache.libraryOrder
-    val russian = Platform.language() == "ru"
     val uri = LocalUriHandler.current
     val refresh = rememberCatalogRefresh(Triple(ytSignedIn, category, order), cache.library != null,
         enabled = ytSignedIn && tab != 1) {
@@ -582,37 +579,39 @@ fun LibraryPage(
         }
     }
     Stage("library", refresh.refreshing, if (ytSignedIn) refresh::refresh else null) {
-        item { PageTitle("Библиотека") }
+        item { PageTitle(tr("Библиотека", "Library")) }
         if (!ytSignedIn) {
             item {
-                Card("Войдите в аккаунт") {
+                Card(tr("Войдите в аккаунт", "Sign in to your account")) {
                     StatusLine(
-                        if (connectLinked) "Отсканируйте QR на ПК или войдите в браузере, чтобы подтянуть библиотеку и рекомендации."
-                        else "Войдите через Google, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК."
+                        if (connectLinked) tr("Отсканируйте QR на ПК или войдите в браузере, чтобы подтянуть библиотеку и рекомендации.",
+                            "Scan the QR code on your PC or sign in in the browser to load your library and recommendations.")
+                        else tr("Войдите через Google, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
+                            "Sign in with Google to load your personal recommendations, playlists and PC sync.")
                     )
                     if (connectLinked && onQrSyncClick != null) {
                         Spacer(Modifier.height(14.dp))
-                        Btn("Сканировать QR с ПК", null, primary = true) { onQrSyncClick() }
+                        Btn(tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true) { onQrSyncClick() }
                         if (onYouTubeSignIn != null) {
                             Spacer(Modifier.height(10.dp))
-                            Btn("Войти в браузере", XIcons.User, primary = false) { onYouTubeSignIn() }
+                            Btn(tr("Войти в браузере", "Sign in in browser"), XIcons.User, primary = false) { onYouTubeSignIn() }
                         }
                     } else {
                         if (onYouTubeSignIn != null) {
                             Spacer(Modifier.height(14.dp))
-                            Btn("Войти через Google", XIcons.User, primary = true) { onYouTubeSignIn() }
+                            Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true) { onYouTubeSignIn() }
                         }
                         if (onQuickSignIn != null) {
                             Spacer(Modifier.height(10.dp))
-                            Btn("Быстрый вход (аккаунт + QR)", null, primary = onYouTubeSignIn == null) { onQuickSignIn() }
+                            Btn(tr("Быстрый вход (аккаунт + QR)", "Quick sign-in (account + QR)"), null, primary = onYouTubeSignIn == null) { onQuickSignIn() }
                         }
                     }
                 }
             }
         } else {
             item("library-tabs") {
-                val tabs = if (russian) listOf(0 to "Библиотека", 1 to "Скачанное", 2 to "Загруженное")
-                    else listOf(0 to "Library", 1 to "Downloads", 2 to "Uploads")
+                val tabs = listOf(0 to tr("Библиотека", "Library"), 1 to tr("Скачанное", "Downloads"),
+                    2 to tr("Загруженное", "Uploads"))
                 Segment(tabs, tab) { selected ->
                     if (selected != tab) {
                         cache.library = null
@@ -622,11 +621,11 @@ fun LibraryPage(
             }
             if (tab == 1) {
                 item("downloads") {
-                    Card(if (russian) "Скачанное" else "Downloads") {
-                        StatusLine(if (russian) "Скачанные треки YouTube Music хранятся на устройстве"
-                            else "YouTube Music downloads stay on the device")
+                    Card(tr("Скачанное", "Downloads")) {
+                        StatusLine(tr("Скачанные треки YouTube Music хранятся на устройстве",
+                            "YouTube Music downloads stay on the device"))
                         Spacer(Modifier.height(12.dp))
-                        Btn(if (russian) "Открыть YouTube Music" else "Open YouTube Music", null, primary = false) {
+                        Btn(tr("Открыть YouTube Music", "Open YouTube Music"), null, primary = false) {
                             uri.openUri("https://music.youtube.com/library")
                         }
                     }
@@ -635,8 +634,10 @@ fun LibraryPage(
             }
             item("library-controls") {
                 if (tab == 0) {
-                    val labels = if (russian) listOf("Все", "Плейлисты", "Песни", "Альбомы", "Исполнители", "Профили", "Подкасты")
-                        else listOf("All", "Playlists", "Songs", "Albums", "Artists", "Profiles", "Podcasts")
+                    val labels = listOf(
+                        tr("Все", "All"), tr("Плейлисты", "Playlists"), tr("Песни", "Songs"), tr("Альбомы", "Albums"),
+                        tr("Исполнители", "Artists"), tr("Профили", "Profiles"), tr("Подкасты", "Podcasts"),
+                    )
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(LibraryCategory.entries.dropLast(1).zip(labels)) { (choice, label) ->
                             HomeChip(label, choice == category) {
@@ -649,8 +650,10 @@ fun LibraryPage(
                     }
                 }
                 var openSort by remember { mutableStateOf(false) }
-                val labels = if (russian) listOf("Недавние действия", "Недавно добавленные", "По алфавиту", "В обратном порядке")
-                    else listOf("Recent activity", "Recently added", "Alphabetical", "Reverse alphabetical")
+                val labels = listOf(
+                    tr("Недавние действия", "Recent activity"), tr("Недавно добавленные", "Recently added"),
+                    tr("По алфавиту", "Alphabetical"), tr("В обратном порядке", "Reverse alphabetical"),
+                )
                 Box(Modifier.padding(top = 8.dp, bottom = 10.dp)) {
                     Btn(labels[order.ordinal], null, primary = false) { openSort = true }
                     DropdownMenu(expanded = openSort, onDismissRequest = { openSort = false }) {
@@ -674,13 +677,13 @@ fun LibraryPage(
                 else -> cards
             }
             if (category == LibraryCategory.ALL || category == LibraryCategory.PLAYLISTS) item("library-liked") {
-                val label = if (russian) "Понравившиеся" else "Liked Music"
+                val label = tr("Понравившиеся", "Liked Music")
                 Btn(label, XIcons.Heart, primary = false) { open(Tile(Tile.Kind.PLAYLIST, "VLLM", label, "", null)) }
                 Spacer(Modifier.height(12.dp))
             }
             if (lib == null) item("library-loading") { SkeletonRows(5) }
             if (lib != null && items.isEmpty() && lib.next == null && category !in setOf(LibraryCategory.ALL, LibraryCategory.PLAYLISTS)) {
-                item("library-empty") { StatusLine(if (russian) "Пока пусто" else "Nothing here yet") }
+                item("library-empty") { StatusLine(tr("Пока пусто", "Nothing here yet")) }
             }
             if (category == LibraryCategory.SONGS && items.isNotEmpty()) item("library-songs") {
                 val songs = items.mapNotNull { it.song }
@@ -705,7 +708,7 @@ fun LibraryPage(
                         }
                     }
                     SkeletonRows(1)
-                } else Btn(if (russian) "Показать ещё" else "Show more", null, primary = false) { requested = true }
+                } else Btn(tr("Показать ещё", "Show more"), null, primary = false) { requested = true }
             }
         }
     }
@@ -714,12 +717,11 @@ fun LibraryPage(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QueueSheet(ui: PlayerUi, player: Player, onClose: () -> Unit) {
-    val russian = Platform.language() == "ru"
     val x = LocalX.current
     ModalBottomSheet(onDismissRequest = onClose, containerColor = x.surface) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
-            SectionTitle(if (russian) "Очередь" else "Queue")
-            if (ui.queue.isEmpty()) StatusLine(if (russian) "Очередь пуста" else "Queue is empty")
+            SectionTitle(tr("Очередь", "Queue"))
+            if (ui.queue.isEmpty()) StatusLine(tr("Очередь пуста", "Queue is empty"))
             else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
                 items((ui.index.coerceAtLeast(0) until ui.queue.size).toList()) { i ->
                     TrackRow(i + 1, ui.queue[i], i == ui.index) { player.jump(i) }
@@ -731,10 +733,13 @@ fun QueueSheet(ui: PlayerUi, player: Player, onClose: () -> Unit) {
 
 // ---- Настройки ----
 
-private val QUALITY_INFO = mapOf(
-    Quality.AUTO to "Подстраивается под интернет: на быстром — максимум, при медленном или затыках — легче, чтобы не прерывалось.",
-    Quality.HIGH to "Максимум, что YouTube отдаёт вашему аккаунту.",
-    Quality.LOW to "Экономит трафик. В режиме фокуса звук из такого потока заметно проще.",
+private val QUALITY_INFO: Map<Quality, String> get() = mapOf(
+    Quality.AUTO to tr("Подстраивается под интернет: на быстром — максимум, при медленном или затыках — легче, чтобы не прерывалось.",
+        "Adapts to your connection: maximum on fast internet, lighter on slow or stuttering links so playback keeps going."),
+    Quality.HIGH to tr("Максимум, что YouTube отдаёт вашему аккаунту.",
+        "The highest quality YouTube gives your account."),
+    Quality.LOW to tr("Экономит трафик. В режиме фокуса звук из такого потока заметно проще.",
+        "Saves data. In Focus mode this stream sounds noticeably simpler."),
 )
 
 @Composable
@@ -754,18 +759,21 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  tab: SettingsTab = SettingsTab.GENERAL,
                  onTab: (SettingsTab) -> Unit = {},
                  focusHost: FocusHostUi = FocusHostUi(),
-                 onFocusHostToggle: ((Boolean) -> Unit)? = null) {
+                 onFocusHostToggle: ((Boolean) -> Unit)? = null,
+                 language: String = "system",
+                 onLanguage: (String) -> Unit = {}) {
     val x = LocalX.current
     val uriHandler = LocalUriHandler.current
     LaunchedEffect(Unit) { onAutoCheckUpdate?.invoke() }
     Stage("settings") {
-        item { PageTitle("Настройки") }
+        item { PageTitle(tr("Настройки", "Settings")) }
         item("update") { UpdateBanner(update, onInstall) }
         // Categories as on Windows 0.3.33 (owner, 06.12.2026): the same segment as «Для вас / Навигатор» on Home.
         // No «Горячие клавиши» on a phone: headset and notification buttons go through MediaSession.
         item("settings-tabs") {
             Box(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 16.dp)) {
-                Segment(listOf(SettingsTab.GENERAL to "Общие", SettingsTab.PLAYBACK to "Воспроизведение"), tab, onTab)
+                Segment(listOf(SettingsTab.GENERAL to tr("Общие", "General"),
+                    SettingsTab.PLAYBACK to tr("Воспроизведение", "Playback")), tab, onTab)
             }
         }
         item("settings-panel") {
@@ -793,17 +801,25 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                     onFocusHostToggle = onFocusHostToggle,
                                 )
                             }
-                            Card("Оформление") {
-                                SetRow("Тема", null) {
-                                    Segment(listOf("system" to "Как в системе", "light" to "Светлая", "dark" to "Тёмная"), theme, onTheme)
+                            Card(tr("Оформление", "Appearance")) {
+                                SetRow(tr("Тема", "Theme"), null) {
+                                    Segment(listOf("system" to tr("Как в системе", "System"), "light" to tr("Светлая", "Light"),
+                                        "dark" to tr("Тёмная", "Dark")), theme, onTheme)
+                                }
+                                // Language names are written in their own language, never translated.
+                                SetRow(tr("Язык", "Language"), null) {
+                                    Segment(listOf("system" to tr("Как в системе", "System"), "ru" to "Русский", "en" to "English"),
+                                        language, onLanguage)
                                 }
                             }
-                            Card("О программе") {
-                                Text("xMusic $version — открытый клиент YouTube Music для Android. Шрифт Onest (OFL).",
+                            Card(tr("О программе", "About")) {
+                                Text(tr("xMusic $version — открытый клиент YouTube Music для Android. Шрифт Onest (OFL).",
+                                    "xMusic $version — an open-source YouTube Music client for Android. Onest font (OFL)."),
                                     style = t(14, color = x.onSurfaceVariant))
                                 if (SubtitleTranslator.languages.isNotEmpty()) {
                                     Text(
-                                        "Перевод субтитров на устройстве с Google Translate",
+                                        tr("Перевод субтитров на устройстве с Google Translate",
+                                            "On-device subtitle translation with Google Translate"),
                                         style = t(12, color = x.onSurfaceVariant),
                                         modifier = Modifier.pressable(.98f) {
                                             uriHandler.openUri("https://developers.google.com/ml-kit/language/translation")
@@ -816,7 +832,8 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         UpdateState.IDLE, UpdateState.AVAILABLE, UpdateState.ERROR -> true
                                         else -> false
                                     }
-                                    Btn(if (update.checking) "Проверка…" else "Проверить обновления", null,
+                                    Btn(if (update.checking) tr("Проверка…", "Checking…")
+                                        else tr("Проверить обновления", "Check for updates"), null,
                                         primary = false, enabled = canCheck, onClick = onCheckUpdate,
                                     )
                                     if (!update.checkMessage.isNullOrBlank()) {
@@ -824,30 +841,34 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                     }
                                 }
                             }
-                            Card("Режим разработчика") {
-                                Btn(if (developerMode) "Выключить дев-мод" else "Включить дев-мод", null, primary = false) {
+                            Card(tr("Режим разработчика", "Developer mode")) {
+                                Btn(if (developerMode) tr("Выключить дев-мод", "Turn off dev mode")
+                                    else tr("Включить дев-мод", "Turn on dev mode"), null, primary = false) {
                                     onDeveloperMode(!developerMode)
                                 }
                                 if (developerMode && onCopyPlaybackDiagnostics != null) {
                                     Spacer(Modifier.height(16.dp))
-                                    val label = if (Platform.language() == "ru") "Скопировать журнал воспроизведения" else "Copy playback log"
+                                    val label = tr("Скопировать журнал воспроизведения", "Copy playback log")
                                     Btn(label, null, primary = false, onClick = onCopyPlaybackDiagnostics)
                                 }
                                 if (developerMode && onCopyFocusDiagnostics != null) {
                                     Spacer(Modifier.height(16.dp))
-                                    Text("Диагностика Focus", style = t(14, FontWeight.SemiBold))
+                                    Text(tr("Диагностика Focus", "Focus diagnostics"), style = t(14, FontWeight.SemiBold))
                                     Spacer(Modifier.height(8.dp))
-                                    Btn("Скопировать замеры", null, primary = false) {
+                                    Btn(tr("Скопировать замеры", "Copy measurements"), null, primary = false) {
                                         val copied = onCopyFocusDiagnostics()
-                                        onToast(if (copied) "Замеры Focus скопированы" else "Не удалось скопировать замеры")
+                                        onToast(if (copied) tr("Замеры Focus скопированы", "Focus measurements copied")
+                                            else tr("Не удалось скопировать замеры", "Couldn't copy measurements"))
                                     }
                                 }
                             }
                         }
                         SettingsTab.PLAYBACK -> {
-                            Card("Звук") {
-                                SetRow("Поток", "Новое качество включится со следующего трека") {
-                                    Segment(listOf(Quality.AUTO to "Авто", Quality.HIGH to "Высокое", Quality.LOW to "Экономия"), quality, onQuality)
+                            Card(tr("Звук", "Audio")) {
+                                SetRow(tr("Поток", "Stream"),
+                                    tr("Новое качество включится со следующего трека", "New quality applies from the next track")) {
+                                    Segment(listOf(Quality.AUTO to tr("Авто", "Auto"), Quality.HIGH to tr("Высокое", "High"),
+                                        Quality.LOW to tr("Экономия", "Data saver")), quality, onQuality)
                                 }
                                 StatusLine(QUALITY_INFO.getValue(quality))
                             }
@@ -915,7 +936,7 @@ internal fun ArtistPage(
     Stage("artist", refresh.refreshing, refresh::refresh) {
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconBtn(XIcons.Back, "Назад", size = 44.dp, iconSize = 23.dp, onClick = onBack)
+                IconBtn(XIcons.Back, tr("Назад", "Back"), size = 44.dp, iconSize = 23.dp, onClick = onBack)
                 val name = artist?.name ?: tile.title
                 Text(name, style = t(25, FontWeight.Bold),
                     modifier = Modifier.copyableText(name, onCopyText).weight(1f))
@@ -924,7 +945,7 @@ internal fun ArtistPage(
         val data = artist
         when {
             !loaded -> item { SkeletonRows(5) }
-            data == null -> item { EmptyCard("Исполнитель не найден") }
+            data == null -> item { EmptyCard(tr("Исполнитель не найден", "Artist not found")) }
             else -> {
                 item {
                     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
@@ -934,15 +955,16 @@ internal fun ArtistPage(
                             data.audience?.takeIf { it.isNotBlank() }?.let { Text(it, style = t(14, color = x.onSurfaceVariant)) }
                             if (data.songs.isNotEmpty()) {
                                 Spacer(Modifier.height(8.dp))
-                                Btn("Слушать", XIcons.Play, primary = true) { player.playQueue(data.songs, 0) }
+                                Btn(tr("Слушать", "Play"), XIcons.Play, primary = true) { player.playQueue(data.songs, 0) }
                             }
                         }
                     }
                 }
-                data.description?.let { text -> item { Card("Об исполнителе") { Text(text, style = t(14, color = x.onSurfaceVariant)) } } }
+                data.description?.let { text -> item { Card(tr("Об исполнителе", "About the artist")) { Text(text, style = t(14, color = x.onSurfaceVariant)) } } }
                 if (data.songs.isNotEmpty()) {
                     item {
-                        Text("Популярные треки", style = t(18, FontWeight.SemiBold), modifier = Modifier.padding(vertical = 10.dp))
+                        Text(tr("Популярные треки", "Popular tracks"), style = t(18, FontWeight.SemiBold),
+                            modifier = Modifier.padding(vertical = 10.dp))
                         TrackList(data.songs, ui.current?.videoId) { player.playQueue(data.songs, it) }
                     }
                 }
@@ -987,22 +1009,23 @@ fun CollectionPage(tile: Tile, yt: InnerTube, player: Player, ui: PlayerUi) {
                         Art(d.thumb ?: tile.thumb,
                             Modifier.size(140.dp).shadow(10.dp, RoundedCornerShape(20.dp), spotColor = Color.Black.copy(alpha = .45f)), 20.dp)
                         Column(Modifier.weight(1f)) {
-                            Text(if (d.isAlbum) "АЛЬБОМ" else "ПЛЕЙЛИСТ", style = t(12, FontWeight.SemiBold, x.onSurfaceVariant, spacing = .08f))
+                            Text(if (d.isAlbum) tr("АЛЬБОМ", "ALBUM") else tr("ПЛЕЙЛИСТ", "PLAYLIST"),
+                                style = t(12, FontWeight.SemiBold, x.onSurfaceVariant, spacing = .08f))
                             Text(d.title.ifBlank { tile.title }, style = t(26, FontWeight.Bold, spacing = -.02f).copy(lineHeight = androidx.compose.ui.unit.TextUnit(29f, androidx.compose.ui.unit.TextUnitType.Sp)),
                                 maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 6.dp))
-                            Text(listOf(d.subtitle, "${d.songs.size} треков").filter { it.isNotBlank() }.joinToString(" · "),
+                            Text(listOf(d.subtitle, tr("${d.songs.size} треков", "${d.songs.size} tracks")).filter { it.isNotBlank() }.joinToString(" · "),
                                 style = t(14, color = x.onSurfaceVariant), maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
                 item {
                     Row(Modifier.padding(bottom = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Btn("Слушать", XIcons.Play, primary = true, enabled = d.songs.isNotEmpty()) { player.playQueue(d.songs, 0) }
-                        Btn("Перемешать", XIcons.Shuffle, primary = false, enabled = d.songs.size > 1) { player.playQueue(d.songs.shuffled(), 0) }
+                        Btn(tr("Слушать", "Play"), XIcons.Play, primary = true, enabled = d.songs.isNotEmpty()) { player.playQueue(d.songs, 0) }
+                        Btn(tr("Перемешать", "Shuffle"), XIcons.Shuffle, primary = false, enabled = d.songs.size > 1) { player.playQueue(d.songs.shuffled(), 0) }
                     }
                 }
                 item {
-                    if (d.songs.isEmpty()) EmptyCard("Здесь пока пусто")
+                    if (d.songs.isEmpty()) EmptyCard(tr("Здесь пока пусто", "Nothing here yet"))
                     else TrackList(d.songs, ui.current?.videoId) { i -> player.playQueue(d.songs, i) }
                 }
             }

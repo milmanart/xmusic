@@ -21,6 +21,7 @@ import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 
 /**
@@ -55,14 +56,14 @@ class YouTubeLoginActivity : ComponentActivity() {
             setPadding(32, 24, 24, 24)
         }
         val title = TextView(this).apply {
-            text = "Вход через Google"
+            text = tr("Вход через Google", "Sign in with Google")
             setTextColor(Color.WHITE)
             textSize = 16f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleView = title
         val closeBtn = Button(this).apply {
-            text = "Закрыть"
+            text = tr("Закрыть", "Close")
             setOnClickListener { finish() }
         }
         bar.addView(title)
@@ -154,7 +155,7 @@ class YouTubeLoginActivity : ComponentActivity() {
             }
             oauthPhase = true
             runOnUiThread {
-                titleView?.text = "Подключаю аккаунт…"
+                titleView?.text = tr("Подключаю аккаунт…", "Linking your account…")
                 webView?.loadUrl(oauthUrl(promptNone = true))
             }
         }
@@ -202,7 +203,7 @@ class YouTubeLoginActivity : ComponentActivity() {
         if (err in setOf("interaction_required", "consent_required", "login_required") && !retriedInteractive) {
             retriedInteractive = true
             runOnUiThread {
-                titleView?.text = "Подтвердите аккаунт"
+                titleView?.text = tr("Подтвердите аккаунт", "Confirm your account")
                 webView?.loadUrl(oauthUrl(promptNone = false))
             }
             return

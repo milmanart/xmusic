@@ -63,6 +63,8 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import win.milmanart.xmusic.AppLanguage
+import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
@@ -71,6 +73,7 @@ import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Tile
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.update.UpdateControl
 import win.milmanart.xmusic.update.UpdateUi
 
@@ -158,6 +161,7 @@ fun App(
             .build()
     }
     var theme by remember { mutableStateOf(prefs.get("ui.theme") ?: "system") }
+    var language by remember { mutableStateOf(AppLanguage.choice()) }
     // The last open settings category is remembered (as on Windows).
     var settingsTab by remember {
         mutableStateOf(prefs.get("ui.settings_tab")?.let { runCatching { SettingsTab.valueOf(it) }.getOrNull() } ?: SettingsTab.GENERAL)
@@ -178,7 +182,8 @@ fun App(
         // U1: the update card is idle everywhere except on Android, where the Updater feeds it.
         val update by remember(updates) { updates?.ui ?: MutableStateFlow(UpdateUi()) }.collectAsStateWithLifecycle()
         PlatformSystemBars(dark = x.dark)
-        val cache = remember { PageCache() }
+        // A new language: YouTube texts must be fetched again (hl), so the page cache starts over.
+        val cache = remember(Lang.current) { PageCache() }
         var lastYtSignedIn by remember { mutableStateOf(ytSignedIn) }
         LaunchedEffect(ytSignedIn) {
             if (lastYtSignedIn != ytSignedIn) {
@@ -225,11 +230,7 @@ fun App(
         val copyText: ((String) -> Unit)? = onCopyText?.let { copy ->
             { text ->
                 val copied = copy(text)
-                val message = if (Platform.language() == "ru") {
-                    if (copied) "Скопировано" else "Не удалось скопировать"
-                } else {
-                    if (copied) "Copied" else "Could not copy"
-                }
+                val message = if (copied) tr("Скопировано", "Copied") else tr("Не удалось скопировать", "Could not copy")
                 clipboardNotice = Platform.monoMs() to message
             }
         }
@@ -244,13 +245,13 @@ fun App(
             val c = connect ?: return false
             val picker = onGoogleSignIn ?: return false
             val tok = picker().getOrElse { err ->
-                val msg = err.message ?: "Ошибка входа"
-                if (msg != "Вход отменён") toasts.add(Platform.monoMs() to msg)
+                val msg = err.message ?: tr("Ошибка входа", "Sign-in error")
+                if (msg != tr("Вход отменён", "Sign-in cancelled")) toasts.add(Platform.monoMs() to msg)
                 return false
             }
             val res = c.signInGoogle(tok)
             if (res.isFailure) {
-                toasts.add(Platform.monoMs() to (res.exceptionOrNull()?.message ?: "Ошибка входа"))
+                toasts.add(Platform.monoMs() to (res.exceptionOrNull()?.message ?: tr("Ошибка входа", "Sign-in error")))
                 return false
             }
             if (!yt.signedIn.value) {
@@ -362,7 +363,7 @@ fun App(
                                     onCopyPlaybackDiagnostics = copyText?.let { copy ->
                                         {
                                             val history = yt.playbackDiagnostics()
-                                            val empty = if (Platform.language() == "ru") "Пока нет событий" else "No events yet"
+                                            val empty = tr("Пока нет событий", "No events yet")
                                             copy("xMusic $version | playback\n${history.ifBlank { empty }}")
                                         }
                                     },
@@ -370,6 +371,8 @@ fun App(
                                     onTab = ::openSettingsTab,
                                     focusHost = focusHost,
                                     onFocusHostToggle = onFocusHostToggle,
+                                    language = language,
+                                    onLanguage = { language = it; AppLanguage.setChoice(it) },
                                 )
                                 Page.COLLECTION -> {
                                     val tile = r.tile ?: return@AnimatedContent

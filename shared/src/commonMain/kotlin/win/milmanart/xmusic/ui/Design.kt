@@ -54,9 +54,9 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
-import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.Tile
+import win.milmanart.xmusic.tr
 
 // ---- material ----------------------------------------------------------------------------------------------------
 
@@ -114,7 +114,7 @@ internal fun Modifier.copyableText(
     return combinedClickable(
         interactionSource = null,
         indication = null,
-        onLongClickLabel = if (Platform.language() == "ru") "Копировать" else "Copy",
+        onLongClickLabel = tr("Копировать", "Copy"),
         onLongClick = { onCopy(text) },
         onClick = onTap ?: {},
     )
@@ -146,7 +146,8 @@ fun PlayBtn(playing: Boolean, size: Dp = 46.dp, onClick: () -> Unit) {
             .clip(CircleShape).background(x.primary).testTag("play"),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(if (playing) XIcons.Pause else XIcons.Play, if (playing) "Пауза" else "Играть", Modifier.size(size * 0.5f), tint = x.onPrimary)
+        Icon(if (playing) XIcons.Pause else XIcons.Play,
+            if (playing) tr("Пауза", "Pause") else tr("Играть", "Play"), Modifier.size(size * 0.5f), tint = x.onPrimary)
     }
 }
 
@@ -224,14 +225,14 @@ fun EmptyCard(big: String, muted: String? = null, button: (@Composable () -> Uni
 }
 
 @Composable
-fun ErrorCard(message: String) = EmptyCard("Не получилось", message)
+fun ErrorCard(message: String) = EmptyCard(tr("Не получилось", "Something went wrong"), message)
 
 /** `.skeleton` rows inside a `.tracks.glass` card while a page loads. */
 @Composable
 fun SkeletonRows(n: Int) {
     val x = LocalX.current
-    val tr = rememberInfiniteTransition()
-    val shift by tr.animateFloat(0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart))
+    val transition = rememberInfiniteTransition()
+    val shift by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart))
     Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(6.dp)) {
         repeat(n) {
             Box(
@@ -313,8 +314,8 @@ fun fmtTime(ms: Long): String {
 }
 
 fun greeting(hour: Int): String = when {
-    hour < 5 -> "Доброй ночи"
-    hour < 12 -> "Доброе утро"
-    hour < 18 -> "Добрый день"
-    else -> "Добрый вечер"
+    hour < 5 -> tr("Доброй ночи", "Good night")
+    hour < 12 -> tr("Доброе утро", "Good morning")
+    hour < 18 -> tr("Добрый день", "Good afternoon")
+    else -> tr("Добрый вечер", "Good evening")
 }

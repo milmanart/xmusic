@@ -110,10 +110,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.painterResource
 import androidx.compose.ui.platform.LocalUriHandler
-import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.res.Res
 import win.milmanart.xmusic.res.google_translate_attribution
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.Player
@@ -248,7 +248,7 @@ private fun SharedTransitionScope.CompactPlayerBar(
             }
             VocalBtn(ui.vocalOff, size = 48.dp, iconSize = 26.dp) { player.toggleVocal() }
             PlayBtn(ui.wantPlay, size = 52.dp) { player.toggle() }
-            IconBtn(XIcons.Next, "Дальше", size = 52.dp, iconSize = 30.dp,
+            IconBtn(XIcons.Next, tr("Дальше", "Next"), size = 52.dp, iconSize = 30.dp,
                 enabled = ui.index + 1 < ui.queue.size) { player.next() }
         }
         // The played part of the track, along the card's bottom inside.
@@ -380,7 +380,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
             item(key = "now-playing") {
                 Column(Modifier.fillParentMaxHeight().fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        IconBtn(XIcons.Down, "Свернуть", size = 44.dp, iconSize = 26.dp, onClick = onCollapse)
+                        IconBtn(XIcons.Down, tr("Свернуть", "Collapse"), size = 44.dp, iconSize = 26.dp, onClick = onCollapse)
                         Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
                             Text(song.title, style = t(23, FontWeight.SemiBold).copy(lineHeight = TextUnit(27f, TextUnitType.Sp)),
                                 maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -405,7 +405,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
                     }
                     if (ui.load == Load.YouTubeSignInRequired) {
                         val uri = LocalUriHandler.current
-                        val label = if (Platform.language() == "ru") "Открыть в YouTube Music" else "Open in YouTube Music"
+                        val label = tr("Открыть в YouTube Music", "Open in YouTube Music")
                         if (song.videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) {
                             Btn(label, null, primary = false) { uri.openUri("https://music.youtube.com/watch?v=${song.videoId}") }
                         }
@@ -432,7 +432,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            val label = if (Platform.language() == "ru") "О треке" else "Track info"
+                            val label = tr("О треке", "Track info")
                             Row(
                                 Modifier.height(40.dp).clip(RoundedCornerShape(999.dp))
                                     .pressable(.98f, onClick = { showInfo = true })
@@ -448,23 +448,23 @@ private fun SharedTransitionScope.ExpandedPlayer(
                                 Modifier.clip(RoundedCornerShape(999.dp)).background(x.surfaceContainerHigh).padding(2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                MediaModeButton(XIcons.Cover, "Обложка", clipId == null) { preferVideo = false }
-                                MediaModeButton(XIcons.Video, "Видео", clipId != null) {
+                                MediaModeButton(XIcons.Cover, tr("Обложка", "Cover"), clipId == null) { preferVideo = false }
+                                MediaModeButton(XIcons.Video, tr("Видео", "Video"), clipId != null) {
                                     preferVideo = true
                                     failedClip = false
                                 }
                             }
                         }
                         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End) {
-                            IconBtn(XIcons.Queue, if (Platform.language() == "ru") "Очередь" else "Queue",
+                            IconBtn(XIcons.Queue, tr("Очередь", "Queue"),
                                 size = 40.dp, iconSize = 22.dp, onClick = onOpenQueue)
                             if (onOpenDevices != null) {
-                                IconBtn(XIcons.Devices, "Устройства", size = 40.dp, iconSize = 22.dp,
+                                IconBtn(XIcons.Devices, tr("Устройства", "Devices"), size = 40.dp, iconSize = 22.dp,
                                     on = connectUi.ready || ui.remoteDevice != null, onClick = onOpenDevices)
                             }
                         }
                     }
-                    if (failedClip) Text("Клип недоступен", style = t(12, color = x.onSurfaceVariant))
+                    if (failedClip) Text(tr("Клип недоступен", "Clip unavailable"), style = t(12, color = x.onSurfaceVariant))
                     message?.let { Text(it, style = t(12, color = x.onSurfaceVariant), modifier = Modifier.padding(start = 4.dp)) }
                     SeekRow(player)
                     Row(
@@ -473,10 +473,11 @@ private fun SharedTransitionScope.ExpandedPlayer(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconBtn(if (liked) XIcons.Heart else XIcons.HeartOutline,
-                            if (liked) "Убрать из понравившихся" else "Нравится", size = 44.dp, iconSize = 24.dp,
+                            if (liked) tr("Убрать из понравившихся", "Remove from liked") else tr("Нравится", "Like"),
+                            size = 44.dp, iconSize = 24.dp,
                             on = liked, enabled = !likeBusy && (!signedIn || loadedMedia != null)) {
                             if (!signedIn) {
-                                if (onSignIn != null) onSignIn() else message = "Войдите в YouTube Music"
+                                if (onSignIn != null) onSignIn() else message = tr("Войдите в YouTube Music", "Sign in to YouTube Music")
                             } else {
                                 likeBusy = true
                                 message = null
@@ -489,13 +490,13 @@ private fun SharedTransitionScope.ExpandedPlayer(
                                     if (updated) {
                                         likeOverride = !liked
                                         onLikeChanged()
-                                    } else message = "Не удалось изменить отметку"
+                                    } else message = tr("Не удалось изменить отметку", "Couldn't update the like")
                                 }
                             }
                         }
-                        IconBtn(XIcons.Prev, "Предыдущий трек", size = 48.dp, iconSize = 29.dp) { player.prev() }
+                        IconBtn(XIcons.Prev, tr("Предыдущий трек", "Previous track"), size = 48.dp, iconSize = 29.dp) { player.prev() }
                         PlayBtn(ui.wantPlay, size = 62.dp) { player.toggle() }
-                        IconBtn(XIcons.Next, "Следующий трек", size = 48.dp, iconSize = 29.dp,
+                        IconBtn(XIcons.Next, tr("Следующий трек", "Next track"), size = 48.dp, iconSize = 29.dp,
                             enabled = ui.index + 1 < ui.queue.size) { player.next() }
                         VocalBtn(ui.vocalOff, size = 44.dp, iconSize = 25.dp) { player.toggleVocal() }
                     }
@@ -507,7 +508,8 @@ private fun SharedTransitionScope.ExpandedPlayer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    val heading = if (subtitles?.track != null) "Субтитры YouTube" else "Текст песни"
+                    val heading = if (subtitles?.track != null) tr("Субтитры YouTube", "YouTube subtitles")
+                        else tr("Текст песни", "Lyrics")
                     Text(heading, style = t(24, FontWeight.SemiBold), modifier = Modifier.weight(1f))
                     val languages = SubtitleTranslator.languages
                     if (originalLines.isNotEmpty() && languages.isNotEmpty()) {
@@ -515,8 +517,8 @@ private fun SharedTransitionScope.ExpandedPlayer(
                     }
                 }
                 if (translation != null) {
-                    if (translated == null) SubtitleStatus("Загружаю перевод…")
-                    else if (translationLines == null) SubtitleStatus("Перевод недоступен")
+                    if (translated == null) SubtitleStatus(tr("Загружаю перевод…", "Loading translation…"))
+                    else if (translationLines == null) SubtitleStatus(tr("Перевод недоступен", "Translation unavailable"))
                     else Image(
                         painterResource(Res.drawable.google_translate_attribution),
                         contentDescription = "Powered by Google Translate",
@@ -527,7 +529,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
             }
             val transcript = subtitles
             when {
-                transcript == null -> item { SubtitleStatus("Загружаю текст песни…") }
+                transcript == null -> item { SubtitleStatus(tr("Загружаю текст песни…", "Loading lyrics…")) }
                 cues.isNotEmpty() -> itemsIndexed(cues) { index, cue ->
                     SubtitleLine(cue, activeCue == index) { player.seekTo(cue.startMs) }
                 }
@@ -535,7 +537,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
                     Text(translationLines?.joinToString("\n") ?: transcript.lyrics.text, style = t(19, color = x.onSurface),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp))
                 }
-                else -> item { SubtitleStatus("Текст песни недоступен") }
+                else -> item { SubtitleStatus(tr("Текст песни недоступен", "Lyrics unavailable")) }
             }
             transcript?.lyrics?.source?.let { source ->
                 item(key = "lyrics-source") {
@@ -598,27 +600,26 @@ private fun TrackInfoDialog(
     onClose: () -> Unit,
 ) {
     val x = LocalX.current
-    val russian = Platform.language() == "ru"
     val progress by player.progress.collectAsStateWithLifecycle()
     Dialog(onDismissRequest = onClose) {
         Column(Modifier.fillMaxWidth().heightIn(max = 440.dp)
             .glass(RoundedCornerShape(22.dp), x.glassFillStrong).verticalScroll(rememberScrollState()).padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (russian) "О треке" else "Track details", style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
-                IconBtn(XIcons.Close, "Закрыть", size = 36.dp, iconSize = 18.dp, onClick = onClose)
+                Text(tr("О треке", "Track details"), style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
+                IconBtn(XIcons.Close, tr("Закрыть", "Close"), size = 36.dp, iconSize = 18.dp, onClick = onClose)
             }
-            song.album?.let { TrackFact(if (russian) "Альбом" else "Album", it) }
-            if (progress.durationMs > 0) TrackFact(if (russian) "Длительность" else "Duration", fmtTime(progress.durationMs))
-            media.year?.let { TrackFact(if (russian) "Год" else "Year", it) }
-            ui.badge?.let { TrackFact(if (russian) "Качество звука" else "Audio quality", it) }
-            ui.focusBadge?.takeIf { ui.vocalOff }?.let { TrackFact(if (russian) "Фокус" else "Focus", it) }
+            song.album?.let { TrackFact(tr("Альбом", "Album"), it) }
+            if (progress.durationMs > 0) TrackFact(tr("Длительность", "Duration"), fmtTime(progress.durationMs))
+            media.year?.let { TrackFact(tr("Год", "Year"), it) }
+            ui.badge?.let { TrackFact(tr("Качество звука", "Audio quality"), it) }
+            ui.focusBadge?.takeIf { ui.vocalOff }?.let { TrackFact(tr("Фокус", "Focus"), it) }
             if (onOpenVideo != null) {
                 Spacer(Modifier.height(8.dp))
-                Btn(if (russian) "Смотреть видео" else "Watch video", XIcons.Video, primary = false, onClick = onOpenVideo)
+                Btn(tr("Смотреть видео", "Watch video"), XIcons.Video, primary = false, onClick = onOpenVideo)
             }
             if (song.artistLine.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))
-                Text("Об исполнителе", style = t(16, FontWeight.SemiBold))
+                Text(tr("Об исполнителе", "About the artist"), style = t(16, FontWeight.SemiBold))
                 Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                     artist?.portrait?.let { AsyncImage(it, null, Modifier.size(32.dp).clip(CircleShape), contentScale = ContentScale.Crop) }
                     ArtistLinks(song) { id, name ->
@@ -642,10 +643,10 @@ private fun TranslationMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
-        val label = if (Platform.language() == "ru") "Перевод с Google" else "Translate with Google"
+        val label = tr("Перевод с Google", "Translate with Google")
         Btn(selected?.name ?: label, null, primary = false) { open = true }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.heightIn(max = 360.dp)) {
-            DropdownMenuItem(text = { Text("Оригинал") }, onClick = { open = false; onSelect(null) })
+            DropdownMenuItem(text = { Text(tr("Оригинал", "Original")) }, onClick = { open = false; onSelect(null) })
             for (language in languages) {
                 DropdownMenuItem(text = { Text(language.name) }, onClick = { open = false; onSelect(language) })
             }
@@ -693,16 +694,16 @@ internal suspend fun <T> optionalTrackData(load: suspend () -> T): T? = try {
 private fun statusLine(ui: PlayerUi, song: Song?): String {
     if (song == null) return ""
     return when (val l = ui.load) {
-        is Load.Error -> "Ошибка: " + l.message
-        Load.YouTubeSignInRequired ->
-            if (Platform.language() == "ru") "YouTube требует вход" else "YouTube requires sign-in"
-        is Load.Ad -> "Реклама YouTube · ${l.secondsLeft} с"
-        is Load.Resolving -> "Получаю поток…"
-        is Load.Waiting -> if (ui.wantPlay) "Загрузка…" else song.artistLine
+        is Load.Error -> tr("Ошибка: ", "Error: ") + l.message
+        Load.YouTubeSignInRequired -> tr("YouTube требует вход", "YouTube requires sign-in")
+        is Load.Ad -> tr("Реклама YouTube · ${l.secondsLeft} с", "YouTube ad · ${l.secondsLeft}s")
+        is Load.Resolving -> tr("Получаю поток…", "Getting the stream…")
+        is Load.Waiting -> if (ui.wantPlay) tr("Загрузка…", "Loading…") else song.artistLine
         // Focus mode on while the instrumental stream is still preparing.
         else -> when {
             ui.remoteDevice != null -> song.artistLine
-            ui.vocalOff && ui.vocalDownloadPct != null -> "Скачиваю модель · ${ui.vocalDownloadPct} %"
+            ui.vocalOff && ui.vocalDownloadPct != null ->
+                tr("Скачиваю модель · ${ui.vocalDownloadPct} %", "Downloading the model · ${ui.vocalDownloadPct} %")
             else -> song.artistLine
         }
     }
@@ -713,14 +714,14 @@ private fun statusLine(ui: PlayerUi, song: Song?): String {
 private fun VocalBtn(on: Boolean, size: Dp, iconSize: Dp, onClick: () -> Unit) {
     val x = LocalX.current
     if (!on) {
-        IconBtn(XIcons.Focus, "Режим фокуса", size = size, iconSize = iconSize, onClick = onClick)
+        IconBtn(XIcons.Focus, tr("Режим фокуса", "Focus mode"), size = size, iconSize = iconSize, onClick = onClick)
     } else {
         Box(
             Modifier.size(size).clip(CircleShape).pressable(.88f, onClick = onClick)
                 .background(x.primary.copy(alpha = .14f)),
             contentAlignment = Alignment.Center,
         ) {
-            androidx.compose.material3.Icon(XIcons.FocusOn, "Выключить фокус", Modifier.size(iconSize), tint = x.primary)
+            androidx.compose.material3.Icon(XIcons.FocusOn, tr("Выключить фокус", "Turn off Focus"), Modifier.size(iconSize), tint = x.primary)
         }
     }
 }
@@ -815,9 +816,9 @@ private fun SeekRow(player: Player) {
 fun Rail(active: Page, enabled: Boolean = true, onGo: (Page) -> Unit) {
     val x = LocalX.current
     val items = listOf(
-        Page.HOME to (XIcons.Home to "Главная"), Page.SEARCH to (XIcons.Search to "Поиск"),
-        Page.LIBRARY to (XIcons.Library to "Библиотека"),
-        Page.SETTINGS to (XIcons.Settings to "Настройки"),
+        Page.HOME to (XIcons.Home to tr("Главная", "Home")), Page.SEARCH to (XIcons.Search to tr("Поиск", "Search")),
+        Page.LIBRARY to (XIcons.Library to tr("Библиотека", "Library")),
+        Page.SETTINGS to (XIcons.Settings to tr("Настройки", "Settings")),
     )
     BoxWithConstraints(
         Modifier.fillMaxWidth()

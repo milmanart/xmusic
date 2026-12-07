@@ -46,6 +46,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 import kotlin.concurrent.Volatile
 import kotlin.random.Random
@@ -317,7 +318,9 @@ class ConnectClient(
                 delay(200)
             }
         }
-        if (!_ui.value.ready) return Result.failure(ConnectException("offline", "Нет связи с сервером"))
+        if (!_ui.value.ready) {
+            return Result.failure(ConnectException("offline", tr("Нет связи с сервером", "No connection to the server")))
+        }
         return runCatching {
             val res = rpc(
                 buildJsonObject {
@@ -328,13 +331,24 @@ class ConnectClient(
                 12_000L,
             )
             when (val err = res.str("error")) {
-                "expired" -> throw ConnectException(err, "QR-код устарел — нажмите «Обновить» на ПК")
-                "not_signed_in" -> throw ConnectException(err, "На ПК не выполнен вход в YouTube Music")
+                "expired" -> throw ConnectException(
+                    err,
+                    tr(
+                        "QR-код устарел — нажмите «Обновить» на ПК",
+                        "The QR code has expired — tap \"Refresh\" on the PC",
+                    ),
+                )
+                "not_signed_in" -> throw ConnectException(
+                    err,
+                    tr("На ПК не выполнен вход в YouTube Music", "The PC is not signed in to YouTube Music"),
+                )
                 null -> Unit
                 else -> throw ConnectException(err, err)
             }
-            val nonce = res.str("nonce") ?: throw ConnectException("bad_response", "Пустой ответ от ПК")
-            val ct = res.str("ct") ?: throw ConnectException("bad_response", "Пустой ответ от ПК")
+            val nonce = res.str("nonce")
+                ?: throw ConnectException("bad_response", tr("Пустой ответ от ПК", "Empty response from the PC"))
+            val ct = res.str("ct")
+                ?: throw ConnectException("bad_response", tr("Пустой ответ от ПК", "Empty response from the PC"))
             nonce to ct
         }
     }

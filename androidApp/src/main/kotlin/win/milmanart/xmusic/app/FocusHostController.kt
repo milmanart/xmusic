@@ -32,6 +32,7 @@ import win.milmanart.xmusic.offload.host.FocusHostCore
 import win.milmanart.xmusic.offload.host.HostSeparator
 import win.milmanart.xmusic.offload.host.XcoreHostSourceFactory
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.FocusHostUi
 import win.milmanart.xmusic.xlog
 import kotlin.math.round
@@ -170,8 +171,10 @@ class FocusHostController(
     private fun onHostRelease(host: HostInfo?) {
         if (!_enabled.value) return
         applyDisable(byUser = false)
-        val name = host?.name?.takeIf { it.isNotBlank() } ?: "другое устройство"
-        playerProvider()?.showToast("Хост Фокуса теперь «$name», здесь он выключен")
+        val name = host?.name?.takeIf { it.isNotBlank() } ?: tr("другое устройство", "another device")
+        playerProvider()?.showToast(
+            tr("Хост Фокуса теперь «$name», здесь он выключен", "The Focus host is now \"$name\"; it is off here"),
+        )
         xlog("focusHost: role moved to another device")
     }
 

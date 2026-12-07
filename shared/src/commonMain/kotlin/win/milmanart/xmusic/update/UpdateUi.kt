@@ -14,6 +14,8 @@ data class UpdateUi(
     val error: String? = null,
     val checking: Boolean = false,
     val checkMessage: String? = null,
+    /** English "what's new"; empty = the release has none, so an English UI shows no notes (never the Russian ones). */
+    val notesEn: String = "",
 )
 
 enum class State { IDLE, AVAILABLE, PERMISSION, DOWNLOADING, INSTALLING, CONFIRMATION, ERROR }

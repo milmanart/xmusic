@@ -13,6 +13,8 @@ data class UpdateManifest(
     val size: Long,
     val sha256: String,
     val notes: String = "",
+    /** English "what's new" (optional): an English UI never shows the Russian [notes]. */
+    @SerialName("notes_en") val notesEn: String = "",
     val minSdk: Int = 0,
 )
 
@@ -37,10 +39,12 @@ fun parseVerified(raw: ByteArray, sigText: String, publicKeyHex: String): Update
     val m = runCatching { ManifestJson.decodeFromString(UpdateManifest.serializer(), raw.decodeToString()) }
         .getOrNull() ?: return null
     val notes = m.notes.trim()
+    val notesEn = m.notesEn.trim()
     val ok = FileName.matches(m.file) && !m.file.contains("..") &&
         m.size in 1..MAX_APK_SIZE && Sha256.matches(m.sha256) &&
-        m.version.isNotEmpty() && m.version.length <= MAX_VERSION && notes.length <= MAX_NOTES
-    return if (ok) m.copy(notes = notes) else null
+        m.version.isNotEmpty() && m.version.length <= MAX_VERSION && notes.length <= MAX_NOTES &&
+        notesEn.length <= MAX_NOTES
+    return if (ok) m.copy(notes = notes, notesEn = notesEn) else null
 }
 
 /** Rule 2: newer than what is installed, and it must run on this device. */

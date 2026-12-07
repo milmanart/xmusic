@@ -27,6 +27,7 @@ import win.milmanart.xmusic.audio.ClusterInfo
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.Device
 import win.milmanart.xmusic.connect.HostInfo
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 import kotlin.math.abs
 import kotlin.math.min
@@ -140,18 +141,17 @@ class OffloadClient(
     fun focusBadge(): String? {
         if (!enabled) return null
         if (link?.state?.value == LinkState.OPEN && current?.track?.hostInstSelected() == true) {
-            val ru = Platform.language() == "ru"
             return when {
-                hostPlatform == "windows" -> if (ru) "Трансляция с ПК" else "Streaming from PC"
-                else -> if (ru) "Трансляция с телефона" else "Streaming from phone"
+                hostPlatform == "windows" -> tr("Трансляция с ПК", "Streaming from PC")
+                else -> tr("Трансляция с телефона", "Streaming from phone")
             }
         }
         return when (val ls = localFocus?.state?.value) {
-            is LocalFocusState.Downloading -> "НПУ · ${ls.pct}%"
-            LocalFocusState.Loading -> "НПУ…"
+            is LocalFocusState.Downloading -> tr("НПУ · ${ls.pct}%", "NPU · ${ls.pct}%")
+            LocalFocusState.Loading -> tr("НПУ…", "NPU…")
             is LocalFocusState.Active -> ls.backend
-            is LocalFocusState.Unavailable -> "Фокус недоступен"
-            else -> "Поиск хоста…"
+            is LocalFocusState.Unavailable -> tr("Фокус недоступен", "Focus unavailable")
+            else -> tr("Поиск хоста…", "Looking for a host…")
         }
     }
 
@@ -848,7 +848,7 @@ class OffloadClient(
                 setStatus(OffloadStatus.UNAVAILABLE)
                 if (!toastShown) {
                     toastShown = true
-                    toast?.invoke("Режим фокуса сейчас недоступен")
+                    toast?.invoke(tr("Режим фокуса сейчас недоступен", "Focus mode is unavailable right now"))
                     xlog("offload: unavailable ($reason; local=${lfs.reason})")
                 }
             } else {
@@ -859,7 +859,7 @@ class OffloadClient(
         setStatus(OffloadStatus.UNAVAILABLE)
         if (!toastShown) {
             toastShown = true
-            toast?.invoke("Режим фокуса сейчас недоступен")
+            toast?.invoke(tr("Режим фокуса сейчас недоступен", "Focus mode is unavailable right now"))
             xlog("offload: unavailable ($reason)")
         }
     }
