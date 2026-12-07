@@ -98,7 +98,7 @@ class LocalFocusEngine(
     private var candidatePreparation: Job? = null
     private var candidateRejected = false
     private var candidateRecoveryAttempted = false
-    private var activeModelFile: File? = null
+    @Volatile private var activeModelFile: File? = null
     private val candidateContext by lazy { File(context.cacheDir, candidateContextName()) }
     private var inputName: String = "input"
     @Volatile private var backendName: String = ""
@@ -320,13 +320,21 @@ class LocalFocusEngine(
         }
     }
 
-    private suspend fun runLoop() {
-        val rawModel = ensureModel()
-        if (!active && !hostEnabled) return
-        val staticModel = ensureStaticModel(rawModel)
+    /** The FP32 model for the CPU/NNAPI paths, downloaded only when one of them is really needed. */
+    private suspend fun cpuModel(): File {
+        activeModelFile?.takeIf { it.isFile }?.let { return it }
+        val staticModel = ensureStaticModel(ensureModel())
         activeModelFile = staticModel
+        return staticModel
+    }
+
+    private suspend fun runLoop() {
+        // A phone whose NPU context is already compiled runs the quantized model from the APK: the 59 MB FP32
+        // download (and its static copy) is skipped and only fetched if the NPU path ever fails.
+        val npuCached = hasPortableQnn && candidateContext.isFile && !candidateRejected
+        if (!npuCached) cpuModel()
         if (!active && !hostEnabled) return
-        ensureSession(staticModel)
+        ensureSession { cpuModel() }
         if (!active && !hostEnabled) return
         publishLocalActive()
 
@@ -708,7 +716,7 @@ class LocalFocusEngine(
         }
     }
 
-    private suspend fun ensureSession(modelFile: File) = withContext(Dispatchers.IO) {
+    private suspend fun ensureSession(modelFile: suspend () -> File) = withContext(Dispatchers.IO) {
         if (session != null) return@withContext
         if (active) _state.value = LocalFocusState.Loading
         diagnostic("initializing ONNX Runtime")
@@ -720,11 +728,11 @@ class LocalFocusEngine(
             backendTier = 4
             if (candidateContext.isFile) maybeUsePreparedQnn()
             if (session == null) {
-                createCpuSession(ortEnv, modelFile)
+                createCpuSession(ortEnv, modelFile())
                 if (!candidateRejected) prepareQnnContext(ortEnv)
             }
         } else {
-            openTierSession(ortEnv, modelFile)
+            openTierSession(ortEnv, modelFile())
         }
     }
 
@@ -767,9 +775,12 @@ class LocalFocusEngine(
     }
 
     private fun ensureQnnSkelDir(): File? = runCatching {
-        val names = context.assets.list("qnn")?.filter { it.endsWith(".so") }.orEmpty()
-        if (names.isEmpty()) return null
+        val all = context.assets.list("qnn")?.filter { it.endsWith(".so") }.orEmpty()
+        if (all.isEmpty()) return null
         val dir = File(context.filesDir, "qnn").apply { mkdirs() }
+        // Once the NPU has worked, only its own DSP generation is extracted (see trimAfterNpuReady).
+        val arch = runCatching { File(dir, ARCH_MARKER).takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
+        val names = all.filter { arch == null || it == "libQnnHtpV${arch}Skel.so" }.ifEmpty { all }
         val pkgVer = runCatching {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
             if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode.toString()
@@ -801,11 +812,8 @@ class LocalFocusEngine(
         if (wasPortableQnn) candidateRejected = true
         closeSession()
         backendTier = if (wasPortableQnn) 4 else (backendTier + 1).coerceAtMost(4)
-        val modelDir = File(context.filesDir, "models")
-        val modelFile = activeModelFile
-            ?: File(modelDir, STATIC_MODEL_FILE).takeIf { it.isFile }
-            ?: File(modelDir, MODEL_FILE)
-        openTierSession(ortEnv, modelFile)
+        // The FP32 model may have been dropped once the NPU worked: fetch it again for the fallback.
+        openTierSession(ortEnv, cpuModel())
     }
 
     private fun rebuildFailedQnnContext(ortEnv: OrtEnvironment) {
@@ -972,6 +980,43 @@ class LocalFocusEngine(
         candidateProfileBlocks = 0
         diagnostic("QNN U16/U8 ready from device context")
         publishLocalActive()
+        scope.launch(Dispatchers.IO) { trimAfterNpuReady() }
+    }
+
+    /**
+     * The NPU runs from its compiled context: everything only the other paths need can go. The Hexagon stub that
+     * libQnnHtp loaded into this process names the DSP generation, so only that skel is kept (the others are
+     * ~110 MB); the FP32 model, its static copy and the extracted quantized source are dropped (~130 MB) and come
+     * back on demand if the NPU path ever fails.
+     */
+    private fun trimAfterNpuReady() {
+        runCatching {
+            val stubs = File("/proc/self/maps").readLines()
+                .mapNotNull { STUB_RE.find(it)?.groupValues?.get(1) }
+                .distinct()
+            val arch = stubs.singleOrNull()
+            if (arch == null) {
+                diagnostic("QNN skel trim skipped (stubs: ${stubs.joinToString().ifEmpty { "none" }})")
+            } else {
+                val dir = File(context.filesDir, "qnn")
+                File(dir, ARCH_MARKER).writeText(arch)
+                val keep = "libQnnHtpV${arch}Skel.so"
+                var freed = 0L
+                dir.listFiles()?.filter { it.name.startsWith("libQnnHtpV") && it.name.endsWith("Skel.so") && it.name != keep }
+                    ?.forEach { freed += it.length(); it.delete() }
+                diagnostic("QNN skel V$arch kept, ${freed / 1_048_576} MB of other skels removed")
+            }
+        }.onFailure { diagnostic("QNN skel trim failed (${it.message})") }
+        runCatching {
+            val models = File(context.filesDir, "models")
+            var freed = 0L
+            for (name in listOf(MODEL_FILE, STATIC_MODEL_FILE, "inst_hq_4_qnn_u16u8.qa.onnx")) {
+                val f = File(models, name)
+                if (f.isFile) { freed += f.length(); f.delete() }
+            }
+            activeModelFile = null
+            if (freed > 0) diagnostic("NPU in use: ${freed / 1_048_576} MB of CPU-path models removed")
+        }.onFailure { diagnostic("model trim failed (${it.message})") }
     }
 
     private suspend fun openTierSession(ortEnv: OrtEnvironment, modelFile: File) {
@@ -1248,7 +1293,7 @@ class LocalFocusEngine(
                 if (skels.isNotEmpty()) {
                     for (f in File(context.filesDir, "qnn").listFiles().orEmpty()) {
                         val n = f.name
-                        if (n == ".ver") continue
+                        if (n == ".ver" || n == ARCH_MARKER) continue
                         if (isTemp(n)) { if (old(f)) drop(f) } else if (n !in skels) drop(f)
                     }
                 }
@@ -1258,6 +1303,8 @@ class LocalFocusEngine(
 
         private const val MODEL_FILE = "UVR-MDX-NET-Inst_HQ_4.onnx"
         private const val STATIC_MODEL_FILE = "UVR-MDX-NET-Inst_HQ_4.static.onnx"
+        private const val ARCH_MARKER = ".arch"
+        private val STUB_RE = Regex("""libQnnHtpV(\d+)Stub\.so""")
         private const val QNN_CANDIDATE_ASSET = "qnn-models/inst_hq_4_u16u8.onnx"
         private const val HTP_PERFORMANCE_MODE = "sustained_high_performance"
         private const val ACCELERATOR_INIT_MS = 20_000L
