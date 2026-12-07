@@ -446,6 +446,91 @@ static void test_evicted_bytes_refetch() {
     sh->retirer.collect(~0ull, true);
 }
 
+// Focus host (B1): a headless track — no engine, no audio callback — fed with the same WebM in shuffled chunks
+// decodes bit-exact the same PCM as an engine track for a mid-file range, stops at the first sample whose bytes
+// are missing, and frees decoded pages on evict.
+static void test_host_track() {
+    auto file = tone_webm();
+    const int64_t L = static_cast<int64_t>(file.size());
+    const int64_t A = 48000 * 6 + 123, N = 48000 / 2;  // 0.5 s inside the second cluster (it starts at 5 s)
+
+    // Reference: an engine track (same Shared/Track code the player uses), fed in one piece.
+    auto sh = std::make_shared<xc::Shared>();
+    xc::Track ref(1, sh, L, 0);
+    CHECK(ref.feed(0, file.data(), file.size()) == XC_OK);
+    ref.role.store(xc::kRoleCurrent);
+    for (int i = 0; i < 200 && ref.decode_some(A, A + N + 960, 64); ++i) {
+    }
+    CHECK(ref.orig.ready_run(A, N) == N);
+    std::vector<int16_t> ref_pcm(N * 2);
+    CHECK(ref.orig.read_if_ready(A, N, ref_pcm.data()));
+
+    // The host track: the C API, chunks arriving back to front (any offset, any order).
+    xc_track* ht = xc_host_track_create(L, 0);
+    CHECK(ht != nullptr);
+    if (!ht) return;
+    CHECK(xc_track_id(ht) > 0);
+    const int64_t kChunk = 16 * 1024;
+    std::vector<std::pair<int64_t, int64_t>> chunks;
+    for (int64_t off = 0; off < L; off += kChunk) chunks.emplace_back(off, std::min(L, off + kChunk));
+    for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
+        CHECK(xc_track_feed(ht, it->first, file.data() + it->first,
+                            static_cast<size_t>(it->second - it->first)) == XC_OK);
+    }
+    xc_track_info hi;
+    CHECK(xc_track_info_get(ht, &hi) == XC_OK);
+    CHECK(hi.header_ready == 1 && hi.channels == 2 && hi.clusters == 2);
+
+    int64_t m = xc_host_track_decode(ht, A, A + 3 * 48000 + 960);  // wide enough to span several 1 s PCM pages
+    CHECK(m == A + 3 * 48000 + 960);  // the whole range is decoded: first missing == to
+    std::vector<int16_t> host_pcm(N * 2);
+    CHECK(xc_track_orig_read(ht, A, host_pcm.data(), N) == static_cast<size_t>(N));
+    CHECK(host_pcm == ref_pcm);  // bit-exact versus the engine track
+
+    // Missing second cluster: the decode stops at the first sample that cluster carries.
+    int64_t c2_off = 0, c2_start = 0, c2_end = 0;
+    CHECK(xc_track_cluster_at(ht, 48000 * 5, &c2_off, &c2_start, &c2_end) == XC_OK);
+    CHECK(c2_off > 0 && c2_start == 48000 * 5 - 312);
+    xc_track* hole = xc_host_track_create(L, 0);
+    CHECK(hole != nullptr);
+    if (hole) {
+        CHECK(xc_track_feed(hole, 0, file.data(), static_cast<size_t>(c2_off)) == XC_OK);
+        const int64_t from = 48000 * 4, to = 48000 * 6;
+        const int64_t miss = xc_host_track_decode(hole, from, to);
+        std::printf("  host track without cluster 2: stops at %lld (expected %lld)\n",
+                    static_cast<long long>(miss), static_cast<long long>(c2_start));
+        CHECK(miss == c2_start);
+        CHECK(miss > from && miss < to);
+        std::vector<int16_t> before(static_cast<size_t>((miss - from) * 2));
+        CHECK(xc_track_orig_read(hole, from, before.data(), static_cast<size_t>(miss - from))
+              == static_cast<size_t>(miss - from));  // everything before the hole is there
+        int16_t one[2] = {0, 0};
+        CHECK(xc_track_orig_read(hole, miss, one, 1) == 0);  // the hole itself is not decoded
+        xc_track_info hi2;
+        CHECK(xc_track_info_get(hole, &hi2) == XC_OK && hi2.duration_samples > 0);
+        xc_track_release(hole);
+    }
+
+    // Evict frees everything outside the kept window at once (no audio callback holds those pages).
+    CHECK(xc_track_info_get(ht, &hi) == XC_OK);
+    const int64_t before = hi.pcm_bytes;
+    CHECK(before > 0);
+    std::vector<int16_t> probe(960 * 2);
+    CHECK(xc_track_orig_read(ht, A + 48000, probe.data(), 960) == 960);  // decoded, one page past the window
+    xc_host_track_evict(ht, A, A + N);
+    CHECK(xc_track_info_get(ht, &hi) == XC_OK);
+    std::printf("  host track decoded PCM: %lld -> %lld bytes after evict\n",
+                static_cast<long long>(before), static_cast<long long>(hi.pcm_bytes));
+    CHECK(hi.pcm_bytes > 0 && hi.pcm_bytes < before);
+    CHECK(hi.pcm_bytes <= 2 * 48000 * 2 * 2);  // at most the two 1 s pages around the window
+    CHECK(xc_track_orig_read(ht, A + 48000, probe.data(), 960) == 0);  // that page was freed
+    CHECK(xc_track_orig_read(ht, A, probe.data(), 960) == 960);        // the kept window survived
+    xc_track_release(ht);
+    CHECK(xc_host_track_decode(nullptr, 0, 1) == XC_ERR_ARG);
+    xc_host_track_evict(nullptr, 0, 1);  // no crash
+    sh->retirer.collect(~0ull, true);
+}
+
 int main() {
     test_intervals();
     test_bytestore();
@@ -454,6 +539,7 @@ int main() {
     test_track_seek();
     test_mid_cluster_lag();
     test_evicted_bytes_refetch();
+    test_host_track();
     test_mixer_rules();
     test_host_handoff();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);

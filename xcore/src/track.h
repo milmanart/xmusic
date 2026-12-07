@@ -70,6 +70,13 @@ public:
     // Decodes up to max_packets toward having [from, to) ready. Returns true if it did any work.
     bool decode_some(int64_t from, int64_t to, int max_packets);
     void evict(int64_t cursor);
+
+    // ---- Focus host: no engine and no audio callback ----
+    // Decodes toward [from, to) on the calling thread; returns the first sample in [from, to) still missing
+    // (clipped to the track end once known; `to` when the range is complete or starts at/after the end).
+    int64_t host_decode(int64_t from, int64_t to, int max_packets);
+    // Frees decoded PCM outside [keep_from, keep_to); with no audio callback the pages are freed at once.
+    void evict_range(int64_t keep_from, int64_t keep_to);
     // Test hook: marks a byte range as missing, as eviction of a long stream does.
     void forget_bytes_for_test(int64_t a, int64_t b);
 

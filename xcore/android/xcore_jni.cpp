@@ -135,6 +135,20 @@ JNIEXPORT jint JNICALL FN(trackOrigRead)(JNIEnv* env, jobject, jlong t, jlong fi
     return static_cast<jint>(n);
 }
 
+// Focus host: a headless track (no engine). The track handle is used with trackFeed/trackInfo/trackOrigRead/
+// trackRelease as well; only creation, synchronous decoding and eviction are host-specific.
+JNIEXPORT jlong JNICALL FN(hostTrackCreate)(JNIEnv*, jobject, jlong contentLength, jlong indexEnd) {
+    return reinterpret_cast<jlong>(xc_host_track_create(contentLength, indexEnd));
+}
+
+JNIEXPORT jlong JNICALL FN(hostTrackDecode)(JNIEnv*, jobject, jlong t, jlong from, jlong to) {
+    return xc_host_track_decode(T(t), from, to);
+}
+
+JNIEXPORT void JNICALL FN(hostTrackEvict)(JNIEnv*, jobject, jlong t, jlong keepFrom, jlong keepTo) {
+    xc_host_track_evict(T(t), keepFrom, keepTo);
+}
+
 JNIEXPORT jboolean JNICALL FN(mdxForward)(JNIEnv* env, jobject, jshortArray pcm48, jint n48, jfloatArray specOut) {
     constexpr jint kSpecFloats = 4 * 2560 * 256;
     if (!pcm48 || !specOut || n48 <= 0 || n48 * 2 > env->GetArrayLength(pcm48)

@@ -145,6 +145,17 @@ size_t xc_track_orig_read(xc_track* t, int64_t first_sample, int16_t* dst, size_
 int xc_mdx_forward(const int16_t* pcm48, size_t n48, float* spec_out);
 int xc_mdx_inverse(const float* spec_in, float compensate, int16_t* pcm48_out, size_t n48_out);
 
+/* ---- Focus host (headless track: no engine, no audio device) ---- */
+
+/* A track that belongs to no engine (Focus host): bytes in, decoded PCM out, no audio device. */
+xc_track* xc_host_track_create(int64_t content_length, int64_t index_end);
+/* Decodes toward [from, to) on the calling thread (blocking, bounded work). Returns the first sample in [from, to)
+ * that is still not decoded (== to when the range is complete; clipped to the track end once known), or a negative
+ * XC_ERR_* code. Stops early when bytes are missing. */
+int64_t xc_host_track_decode(xc_track* t, int64_t from, int64_t to);
+/* Frees decoded PCM outside [keep_from, keep_to) immediately (no audio callback can hold it). */
+void xc_host_track_evict(xc_track* t, int64_t keep_from, int64_t keep_to);
+
 const char* xc_version(void);
 
 #ifdef __cplusplus

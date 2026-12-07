@@ -1,6 +1,7 @@
 // C ABI wrappers around xc::Engine / xc::Track.
 #include "xcore.h"
 
+#include <atomic>
 #include <memory>
 #include <new>
 
@@ -16,6 +17,11 @@ struct xc_track {
     std::shared_ptr<xc::Track> t;
     xc_engine* owner;
 };
+
+namespace {
+// Host tracks belong to no engine, so their ids come from a process-wide counter that never repeats.
+std::atomic<int64_t> g_host_track_ids{0};
+}  // namespace
 
 extern "C" {
 
@@ -129,6 +135,28 @@ int xc_mdx_forward(const int16_t* pcm48, size_t n48, float* spec_out) {
 
 int xc_mdx_inverse(const float* spec_in, float compensate, int16_t* pcm48_out, size_t n48_out) {
     return xc::mdx::inverse(spec_in, compensate, pcm48_out, n48_out) ? XC_OK : XC_ERR_ARG;
+}
+
+xc_track* xc_host_track_create(int64_t content_length, int64_t index_end) {
+    if (content_length <= 0) return nullptr;
+    auto* h = new (std::nothrow) xc_track;
+    if (!h) return nullptr;
+    // Its own Shared: callback_idle stays true and wake() is a no-op (no engine, no decoder worker).
+    auto sh = std::make_shared<xc::Shared>();
+    h->t = std::make_shared<xc::Track>(g_host_track_ids.fetch_add(1) + 1, sh, content_length, index_end);
+    h->owner = nullptr;
+    return h;
+}
+
+int64_t xc_host_track_decode(xc_track* t, int64_t from, int64_t to) {
+    if (!t) return XC_ERR_ARG;
+    if (from < 0) from = 0;
+    if (to < from) return XC_ERR_ARG;
+    return t->t->host_decode(from, to, 64);
+}
+
+void xc_host_track_evict(xc_track* t, int64_t keep_from, int64_t keep_to) {
+    if (t) t->t->evict_range(keep_from, keep_to);
 }
 
 const char* xc_version(void) { return "xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)"; }

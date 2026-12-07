@@ -36,6 +36,9 @@ internal object XCoreNative {
     external fun trackInstReadyUntil(t: Long, from: Long, host: Boolean): Long
     external fun trackHostInstSelected(t: Long): Boolean
     external fun trackOrigRead(t: Long, first: Long, dst: ShortArray, frames: Int): Int
+    external fun hostTrackCreate(contentLength: Long, indexEnd: Long): Long
+    external fun hostTrackDecode(t: Long, from: Long, to: Long): Long
+    external fun hostTrackEvict(t: Long, keepFrom: Long, keepTo: Long)
     external fun mdxForward(pcm48: ShortArray, n48: Int, specOut: FloatArray): Boolean
     external fun mdxInverse(specIn: FloatArray, compensate: Float, pcm48Out: ShortArray, n48Out: Int): Boolean
 }

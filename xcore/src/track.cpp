@@ -276,6 +276,32 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets) {
 
 void Track::forget_bytes_for_test(int64_t a, int64_t b) { bytes_.forget(a, b); }
 
+int64_t Track::host_decode(int64_t from, int64_t to, int max_packets) {
+    if (from < 0) from = 0;
+    if (to <= from) return to;
+    if (!ready.load(std::memory_order_acquire)) return from;
+    if (max_packets <= 0) max_packets = 64;
+    int64_t end = end_samples.load(std::memory_order_acquire);
+    if (from >= end) return to;
+    // decode_some stops by itself when the needed bytes are missing (it never writes silence over a hole).
+    while (decode_some(from, to, max_packets)) {
+    }
+    end = end_samples.load(std::memory_order_acquire);  // may have become exact while decoding
+    if (from >= end) return to;
+    return orig.first_missing(from, std::min(to, end));
+}
+
+void Track::evict_range(int64_t keep_from, int64_t keep_to) {
+    if (!ready.load(std::memory_order_acquire)) return;
+    if (keep_to < keep_from) std::swap(keep_from, keep_to);
+    const uint64_t gen = sh_->gen.load(std::memory_order_acquire);
+    orig.evict_outside(keep_from, keep_to, &sh_->retirer, gen);
+    inst.evict_outside(keep_from, keep_to, &sh_->retirer, gen);
+    host_inst.evict_outside(keep_from, keep_to, &sh_->retirer, gen);
+    // A host track has no audio callback that could still hold a page pointer: free them right away.
+    sh_->retirer.collect(gen, true);
+}
+
 void Track::evict(int64_t cursor) {
     if (!ready.load(std::memory_order_acquire)) return;
     const uint64_t gen = sh_->gen.load(std::memory_order_acquire);
