@@ -63,4 +63,27 @@ class OffloadClientTest {
         assertTrue(s1 != s3)
         assertEquals("", OffloadClient.hostSignature(listOf(dev("pc", online = false)), "me"))
     }
+
+    @Test
+    fun unreachableHostIsNeverTried() {
+        // A phone on mobile data and a PC with host candidates only: ICE cannot succeed, so no attempt at all.
+        assertNull(OffloadClient.pickBestHost(listOf(dev("pc", sameLan = false, p2p = false)), selfId = "me"))
+        // Same network, or the PC allows the internet path: reachable.
+        assertEquals("pc", OffloadClient.pickBestHost(listOf(dev("pc", sameLan = true, p2p = false)), "me")?.deviceId)
+        assertEquals("pc", OffloadClient.pickBestHost(listOf(dev("pc", sameLan = false, p2p = true)), "me")?.deviceId)
+        // An unreachable host never wins over a reachable one, whatever its load.
+        val picked = OffloadClient.pickBestHost(
+            listOf(dev("far", sameLan = false, p2p = false, load = 0.0), dev("wan", sameLan = false, p2p = true, load = 0.9)),
+            "me",
+        )
+        assertEquals("wan", picked?.deviceId)
+    }
+
+    @Test
+    fun failedAttemptsBackOff20sThen1minThen5min() {
+        assertEquals(20_000L, OffloadClient.backoffMs(0))
+        assertEquals(60_000L, OffloadClient.backoffMs(1))
+        assertEquals(300_000L, OffloadClient.backoffMs(2))
+        assertEquals(300_000L, OffloadClient.backoffMs(9))
+    }
 }

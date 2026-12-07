@@ -1,6 +1,15 @@
 package win.milmanart.xmusic.app
 
 import android.app.Application
+import win.milmanart.xmusic.xlog
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.Json
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import io.ktor.client.statement.bodyAsText
+import io.ktor.client.request.get
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -31,8 +40,34 @@ class SharedPrefs(c: Context) : Prefs {
 class XMusicApp : Application() {
     val prefs: Prefs by lazy { SharedPrefs(this) }
     val ytSecrets: KeystoreSecretStore by lazy { KeystoreSecretStore(this, "yt_cookie") }
+    val jsSolver: WebViewJsSolver by lazy { WebViewJsSolver(this) }
     val yt: InnerTube by lazy {
-        InnerTube(Platform.httpClient(), prefs, WebViewJsSolver(this)).also { it.setCookie(ytSecrets.get()) }
+        InnerTube(Platform.httpClient(), prefs, jsSolver).also { it.setCookie(ytSecrets.get()) }
+    }
+
+    /**
+     * Debug/qa builds only (`--es solver_probe <base64 json>`): solves real sig/n challenges with the same WebView
+     * solver the Premium path uses and logs timing and whether the answer equals the desktop's. No values are logged.
+     */
+    fun debugSolverProbe(b64: String) {
+        CoroutineScope(Dispatchers.Default).launch {
+            runCatching {
+                val cfg = Json.parseToJsonElement(String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))).jsonObject
+                fun str(k: String) = cfg.getValue(k).jsonPrimitive.content
+                val url = str("player_url")
+                val t0 = Platform.monoMs()
+                val code = Platform.httpClient().get(url).bodyAsText()
+                xlog("solver_probe: player js ${code.length / 1024} KB downloaded in ${Platform.monoMs() - t0} ms")
+                for (round in 1..3) {
+                    val t1 = Platform.monoMs()
+                    val r = runCatching { jsSolver.solve(url, { code }, listOf(str("n")), listOf(str("sig"))) }
+                    val ms = Platform.monoMs() - t1
+                    val (nMap, sigMap) = r.getOrNull() ?: (emptyMap<String, String>() to emptyMap())
+                    xlog("solver_probe: round $round ${ms} ms ok=${r.isSuccess} n_match=${nMap[str("n")] == str("expected_n")} " +
+                        "sig_match=${sigMap[str("sig")] == str("expected_sig")} err=${r.exceptionOrNull()?.let { it::class.simpleName + ": " + it.message?.take(100) }}")
+                }
+            }.onFailure { xlog("solver_probe: bad input (${it::class.simpleName})") }
+        }
     }
 
     /** Saves or clears YouTube Music session cookies and updates InnerTube auth in RAM. */
@@ -53,7 +88,12 @@ class XMusicApp : Application() {
     /** Vocal removal offloaded to the desktop host (M3), falling back to on-device NPU/CPU (M4). */
     val offload: OffloadClient by lazy { OffloadClient({ connect }, localFocus) }
     val player: Player by lazy {
-        Player(yt, Platform.httpClient(), createAudioEngine()).also { it.attachOffload(offload) }
+        Player(yt, Platform.httpClient(), createAudioEngine()).also { p ->
+            p.attachOffload(offload)
+            // Focus survives a restart, process death and an in-app update (it never switches itself off).
+            p.onVocalModeChanged = { on -> prefs.put(PREF_FOCUS, if (on) "1" else null) }
+            if (prefs.get(PREF_FOCUS) == "1") p.restoreVocalMode(true)
+        }
     }
     val version: String by lazy { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }
 
@@ -138,6 +178,7 @@ class XMusicApp : Application() {
 
     companion object {
         const val PREF_URL = "connect.url"
+        const val PREF_FOCUS = "focus.on"
         const val PREF_NAME = "connect.name"
         const val DEFAULT_URL = "wss://xmusic.milmanart.win/v1/ws"
     }

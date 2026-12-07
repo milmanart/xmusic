@@ -2,6 +2,7 @@ package win.milmanart.xmusic.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -32,8 +33,8 @@ import win.milmanart.xmusic.xlog
 class WebViewJsSolver(private val context: Context) : JsChallengeSolver {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val mutex = Mutex()
-    private var webView: WebView? = null
-    private var loaded = false
+    @Volatile private var webView: WebView? = null
+    @Volatile private var loaded = false
 
     override suspend fun solve(
         playerKey: String,
@@ -78,7 +79,14 @@ class WebViewJsSolver(private val context: Context) : JsChallengeSolver {
 
     private suspend fun ensureReady(): WebView {
         val existing = webView
-        if (existing != null && loaded) return existing
+        if (existing != null && loaded) {
+            // The page can lose its globals (a navigation slipped through, or the renderer died): every later solve
+            // would then fail and playback would silently drop to the signed-out clients (Opus ~130 instead of 774).
+            val alive = withContext(Dispatchers.Main) { evalJsOnMain(existing, "typeof globalThis.__xmusicSolve") }
+            if (alive == "\"function\"") return existing
+            xlog("yt_solver: runtime lost, reloading")
+            discard()
+        }
         return withContext(Dispatchers.Main) {
             val cur = webView
             if (cur != null && loaded) return@withContext cur
@@ -98,8 +106,22 @@ class WebViewJsSolver(private val context: Context) : JsChallengeSolver {
                         else WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
 
+                    // The player code assigns `location` while it is preprocessed; in a browser that navigates
+                    // away from this page and drops the solver. Nothing here may ever leave the blank page.
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
+
                     override fun onPageFinished(view: WebView, url: String?) {
                         pageDone.complete(Unit)
+                    }
+
+                    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                        xlog("yt_solver: renderer gone (crash=${detail.didCrash()})")
+                        if (webView === view) {
+                            webView = null
+                            loaded = false
+                        }
+                        view.destroy()
+                        return true
                     }
                 }
                 loadDataWithBaseURL(BASE_URL, "<!doctype html><html></html>", "text/html", "utf-8", null)
@@ -154,6 +176,13 @@ class WebViewJsSolver(private val context: Context) : JsChallengeSolver {
         val unwrapped = runCatching { json.decodeFromString<String>(raw) }.getOrDefault(raw)
         return (runCatching { json.parseToJsonElement(unwrapped) as? JsonObject }.getOrNull())
             ?: error("unexpected JS solver reply: ${unwrapped.take(200)}")
+    }
+
+    private suspend fun discard() = withContext(Dispatchers.Main) {
+        val wv = webView
+        webView = null
+        loaded = false
+        wv?.destroy()
     }
 
     private suspend fun evalJsOnMain(wv: WebView, script: String): String {

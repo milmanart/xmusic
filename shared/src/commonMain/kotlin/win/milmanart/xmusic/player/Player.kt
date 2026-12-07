@@ -268,6 +268,14 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         scope.launch { setVocalMode(!vocalOff) }
     }
 
+    /** Set by the app: the Focus mode changed (it is persisted so a restart or an update never drops it). */
+    var onVocalModeChanged: ((Boolean) -> Unit)? = null
+
+    /** Restores the persisted Focus mode at start (no publish: Connect gets it with the next state). */
+    fun restoreVocalMode(on: Boolean) {
+        if (on) scope.launch { setVocalMode(true, publish = false) }
+    }
+
     private fun setVocalMode(on: Boolean, publish: Boolean = true) {
         if (on == vocalOff) {
             if (on) offload?.setEnabled(true)
@@ -279,6 +287,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         offload?.setEnabled(on)
         _ui.update { it.copy(vocalOff = on, vocalReady = on && engine.status().vocalMix >= 1000, focusBadge = null) }
         xlog("vocal off: ${if (on) "on" else "off"}")
+        onVocalModeChanged?.invoke(on)
         if (publish) publishState()
     }
 
@@ -828,7 +837,9 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 true
             }
             "set_vocal_off" -> {
-                setVocalMode(args.optBool("on") ?: false)
+                // Without an explicit "on" the command is refused: Focus is never switched off by a default.
+                val on = args.optBool("on") ?: return@withContext false
+                setVocalMode(on)
                 true
             }
             else -> false

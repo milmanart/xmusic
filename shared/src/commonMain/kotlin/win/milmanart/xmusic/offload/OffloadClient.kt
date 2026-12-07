@@ -95,6 +95,8 @@ class OffloadClient(
     private var hostId = ""
     private var sid = ""
     private var retryAt = 0L
+    /** Failed link attempts in a row: the next try waits 20 s, 1 min, then 5 min (reset by a network or host change). */
+    private var linkFailures = 0
     private var toastShown = false
     private var ackLogged = false
     private var lastConnectReady = false
@@ -197,6 +199,7 @@ class OffloadClient(
     fun onNetworkChanged() {
         scope.launch {
             retryAt = 0L
+            linkFailures = 0
             toastShown = false
             if (link != null) {
                 connect()?.let { dropLink(it) }
@@ -239,6 +242,7 @@ class OffloadClient(
             val sig = hostSignature(ui.devices, ui.deviceId)
             if ((!lastConnectReady && ui.ready) || (ui.ready && sig.isNotEmpty() && sig != lastHostSig)) {
                 retryAt = 0L
+                linkFailures = 0
             }
             lastConnectReady = ui.ready
             lastHostSig = sig
@@ -671,6 +675,7 @@ class OffloadClient(
             failLink(c, if (opened == null) "connect timeout" else "connect failed")
             return
         }
+        linkFailures = 0
         ackLogged = false
         toastShown = false
         lastJobAt = Platform.monoMs()
@@ -728,7 +733,10 @@ class OffloadClient(
     private fun failLink(c: ConnectClient, reason: String) {
         if (link == null) return
         dropLink(c)
-        unavailable(reason)
+        val delay = backoffMs(linkFailures)
+        linkFailures++
+        xlog("offload: next host attempt in ${delay / 1000} s ($reason)")
+        unavailable(reason, retryDelayMs = delay)
     }
 
     private fun dropLink(c: ConnectClient) {
@@ -877,8 +885,17 @@ class OffloadClient(
             .asSequence()
             .filter { it.online && it.deviceId.isNotBlank() && it.deviceId != selfId }
             .filter { (it.caps["gpu_host"] as? JsonPrimitive)?.booleanOrNull == true && (it.caps["host_available"] as? JsonPrimitive)?.booleanOrNull == true }
+            // Reachable at all: the same network, or the host allows connections over the internet (STUN). Without
+            // either ICE cannot succeed (a phone on mobile data, a PC with host candidates only), so no attempt is made
+            // and Focus stays on the phone's own NPU (owner's report 06.12.2026: an attempt every 20 s, all failing).
+            .filter { it.sameLanHint || (it.caps["p2p_allowed"] as? JsonPrimitive)?.booleanOrNull == true }
             .sortedWith(compareByDescending<Device> { it.sameLanHint }.thenBy { (it.caps["host_load"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull() ?: 0.0 })
             .firstOrNull()
+
+        /** Wait before the next host attempt after [failures] failed ones in a row: 20 s, 1 min, then 5 min. */
+        internal fun backoffMs(failures: Int): Long = BACKOFF_MS[failures.coerceIn(0, BACKOFF_MS.lastIndex)]
+
+        private val BACKOFF_MS = longArrayOf(20_000L, 60_000L, 300_000L)
 
         internal fun hostSignature(devices: List<Device>, selfId: String?): String = devices
             .asSequence()

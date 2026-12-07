@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
         // Debug builds only, until the Connect settings card exists: `--es connect_pair <code>` links this device.
         // The code is never logged; only the outcome is.
         if (isDebuggable()) {
+            intent?.getStringExtra("solver_probe")?.takeIf { it.isNotBlank() }?.let { app.debugSolverProbe(it) }
             intent?.getStringExtra("connect_pair")?.takeIf { it.isNotBlank() }?.let { code ->
                 lifecycleScope.launch {
                     val r = app.connect.pair(code)
