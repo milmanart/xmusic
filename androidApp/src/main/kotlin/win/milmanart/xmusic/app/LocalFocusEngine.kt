@@ -98,8 +98,23 @@ class LocalFocusEngine(
     private var candidatePreparation: Job? = null
     private var candidateRejected = false
     private var candidateRecoveryAttempted = false
+    // A transient NPU failure (slow start while the phone is busy, e.g. right after taking playback over from the PC)
+    // must not pin the process to the CPU: the cached context is tried again after 1, 2 and 3 minutes.
+    private var npuRetryAt = 0L
+    private var npuRetries = 0
+    private var npuBroken = false
     @Volatile private var activeModelFile: File? = null
-    private val candidateContext by lazy { File(context.cacheDir, candidateContextName()) }
+    private val candidateContext by lazy {
+        // In files/, not cache/: Android clears the cache under storage pressure, and a lost context means minutes
+        // of CPU while it recompiles (and, once the NPU trimmed it, the 59 MB FP32 download first).
+        val file = File(context.filesDir, "models/${candidateContextName()}")
+        val legacy = File(context.cacheDir, candidateContextName())
+        if (!file.isFile && legacy.isFile) {
+            file.parentFile?.mkdirs()
+            if (!legacy.renameTo(file)) legacy.delete()
+        }
+        file
+    }
     private var inputName: String = "input"
     @Volatile private var backendName: String = ""
     private val diagnostics = FocusDiagnostics(REALTIME_DEMOTE_MS)
@@ -442,7 +457,7 @@ class LocalFocusEngine(
             }
             if (ok) {
                 lastChunkMs = Platform.monoMs() - tChunk0
-                if (backendTier < 4) {
+                if (backendTier < 4 && backendName != QNN_PORTABLE_BACKEND) {
                     if (!warmupDone) {
                         warmupDone = true
                         slowChunks = 0
@@ -809,7 +824,7 @@ class LocalFocusEngine(
 
     private suspend fun demoteBackend(ortEnv: OrtEnvironment) {
         val wasPortableQnn = backendName == QNN_PORTABLE_BACKEND
-        if (wasPortableQnn) candidateRejected = true
+        if (wasPortableQnn) rejectCandidate()
         closeSession()
         backendTier = if (wasPortableQnn) 4 else (backendTier + 1).coerceAtMost(4)
         // The FP32 model may have been dropped once the NPU worked: fetch it again for the fallback.
@@ -937,7 +952,21 @@ class LocalFocusEngine(
         }
     }
 
+    /** Leaves the NPU for now; [maybeUsePreparedQnn] tries the cached context again later unless it is broken. */
+    private fun rejectCandidate(broken: Boolean = false) {
+        candidateRejected = true
+        if (broken) npuBroken = true
+        npuRetryAt = Platform.monoMs() + NPU_RETRY_MS * (npuRetries + 1)
+    }
+
     private suspend fun maybeUsePreparedQnn() {
+        if (candidateRejected && !npuBroken && npuRetries < NPU_MAX_RETRIES && Platform.monoMs() >= npuRetryAt &&
+            candidateContext.isFile && candidatePreparation?.isActive != true
+        ) {
+            npuRetries += 1
+            candidateRejected = false
+            diagnostic("retrying the NPU (attempt $npuRetries of $NPU_MAX_RETRIES)")
+        }
         if (!hasPortableQnn || qnnDevice(OrtHardwareDeviceType.NPU) == null || backendTier != 4 || candidateRejected ||
             qnnDevice(OrtHardwareDeviceType.NPU) == null || candidatePreparation?.isActive == true
         ) return
@@ -961,15 +990,14 @@ class LocalFocusEngine(
         } catch (e: Exception) {
             diagnostic("QNN U16/U8 cache unavailable (${e.message})")
             if (e is AcceleratorStartDeferred) {
-                candidateRejected = true
+                rejectCandidate()
             } else {
                 candidateContext.delete()
-                candidateRejected = candidatePreparation != null
-                if (!candidateRejected) prepareQnnContext(ortEnv)
+                if (candidatePreparation != null) rejectCandidate() else prepareQnnContext(ortEnv)
             }
             return
         } catch (e: LinkageError) {
-            candidateRejected = true
+            rejectCandidate(broken = true)
             diagnostic("QNN U16/U8 cache unavailable (${e.message})")
             return
         }
@@ -1267,18 +1295,24 @@ class LocalFocusEngine(
                 val len = f.length()
                 if (f.isFile && f.delete()) freed += len
             }
+            val current = candidateContextName()
             runCatching {
-                val current = candidateContextName()
                 for (f in context.cacheDir.listFiles().orEmpty()) {
                     val n = f.name
                     when {
-                        n.startsWith(QNN_CACHE_FAMILY) && n != current && (!isTemp(n) || old(f)) -> drop(f)
+                        // The context lives in files/models now: the current one moves there (no recompile).
+                        n == current -> {
+                            val moved = File(context.filesDir, "models/$n")
+                            moved.parentFile?.mkdirs()
+                            if (moved.isFile || !f.renameTo(moved)) drop(f)
+                        }
+                        n.startsWith(QNN_CACHE_FAMILY) && (!isTemp(n) || old(f)) -> drop(f)
                         n.startsWith(PROFILE_PREFIX) && old(f) -> drop(f)
                     }
                 }
             }
             runCatching {
-                val keep = setOf(MODEL_FILE, STATIC_MODEL_FILE, CTX_CACHE_FILE, "inst_hq_4_qnn_u16u8.qa.onnx")
+                val keep = setOf(MODEL_FILE, STATIC_MODEL_FILE, CTX_CACHE_FILE, "inst_hq_4_qnn_u16u8.qa.onnx", current)
                 for (f in File(context.filesDir, "models").listFiles().orEmpty()) {
                     val n = f.name
                     when {
@@ -1312,6 +1346,8 @@ class LocalFocusEngine(
         private const val QNN_CONTEXT_CACHE_PREFIX = "inst_hq_4_qnn_u16u8_qairt252_v1_"
         private const val QNN_PORTABLE_BACKEND = "QNN HTP U16/U8"
         private const val QNN_COMPILE_MS = 120_000L
+        private const val NPU_RETRY_MS = 60_000L
+        private const val NPU_MAX_RETRIES = 3
         private const val MODEL_SIZE = 59_074_342L
         private const val MODEL_SHA256 =
             "3c4b5b9b05090fdf238f38ba5046813982d50e2a652e9cb3324ea79720c3c9c8"

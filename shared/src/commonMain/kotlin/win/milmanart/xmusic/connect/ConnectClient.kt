@@ -205,15 +205,13 @@ class ConnectClient(
         scope.launch {
             if (!started.value) return@launch
             wake.trySend(Unit)
+            // The default network changed: the old socket is bound to the previous one (e.g. cellular, which Android
+            // keeps up for a while after Wi-Fi returns), so a probe over it still succeeds and the broker keeps seeing
+            // the cellular address: no same-LAN host until the socket died (pong timeout, ~45 s). Reconnect now.
             val s = session.value ?: return@launch
-            if (!_ui.value.ready) return@launch
-            try {
-                rpc(buildJsonObject { put("t", "time"); put("c0", Platform.nowMs()) }, timeoutMs = 3_000)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (session.value === s) s.cancel(CancellationException("network probe failed"))
-            }
+            log("network changed, reconnecting")
+            runCatching { s.close(CloseReason(CloseReason.Codes.NORMAL, "network changed")) }
+            if (session.value === s) s.cancel(CancellationException("network changed"))
         }
     }
 
