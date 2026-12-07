@@ -6,6 +6,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import win.milmanart.xmusic.innertube.Song
 
 /** Device info sent in `auth.*` and `hello` (docs/ARCHITECTURE.md §6.1). */
@@ -87,6 +89,18 @@ internal fun Json.decodeQueueSong(input: JsonElement): Song? {
     return runCatching { decodeFromJsonElement(Song.serializer(), normalized) }.getOrNull()
 }
 
+/**
+ * The account's one Focus host as the broker announces it in `welcome` and every `devices` push (§7): null when no
+ * device holds the role.
+ */
+@Serializable
+data class HostInfo(
+    @SerialName("device_id") val deviceId: String = "",
+    val name: String = "",
+    val platform: String = "",
+    val online: Boolean = false,
+)
+
 /** What the Connect settings card and the devices sheet show. One value, updated by [ConnectClient]. */
 data class ConnectUi(
     val linked: Boolean = false,
@@ -97,6 +111,8 @@ data class ConnectUi(
     val profileName: String? = null,
     val profileEmail: String? = null,
     val devices: List<Device> = emptyList(),
+    /** The account's one Focus host (`welcome` / `devices`), null when nobody holds the role. */
+    val host: HostInfo? = null,
     val activeDeviceId: String? = null,
     val remoteActive: Boolean = false,
     val remoteDeviceName: String? = null,
@@ -104,3 +120,92 @@ data class ConnectUi(
     val pairCode: String? = null,
     val pairExpiresTs: Long? = null,
 )
+
+/** Caps of a device that neither plays nor offers a Focus host; the platform replaces them through [ConnectClient.capsProvider]. */
+internal val DEFAULT_DEVICE_CAPS: JsonObject = buildJsonObject {
+    put("playback", true)
+    put("gpu_host", false)
+    put("host_available", false)
+    put("host_load", 0.0)
+    put("npu", false)
+}
+
+/** The broker's `host` object (or null when absent): one Focus host per account (§7). */
+internal fun Json.decodeHostInfo(input: JsonElement?): HostInfo? {
+    val obj = input as? JsonObject ?: return null
+    return runCatching { decodeFromJsonElement(HostInfo.serializer(), obj) }.getOrNull()
+}
+
+/**
+ * Which signalling listeners receive one message: `rtc.answer` is the client's, `rtc.offer` the host's;
+ * `rtc.ice`/`rtc.close` and an error carrying a sid go to both (each side ignores sids it does not own).
+ */
+internal enum class RtcTarget { CLIENT, HOST }
+
+internal fun rtcTargets(t: String, hasSid: Boolean): Set<RtcTarget> = when (t) {
+    "rtc.answer" -> setOf(RtcTarget.CLIENT)
+    "rtc.offer" -> setOf(RtcTarget.HOST)
+    "rtc.ice", "rtc.close" -> setOf(RtcTarget.CLIENT, RtcTarget.HOST)
+    "error" -> if (hasSid) setOf(RtcTarget.CLIENT, RtcTarget.HOST) else emptySet()
+    else -> emptySet()
+}
+
+/** One `host.release` push: tells the app, returns the new [ConnectUi.host] value. */
+internal fun dispatchHostRelease(
+    msg: JsonObject,
+    json: Json,
+    onRelease: ((HostInfo?) -> Unit)?,
+): HostInfo? {
+    val host = json.decodeHostInfo(msg["host"])
+    onRelease?.invoke(host)
+    return host
+}
+
+/** `device.update` with the caps from [ConnectClient.capsProvider]; `host_takeover` only when asked. */
+internal fun capsUpdateMessage(caps: JsonObject, hostTakeover: Boolean): JsonObject = buildJsonObject {
+    put("t", "device.update")
+    put("caps", caps)
+    if (hostTakeover) put("host_takeover", true)
+}
+
+/** `hello` of every session; [hostTakeover] is true when the user asked for the role while offline. */
+internal fun helloMessage(
+    proto: Int,
+    device: JsonElement,
+    caps: JsonObject,
+    hostTakeover: Boolean,
+): JsonObject = buildJsonObject {
+    put("t", "hello")
+    put("proto", proto)
+    put("device", device)
+    put("caps", caps)
+    if (hostTakeover) put("host_takeover", true)
+}
+
+/**
+ * Remembers a `host_takeover` requested while offline until the next successful `welcome`: the `hello` that follows
+ * carries it, and the broker's `welcome` clears it so a later reconnect is not a takeover.
+ */
+internal class TakeoverPending {
+    @Volatile private var pending = false
+
+    fun request() {
+        pending = true
+    }
+
+    /** Value to put into the next `hello`. */
+    val inHello: Boolean get() = pending
+
+    fun welcomeApplied() {
+        pending = false
+    }
+}
+
+/** Offline a takeover request waits for the next `hello`; online the caller may send `device.update` at once. */
+internal fun capsUpdateAllowed(ready: Boolean, hostTakeover: Boolean, pending: TakeoverPending): Boolean {
+    if (!ready) {
+        if (hostTakeover) pending.request()
+        return false
+    }
+    return true
+}

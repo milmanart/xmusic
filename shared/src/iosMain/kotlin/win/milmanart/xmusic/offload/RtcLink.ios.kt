@@ -23,4 +23,23 @@ private class UnsupportedRtcLink : RtcLink {
     override fun close() = Unit
 }
 
-actual fun createRtcLink(stunUrls: List<String>): RtcLink = UnsupportedRtcLink()
+/** iOS is never the account's Focus host (phase M5). */
+private class UnsupportedRtcAnswerer : RtcAnswerer {
+    private val _state = MutableStateFlow(LinkState.FAILED)
+    override val state: StateFlow<LinkState> = _state.asStateFlow()
+    override val localIce: Flow<IceCand?> = emptyFlow()
+    override val xaIn: Flow<ByteArray> = emptyFlow()
+    override val xcIn: Flow<String> = emptyFlow()
+
+    override suspend fun accept(offerSdp: String): String =
+        throw UnsupportedOperationException("Focus host arrives on iOS in phase M5")
+    override fun addRemoteIce(candidate: String, sdpMid: String?, sdpMLineIndex: Int) = Unit
+    override fun sendXa(bytes: ByteArray): Boolean = false
+    override fun sendXc(text: String): Boolean = false
+    override val xaBuffered: Long get() = 0L
+    override fun close() = Unit
+}
+
+actual fun createRtcLink(): RtcLink = UnsupportedRtcLink()
+
+actual fun createRtcAnswerer(): RtcAnswerer = UnsupportedRtcAnswerer()

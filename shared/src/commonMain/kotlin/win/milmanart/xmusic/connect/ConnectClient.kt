@@ -34,6 +34,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -100,6 +101,13 @@ class ConnectClient(
     var onTake: (suspend (RemoteState, RemoteQueue, play: Boolean) -> Unit)? = null
     /** WebRTC signalling (phase M4); ignored while null. */
     var onRtc: ((JsonObject) -> Unit)? = null
+    /** The answering (host) side of WebRTC signalling: `rtc.offer`, `rtc.ice`, `rtc.close`; ignored while null. */
+    var onRtcHost: ((JsonObject) -> Unit)? = null
+    /** The account's Focus host role moved to another device (`host.release`). */
+    var onHostRelease: ((HostInfo?) -> Unit)? = null
+    /** Caps of this device, owned by the app; defaults to a plain client. */
+    @Volatile
+    var capsProvider: () -> JsonObject = { DEFAULT_DEVICE_CAPS }
 
     private val lock = Mutex()
     private val rpcLock = Mutex()
@@ -128,11 +136,18 @@ class ConnectClient(
     private var profileName: String? = null
     private var profileEmail: String? = null
     private var devices: List<Device> = emptyList()
+    private var host: HostInfo? = null
     private var connected = false
     private var ready = false
     private var error: String? = null
     private var pairCode: String? = null
     private var pairExpiresTs: Long? = null
+
+    /** A `host_takeover` asked for while offline rides on the next `hello` (spec B3). */
+    private val takeoverPending = TakeoverPending()
+    private var capsTakeoverPending = false
+    private var lastCapsUpdateAt = 0L
+    private var capsUpdateJob: Job? = null
 
     private class PendingAuth(val msg: JsonObject, val result: CompletableDeferred<Result<Unit>>)
 
@@ -368,6 +383,38 @@ class ConnectClient(
         send(JsonObject(buildJsonObject { put("t", t); put("to", to); put("sid", sid) } + extra))
     }
 
+    /**
+     * Sends `device.update` with [capsProvider]'s caps (and `host_takeover` when asked). Offline it only remembers the
+     * takeover so the next `hello` carries it. Rapid calls are coalesced: one message at most every 300 ms.
+     */
+    fun updateCaps(hostTakeover: Boolean = false) {
+        if (!capsUpdateAllowed(_ui.value.ready, hostTakeover, takeoverPending)) return
+        val wait = CAPS_MIN_INTERVAL_MS - (Platform.monoMs() - lastCapsUpdateAt)
+        if (wait <= 0L) {
+            scope.launch { sendCapsUpdate(hostTakeover) }
+            return
+        }
+        capsTakeoverPending = capsTakeoverPending || hostTakeover
+        if (capsUpdateJob?.isActive == true) return
+        capsUpdateJob = scope.launch {
+            delay(wait)
+            val takeover = capsTakeoverPending
+            capsTakeoverPending = false
+            sendCapsUpdate(takeover)
+        }
+    }
+
+    private suspend fun sendCapsUpdate(hostTakeover: Boolean) {
+        if (!_ui.value.ready) return
+        lastCapsUpdateAt = Platform.monoMs()
+        runCatching { rpc(capsUpdateMessage(capsProvider(), hostTakeover)) }
+            .onFailure {
+                if (it is ConnectException && it.code != "offline" && it.code != "disconnected") {
+                    log("device.update failed (${it.code})")
+                }
+            }
+    }
+
     /** `state.put` with the current revision; retries once when the broker answers `stale_rev` (§6.4). */
     fun publish(patch: JsonObject, queue: RemoteQueue? = null) {
         if (!_ui.value.ready) return
@@ -507,15 +554,16 @@ class ConnectClient(
                 storeCreds(ok.str("account_id"), ok.str("device_id"), newToken)
 
                 val welcome = rpc(
-                    buildJsonObject {
-                        put("t", "hello")
-                        put("proto", PROTO)
-                        put("device", json.encodeToJsonElement(DeviceInfo.serializer(), device()))
-                        put("caps", caps())
-                    },
+                    helloMessage(
+                        PROTO,
+                        json.encodeToJsonElement(DeviceInfo.serializer(), device()),
+                        capsProvider(),
+                        takeoverPending.inHello,
+                    ),
                     AUTH_TIMEOUT_MS,
                 )
                 applyWelcome(welcome)
+                takeoverPending.welcomeApplied()
                 syncClock()
                 established.value = true
                 auth?.result?.complete(Result.success(Unit))
@@ -557,7 +605,7 @@ class ConnectClient(
 
     private suspend fun dispatch(msg: JsonObject) {
         when (val t = msg.str("t")) {
-            "devices" -> applyDevices(msg["devices"] as? JsonArray)
+            "devices" -> applyDevices(msg["devices"] as? JsonArray, msg["host"])
             "state" -> (msg["state"] as? JsonObject)?.let { applyStateObject(it) }
             "queue" -> (msg["queue"] as? JsonObject)?.let { applyQueueObject(it) }
             "cmd" -> handlers.launch { execCmd(msg) }
@@ -566,7 +614,16 @@ class ConnectClient(
                 applyTake(msg)
                 handlers.launch { execTake(msg) }
             }
-            else -> if (t != null && t.startsWith("rtc.")) runCatching { onRtc?.invoke(msg) }
+            "host.release" -> {
+                val released = dispatchHostRelease(msg, json, onHostRelease)
+                mutate { host = released }
+            }
+            else -> if (t != null) {
+                val hasSid = (msg["sid"] as? JsonPrimitive)?.contentOrNull?.isNotEmpty() == true
+                val targets = rtcTargets(t, hasSid)
+                if (RtcTarget.CLIENT in targets) runCatching { onRtc?.invoke(msg) }
+                if (RtcTarget.HOST in targets) runCatching { onRtcHost?.invoke(msg) }
+            }
         }
     }
 
@@ -621,6 +678,7 @@ class ConnectClient(
         val st = (msg["state"] as? JsonObject)?.let { parseState(it) }
         val q = (msg["queue"] as? JsonObject)?.let { parseQueue(it) }
         val devs = (msg["devices"] as? JsonArray)?.let { parseDevices(it) }
+        val hostInfo = json.decodeHostInfo(msg["host"])
         val prof = msg["profile"] as? JsonObject
         mutate {
             accountId = msg.str("account_id") ?: accountId
@@ -628,6 +686,7 @@ class ConnectClient(
             if (st != null) _state.value = st
             if (q != null) _queue.value = q
             if (devs != null) devices = devs
+            host = hostInfo
             if (prof != null) {
                 profileName = prof.str("name") ?: profileName
                 profileEmail = prof.str("email") ?: profileEmail
@@ -639,10 +698,14 @@ class ConnectClient(
         }
     }
 
-    private suspend fun applyDevices(arr: JsonArray?) {
+    private suspend fun applyDevices(arr: JsonArray?, hostElement: JsonElement?) {
         if (arr == null) return
         val list = parseDevices(arr)
-        mutate { devices = list }
+        val hostInfo = json.decodeHostInfo(hostElement)
+        mutate {
+            devices = list
+            host = hostInfo
+        }
     }
 
     private suspend fun applyStateObject(obj: JsonObject) = mutate { _state.value = parseState(obj) }
@@ -830,11 +893,13 @@ class ConnectClient(
             profileName = null
             profileEmail = null
             devices = emptyList()
+            host = null
             pairCode = null
             pairExpiresTs = null
             _state.value = RemoteState()
             _queue.value = RemoteQueue()
         }
+        takeoverPending.welcomeApplied()
         runCatching { session.value?.close(CloseReason(CloseReason.Codes.NORMAL, "signed out")) }
     }
 
@@ -863,6 +928,7 @@ class ConnectClient(
             profileName = profileName,
             profileEmail = profileEmail,
             devices = devices,
+            host = host,
             activeDeviceId = active,
             remoteActive = remote,
             remoteDeviceName = if (remote) devices.firstOrNull { it.deviceId == active }?.name else null,
@@ -875,15 +941,6 @@ class ConnectClient(
     private suspend fun setError(t: Throwable) = setError(t.message ?: t::class.simpleName ?: "error")
 
     private suspend fun setError(message: String) = mutate { error = message.take(200) }
-
-    private fun caps(): JsonObject = buildJsonObject {
-        put("playback", true)
-        put("gpu_host", false)
-        put("host_available", false)
-        put("host_load", 0.0)
-        put("npu", false)
-        put("p2p_allowed", false)
-    }
 
     private fun parseDevices(arr: JsonArray): List<Device> = arr.mapNotNull { el ->
         (el as? JsonObject)?.let { runCatching { json.decodeFromJsonElement(Device.serializer(), it) }.getOrNull() }
@@ -939,5 +996,6 @@ class ConnectClient(
         const val KEY_PROFILE_NAME = "connect.profile.name"
         const val KEY_PROFILE_EMAIL = "connect.profile.email"
         const val KEY_MANUAL_UNLINK = "connect.manual.unlink"
+        const val CAPS_MIN_INTERVAL_MS = 300L
     }
 }

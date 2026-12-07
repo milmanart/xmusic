@@ -26,12 +26,78 @@ import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.ClusterInfo
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.Device
+import win.milmanart.xmusic.connect.HostInfo
 import win.milmanart.xmusic.xlog
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.random.Random
 
 enum class OffloadStatus { IDLE, CONNECTING, ACTIVE, UNAVAILABLE }
+
+/**
+ * Failure backoff of the host attempts: the next try waits 20 s, 1 min, then 5 min; a network or host change resets
+ * it. [clock] is injectable so unit tests can move time without waiting.
+ */
+internal class RetrySchedule(private val clock: () -> Long) {
+    var retryAt = 0L
+        private set
+    var failures = 0
+        private set
+
+    fun canTry(): Boolean = clock() >= retryAt
+
+    /** Schedules the next try [delayMs] from now without counting a failure (e.g. "no host yet"). */
+    fun postpone(delayMs: Long) {
+        retryAt = clock() + delayMs
+    }
+
+    /** One failed attempt: returns the delay before the next one and schedules it. */
+    fun failed(): Long {
+        val delay = OffloadClient.backoffMs(failures)
+        failures++
+        retryAt = clock() + delay
+        return delay
+    }
+
+    fun reset() {
+        retryAt = 0L
+        failures = 0
+    }
+}
+
+/** What one incoming `rtc.*` / `error` message means for the client link (§7.3). */
+internal sealed interface RtcDecision {
+    data class Answer(val sdp: String) : RtcDecision
+    data class RemoteIce(val candidate: String, val sdpMid: String?, val mline: Int) : RtcDecision
+    data class Fail(val reason: String) : RtcDecision
+    data object Ignore : RtcDecision
+}
+
+/**
+ * Routes one signalling message of the offering client: a broker `error` carrying our sid fails the link at once
+ * (no ICE wait), anything else must come from the host with our sid.
+ */
+internal fun clientRtcDecision(msg: JsonObject, hostId: String, sid: String): RtcDecision {
+    val t = (msg["t"] as? JsonPrimitive)?.contentOrNull
+    val s = (msg["sid"] as? JsonPrimitive)?.contentOrNull
+    if (t == "error") {
+        if (s != sid) return RtcDecision.Ignore
+        return RtcDecision.Fail((msg["code"] as? JsonPrimitive)?.contentOrNull ?: "error")
+    }
+    val from = (msg["from"] as? JsonPrimitive)?.contentOrNull
+    if (from == null || from != hostId || s != sid) return RtcDecision.Ignore
+    return when (t) {
+        "rtc.answer" ->
+            (msg["sdp"] as? JsonPrimitive)?.contentOrNull?.let { RtcDecision.Answer(it) } ?: RtcDecision.Ignore
+        "rtc.ice" -> RtcDecision.RemoteIce(
+            (msg["candidate"] as? JsonPrimitive)?.contentOrNull ?: "",
+            (msg["sdp_mid"] as? JsonPrimitive)?.contentOrNull,
+            (msg["sdp_mline_index"] as? JsonPrimitive)?.intOrNull ?: 0,
+        )
+        "rtc.close" -> RtcDecision.Fail("closed by host")
+        else -> RtcDecision.Ignore
+    }
+}
 
 /** What the player is doing right now; [OffloadClient] reads it a few times a second. */
 class OffloadNow(
@@ -73,7 +139,13 @@ class OffloadClient(
     /** Short badge showing which Focus compute source is active (`Транс с компа`, `НПУ`, `CPU`, etc.). */
     fun focusBadge(): String? {
         if (!enabled) return null
-        if (link?.state?.value == LinkState.OPEN && current?.track?.hostInstSelected() == true) return if (Platform.language() == "ru") "Трансляция с ПК" else "Streaming from PC"
+        if (link?.state?.value == LinkState.OPEN && current?.track?.hostInstSelected() == true) {
+            val ru = Platform.language() == "ru"
+            return when {
+                hostPlatform == "windows" -> if (ru) "Трансляция с ПК" else "Streaming from PC"
+                else -> if (ru) "Трансляция с телефона" else "Streaming from phone"
+            }
+        }
         return when (val ls = localFocus?.state?.value) {
             is LocalFocusState.Downloading -> "НПУ · ${ls.pct}%"
             LocalFocusState.Loading -> "НПУ…"
@@ -93,10 +165,9 @@ class OffloadClient(
     private var link: RtcLink? = null
     private var linkWatchers: Job? = null
     private var hostId = ""
+    private var hostPlatform = ""
     private var sid = ""
-    private var retryAt = 0L
-    /** Failed link attempts in a row: the next try waits 20 s, 1 min, then 5 min (reset by a network or host change). */
-    private var linkFailures = 0
+    private val retry = RetrySchedule { Platform.monoMs() }
     private var toastShown = false
     private var ackLogged = false
     private var lastConnectReady = false
@@ -145,7 +216,7 @@ class OffloadClient(
         npuFallbackTrack = null
         toastShown = false
         if (on) {
-            retryAt = 0L
+            retry.reset()
             setStatus(OffloadStatus.CONNECTING)
             xlog("offload: on")
         } else {
@@ -198,8 +269,7 @@ class OffloadClient(
     /** Clears cooldown backoff immediately after Wi-Fi/network changes so PC GPU host reconnects right away. */
     fun onNetworkChanged() {
         scope.launch {
-            retryAt = 0L
-            linkFailures = 0
+            retry.reset()
             toastShown = false
             if (link != null) {
                 connect()?.let { dropLink(it) }
@@ -239,15 +309,14 @@ class OffloadClient(
         val l = link
         if (l == null) {
             val ui = c.ui.value
-            val sig = hostSignature(ui.devices, ui.deviceId)
+            val sig = hostSignature(ui.devices, ui.host, ui.deviceId)
             if ((!lastConnectReady && ui.ready) || (ui.ready && sig.isNotEmpty() && sig != lastHostSig)) {
-                retryAt = 0L
-                linkFailures = 0
+                retry.reset()
             }
             lastConnectReady = ui.ready
             lastHostSig = sig
             localFocus?.setActive(true) { now?.invoke() }
-            if (Platform.monoMs() < retryAt) return
+            if (!retry.canTry()) return
             connectLink(c)
             return
         }
@@ -404,6 +473,7 @@ class OffloadClient(
         job.lastWindowFrom = from
         job.lastWindowAt = Platform.monoMs()
         jobs[track.id] = job
+        val info = track.info()
         sendCtrl(
             buildJsonObject {
                 put("t", "job.open")
@@ -416,6 +486,8 @@ class OffloadClient(
                 put("sr", OFFLOAD_SR)
                 put("channels", 2)
                 put("duration_samples", durationSamples)
+                put("content_length", info.contentLength)
+                put("init_size", track.clusterAt(0)?.offset ?: 0L)
                 put("from", from)
                 put("until", until)
             },
@@ -618,18 +690,16 @@ class OffloadClient(
             unavailable("connect not ready", retryDelayMs = CONNECT_WAIT_RETRY_MS)
             return
         }
-        val host = pickBestHost(ui.devices, ui.deviceId)
+        val host = pickBestHost(ui.devices, ui.host, ui.deviceId)
         if (host == null) {
             unavailable("no host")
             return
         }
-        val p2p = host.capFlag("p2p_allowed")
-        val stunUrls = if (p2p) STUN_SERVERS else emptyList()
-        val timeoutMs = if (p2p) ICE_TIMEOUT_P2P_MS else ICE_TIMEOUT_LAN_MS
         hostId = host.deviceId
+        hostPlatform = host.platform
         sid = "s_" + Random.nextLong().toULong().toString(16)
-        xlog("offload: trying host=${host.name} sameLan=${host.sameLanHint} p2p=$p2p timeout=${timeoutMs}ms")
-        val l = createRtcLink(stunUrls)
+        xlog("offload: trying host=${host.name} sameLan=${host.sameLanHint} timeout=${ICE_TIMEOUT_LAN_MS}ms")
+        val l = createRtcLink()
         link = l
         c.onRtc = { msg -> scope.launch { onRtc(c, msg) } }
         val to = hostId
@@ -653,7 +723,7 @@ class OffloadClient(
             setStatus(OffloadStatus.CONNECTING)
         }
         val opened = try {
-            withTimeoutOrNull(timeoutMs) {
+            withTimeoutOrNull(ICE_TIMEOUT_LAN_MS) {
                 val offer = l.offer()
                 if (link !== l) return@withTimeoutOrNull LinkState.CLOSED
                 c.sendRtc("rtc.offer", to, sessionId, buildJsonObject { put("sdp", offer) })
@@ -675,7 +745,7 @@ class OffloadClient(
             failLink(c, if (opened == null) "connect timeout" else "connect failed")
             return
         }
-        linkFailures = 0
+        retry.reset()
         ackLogged = false
         toastShown = false
         lastJobAt = Platform.monoMs()
@@ -684,30 +754,24 @@ class OffloadClient(
     }
 
     private fun onRtc(c: ConnectClient, msg: JsonObject) {
-        val from = (msg["from"] as? JsonPrimitive)?.contentOrNull
-        val s = (msg["sid"] as? JsonPrimitive)?.contentOrNull
-        if (from == null || from != hostId || s != sid) return
         val l = link ?: return
-        when ((msg["t"] as? JsonPrimitive)?.contentOrNull) {
-            "rtc.answer" -> {
-                val sdp = (msg["sdp"] as? JsonPrimitive)?.contentOrNull ?: return
-                scope.launch {
-                    try {
-                        l.answer(sdp)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        if (link === l) failLink(c, "bad answer")
-                    }
+        when (val decision = clientRtcDecision(msg, hostId, sid)) {
+            is RtcDecision.Ignore -> Unit
+            is RtcDecision.Fail -> failLink(c, decision.reason)
+            is RtcDecision.Answer -> scope.launch {
+                try {
+                    l.answer(decision.sdp)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (link === l) failLink(c, "bad answer")
                 }
             }
-            "rtc.ice" -> {
-                val cand = (msg["candidate"] as? JsonPrimitive)?.contentOrNull ?: ""
-                val mid = (msg["sdp_mid"] as? JsonPrimitive)?.contentOrNull
-                val idx = (msg["sdp_mline_index"] as? JsonPrimitive)?.intOrNull ?: 0
-                l.addRemoteIce(cand, mid, idx)
+            is RtcDecision.RemoteIce -> {
+                // Focus is served inside the home network only: server-reflexive/relay candidates are dropped.
+                if (!IceFilter.isHostCandidate(decision.candidate)) return
+                l.addRemoteIce(decision.candidate, decision.sdpMid, decision.mline)
             }
-            "rtc.close" -> failLink(c, "closed by host")
         }
     }
 
@@ -733,8 +797,7 @@ class OffloadClient(
     private fun failLink(c: ConnectClient, reason: String) {
         if (link == null) return
         dropLink(c)
-        val delay = backoffMs(linkFailures)
-        linkFailures++
+        val delay = retry.failed()
         xlog("offload: next host attempt in ${delay / 1000} s ($reason)")
         unavailable(reason, retryDelayMs = delay)
     }
@@ -776,7 +839,7 @@ class OffloadClient(
     }
 
     private fun unavailable(reason: String, retryDelayMs: Long = RETRY_MS) {
-        retryAt = Platform.monoMs() + retryDelayMs
+        retry.postpone(retryDelayMs)
         val lf = localFocus
         if (lf != null) {
             lf.setActive(true) { now?.invoke() }
@@ -876,39 +939,42 @@ class OffloadClient(
         (caps[name] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull() ?: 0.0
 
     internal companion object {
-        internal val STUN_SERVERS = listOf(
-            "stun:stun.l.google.com:19302",
-            "stun:stun1.l.google.com:19302",
-        )
-
-        internal fun pickBestHost(devices: List<Device>, selfId: String?): Device? = devices
-            .asSequence()
-            .filter { it.online && it.deviceId.isNotBlank() && it.deviceId != selfId }
-            .filter { (it.caps["gpu_host"] as? JsonPrimitive)?.booleanOrNull == true && (it.caps["host_available"] as? JsonPrimitive)?.booleanOrNull == true }
-            // Reachable at all: the same network, or the host allows connections over the internet (STUN). Without
-            // either ICE cannot succeed (a phone on mobile data, a PC with host candidates only), so no attempt is made
-            // and Focus stays on the phone's own NPU (owner's report 06.12.2026: an attempt every 20 s, all failing).
-            .filter { it.sameLanHint || (it.caps["p2p_allowed"] as? JsonPrimitive)?.booleanOrNull == true }
-            .sortedWith(compareByDescending<Device> { it.sameLanHint }.thenBy { (it.caps["host_load"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull() ?: 0.0 })
-            .firstOrNull()
+        /**
+         * The broker's one Focus host, iff it is online, the device is online too, it offers the role
+         * (`gpu_host` + `host_available`), it is inside our network (`same_lan_hint`) and it is not this device.
+         * Nothing else is ever tried: Focus only works inside the home network now.
+         */
+        internal fun pickBestHost(devices: List<Device>, host: HostInfo?, selfId: String?): Device? {
+            if (host == null || !host.online) return null
+            if (host.deviceId.isBlank() || host.deviceId == selfId) return null
+            val d = devices.firstOrNull { it.deviceId == host.deviceId } ?: return null
+            val gpu = (d.caps["gpu_host"] as? JsonPrimitive)?.booleanOrNull == true
+            val available = (d.caps["host_available"] as? JsonPrimitive)?.booleanOrNull == true
+            return d.takeIf { d.online && gpu && available && d.sameLanHint }
+        }
 
         /** Wait before the next host attempt after [failures] failed ones in a row: 20 s, 1 min, then 5 min. */
         internal fun backoffMs(failures: Int): Long = BACKOFF_MS[failures.coerceIn(0, BACKOFF_MS.lastIndex)]
 
         private val BACKOFF_MS = longArrayOf(20_000L, 60_000L, 300_000L)
 
-        internal fun hostSignature(devices: List<Device>, selfId: String?): String = devices
-            .asSequence()
-            .filter { it.online && it.deviceId.isNotBlank() && it.deviceId != selfId }
-            .filter { (it.caps["gpu_host"] as? JsonPrimitive)?.booleanOrNull == true && (it.caps["host_available"] as? JsonPrimitive)?.booleanOrNull == true }
-            .sortedBy { it.deviceId }
-            .joinToString(";") { d ->
-                val p2p = (d.caps["p2p_allowed"] as? JsonPrimitive)?.booleanOrNull == true
-                "${d.deviceId}:${d.sameLanHint}:$p2p"
-            }
-
-        internal fun stunServersFor(host: Device?): List<String> =
-            if (host != null && (host.caps["p2p_allowed"] as? JsonPrimitive)?.booleanOrNull == true) STUN_SERVERS else emptyList()
+        /**
+         * Changes whenever one of [pickBestHost]'s inputs changes, so a host that becomes usable resets the backoff.
+         * `""` means there is no host at all.
+         */
+        internal fun hostSignature(devices: List<Device>, host: HostInfo?, selfId: String?): String {
+            if (host == null) return ""
+            val d = devices.firstOrNull { it.deviceId == host.deviceId }
+            return listOf(
+                host.deviceId,
+                host.online,
+                host.deviceId.isNotBlank() && host.deviceId != selfId,
+                d?.online ?: false,
+                (d?.caps?.get("gpu_host") as? JsonPrimitive)?.booleanOrNull == true,
+                (d?.caps?.get("host_available") as? JsonPrimitive)?.booleanOrNull == true,
+                d?.sameLanHint ?: false,
+            ).joinToString("|")
+        }
 
         const val TICK_MS = 100L
         const val IDLE_TICK_MS = 1_000L
@@ -928,7 +994,6 @@ class OffloadClient(
         const val AHEAD_SAMPLES = 6L * OFFLOAD_SR
         const val MAX_CLUSTER_SAMPLES = 120L * OFFLOAD_SR
         const val ICE_TIMEOUT_LAN_MS = 3_500L
-        const val ICE_TIMEOUT_P2P_MS = 12_000L
         const val RETRY_MS = 8_000L
         const val CONNECT_WAIT_RETRY_MS = 1_000L
         const val MISSING_RETRY_MS = 200L

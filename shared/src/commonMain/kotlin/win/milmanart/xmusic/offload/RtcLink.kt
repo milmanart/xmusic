@@ -44,5 +44,38 @@ interface RtcLink {
     fun close()
 }
 
+/**
+ * The answerer half of the offload connection (spec B3): the account's Focus host answers an offer made by another
+ * device of the same account. Its members are those of the host package's `HostLink` plus the offerer side
+ * ([accept], [addRemoteIce], [localIce]); the Android wiring adapts it to `HostLink` later. Never logged: SDP,
+ * candidates and addresses.
+ */
+interface RtcAnswerer {
+    /** Applies the offer (filtered to `typ host` candidates), creates the answer and returns its SDP. */
+    suspend fun accept(offerSdp: String): String
+
+    /** Applies one remote candidate; an empty candidate or a non-host type is ignored. */
+    fun addRemoteIce(candidate: String, sdpMid: String?, sdpMLineIndex: Int)
+
+    /** Our own candidates, then null once gathering is over. */
+    val localIce: Flow<IceCand?>
+
+    val state: StateFlow<LinkState>
+
+    fun sendXa(bytes: ByteArray): Boolean
+
+    fun sendXc(text: String): Boolean
+
+    val xaBuffered: Long
+
+    val xaIn: Flow<ByteArray>
+    val xcIn: Flow<String>
+
+    fun close()
+}
+
 /** Android: libwebrtc through `webrtc-kmp`; iOS: a stub until phase M5. */
-expect fun createRtcLink(stunUrls: List<String>): RtcLink
+expect fun createRtcLink(): RtcLink
+
+/** Android: libwebrtc through `webrtc-kmp`; iOS: a stub until phase M5. */
+expect fun createRtcAnswerer(): RtcAnswerer

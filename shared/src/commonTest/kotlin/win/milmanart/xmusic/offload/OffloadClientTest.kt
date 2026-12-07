@@ -1,10 +1,14 @@
 package win.milmanart.xmusic.offload
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.connect.Device
+import win.milmanart.xmusic.connect.HostInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -14,8 +18,8 @@ class OffloadClientTest {
         online: Boolean = true,
         gpuHost: Boolean = true,
         hostAvail: Boolean = true,
+        sameLan: Boolean = true,
         p2p: Boolean = false,
-        sameLan: Boolean = false,
         load: Double = 0.0,
     ): Device = Device(
         deviceId = id,
@@ -32,51 +36,122 @@ class OffloadClientTest {
         },
     )
 
+    private fun host(id: String = "pc", online: Boolean = true, platform: String = "windows"): HostInfo =
+        HostInfo(deviceId = id, name = "PC $id", platform = platform, online = online)
+
     @Test
-    fun stunServersAddedOnlyWhenP2pAllowed() {
-        assertEquals(emptyList(), OffloadClient.stunServersFor(null))
-        assertEquals(emptyList(), OffloadClient.stunServersFor(dev("a", p2p = false)))
-        val stun = OffloadClient.stunServersFor(dev("a", p2p = true))
-        assertTrue(stun.any { it.startsWith("stun:") })
+    fun pickBestHostIsTheBrokerHostWhenEverythingMatches() {
+        val picked = OffloadClient.pickBestHost(listOf(dev("pc"), dev("other")), host("pc"), selfId = "me")
+        assertEquals("pc", picked?.deviceId)
     }
 
     @Test
-    fun pickBestHostPrefersSameLanThenLowerLoadAndSkipsOfflineOrSelf() {
-        val self = dev("me", sameLan = true)
-        val offline = dev("off", online = false, sameLan = true)
-        val wanLow = dev("wan", p2p = true, sameLan = false, load = 0.1)
-        val lanLoaded = dev("lan2", sameLan = true, load = 0.5)
-        val lanIdle = dev("lan1", sameLan = true, load = 0.1)
-
-        val picked = OffloadClient.pickBestHost(listOf(self, offline, wanLow, lanLoaded, lanIdle), selfId = "me")
-        assertEquals("lan1", picked?.deviceId)
-        assertNull(OffloadClient.pickBestHost(listOf(self, offline), selfId = "me"))
+    fun pickBestHostNeedsEveryCondition() {
+        assertNull(OffloadClient.pickBestHost(listOf(dev("pc")), host = null, selfId = "me"))
+        assertNull(OffloadClient.pickBestHost(listOf(dev("pc")), host("pc", online = false), selfId = "me"))
+        assertNull(OffloadClient.pickBestHost(listOf(dev("pc", online = false)), host("pc"), selfId = "me"))
+        assertNull(OffloadClient.pickBestHost(listOf(dev("pc", gpuHost = false)), host("pc"), selfId = "me"))
+        assertNull(OffloadClient.pickBestHost(listOf(dev("pc", hostAvail = false)), host("pc"), selfId = "me"))
+        assertNull(OffloadClient.pickBestHost(listOf(dev("pc", sameLan = false)), host("pc"), selfId = "me"))
+        assertNull(OffloadClient.pickBestHost(listOf(dev("me")), host("me"), selfId = "me"))
+        // The broker's host is not in the device list (yet).
+        assertNull(OffloadClient.pickBestHost(listOf(dev("other")), host("pc"), selfId = "me"))
     }
 
     @Test
-    fun hostSignatureChangesWhenLanHintOrP2pFlips() {
-        val s1 = OffloadClient.hostSignature(listOf(dev("pc", sameLan = false, p2p = false)), "me")
-        val s2 = OffloadClient.hostSignature(listOf(dev("pc", sameLan = true, p2p = false)), "me")
-        val s3 = OffloadClient.hostSignature(listOf(dev("pc", sameLan = false, p2p = true)), "me")
-        assertTrue(s1.isNotEmpty())
-        assertTrue(s1 != s2)
-        assertTrue(s1 != s3)
-        assertEquals("", OffloadClient.hostSignature(listOf(dev("pc", online = false)), "me"))
-    }
-
-    @Test
-    fun unreachableHostIsNeverTried() {
-        // A phone on mobile data and a PC with host candidates only: ICE cannot succeed, so no attempt at all.
-        assertNull(OffloadClient.pickBestHost(listOf(dev("pc", sameLan = false, p2p = false)), selfId = "me"))
-        // Same network, or the PC allows the internet path: reachable.
-        assertEquals("pc", OffloadClient.pickBestHost(listOf(dev("pc", sameLan = true, p2p = false)), "me")?.deviceId)
-        assertEquals("pc", OffloadClient.pickBestHost(listOf(dev("pc", sameLan = false, p2p = true)), "me")?.deviceId)
-        // An unreachable host never wins over a reachable one, whatever its load.
-        val picked = OffloadClient.pickBestHost(
-            listOf(dev("far", sameLan = false, p2p = false, load = 0.0), dev("wan", sameLan = false, p2p = true, load = 0.9)),
-            "me",
+    fun pickBestHostNeverPicksANonHostDevice() {
+        // A perfect host that the broker does not designate must not be tried.
+        val devices = listOf(dev("pc"), dev("beast", sameLan = true, load = 0.0))
+        assertEquals("pc", OffloadClient.pickBestHost(devices, host("pc"), selfId = "me")?.deviceId)
+        // `p2p_allowed` is never read: it neither qualifies a device nor disqualifies the broker's host.
+        assertNull(OffloadClient.pickBestHost(listOf(dev("far", sameLan = false, p2p = true)), host("far"), selfId = "me"))
+        assertEquals(
+            "pc",
+            OffloadClient.pickBestHost(listOf(dev("pc", p2p = false)), host("pc"), selfId = "me")?.deviceId,
         )
-        assertEquals("wan", picked?.deviceId)
+    }
+
+    @Test
+    fun hostSignatureChangesWithEveryInput() {
+        val base = OffloadClient.hostSignature(listOf(dev("pc")), host("pc"), selfId = "me")
+        assertTrue(base.isNotEmpty())
+
+        assertTrue(base != OffloadClient.hostSignature(listOf(dev("pc")), host("pc", online = false), "me"))
+        assertTrue(base != OffloadClient.hostSignature(listOf(dev("pc", online = false)), host("pc"), "me"))
+        assertTrue(base != OffloadClient.hostSignature(listOf(dev("pc", gpuHost = false)), host("pc"), "me"))
+        assertTrue(base != OffloadClient.hostSignature(listOf(dev("pc", hostAvail = false)), host("pc"), "me"))
+        assertTrue(base != OffloadClient.hostSignature(listOf(dev("pc", sameLan = false)), host("pc"), "me"))
+        assertTrue(base != OffloadClient.hostSignature(listOf(dev("me")), host("me"), "me"))
+        assertTrue(base != OffloadClient.hostSignature(listOf(dev("pc")), host("pc2"), "me"))
+        assertEquals("", OffloadClient.hostSignature(listOf(dev("pc")), host = null, selfId = "me"))
+        // An unrelated device appearing does not invalidate the host signature.
+        assertEquals(
+            base,
+            OffloadClient.hostSignature(listOf(dev("pc"), dev("other", gpuHost = false)), host("pc"), "me"),
+        )
+    }
+
+    @Test
+    fun brokerErrorWithOurSidFailsTheLinkAtOnceAndSchedulesTheBackoff() {
+        var now = 1_000L
+        val retry = RetrySchedule { now }
+        assertTrue(retry.canTry())
+
+        val error = json("""{"t":"error","sid":"s_1","code":"not_same_lan"}""")
+        assertEquals(RtcDecision.Fail("not_same_lan"), clientRtcDecision(error, hostId = "pc", sid = "s_1"))
+
+        // The decision is synchronous: no ICE wait; the next attempt is scheduled 20 s out.
+        assertEquals(20_000L, retry.failed())
+        assertFalse(retry.canTry())
+        now += 19_999L
+        assertFalse(retry.canTry())
+        now += 1L
+        assertTrue(retry.canTry())
+
+        assertEquals(60_000L, retry.failed())
+        now += 60_000L
+        assertTrue(retry.canTry())
+        assertEquals(300_000L, retry.failed())
+        now += 300_000L
+        assertTrue(retry.canTry())
+        assertEquals(300_000L, retry.failed())
+
+        // A network (or host) change resets it.
+        retry.reset()
+        assertTrue(retry.canTry())
+        assertEquals(20_000L, retry.failed())
+    }
+
+    @Test
+    fun signallingOfOtherSessionsIsIgnored() {
+        assertTrue(
+            clientRtcDecision(json("""{"t":"error","sid":"s_2","code":"not_host"}"""), "pc", "s_1") is RtcDecision.Ignore,
+        )
+        assertTrue(
+            clientRtcDecision(json("""{"t":"error","code":"not_host"}"""), "pc", "s_1") is RtcDecision.Ignore,
+        )
+        assertTrue(
+            clientRtcDecision(json("""{"t":"rtc.answer","from":"pc","sid":"s_2","sdp":"v=0"}"""), "pc", "s_1") is RtcDecision.Ignore,
+        )
+        assertTrue(
+            clientRtcDecision(json("""{"t":"rtc.answer","from":"spy","sid":"s_1","sdp":"v=0"}"""), "pc", "s_1") is RtcDecision.Ignore,
+        )
+        assertEquals(
+            RtcDecision.Answer("v=0"),
+            clientRtcDecision(json("""{"t":"rtc.answer","from":"pc","sid":"s_1","sdp":"v=0"}"""), "pc", "s_1"),
+        )
+        assertEquals(
+            RtcDecision.RemoteIce("candidate:1", "0", 0),
+            clientRtcDecision(
+                json("""{"t":"rtc.ice","from":"pc","sid":"s_1","candidate":"candidate:1","sdp_mid":"0","sdp_mline_index":0}"""),
+                "pc",
+                "s_1",
+            ),
+        )
+        assertEquals(
+            RtcDecision.Fail("closed by host"),
+            clientRtcDecision(json("""{"t":"rtc.close","from":"pc","sid":"s_1"}"""), "pc", "s_1"),
+        )
     }
 
     @Test
@@ -86,4 +161,6 @@ class OffloadClientTest {
         assertEquals(300_000L, OffloadClient.backoffMs(2))
         assertEquals(300_000L, OffloadClient.backoffMs(9))
     }
+
+    private fun json(text: String): JsonObject = Json.parseToJsonElement(text) as JsonObject
 }
