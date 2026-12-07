@@ -7,6 +7,8 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <dlfcn.h>
+#include <time.h>
 #define XLOG(...) __android_log_print(ANDROID_LOG_INFO, "xcore", __VA_ARGS__)
 #else
 #define XLOG(...) \
@@ -605,6 +607,55 @@ void Engine::status(xc_engine_status* out) {
     out->vocal_mix = pub_gmix_.load(std::memory_order_relaxed);
     out->track_id = pub_track_id_.load(std::memory_order_relaxed);
     out->soft_pauses = soft_pauses_.load(std::memory_order_relaxed);
+    out->output_latency_ms = output_latency_ms();
+}
+
+#if defined(__ANDROID__)
+namespace {
+// AAudio is loaded by miniaudio at run time; these two calls are resolved the same way (API 26+).
+using GetTimestampFn = int32_t (*)(void*, int32_t, int64_t*, int64_t*);
+using GetFramesWrittenFn = int64_t (*)(void*);
+struct AAudioTime {
+    GetTimestampFn get_timestamp = nullptr;
+    GetFramesWrittenFn frames_written = nullptr;
+    AAudioTime() {
+        void* lib = dlopen("libaaudio.so", RTLD_NOW);
+        if (!lib) return;
+        get_timestamp = reinterpret_cast<GetTimestampFn>(dlsym(lib, "AAudioStream_getTimestamp"));
+        frames_written = reinterpret_cast<GetFramesWrittenFn>(dlsym(lib, "AAudioStream_getFramesWritten"));
+    }
+};
+}  // namespace
+#endif
+
+int32_t Engine::output_latency_ms() {
+#if defined(__ANDROID__)
+    // The stream may be re-created or closed by a control call: read it only while holding the control lock, and
+    // fall back to the last value instead of waiting for it.
+    std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return latency_ms_.load(std::memory_order_relaxed);
+    int32_t ms = -1;
+    if (dev_inited_ && running_.load() && dev_.pContext && dev_.pContext->backend == ma_backend_aaudio &&
+        dev_.aaudio.pStreamPlayback) {
+        static const AAudioTime api;
+        void* stream = reinterpret_cast<void*>(dev_.aaudio.pStreamPlayback);
+        int64_t pos = 0, at_ns = 0;
+        const int64_t sr = dev_.playback.internalSampleRate ? dev_.playback.internalSampleRate : sample_rate_;
+        if (api.get_timestamp && api.frames_written && sr > 0 &&
+            api.get_timestamp(stream, CLOCK_MONOTONIC, &pos, &at_ns) == 0) {
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const int64_t now_ns = static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec;
+            const int64_t heard_now = pos + (now_ns - at_ns) * sr / 1000000000LL;
+            const int64_t lat = api.frames_written(stream) - heard_now;
+            if (lat >= 0) ms = static_cast<int32_t>(std::min<int64_t>(lat * 1000 / sr, 2000));
+        }
+    }
+    latency_ms_.store(ms, std::memory_order_relaxed);
+    return ms;
+#else
+    return -1;
+#endif
 }
 
 bool Engine::poll_event(xc_event* out) {

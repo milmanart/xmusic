@@ -92,6 +92,10 @@ data class Progress(
     val durationMs: Long = 0,
     val loaded: Float = 0f,
     val seekRevision: Long = 0,
+    /** Device output latency (written -> heard), ms: the audible position is [positionMs] minus this. */
+    val latencyMs: Int = 0,
+    /** Monotonic time [positionMs] was read (playing: the position keeps moving from here). */
+    val atMs: Long = 0,
 )
 
 /** The playback point carried across an in-app update (U1): queue, index, position and whether it was playing. */
@@ -538,7 +542,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     private fun showSeek(positionMs: Long) {
-        _progress.update { it.copy(positionMs = positionMs, seekRevision = it.seekRevision + 1) }
+        _progress.update { it.copy(positionMs = positionMs, seekRevision = it.seekRevision + 1, atMs = Platform.monoMs()) }
     }
 
     private fun seekNow(ms: Long): Boolean {
@@ -1015,7 +1019,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val posMs = if (seekTarget >= 0 && !seekApplied) seekTarget / 48 else st.cursor / 48
         if (kotlin.math.abs(posMs - prev.positionMs) >= 250 || posMs < prev.positionMs || durMs != prev.durationMs ||
             kotlin.math.abs(loaded - prev.loaded) >= 0.01f) {
-            _progress.value = prev.copy(positionMs = posMs, durationMs = durMs, loaded = loaded.coerceIn(0f, 1f))
+            _progress.value = prev.copy(positionMs = posMs, durationMs = durMs, loaded = loaded.coerceIn(0f, 1f),
+                latencyMs = st.outputLatencyMs.coerceAtLeast(0), atMs = Platform.monoMs())
         }
         val load = when {
             slot.loader.adSecondsLeft > 0 -> Load.Ad(slot.loader.adSecondsLeft)

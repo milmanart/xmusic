@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.foundation.background
@@ -27,6 +28,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import win.milmanart.xmusic.innertube.TrackClip
 import win.milmanart.xmusic.player.Progress
+import win.milmanart.xmusic.xlog
 import kotlin.math.abs
 
 internal actual val trackVideoAvailable = true
@@ -86,6 +88,11 @@ private class ClipTexture(
     private var seeking = false
     private var appliedSeek = -1L
     private var drawn = false
+    private var leadMs = START_LEAD_MS
+    private var seekStartedAt = 0L
+    private var appliedSpeed = 1f
+    private var speedRefused = false
+    private var lastLogAt = 0L
 
     init {
         surfaceTextureListener = this
@@ -110,6 +117,12 @@ private class ClipTexture(
         }
         media.setOnSeekCompleteListener {
             if (player === it) {
+                // The next seek aims ahead by what seeks take here (running average, 50 ms .. 1 s).
+                if (running && seekStartedAt > 0) {
+                    val took = SystemClock.elapsedRealtime() - seekStartedAt
+                    leadMs = ((leadMs + took) / 2).coerceIn(MIN_LEAD_MS, MAX_LEAD_MS)
+                }
+                seekStartedAt = 0L
                 seeking = false
                 reconcile(it)
             }
@@ -134,10 +147,17 @@ private class ClipTexture(
         if (prepared && media != null) reconcile(media)
     }
 
+    /**
+     * Keeps the muted clip on the AUDIBLE position (engine position minus the device output latency, moved on by the
+     * time since it was read), like the desktop's clipSurface.sync. Far off (or paused): one seek, aimed ahead by what
+     * seeks have been taking. Close: the clip's speed nudges it in (no seek, so no stutter).
+     */
     private fun reconcile(media: MediaPlayer) {
         try {
-            val position = frame.positionMs.coerceAtLeast(0)
-            if (position >= media.duration && media.duration > 0) {
+            val now = SystemClock.elapsedRealtime()
+            val moving = running && frame.atMs > 0 && now - frame.atMs in 0..MAX_EXTRAPOLATE_MS
+            val target = (frame.positionMs - frame.latencyMs + if (moving) now - frame.atMs else 0L).coerceAtLeast(0)
+            if (frame.positionMs >= media.duration && media.duration > 0) {
                 if (media.isPlaying) media.pause()
                 if (drawn) {
                     drawn = false
@@ -146,20 +166,45 @@ private class ClipTexture(
                 return
             }
             if (!running && media.isPlaying) media.pause()
-            val drift = abs(position - media.currentPosition)
-            val limit = if (running) 750 else 220
-            if (!seeking) {
-                val explicitSeek = frame.seekRevision != appliedSeek
-                appliedSeek = frame.seekRevision
-                if (drift > limit || (explicitSeek && drift > 80)) {
-                    seeking = true
-                    media.seekTo(position, MediaPlayer.SEEK_CLOSEST)
-                }
+            if (seeking) return
+            val d = media.currentPosition - target  // > 0: the clip is ahead of what is heard
+            if (now - lastLogAt >= 5_000L) {
+                lastLogAt = now
+                xlog("video sync: d=${d}ms latency=${frame.latencyMs}ms speed=$appliedSpeed lead=${leadMs}ms")
             }
-            if (running && !seeking && !media.isPlaying) media.start()
+            val explicitSeek = frame.seekRevision != appliedSeek
+            appliedSeek = frame.seekRevision
+            if (!running) {
+                if (abs(d) > PAUSED_TOLERANCE_MS || explicitSeek) seek(media, target)
+                return
+            }
+            if (abs(d) > SEEK_THRESHOLD_MS || (explicitSeek && abs(d) > PAUSED_TOLERANCE_MS)) {
+                seek(media, target + leadMs)
+                return
+            }
+            if (!media.isPlaying) media.start()
+            val speed = if (abs(d) <= IN_SYNC_MS) 1f else (1f - d / 1000f * SPEED_GAIN).coerceIn(MIN_SPEED, MAX_SPEED)
+            if (!speedRefused && abs(speed - appliedSpeed) >= 0.01f) {
+                // Only while playing: on a paused player setPlaybackParams would start it.
+                media.playbackParams = media.playbackParams.setSpeed(speed)
+                appliedSpeed = speed
+            }
         } catch (_: IllegalStateException) {
             unavailable()
+        } catch (_: IllegalArgumentException) {
+            speedRefused = true  // this decoder refuses speed changes: stay at 1x, seeks still correct the drift
+            appliedSpeed = 1f
         }
+    }
+
+    private fun seek(media: MediaPlayer, toMs: Long) {
+        seeking = true
+        seekStartedAt = SystemClock.elapsedRealtime()
+        if (appliedSpeed != 1f && media.isPlaying) {
+            media.playbackParams = media.playbackParams.setSpeed(1f)
+            appliedSpeed = 1f
+        }
+        media.seekTo(toMs.coerceAtLeast(0), MediaPlayer.SEEK_CLOSEST)
     }
 
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = revealFrame()
@@ -190,10 +235,25 @@ private class ClipTexture(
         releaseMedia()
     }
 
+    private companion object {
+        const val SEEK_THRESHOLD_MS = 600L
+        const val PAUSED_TOLERANCE_MS = 50L
+        const val IN_SYNC_MS = 30L
+        const val SPEED_GAIN = 1.5f
+        const val MIN_SPEED = 0.8f
+        const val MAX_SPEED = 1.25f
+        const val START_LEAD_MS = 250L
+        const val MIN_LEAD_MS = 50L
+        const val MAX_LEAD_MS = 1000L
+        const val MAX_EXTRAPOLATE_MS = 1500L
+    }
+
     private fun releaseMedia() {
         prepared = false
         seeking = false
         drawn = false
+        appliedSpeed = 1f
+        seekStartedAt = 0L
         player?.release()
         player = null
         surface?.release()

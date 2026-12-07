@@ -63,6 +63,7 @@ typedef struct xc_engine_status {
     int32_t vocal_mix;        /* current instrumental gain g * 1000 (0 = original, 1000 = instrumental) */
     int64_t track_id;         /* current track (xc_track_id) or 0 */
     int64_t soft_pauses;      /* smooth pauses because data ran low (§4.3) */
+    int32_t output_latency_ms;/* written -> heard (AAudio timestamps, incl. Bluetooth); -1 while unknown */
 } xc_engine_status;
 
 typedef struct xc_track_info {

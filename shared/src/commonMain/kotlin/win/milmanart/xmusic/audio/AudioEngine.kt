@@ -68,6 +68,8 @@ data class EngineStatus(
     val vocalMix: Int,
     val trackId: Long,
     val softPauses: Long,
+    /** Written -> heard, ms (AAudio timestamps; Bluetooth included); -1 while unknown. */
+    val outputLatencyMs: Int = -1,
 )
 
 data class TrackInfo(

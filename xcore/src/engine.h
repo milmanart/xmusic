@@ -69,6 +69,8 @@ public:
     void set_volume(float v) { volume_.store(v < 0 ? 0 : (v > 1 ? 1 : v), std::memory_order_relaxed); }
     void set_vocal_off(bool on);
     void status(xc_engine_status* out);
+    // Output latency of the running device in ms (-1 unknown); never blocks the caller.
+    int32_t output_latency_ms();
     bool poll_event(xc_event* out);
 
     void render(float* out, uint32_t frames);  // audio callback
@@ -139,6 +141,7 @@ private:
     std::atomic<Track*> pub_cur_{nullptr};
     std::atomic<Track*> pub_next_{nullptr};
     std::atomic<int64_t> frames_played_{0};
+    std::atomic<int32_t> latency_ms_{-1};
     std::atomic<int64_t> underruns_{0};
     std::atomic<int64_t> soft_pauses_{0};
     std::atomic<int> pub_gmix_{0};

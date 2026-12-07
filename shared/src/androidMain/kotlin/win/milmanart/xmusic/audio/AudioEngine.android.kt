@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 private class XCoreEngine : AudioEngine {
     private val h: Long = XCoreNative.engineCreate(48000, 0).also { check(it != 0L) { "xcore engine" } }
-    private val st = LongArray(9)
+    private val st = LongArray(10)
     private val ev = LongArray(3)
 
     override val version: String = XCoreNative.version()
@@ -51,6 +51,7 @@ private class XCoreEngine : AudioEngine {
             vocalMix = st[6].toInt(),
             trackId = st[7],
             softPauses = st[8],
+            outputLatencyMs = st[9].toInt(),
         )
     }
 

@@ -35,8 +35,9 @@ JNIEXPORT void JNICALL FN(engineSetVocalOff)(JNIEnv*, jobject, jlong e, jboolean
 JNIEXPORT void JNICALL FN(engineStatus)(JNIEnv* env, jobject, jlong e, jlongArray out) {
     xc_engine_status s;
     if (xc_engine_status_get(E(e), &s) != XC_OK) return;
-    jlong v[9] = {s.state, s.buffering, s.cursor, s.frames_played, s.underruns, s.sample_rate, s.vocal_mix, s.track_id, s.soft_pauses};
-    env->SetLongArrayRegion(out, 0, 9, v);
+    jlong v[10] = {s.state, s.buffering, s.cursor, s.frames_played, s.underruns, s.sample_rate, s.vocal_mix, s.track_id, s.soft_pauses,
+                   s.output_latency_ms};
+    env->SetLongArrayRegion(out, 0, 10, v);
 }
 
 // out: [type, arg, trackId]
