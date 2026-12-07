@@ -7,7 +7,7 @@ expect object Platform {
     fun nowMs(): Long
     /** Monotonic clock, ms. */
     fun monoMs(): Long
-    /** ISO 639-1 language of the device ("ru"). */
+    /** ISO 639-1 language of the app: UI strings and InnerTube `hl` (one decision point; "ru" until an English UI exists). */
     fun language(): String
     /** ISO 3166 region of the device ("PL"), may be empty. */
     fun region(): String

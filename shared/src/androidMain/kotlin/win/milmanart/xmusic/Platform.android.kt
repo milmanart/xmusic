@@ -11,7 +11,8 @@ import java.util.concurrent.TimeUnit
 actual object Platform {
     actual fun nowMs(): Long = System.currentTimeMillis()
     actual fun monoMs(): Long = SystemClock.elapsedRealtime()
-    actual fun language(): String = Locale.getDefault().language.ifBlank { "en" }
+    // The UI is Russian; YouTube texts (hl) follow the same single choice so the screen never mixes languages.
+    actual fun language(): String = "ru"
     actual fun region(): String = Locale.getDefault().country.orEmpty()
     actual fun localHour(): Int = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
     actual val name: String = "android ${Build.VERSION.RELEASE} ${Build.MANUFACTURER} ${Build.MODEL}"
