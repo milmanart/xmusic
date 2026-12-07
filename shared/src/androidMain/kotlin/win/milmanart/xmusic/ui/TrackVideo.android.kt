@@ -3,7 +3,6 @@ package win.milmanart.xmusic.ui
 import android.content.Context
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
-import android.net.Uri
 import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
@@ -82,6 +81,7 @@ private class ClipTexture(
 ) : TextureView(context), TextureView.SurfaceTextureListener {
     private var surface: Surface? = null
     private var player: MediaPlayer? = null
+    private var source: ChunkedClipSource? = null
     private var frame = Progress()
     private var running = false
     private var prepared = false
@@ -131,7 +131,8 @@ private class ClipTexture(
             if (videoWidth > 0 && videoHeight > 0) onAspect(videoWidth.toFloat() / videoHeight)
         }
         try {
-            media.setDataSource(context, Uri.parse(clip.url), mapOf("User-Agent" to clip.userAgent))
+            // Bounded pieces: an open-ended request is throttled to about the clip bitrate (10+ s to start).
+            media.setDataSource(ChunkedClipSource(clip.url, clip.userAgent).also { source = it })
             media.setSurface(surface)
             media.setVolume(0f, 0f)
             media.prepareAsync()
@@ -256,6 +257,8 @@ private class ClipTexture(
         seekStartedAt = 0L
         player?.release()
         player = null
+        source?.close()
+        source = null
         surface?.release()
         surface = null
     }
