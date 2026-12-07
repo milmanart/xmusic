@@ -581,4 +581,34 @@ class FocusHostCoreTest {
         assertEquals(60_000L, t.idleCloseMs)
         assertEquals(HostGrid.CHUNK_48.toLong(), STEP + 2 * TRIM)
     }
+
+    // ---- regression: a track that is not a whole number of segments -------------------------------------------
+
+    @Test
+    fun lastPartialSegmentIsComputedOnceAndTheLaneStaysFree() = runBlocking {
+        val total = STEP + 33_360L  // 6.5 s: the second segment is cut by the end of the track
+        val h = Harness(total = total)
+        try {
+            h.attach()
+            h.awaitLoop()
+            h.open(from = 0L, until = total)
+            h.awaitLoop()
+            h.feed(to = h.total)
+            waitUntil(what = "the whole track sent") {
+                h.messages("job.ready").any { (it.longOf("until") ?: 0L) >= total }
+            }
+            val calls = h.separator.calls.value
+            delay(1_500)
+            assertEquals(calls, h.separator.calls.value, "the last segment must not be computed again")
+            assertEquals(2, calls, "two segments for 6.5 s")
+            // The lane still answers control messages: a bad job.open gets its error.
+            h.link.pushCtrl(buildJsonObject {
+                put("t", "job.open"); put("job", 9); put("codec", "aac")
+            })
+            waitUntil(what = "bad_job error") { h.messages("job.error").any { it.strOf("code") == "bad_job" } }
+        } finally {
+            h.close()
+        }
+    }
+
 }

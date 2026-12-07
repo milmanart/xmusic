@@ -26,14 +26,17 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.EnumSet
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -74,7 +77,7 @@ class LocalFocusEngine(
                 .getOrDefault(false)
     }
 
-    private var active = false
+    @Volatile private var active = false
     private var nowProvider: (() -> OffloadNow?)? = null
     private var workerJob: Job? = null
     private val workerLock = Mutex()
@@ -98,12 +101,51 @@ class LocalFocusEngine(
     private var activeModelFile: File? = null
     private val candidateContext by lazy { File(context.cacheDir, candidateContextName()) }
     private var inputName: String = "input"
-    private var backendName: String = ""
+    @Volatile private var backendName: String = ""
     private val diagnostics = FocusDiagnostics(REALTIME_DEMOTE_MS)
     private var firstChunkForSession = true
     private var candidateProfile: OrtSession? = null
     private var candidateProfileBlocks = 0
-    private var backendTier = 0  // 0 = QNN HTP (strict), 1 = QNN GPU, 2 = QNN HTP (hybrid), 3 = NNAPI FP16, 4 = XNNPACK CPU
+    @Volatile private var backendTier = 0  // 0 = QNN HTP (strict), 1 = QNN GPU, 2 = QNN HTP (hybrid), 3 = NNAPI FP16, 4 = XNNPACK CPU
+
+    // ---- Focus host (spec B4) ------------------------------------------------------------------------------------
+    // There is one model and one worker for both local playback and the account's Focus host. Host requests are
+    // scheduled by how much instrumental the client already has ahead of its playhead, so neither path starves.
+    private val hostQueue = ConcurrentLinkedQueue<HostRequest>()
+    private val hostWake = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var hostEnabled = false
+    @Volatile private var hostFailed = false
+    @Volatile private var sessionReady = false
+    @Volatile private var localGen = 0L
+    private val qnnLock = Any()
+
+    /** Debug builds only: the separator answers 0.5 × the window centre without the model (`focus_host_mock=1`). */
+    @Volatile
+    var focusHostMock: Boolean = false
+
+    private val _npuAvailable = MutableStateFlow<Boolean?>(null)
+    /** QNN HTP availability, `null` until the one-off probe on [Dispatchers.IO] finishes. */
+    val npuAvailableFlow: StateFlow<Boolean?> = _npuAvailable.asStateFlow()
+    val npuAvailable: Boolean get() = _npuAvailable.value == true
+    private val npuProbeStarted = AtomicBoolean()
+
+    private class HostRequest(
+        val window: ShortArray,
+        val out: ShortArray,
+        val ahead: () -> Long,
+        val result: CompletableDeferred<Boolean>,
+    )
+
+    /** The label the host reports in `job.ack`: the same silicon the local Focus path uses. */
+    val hostDevice: String
+        get() = when {
+            focusHostMock -> "Mock"
+            backendTier == 0 || backendTier == 2 -> "NPU (QNN)"
+            else -> shortBackendName()
+        }
+
+    /** True once the ONNX session can run (the host caps must not promise a model that is not loaded yet). */
+    val hostModelReady: Boolean get() = sessionReady
 
     // Reusable work buffers kept off-GC between chunks inside the single worker coroutine.
     private var pcm48Buf: ShortArray? = null
@@ -130,14 +172,16 @@ class LocalFocusEngine(
             }
             this@LocalFocusEngine.active = active
             if (active) {
+                localGen += 1L
                 idleUnloadJob?.cancel()
                 idleUnloadJob = null
                 retryAt = 0L
-                startWorker()
+                if (workerJob?.isActive != true) startWorker()
             } else {
-                stopWorker()
+                // The host keeps the one worker alive: only a fully idle engine stops it and may unload.
+                if (!hostEnabled) stopWorker()
                 _state.value = LocalFocusState.Idle
-                scheduleIdleUnload()
+                if (!hostEnabled) scheduleIdleUnload()
             }
         }
     }
@@ -148,6 +192,95 @@ class LocalFocusEngine(
 
     override fun onTrackChanged() {
         trackVersion += 1L
+    }
+
+    // ---- Focus host (spec B4) ------------------------------------------------------------------------------------
+
+    /** Turns the account's Focus host on or off. On: the one worker starts and warms the model; off: queued jobs fail. */
+    fun setHostEnabled(on: Boolean) {
+        // Visible to separateForHost at once; the worker lifecycle stays on the engine's serial lane.
+        hostEnabled = on
+        if (!on) failHostQueue()
+        scope.launch { applyHostEnabled(on) }
+    }
+
+    private fun applyHostEnabled(on: Boolean) {
+        if (on) {
+            hostFailed = false
+            idleUnloadJob?.cancel()
+            idleUnloadJob = null
+            retryAt = 0L
+            if (workerJob?.isActive != true) startWorker()
+        } else if (!active) {
+            stopWorker()
+            _state.value = LocalFocusState.Idle
+            scheduleIdleUnload()
+        }
+    }
+
+    /**
+     * One host job: the caller's [window] (CHUNK_48 frames) separated into the caller's [out] (STEP_48 frames), on the
+     * same worker that serves local playback. Higher priority = smaller [ahead] (samples ready in front of the client's
+     * playhead). Never touches the model from the calling thread.
+     */
+    suspend fun separateForHost(window: ShortArray, out: ShortArray, ahead: () -> Long): Boolean {
+        if (window.size < MdxNative.CHUNK_48 * 2 || out.size < MdxNative.STEP_48 * 2) return false
+        if (focusHostMock) {
+            mockSeparate(window, out)
+            return true
+        }
+        if (!hostEnabled) return false
+        if (hostFailed) {
+            // The worker died (model load/run error). Hosting alone restarts nothing else, so retry after the pause.
+            if (Platform.monoMs() < retryAt) return false
+            hostFailed = false
+            scope.launch { if (hostEnabled && workerJob?.isActive != true) startWorker() }
+        }
+        val request = HostRequest(window, out, ahead, CompletableDeferred())
+        hostQueue.add(request)
+        hostWake.trySend(Unit)
+        return try {
+            request.result.await()
+        } catch (e: CancellationException) {
+            request.result.cancel(e)
+            hostQueue.remove(request)
+            throw e
+        }
+    }
+
+    /** Debug/QA only (`focus_host_mock=1`): no model, exactly 0.5 × the window centre the client will compare against. */
+    private fun mockSeparate(window: ShortArray, out: ShortArray) {
+        val off = MdxNative.TRIM_48 * 2
+        for (i in 0 until MdxNative.STEP_48 * 2) {
+            out[i] = (window[off + i].toInt() / 2).toShort()
+        }
+    }
+
+    /**
+     * Probes QNN HTP once on [Dispatchers.IO] and caches the answer: the caps must not run the plugin from the UI thread
+     * (and the broker wants `npu` to be exactly "this phone can compute on its NPU").
+     */
+    fun probeNpu() {
+        if (!npuProbeStarted.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            val available = runCatching {
+                if (!hasPortableQnn) return@runCatching false
+                val devices = synchronized(qnnLock) {
+                    qnnDevices ?: discoverQnnDevices(OrtEnvironment.getEnvironment()).also { qnnDevices = it }
+                }
+                devices.any { it.device.type == OrtHardwareDeviceType.NPU }
+            }.getOrDefault(false)
+            _npuAvailable.value = available
+            xlog("localFocus: NPU ${if (available) "available" else "unavailable"}")
+        }
+    }
+
+    /** Completes every waiting host job with false (host off, model unavailable, worker restarted). */
+    private fun failHostQueue() {
+        while (true) {
+            val request = hostQueue.poll() ?: return
+            request.result.complete(false)
+        }
     }
 
     private fun startWorker() {
@@ -164,6 +297,9 @@ class LocalFocusEngine(
                     closeSession()
                     retryAt = Platform.monoMs() + ERROR_RETRY_MS
                     if (active) _state.value = LocalFocusState.Unavailable(msg)
+                    // Host jobs must not hang on an engine that could not load: they fail fast until a session exists.
+                    hostFailed = true
+                    failHostQueue()
                 }
             }
         }
@@ -178,20 +314,21 @@ class LocalFocusEngine(
         idleUnloadJob = scope.launch {
             delay(IDLE_UNLOAD_MS)
             workerLock.withLock {
-                if (!active) closeSession()
+                // Hosting alone keeps the model: the next host job must not pay for a reload.
+                if (!active && !hostEnabled) closeSession()
             }
         }
     }
 
     private suspend fun runLoop() {
         val rawModel = ensureModel()
-        if (!active) return
+        if (!active && !hostEnabled) return
         val staticModel = ensureStaticModel(rawModel)
         activeModelFile = staticModel
-        if (!active) return
+        if (!active && !hostEnabled) return
         ensureSession(staticModel)
-        if (!active) return
-        _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+        if (!active && !hostEnabled) return
+        publishLocalActive()
 
         var boundTrackId = -1L
         var epoch = 0
@@ -202,14 +339,26 @@ class LocalFocusEngine(
         var lastTier = backendTier
         var handledSeek = seekVersion
         var handledTrack = trackVersion
+        var handledGen = localGen
 
-        while (active && scope.isActive) {
+        while ((active || hostEnabled) && scope.isActive) {
             maybeUsePreparedQnn()
             val n = nowProvider?.invoke()
-            if (n == null) {
-                boundTrackId = -1L
-                delay(120)
+
+            // One scheduler for both: serve the queued host job whose client is closer to starving, if it needs the
+            // model before the local playhead does ("ahead" = samples already ready in front of the playhead).
+            val localAhead = if (!active || n == null) Long.MAX_VALUE else segStart - n.cursor
+            if (serveHostIfDue(localAhead)) continue
+
+            if (!active || n == null) {
+                if (n == null) boundTrackId = -1L
+                waitForWork(120)
                 continue
+            }
+            publishLocalActive()
+            if (handledGen != localGen) {
+                handledGen = localGen
+                boundTrackId = -1L
             }
 
             val info = n.track.info()
@@ -224,12 +373,12 @@ class LocalFocusEngine(
             }
 
             if (segStart >= n.cursor + AHEAD_SAMPLES) {
-                delay(120)
+                waitLocal(n, segStart, 120)
                 continue
             }
 
             if (info.durationSamples > 0L && segStart >= info.durationSamples) {
-                delay(250)
+                waitLocal(n, segStart, 250)
                 continue
             }
 
@@ -257,11 +406,11 @@ class LocalFocusEngine(
                 (info.durationSamples > 0L && readFrom + got >= info.durationSamples)
 
             if (got < need && !atEof) {
-                delay(80)
+                waitLocal(n, segStart, 80)
                 continue
             }
             if (got == 0 && atEof) {
-                delay(250)
+                waitLocal(n, segStart, 250)
                 continue
             }
 
@@ -295,7 +444,7 @@ class LocalFocusEngine(
                             diagnostic("$backendName too slow (${lastChunkMs}ms per chunk), demoting")
                             env?.let { ortEnv ->
                                 demoteBackend(ortEnv)
-                                _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+                                publishLocalActive()
                             }
                             lastTier = backendTier
                             warmupDone = false
@@ -307,7 +456,7 @@ class LocalFocusEngine(
                 }
             }
             if (!ok) {
-                delay(100)
+                waitLocal(n, segStart, 100)
                 continue
             }
             if (candidateProfile != null && ++candidateProfileBlocks >= 3) finishCandidateProfile()
@@ -329,6 +478,78 @@ class LocalFocusEngine(
             }
             segStart += MdxNative.STEP_48
         }
+    }
+
+    /** The local Focus badge only: hosting alone must not make this phone look like it plays with a local model. */
+    private fun publishLocalActive() {
+        if (!active || !sessionReady) return
+        if (_state.value is LocalFocusState.Unavailable) return
+        _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+    }
+
+    /**
+     * Serves at most one queued host job, and only when its client has less ready instrumental than the local playhead
+     * ([localAhead]). Picks the smallest `ahead` first, so the most urgent job of either path runs next.
+     */
+    private suspend fun serveHostIfDue(localAhead: Long): Boolean {
+        if (!hostEnabled) return false
+        var best: HostRequest? = null
+        var bestAhead = Long.MAX_VALUE
+        val iterator = hostQueue.iterator()
+        while (iterator.hasNext()) {
+            val request = iterator.next()
+            if (request.result.isCompleted) {
+                hostQueue.remove(request)
+                continue
+            }
+            val ahead = try {
+                request.ahead()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                continue
+            }
+            if (ahead < bestAhead) {
+                bestAhead = ahead
+                best = request
+            }
+        }
+        val request = best ?: return false
+        if (bestAhead >= localAhead) return false
+        if (!hostQueue.remove(request)) return false
+        if (request.result.isCompleted) return true
+        if (hostFailed) {
+            request.result.complete(false)
+            return true
+        }
+        if (!sessionReady) {
+            // The worker is still loading the model: keep the job and let local work proceed meanwhile.
+            hostQueue.add(request)
+            return false
+        }
+        val spec = specArray ?: FloatArray(MdxNative.SPEC_FLOATS).also { specArray = it }
+        val ok = try {
+            withContext(Dispatchers.Default) { inferChunk(request.window, spec, request.out) }
+        } catch (e: CancellationException) {
+            request.result.complete(false)
+            throw e
+        } catch (_: Throwable) {
+            false
+        }
+        request.result.complete(ok)
+        return true
+    }
+
+    /** Serves a due host job, then waits up to [ms] for data/news; the worker stays responsive to both paths. */
+    private suspend fun waitLocal(n: OffloadNow?, segStart: Long, ms: Long) {
+        val localAhead = if (!active || n == null) Long.MAX_VALUE else segStart - n.cursor
+        if (serveHostIfDue(localAhead)) return
+        waitForWork(ms)
+    }
+
+    /** No work right now: sleep briefly, or until a host job is queued (the short delays stay the upper bound). */
+    private suspend fun waitForWork(ms: Long) {
+        if (hostEnabled) withTimeoutOrNull(ms) { hostWake.receive() } else delay(ms)
     }
 
     private suspend fun inferChunk(pcm48: ShortArray, spec: FloatArray, pcmOut: ShortArray): Boolean {
@@ -375,7 +596,7 @@ class LocalFocusEngine(
                     diagnostic("$backendName failed (${e.message}), demoting tier")
                     demoteBackend(ortEnv)
                     if (failedContext) rebuildFailedQnnContext(ortEnv)
-                    _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+                    publishLocalActive()
                 } else {
                     throw e
                 }
@@ -421,7 +642,7 @@ class LocalFocusEngine(
         val digest = MessageDigest.getInstance("SHA-256")
         var downloaded = 0L
         var lastPct = -1
-        _state.value = LocalFocusState.Downloading(0, 0L, MODEL_SIZE)
+        if (active) _state.value = LocalFocusState.Downloading(0, 0L, MODEL_SIZE)
         xlog("localFocus: downloading $MODEL_FILE ($MODEL_SIZE bytes)")
 
         try {
@@ -444,7 +665,7 @@ class LocalFocusEngine(
                         val pct = ((downloaded * 100L) / MODEL_SIZE).toInt().coerceIn(0, 100)
                         if (pct != lastPct) {
                             lastPct = pct
-                            _state.value = LocalFocusState.Downloading(pct, downloaded, MODEL_SIZE)
+                            if (active) _state.value = LocalFocusState.Downloading(pct, downloaded, MODEL_SIZE)
                         }
                     }
                 }
@@ -489,10 +710,12 @@ class LocalFocusEngine(
 
     private suspend fun ensureSession(modelFile: File) = withContext(Dispatchers.IO) {
         if (session != null) return@withContext
-        _state.value = LocalFocusState.Loading
+        if (active) _state.value = LocalFocusState.Loading
         diagnostic("initializing ONNX Runtime")
         val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
-        if (qnnDevices == null) qnnDevices = discoverQnnDevices(ortEnv)
+        synchronized(qnnLock) {
+            qnnDevices ?: discoverQnnDevices(ortEnv).also { qnnDevices = it }
+        }
         if (hasPortableQnn && qnnDevice(OrtHardwareDeviceType.NPU) != null) {
             backendTier = 4
             if (candidateContext.isFile) maybeUsePreparedQnn()
@@ -748,7 +971,7 @@ class LocalFocusEngine(
         candidateProfile = prepared
         candidateProfileBlocks = 0
         diagnostic("QNN U16/U8 ready from device context")
-        _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+        publishLocalActive()
     }
 
     private suspend fun openTierSession(ortEnv: OrtEnvironment, modelFile: File) {
@@ -912,6 +1135,10 @@ class LocalFocusEngine(
         }
         session = opened
         backendName = label
+        sessionReady = true
+        hostFailed = false
+        // Waiting host jobs may have been queued while the model loaded.
+        hostWake.trySend(Unit)
     }
 
     private fun createCpuSession(ortEnv: OrtEnvironment, modelFile: File) {
@@ -965,6 +1192,7 @@ class LocalFocusEngine(
         finishCandidateProfile()
         runCatching { session?.close() }
         session = null
+        sessionReady = false
         firstChunkForSession = true
     }
 

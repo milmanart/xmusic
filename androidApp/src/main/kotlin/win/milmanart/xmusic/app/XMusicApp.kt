@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import io.ktor.client.statement.bodyAsText
 import io.ktor.client.request.get
 import android.content.Context
@@ -95,6 +96,18 @@ class XMusicApp : Application() {
             if (prefs.get(PREF_FOCUS) == "1") p.restoreVocalMode(true)
         }
     }
+    /** This phone as the account's Focus host (spec B4): one core shared with the local NPU path. */
+    val focusHost: FocusHostController by lazy {
+        FocusHostController(
+            context = this,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            connectProvider = { connect },
+            playerProvider = { player },
+            prefs = prefs,
+            localFocus = localFocus,
+        )
+    }
+
     val version: String by lazy { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }
 
     /** In-app updates (U1): the check loop, the install and the playback point across a replaced APK. */

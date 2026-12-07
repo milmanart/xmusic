@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +53,9 @@ fun ConnectSettingsCard(
     onQrYouTubeSync: (suspend () -> Result<Unit>)? = null,
     onOpenQrSync: (() -> Unit)? = null,
     onToast: (String) -> Unit,
+    focusHost: FocusHostUi = FocusHostUi(),
+    developerMode: Boolean = false,
+    onFocusHostToggle: ((Boolean) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
@@ -156,6 +160,7 @@ fun ConnectSettingsCard(
                         DeviceRow(
                             device = d,
                             isSelf = d.deviceId == ui.deviceId,
+                            isFocusHost = d.deviceId == ui.host?.deviceId,
                             onSelect = {
                                 if (d.online && !d.isActive && !busy) {
                                     scope.launch {
@@ -177,6 +182,24 @@ fun ConnectSettingsCard(
                 }
             }
         }
+        // The phone can compute the account's Focus for other devices (spec B4); only NPU phones show it, unless the
+        // owner turned developer mode on to test the path on another device.
+        if (focusHost.supported || developerMode) {
+            val other = focusHost.otherHostName
+            val sub = if (!focusHost.enabled && other != null) {
+                "Сейчас хост «$other». Включите здесь, и там он выключится"
+            } else {
+                "Считать минус для телефонов в этой Wi-Fi сети. Хост у аккаунта один"
+            }
+            Spacer(Modifier.height(4.dp))
+            SetRow("Хост Фокуса", sub) {
+                Switch(
+                    checked = focusHost.enabled,
+                    onCheckedChange = { on -> onFocusHostToggle?.invoke(on) },
+                    enabled = onFocusHostToggle != null,
+                )
+            }
+        }
     }
 }
 
@@ -184,6 +207,7 @@ fun ConnectSettingsCard(
 private fun DeviceRow(
     device: Device,
     isSelf: Boolean,
+    isFocusHost: Boolean = false,
     onSelect: () -> Unit,
     onRevoke: (() -> Unit)? = null,
 ) {
@@ -194,6 +218,7 @@ private fun DeviceRow(
         add(if (device.online) "в сети" else "не в сети")
         if (device.isActive) add("сейчас играет")
         else if (device.sameLanHint && !isSelf) add("та же сеть")
+        if (isFocusHost) add("хост Фокуса")
     }.joinToString(" · ")
 
     Row(
@@ -280,6 +305,7 @@ fun DevicesSheet(
                         DeviceRow(
                             device = d,
                             isSelf = d.deviceId == ui.deviceId,
+                            isFocusHost = d.deviceId == ui.host?.deviceId,
                             onSelect = {
                                 if (d.online && !d.isActive) {
                                     scope.launch {

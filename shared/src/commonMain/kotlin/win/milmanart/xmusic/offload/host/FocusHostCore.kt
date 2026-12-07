@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -177,7 +178,12 @@ class FocusHostCore(
         peer.launch { link.xcIn.collect { text -> guard { onXcLocked(peer, text) } } }
         peer.launch {
             link.state.collect { state ->
-                if (state == LinkState.FAILED || state == LinkState.CLOSED) closePeerLocked(peer)
+                when (state) {
+                    // The channels are usable only now: a host.state sent at attach time had nowhere to go.
+                    LinkState.OPEN -> guard { sendStateLocked(peer) }
+                    LinkState.FAILED, LinkState.CLOSED -> closePeerLocked(peer)
+                    else -> Unit
+                }
             }
         }
         sendStateLocked(peer)
@@ -309,6 +315,7 @@ class FocusHostCore(
             return
         }
         val job = HostJob(id, ok, source, peer)
+        log("job $id open: from=${ok.from} until=${ok.until} duration=${ok.duration} bytes=${ok.contentLength}")
         peer.jobs[id] = job
         updateJobsLocked()
         val early = peer.early.remove(id)
@@ -497,6 +504,7 @@ class FocusHostCore(
             try {
                 while (!closed) {
                     stepEpoch(epoch)
+                    yield()  // one lane for every peer: let control messages in between two segments
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -582,7 +590,10 @@ class FocusHostCore(
             val last = ((limit - 1).coerceAtLeast(0) / HostGrid.STEP_48).toInt()
             var k = first
             while (k <= last) {
-                val segEnd = (k + 1).toLong() * HostGrid.STEP_48
+                // The last segment ends with the track: unclipped, a track that is not a whole number of segments
+                // would hand its last segment out again and again after it was sent (a busy loop on the lane).
+                val fullEnd = (k + 1).toLong() * HostGrid.STEP_48
+                val segEnd = if (end > 0) min(fullEnd, end) else fullEnd
                 if (segEnd > emitAt && !stored.containsKey(k)) return k
                 k++
             }
@@ -618,6 +629,7 @@ class FocusHostCore(
                 }
                 if (ackedEpoch != myEpoch) {
                     ackedEpoch = myEpoch
+                    log("job $id e$myEpoch: first instrumental at $start")
                     sendControlLocked(
                         buildJsonObject {
                             put("t", "job.ack")
@@ -691,6 +703,7 @@ class FocusHostCore(
             lastNeedM = firstMissing
             lastNeedAt = now
             val from = (firstMissing - HostGrid.TRIM_48 - NEED_LEAD).coerceAtLeast(0L)
+            log("job $id e$myEpoch: needs source from $from (header=${source.headerReady})")
             sendControlLocked(
                 buildJsonObject {
                     put("t", "job.need")

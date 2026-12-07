@@ -12,7 +12,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -36,6 +38,18 @@ class MainActivity : ComponentActivity() {
         }
         // Idempotent: creates the link, attaches the player and starts the connection on first use.
         app.connect.start()
+        // The Focus host role survives restarts: with the pref on it re-claims the caps WITHOUT a takeover, so a
+        // stale setting never steals the role from another device (the broker answers host.release and we switch off).
+        app.focusHost.start()
+        if (isDebuggable()) {
+            // QA only: the separator answers 0.5 × the window centre without the model; `focus_host=1|0` acts like the
+            // settings switch (1 = takeover).
+            if (intent?.getStringExtra("focus_host_mock") == "1") app.localFocus.focusHostMock = true
+            when (intent?.getStringExtra("focus_host")) {
+                "1" -> app.focusHost.enable(byUser = true)
+                "0" -> app.focusHost.disable(byUser = true)
+            }
+        }
         // U1: if the MY_PACKAGE_REPLACED receiver did not run, the queue saved before the update comes back here.
         Resume.restore(app, afterUpdate = false)
         // Debug builds only, until the Connect settings card exists: `--es connect_pair <code>` links this device.
@@ -50,6 +64,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
+            val focusHostUi by app.focusHost.ui.collectAsState()
+            // The host lives in a foreground service; its «Выключить» notification needs the permission too.
+            LaunchedEffect(focusHostUi.enabled) { if (focusHostUi.enabled) askNotificationsOnce() }
             App(
                 yt = app.yt,
                 player = app.player,
@@ -57,6 +74,10 @@ class MainActivity : ComponentActivity() {
                 version = app.version,
                 updates = app.updates,
                 connect = app.connect,
+                focusHost = focusHostUi,
+                onFocusHostToggle = { on ->
+                    if (on) app.focusHost.enable(byUser = true) else app.focusHost.disable(byUser = true)
+                },
                 onGoogleSignIn = { signInWithGoogle(this@MainActivity) },
                 onYouTubeSignIn = { startActivity(Intent(this@MainActivity, YouTubeLoginActivity::class.java)) },
                 onYouTubeSignOut = { app.saveYouTubeCookie(null) },
@@ -101,6 +122,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val app = application as XMusicApp
         app.connect.onForeground()
+        // A foreground host service start that Android refused in the background gets its second chance here.
+        app.focusHost.onForeground()
         app.updates.onForeground(this)
     }
 

@@ -78,6 +78,17 @@ import win.milmanart.xmusic.update.UpdateUi
 @Composable
 expect fun PlatformBackHandler(enabled: Boolean, onBack: () -> Unit)
 
+/**
+ * The phone's own Focus host (spec B4): [supported] is "this device can compute Focus for others" (QNN HTP), [enabled]
+ * is the user's switch, [otherHostName] is the account's host when it is another device (so the subtitle can say who
+ * would be switched off by enabling here).
+ */
+data class FocusHostUi(
+    val supported: Boolean = false,
+    val enabled: Boolean = false,
+    val otherHostName: String? = null,
+)
+
 /** Status/navigation bar icons that match the app theme (not the system one). */
 @Composable
 expect fun PlatformSystemBars(dark: Boolean)
@@ -136,6 +147,8 @@ fun App(
     onQrYouTubeSync: (suspend () -> Result<Unit>)? = null,
     onCopyFocusDiagnostics: (() -> Boolean)? = null,
     onCopyText: ((String) -> Boolean)? = null,
+    focusHost: FocusHostUi = FocusHostUi(),
+    onFocusHostToggle: ((Boolean) -> Unit)? = null,
 ) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
@@ -355,6 +368,8 @@ fun App(
                                     },
                                     tab = settingsTab,
                                     onTab = ::openSettingsTab,
+                                    focusHost = focusHost,
+                                    onFocusHostToggle = onFocusHostToggle,
                                 )
                                 Page.COLLECTION -> {
                                     val tile = r.tile ?: return@AnimatedContent

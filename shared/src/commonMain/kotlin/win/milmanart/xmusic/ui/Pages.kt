@@ -752,7 +752,9 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  onCopyFocusDiagnostics: (() -> Boolean)? = null,
                  onCopyPlaybackDiagnostics: (() -> Unit)? = null,
                  tab: SettingsTab = SettingsTab.GENERAL,
-                 onTab: (SettingsTab) -> Unit = {}) {
+                 onTab: (SettingsTab) -> Unit = {},
+                 focusHost: FocusHostUi = FocusHostUi(),
+                 onFocusHostToggle: ((Boolean) -> Unit)? = null) {
     val x = LocalX.current
     val uriHandler = LocalUriHandler.current
     LaunchedEffect(Unit) { onAutoCheckUpdate?.invoke() }
@@ -786,6 +788,9 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                     onQrYouTubeSync = onQrYouTubeSync,
                                     onOpenQrSync = onOpenQrSync,
                                     onToast = onToast,
+                                    focusHost = focusHost,
+                                    developerMode = developerMode,
+                                    onFocusHostToggle = onFocusHostToggle,
                                 )
                             }
                             Card("Оформление") {

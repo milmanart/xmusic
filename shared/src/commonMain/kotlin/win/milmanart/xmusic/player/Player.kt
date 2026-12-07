@@ -131,6 +131,11 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     /** Errors for the toast row (as on the PC). */
     val toasts: SharedFlow<String> = _toasts.asSharedFlow()
 
+    /** One user-facing line in the same toast row (e.g. the Focus host role moved elsewhere). */
+    fun showToast(msg: String) {
+        _toasts.tryEmit(msg)
+    }
+
     internal suspend fun trackMedia(videoId: String) = yt.trackMedia(videoId)
     internal suspend fun trackClip(videoId: String) = yt.trackClip(videoId)
     internal suspend fun trackArtist(artistId: String) = yt.trackArtist(artistId)
