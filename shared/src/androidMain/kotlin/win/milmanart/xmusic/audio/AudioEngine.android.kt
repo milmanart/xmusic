@@ -4,6 +4,10 @@ import java.util.concurrent.atomic.AtomicLong
 
 private class XCoreEngine : AudioEngine {
     private val h: Long = XCoreNative.engineCreate(48000, 0).also { check(it != 0L) { "xcore engine" } }
+
+    init {
+        EngineTap.handle = h
+    }
     private val st = LongArray(10)
     private val ev = LongArray(3)
 
@@ -166,3 +170,25 @@ private class XCoreTrack(handle: Long) : AudioTrack {
 private val engine by lazy { XCoreEngine() }
 
 actual fun createAudioEngine(): AudioEngine = engine
+
+/**
+ * Debug builds only (the Focus echo hunt): captures what the engine really sends to the speaker, with the original
+ * at the same cursor and the mix state, 6 floats per frame (outL, outR, origL, origR, g, hostMix).
+ */
+object EngineTap {
+    @Volatile internal var handle: Long = 0L
+
+    fun start(frames: Long) {
+        val h = handle
+        if (h != 0L) XCoreNative.engineTapStart(h, frames)
+    }
+
+    /** The capture once full (null while it is still filling or never started). */
+    fun read(frames: Int): FloatArray? {
+        val h = handle
+        if (h == 0L) return null
+        val dst = FloatArray(frames * 6)
+        val got = XCoreNative.engineTapRead(h, dst)
+        return if (got > 0) dst.copyOf((got * 6).toInt()) else null
+    }
+}

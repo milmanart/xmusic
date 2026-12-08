@@ -3,7 +3,7 @@ package win.milmanart.xmusic.offload
 import kotlinx.coroutines.flow.StateFlow
 
 /** Which compute path a missing model of [FocusModelOffer] would run on. */
-enum class FocusOfferKind { NPU, CPU, CPU_AFTER_NPU_FAIL }
+enum class FocusOfferKind { NPU, GPU, CPU, CPU_AFTER_NPU_FAIL }
 
 /** A model the on-device Focus wants to download; the app asks the user before anything is fetched. */
 data class FocusModelOffer(
@@ -20,6 +20,9 @@ sealed interface LocalFocusState {
     data object Idle : LocalFocusState
     data class Downloading(val pct: Int, val downloadedBytes: Long, val totalBytes: Long) : LocalFocusState
     data object Loading : LocalFocusState
+
+    /** The first start on this phone (or after a firmware update): the NPU compiles the model, up to ~2 min. */
+    data object Compiling : LocalFocusState
     data class Active(val backend: String, val npu: Boolean = false) : LocalFocusState
     /** [reason] is for logs; [hint] (already translated) is what the user sees instead of «Фокус недоступен». */
     data class Unavailable(val reason: String, val hint: String? = null) : LocalFocusState

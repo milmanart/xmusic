@@ -41,6 +41,12 @@ fun FocusModelDialog(offer: FocusModelOffer, onAnswer: (Boolean) -> Unit) {
             "To remove vocals right on the phone, Focus needs a neural network for your processor$chip: about $mb MB. " +
                 "It will run on the NPU: fast and with little heat.",
         )
+        FocusOfferKind.GPU -> tr(
+            "Чтобы убирать голос прямо на телефоне, нужна нейросеть: около $mb МБ. Она будет работать на " +
+                "видеоядре процессора$chip: быстрее, чем на обычных ядрах, но телефон может греться.",
+            "To remove vocals right on the phone, Focus needs a neural network: about $mb MB. It will run on the " +
+                "graphics cores of your processor$chip: faster than on the main cores, but the phone may get warm.",
+        )
         FocusOfferKind.CPU -> tr(
             "Чтобы убирать голос прямо на телефоне, нужна нейросеть: около $mb МБ. NPU вашего процессора$chip " +
                 "пока не поддерживается, поэтому она будет работать на обычном процессоре: телефон будет греться " +
@@ -50,13 +56,13 @@ fun FocusModelDialog(offer: FocusModelOffer, onAnswer: (Boolean) -> Unit) {
                 "and drain faster.",
         )
         FocusOfferKind.CPU_AFTER_NPU_FAIL -> tr(
-            "NPU не запустился. Чтобы Фокус работал на обычном процессоре, нужна ещё одна нейросеть: около $mb МБ. " +
+            "Ускоритель (NPU или видеоядро) не запустился. Чтобы Фокус работал на обычном процессоре, нужна ещё одна нейросеть: около $mb МБ. " +
                 "Телефон будет греться и быстрее садиться.",
-            "The NPU did not start. To run Focus on the main CPU, another neural network is needed: about $mb MB. " +
+            "The accelerator (NPU or GPU) did not start. To run Focus on the main CPU, another neural network is needed: about $mb MB. " +
                 "The phone will get warm and drain faster.",
         )
     }
-    val weakWarning = offer.kind != FocusOfferKind.NPU && offer.weakCpu
+    val weakWarning = (offer.kind == FocusOfferKind.CPU || offer.kind == FocusOfferKind.CPU_AFTER_NPU_FAIL) && offer.weakCpu
     // A stray tap next to the dialog must not answer for the user: only the buttons and Back do.
     Dialog(onDismissRequest = { onAnswer(false) }, properties = DialogProperties(dismissOnClickOutside = false)) {
         Column(

@@ -97,6 +97,10 @@ int xc_engine_pause(xc_engine* e, int32_t fade_ms);
 int xc_engine_seek(xc_engine* e, int64_t sample);
 void xc_engine_set_volume(xc_engine* e, float volume);       /* 0..1, smoothed over 20 ms */
 void xc_engine_set_vocal_off(xc_engine* e, int32_t on);      /* instrumental when ready, 25 ms ramp */
+/* Debug capture of the next `frames` output frames (6 floats each: outL outR origL origR g host_mix). */
+void xc_engine_tap_start(xc_engine* e, int64_t frames);
+/* Copies the capture once full and returns its frames; while filling returns minus the frames so far. */
+int64_t xc_engine_tap_read(xc_engine* e, float* dst, int64_t max_frames);
 int xc_engine_status_get(xc_engine* e, xc_engine_status* out);
 /* Returns 1 and fills `out` if an event was pending, 0 otherwise. */
 int xc_engine_poll_event(xc_engine* e, xc_event* out);

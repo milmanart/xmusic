@@ -33,6 +33,9 @@ constexpr int64_t kResumeAheadMs = 3000;     // ... and resume at this much
 constexpr int64_t kInstOnMs = 1000;          // instrumental on when this much is ready (§4.4)
 constexpr int64_t kInstOffMs = 300;          // back to the original below this
 constexpr int64_t kInstBackMs = 2000;        // return to the instrumental only at this much
+// Back to the PC's instrumental after it ran dry only at this much: the PC and the phone's NPU are two different
+// separations, and flipping between them every few seconds is audible (owner's "two tracks", 08.12.2026).
+constexpr int64_t kHostBackMs = 6000;
 constexpr float kVocalRampMs = 25.f;
 
 int64_t now_ms() {
@@ -343,6 +346,22 @@ void Engine::push_event(int type, int64_t arg, int64_t track_id) {
     cb_events_.push(e);  // dropped if the app stopped polling (status still has the truth)
 }
 
+void Engine::tap_start(int64_t frames) {
+    tap_cap_.store(0, std::memory_order_release);
+    tap_len_.store(0, std::memory_order_release);
+    tap_.assign(static_cast<size_t>(frames) * 6, 0.f);
+    tap_cap_.store(frames, std::memory_order_release);
+}
+
+int64_t Engine::tap_read(float* dst, int64_t max_frames) {
+    const int64_t cap = tap_cap_.load(std::memory_order_acquire);
+    const int64_t n = tap_len_.load(std::memory_order_acquire);
+    if (cap == 0 || n < cap) return -n;  // still filling: minus the frames so far
+    const int64_t m = std::min(n, max_frames);
+    std::copy(tap_.begin(), tap_.begin() + m * 6, dst);
+    return m;
+}
+
 void Engine::render(float* out, uint32_t frames) {
     Command c;
     uint64_t napplied = 0;
@@ -501,8 +520,10 @@ void Engine::render(float* out, uint32_t frames) {
         int64_t inst_run = 0, local_run = 0, host_run = 0;
         if (cb_.vocal || cb_.g > 0.f) {
             local_run = t->inst.ready_run(cb_.cursor, ms(kInstBackMs));
-            host_run = t->host_inst.ready_run(cb_.cursor, ms(kInstBackMs));
-            const int64_t host_threshold = ms(cb_.host_on ? kInstOffMs : kInstBackMs);
+            host_run = t->host_inst.ready_run(cb_.cursor, ms(kHostBackMs));
+            // Without the phone's own instrumental the PC's is taken at the usual 2 s; next to it only at 6 s.
+            const int64_t host_back = local_run >= std::min(ms(kInstOffMs), remaining) ? ms(kHostBackMs) : ms(kInstBackMs);
+            const int64_t host_threshold = cb_.host_on ? ms(kInstOffMs) : host_back;
             cb_.host_on = cb_.vocal && host_run >= std::min(host_threshold, remaining);
             if (!cb_.host_on && cb_.host_mix == 0.f) host_run = 0;
             inst_run = std::max(local_run, host_run);
@@ -561,6 +582,17 @@ void Engine::render(float* out, uint32_t frames) {
             const float k = a * cb_.vol * (1.f / 32768.f);
             o[2 * i] = l * k;
             o[2 * i + 1] = r * k;
+            {
+                const int64_t cap = tap_cap_.load(std::memory_order_acquire);
+                const int64_t n = tap_len_.load(std::memory_order_relaxed);
+                if (n < cap) {
+                    float* p = tap_.data() + n * 6;
+                    p[0] = o[2 * i]; p[1] = o[2 * i + 1];
+                    p[2] = o16[2 * i] * (1.f / 32768.f); p[3] = o16[2 * i + 1] * (1.f / 32768.f);
+                    p[4] = g; p[5] = cb_.host_mix;
+                    tap_len_.store(n + 1, std::memory_order_release);
+                }
+            }
         }
         if (xf) {
             cb_.xf_from += got;

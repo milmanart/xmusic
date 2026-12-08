@@ -74,6 +74,10 @@ public:
     bool poll_event(xc_event* out);
 
     void render(float* out, uint32_t frames);  // audio callback
+    // Debug capture (Focus echo hunt): the next `frames` output frames, each with the original at the same cursor and
+    // the mix state. Layout per frame: outL, outR, origL, origR, g, host_mix. Read once it is full.
+    void tap_start(int64_t frames);
+    int64_t tap_read(float* dst, int64_t max_frames);
     void on_notification(const ma_device_notification* n);
 
 private:
@@ -127,6 +131,9 @@ private:
     std::atomic<uint64_t> cmd_pushed_{0};
     std::atomic<uint64_t> cmd_applied_{0};
     CbState cb_;
+    std::vector<float> tap_;
+    std::atomic<int64_t> tap_cap_{0};
+    std::atomic<int64_t> tap_len_{0};
     std::atomic<float> volume_{1.f};
 
     SpscRing<xc_event, 128> cb_events_;

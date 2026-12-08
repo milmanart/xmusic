@@ -31,6 +31,16 @@ JNIEXPORT void JNICALL FN(engineSetVocalOff)(JNIEnv*, jobject, jlong e, jboolean
     xc_engine_set_vocal_off(E(e), on ? 1 : 0);
 }
 
+JNIEXPORT void JNICALL FN(engineTapStart)(JNIEnv*, jobject, jlong e, jlong frames) { xc_engine_tap_start(E(e), frames); }
+JNIEXPORT jlong JNICALL FN(engineTapRead)(JNIEnv* env, jobject, jlong e, jfloatArray dst) {
+    if (!dst) return 0;
+    const jsize n = env->GetArrayLength(dst);
+    std::vector<float> buf(static_cast<size_t>(n));
+    const int64_t got = xc_engine_tap_read(E(e), buf.data(), n / 6);
+    if (got > 0) env->SetFloatArrayRegion(dst, 0, static_cast<jsize>(got * 6), buf.data());
+    return got;
+}
+
 // out: [state, buffering, cursor, framesPlayed, underruns, sampleRate, vocalMix, trackId, softPauses]
 JNIEXPORT void JNICALL FN(engineStatus)(JNIEnv* env, jobject, jlong e, jlongArray out) {
     xc_engine_status s;

@@ -82,6 +82,8 @@ data class PlayerUi(
     val vocalReady: Boolean = false,
     /** 0..100 while the on-device M4 model is downloading for the first time, else null. */
     val vocalDownloadPct: Int? = null,
+    /** Focus on and the phone's NPU compiling the model for the first time. */
+    val vocalPreparing: Boolean = false,
     /** Short source badge while Focus mode is active (`НПУ`, `CPU`, `Транс с компа`), else null. */
     val focusBadge: String? = null,
 ) {
@@ -1040,6 +1042,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             vocalOnAt = 0L
         }
         val dlPct = (offload?.localState?.value as? win.milmanart.xmusic.offload.LocalFocusState.Downloading)?.pct
+        val preparing = offload?.localState?.value == win.milmanart.xmusic.offload.LocalFocusState.Compiling
         val fBadge = if (vocalOff) offload?.focusBadge() else null
         _ui.update {
             it.copy(
@@ -1047,6 +1050,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 load = load,
                 vocalReady = vocalReady,
                 vocalDownloadPct = if (vocalOff) dlPct else null,
+                vocalPreparing = vocalOff && preparing && !vocalReady,
                 focusBadge = fBadge,
             )
         }
@@ -1129,6 +1133,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             vocalOff = st.vocalOff,
             vocalReady = focus?.ready == true,
             vocalDownloadPct = null,
+            vocalPreparing = false,
             focusBadge = focus?.label,
         )
         if (next != _ui.value) _ui.value = next

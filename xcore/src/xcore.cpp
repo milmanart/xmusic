@@ -55,6 +55,10 @@ int xc_engine_pause(xc_engine* e, int32_t fade_ms) { return e ? e->e->pause(fade
 int xc_engine_seek(xc_engine* e, int64_t sample) { return e ? e->e->seek(sample) : XC_ERR_ARG; }
 void xc_engine_set_volume(xc_engine* e, float volume) { if (e) e->e->set_volume(volume); }
 void xc_engine_set_vocal_off(xc_engine* e, int32_t on) { if (e) e->e->set_vocal_off(on != 0); }
+void xc_engine_tap_start(xc_engine* e, int64_t frames) { if (e && frames > 0) e->e->tap_start(frames); }
+int64_t xc_engine_tap_read(xc_engine* e, float* dst, int64_t max_frames) {
+    return (e && dst) ? e->e->tap_read(dst, max_frames) : 0;
+}
 
 int xc_engine_status_get(xc_engine* e, xc_engine_status* out) {
     if (!e || !out) return XC_ERR_ARG;

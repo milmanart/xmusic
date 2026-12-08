@@ -704,6 +704,8 @@ private fun statusLine(ui: PlayerUi, song: Song?): String {
             ui.remoteDevice != null -> song.artistLine
             ui.vocalOff && ui.vocalDownloadPct != null ->
                 tr("Скачиваю модель · ${ui.vocalDownloadPct} %", "Downloading the model · ${ui.vocalDownloadPct} %")
+            ui.vocalOff && ui.vocalPreparing ->
+                tr("Настраиваю НПУ, в первый раз до 2 мин…", "Setting up the NPU, up to 2 min the first time…")
             else -> song.artistLine
         }
     }

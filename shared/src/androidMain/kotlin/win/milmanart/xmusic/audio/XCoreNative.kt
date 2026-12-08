@@ -18,6 +18,8 @@ internal object XCoreNative {
     external fun engineSeek(e: Long, sample: Long): Int
     external fun engineSetVolume(e: Long, v: Float)
     external fun engineSetVocalOff(e: Long, on: Boolean)
+    external fun engineTapStart(e: Long, frames: Long)
+    external fun engineTapRead(e: Long, dst: FloatArray): Long
     external fun engineStatus(e: Long, out: LongArray)
     external fun enginePollEvent(e: Long, out: LongArray): Boolean
 

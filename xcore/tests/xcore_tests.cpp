@@ -325,7 +325,7 @@ static void test_host_handoff() {
     CHECK(track->orig.ready_run(0, sr * 8) == sr * 8);
 
     std::vector<int16_t> local(sr * 8 * 2, 4096);
-    std::vector<int16_t> host(sr * 5 * 2, -4096);
+    std::vector<int16_t> host(sr * 8 * 2, -4096);
     auto local_epoch = track->inst_reset();
     CHECK(track->inst_write(local_epoch, 0, local.data(), sr * 8) == XC_OK);
     std::vector<float> out(960 * 2);
@@ -339,7 +339,11 @@ static void test_host_handoff() {
     CHECK(!track->host_inst_selected.load());
     CHECK(std::fabs(out.back() - 0.125f) < 0.001f);
 
-    CHECK(track->inst_write(host_epoch, sr, host.data() + sr * 2, sr * 4, true) == XC_OK);
+    // Next to a ready local instrumental the PC's is taken only at >= 6 s (not 2 s): 4 s more is not enough yet.
+    CHECK(track->inst_write(host_epoch, sr, host.data() + sr * 2, sr * 3, true) == XC_OK);
+    engine.render(out.data(), 960);
+    CHECK(!track->host_inst_selected.load());
+    CHECK(track->inst_write(host_epoch, sr * 4, host.data() + sr * 8, sr * 3, true) == XC_OK);
     float last = out.back(), jump = 0.f;
     auto render = [&] {
         engine.render(out.data(), 960);
@@ -355,11 +359,11 @@ static void test_host_handoff() {
     // Link stops delivering. The restarted local worker can reset and fill its own buffer
     // without cutting the already-playing PC audio.
     local_epoch = track->inst_reset();
-    CHECK(track->inst_ready_until(0, true) == sr * 5);
+    CHECK(track->inst_ready_until(0, true) == sr * 7);
     CHECK(track->inst_write(local_epoch, sr, local.data() + sr * 2, sr * 7) == XC_OK);
     render();
     CHECK(track->host_inst_selected.load());
-    for (int i = 0; i < 250; ++i) render();
+    for (int i = 0; i < 345; ++i) render();  // past the 7 s of PC audio, still inside the 8 s local
     CHECK(!track->host_inst_selected.load());
     CHECK(std::fabs(out.back() - 0.125f) < 0.001f);
     CHECK(jump < 0.003f);

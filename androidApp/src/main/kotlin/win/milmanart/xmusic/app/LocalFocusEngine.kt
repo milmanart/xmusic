@@ -818,6 +818,7 @@ class LocalFocusEngine(
             if (candidateContext.isFile) maybeUsePreparedQnn()
             if (session == null && !candidateContext.isFile && !candidateRejected) {
                 // First start on this firmware: wait for the NPU compilation instead of fetching the CPU model.
+                if (active) _state.value = LocalFocusState.Compiling
                 prepareQnnContext(ortEnv)
                 candidatePreparation?.join()
                 maybeUsePreparedQnn()

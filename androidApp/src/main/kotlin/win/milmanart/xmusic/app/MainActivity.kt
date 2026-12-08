@@ -46,6 +46,7 @@ class MainActivity : ComponentActivity() {
             // QA only: the separator answers 0.5 × the window centre without the model; `focus_host=1|0` acts like the
             // settings switch (1 = takeover).
             if (intent?.getStringExtra("focus_host_mock") == "1") app.localFocus.focusHostMock = true
+            startFocusTap(intent)
             when (intent?.getStringExtra("focus_host")) {
                 "1" -> app.focusHost.enable(byUser = true)
                 "0" -> app.focusHost.disable(byUser = true)
@@ -119,6 +120,30 @@ class MainActivity : ComponentActivity() {
                     PlaybackService.start(this@MainActivity)
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (isDebuggable()) startFocusTap(intent)
+    }
+
+    /** Echo hunt (debug builds): `--es focus_tap <seconds>` records what goes to the speaker into files/focus_tap.f32. */
+    private fun startFocusTap(i: Intent?) {
+        val secs = i?.getStringExtra("focus_tap")?.toIntOrNull()?.takeIf { it in 1..120 } ?: return
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val frames = secs * 48_000
+            win.milmanart.xmusic.audio.EngineTap.start(frames.toLong())
+            xlog("focusTap: recording $secs s")
+            var data: FloatArray? = null
+            while (data == null) {
+                kotlinx.coroutines.delay(500)
+                data = win.milmanart.xmusic.audio.EngineTap.read(frames)
+            }
+            val buf = java.nio.ByteBuffer.allocate(data.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buf.asFloatBuffer().put(data)
+            java.io.File(filesDir, "focus_tap.f32").writeBytes(buf.array())
+            xlog("focusTap: saved ${data.size / 6} frames")
         }
     }
 

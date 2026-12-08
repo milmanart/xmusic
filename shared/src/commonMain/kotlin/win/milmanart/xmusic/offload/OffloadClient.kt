@@ -149,6 +149,7 @@ class OffloadClient(
         return when (val ls = localFocus?.state?.value) {
             is LocalFocusState.Downloading -> tr("НПУ · ${ls.pct}%", "NPU · ${ls.pct}%")
             LocalFocusState.Loading -> tr("НПУ…", "NPU…")
+            LocalFocusState.Compiling -> tr("НПУ: настройка…", "NPU: setting up…")
             is LocalFocusState.Active -> ls.backend
             is LocalFocusState.NeedsConsent -> tr("Нужна модель", "Model needed")
             is LocalFocusState.Unavailable -> ls.hint ?: tr("Фокус недоступен", "Focus unavailable")
@@ -352,7 +353,9 @@ class OffloadClient(
     private fun checkHostGap(job: OffloadJob, n: OffloadNow, hostSelected: Boolean, remaining: Long): Boolean {
         if (hostSelected) job.hadHostAudio = true
         val ahead = (n.track.instReadyUntil(n.cursor, host = true) - n.cursor).coerceAtLeast(0)
-        val starved = job.hadHostAudio && !hostSelected && n.cursor >= job.floor &&
+        // The first seconds of a job are the PC model's and Wi-Fi's cold start: a dip there is no reason to give
+        // the PC up for the whole track (that left the phone on its NPU, owner's log 08.12.2026 15:34).
+        val starved = job.hadHostAudio && !hostSelected && n.cursor >= job.floor + HOST_GAP_GRACE_SAMPLES &&
             ahead < min(HOST_GAP_SAMPLES, remaining)
         val nowMs = Platform.monoMs()
         while (job.gapTimes.firstOrNull()?.let { nowMs - it > HOST_GAP_WINDOW_MS } == true) job.gapTimes.removeFirst()
@@ -987,6 +990,7 @@ class OffloadClient(
         const val HOST_BACKUP_RELEASE_SAMPLES = 7L * OFFLOAD_SR
         const val HOST_GAP_SAMPLES = 300L * OFFLOAD_SR / 1000L
         const val HOST_GAP_WINDOW_MS = 30_000L
+        const val HOST_GAP_GRACE_SAMPLES = 15L * OFFLOAD_SR
         const val NPU_SWITCH_BUFFER_SAMPLES = 3L * OFFLOAD_SR
         const val NPU_KEEP_BUFFER_SAMPLES = OFFLOAD_SR.toLong()
         const val LOW_BUFFER_LOG_INTERVAL_MS = 5_000L
