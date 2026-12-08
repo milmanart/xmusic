@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.app.update.Resume
+import win.milmanart.xmusic.offload.LocalFocusState
 import win.milmanart.xmusic.ui.App
 import win.milmanart.xmusic.xlog
 
@@ -65,6 +66,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val focusHostUi by app.focusHost.ui.collectAsState()
+            val focusState by app.localFocus.state.collectAsState()
             // The host lives in a foreground service; its «Выключить» notification needs the permission too.
             LaunchedEffect(focusHostUi.enabled) { if (focusHostUi.enabled) askNotificationsOnce() }
             App(
@@ -78,6 +80,8 @@ class MainActivity : ComponentActivity() {
                 onFocusHostToggle = { on ->
                     if (on) app.focusHost.enable(byUser = true) else app.focusHost.disable(byUser = true)
                 },
+                focusModelOffer = (focusState as? LocalFocusState.NeedsConsent)?.offer,
+                onFocusModelAnswer = { app.localFocus.answerModelOffer(it) },
                 onGoogleSignIn = { signInWithGoogle(this@MainActivity) },
                 onYouTubeSignIn = { startActivity(Intent(this@MainActivity, YouTubeLoginActivity::class.java)) },
                 onYouTubeSignOut = { app.saveYouTubeCookie(null) },

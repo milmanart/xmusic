@@ -150,7 +150,8 @@ class OffloadClient(
             is LocalFocusState.Downloading -> tr("НПУ · ${ls.pct}%", "NPU · ${ls.pct}%")
             LocalFocusState.Loading -> tr("НПУ…", "NPU…")
             is LocalFocusState.Active -> ls.backend
-            is LocalFocusState.Unavailable -> tr("Фокус недоступен", "Focus unavailable")
+            is LocalFocusState.NeedsConsent -> tr("Нужна модель", "Model needed")
+            is LocalFocusState.Unavailable -> ls.hint ?: tr("Фокус недоступен", "Focus unavailable")
             else -> tr("Поиск хоста…", "Looking for a host…")
         }
     }
@@ -848,7 +849,7 @@ class OffloadClient(
                 setStatus(OffloadStatus.UNAVAILABLE)
                 if (!toastShown) {
                     toastShown = true
-                    toast?.invoke(tr("Режим фокуса сейчас недоступен", "Focus mode is unavailable right now"))
+                    toast?.invoke(lfs.hint ?: tr("Режим фокуса сейчас недоступен", "Focus mode is unavailable right now"))
                     xlog("offload: unavailable ($reason; local=${lfs.reason})")
                 }
             } else {

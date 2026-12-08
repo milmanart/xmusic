@@ -72,6 +72,7 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Tile
+import win.milmanart.xmusic.offload.FocusModelOffer
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.update.UpdateControl
@@ -152,6 +153,8 @@ fun App(
     onCopyText: ((String) -> Boolean)? = null,
     focusHost: FocusHostUi = FocusHostUi(),
     onFocusHostToggle: ((Boolean) -> Unit)? = null,
+    focusModelOffer: FocusModelOffer? = null,
+    onFocusModelAnswer: (Boolean) -> Unit = {},
 ) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
@@ -496,6 +499,10 @@ fun App(
                             onClose = { showQrSyncSheet = false; qrAutoLaunch = false },
                             onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
                         )
+                    }
+                    // A missing Focus model: the whole app asks once, at the root, before anything is downloaded.
+                    if (focusModelOffer != null) {
+                        FocusModelDialog(focusModelOffer, onFocusModelAnswer)
                     }
                 }
             }

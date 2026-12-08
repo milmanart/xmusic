@@ -50,6 +50,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.audio.MdxNative
+import win.milmanart.xmusic.offload.FocusModelOffer
+import win.milmanart.xmusic.offload.FocusOfferKind
 import win.milmanart.xmusic.offload.LocalFocus
 import win.milmanart.xmusic.offload.LocalFocusState
 import win.milmanart.xmusic.offload.OffloadNow
@@ -72,11 +74,18 @@ class LocalFocusEngine(
 
     private val _state = MutableStateFlow<LocalFocusState>(LocalFocusState.Idle)
     override val state: StateFlow<LocalFocusState> = _state.asStateFlow()
-    private val hasPortableQnn: Boolean by lazy {
-        supportsQnnPlugin() &&
-            runCatching { context.assets.list("qnn-models")?.contains(QNN_CANDIDATE_ASSET.substringAfterLast('/')) == true }
-                .getOrDefault(false)
-    }
+    // The Snapdragon NPU payload (compiler, DSP skel of this phone, quantized model) is not in the APK: it comes as
+    // the Focus pack on first use, after the user agreed to the download (see askOffer).
+    private val pack = FocusPack(context, http)
+    private val device: FocusDevice by lazy { FocusDevice.detect(context) }
+    private val hasPortableQnn: Boolean by lazy { supportsQnnPlugin() && pack.model != null }
+
+    // The download question (spec AC7): one open question at a time; a «No» holds until Focus is switched on again.
+    @Volatile private var offerAnswer: CompletableDeferred<Boolean>? = null
+    @Volatile private var offerDeclined = false
+
+    private class OfferDeclined : Exception("model download declined")
+    private class NpuNeedsRestart : Exception("the NPU appears after an app restart")
 
     @Volatile private var active = false
     private var nowProvider: (() -> OffloadNow?)? = null
@@ -179,15 +188,40 @@ class LocalFocusEngine(
         xlog("localFocus: $message")
     }
 
+    override fun answerModelOffer(accept: Boolean) {
+        offerAnswer?.complete(accept)
+    }
+
+    /** Shows the download question (the app renders [LocalFocusState.NeedsConsent]) and waits for the answer. */
+    private suspend fun askOffer(offer: FocusModelOffer): Boolean {
+        val answer = CompletableDeferred<Boolean>()
+        offerAnswer?.cancel()
+        offerAnswer = answer
+        // Host jobs must not wait for a dialog nobody may be looking at: they fail until the answer is in.
+        failHostQueue()
+        _state.value = LocalFocusState.NeedsConsent(offer)
+        diagnostic("asking to download ${offer.downloadBytes / 1_048_576} MB (${offer.kind}, ${offer.chip.ifBlank { "unknown chip" }})")
+        return try {
+            answer.await().also { diagnostic(if (it) "download accepted" else "download declined") }
+        } finally {
+            if (offerAnswer === answer) offerAnswer = null
+            // The dialog closes on any state change; a host-only engine (Focus itself off) shows nothing.
+            if (_state.value is LocalFocusState.NeedsConsent) {
+                _state.value = if (active) LocalFocusState.Loading else LocalFocusState.Idle
+            }
+        }
+    }
+
     override fun setActive(active: Boolean, now: () -> OffloadNow?) {
         scope.launch {
             nowProvider = now
             if (this@LocalFocusEngine.active == active) {
-                if (active && workerJob?.isActive != true && Platform.monoMs() >= retryAt) startWorker()
+                if (active && workerJob?.isActive != true && Platform.monoMs() >= retryAt && !offerDeclined) startWorker()
                 return@launch
             }
             this@LocalFocusEngine.active = active
             if (active) {
+                offerDeclined = false
                 localGen += 1L
                 idleUnloadJob?.cancel()
                 idleUnloadJob = null
@@ -222,6 +256,7 @@ class LocalFocusEngine(
 
     private fun applyHostEnabled(on: Boolean) {
         if (on) {
+            offerDeclined = false
             hostFailed = false
             idleUnloadJob?.cancel()
             idleUnloadJob = null
@@ -245,7 +280,7 @@ class LocalFocusEngine(
             mockSeparate(window, out)
             return true
         }
-        if (!hostEnabled) return false
+        if (!hostEnabled || offerDeclined || offerAnswer != null) return false
         if (hostFailed) {
             // The worker died (model load/run error). Hosting alone restarts nothing else, so retry after the pause.
             if (Platform.monoMs() < retryAt) return false
@@ -284,7 +319,9 @@ class LocalFocusEngine(
                 val devices = synchronized(qnnLock) {
                     qnnDevices ?: discoverQnnDevices(OrtEnvironment.getEnvironment()).also { qnnDevices = it }
                 }
-                devices.any { it.device.type == OrtHardwareDeviceType.NPU }
+                devices.any { it.device.type == OrtHardwareDeviceType.NPU } ||
+                    (device.vendor == SocVendor.QUALCOMM && device.htpArch != null &&
+                        pack.missing(pack.required(device.htpArch)).isNotEmpty())
             }.getOrDefault(false)
             _npuAvailable.value = available
             xlog("localFocus: NPU ${if (available) "available" else "unavailable"}")
@@ -307,6 +344,29 @@ class LocalFocusEngine(
                     runLoop()
                 } catch (e: CancellationException) {
                     throw e
+                } catch (_: NpuNeedsRestart) {
+                    offerDeclined = true
+                    closeSession()
+                    if (active) {
+                        _state.value = LocalFocusState.Unavailable(
+                            "NPU needs an app restart",
+                            tr("Перезапустите приложение, чтобы включить NPU", "Restart the app to turn the NPU on"),
+                        )
+                    }
+                    hostFailed = true
+                    failHostQueue()
+                } catch (_: OfferDeclined) {
+                    // No download, no retries: asked again only when Focus (or the host) is switched on again.
+                    offerDeclined = true
+                    closeSession()
+                    if (active) {
+                        _state.value = LocalFocusState.Unavailable(
+                            "model download declined",
+                            tr("Фокус: модель не скачана", "Focus: model not downloaded"),
+                        )
+                    }
+                    hostFailed = true
+                    failHostQueue()
                 } catch (t: Throwable) {
                     val msg = "${t::class.simpleName}: ${t.message ?: "error"}"
                     diagnostic(msg)
@@ -336,21 +396,25 @@ class LocalFocusEngine(
         }
     }
 
-    /** The FP32 model for the CPU/NNAPI paths, downloaded only when one of them is really needed. */
-    private suspend fun cpuModel(): File {
+    /**
+     * The FP32 model for the CPU/NNAPI paths, downloaded only when one of them is really needed, and only after the
+     * user agreed ([kind] picks the wording: no supported NPU, or the NPU failed).
+     */
+    private suspend fun cpuModel(kind: FocusOfferKind = FocusOfferKind.CPU_AFTER_NPU_FAIL): File {
         activeModelFile?.takeIf { it.isFile }?.let { return it }
+        val raw = File(context.filesDir, "models/$MODEL_FILE")
+        if (!(raw.isFile && raw.length() == MODEL_SIZE)) {
+            if (!askOffer(FocusModelOffer(MODEL_SIZE, kind, device.label, device.weakCpu))) throw OfferDeclined()
+        }
         val staticModel = ensureStaticModel(ensureModel())
         activeModelFile = staticModel
         return staticModel
     }
 
     private suspend fun runLoop() {
-        // A phone whose NPU context is already compiled runs the quantized model from the APK: the 59 MB FP32
-        // download (and its static copy) is skipped and only fetched if the NPU path ever fails.
-        val npuCached = hasPortableQnn && candidateContext.isFile && !candidateRejected
-        if (!npuCached) cpuModel()
-        if (!active && !hostEnabled) return
-        ensureSession { cpuModel() }
+        // An NPU phone runs the quantized model of the Focus pack: the 59 MB FP32 download (and its static copy) is
+        // skipped and only fetched (after asking) if the NPU path ever fails.
+        ensureSession()
         if (!active && !hostEnabled) return
         publishLocalActive()
 
@@ -732,7 +796,7 @@ class LocalFocusEngine(
         }
     }
 
-    private suspend fun ensureSession(modelFile: suspend () -> File) = withContext(Dispatchers.IO) {
+    private suspend fun ensureSession() = withContext(Dispatchers.IO) {
         if (session != null) return@withContext
         if (active) _state.value = LocalFocusState.Loading
         diagnostic("initializing ONNX Runtime")
@@ -740,16 +804,81 @@ class LocalFocusEngine(
         synchronized(qnnLock) {
             qnnDevices ?: discoverQnnDevices(ortEnv).also { qnnDevices = it }
         }
-        if (hasPortableQnn && qnnDevice(OrtHardwareDeviceType.NPU) != null) {
+        diagnostic("device: ${device.label.ifBlank { "unknown SoC" }}, ${device.cores} cores, " +
+            "${device.maxFreqMhz} MHz, ${device.ramMb} MB RAM${if (device.weakCpu) ", weak CPU" else ""}")
+        if (npuCandidate()) {
             backendTier = 4
-            if (candidateContext.isFile) maybeUsePreparedQnn()
-            if (session == null) {
-                createCpuSession(ortEnv, modelFile())
-                if (!candidateRejected) prepareQnnContext(ortEnv)
+            ensurePack()
+            if (active) _state.value = LocalFocusState.Loading
+            if (qnnDevice(OrtHardwareDeviceType.NPU) == null) {
+                refreshQnnDevices(ortEnv)
+                // Not the CPU model on top of the pack just downloaded: the next start sees the NPU with its skels.
+                if (qnnDevice(OrtHardwareDeviceType.NPU) == null) throw NpuNeedsRestart()
             }
+            if (candidateContext.isFile) maybeUsePreparedQnn()
+            if (session == null && !candidateContext.isFile && !candidateRejected) {
+                // First start on this firmware: wait for the NPU compilation instead of fetching the CPU model.
+                prepareQnnContext(ortEnv)
+                candidatePreparation?.join()
+                maybeUsePreparedQnn()
+            }
+            if (session == null) createCpuSession(ortEnv, cpuModel(FocusOfferKind.CPU_AFTER_NPU_FAIL))
         } else {
-            openTierSession(ortEnv, modelFile())
+            openTierSession(ortEnv, cpuModel(FocusOfferKind.CPU))
         }
+    }
+
+    /**
+     * The NPU path is offered when QNN reports an NPU, or (before the pack is here) when the SoC table names a
+     * Snapdragon with a Hexagon NPU: QNN may only see its NPU once the DSP skels are on the phone.
+     */
+    private fun npuCandidate(): Boolean {
+        if (!hasPortableQnn || npuBroken) return false
+        if (qnnDevice(OrtHardwareDeviceType.NPU) != null) return true
+        return device.vendor == SocVendor.QUALCOMM && device.htpArch != null &&
+            pack.missing(pack.required(htpArch())).isNotEmpty()
+    }
+
+    /** Asks QNN for its devices again (the skels have just arrived); the NPU may need an app restart otherwise. */
+    private fun refreshQnnDevices(ortEnv: OrtEnvironment) {
+        val epName = runCatching { getEpName() }.getOrNull() ?: return
+        val devices = runCatching { ortEnv.epDevices.filter { it.epName == epName } }.getOrNull() ?: return
+        synchronized(qnnLock) { qnnDevices = devices }
+        _npuAvailable.value = devices.any { it.device.type == OrtHardwareDeviceType.NPU }
+        diagnostic("QNN devices after the pack: ${devices.joinToString { it.device.type.name }.ifEmpty { "none" }}" +
+            if (_npuAvailable.value == true) "" else " (the NPU is tried again on the next app start)")
+    }
+
+    /** The NPU files of the Focus pack for this phone: asks once, then downloads only what is missing. */
+    private suspend fun ensurePack() {
+        val need = pack.missing(pack.required(htpArch()))
+        if (need.isEmpty()) return
+        val offer = FocusModelOffer(need.sumOf { it.gzSize }, FocusOfferKind.NPU, device.label, device.weakCpu)
+        if (!askOffer(offer)) throw OfferDeclined()
+        val t0 = Platform.monoMs()
+        var lastPct = -1
+        if (active) _state.value = LocalFocusState.Downloading(0, 0L, need.sumOf { it.size })
+        pack.download(need) { done, total ->
+            val pct = if (total > 0) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
+            if (pct != lastPct) {
+                lastPct = pct
+                if (active) _state.value = LocalFocusState.Downloading(pct, done, total)
+            }
+        }
+        diagnostic("Focus pack ready: ${need.joinToString { it.name }} in ${(Platform.monoMs() - t0) / 1000}s")
+    }
+
+    /**
+     * The Hexagon generation: what an earlier NPU run recorded, else the stub libQnnHtp already loaded, else the SoC
+     * table; null means "not known" and the pack brings every skel (the unused ones go once the NPU worked).
+     */
+    private fun htpArch(): Int? {
+        runCatching { File(pack.libDir, ARCH_MARKER).takeIf { it.isFile }?.readText()?.trim()?.toIntOrNull() }
+            .getOrNull()?.let { return it }
+        runCatching {
+            File("/proc/self/maps").readLines().mapNotNull { STUB_RE.find(it)?.groupValues?.get(1) }.distinct().singleOrNull()
+        }.getOrNull()?.toIntOrNull()?.let { return it }
+        return device.htpArch
     }
 
     private fun supportsQnnPlugin(): Boolean =
@@ -763,11 +892,10 @@ class LocalFocusEngine(
         return try {
             // Let the QNN provider detect the device. Snapdragon firmware can advertise QTI.
             if (Build.VERSION.SDK_INT >= 31) diagnostic("QNN SoC: ${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}")
-            diagnostic("preparing Qualcomm DSP libraries")
-            val qnnDir = ensureQnnSkelDir()
+            // The skels arrive with the Focus pack, possibly after this: FastRPC reads the path when a session opens.
+            val qnnDir = pack.libDir.apply { mkdirs() }
             val natDir = context.applicationInfo.nativeLibraryDir
-            val qnnPrefix = if (qnnDir != null) "${qnnDir.absolutePath};" else ""
-            Os.setenv("ADSP_LIBRARY_PATH", "$qnnPrefix$natDir;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp", true)
+            Os.setenv("ADSP_LIBRARY_PATH", "${qnnDir.absolutePath};$natDir;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp", true)
             val epName = getEpName()
             ortEnv.registerExecutionProviderLibrary(epName, getLibraryPath())
             ortEnv.epDevices.filter { it.epName == epName }.also { devices ->
@@ -790,39 +918,6 @@ class LocalFocusEngine(
         addExecutionProvider(listOf(device), options)
     }
 
-    private fun ensureQnnSkelDir(): File? = runCatching {
-        val all = context.assets.list("qnn")?.filter { it.endsWith(".so") }.orEmpty()
-        if (all.isEmpty()) return null
-        val dir = File(context.filesDir, "qnn").apply { mkdirs() }
-        // Once the NPU has worked, only its own DSP generation is extracted (see trimAfterNpuReady).
-        val arch = runCatching { File(dir, ARCH_MARKER).takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
-        val names = all.filter { arch == null || it == "libQnnHtpV${arch}Skel.so" }.ifEmpty { all }
-        val pkgVer = runCatching {
-            val info = context.packageManager.getPackageInfo(context.packageName, 0)
-            if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode.toString()
-            else @Suppress("DEPRECATION") info.versionCode.toString()
-        }.getOrDefault("0")
-        val marker = File(dir, ".ver")
-        val fresh = marker.isFile && runCatching { marker.readText().trim() == pkgVer }.getOrDefault(false) &&
-            names.all { File(dir, it).let { f -> f.isFile && f.length() > 100_000L } }
-        if (fresh) return dir
-        for (name in names) {
-            val dst = File(dir, name)
-            val tmp = File(dir, "$name.tmp")
-            tmp.delete()
-            context.assets.open("qnn/$name").use { inp ->
-                FileOutputStream(tmp).use { out -> inp.copyTo(out) }
-            }
-            if (!tmp.renameTo(dst)) {
-                tmp.copyTo(dst, overwrite = true)
-                tmp.delete()
-            }
-        }
-        marker.writeText(pkgVer)
-        xlog("localFocus: extracted ${names.size} QNN skels to ${dir.absolutePath}")
-        dir
-    }.onFailure { diagnostic("qnn skel extract failed (${it.message})") }.getOrNull()
-
     private suspend fun demoteBackend(ortEnv: OrtEnvironment) {
         val wasPortableQnn = backendName == QNN_PORTABLE_BACKEND
         if (wasPortableQnn) rejectCandidate()
@@ -843,26 +938,6 @@ class LocalFocusEngine(
         candidateRejected = false
         diagnostic("Rebuilding failed QNN U16/U8 context once in the background")
         prepareQnnContext(ortEnv)
-    }
-
-    private fun extractQnnCandidate(): File? {
-        val input = try {
-            context.assets.open(QNN_CANDIDATE_ASSET)
-        } catch (_: java.io.FileNotFoundException) {
-            return null
-        }
-        val model = File(context.filesDir, "models/inst_hq_4_qnn_u16u8.qa.onnx")
-        val temp = File(model.parentFile, "${model.name}.tmp")
-        return try {
-            input.use { from -> temp.outputStream().use { to -> from.copyTo(to) } }
-            if (!temp.renameTo(model)) error("could not install QNN candidate")
-            model
-        } catch (e: Exception) {
-            diagnostic("QNN candidate extraction failed (${e.message})")
-            null
-        } finally {
-            temp.delete()
-        }
     }
 
     private class AcceleratorStartDeferred(message: String, val timedOut: Boolean = false) : Exception(message)
@@ -915,7 +990,9 @@ class LocalFocusEngine(
             val temp = File(candidateContext.parentFile, "${candidateContext.name}.part")
             try {
                 diagnostic("preparing portable QNN U16/U8 model")
-                val model = extractQnnCandidate() ?: return@launch
+                val entry = pack.model ?: return@launch
+                val model = pack.fileFor(entry).takeIf { pack.isInstalled(entry) } ?: return@launch
+                if (!pack.preload()) diagnostic("QNN compiler library not loaded, compiling anyway")
                 createAcceleratedSession("QNN U16/U8 device compilation", QNN_COMPILE_MS) {
                     temp.delete()
                     try {
@@ -973,6 +1050,7 @@ class LocalFocusEngine(
         ) return
         val ortEnv = env ?: return
         if (!candidateContext.isFile) return
+        pack.preload()
         val profile = File(context.cacheDir, "xmusic-qnn-profile-${System.nanoTime()}")
         val prepared = try {
             createAcceleratedSession("cached QNN U16/U8") {
@@ -1031,15 +1109,18 @@ class LocalFocusEngine(
                 File(dir, ARCH_MARKER).writeText(arch)
                 val keep = "libQnnHtpV${arch}Skel.so"
                 var freed = 0L
-                dir.listFiles()?.filter { it.name.startsWith("libQnnHtpV") && it.name.endsWith("Skel.so") && it.name != keep }
-                    ?.forEach { freed += it.length(); it.delete() }
+                dir.listFiles()?.filter {
+                    it.name.startsWith("libQnnHtpV") && it.name != keep && it.name != "$keep.sha" &&
+                        (it.name.endsWith("Skel.so") || it.name.endsWith("Skel.so.sha"))
+                }?.forEach { freed += it.length(); it.delete() }
                 diagnostic("QNN skel V$arch kept, ${freed / 1_048_576} MB of other skels removed")
             }
         }.onFailure { diagnostic("QNN skel trim failed (${it.message})") }
         runCatching {
             val models = File(context.filesDir, "models")
             var freed = 0L
-            for (name in listOf(MODEL_FILE, STATIC_MODEL_FILE, "inst_hq_4_qnn_u16u8.qa.onnx")) {
+            // The quantized model stays (15 MB): a firmware update needs it to compile a new context.
+            for (name in listOf(MODEL_FILE, STATIC_MODEL_FILE)) {
                 val f = File(models, name)
                 if (f.isFile) { freed += f.length(); f.delete() }
             }
@@ -1065,6 +1146,7 @@ class LocalFocusEngine(
         modelFile: File,
     ): Boolean {
         if (backendTier == 0 && qnnDevice(OrtHardwareDeviceType.NPU) == null) backendTier = 1
+        pack.preload()
         if (backendTier == 0) {
             val ctxFile = File(modelFile.parentFile, CTX_CACHE_FILE)
             if (ctxFile.isFile && ctxFile.length() > 1024L) {
@@ -1313,7 +1395,8 @@ class LocalFocusEngine(
                 }
             }
             runCatching {
-                val keep = setOf(MODEL_FILE, STATIC_MODEL_FILE, CTX_CACHE_FILE, "inst_hq_4_qnn_u16u8.qa.onnx", current)
+                val keep = setOf(MODEL_FILE, STATIC_MODEL_FILE, CTX_CACHE_FILE, "inst_hq_4_qnn_u16u8.qa.onnx",
+                    "inst_hq_4_qnn_u16u8.qa.onnx.sha", current)
                 for (f in File(context.filesDir, "models").listFiles().orEmpty()) {
                     val n = f.name
                     when {
@@ -1324,13 +1407,11 @@ class LocalFocusEngine(
                 }
             }
             runCatching {
-                val skels = context.assets.list("qnn")?.filter { it.endsWith(".so") }?.toSet().orEmpty()
-                if (skels.isNotEmpty()) {
-                    for (f in File(context.filesDir, "qnn").listFiles().orEmpty()) {
-                        val n = f.name
-                        if (n == ".ver" || n == ARCH_MARKER) continue
-                        if (isTemp(n)) { if (old(f)) drop(f) } else if (n !in skels) drop(f)
-                    }
+                // The Focus pack's files (skels, compiler, GPU backend and their .sha markers) stay; only
+                // interrupted downloads and the marker of the old APK extraction go.
+                for (f in File(context.filesDir, "qnn").listFiles().orEmpty()) {
+                    val n = f.name
+                    if (n == ".ver" || (isTemp(n) && old(f))) drop(f)
                 }
             }
             if (freed > 0) xlog("localFocus: pruned stale NPU caches (${freed / 1_048_576} MB)")
@@ -1340,7 +1421,6 @@ class LocalFocusEngine(
         private const val STATIC_MODEL_FILE = "UVR-MDX-NET-Inst_HQ_4.static.onnx"
         private const val ARCH_MARKER = ".arch"
         private val STUB_RE = Regex("""libQnnHtpV(\d+)Stub\.so""")
-        private const val QNN_CANDIDATE_ASSET = "qnn-models/inst_hq_4_u16u8.onnx"
         private const val HTP_PERFORMANCE_MODE = "sustained_high_performance"
         private const val ACCELERATOR_INIT_MS = 20_000L
         private const val CTX_CACHE_FILE = "inst_hq_4_qnn_htp_qairt252.ctx.onnx"

@@ -1,5 +1,19 @@
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.Properties
+import java.util.zip.Deflater
+import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipFile
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 
 plugins {
     alias(libs.plugins.android.application)
@@ -88,10 +102,14 @@ android {
             useLegacyPackaging = true
             // Hexagon DSP skeletons are ELF32 QDSP6 (e_machine=164, 4KB-aligned) loaded by FastRPC from
             // ADSP_LIBRARY_PATH, never by Android's dynamic linker. Keeping them in lib/arm64-v8a makes
-            // Android 15/16 PackageInstaller reject the APK; extract them into assets/qnn/ instead.
+            // Android 15/16 PackageInstaller reject the APK; they are part of the Focus pack instead.
             excludes += listOf(
                 "**/libQnn*Skel.so",
                 "**/libQnnDsp*.so",
+                // W1: the 90 MB HTP prepare and the 13 MB GPU backend are Snapdragon-only and shipped as the
+                // "Focus pack" (https://xmusic.milmanart.win/updates/focus/<sha256>.gz) instead of the APK.
+                "**/libQnnHtpPrepare.so",
+                "**/libQnnGpu.so",
             )
         }
     }
@@ -102,43 +120,164 @@ val qnnSkelSource by configurations.creating {
     isCanBeConsumed = false
 }
 
-abstract class ExtractQnnSkelsTask : DefaultTask() {
+// W1: the Snapdragon-NPU payload (HTP prepare, GPU backend, the seven Hexagon skels and the quantized model) is no
+// longer packaged in the APK. It becomes a "Focus pack" published at <base><sha256>.gz, where the name is the lowercase
+// hex SHA-256 of the raw file; the APK only carries assets/focus-pack.json describing the files.
+val focusPackBase = "https://xmusic.milmanart.win/updates/focus/"
+
+@CacheableTask
+abstract class FocusPackTask : DefaultTask() {
     @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
     abstract val aarFiles: ConfigurableFileCollection
 
+    @get:InputFile
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val modelFile: RegularFileProperty
+
+    @get:Input
+    abstract val baseUrl: Property<String>
+
+    @get:Input
+    abstract val qnnVersion: Property<String>
+
     @get:OutputDirectory
-    abstract val outputDir: DirectoryProperty
+    abstract val packDir: DirectoryProperty
+
+    // The generated assets directory holds focus-pack.json only; it is wired into the variant below.
+    @get:OutputDirectory
+    abstract val assetsDir: DirectoryProperty
+
+    private class Entry(
+        val name: String,
+        val kind: String,
+        val arch: Int?,
+        val size: Long,
+        val sha256: String,
+        val gzSize: Long,
+    )
 
     @TaskAction
-    fun extract() {
-        val out = outputDir.get().asFile.resolve("qnn").apply { mkdirs() }
-        val skel = Regex("""jni/arm64-v8a/libQnnHtpV[0-9]+Skel[.]so""")
-        out.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
-        var extracted = 0
-        for (f in aarFiles.files) {
-            if (!f.name.endsWith(".aar") || !f.name.contains("qnn", ignoreCase = true)) continue
-            ZipFile(f).use { z ->
-                for (entry in z.entries().asSequence().filter { skel.matches(it.name) }) {
-                    val target = out.resolve(entry.name.substringAfterLast('/'))
-                    extracted++
-                    z.getInputStream(entry).use { inp ->
-                        target.outputStream().use { dst -> inp.copyTo(dst) }
+    fun pack() {
+        val pack = packDir.get().asFile.apply { mkdirs() }
+        val assets = assetsDir.get().asFile.apply { mkdirs() }
+        pack.listFiles()?.filter { it.isFile && it.name.endsWith(".gz") }?.forEach { it.delete() }
+
+        val entries = mutableListOf<Entry>()
+        val seen = mutableSetOf<String>()
+        for (aar in aarFiles.files) {
+            if (!aar.isFile || !aar.name.endsWith(".aar") || !aar.name.contains("qnn", ignoreCase = true)) continue
+            ZipFile(aar).use { zip ->
+                for (entry in zip.entries()) {
+                    if (!entry.name.startsWith("jni/arm64-v8a/")) continue
+                    val name = entry.name.substringAfterLast('/')
+                    val arch = SKEL.matchEntire(name)?.groupValues?.get(1)?.toInt()
+                    val kind = when {
+                        name == "libQnnHtpPrepare.so" -> "prepare"
+                        name == "libQnnGpu.so" -> "gpu"
+                        arch != null -> "skel"
+                        else -> continue
                     }
+                    if (!seen.add(name)) continue
+                    val recorded = add(pack, name, kind, arch) { zip.getInputStream(entry) }
+                    entries += recorded
                 }
             }
         }
-        check(extracted > 0) { "No Hexagon HTP skeletons in the Qualcomm runtime AAR" }
+        modelFile.orNull?.asFile?.takeIf { it.isFile }?.let { model ->
+            if (seen.add(MODEL_NAME)) {
+                entries += add(pack, MODEL_NAME, "model", null) { model.inputStream() }
+            }
+        }
+
+        val kinds = entries.map { it.kind }.toSet()
+        check("prepare" in kinds) { "libQnnHtpPrepare.so is missing from the Qualcomm runtime AAR" }
+        check("gpu" in kinds) { "libQnnGpu.so is missing from the Qualcomm runtime AAR" }
+        check("skel" in kinds) { "No Hexagon HTP skeletons in the Qualcomm runtime AAR" }
+
+        val json = manifest(entries.sortedBy { it.name }).toByteArray()
+        pack.resolve(MANIFEST_NAME).writeBytes(json)
+        assets.resolve(MANIFEST_NAME).writeBytes(json)
+        logger.lifecycle(
+            "focusPack: ${entries.size} files, ${entries.sumOf { it.size } / (1024 * 1024)} MB raw -> " +
+                "${entries.sumOf { it.gzSize } / (1024 * 1024)} MB packed",
+        )
+    }
+
+    /** Hashes the raw bytes, writes <sha>.gz and returns the manifest entry (gzSize read back from the file). */
+    private fun add(pack: File, name: String, kind: String, arch: Int?, open: () -> InputStream): Entry {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        open().use { inp ->
+            val buf = ByteArray(1 shl 16)
+            while (true) {
+                val read = inp.read(buf)
+                if (read < 0) break
+                digest.update(buf, 0, read)
+                size += read
+            }
+        }
+        val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+        val gz = pack.resolve("$sha256.gz")
+        // GZIPOutputStream writes mtime 0, so the same input always gives the same bytes and the same size.
+        val out = object : GZIPOutputStream(BufferedOutputStream(FileOutputStream(gz), 1 shl 16), 1 shl 16) {
+            init {
+                def.setLevel(Deflater.BEST_COMPRESSION)
+            }
+        }
+        out.use { dst ->
+            open().use { inp -> inp.copyTo(dst) }
+        }
+        return Entry(name, kind, arch, size, sha256, gz.length())
+    }
+
+    private fun manifest(entries: List<Entry>): String {
+        val sb = StringBuilder()
+        sb.append("{\"version\":1,\"base\":\"").append(escape(baseUrl.get()))
+        sb.append("\",\"qnn\":\"").append(escape(qnnVersion.get())).append("\",\"files\":[")
+        entries.forEachIndexed { i, e ->
+            if (i > 0) sb.append(',')
+            sb.append("{\"name\":\"").append(escape(e.name)).append("\",\"kind\":\"").append(escape(e.kind)).append('"')
+            if (e.arch != null) sb.append(",\"arch\":").append(e.arch)
+            sb.append(",\"size\":").append(e.size).append(",\"gzSize\":").append(e.gzSize)
+            sb.append(",\"sha256\":\"").append(e.sha256).append("\"}")
+        }
+        return sb.append("]}\n").toString()
+    }
+
+    private fun escape(value: String): String = value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+    private companion object {
+        const val MANIFEST_NAME = "focus-pack.json"
+        const val MODEL_NAME = "inst_hq_4_u16u8.onnx"
+        val SKEL = Regex("""libQnnHtpV([0-9]+)Skel[.]so""")
     }
 }
 
-val extractQnnSkels by tasks.registering(ExtractQnnSkelsTask::class) {
+// The quantized model is a local, git-ignored build input: release wins over qa, and with neither property set the
+// pack simply has no model entry (the engine then stays on the CPU candidate).
+val focusModelFile = listOf("release", "qa")
+    .firstNotNullOfOrNull { providers.gradleProperty("xmusic.$it.qnnAssetsDir").orNull }
+    ?.let { File(it, "qnn-models/inst_hq_4_u16u8.onnx") }
+if (focusModelFile != null && !focusModelFile.isFile) {
+    logger.warn("focusPack: $focusModelFile does not exist, the pack gets no model entry")
+}
+// The QNN runtime version goes into the manifest; the catalog accessor is the single source of truth.
+val focusQnnVersion = runCatching { libs.versions.qnn.runtime.get() }.getOrNull() ?: "2.52.0"
+
+val focusPack by tasks.registering(FocusPackTask::class) {
     aarFiles.from(qnnSkelSource)
-    outputDir.set(layout.buildDirectory.dir("generated/qnnAssets"))
+    focusModelFile?.takeIf { it.isFile }?.let { modelFile.set(it) }
+    baseUrl.set(focusPackBase)
+    qnnVersion.set(focusQnnVersion)
+    packDir.set(layout.buildDirectory.dir("focusPack"))
+    assetsDir.set(layout.buildDirectory.dir("generated/focusPackAssets"))
 }
 
 androidComponents {
     onVariants { variant ->
-        variant.sources.assets?.addGeneratedSourceDirectory(extractQnnSkels, ExtractQnnSkelsTask::outputDir)
+        variant.sources.assets?.addGeneratedSourceDirectory(focusPack, FocusPackTask::assetsDir)
     }
 }
 
@@ -173,14 +312,6 @@ for (type in listOf("debug", "qa")) {
     android.sourceSets.getByName(type) {
         res.srcDir("$debugNet/res")
         manifest.srcFile("$debugNet/AndroidManifest.xml")
-    }
-}
-
-for (type in listOf("qa", "release")) {
-    providers.gradleProperty("xmusic.$type.qnnAssetsDir").orNull?.let { dir ->
-        android.sourceSets.getByName(type) {
-            assets.srcDir(file(dir))
-        }
     }
 }
 
