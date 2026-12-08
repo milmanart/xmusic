@@ -57,12 +57,19 @@ class FocusPack(private val context: Context, private val http: HttpClient) {
 
     /** The quantized model has a fixed file name the engine expects, whatever it is called in the pack. */
     fun fileFor(f: FocusPackFile): File {
-        val dir = if (f.kind == KIND_MODEL) File(context.filesDir, MODELS_DIR) else libDir
+        val dir = if (f.kind == KIND_MODEL || f.kind == KIND_TFLITE) File(context.filesDir, MODELS_DIR) else libDir
         dir.mkdirs()
-        return File(dir, if (f.kind == KIND_MODEL) MODEL_FILE else f.name)
+        return File(dir, when (f.kind) {
+            KIND_MODEL -> MODEL_FILE
+            KIND_TFLITE -> TFLITE_FILE
+            else -> f.name
+        })
     }
 
     val model: FocusPackFile? get() = manifest?.files?.firstOrNull { it.kind == KIND_MODEL }
+
+    /** The FP16 TFLite model for LiteRT (GPU everywhere, NPU on listed MediaTek). */
+    val liteModel: FocusPackFile? get() = manifest?.files?.firstOrNull { it.kind == KIND_TFLITE }
 
     /**
      * What the NPU path needs: prepare + model + the skel for [arch] (null or an unknown arch means every skel).
@@ -151,6 +158,7 @@ class FocusPack(private val context: Context, private val http: HttpClient) {
         const val LIB_DIR = "qnn"
         const val MODELS_DIR = "models"
         const val MODEL_FILE = "inst_hq_4_qnn_u16u8.qa.onnx"
+        const val TFLITE_FILE = "inst_hq_4_fp16.tflite"
     }
 }
 
@@ -158,6 +166,7 @@ internal const val KIND_PREPARE = "prepare"
 internal const val KIND_GPU = "gpu"
 internal const val KIND_SKEL = "skel"
 internal const val KIND_MODEL = "model"
+internal const val KIND_TFLITE = "tflite"
 
 private const val BUFFER_BYTES = 64 * 1024
 private val PackJson = Json { ignoreUnknownKeys = true }

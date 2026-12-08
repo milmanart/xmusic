@@ -136,6 +136,11 @@ abstract class FocusPackTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val modelFile: RegularFileProperty
 
+    @get:InputFile
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val tfliteFile: RegularFileProperty
+
     @get:Input
     abstract val baseUrl: Property<String>
 
@@ -188,6 +193,12 @@ abstract class FocusPackTask : DefaultTask() {
         modelFile.orNull?.asFile?.takeIf { it.isFile }?.let { model ->
             if (seen.add(MODEL_NAME)) {
                 entries += add(pack, MODEL_NAME, "model", null) { model.inputStream() }
+            }
+        }
+
+        tfliteFile.orNull?.asFile?.takeIf { it.isFile }?.let { lite ->
+            if (seen.add(TFLITE_NAME)) {
+                entries += add(pack, TFLITE_NAME, "tflite", null) { lite.inputStream() }
             }
         }
 
@@ -251,6 +262,7 @@ abstract class FocusPackTask : DefaultTask() {
     private companion object {
         const val MANIFEST_NAME = "focus-pack.json"
         const val MODEL_NAME = "inst_hq_4_u16u8.onnx"
+        const val TFLITE_NAME = "inst_hq_4_fp16.tflite"
         val SKEL = Regex("""libQnnHtpV([0-9]+)Skel[.]so""")
     }
 }
@@ -269,6 +281,9 @@ val focusQnnVersion = runCatching { libs.versions.qnn.runtime.get() }.getOrNull(
 val focusPack by tasks.registering(FocusPackTask::class) {
     aarFiles.from(qnnSkelSource)
     focusModelFile?.takeIf { it.isFile }?.let { modelFile.set(it) }
+    // The LiteRT model sits next to the quantized one: <dir>/litert-models/inst_hq_4_fp16.tflite.
+    focusModelFile?.parentFile?.parentFile?.let { File(it, "litert-models/inst_hq_4_fp16.tflite") }
+        ?.takeIf { it.isFile }?.let { tfliteFile.set(it) }
     baseUrl.set(focusPackBase)
     qnnVersion.set(focusQnnVersion)
     packDir.set(layout.buildDirectory.dir("focusPack"))
@@ -298,6 +313,10 @@ dependencies {
     implementation(libs.onnxruntime.android)
     implementation(libs.qnn.plugin)
     implementation(libs.qnn.runtime)
+    // The accelerator path for phones without the Qualcomm NPU path: GPU on any chip, NPU on listed MediaTek.
+    implementation(libs.litert)
+    implementation(libs.litert.gpu)
+    implementation(libs.litert.npu.mediatek)
     qnnSkelSource(libs.qnn.runtime) { isTransitive = false }
     testImplementation(kotlin("test-junit"))
     testImplementation("junit:junit:4.13.2")

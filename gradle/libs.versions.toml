@@ -19,6 +19,7 @@ play-services-code-scanner = "16.1.0"
 onnxruntime = "1.29.0"
 qnn-ep = "2.8.0"
 qnn-runtime = "2.52.0"
+litert = "2.4.1"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -47,6 +48,9 @@ play-services-code-scanner = { module = "com.google.android.gms:play-services-co
 onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
 qnn-plugin = { module = "com.qualcomm.qti:onnxruntime-android-qnn", version.ref = "qnn-ep" }
 qnn-runtime = { module = "com.qualcomm.qti:qnn-runtime", version.ref = "qnn-runtime" }
+litert = { module = "com.google.ai.edge.litert:litert", version.ref = "litert" }
+litert-gpu = { module = "com.google.ai.edge.litert:litert-gpu", version.ref = "litert" }
+litert-npu-mediatek = { module = "com.google.ai.edge.litert:litert-npu-runtime-mediatek", version.ref = "litert" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

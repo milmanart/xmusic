@@ -102,6 +102,9 @@ class LocalFocusEngine(
 
     private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
+    // LiteRT (GPU on any chip, NPU on listed MediaTek): the accelerator path when the Qualcomm QNN path does not apply.
+    private var lite: LiteRtFocus? = null
+    private var liteBroken = false
     private val acceleratorStarting = AtomicBoolean()
     private var acceleratorStartTimedOut = false
     private var qnnDevices: List<OrtEpDevice>? = null
@@ -572,7 +575,7 @@ class LocalFocusEngine(
     private fun publishLocalActive() {
         if (!active || !sessionReady) return
         if (_state.value is LocalFocusState.Unavailable) return
-        _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2)
+        _state.value = LocalFocusState.Active(shortBackendName(), npu = backendTier == 0 || backendTier == 2 || lite?.npu == true)
     }
 
     /**
@@ -655,7 +658,32 @@ class LocalFocusEngine(
 
         var ok = false
         var inferenceMs = 0L
+        lite?.let { l ->
+            try {
+                val modelStart = Platform.monoMs()
+                l.run(spec, outSpec)
+                inferenceMs = Platform.monoMs() - modelStart
+                val outRms = sampledRms(outSpec)
+                if (outRms.isNaN() || outRms.isInfinite() || outRms > inRms * 4f + 1f) {
+                    error("invalid output rms=$outRms (in=$inRms)")
+                }
+                ok = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A broken accelerator must not loop: this process goes on with the ONNX CPU path.
+                diagnostic("${l.label} failed (${e.message}), switching to the CPU model")
+                liteBroken = true
+                closeSession()
+                val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
+                backendTier = 4
+                openTierSession(ortEnv, cpuModel(FocusOfferKind.CPU_AFTER_NPU_FAIL))
+                publishLocalActive()
+                return false
+            }
+        }
         for (attempt in 0..4) {
+            if (ok) break
             val ortEnv = env ?: return false
             val sess = session ?: return false
             buf.clear()
@@ -797,7 +825,7 @@ class LocalFocusEngine(
     }
 
     private suspend fun ensureSession() = withContext(Dispatchers.IO) {
-        if (session != null) return@withContext
+        if (session != null || lite != null) return@withContext
         if (active) _state.value = LocalFocusState.Loading
         diagnostic("initializing ONNX Runtime")
         val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
@@ -825,7 +853,50 @@ class LocalFocusEngine(
             }
             if (session == null) createCpuSession(ortEnv, cpuModel(FocusOfferKind.CPU_AFTER_NPU_FAIL))
         } else {
-            openTierSession(ortEnv, cpuModel(FocusOfferKind.CPU))
+            if (liteCandidate()) openLite()
+            if (lite == null) openTierSession(ortEnv, cpuModel(FocusOfferKind.CPU))
+        }
+    }
+
+    private fun liteCandidate(): Boolean =
+        !liteBroken && pack.liteModel != null && Build.SUPPORTED_ABIS.firstOrNull() in setOf("arm64-v8a", "x86_64")
+
+    /**
+     * The LiteRT model (FP16 TFLite, ~half the CPU model): asks before the download, then opens it on the MediaTek
+     * NPU or the GPU. Any failure leaves [lite] null and the caller falls back to the ONNX CPU path.
+     */
+    private suspend fun openLite() {
+        val entry = pack.liteModel ?: return
+        val npu = LiteRtFocus.mediatekNpu(device)
+        if (!pack.isInstalled(entry)) {
+            val kind = if (npu) FocusOfferKind.NPU else FocusOfferKind.GPU
+            if (!askOffer(FocusModelOffer(entry.gzSize, kind, device.label, device.weakCpu))) throw OfferDeclined()
+            var lastPct = -1
+            if (active) _state.value = LocalFocusState.Downloading(0, 0L, entry.size)
+            pack.download(listOf(entry)) { done, total ->
+                val pct = if (total > 0) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
+                if (pct != lastPct) {
+                    lastPct = pct
+                    if (active) _state.value = LocalFocusState.Downloading(pct, done, total)
+                }
+            }
+            if (active) _state.value = LocalFocusState.Loading
+        }
+        val t0 = Platform.monoMs()
+        try {
+            val opened = LiteRtFocus.open(context, pack.fileFor(entry), File(context.filesDir, "litert-cache"), npu)
+            lite = opened
+            backendTier = 4
+            backendName = opened.label
+            sessionReady = true
+            hostFailed = false
+            hostWake.trySend(Unit)
+            diagnostic("LiteRT ready in ${Platform.monoMs() - t0}ms (${opened.label})")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            liteBroken = true
+            diagnostic("LiteRT unavailable (${t.message}), using the CPU model")
         }
     }
 
@@ -1316,7 +1387,8 @@ class LocalFocusEngine(
         diagnostic("session loaded ($backendName)")
     }
 
-    private fun shortBackendName(): String = when (backendTier) {
+    private fun shortBackendName(): String = lite?.let { if (it.npu) tr("НПУ MediaTek", "NPU MediaTek") else it.label }
+        ?: when (backendTier) {
         0 -> when (backendName) {
             QNN_PORTABLE_BACKEND -> tr("НПУ QNN U16/U8", "NPU QNN U16/U8")
             else -> tr("НПУ QNN", "NPU QNN")
@@ -1349,6 +1421,8 @@ class LocalFocusEngine(
         finishCandidateProfile()
         runCatching { session?.close() }
         session = null
+        runCatching { lite?.close() }
+        lite = null
         sessionReady = false
         firstChunkForSession = true
     }
@@ -1397,7 +1471,7 @@ class LocalFocusEngine(
             }
             runCatching {
                 val keep = setOf(MODEL_FILE, STATIC_MODEL_FILE, CTX_CACHE_FILE, "inst_hq_4_qnn_u16u8.qa.onnx",
-                    "inst_hq_4_qnn_u16u8.qa.onnx.sha", current)
+                    "inst_hq_4_qnn_u16u8.qa.onnx.sha", "inst_hq_4_fp16.tflite", "inst_hq_4_fp16.tflite.sha", current)
                 for (f in File(context.filesDir, "models").listFiles().orEmpty()) {
                     val n = f.name
                     when {
