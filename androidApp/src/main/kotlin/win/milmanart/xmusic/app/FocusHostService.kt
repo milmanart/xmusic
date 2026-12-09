@@ -21,7 +21,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.R
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.xlog
 
 /**
  * Keeps the phone serving the account's Focus while the screen is off (spec B4): the ongoing notification is the
@@ -30,7 +32,7 @@ import win.milmanart.xmusic.tr
  * It serves other devices of the same account over the local network; no audio ever touches the disk.
  */
 class FocusHostService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + crashLogger("focusHostService"))
     private var foreground = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -80,8 +82,16 @@ class FocusHostService : Service() {
 
     private fun startForegroundCompat() {
         val type = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
-        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), type)
-        foreground = true
+        try {
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), type)
+            foreground = true
+        } catch (e: Exception) {
+            // Android refused the promotion: the controller retries with the next onResume, and a service that never
+            // reaches startForeground must stop itself or the process dies with a start timeout.
+            xlog("focusHostService: foreground rejected (${e::class.simpleName})")
+            (application as XMusicApp).focusHost.markServicePending()
+            stopSelf()
+        }
     }
 
     private fun buildNotification(): Notification {

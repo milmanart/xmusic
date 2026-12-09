@@ -21,8 +21,38 @@ import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
+
+/** The lowercased host of an absolute URL, or "" when it has none (a malformed or opaque one is never allowed). */
+internal fun urlHost(url: String): String =
+    runCatching { java.net.URI(url).host }.getOrNull()?.lowercase().orEmpty()
+
+/**
+ * Only Google's own sign-in pages: `https`, host exactly google.com / youtube.com or a subdomain of either.
+ * The OAuth redirect (a loopback address) is handled separately, before this check.
+ */
+internal fun isAllowedLoginHost(url: String): Boolean {
+    val scheme = runCatching { java.net.URI(url).scheme }.getOrNull() ?: return false
+    if (!scheme.equals("https", ignoreCase = true)) return false
+    val host = urlHost(url)
+    return host == "google.com" || host == "youtube.com" ||
+        host.endsWith(".google.com") || host.endsWith(".youtube.com")
+}
+
+/** The `nonce` claim of an OpenID id_token, or null when the token is malformed or has none. */
+internal fun idTokenNonce(idToken: String): String? {
+    val payload = idToken.split('.').getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
+    val json = runCatching { String(java.util.Base64.getUrlDecoder().decode(payload), Charsets.UTF_8) }
+        .getOrNull() ?: return null
+    return runCatching { Json.parseToJsonElement(json).jsonObject["nonce"]?.jsonPrimitive?.contentOrNull }
+        .getOrNull()
+}
 
 /**
  * Unified single-step Google + YouTube Music sign-in on Android (mirrors the PC flow):
@@ -80,6 +110,9 @@ class YouTubeLoginActivity : ComponentActivity() {
             isFocusableInTouchMode = true
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            // The login page never needs the file system or content:// providers.
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.userAgentString = CHROME_MOBILE_UA
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
@@ -91,6 +124,10 @@ class YouTubeLoginActivity : ComponentActivity() {
                         handleOAuthRedirect(u)
                         return true
                     }
+                    if (request?.isForMainFrame == true && !isAllowedLoginHost(u)) {
+                        xlog("yt-login: blocked navigation to ${urlHost(u)}")
+                        return true
+                    }
                     checkYouTubeCookies(u)
                     return false
                 }
@@ -100,6 +137,12 @@ class YouTubeLoginActivity : ComponentActivity() {
                     if (oauthPhase && u.startsWith(REDIRECT_URI)) {
                         view?.stopLoading()
                         handleOAuthRedirect(u)
+                        return
+                    }
+                    // about:blank is WebView's own empty page (no host, nothing loaded from anywhere).
+                    if (u != "about:blank" && !isAllowedLoginHost(u)) {
+                        xlog("yt-login: blocked navigation to ${urlHost(u)}")
+                        view?.stopLoading()
                         return
                     }
                     super.onPageStarted(view, url, favicon)
@@ -131,7 +174,8 @@ class YouTubeLoginActivity : ComponentActivity() {
 
     private fun checkYouTubeCookies(url: String) {
         if (ytSaved || done) return
-        if (!url.contains("music.youtube.com") && !url.contains("youtube.com")) return
+        val host = urlHost(url)
+        if (host != "youtube.com" && !host.endsWith(".youtube.com")) return
         val cm = CookieManager.getInstance()
         val merged = LinkedHashMap<String, String>()
         for (domain in listOf("https://youtube.com", "https://.youtube.com", "https://music.youtube.com")) {
@@ -191,9 +235,16 @@ class YouTubeLoginActivity : ComponentActivity() {
         val st = params["state"]
         val err = params["error"]
         if (!idTok.isNullOrBlank() && st == oauthState) {
+            // The nonce binds this id_token to the request this activity made.
+            if (idTokenNonce(idTok) != oauthNonce) {
+                done = true
+                xlog("connect: unified oauth skipped (nonce)")
+                finish()
+                return
+            }
             done = true
             val app = application as XMusicApp
-            CoroutineScope(Dispatchers.IO).launch {
+            CoroutineScope(Dispatchers.IO + crashLogger("yt-login")).launch {
                 val r = runCatching { app.connect.signInGoogle(idTok) }.getOrElse { Result.failure(it) }
                 xlog("connect: unified google sign-in ${if (r.isSuccess) "ok" else "failed (${r.exceptionOrNull()?.message})"}")
                 runOnUiThread { finish() }

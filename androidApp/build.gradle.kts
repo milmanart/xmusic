@@ -44,6 +44,8 @@ android {
         // Bumped per release; -Pxmusic.versionCode=4 -Pxmusic.versionName=0.1.3 overrides for test builds.
         versionCode = providers.gradleProperty("xmusic.versionCode").orNull?.toInt() ?: 34
         versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.33"
+        // Dev intent extras (connect_url, focus_host, solver_probe, ...) are only honoured by builds that opt in.
+        buildConfigField("boolean", "DEV_EXTRAS", "false")
         // ABIs per build type (below): phones only in release, plus x86_64 for the emulator in debug/qa.
         externalNativeBuild {
             cmake {
@@ -72,6 +74,8 @@ android {
 
     buildTypes {
         debug {
+            // Only a plain debug build takes the dev extras; qa is release-key-signed and stays off (like release).
+            buildConfigField("boolean", "DEV_EXTRAS", "true")
             ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         }
         release {
@@ -94,7 +98,10 @@ android {
         }
     }
 
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
 
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }

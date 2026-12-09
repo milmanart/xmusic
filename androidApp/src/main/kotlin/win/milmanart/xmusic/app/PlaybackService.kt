@@ -22,8 +22,11 @@ import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import io.ktor.client.request.get
-import io.ktor.client.statement.readRawBytes
+import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.HttpHeaders
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,16 +40,33 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.R
+import win.milmanart.xmusic.app.update.Resume
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
 import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.xlog
+import java.io.ByteArrayOutputStream
+
+/** The most cover bytes we hold in memory for the notification. */
+private const val MAX_ART_BYTES = 2 * 1024 * 1024
+/** The larger cover side after downsampling; the notification never shows more. */
+private const val MAX_ART_SIDE = 512
+
+/** Power-of-two `inSampleSize` so both decoded cover sides fit in [max]; 1 for a 0×0 (failed) bounds read. */
+internal fun artSampleSize(width: Int, height: Int, max: Int = MAX_ART_SIDE): Int {
+    if (width <= 0 || height <= 0) return 1
+    var sample = 1
+    while (width / sample > max || height / sample > max) sample *= 2
+    return sample
+}
 
 /**
  * Foreground media service: keeps playback alive with the screen off, shows the media notification,
  * owns audio focus and pauses when headphones are unplugged.
  */
 class PlaybackService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + crashLogger("playback"))
     private lateinit var session: MediaSessionCompat
     private lateinit var audio: AudioManager
     private var focus: AudioFocusRequest? = null
@@ -101,7 +121,8 @@ class PlaybackService : Service() {
         }
         scope.launch {
             player.ui.map { it.wantPlay to (it.remoteDevice == null) }.distinctUntilChanged().collect { (want, isLocal) ->
-                if (!isLocal) abandonFocus() else if (want) requestFocus()
+                // A pause the user asked for drops the focus; a transient loss keeps it for the automatic resume.
+                if (!isLocal) abandonFocus() else if (want) requestFocus() else if (!duckedPause) abandonFocus()
             }
         }
     }
@@ -120,15 +141,25 @@ class PlaybackService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Swiping the app away while paused ends the session; while playing, music keeps going.
+        saveAuto()
         if (!player.ui.value.wantPlay) stopSelf()
     }
 
     override fun onDestroy() {
+        saveAuto()
         scope.cancel()
         unregisterReceiver(noisy)
         focus?.let { audio.abandonAudioFocusRequest(it) }
         session.release()
         super.onDestroy()
+    }
+
+    /** The queue survives the process: only the owning device saves, and never while another one plays. */
+    private fun saveAuto() {
+        if (!local) return
+        val app = application as XMusicApp
+        runCatching { player.resumePoint()?.let { Resume.saveAuto(app.prefs, it) } }
+            .onFailure { xlog("playback: auto-save failed (${it::class.simpleName})") }
     }
 
     private fun abandonFocus() {
@@ -211,9 +242,18 @@ class PlaybackService : Service() {
             detachJob = null
         }
         if (!foreground) {
-            ServiceCompat.startForeground(this, NOTIF_ID, n,
-                if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
-            foreground = true
+            try {
+                ServiceCompat.startForeground(this, NOTIF_ID, n,
+                    if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+                foreground = true
+            } catch (e: Exception) {
+                // Android 12+ refuses the foreground promotion in the background; a service started for foreground
+                // that never calls startForeground would be killed with ForegroundServiceDidNotStartInTimeException.
+                xlog("playback: foreground rejected (${e::class.simpleName})")
+                pendingStart = true
+                stopSelf()
+                return
+            }
         } else {
             getSystemService(NotificationManager::class.java).notify(NOTIF_ID, n)
         }
@@ -237,24 +277,55 @@ class PlaybackService : Service() {
         foreground = false
     }
 
-    /** Cover for the notification, fetched once per track into memory. */
+    /** Cover for the notification, fetched once per track into memory; bounded in size and type. */
     private fun artFor(url: String?): Bitmap? {
-        if (url == null) return null
+        if (url == null || !url.startsWith("https://")) return null
         art?.let { (u, b) -> if (u == url) return b }
         art = url to null
         scope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                runCatching {
-                    val bytes = Platform.httpClient().get(url).readRawBytes()
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                }.getOrNull()
-            }
+            val bmp = withContext(Dispatchers.IO) { downloadArt(url) }
             if (art?.first == url) {
                 art = url to bmp
                 render(player.ui.value)
             }
         }
         return null
+    }
+
+    /** Reads at most [MAX_ART_BYTES] of a cover that claims an image type, then decodes it downsampled; any failure
+     *  means no art. */
+    private suspend fun downloadArt(url: String): Bitmap? = try {
+        var bytes: ByteArray? = null
+        Platform.httpClient().prepareGet(url).execute { resp ->
+            if (resp.status.value !in 200..299) return@execute
+            val type = resp.headers[HttpHeaders.ContentType]
+            if (type != null && !type.trim().startsWith("image/", ignoreCase = true)) return@execute
+            val length = resp.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+            if (length != null && length > MAX_ART_BYTES) return@execute
+            val body = resp.bodyAsChannel()
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = body.readAvailable(buf, 0, buf.size)
+                if (n < 0) break
+                if (n == 0) continue
+                if (out.size() + n > MAX_ART_BYTES) return@execute
+                out.write(buf, 0, n)
+            }
+            bytes = out.toByteArray()
+        }
+        val data = bytes ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = artSampleSize(bounds.outWidth, bounds.outHeight)
+        }
+        BitmapFactory.decodeByteArray(data, 0, data.size, opts)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        xlog("playback: art failed (${e::class.simpleName})")
+        null
     }
 
     private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
@@ -274,8 +345,25 @@ class PlaybackService : Service() {
         private const val ACTION_NEXT = "xmusic.next"
         private const val ACTION_PREV = "xmusic.prev"
 
-        fun start(c: Context) {
+        /** A foreground start Android refused; [MainActivity.onResume] asks again. */
+        @Volatile var pendingStart = false
+
+        fun start(c: Context): Boolean = try {
             ContextCompat.startForegroundService(c, Intent(c, PlaybackService::class.java))
+            pendingStart = false
+            true
+        } catch (e: Exception) {
+            // Android may refuse a background start (ForegroundServiceStartNotAllowedException): onResume retries.
+            xlog("playback: foreground start deferred (${e::class.simpleName})")
+            pendingStart = true
+            false
+        }
+
+        /** Second chance from the foreground: only while something should really play. */
+        fun retryPending(c: Context) {
+            if (!pendingStart) return
+            val u = (c.applicationContext as? XMusicApp)?.player?.ui?.value ?: return
+            if (u.current != null && (u.wantPlay || u.remoteDevice != null)) start(c)
         }
     }
 }

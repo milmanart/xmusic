@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
@@ -30,6 +31,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -45,6 +47,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
@@ -83,9 +86,9 @@ class ConnectClient(
         encodeDefaults = false
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("connect"))
     /** Command/yield/take handlers must not stall the reader. */
-    private val handlers = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val handlers = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("connect"))
 
     private val _ui = MutableStateFlow(ConnectUi())
     val ui: StateFlow<ConnectUi> = _ui.asStateFlow()
@@ -592,6 +595,11 @@ class ConnectClient(
         } finally {
             session.compareAndSet(s, null)
             mutate { connected = false; ready = false; devices = emptyList() }
+            // The socket must not stay open when auth or hello threw; nothing has to wait for it, either.
+            withContext(NonCancellable) {
+                runCatching { withTimeoutOrNull(1_000) { s.close() } }
+                runCatching { s.cancel() }
+            }
         }
     }
 

@@ -477,6 +477,62 @@ class FocusHostCoreTest {
         }
     }
 
+    // ---- AC29-2: the host-wide memory budget ----------------------------------------------------------------
+
+    @Test
+    fun ac29_2_hostWideBudgetEvictsTheOldestAndRefusesAnOversizedJob() = runBlocking {
+        val h = Harness(total = 3 * STEP)
+        try {
+            h.attach()
+            h.awaitLoop()
+            // 30 MiB of source plus its PCM is ~43 MiB: two such jobs do not fit the 64 MiB host budget.
+            val big = 30L * 1024 * 1024
+            h.open(job = 1, until = 1_000, contentLength = big)
+            h.awaitLoop()
+            h.open(job = 2, until = 1_000, contentLength = big)
+            h.awaitLoop()
+            assertEquals(2, h.sources.size)
+            assertTrue(h.sources[0].closed.value, "the oldest job makes room for the new one")
+            assertTrue(!h.sources[1].closed.value, "the job being opened stays open")
+            assertEquals(1, h.core.jobsActive.value, "an evicted job is not active any more")
+            // The evicted client learns it at once ("busy"); the new job gets no error.
+            val evicted = h.messages("job.error")
+            assertEquals(1, evicted.size)
+            assertEquals("busy", evicted[0].strOf("code"))
+            assertEquals(1, evicted[0].longOf("job")?.toInt(), "only the evicted job 1 is told")
+
+            // A single job over MAX_CONTENT (48 MiB) is refused: its content alone cannot fit the budget.
+            h.open(job = 3, until = 1_000, contentLength = 48L * 1024 * 1024 + 1)
+            h.awaitLoop()
+            val errors = h.messages("job.error")
+            assertEquals(2, errors.size)
+            assertEquals("bad_job", errors[1].strOf("code"))
+            assertEquals(2, h.sources.size, "a refused job creates no source")
+            assertEquals(1, h.core.jobsActive.value)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun ac29_2_jobsThatFitTheBudgetAreNotEvicted() = runBlocking {
+        val h = Harness(total = 3 * STEP)
+        try {
+            h.attach()
+            h.awaitLoop()
+            val small = 10L * 1024 * 1024  // ~22 MiB with its PCM: two of them fit into 64 MiB
+            h.open(job = 1, until = 1_000, contentLength = small)
+            h.awaitLoop()
+            h.open(job = 2, until = 1_000, contentLength = small)
+            h.awaitLoop()
+            assertEquals(2, h.sources.size)
+            assertTrue(h.sources.none { it.closed.value }, "nothing is evicted while the budget has room")
+            assertEquals(2, h.core.jobsActive.value)
+        } finally {
+            h.close()
+        }
+    }
+
     // ---- AC-B2-8 -------------------------------------------------------------------------------------------------
 
     @Test

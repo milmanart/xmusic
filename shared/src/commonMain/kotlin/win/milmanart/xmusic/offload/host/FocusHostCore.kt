@@ -301,10 +301,20 @@ class FocusHostCore(
             return
         }
         val ok = spec as JobSpec.Ok
+        // A job that could never fit the host-wide budget would only take memory from every other client.
+        val cost = ok.contentLength + JOB_PCM_BYTES
+        if (cost > HOST_BUDGET_BYTES) {
+            sendErrorLocked(peer, id, null, "too_large", "content_length exceeds the host budget")
+            return
+        }
         peer.jobs.remove(id)?.closeLocked()
         while (peer.jobs.size >= MAX_JOBS) {
             val oldest = peer.jobs.keys.firstOrNull() ?: break
             peer.jobs.remove(oldest)?.closeLocked()
+        }
+        // The budget spans all peers: the oldest job anywhere (never this one) makes room first.
+        while (evictOldestForBudgetLocked(cost)) {
+            // each call closes one job; the loop ends as soon as the new one fits
         }
         val source = try {
             sourceFactory.create(ok.contentLength, ok.initSize)
@@ -323,6 +333,20 @@ class FocusHostCore(
         peer.earlyBytes -= early?.sumOf { it.payload.size } ?: 0
         if (early != null) for (frame in early) job.feedLocked(frame)
         job.startLocked()
+    }
+
+    /** Closes the oldest open job of any peer so [cost] more bytes fit the host budget; false once it fits. */
+    private fun evictOldestForBudgetLocked(cost: Long): Boolean {
+        val total = peersBySid.values.sumOf { peer -> peer.jobs.values.sumOf { it.cost() } }
+        if (total + cost <= HOST_BUDGET_BYTES) return false
+        val oldest = peersBySid.values
+            .flatMap { peer -> peer.jobs.values.map { peer to it } }
+            .minByOrNull { it.second.openedAt } ?: return false
+        log("focus host: budget full, closing job ${oldest.second.id} of ${oldest.first.peerId}")
+        // The evicted client must learn it at once (it falls back to its own Focus), not wait for a timeout.
+        sendErrorLocked(oldest.first, oldest.second.id, null, "busy", "host memory budget")
+        oldest.second.closeLocked()
+        return true
     }
 
     private sealed interface JobSpec {
@@ -410,6 +434,8 @@ class FocusHostCore(
         private var winUntil: Long = spec.until
         private val msgDuration: Long = spec.duration
         private val contentLength: Long = spec.contentLength
+        /** Open time on the host clock: the budget closes the oldest job of any peer first. */
+        val openedAt: Long = clock()
 
         private val stored = HashMap<Int, ShortArray>()  // segment -> s16 stereo from its own start
         private var emitAt: Long = spec.from
@@ -426,6 +452,9 @@ class FocusHostCore(
         fun startLocked() {
             worker = peer.launch { runWorker() }
         }
+
+        /** What the job holds while it is open: the source bytes plus the PCM one separator pass works on. */
+        fun cost(): Long = contentLength + JOB_PCM_BYTES
 
         fun feedLocked(frame: XaFrame) {
             if (closed) return
@@ -734,9 +763,13 @@ class FocusHostCore(
 
     private companion object {
         const val MAX_JOBS = 2
-        const val MAX_CONTENT = 128L * 1024 * 1024  // a song is a few MB; a phone must not hold more per job
+        const val MAX_CONTENT = 48L * 1024 * 1024  // a song is a few MB; a phone must not hold more per job
         const val MAX_DURATION = 6L * 3600 * OFFLOAD_SR
         const val MAX_WINDOW = 60L * OFFLOAD_SR
+        /** The PCM buffers of one job: 60 s of 48 kHz s16 stereo plus slack for a window edge. */
+        const val JOB_PCM_BYTES = MAX_WINDOW * 4 + 2L * 1024 * 1024
+        /** RAM the host may hold for all jobs of all peers together: the source bytes and their PCM. */
+        const val HOST_BUDGET_BYTES = 64L * 1024 * 1024
         const val NEED_LEAD = 3_840L
         const val BUFFER_HIGH_WATER = 1024L * 1024
         const val MAX_PCM_FRAMES = XaFrame.MAX_PAYLOAD / 4

@@ -247,8 +247,14 @@ class FocusHostController(
                 if (peer.from != msg.str("from")) return
                 peer.answerer.addRemoteIce(candidate, mid, index)
             }
-            "rtc.close" -> detach(sid)
-            "error" -> if (answerers.containsKey(sid)) detach(sid)
+            "rtc.close" -> {
+                // Only the client that owns the session may close it.
+                if (answerers[sid]?.from == msg.str("from")) detach(sid)
+            }
+            "error" -> {
+                // Errors come from the broker itself; a peer cannot send t=error (and must not close others' peers).
+                if (msg.str("from") == null && answerers.containsKey(sid)) detach(sid)
+            }
         }
     }
 
@@ -355,6 +361,11 @@ class FocusHostController(
             servicePending = true
             xlog("focusHost: foreground start deferred (${t::class.simpleName})")
         }
+    }
+
+    /** The service was started but Android refused startForeground inside it: onResume tries again. */
+    fun markServicePending() {
+        servicePending = true
     }
 
     private fun stopService() {

@@ -44,6 +44,7 @@ import win.milmanart.xmusic.connect.PlaybackStream
 import win.milmanart.xmusic.connect.RemoteQueue
 import win.milmanart.xmusic.connect.remoteTrackIndex
 import win.milmanart.xmusic.connect.RemoteState
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.innertube.AudioNetworkSpeed
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.InnerTubeException
@@ -52,6 +53,7 @@ import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.StreamInfo
 import win.milmanart.xmusic.offload.OffloadClient
 import win.milmanart.xmusic.offload.OffloadNow
+import win.milmanart.xmusic.topFrame
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 
@@ -117,8 +119,8 @@ data class ResumePoint(
 @OptIn(ExperimentalCoroutinesApi::class)
 class Player(private val yt: InnerTube, private val http: HttpClient, private val engine: AudioEngine) {
     private val serial = Dispatchers.Default.limitedParallelism(1)
-    private val scope = CoroutineScope(SupervisorJob() + serial)
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + serial + crashLogger("player"))
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("player"))
     private val audioNetwork = AudioNetworkSpeed()
 
     fun onNetworkChanged() {
@@ -183,6 +185,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private var remoteMirror = false
     private var localSnapshot: Pair<PlayerUi, Progress>? = null
     private var publishedQueueIds: List<String> = emptyList()
+    private var publishedWindowStart = 0
     private var lastPublishAt = 0L
     private var lastPublishedBuffering = false
     private var lastPublishedMetadata: PlaybackMetadata? = null
@@ -205,8 +208,20 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     init {
         scope.launch {
+            var lastFailureLog = 0L
             while (isActive) {
-                tick()
+                try {
+                    tick()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    // One bad tick must not kill the loop (and with it the whole player); logs are rate-limited.
+                    val now = Platform.monoMs()
+                    if (now - lastFailureLog >= 10_000) {
+                        lastFailureLog = now
+                        xlog("player: tick failed (${t::class.simpleName} at ${t.topFrame()})")
+                    }
+                }
                 delay(if (_ui.value.playing) 100 else 250)
             }
         }
@@ -329,9 +344,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val playing = playingOverride ?: (st.state == PlayState.PLAYING)
         val buffering = playing && (st.buffering || u.load == Load.Resolving || u.load is Load.Ad)
         val metadata = if (c.supportsPlaybackMetadata) playbackMetadata(u) else null
+        val window = connectQueueWindow(u.queue, u.index, publishedWindowStart)
         val patch = buildJsonObject {
             put("track_id", u.current?.videoId)
-            put("index", u.index)
+            put("index", u.index - window.start)
             put("position_ms", (positionMs ?: transportPosition(u, st)).coerceAtLeast(0))
             put("is_playing", playing)
             if (c.supportsBufferingClock) put("is_buffering", buffering)
@@ -343,12 +359,13 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     ?: kotlinx.serialization.json.JsonNull)
             }
         }
-        val ids = u.queue.map { it.videoId }
+        val ids = window.items.map { it.videoId }
         val queue = if (ids == publishedQueueIds) {
             null
         } else {
             publishedQueueIds = ids
-            RemoteQueue(context = null, items = u.queue)
+            publishedWindowStart = window.start
+            RemoteQueue(context = null, items = window.items)
         }
         c.publish(patch, queue)
         lastPublishedBuffering = buffering
@@ -382,6 +399,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         onUnavailable: () -> Unit,
     ) {
         if (items.isEmpty()) return
+        val at = index.coerceIn(0, items.lastIndex)
+        val window = connectQueueWindow(items, at, prevStart = null)
         c.sendCmd(
             "set_queue",
             buildJsonObject {
@@ -389,10 +408,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     "queue",
                     buildJsonObject {
                         if (context != null) put("context", context)
-                        put("items", connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), items))
+                        put("items", connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), window.items))
                     },
                 )
-                put("index", index.coerceIn(0, items.lastIndex))
+                put("index", at - window.start)
                 put("position_ms", positionMs.coerceAtLeast(0))
                 put("play", play)
             },
@@ -776,10 +795,34 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 val have = _ui.value.queue.map { it.videoId }.toSet()
                 val add = more.filter { it.videoId !in have }
                 if (add.isNotEmpty()) {
-                    _ui.update { it.copy(queue = it.queue + add) }
+                    // One atomic change: a radio appends forever, so the played tail is dropped in the same update.
+                    _ui.update {
+                        val (queue, index) = trimPlayed(it.queue + add, it.index, RADIO_KEEP_PLAYED)
+                        it.copy(queue = queue, index = index)
+                    }
                     if (_ui.value.current != null) publishState()
                 }
             }
+        }
+    }
+
+    // ---- Connect queue window (AC34) ----
+
+    /** The slice of the queue that goes to Connect: at most 200 items, halved while its JSON is over the broker cap. */
+    private fun connectQueueWindow(queue: List<Song>, index: Int, prevStart: Int?): QueueWindow {
+        var max = CONNECT_QUEUE_ITEMS
+        var start = connectWindow(queue.size, index, prevStart, max)
+        while (true) {
+            val items = queue.subList(start, minOf(queue.size, start + max)).toList()
+            if (max <= CONNECT_QUEUE_MIN_ITEMS ||
+                connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), items)
+                    .toString().encodeToByteArray().size <= CONNECT_QUEUE_MAX_BYTES
+            ) {
+                return QueueWindow(start, items)
+            }
+            max = (max / 2).coerceAtLeast(CONNECT_QUEUE_MIN_ITEMS)
+            // The smaller window must still hold the current track: centre it on the index.
+            start = (index - max / 2).coerceIn(0, (queue.size - max).coerceAtLeast(0))
         }
     }
 
@@ -816,8 +859,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             }
             "jump" -> {
                 val i = args.optInt("index") ?: return@withContext false
-                if (i !in _ui.value.queue.indices) return@withContext false
-                jumpNow(i)
+                // The sender counted inside the queue window we published, not in this full queue.
+                val full = i + publishedWindowStart
+                if (full !in _ui.value.queue.indices) return@withContext false
+                jumpNow(full)
                 true
             }
             "set_queue" -> {
@@ -830,7 +875,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             "enqueue" -> insertConnectItem(args["item"], asNext = false)
             "play_next" -> insertConnectItem(args["item"], asNext = true)
             "remove" -> {
-                removeNow(args.optInt("index") ?: return@withContext false)
+                // As with "jump": the index is relative to the published window.
+                removeNow((args.optInt("index") ?: return@withContext false) + publishedWindowStart)
                 true
             }
             "set_volume" -> {
@@ -889,6 +935,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val u = _ui.value
         val song = u.current ?: return@withContext buildJsonObject { }
         val pos = transportPosition(u, engine.status())
+        val window = connectQueueWindow(u.queue, u.index, publishedWindowStart)
         if (!remoteMirror) localSnapshot = u to _progress.value.copy(positionMs = pos)
         opening?.cancel()
         _ui.update { it.copy(wantPlay = false, playing = false, load = Load.Idle) }
@@ -912,10 +959,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             put("position_ms", pos)
             put("is_playing", false)
             put("track_id", song.videoId)
-            put("index", u.index)
+            put("index", u.index - window.start)
             if (u.queue.isNotEmpty()) {
                 put("queue", buildJsonObject {
-                    put("items", connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), u.queue))
+                    put("items", connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), window.items))
                 })
             }
         }
@@ -1177,3 +1224,14 @@ private fun parseItems(q: JsonObject?): List<Song> {
 }
 
 private val PlayerJson = Json { ignoreUnknownKeys = true; isLenient = true; explicitNulls = false }
+
+/** One queue slice sent to Connect: [start] is its offset in the full queue. */
+private class QueueWindow(val start: Int, val items: List<Song>)
+
+/** Connect carries at most this many queue items; the broker refuses a `state.put` whose queue JSON is over the cap. */
+private const val CONNECT_QUEUE_ITEMS = 200
+/** A shrunk window never goes below this, so the receiver keeps some context around the current track. */
+private const val CONNECT_QUEUE_MIN_ITEMS = 20
+private const val CONNECT_QUEUE_MAX_BYTES = 200_000
+/** Played tracks kept behind the current one when a radio grows the queue. */
+private const val RADIO_KEEP_PLAYED = 100

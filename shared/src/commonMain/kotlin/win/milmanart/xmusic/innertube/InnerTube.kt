@@ -13,14 +13,15 @@ import io.ktor.http.URLBuilder
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -101,7 +102,7 @@ class InnerTube(
 
     // ---- catalog ----
 
-    suspend fun search(query: String): SearchResults = coroutineScope {
+    suspend fun search(query: String): SearchResults = withContext(Dispatchers.Default) {
         val songs = async { parseSongs(remix("search", query = query, params = PARAMS_SONGS)) }
         val albums = async { runCatching { parseTiles(remix("search", query = query, params = PARAMS_ALBUMS)) }.getOrDefault(emptyList()) }
         val playlists = async { runCatching { parseTiles(remix("search", query = query, params = PARAMS_PLAYLISTS)) }.getOrDefault(emptyList()) }
@@ -110,7 +111,7 @@ class InnerTube(
     }
 
     /** The home feed and its original filter chips, for either the signed-in or guest session. */
-    internal suspend fun home(personalized: Boolean, filter: HomeFilter? = null): HomeFeed {
+    internal suspend fun home(personalized: Boolean, filter: HomeFilter? = null): HomeFeed = withContext(Dispatchers.Default) {
         val r = remix("browse", authenticated = personalized) {
             put("browseId", "FEmusic_home")
             filter?.let { put("params", it.params) }
@@ -125,11 +126,11 @@ class InnerTube(
             val title = it["text"].text()?.takeIf(String::isNotBlank) ?: return@mapNotNull null
             HomeFilter(title, params)
         }.distinctBy { it.params }
-        return HomeFeed(shelves, filters, homeContinuation(sections), r["responseContext"]["visitorData"].str ?: visitorData)
+        return@withContext HomeFeed(shelves, filters, homeContinuation(sections), r["responseContext"]["visitorData"].str ?: visitorData)
     }
 
-    internal suspend fun homeMore(feed: HomeFeed, personalized: Boolean): HomeFeed {
-        val token = feed.continuation ?: return feed
+    internal suspend fun homeMore(feed: HomeFeed, personalized: Boolean): HomeFeed = withContext(Dispatchers.Default) {
+        val token = feed.continuation ?: return@withContext feed
         val r = remix("browse", authenticated = personalized, requestVisitor = feed.visitor) {
             put("continuation", token)
         }
@@ -139,7 +140,7 @@ class InnerTube(
         val shelves = (feed.shelves + incoming).distinctBy { shelf -> shelf.title to shelf.tiles.map { it.kind to it.id } }
         val seen = feed.seenContinuations + token
         val next = homeContinuation(sections)?.takeIf { it !in seen }
-        return feed.copy(shelves = shelves, continuation = next, seenContinuations = seen)
+        return@withContext feed.copy(shelves = shelves, continuation = next, seenContinuations = seen)
     }
 
     private fun homeShelves(sections: JsonElement?): List<Shelf> {
@@ -163,7 +164,7 @@ class InnerTube(
                         ?: (item["itemSectionRenderer"] ?: item["gridRenderer"] ?: item["musicShelfRenderer"])?.let(::homeContinuation)
                 }
 
-    internal suspend fun discovery(view: ExploreView, personalized: Boolean): HomeDiscovery {
+    internal suspend fun discovery(view: ExploreView, personalized: Boolean): HomeDiscovery = withContext(Dispatchers.Default) {
         var r = remix("browse", authenticated = personalized) { put("browseId", view.browseId) }
         if (personalized && r["contents"] == null) {
             r = remix("browse", authenticated = false) { put("browseId", view.browseId) }
@@ -180,10 +181,14 @@ class InnerTube(
             if (topics.isEmpty()) null else TopicGroup(shelfTitle(shelf), topics)
         }
         if (shelves.isEmpty() && groups.isEmpty()) throw InnerTubeException("YouTube Music Explore is empty")
-        return HomeDiscovery(shelves, groups)
+        return@withContext HomeDiscovery(shelves, groups)
     }
 
-    internal suspend fun libraryPage(category: LibraryCategory, order: LibraryOrder, token: String? = null): LibraryPageData {
+    internal suspend fun libraryPage(
+        category: LibraryCategory,
+        order: LibraryOrder,
+        token: String? = null,
+    ): LibraryPageData = withContext(Dispatchers.Default) {
         val r = remix("browse") {
             put("browseId", category.browseId)
             order.params?.let { put("params", it) }
@@ -198,16 +203,16 @@ class InnerTube(
             LibraryCategory.UPLOADS -> tiles.filter { it.song != null }.map { it.copy(kind = Tile.Kind.UPLOAD) }
             else -> tiles
         }
-        return LibraryPageData(items, homeContinuation(sections)?.takeIf { it != token })
+        return@withContext LibraryPageData(items, homeContinuation(sections)?.takeIf { it != token })
     }
 
-    internal suspend fun topicPlaylists(topic: DiscoveryTopic): List<Shelf> {
+    internal suspend fun topicPlaylists(topic: DiscoveryTopic): List<Shelf> = withContext(Dispatchers.Default) {
         val r = remix("browse", authenticated = false) {
             put("browseId", "FEmusic_moods_and_genres_category")
             put("params", topic.params)
         }
         val seen = mutableSetOf<String>()
-        return browseShelves(r).mapNotNull(::parseBrowseShelf).mapNotNull { shelf ->
+        return@withContext browseShelves(r).mapNotNull(::parseBrowseShelf).mapNotNull { shelf ->
             val tiles = shelf.tiles.filter { it.kind == Tile.Kind.PLAYLIST && seen.add(it.id) }
             shelf.copy(tiles = tiles).takeIf { tiles.isNotEmpty() }
         }.ifEmpty { throw InnerTubeException("YouTube Music topic playlists are empty") }
@@ -234,12 +239,12 @@ class InnerTube(
         return Shelf(shelfTitle(shelf), tiles, compact).takeIf { tiles.isNotEmpty() }
     }
 
-    suspend fun collection(browseId: String): Collection {
+    suspend fun collection(browseId: String): Collection = withContext(Dispatchers.Default) {
         val id = if (browseId.startsWith("VL") || browseId.startsWith("MPRE") || browseId.startsWith("FE")) browseId else "VL$browseId"
         val playlistId = id.removePrefix("VL")
         if (playlistId.startsWith("RD")) {
             val panel = mixPanel(playlistId)
-            return Collection(id, false, panel["title"].text().orEmpty(), "", null, panelSongs(panel), mixContinuation(panel))
+            return@withContext Collection(id, false, panel["title"].text().orEmpty(), "", null, panelSongs(panel), mixContinuation(panel))
         }
         val r = remix("browse") { put("browseId", id) }
         val header = r.findFirst("musicResponsiveHeaderRenderer") ?: r.findFirst("musicDetailHeaderRenderer")
@@ -253,18 +258,18 @@ class InnerTube(
             // Album rows carry neither a cover nor the album name: take them from the header.
             if (isAlbum) s.copy(thumb = s.thumb ?: thumb, album = s.album ?: title) else s
         }
-        return Collection(id, isAlbum, title, subtitle, thumb, songs, continuationOf(shelf ?: r))
+        return@withContext Collection(id, isAlbum, title, subtitle, thumb, songs, continuationOf(shelf ?: r))
     }
 
-    suspend fun collectionMore(browseId: String, token: String): Pair<List<Song>, String?> {
+    suspend fun collectionMore(browseId: String, token: String): Pair<List<Song>, String?> = withContext(Dispatchers.Default) {
         val id = browseId.removePrefix("VL")
         if (id.startsWith("RD")) {
             val panel = mixPanel(id, token)
-            return panelSongs(panel) to mixContinuation(panel)?.takeIf { it != token }
+            return@withContext panelSongs(panel) to mixContinuation(panel)?.takeIf { it != token }
         }
         val r = remix("browse") { put("continuation", token) }
         val items = r.findFirst("continuationItems") ?: r.findFirst("musicPlaylistShelfContinuation") ?: r
-        return parseSongs(items) to continuationOf(items)
+        return@withContext parseSongs(items) to continuationOf(items)
     }
 
     private suspend fun mixPanel(playlistId: String, token: String? = null): JsonElement? {
@@ -284,17 +289,17 @@ class InnerTube(
         panel.findFirst("nextRadioContinuationData")["continuation"].str ?: continuationOf(panel)
 
     /** Radio / "up next" for a song (what YouTube Music plays after it). */
-    suspend fun radio(videoId: String): List<Song> {
+    suspend fun radio(videoId: String): List<Song> = withContext(Dispatchers.Default) {
         val r = remix("next") {
             put("videoId", videoId)
             put("playlistId", "RDAMVM$videoId")
             put("isAudioOnly", true)
             put("tunerSettingValue", "AUTOMIX_SETTING_NORMAL")
         }
-        return r.findAll("playlistPanelVideoRenderer").mapNotNull { parsePanelItem(it) }
+        return@withContext r.findAll("playlistPanelVideoRenderer").mapNotNull { parsePanelItem(it) }
     }
 
-    internal suspend fun trackMedia(videoId: String): TrackMedia {
+    internal suspend fun trackMedia(videoId: String): TrackMedia = withContext(Dispatchers.Default) {
         val response = remix("next") {
             put("videoId", videoId)
             put("isAudioOnly", true)
@@ -328,10 +333,10 @@ class InnerTube(
         val lyricsId = response.findAll("tabRenderer").firstNotNullOfOrNull { tab ->
             tab["endpoint"]["browseEndpoint"]["browseId"].str?.takeIf { it.startsWith("MPLY") }
         }
-        return TrackMedia(clipId?.takeIf(videoIdPattern::matches), year, liked, lyricsId)
+        return@withContext TrackMedia(clipId?.takeIf(videoIdPattern::matches), year, liked, lyricsId)
     }
 
-    internal suspend fun trackLyrics(lyricsId: String): TrackLyrics? {
+    internal suspend fun trackLyrics(lyricsId: String): TrackLyrics? = withContext(Dispatchers.Default) {
         val timed = try {
             parseTrackLyrics(remix("browse", authenticated = false, mobileLyrics = true) {
                 put("browseId", lyricsId)
@@ -341,11 +346,11 @@ class InnerTube(
         } catch (_: Exception) {
             null
         }
-        if (timed != null) return timed
-        return parseTrackLyrics(remix("browse") { put("browseId", lyricsId) })
+        if (timed != null) return@withContext timed
+        return@withContext parseTrackLyrics(remix("browse") { put("browseId", lyricsId) })
     }
 
-    internal suspend fun setTrackLike(videoId: String, liked: Boolean) {
+    internal suspend fun setTrackLike(videoId: String, liked: Boolean): Unit = withContext(Dispatchers.Default) {
         check(signedIn.value) { tr("Войдите в YouTube Music", "Sign in to YouTube Music") }
         require(videoIdPattern.matches(videoId))
         remix(if (liked) "like/like" else "like/removelike") {
@@ -353,14 +358,14 @@ class InnerTube(
         }
     }
 
-    internal suspend fun findTrackArtist(name: String): String? {
+    internal suspend fun findTrackArtist(name: String): String? = withContext(Dispatchers.Default) {
         val response = remix("search", query = name, params = PARAMS_ARTISTS)
-        return parseTiles(response).firstOrNull {
+        return@withContext parseTiles(response).firstOrNull {
             it.kind == Tile.Kind.ARTIST && it.title.equals(name, ignoreCase = true)
         }?.id
     }
 
-    internal suspend fun trackArtist(artistId: String): TrackArtist {
+    internal suspend fun trackArtist(artistId: String): TrackArtist = withContext(Dispatchers.Default) {
         val response = remix("browse") { put("browseId", artistId) }
         val header = response.findFirst("musicImmersiveHeaderRenderer")
             ?: response.findFirst("musicVisualHeaderRenderer")
@@ -370,7 +375,7 @@ class InnerTube(
         val songs = response.findAll("musicShelfRenderer").firstNotNullOfOrNull {
             parseSongs(it).takeIf(List<Song>::isNotEmpty)
         }.orEmpty().distinctBy(Song::videoId).take(16)
-        return TrackArtist(
+        return@withContext TrackArtist(
             portrait = bestThumb(header.findFirst("thumbnails")),
             description = about?.trim()?.takeIf { it.isNotEmpty() }?.take(600),
             name = header["title"].text(),
@@ -380,14 +385,14 @@ class InnerTube(
         )
     }
 
-    internal suspend fun trackClip(videoId: String): TrackClip? {
-        if (!videoIdPattern.matches(videoId)) return null
+    internal suspend fun trackClip(videoId: String): TrackClip? = withContext(Dispatchers.Default) {
+        if (!videoIdPattern.matches(videoId)) return@withContext null
         val visitor = ensureVisitor()
         val clients = PlayerClient.ALL + if (cookie != null && jsSolver != null) PlayerClient.AUTH.take(1) else emptyList()
         for (client in clients) {
             try {
                 val (response, bundle) = playerResponse(client, videoId, visitor)
-                if (adWaitMs(response) > 0) return null
+                if (adWaitMs(response) > 0) return@withContext null
                 val streaming = response["streamingData"]
                 val formats = (streaming["formats"].list + streaming["adaptiveFormats"].list)
                     .filter {
@@ -401,7 +406,7 @@ class InnerTube(
                     val candidate = resolveFormatUrl(client.name, format, bundle)
                     val url = Url(candidate)
                     if (url.protocol.name == "https" && url.host.endsWith(".googlevideo.com")) {
-                        return TrackClip(candidate, client.userAgent)
+                        return@withContext TrackClip(candidate, client.userAgent)
                     }
                 }
             } catch (e: CancellationException) {
@@ -410,10 +415,10 @@ class InnerTube(
                 // Optional media never changes the health or quality selection of the audio stream.
             }
         }
-        return null
+        return@withContext null
     }
 
-    internal suspend fun trackCaptions(videoId: String, clipId: String?): TrackCaptions? {
+    internal suspend fun trackCaptions(videoId: String, clipId: String?): TrackCaptions? = withContext(Dispatchers.Default) {
         val visitor = ensureVisitor()
         var playerAnswered = false
         var lastFailure: Exception? = null
@@ -440,12 +445,12 @@ class InnerTube(
                     }
                     if (cues.isEmpty()) continue
                     val language = track["languageCode"].str ?: continue
-                    return TrackCaptions(cues, language)
+                    return@withContext TrackCaptions(cues, language)
                 }
             }
         }
         if (!playerAnswered) lastFailure?.let { throw it }
-        return null
+        return@withContext null
     }
 
     private suspend fun fetchCaptionCues(base: String, userAgent: String): List<CaptionCue> {
@@ -473,7 +478,7 @@ class InnerTube(
         tier: AudioTier,
         skip: Set<String> = emptySet(),
         sameFileAs: StreamInfo? = null,
-    ): StreamInfo {
+    ): StreamInfo = withContext(Dispatchers.Default) {
         var last: Exception? = null
         var fallback: StreamInfo? = null
         val order = if (quality == Quality.LOW && sameFileAs == null) ECONOMY_ITAGS else tier.itags
@@ -500,14 +505,14 @@ class InnerTube(
                 val s = player(client, videoId, visitor, order, sameFileAs)
                 if (usesAuth) recordClientOk(client.name)
                 playbackEvent("${client.name}: ready itag=${s.itag}")
-                if (sameFileAs != null || s.itag == order.first()) return s
+                if (sameFileAs != null || s.itag == order.first()) return@withContext s
                 val previous = fallback
                 if (previous == null || order.indexOf(s.itag) < order.indexOf(previous.itag)) fallback = s
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 playbackFailure(client.name, e)
-                if (e is InnerTubeException && e.loginRequired) return fallback ?: throw e
+                if (e is InnerTubeException && e.loginRequired) return@withContext fallback ?: throw e
                 // A track-specific refusal or missing format says nothing about the next track.
                 if (usesAuth && sameFileAs == null && (e !is InnerTubeException || !e.unplayable)) {
                     recordClientFail(client.name)
@@ -516,7 +521,7 @@ class InnerTube(
                 xlog("yt: ${client.name} failed (${e.message})")
             }
         }
-        return fallback?.also { playbackEvent("selected fallback itag=${it.itag}") }
+        return@withContext fallback?.also { playbackEvent("selected fallback itag=${it.itag}") }
             ?: throw last ?: InnerTubeException("no playable stream", unplayable = true)
     }
 

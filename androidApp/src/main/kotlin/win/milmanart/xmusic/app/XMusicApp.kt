@@ -5,6 +5,7 @@ import win.milmanart.xmusic.xlog
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
@@ -18,11 +19,13 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.webkit.CookieManager
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.app.update.Resume
 import win.milmanart.xmusic.audio.createAudioEngine
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.connect.KeystoreSecretStore
 import win.milmanart.xmusic.connect.connectHttpClient
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.offload.OffloadClient
@@ -51,7 +54,7 @@ class XMusicApp : Application() {
      * solver the Premium path uses and logs timing and whether the answer equals the desktop's. No values are logged.
      */
     fun debugSolverProbe(b64: String) {
-        CoroutineScope(Dispatchers.Default).launch {
+        CoroutineScope(Dispatchers.Default + crashLogger("solverProbe")).launch {
             runCatching {
                 val cfg = Json.parseToJsonElement(String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))).jsonObject
                 fun str(k: String) = cfg.getValue(k).jsonPrimitive.content
@@ -100,7 +103,7 @@ class XMusicApp : Application() {
     val focusHost: FocusHostController by lazy {
         FocusHostController(
             context = this,
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("focusHost")),
             connectProvider = { connect },
             playerProvider = { player },
             prefs = prefs,
@@ -112,6 +115,14 @@ class XMusicApp : Application() {
 
     /** In-app updates (U1): the check loop, the install and the playback point across a replaced APK. */
     val updates: Updater by lazy { Updater(this) }
+
+    /** The queue auto-save loop (item 43); its own root scope so the handler logs instead of killing the app. */
+    private val autoSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("app"))
+
+    /** What the last auto-save wrote, so the 30 s tick only writes on a change (or a forced refresh). */
+    private var autoSaveIds: List<String>? = null
+    private var autoSaveIndex = -1
+    private var autoSaveAt = 0L
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -128,6 +139,31 @@ class XMusicApp : Application() {
         watchNetwork()
         // NPU caches of an older firmware / QAIRT / skel set would otherwise stay forever (~100 MB each).
         Thread({ LocalFocusEngine.pruneStaleFiles(this) }, "xmusic-prune").apply { isDaemon = true }.start()
+        startAutoSave()
+    }
+
+    /** Item 43: the queue survives a kill/swipe; only the device that owns playback writes it. */
+    private fun startAutoSave() {
+        autoSaveScope.launch {
+            while (true) {
+                delay(AUTO_SAVE_TICK_MS)
+                runCatching { saveAutoResume() }
+                    .onFailure { xlog("app: auto-save failed (${it::class.simpleName})") }
+            }
+        }
+    }
+
+    private fun saveAutoResume() {
+        val u = player.ui.value
+        if (u.remoteDevice != null) return
+        val point = player.resumePoint() ?: return
+        val ids = point.queue.map { it.videoId }
+        val now = Platform.nowMs()
+        if (ids == autoSaveIds && point.index == autoSaveIndex && now - autoSaveAt < AUTO_SAVE_FORCE_MS) return
+        Resume.saveAuto(prefs, point)
+        autoSaveIds = ids
+        autoSaveIndex = point.index
+        autoSaveAt = now
     }
 
     private fun watchNetwork() {
@@ -202,5 +238,8 @@ class XMusicApp : Application() {
         const val PREF_FOCUS = "focus.on"
         const val PREF_NAME = "connect.name"
         const val DEFAULT_URL = "wss://xmusic.milmanart.win/v1/ws"
+        private const val AUTO_SAVE_TICK_MS = 30_000L
+        // The write is repeated this often even without a change, so a kill loses very little of the position.
+        private const val AUTO_SAVE_FORCE_MS = 60_000L
     }
 }

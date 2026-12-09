@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +19,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import win.milmanart.xmusic.BuildConfig
 import win.milmanart.xmusic.app.update.Resume
 import win.milmanart.xmusic.offload.LocalFocusState
 import win.milmanart.xmusic.ui.App
@@ -32,9 +32,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val app = application as XMusicApp
-        // Debug builds only: an intent extra points the app at the local broker (`ws://10.0.2.2:8095/v1/ws`).
+        // Dev builds only: an intent extra points the app at the local broker (`ws://10.0.2.2:8095/v1/ws`).
         // The cleartext rule for 10.0.2.2 comes from androidApp/debug-net (or dev-ca), not from here.
-        if (isDebuggable()) {
+        if (BuildConfig.DEV_EXTRAS) {
             intent?.getStringExtra("connect_url")?.takeIf { it.isNotBlank() }?.let { app.prefs.put(XMusicApp.PREF_URL, it) }
         }
         // Idempotent: creates the link, attaches the player and starts the connection on first use.
@@ -42,7 +42,7 @@ class MainActivity : ComponentActivity() {
         // The Focus host role survives restarts: with the pref on it re-claims the caps WITHOUT a takeover, so a
         // stale setting never steals the role from another device (the broker answers host.release and we switch off).
         app.focusHost.start()
-        if (isDebuggable()) {
+        if (BuildConfig.DEV_EXTRAS) {
             // QA only: the separator answers 0.5 × the window centre without the model; `focus_host=1|0` acts like the
             // settings switch (1 = takeover).
             if (intent?.getStringExtra("focus_host_mock") == "1") app.localFocus.focusHostMock = true
@@ -54,9 +54,9 @@ class MainActivity : ComponentActivity() {
         }
         // U1: if the MY_PACKAGE_REPLACED receiver did not run, the queue saved before the update comes back here.
         Resume.restore(app, afterUpdate = false)
-        // Debug builds only, until the Connect settings card exists: `--es connect_pair <code>` links this device.
+        // Dev builds only, until the Connect settings card exists: `--es connect_pair <code>` links this device.
         // The code is never logged; only the outcome is.
-        if (isDebuggable()) {
+        if (BuildConfig.DEV_EXTRAS) {
             intent?.getStringExtra("solver_probe")?.takeIf { it.isNotBlank() }?.let { app.debugSolverProbe(it) }
             intent?.getStringExtra("connect_pair")?.takeIf { it.isNotBlank() }?.let { code ->
                 lifecycleScope.launch {
@@ -125,10 +125,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (isDebuggable()) startFocusTap(intent)
+        if (BuildConfig.DEV_EXTRAS) startFocusTap(intent)
     }
 
-    /** Echo hunt (debug builds): `--es focus_tap <seconds>` records what goes to the speaker into files/focus_tap.f32. */
+    /** Echo hunt (dev builds): `--es focus_tap <seconds>` records what goes to the speaker into files/focus_tap.f32. */
     private fun startFocusTap(i: Intent?) {
         val secs = i?.getStringExtra("focus_tap")?.toIntOrNull()?.takeIf { it in 1..120 } ?: return
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -156,15 +156,14 @@ class MainActivity : ComponentActivity() {
         // A foreground host service start that Android refused in the background gets its second chance here.
         app.focusHost.onForeground()
         app.updates.onForeground(this)
+        // Same for the playback service: Android may have refused the background start while music was queued.
+        PlaybackService.retryPending(this)
     }
 
     override fun onPause() {
         (application as XMusicApp).updates.onBackground(this)
         super.onPause()
     }
-
-    private fun isDebuggable(): Boolean =
-        (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     private fun askNotificationsOnce() {
         if (Build.VERSION.SDK_INT < 33) return

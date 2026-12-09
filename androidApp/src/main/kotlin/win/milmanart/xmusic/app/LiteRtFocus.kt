@@ -34,6 +34,8 @@ class LiteRtFocus private constructor(
 
     /** One spectrogram chunk through the model; [out] receives as many floats as it holds. */
     fun run(spec: FloatArray, out: FloatArray) {
+        // A chunk that timed out is still running on the one thread: queueing behind it would only hang the caller.
+        if (stuck) error("LiteRT is stuck")
         // A GPU driver that never returns must not hang Focus: the first run also compiles the GPU kernels.
         val limitMs = if (runs == 0) FIRST_RUN_MS else RUN_MS
         val task = thread.submit {
@@ -49,6 +51,7 @@ class LiteRtFocus private constructor(
             throw e.cause ?: e
         } catch (e: java.util.concurrent.TimeoutException) {
             task.cancel(true)
+            stuck = true
             error("LiteRT run took over ${limitMs / 1000} s")
         }
         runs++
@@ -56,16 +59,38 @@ class LiteRtFocus private constructor(
 
     private var runs = 0
 
+    /** A run that timed out left the LiteRT thread busy forever: this instance computes nothing more. */
+    @Volatile private var stuck = false
+
     override fun close() {
-        runCatching {
-            on(thread) {
-                inputs.forEach { runCatching { it.close() } }
-                outputs.forEach { runCatching { it.close() } }
-                runCatching { model.close() }
-                runCatching { env.close() }
-            }
+        if (stuck) {
+            // The one thread is stuck in a native call: closing on it would only wait for it.
+            thread.shutdownNow()
+            return
         }
-        thread.shutdown()
+        val release = {
+            inputs.forEach { runCatching { it.close() } }
+            outputs.forEach { runCatching { it.close() } }
+            runCatching { model.close() }
+            runCatching { env.close() }
+            Unit
+        }
+        try {
+            // Already on the LiteRT thread (the constructor runs inside open): no hop, or it would wait on itself.
+            if (Thread.currentThread().name == THREAD_NAME) {
+                release()
+            } else {
+                val task = thread.submit { release() }
+                try {
+                    // A driver that stopped answering must not keep the caller: the wait is bounded.
+                    task.get(CLOSE_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
+                    task.cancel(true)
+                }
+            }
+        } finally {
+            thread.shutdownNow()
+        }
     }
 
     companion object {
@@ -94,7 +119,8 @@ class LiteRtFocus private constructor(
                 throw e.cause ?: e
             } catch (e: java.util.concurrent.TimeoutException) {
                 task.cancel(true)
-                thread.shutdown()
+                // A compiler that never returns keeps the thread: do not leave it waiting in the pool.
+                thread.shutdownNow()
                 error("LiteRT did not open in ${OPEN_MS / 1000} s")
             }
         }
@@ -112,6 +138,7 @@ class LiteRtFocus private constructor(
 
         private const val THREAD_NAME = "xmusic-litert"
         private const val OPEN_MS = 180_000L
+        private const val CLOSE_MS = 10_000L
         private const val FIRST_RUN_MS = 90_000L
         private const val RUN_MS = 30_000L
 

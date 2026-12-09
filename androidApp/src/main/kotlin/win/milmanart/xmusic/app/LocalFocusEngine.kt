@@ -50,6 +50,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.audio.MdxNative
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.offload.FocusModelOffer
 import win.milmanart.xmusic.offload.FocusOfferKind
 import win.milmanart.xmusic.offload.LocalFocus
@@ -70,7 +71,9 @@ class LocalFocusEngine(
     private val http: HttpClient,
 ) : LocalFocus {
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default.limitedParallelism(1) + crashLogger("localFocus"),
+    )
 
     private val _state = MutableStateFlow<LocalFocusState>(LocalFocusState.Idle)
     override val state: StateFlow<LocalFocusState> = _state.asStateFlow()
@@ -91,7 +94,7 @@ class LocalFocusEngine(
     private var nowProvider: (() -> OffloadNow?)? = null
     private var workerJob: Job? = null
     private val workerLock = Mutex()
-    private var retryAt = 0L
+    @Volatile private var retryAt = 0L
     private var idleUnloadJob: Job? = null
 
     @Volatile
@@ -294,7 +297,15 @@ class LocalFocusEngine(
         hostQueue.add(request)
         hostWake.trySend(Unit)
         return try {
-            request.result.await()
+            // A job that never gets the model must not hold the caller (the client's queue) forever.
+            withTimeoutOrNull(HOST_JOB_TIMEOUT_MS) { request.result.await() } ?: run {
+                hostQueue.remove(request)
+                request.result.complete(false)
+                hostFailed = true
+                retryAt = Platform.monoMs() + ERROR_RETRY_MS
+                diagnostic("host job timed out")
+                false
+            }
         } catch (e: CancellationException) {
             request.result.cancel(e)
             hostQueue.remove(request)
@@ -346,6 +357,8 @@ class LocalFocusEngine(
                 try {
                     runLoop()
                 } catch (e: CancellationException) {
+                    // The worker is going away: nobody may keep waiting on a job it will never serve.
+                    failHostQueue()
                     throw e
                 } catch (_: NpuNeedsRestart) {
                     offerDeclined = true
@@ -1511,6 +1524,7 @@ class LocalFocusEngine(
         private const val START_LEAD_SAMPLES = 48_000L
         private const val REALTIME_DEMOTE_MS = MdxNative.STEP_48 / 48L
         private const val ERROR_RETRY_MS = 10_000L
+        private const val HOST_JOB_TIMEOUT_MS = 30_000L
         private const val AHEAD_SAMPLES = 12L * 48_000L
         private const val IDLE_UNLOAD_MS = 5 * 60_000L
         private val INPUT_SHAPE = longArrayOf(1L, 4L, 2560L, 256L)

@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import win.milmanart.xmusic.crashLogger
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -40,7 +41,7 @@ import java.nio.ByteBuffer
  * and the client filters host candidates out of the answer SDP before applying it.
  */
 private class AndroidRtcLink : RtcLink {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("rtc"))
     private val _state = MutableStateFlow(LinkState.NEW)
     override val state: StateFlow<LinkState> = _state.asStateFlow()
 

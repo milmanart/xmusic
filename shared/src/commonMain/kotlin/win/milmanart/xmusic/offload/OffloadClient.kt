@@ -27,6 +27,7 @@ import win.milmanart.xmusic.audio.ClusterInfo
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.Device
 import win.milmanart.xmusic.connect.HostInfo
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 import kotlin.math.abs
@@ -131,7 +132,9 @@ class OffloadClient(
     // One thread of execution for all state below: the tick loop, the link's incoming frames, the signalling from
     // Connect and the player's hooks all run here, so nothing needs a lock.
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default.limitedParallelism(1) + crashLogger("offload"),
+    )
     private val _status = MutableStateFlow(OffloadStatus.IDLE)
     val status: StateFlow<OffloadStatus> = _status.asStateFlow()
     val localState: StateFlow<LocalFocusState> =

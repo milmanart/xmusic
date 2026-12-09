@@ -15,11 +15,9 @@ import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.HttpTimeoutConfig
 import io.ktor.client.plugins.timeout
-import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
-import io.ktor.client.statement.readRawBytes
 import io.ktor.http.HttpHeaders
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
@@ -39,6 +37,7 @@ import kotlinx.serialization.json.Json
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.app.PlaybackService
 import win.milmanart.xmusic.app.XMusicApp
+import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.ResumePoint
@@ -49,6 +48,7 @@ import win.milmanart.xmusic.update.UpdateUi
 import win.milmanart.xmusic.xlog
 import java.io.File
 import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
 
@@ -67,6 +67,7 @@ private const val MANIFEST_TIMEOUT_MS = 15_000L
 private const val APK_SOCKET_TIMEOUT_MS = 30_000L
 private const val INSTALL_STATUS_TIMEOUT_MS = 180_000L
 private const val MAX_MANIFEST_BYTES = 64 * 1024
+private const val MAX_SIG_BYTES = 4 * 1024
 private const val DIR = "updates"
 
 private val ERR_DOWNLOAD: String get() = tr("Не удалось скачать обновление", "Could not download the update")
@@ -99,7 +100,7 @@ class Updater(context: Context) : UpdateControl {
     private val _ui = MutableStateFlow(UpdateUi())
     override val ui: StateFlow<UpdateUi> = _ui.asStateFlow()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + crashLogger("updates"))
     // Dedicated client for the feed: no cache, nothing on disk, and it is only built when a check really runs (a
     // debug build never gets here). The engine is the one on the classpath — the OkHttp engine that :shared ships.
     private val http by lazy {
@@ -271,11 +272,8 @@ class Updater(context: Context) : UpdateControl {
     }
 
     private suspend fun fetch(): UpdateManifest {
-        val raw = getBytes(FEED + "latest.json")
-        val sig = String(getBytes(FEED + "latest.json.sig"), Charsets.UTF_8)
-        if (raw.size > MAX_MANIFEST_BYTES) {
-            throw UpdateError(tr("Описание обновления повреждено", "The update manifest is damaged"))
-        }
+        val raw = getBytes(FEED + "latest.json", MAX_MANIFEST_BYTES)
+        val sig = String(getBytes(FEED + "latest.json.sig", MAX_SIG_BYTES), Charsets.UTF_8)
         return parseVerified(raw, sig, PUBLIC_KEY_HEX)
             ?: throw UpdateError(
                 tr(
@@ -285,17 +283,32 @@ class Updater(context: Context) : UpdateControl {
             )
     }
 
-    private suspend fun getBytes(url: String): ByteArray {
-        val response = http.get(url) {
+    /** A small feed file: streamed so a wrong server can never hand us more than [limit] bytes (or a huge header). */
+    private suspend fun getBytes(url: String, limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        http.prepareGet(url) {
             header(HttpHeaders.UserAgent, userAgent)
             timeout {
                 connectTimeoutMillis = MANIFEST_TIMEOUT_MS
                 requestTimeoutMillis = MANIFEST_TIMEOUT_MS
                 socketTimeoutMillis = MANIFEST_TIMEOUT_MS
             }
+        }.execute { response ->
+            if (response.status.value !in 200..299) throw UpdateError(ERR_DOWNLOAD)
+            val length = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+            if (length != null && length > limit) throw UpdateError(ERR_DOWNLOAD)
+            val body = response.bodyAsChannel()
+            val buf = ByteArray(8 * 1024)
+            while (true) {
+                val n = body.readAvailable(buf, 0, buf.size)
+                if (n < 0) break
+                if (n == 0) continue
+                // Stop reading one byte past the limit instead of trusting the header.
+                if (out.size() + n > limit) throw UpdateError(ERR_DOWNLOAD)
+                out.write(buf, 0, n)
+            }
         }
-        if (response.status.value !in 200..299) throw UpdateError(ERR_DOWNLOAD)
-        return response.readRawBytes()
+        return out.toByteArray()
     }
 
     // ---- download and checks ----
@@ -490,6 +503,8 @@ class Updater(context: Context) : UpdateControl {
     }
 
     private fun finishInstall(state: UpdateState, error: String? = null) {
+        // The save made before the commit (or the new process) is settled: the auto-save loop may write again.
+        Resume.updatePending = false
         activeSessionId = null
         pendingConfirmation = null
         busy = false
@@ -512,6 +527,8 @@ class Updater(context: Context) : UpdateControl {
             val point = x.player.resumePoint()
             if (point != null) {
                 Resume.save(x.prefs, point)
+                // Until the install is settled, nothing may overwrite the point the new process restores.
+                Resume.updatePending = true
                 xlog("update: resume point saved (${point.queue.size} tracks, ${point.positionMs} ms)")
             }
         }.onFailure { xlog("update: resume point not saved (${it.javaClass.simpleName})") }
@@ -571,6 +588,16 @@ internal object Resume {
 
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
+    /** Set while an install is between the pre-commit save and the new process: the auto-save must not overwrite it. */
+    @Volatile
+    var updatePending = false
+
+    /** Written by the periodic loop and on service teardown: the queue comes back, but paused. */
+    fun saveAuto(prefs: Prefs, point: ResumePoint) {
+        if (updatePending) return
+        save(prefs, point.copy(playing = false))
+    }
+
     fun save(prefs: Prefs, point: ResumePoint) {
         if (point.queue.isEmpty()) return
         prefs.put(K_QUEUE, json.encodeToString(ListSerializer(Song.serializer()), point.queue))
@@ -600,15 +627,15 @@ internal object Resume {
      * paused. A save older than 24 hours is dropped.
      */
     fun restore(app: XMusicApp, afterUpdate: Boolean) {
+        // The process is alive and already plays: an activity re-create must not replace the queue with an old save.
+        if (app.player.ui.value.current != null) return
         val (point, at) = take(app.prefs) ?: return
         if (Platform.nowMs() - at > MAX_AGE_MS) return
         val playing = point.playing && (afterUpdate || Platform.nowMs() - at < FRESH_MS)
         app.player.restore(point.copy(playing = playing))
         if (!playing || !afterUpdate) return  // on a plain start the page's own collector starts the service
-        try {
-            PlaybackService.start(app)
-        } catch (e: Exception) {
-            xlog("update: resumed without the foreground service (${e.javaClass.simpleName})")
+        if (!PlaybackService.start(app)) {
+            xlog("update: resumed without the foreground service")
             app.player.pause()
         }
     }
