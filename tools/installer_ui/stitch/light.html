@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+
+<html class="light" lang="en"><head><meta charset="utf-8"/><meta content="width=device-width, initial-scale=1.0" name="viewport"/><meta content="web_standard" name="shell-type"/><link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&amp;display=swap" rel="stylesheet"/><style>@layer base{html,body{margin:0;padding:0;}body{overscroll-behavior:none;}main>:first-child{margin-top:0!important;}main>:last-child{margin-bottom:0!important;}}::-webkit-scrollbar{display:none;}</style><script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script><script id="tailwind-config">tailwind.config={"darkMode":"class","theme":{"extend":{"colors":{"outline":"#747878","background":"#F6F6F6","surface":"#F6F6F6","surface-container-low":"#FFFFFF","surface-container":"#FAFAFA","surface-container-high":"#F0F0F0","surface-container-highest":"#E5E5E5","surface-container-lowest":"#FFFFFF","primary":"#161616","on-primary":"#FFFFFF","secondary":"#525252","on-secondary":"#FFFFFF","on-surface":"#161616","on-surface-variant":"#525252","outline-variant":"#D4D4D4"},"borderRadius":{"DEFAULT":"1rem","lg":"2rem","xl":"3rem","full":"9999px"},"spacing":{"space-sm":"0.5rem","gutter":"1rem","margin":"1.5rem","space-md":"0.75rem","space-xs":"0.25rem","space-lg":"1.25rem","space-xl":"1.75rem"},"fontFamily":{"label-data":["Inter"],"display-window":["Inter"],"body-default":["Inter"],"headline-title":["Inter"],"label-caps":["Inter"],"headline-section":["Inter"],"body-medium":["Inter"],"body-subtle":["Inter"],"button-text":["Inter"]},"fontSize":{"label-data":["11px",{"lineHeight":"14px","letterSpacing":"0.02em","fontWeight":"500"}],"display-window":["24px",{"lineHeight":"32px","letterSpacing":"-0.02em","fontWeight":"600"}],"body-default":["13px",{"lineHeight":"18px","letterSpacing":"0em","fontWeight":"400"}],"headline-title":["18px",{"lineHeight":"24px","letterSpacing":"-0.015em","fontWeight":"600"}],"label-caps":["11px",{"lineHeight":"14px","letterSpacing":"0.06em","fontWeight":"600"}],"headline-section":["14px",{"lineHeight":"20px","letterSpacing":"-0.01em","fontWeight":"600"}],"body-medium":["13px",{"lineHeight":"18px","letterSpacing":"0em","fontWeight":"500"}],"body-subtle":["12px",{"lineHeight":"16px","letterSpacing":"0.005em","fontWeight":"400"}],"button-text":["13px",{"lineHeight":"16px","letterSpacing":"0.01em","fontWeight":"600"}]}}}}</script></head><body class="bg-[#F6F6F6] font-body-default text-body-default text-[#161616] min-h-screen relative overflow-x-hidden selection:bg-[#E5E5E5] selection:text-[#161616]"><div class="fixed inset-0 pointer-events-none bg-[radial-gradient(#E5E5E5_1px,transparent_1px)] [background-size:24px_24px] opacity-70 z-0"></div><header class="fixed top-0 w-full z-50 bg-[#FFFFFF]/90 backdrop-blur-xl border-b border-[#D4D4D4] shadow-[0_1px_4px_rgba(0,0,0,0.03)]"><div class="h-12 w-full px-margin flex items-center justify-between"><div class="flex items-center gap-space-md"><div class="flex items-center gap-space-xs text-[#525252]"><span class="material-symbols-outlined text-[16px] text-[#161616]">terminal</span><span class="font-headline-section text-headline-section text-[#161616] tracking-tight">xMusic 0.3.0</span><span class="text-[#D4D4D4] font-label-data text-label-data">/</span><span class="font-label-data text-label-data text-[#525252]">Windows Suite Showcase</span></div></div><nav class="hidden md:flex items-center gap-space-xs bg-[#F0F0F0]/80 p-space-xs rounded-full border border-[#D4D4D4]/60 backdrop-blur-md" data-active-classes="bg-[#FFFFFF] text-[#161616] font-button-text text-button-text rounded-full shadow-sm"><a class="px-space-md py-space-xs rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] hover:bg-[#FFFFFF]/60 transition-all" data-path="overview" href="#">Overview</a><a aria-current="page" class="px-space-md py-space-xs transition-all bg-[#FFFFFF] text-[#161616] font-button-text text-button-text rounded-full shadow-sm" data-path="installer-wizard" href="#">Setup Wizard</a><a class="px-space-md py-space-xs rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] hover:bg-[#FFFFFF]/60 transition-all" data-path="storage-partitions" href="#">Drive Routing</a><a class="px-space-md py-space-xs rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] hover:bg-[#FFFFFF]/60 transition-all" data-path="maintenance-suite" href="#">Maintenance</a><a class="px-space-md py-space-xs rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] hover:bg-[#FFFFFF]/60 transition-all" data-path="release-notes" href="#">Build Notes</a></nav><div class="flex items-center gap-space-md"><div class="flex items-center gap-space-xs font-label-data text-label-data text-[#525252]"><span class="w-1.5 h-1.5 rounded-full bg-[#161616]"></span><span>x64 Native</span></div><div class="w-8 h-8 rounded-full bg-[#161616] flex items-center justify-center shadow-sm"><span class="material-symbols-outlined text-[#FFFFFF] text-[18px]">person</span></div></div></div></header><main class="relative z-10 w-full pt-12 min-h-[calc(100vh-48px)] flex flex-col justify-between"><div class="flex flex-col w-full">
+<!-- Desktop Environment Viewport Scrim -->
+<div class="w-full px-margin py-space-xl flex flex-col gap-space-xl items-center relative">
+<!-- Top System Telemetry Bar / Quick Switcher -->
+<div class="w-full max-w-[1240px] flex flex-wrap items-center justify-between gap-space-md bg-[#FFFFFF] border border-[#D4D4D4] px-margin py-space-sm rounded-full shadow-sm">
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-xs font-label-data text-label-data text-[#161616]">
+<span class="w-2 h-2 rounded-full bg-[#161616] animate-pulse"></span>
+<span class="font-headline-section text-headline-section text-[#161616]">Windows Setup Workspace</span>
+</div>
+<span class="text-[#D4D4D4] font-label-data text-label-data">|</span>
+<span class="font-label-caps text-label-caps text-[#525252] tracking-wider">MICA MATERIAL LAYER ACTIVE</span>
+</div>
+<!-- State Tab Selectors -->
+<div class="flex items-center gap-space-xs bg-[#F0F0F0] p-1 rounded-full border border-[#D4D4D4]/50">
+<button class="px-space-md py-1 rounded-full font-button-text text-button-text bg-[#FFFFFF] text-[#161616] shadow-sm transition-all" id="btn-show-all" onclick="setViewState('all')">Workspace Matrix</button>
+<button class="px-space-md py-1 rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] transition-all" id="btn-show-wizard" onclick="setViewState('wizard')">Installer Window</button>
+<button class="px-space-md py-1 rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] transition-all" id="btn-show-progress" onclick="setViewState('progress')">Telemetry Progress</button>
+<button class="px-space-md py-1 rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] transition-all" id="btn-show-uninstall" onclick="setViewState('uninstall')">De-Provisioning</button>
+</div>
+<div class="hidden lg:flex items-center gap-space-sm font-label-data text-label-data text-[#525252]">
+<span>Display Scale: 100% (96 DPI)</span>
+<span class="text-[#D4D4D4]">•</span>
+<span>Driver: ASIO 2.3 Low-Latency</span>
+</div>
+</div>
+<!-- PRIMARY MAIN WINDOW: Frameless 660x440 Installer Frame -->
+<div class="w-full flex flex-col items-center gap-space-xl" id="workspace-canvas">
+<!-- Primary Window Section -->
+<div class="w-full max-w-[660px] transition-all duration-300" id="section-wizard">
+<!-- Overhead Label -->
+<div class="flex items-center justify-between px-space-xs mb-space-xs text-[#525252] font-label-caps text-label-caps uppercase tracking-wider">
+<span class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-[14px] text-[#161616]">desktop_windows</span>
+            Primary Client Chassis · 660 × 440 px
+          </span>
+<span class="font-label-data text-label-data text-[#737373]">Direct2D Hardware Rendered</span>
+</div>
+<!-- 660x440 Frameless Window Body -->
+<div class="w-full bg-[#FFFFFF] rounded-[14px] shadow-[0_16px_40px_rgba(0,0,0,0.08)] flex flex-col relative overflow-hidden border border-[#D4D4D4]">
+<!-- Frameless Titlebar (40px) -->
+<div class="h-10 w-full px-4 flex items-center justify-between bg-[#FAFAFA] select-none cursor-default border-b border-[#D4D4D4]">
+<!-- Left: Monogram and title -->
+<div class="flex items-center gap-space-sm">
+<div class="w-5 h-5 rounded-[5px] bg-[#161616] flex items-center justify-center shadow-inner">
+<span class="font-display-window text-[11px] font-bold text-[#FFFFFF] tracking-tighter leading-none -mt-0.5">x</span>
+</div>
+<span class="font-body-medium text-body-medium text-[#161616] tracking-tight">xMusic 0.3.0</span>
+<span class="px-2 py-0.5 rounded-full bg-[#F0F0F0] text-[#161616] border border-[#D4D4D4] font-label-data text-[10px] tracking-wide">Setup</span>
+</div>
+<!-- Right: Window Controls -->
+<div class="flex items-center">
+<button class="w-8 h-8 rounded flex items-center justify-center text-[#737373] hover:text-[#161616] hover:bg-black/5 transition-colors" title="Toggle Surface Mode">
+<span class="material-symbols-outlined text-[16px]">dark_mode</span>
+</button>
+<button class="w-8 h-8 rounded flex items-center justify-center text-[#737373] hover:text-[#161616] hover:bg-black/5 transition-colors" title="Minimize">
+<span class="material-symbols-outlined text-[14px]">horizontal_rule</span>
+</button>
+<button class="w-8 h-8 rounded flex items-center justify-center text-[#737373] hover:text-[#B3261E] hover:bg-[#B3261E]/10 transition-colors" title="Close">
+<span class="material-symbols-outlined text-[15px]">close</span>
+</button>
+</div>
+</div>
+<!-- Main Configuration Stage (Dynamic Interior) -->
+<div class="p-space-lg flex flex-col justify-between gap-space-md bg-[#FFFFFF]">
+<!-- Hero Sub-brand Header -->
+<div class="flex items-start justify-between">
+<div>
+<h1 class="font-headline-title text-headline-title text-[#161616] flex items-center gap-2">
+<span>Install xMusic</span>
+<span class="px-2 py-0.5 rounded-full bg-[#F0F0F0] text-[#161616] border border-[#D4D4D4] font-label-data text-label-data">v0.3.0 (x64)</span>
+</h1>
+<p class="font-body-subtle text-body-subtle text-[#525252] mt-0.5">
+                  YouTube Music for Windows · vocals off with one button
+                </p>
+</div>
+<!-- AI Vocal Separation Micro Badge -->
+<div class="px-space-sm py-1 rounded bg-[#F9F9F9] border border-[#E5E5E5] flex items-center gap-1.5 shadow-sm">
+<span class="material-symbols-outlined text-[14px] text-[#161616]">graphic_eq</span>
+<span class="font-label-data text-[10px] text-[#161616] tracking-wide uppercase font-medium">Real-time Spleeter DSP</span>
+</div>
+</div>
+<!-- Drive Selector Section -->
+<div class="flex flex-col gap-1.5">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-[#525252] uppercase tracking-wider">Destination Drive</span>
+<span class="font-label-data text-[10px] text-[#737373]">Recommended: NVMe High-Speed Bus</span>
+</div>
+<!-- 3 Horizontal Drive Cards -->
+<div class="grid grid-cols-3 gap-space-sm" id="drive-group">
+<!-- Card C (Selected) -->
+<div class="p-space-sm rounded-lg bg-[#FFFFFF] ring-2 ring-[#161616] border border-[#161616] cursor-pointer transition-all flex flex-col justify-between h-[82px] shadow-sm relative overflow-hidden group" id="drive-card-C" onclick="selectDrive('C')">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-[#161616]">storage</span>
+<span class="font-body-medium text-body-medium text-[#161616] font-semibold truncate">C: [OS_Main]</span>
+</div>
+<span class="material-symbols-outlined text-[15px] text-[#161616]" id="check-C">check_circle</span>
+</div>
+<div class="flex flex-col gap-1">
+<div class="w-full h-1.5 rounded-full bg-[#E5E5E5] overflow-hidden p-[1px]">
+<div class="h-full bg-[#161616] rounded-full w-[68%]"></div>
+</div>
+<div class="flex items-center justify-between font-label-data text-[10px] text-[#525252]">
+<span>312 GB free</span>
+<span class="text-[#737373]">1 TB NVMe</span>
+</div>
+</div>
+</div>
+<!-- Card D -->
+<div class="p-space-sm rounded-lg bg-[#F9F9F9] hover:bg-[#F0F0F0] border border-[#D4D4D4] cursor-pointer transition-all flex flex-col justify-between h-[82px] relative overflow-hidden" id="drive-card-D" onclick="selectDrive('D')">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-[#737373]">hard_drive</span>
+<span class="font-body-medium text-body-medium text-[#161616] truncate">D: [Media_Data]</span>
+</div>
+<span class="material-symbols-outlined text-[15px] text-transparent" id="check-D">check_circle</span>
+</div>
+<div class="flex flex-col gap-1">
+<div class="w-full h-1.5 rounded-full bg-[#E5E5E5] overflow-hidden p-[1px]">
+<div class="h-full bg-[#737373] rounded-full w-[58%]"></div>
+</div>
+<div class="flex items-center justify-between font-label-data text-[10px] text-[#525252]">
+<span>840 GB free</span>
+<span class="text-[#737373]">2 TB SSD</span>
+</div>
+</div>
+</div>
+<!-- Card E -->
+<div class="p-space-sm rounded-lg bg-[#F9F9F9] hover:bg-[#F0F0F0] border border-[#D4D4D4] cursor-pointer transition-all flex flex-col justify-between h-[82px] relative overflow-hidden" id="drive-card-E" onclick="selectDrive('E')">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-[#737373]">usb</span>
+<span class="font-body-medium text-body-medium text-[#161616] truncate">E: [Portable_SSD]</span>
+</div>
+<span class="material-symbols-outlined text-[15px] text-transparent" id="check-E">check_circle</span>
+</div>
+<div class="flex flex-col gap-1">
+<div class="w-full h-1.5 rounded-full bg-[#E5E5E5] overflow-hidden p-[1px]">
+<div class="h-full bg-[#737373] rounded-full w-[75%]"></div>
+</div>
+<div class="flex items-center justify-between font-label-data text-[10px] text-[#525252]">
+<span>128 GB free</span>
+<span class="text-[#737373]">512 GB USB</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Install Path Input Field -->
+<div class="flex flex-col gap-1.5">
+<span class="font-label-caps text-label-caps text-[#525252] uppercase tracking-wider">Installation Target Path</span>
+<div class="h-9 px-space-sm bg-[#F9F9F9] rounded-lg border border-[#D4D4D4] flex items-center justify-between gap-space-sm focus-within:border-[#161616] transition-all">
+<div class="flex items-center gap-2 min-w-0 flex-1">
+<span class="material-symbols-outlined text-[16px] text-[#737373]">folder_open</span>
+<input class="bg-transparent font-label-data text-label-data text-[#161616] w-full focus:outline-none tracking-tight select-all" id="install-path-input" type="text" value="C:\Program Files\xMusic\"/>
+</div>
+<button class="py-1 rounded bg-[#F0F0F0] hover:bg-[#E5E5E5] text-[#161616] font-button-text text-[11px] border border-[#D4D4D4] transition-colors whitespace-nowrap px-2.5" onclick="promptCustomFolder()">
+                  Browse...
+                </button>
+</div>
+</div>
+<!-- Provisioning Options Checkboxes -->
+<div class="flex flex-col gap-2 pt-0.5">
+<label class="flex items-center gap-2.5 cursor-pointer select-none group">
+<input checked="" class="hidden peer" id="opt-desktop" type="checkbox"/>
+<div class="w-4 h-4 rounded-[3px] bg-[#161616] border border-[#161616] flex items-center justify-center transition-all peer-checked:bg-[#161616] peer-checked:text-white">
+<span class="material-symbols-outlined text-[13px] font-bold text-white">check</span>
+</div>
+<span class="font-body-subtle text-body-subtle text-[#161616] group-hover:text-black">Create Desktop shortcut</span>
+</label>
+<label class="flex items-center gap-2.5 cursor-pointer select-none group">
+<input checked="" class="hidden peer" id="opt-keys" type="checkbox"/>
+<div class="w-4 h-4 rounded-[3px] bg-[#161616] border border-[#161616] flex items-center justify-center transition-all peer-checked:bg-[#161616] peer-checked:text-white">
+<span class="material-symbols-outlined text-[13px] font-bold text-white">check</span>
+</div>
+<span class="font-body-subtle text-body-subtle text-[#161616] group-hover:text-black">Register global media key shortcuts (F1-F12 audio hook)</span>
+</label>
+<label class="flex items-center gap-2.5 cursor-pointer select-none group">
+<input class="hidden peer" id="opt-startup" type="checkbox"/>
+<div class="w-4 h-4 rounded-[3px] bg-white border border-[#D4D4D4] flex items-center justify-center transition-all peer-checked:bg-[#161616] peer-checked:border-[#161616] peer-checked:text-white">
+<span class="material-symbols-outlined text-[13px] font-bold text-transparent peer-checked:text-white">check</span>
+</div>
+<span class="font-body-subtle text-body-subtle text-[#525252] group-hover:text-[#161616]">Launch xMusic minimized on Windows startup</span>
+</label>
+</div>
+</div>
+<!-- Pinned Window Footer (60px) -->
+<div class="h-[60px] px-space-lg bg-[#FAFAFA] border-t border-[#D4D4D4] flex items-center justify-between">
+<div class="flex items-center gap-1.5 font-label-data text-label-data text-[#525252]">
+<span class="material-symbols-outlined text-[14px] text-[#737373]">info</span>
+<span>Space required: <strong class="text-[#161616] font-semibold">184 MB</strong> · Available: <strong class="text-[#161616] font-semibold" id="lbl-space-avail">312.4 GB</strong></span>
+</div>
+<div class="flex items-center gap-space-sm">
+<button class="px-space-md py-1.5 rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] hover:bg-[#F0F0F0] transition-all">
+                Cancel
+              </button>
+<button class="px-space-xl py-1.5 rounded-full bg-[#161616] text-[#FFFFFF] font-button-text text-button-text font-bold hover:bg-black active:scale-95 transition-all shadow-[0_2px_8px_rgba(0,0,0,0.15)] flex items-center gap-1.5" onclick="triggerSimulatedInstall()">
+<span>Install</span>
+<span class="material-symbols-outlined text-[14px]">arrow_forward</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<!-- SECONDARY WINDOW & TERTIARY WINDOW (Side-by-Side Auxiliary Deck) -->
+<div class="w-full max-w-[1240px] grid grid-cols-1 lg:grid-cols-12 gap-space-lg items-start" id="auxiliary-deck">
+<!-- CARD 2: Active Deployment Telemetry / Progress Modal (7 Cols) -->
+<div class="lg:col-span-7 flex flex-col gap-space-xs transition-all duration-300" id="section-progress">
+<div class="flex items-center justify-between px-space-xs text-[#525252] font-label-caps text-label-caps uppercase tracking-wider">
+<span class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-[14px] text-[#161616]">hourglass_top</span>
+              Live Pipeline State · Dynamic IPC Monitor
+            </span>
+<span class="font-label-data text-label-data text-[#161616] font-semibold">In-Flight (78%)</span>
+</div>
+<div class="w-full bg-[#FFFFFF] rounded-[14px] shadow-[0_12px_32px_rgba(0,0,0,0.06)] flex flex-col overflow-hidden border border-[#D4D4D4]">
+<!-- Modal Titlebar -->
+<div class="h-9 px-4 flex items-center justify-between bg-[#FAFAFA] border-b border-[#D4D4D4]">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-[#161616] animate-ping"></span>
+<span class="font-body-medium text-body-medium text-[#161616] font-semibold">Installing xMusic 0.3.0</span>
+</div>
+<span class="font-label-data text-[10px] text-[#525252]">PID: 9024 · x64 Payload</span>
+</div>
+<!-- Progress Details -->
+<div class="p-space-lg flex flex-col gap-space-md bg-[#FFFFFF]">
+<!-- 4-step checklist -->
+<div class="flex flex-col gap-2.5">
+<!-- Step 1: Completed -->
+<div class="flex items-center justify-between p-2.5 rounded-lg bg-[#F9F9F9] border border-[#E5E5E5]">
+<div class="flex items-center gap-2.5">
+<div class="w-5 h-5 rounded-full bg-[#161616] flex items-center justify-center text-white">
+<span class="material-symbols-outlined text-[14px] font-bold">check</span>
+</div>
+<span class="font-body-medium text-body-medium text-[#161616]">Extracting core application binaries</span>
+</div>
+<span class="font-label-data text-label-data text-[#525252]">112 MB · OK</span>
+</div>
+<!-- Step 2: Completed -->
+<div class="flex items-center justify-between p-2.5 rounded-lg bg-[#F9F9F9] border border-[#E5E5E5]">
+<div class="flex items-center gap-2.5">
+<div class="w-5 h-5 rounded-full bg-[#161616] flex items-center justify-center text-white">
+<span class="material-symbols-outlined text-[14px] font-bold">check</span>
+</div>
+<span class="font-body-medium text-body-medium text-[#161616]">Configuring AI stem vocal separation engine</span>
+</div>
+<span class="font-label-data text-label-data text-[#525252]">TorchScript Tensor Engine</span>
+</div>
+<!-- Step 3: In Progress (Active Pulse) -->
+<div class="flex items-center justify-between p-2.5 rounded-lg bg-[#F0F0F0] border border-[#161616]/40">
+<div class="flex items-center gap-2.5">
+<div class="w-5 h-5 rounded-full bg-[#161616] flex items-center justify-center text-white">
+<span class="material-symbols-outlined text-[14px] animate-spin">sync</span>
+</div>
+<div>
+<span class="font-body-medium text-body-medium text-[#161616] font-semibold">Registering Windows audio driver &amp; sandbox hooks</span>
+<p class="font-label-data text-[10px] text-[#525252]">Virtual ASIO Bridge v1.2 · C:\Windows\System32\drivers\xasio.sys</p>
+</div>
+</div>
+<span class="font-label-data text-label-data text-[#161616] font-bold">78%</span>
+</div>
+<!-- Step 4: Pending -->
+<div class="flex items-center justify-between p-2.5 rounded-lg bg-transparent opacity-50 border border-transparent">
+<div class="flex items-center gap-2.5">
+<div class="w-5 h-5 rounded-full bg-[#E5E5E5] flex items-center justify-center text-[#737373]">
+<span class="material-symbols-outlined text-[13px]">radio_button_unchecked</span>
+</div>
+<span class="font-body-default text-body-default text-[#737373]">Creating desktop &amp; start menu shortcuts</span>
+</div>
+<span class="font-label-data text-label-data text-[#737373]">Queued</span>
+</div>
+</div>
+<!-- Main Progress Meter -->
+<div class="flex flex-col gap-1.5 pt-1">
+<div class="flex items-center justify-between font-label-data text-label-data">
+<span class="text-[#161616] font-medium">Overall Deployment Pipeline</span>
+<span class="text-[#161616] font-bold">78% · ETA ~4s remaining</span>
+</div>
+<div class="w-full h-2 rounded-full bg-[#E5E5E5] overflow-hidden p-[1px]">
+<div class="h-full bg-[#161616] rounded-full w-[78%] transition-all duration-300" id="telemetry-bar"></div>
+</div>
+<div class="flex items-center justify-between font-label-data text-[10px] text-[#525252]">
+<span>Thread: 0x24C8 [AVX2 Accelerated]</span>
+<span>Writing: libxmusic_dsp_x64.dll</span>
+</div>
+</div>
+</div>
+<!-- Micro Controls Footer -->
+<div class="h-11 px-space-md bg-[#FAFAFA] border-t border-[#D4D4D4] flex items-center justify-between">
+<span class="font-label-data text-[11px] text-[#737373]">SHA256: 8f44d18c9a3b4... verified</span>
+<button class="px-space-md py-1 rounded bg-[#F0F0F0] hover:bg-[#E5E5E5] text-[#161616] border border-[#D4D4D4] font-button-text text-[11px] transition-colors">
+                Cancel Deployment
+              </button>
+</div>
+</div>
+</div>
+<!-- CARD 3: Maintenance / Uninstaller Dialog (5 Cols) -->
+<div class="lg:col-span-5 flex flex-col gap-space-xs transition-all duration-300" id="section-uninstall">
+<div class="flex items-center justify-between px-space-xs text-[#525252] font-label-caps text-label-caps uppercase tracking-wider">
+<span class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-[14px] text-[#B3261E]">delete_sweep</span>
+              De-Provisioning Shell · 480 × 360 px
+            </span>
+<span class="font-label-data text-label-data text-[#B3261E] font-semibold">Destructive</span>
+</div>
+<div class="w-full bg-[#FFFFFF] rounded-[14px] shadow-[0_12px_32px_rgba(0,0,0,0.06)] flex flex-col overflow-hidden border border-[#D4D4D4]">
+<!-- Dialog Chrome -->
+<div class="h-9 px-4 flex items-center justify-between bg-[#FAFAFA] border-b border-[#D4D4D4]">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[15px] text-[#B3261E]">warning</span>
+<span class="font-body-medium text-body-medium text-[#161616] font-semibold">xMusic Maintenance &amp; Removal</span>
+</div>
+<button class="w-6 h-6 rounded flex items-center justify-center text-[#737373] hover:text-[#161616] transition-colors">
+<span class="material-symbols-outlined text-[14px]">close</span>
+</button>
+</div>
+<!-- Content -->
+<div class="p-space-lg flex flex-col gap-space-md bg-[#FFFFFF]">
+<div>
+<h3 class="font-headline-title text-headline-title text-[#161616]">Uninstall xMusic 0.3.0?</h3>
+<p class="font-body-subtle text-body-subtle text-[#525252] mt-1">
+                  This will remove all core binaries and vocal separation neural models from your computer.
+                </p>
+</div>
+<!-- Google Sign-in Highlight Alert Box -->
+<div class="p-3 rounded-lg bg-[#F9F9F9] border border-[#D4D4D4] flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-[#161616] mt-0.5 shrink-0">shield</span>
+<div class="flex flex-col gap-0.5">
+<span class="font-body-medium text-body-medium text-[#161616] font-semibold">Secure Session Purge</span>
+<p class="font-body-subtle text-[11px] leading-4 text-[#525252]">
+                    Google sign-in and active YouTube session tokens will be automatically and securely wiped from the local Windows Credential Vault.
+                  </p>
+</div>
+</div>
+<!-- Preserve Preferences Option -->
+<label class="flex items-center gap-2.5 cursor-pointer select-none group pt-1">
+<input class="hidden peer" id="opt-keep-presets" type="checkbox"/>
+<div class="w-4 h-4 rounded-[3px] bg-white border border-[#D4D4D4] flex items-center justify-center transition-all peer-checked:bg-[#161616] peer-checked:border-[#161616] peer-checked:text-white">
+<span class="material-symbols-outlined text-[13px] font-bold text-transparent peer-checked:text-white">check</span>
+</div>
+<span class="font-body-subtle text-body-subtle text-[#525252] group-hover:text-[#161616]">
+                  Keep custom equalizer presets, offline cached tracks, and config JSON
+                </span>
+</label>
+<!-- Space Recycled Metric -->
+<div class="flex items-center justify-between font-label-data text-label-data py-2 px-3 rounded bg-[#F9F9F9] border border-[#E5E5E5]">
+<span class="text-[#525252]">Total Disk Recovery</span>
+<span class="text-[#161616] font-semibold">+1.42 GB Freed to C:\</span>
+</div>
+</div>
+<!-- Footer Actions -->
+<div class="h-14 px-space-lg bg-[#FAFAFA] border-t border-[#D4D4D4] flex items-center justify-between">
+<button class="px-space-md py-1.5 rounded-full font-button-text text-button-text text-[#525252] hover:text-[#161616] hover:bg-[#F0F0F0] transition-colors">
+                Cancel
+              </button>
+<button class="px-space-lg py-1.5 rounded-full bg-[#B3261E] hover:bg-[#991B1B] text-[#FFFFFF] font-button-text text-button-text font-bold active:scale-95 transition-all flex items-center gap-1.5 shadow-[0_2px_8px_rgba(179,38,30,0.25)]" onclick="confirmUninstallModal()">
+<span class="material-symbols-outlined text-[16px]">delete</span>
+<span>Uninstall xMusic</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Architectural Deep-Dive Grid: Feature & Performance Specs -->
+<div class="w-full max-w-[1240px] grid grid-cols-1 md:grid-cols-3 gap-space-md mt-space-md">
+<!-- Tech Pillar 1 -->
+<div class="p-space-lg rounded-[14px] bg-[#FFFFFF] border border-[#D4D4D4] shadow-sm flex flex-col gap-space-sm">
+<div class="w-8 h-8 rounded-lg bg-[#F0F0F0] border border-[#D4D4D4] flex items-center justify-center text-[#161616]">
+<span class="material-symbols-outlined text-[18px]">volume_off</span>
+</div>
+<h4 class="font-headline-section text-headline-section text-[#161616]">Zero-Latency Stem Isolation</h4>
+<p class="font-body-subtle text-body-subtle text-[#525252]">
+          Integrated ONNX runtime filters human vocal frequency tracks in hardware buffers with &lt;8ms DSP turnaround.
+        </p>
+<div class="mt-auto pt-space-xs font-label-data text-label-data text-[#161616] font-semibold">AVX2 + DirectML Enabled</div>
+</div>
+<!-- Tech Pillar 2 -->
+<div class="p-space-lg rounded-[14px] bg-[#FFFFFF] border border-[#D4D4D4] shadow-sm flex flex-col gap-space-sm">
+<div class="w-8 h-8 rounded-lg bg-[#F0F0F0] border border-[#D4D4D4] flex items-center justify-center text-[#161616]">
+<span class="material-symbols-outlined text-[18px]">lock</span>
+</div>
+<h4 class="font-headline-section text-headline-section text-[#161616]">Encrypted Credential Isolation</h4>
+<p class="font-body-subtle text-body-subtle text-[#525252]">
+          DPAPI-backed sandbox isolates YouTube session tokens from third-party Windows processes without external telemetry.
+        </p>
+<div class="mt-auto pt-space-xs font-label-data text-label-data text-[#161616] font-semibold">Windows Hello Token Guard</div>
+</div>
+<!-- Tech Pillar 3 -->
+<div class="p-space-lg rounded-[14px] bg-[#FFFFFF] border border-[#D4D4D4] shadow-sm flex flex-col gap-space-sm">
+<div class="w-8 h-8 rounded-lg bg-[#F0F0F0] border border-[#D4D4D4] flex items-center justify-center text-[#161616]">
+<span class="material-symbols-outlined text-[18px]">speed</span>
+</div>
+<h4 class="font-headline-section text-headline-section text-[#161616]">Lightweight Frameless Runtime</h4>
+<p class="font-body-subtle text-body-subtle text-[#525252]">
+          Mica translucent shell consumes only 42 MB idle RAM, bypassing bloated Chromium wrappers for instant startup.
+        </p>
+<div class="mt-auto pt-space-xs font-label-data text-label-data text-[#161616] font-semibold">Native Win32 Composition</div>
+</div>
+</div>
+</div>
+<!-- Interactive JavaScript Engine -->
+<script>
+    // Drive Selection Engine
+    function selectDrive(letter) {
+      const drives = ['C', 'D', 'E'];
+      const paths = {
+        'C': 'C:\\Program Files\\xMusic\\',
+        'D': 'D:\\MusicApps\\xMusic\\',
+        'E': 'E:\\xMusic_Portable\\'
+      };
+      const space = {
+        'C': '312.4 GB',
+        'D': '840.1 GB',
+        'E': '128.0 GB'
+      };
+
+      drives.forEach(d => {
+        const card = document.getElementById(`drive-card-${d}`);
+        const check = document.getElementById(`check-${d}`);
+        if (d === letter) {
+          card.classList.remove('bg-[#F9F9F9]', 'border-[#D4D4D4]');
+          card.classList.add('bg-[#FFFFFF]', 'ring-2', 'ring-[#161616]', 'border-[#161616]');
+          check.classList.remove('text-transparent');
+          check.classList.add('text-[#161616]');
+        } else {
+          card.classList.remove('bg-[#FFFFFF]', 'ring-2', 'ring-[#161616]', 'border-[#161616]');
+          card.classList.add('bg-[#F9F9F9]', 'border-[#D4D4D4]');
+          check.classList.remove('text-[#161616]');
+          check.classList.add('text-transparent');
+        }
+      });
+
+      document.getElementById('install-path-input').value = paths[letter];
+      document.getElementById('lbl-space-avail').textContent = space[letter];
+    }
+
+    // Path Browser Mock Prompt
+    function promptCustomFolder() {
+      const current = document.getElementById('install-path-input').value;
+      const custom = prompt('Specify custom deployment target directory:', current);
+      if (custom && custom.trim() !== '') {
+        document.getElementById('install-path-input').value = custom.trim();
+      }
+    }
+
+    // Viewport Mode Switcher
+    function setViewState(view) {
+      const wizard = document.getElementById('section-wizard');
+      const progress = document.getElementById('section-progress');
+      const uninstall = document.getElementById('section-uninstall');
+      const auxDeck = document.getElementById('auxiliary-deck');
+
+      const btnAll = document.getElementById('btn-show-all');
+      const btnWiz = document.getElementById('btn-show-wizard');
+      const btnProg = document.getElementById('btn-show-progress');
+      const btnUnin = document.getElementById('btn-show-uninstall');
+
+      const buttons = [btnAll, btnWiz, btnProg, btnUnin];
+      buttons.forEach(b => {
+        b.classList.remove('bg-[#FFFFFF]', 'text-[#161616]', 'shadow-sm');
+        b.classList.add('text-[#525252]');
+      });
+
+      if (view === 'all') {
+        btnAll.classList.add('bg-[#FFFFFF]', 'text-[#161616]', 'shadow-sm');
+        btnAll.classList.remove('text-[#525252]');
+        wizard.classList.remove('hidden');
+        auxDeck.classList.remove('hidden');
+        progress.classList.remove('hidden');
+        uninstall.classList.remove('hidden');
+      } else if (view === 'wizard') {
+        btnWiz.classList.add('bg-[#FFFFFF]', 'text-[#161616]', 'shadow-sm');
+        btnWiz.classList.remove('text-[#525252]');
+        wizard.classList.remove('hidden');
+        auxDeck.classList.add('hidden');
+      } else if (view === 'progress') {
+        btnProg.classList.add('bg-[#FFFFFF]', 'text-[#161616]', 'shadow-sm');
+        btnProg.classList.remove('text-[#525252]');
+        wizard.classList.add('hidden');
+        auxDeck.classList.remove('hidden');
+        progress.classList.remove('hidden');
+        progress.classList.replace('lg:col-span-7', 'lg:col-span-12');
+        uninstall.classList.add('hidden');
+      } else if (view === 'uninstall') {
+        btnUnin.classList.add('bg-[#FFFFFF]', 'text-[#161616]', 'shadow-sm');
+        btnUnin.classList.remove('text-[#525252]');
+        wizard.classList.add('hidden');
+        auxDeck.classList.remove('hidden');
+        progress.classList.add('hidden');
+        uninstall.classList.remove('hidden');
+        uninstall.classList.replace('lg:col-span-5', 'lg:col-span-12');
+      }
+
+      if (view === 'all') {
+        progress.classList.replace('lg:col-span-12', 'lg:col-span-7');
+        uninstall.classList.replace('lg:col-span-12', 'lg:col-span-5');
+      }
+    }
+
+    // Dynamic Simulated Install Loop
+    function triggerSimulatedInstall() {
+      setViewState('progress');
+      const bar = document.getElementById('telemetry-bar');
+      bar.style.width = '10%';
+      let percent = 10;
+      const interval = setInterval(() => {
+        percent += 15;
+        if (percent > 95) {
+          percent = 95;
+          clearInterval(interval);
+        }
+        bar.style.width = percent + '%';
+      }, 350);
+    }
+
+    // Uninstaller Confirmation
+    function confirmUninstallModal() {
+      const keep = document.getElementById('opt-keep-presets').checked;
+      if (confirm(`Begin full uninstallation of xMusic 0.3.0? \n\nPresets Retained: ${keep ? 'YES' : 'NO'}\nLocal Credential Vault: PURGING NOW`)) {
+        alert('xMusic uninstalled successfully. Windows audio driver detached.');
+      }
+    }
+  </script>
+</div></main><footer class="relative z-10 w-full bg-[#FFFFFF]/90 backdrop-blur-md border-t border-[#D4D4D4] shadow-[0_-1px_4px_rgba(0,0,0,0.03)]"><div class="w-full px-margin py-space-sm flex flex-col sm:flex-row items-center justify-between gap-space-xs"><div class="flex items-center gap-space-sm font-label-data text-label-data text-[#525252]"><span>xMusic Digital Workstation Platform</span><span class="text-[#D4D4D4]">•</span><span>Mica Window Layer Active</span></div><div class="flex items-center gap-space-lg font-label-data text-label-data text-[#525252]"><span>Architecture: AVX2 / ASIO 2.3</span><span>Memory Pool: 64MB Cache</span><span class="text-[#161616] font-medium">v0.3.0-rc4</span></div></div></footer></body></html>

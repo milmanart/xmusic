@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <base href="/xmusic/ui/">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>xMusic</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app">
+  <nav class="rail glass soft" aria-label="Навигация">
+    <div class="brand"><span class="brand-x">x</span>Music</div>
+    <div class="rail-items" id="rail">
+      <span class="rail-drop" id="railDrop" aria-hidden="true"></span>
+      <button class="rail-item" data-page="home"><svg><use href="#i-home"/></svg><span>Главная</span></button>
+      <button class="rail-item" data-page="search"><svg><use href="#i-search"/></svg><span>Поиск</span></button>
+      <button class="rail-item" data-page="library"><svg><use href="#i-library"/></svg><span>Библиотека</span></button>
+      <button class="rail-item" data-page="settings"><svg><use href="#i-settings"/></svg><span>Настройки</span></button>
+    </div>
+    <div class="rail-foot">
+      <button class="update-button" id="updateBtn" hidden><svg><use href="#i-download"/></svg><span id="updateText">Обновить</span></button>
+      <button class="account" id="accountBtn" title="Аккаунт"><span class="avatar" id="avatar"></span><span id="accountName">Войти</span></button>
+    </div>
+  </nav>
+
+  <main class="stage" id="stage"></main>
+
+  <footer class="player glass" id="player">
+    <div class="np">
+      <button class="np-art" id="npOpenTrack" aria-label="Открыть трек" disabled><img id="npArt" alt=""></button>
+      <div class="np-meta">
+        <div class="np-title-row"><button class="np-title" id="npTitle" disabled>Ничего не играет</button><button class="q-badge" id="npBadge" aria-haspopup="dialog" aria-expanded="false" hidden></button></div>
+        <div class="np-artist" id="npArtist">Найдите песню в поиске</div>
+        <div class="remote-bar" id="remoteBar" hidden>
+          <svg aria-hidden="true"><use href="#i-devices"/></svg><span id="remoteBarText"></span>
+        </div>
+      </div>
+      <button class="icon-btn like" id="likeBtn" title="Нравится" hidden><svg><use href="#i-heart-o"/></svg></button>
+    </div>
+    <div class="transport">
+      <div class="buttons">
+        <button class="icon-btn" id="prevBtn" title="Назад"><svg><use href="#i-prev"/></svg></button>
+        <button class="play-btn" id="playBtn" title="Пауза / играть"><svg><use href="#i-play"/></svg></button>
+        <button class="icon-btn" id="nextBtn" title="Дальше"><svg><use href="#i-next"/></svg></button>
+      </div>
+      <div class="seek-row">
+        <span class="time" id="tPos">0:00</span>
+        <div class="seek" id="seek" role="slider" aria-label="Позиция" tabindex="0">
+          <div class="seek-track">
+            <div class="seek-loaded" id="seekLoaded"></div>
+            <div class="seek-inst" id="seekInst"></div>
+            <div class="seek-played" id="seekPlayed"></div>
+          </div>
+          <div class="seek-thumb" id="seekThumb"></div>
+        </div>
+        <span class="time" id="tDur">0:00</span>
+      </div>
+    </div>
+    <div class="side">
+      <button class="icon-btn" id="queueBtn" title="Очередь" aria-label="Очередь" aria-haspopup="dialog" aria-expanded="false"><svg><use href="#i-queue"/></svg></button>
+      <button class="icon-btn" id="devicesBtn" title="Устройства" aria-haspopup="dialog" aria-expanded="false"><svg><use href="#i-devices"/></svg></button>
+      <button class="mic-btn" id="micBtn" aria-pressed="false" aria-label="Режим фокуса" title="Режим фокуса">
+        <svg class="mic-icon"><use href="#i-focus"/></svg>
+      </button>
+      <div class="volume">
+        <svg><use href="#i-vol"/></svg>
+        <input type="range" id="vol" min="0" max="1" step="0.01" aria-label="Громкость">
+      </div>
+    </div>
+  </footer>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M5 20h14v-2H5v2zm7-18-1.41 1.41L11 3.83V15.2l-4.6-4.6L5 12l7 7 7-7-1.4-1.4-4.6 4.6V3.83l.41-.42L12 2z"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></symbol>
+  <symbol id="i-library" viewBox="0 0 24 24"><path d="M20 2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-2 5h-3v5.5a2.5 2.5 0 0 1-5 0 2.5 2.5 0 0 1 2.5-2.5c.57 0 1.08.19 1.5.51V5h4v2zM4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6z"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 24 24"><path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.53.85l10.4-6.5a1 1 0 0 0 0-1.7L9.53 4.65A1 1 0 0 0 8 5.5z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1.4"/><rect x="14" y="5" width="4" height="14" rx="1.4"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="M6 17.2V6.8a.8.8 0 0 1 1.26-.65l7.4 5.2a.8.8 0 0 1 0 1.3l-7.4 5.2A.8.8 0 0 1 6 17.2zM16.5 6h1a.5.5 0 0 1 .5.5v11a.5.5 0 0 1-.5.5h-1a.5.5 0 0 1-.5-.5v-11a.5.5 0 0 1 .5-.5z"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24"><path d="M18 6.8v10.4a.8.8 0 0 1-1.26.65l-7.4-5.2a.8.8 0 0 1 0-1.3l7.4-5.2A.8.8 0 0 1 18 6.8zM7.5 18h-1a.5.5 0 0 1-.5-.5v-11a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 .5.5v11a.5.5 0 0 1-.5.5z"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></symbol>
+  <symbol id="i-heart-o" viewBox="0 0 24 24"><path d="M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z"/></symbol>
+  <symbol id="i-vol" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zm0 2v10h16V7zm6 2 5 3-5 3z"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.93V22h2v-4.07A7 7 0 0 0 19 11z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m11 5-7 7 7 7 1.4-1.4L7.8 13H20v-2H7.8l4.6-4.6z"/></symbol>
+  <symbol id="i-focus" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16z"/><circle cx="12" cy="12" r="2.5"/></symbol>
+  <symbol id="i-focus-on" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16z"/><circle cx="12" cy="12" r="5"/></symbol>
+  <symbol id="i-eq" viewBox="0 0 24 24"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/></symbol>
+  <symbol id="i-add" viewBox="0 0 24 24"><path d="M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z"/></symbol>
+  <symbol id="i-next-up" viewBox="0 0 24 24"><path d="M2 6h13v2H2zm0 4h13v2H2zm0 4h9v2H2zm14-3.5v9l7-4.5z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2a7.2 7.2 0 0 1-6-3.22c.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08a7.2 7.2 0 0 1-6 3.22z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></symbol>
+  <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></symbol>
+  <symbol id="i-devices" viewBox="0 0 24 24"><path d="M4 6h18V4H4c-1.1 0-2 .9-2 2v11H0v3h14v-3H4V6zm19 2h-6c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h6c.55 0 1-.45 1-1V9c0-.55-.45-1-1-1zm-1 9h-4v-7h4v7z"/></symbol>
+</svg>
+<script src="app.js"></script>
+<script src="/tools/ui_preview/mock.js"></script>
+</body>
+</html>

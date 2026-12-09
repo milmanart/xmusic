@@ -1,0 +1,32 @@
+# /opt/apps/xmusic-connect on xserver (92.5.189.91). nginx on the host terminates TLS for xmusic.milmanart.win
+# and proxies /v1/ws to 127.0.0.1:8095. Host networking: no docker-proxy process, the port stays on loopback.
+services:
+  broker:
+    build:
+      context: .
+      dockerfile: connect_server/Dockerfile
+    image: xmusic-connect:latest
+    container_name: xmusic-connect
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=4m"]
+    volumes: ["./data:/data"]
+    environment:
+      - XC_GOOGLE_CLIENT_IDS=${XC_GOOGLE_CLIENT_IDS:-}
+    # a fuse for the small server: a runaway broker restarts itself instead of pushing the other sites into swap
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8095/healthz"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}

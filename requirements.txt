@@ -1,0 +1,14 @@
+numpy>=2.0
+onnxruntime-directml>=1.20
+onnx>=1.16
+onnxconverter-common>=1.14
+ytmusicapi>=1.10
+yt-dlp[default]>=2026.11.23
+sounddevice>=0.5
+av>=19.0
+websockets>=14.0
+aiortc>=1.9
+pywebview>=6.0
+pypresence>=4.6
+truststore>=0.10
+cryptography>=43

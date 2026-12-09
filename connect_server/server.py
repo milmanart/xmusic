@@ -1,0 +1,983 @@
+"""xMusic Connect broker: accounts, devices, one live playback state, remote commands, handoff and WebRTC
+signalling over one WebSocket (docs/ARCHITECTURE.md §6). No audio ever passes through it.
+
+Everything is pushed the moment it changes. Only accounts with a connected device are held in memory.
+"""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import time
+from http import HTTPStatus
+from pathlib import Path
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
+
+from . import auth as A
+from .google import GoogleKeys, TokenError, verify_id_token
+from .store import Store, empty_state, now_ms
+
+log = logging.getLogger("connect")
+
+PROTO = 1
+MAX_MSG = 256 * 1024
+AUTH_TIMEOUT_S = 15.0
+YIELD_TIMEOUT_S = 1.5
+CMD_TIMEOUT_S = 5.0
+PAIR_TTL_S = 300.0
+FLUSH_EVERY_S = 2.0
+RATE_MSGS, RATE_WINDOW_S = 100, 10.0
+FRESH_TOKEN_S = 600  # account.delete wants a Google sign-in from the last 10 minutes
+
+ACTIONS = {"play", "pause", "seek", "next", "prev", "jump", "set_queue", "enqueue", "play_next", "remove",
+           "set_volume", "set_vocal_off", "set_quality", "set_shuffle", "set_repeat"}
+QUALITIES = {"auto", "high", "low"}
+REPEATS = {"off", "all", "one"}
+PLATFORMS = {"windows", "android", "ios", "macos", "linux"}
+
+
+class BadMessage(Exception):
+    pass
+
+
+# -- validation -------------------------------------------------------------------------------------------------------
+def _str(v, maxlen: int, *, empty: bool = False, none: bool = False):
+    if v is None and none:
+        return None
+    if not isinstance(v, str) or len(v) > maxlen or (not v and not empty):
+        raise BadMessage("bad field")
+    return v
+
+
+def _int(v, lo: int, hi: int) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise BadMessage("bad number")
+    return v
+
+
+def _num(v, lo: float, hi: float) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+        raise BadMessage("bad number")
+    return float(v)
+
+
+def _bool(v) -> bool:
+    if not isinstance(v, bool):
+        raise BadMessage("bad flag")
+    return v
+
+
+def same_lan(a: str | None, b: str | None) -> bool:
+    """One network as the broker sees it: the same public IPv4, or the same IPv6 /64.
+
+    A Focus host is reached only inside the home network (no STUN, only host candidates), so the broker relays an
+    offer only between devices that pass this. Mixed IPv4/IPv6 cannot be compared and counts as different.
+    """
+    try:
+        x, y = ipaddress.ip_address(a or ""), ipaddress.ip_address(b or "")
+    except ValueError:
+        return False
+    x = (x.ipv4_mapped or x) if x.version == 6 else x
+    y = (y.ipv4_mapped or y) if y.version == 6 else y
+    if x.version != y.version:
+        return False
+    if x.version == 4:
+        return x == y
+    return ipaddress.ip_network(f"{x}/64", strict=False) == ipaddress.ip_network(f"{y}/64", strict=False)
+
+
+def _msg_id(v):
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, str)) or (isinstance(v, str) and len(v) > 64):
+        raise BadMessage("bad id")
+    return v
+
+
+def device_info(v) -> dict:
+    if not isinstance(v, dict):
+        raise BadMessage("device required")
+    platform = _str(v.get("platform"), 16)
+    if platform not in PLATFORMS:
+        raise BadMessage("bad platform")
+    return {"name": _str(v.get("name"), 64), "platform": platform, "model": _str(v.get("model", ""), 80, empty=True),
+            "app_version": _str(v.get("app_version", ""), 32, empty=True)}
+
+
+def caps(v) -> dict:
+    if not isinstance(v, dict):
+        raise BadMessage("bad caps")
+    out = {}
+    for k in ("playback", "gpu_host", "host_available", "npu"):  # p2p_allowed of older clients is dropped: LAN only
+        if k in v:
+            out[k] = _bool(v[k])
+    if "host_load" in v:
+        out["host_load"] = _num(v["host_load"], 0.0, 1.0)
+    return out
+
+
+def state_patch(v) -> dict:
+    if not isinstance(v, dict):
+        raise BadMessage("bad patch")
+    out = {}
+    for k, val in v.items():
+        if k == "track_id":
+            out[k] = _str(val, 64, none=True)
+        elif k == "index":
+            out[k] = _int(val, -1, 100_000)
+        elif k == "position_ms":
+            out[k] = _int(val, 0, 24 * 3600 * 1000)
+        elif k in ("is_playing", "is_buffering", "vocal_off", "shuffle"):
+            out[k] = _bool(val)
+        elif k == "playback_meta":
+            out[k] = playback_metadata(val)
+        elif k == "volume":
+            out[k] = _num(val, 0.0, 1.0)
+        elif k == "quality":
+            if val not in QUALITIES:
+                raise BadMessage("bad quality")
+            out[k] = val
+        elif k == "repeat":
+            if val not in REPEATS:
+                raise BadMessage("bad repeat")
+            out[k] = val
+        else:
+            raise BadMessage(f"unknown state field {k!r}")
+    return out
+
+
+def playback_metadata(v) -> dict | None:
+    if v is None:
+        return None
+    if not isinstance(v, dict):
+        raise BadMessage("bad playback metadata")
+    out = {}
+    if (duration := v.get("duration_ms")) is not None:
+        out["duration_ms"] = _int(duration, 1, 24 * 3600 * 1000)
+    if (stream := v.get("stream")) is not None:
+        if not isinstance(stream, dict):
+            raise BadMessage("bad stream metadata")
+        out["stream"] = {
+            "codec": _str(stream.get("codec"), 24),
+            "kbps": _int(stream.get("kbps"), 0, 100_000),
+            "premium": _bool(stream.get("premium", False)),
+        }
+    if (focus := v.get("focus")) is not None:
+        if not isinstance(focus, dict):
+            raise BadMessage("bad Focus metadata")
+        out["focus"] = {"label": _str(focus.get("label"), 64), "ready": _bool(focus.get("ready", False))}
+    return out or None
+
+
+def queue_item(v) -> dict:
+    if not isinstance(v, dict):
+        raise BadMessage("bad item")
+    thumb = _str(v.get("thumb"), 1000, none=True, empty=True)
+    if thumb and not thumb.startswith("https://"):
+        thumb = None
+    names = v.get("artists") or []
+    ids = v.get("artist_ids") or []
+    if not isinstance(names, list) or not isinstance(ids, list) or len(names) > 12 or len(ids) > 12:
+        raise BadMessage("bad artists")
+    dur = v.get("duration_ms")
+    return {"video_id": _str(v.get("video_id"), 32), "title": _str(v.get("title", ""), 300, empty=True),
+            "artists": [_str(a, 200, empty=True) for a in names], "artist_ids": [_str(a, 64, empty=True) for a in ids],
+            "album": _str(v.get("album"), 300, none=True, empty=True),
+            "duration_ms": None if dur is None else _int(dur, 0, 24 * 3600 * 1000), "thumb": thumb}
+
+
+def queue_body(v) -> dict:
+    if not isinstance(v, dict):
+        raise BadMessage("bad queue")
+    items = v.get("items")
+    if not isinstance(items, list) or len(items) > 1000:
+        raise BadMessage("bad queue items")
+    return {"context": _str(v.get("context"), 200, none=True, empty=True), "items": [queue_item(i) for i in items]}
+
+
+# -- runtime ----------------------------------------------------------------------------------------------------------
+class Conn:
+    __slots__ = ("ws", "ip", "aid", "did", "ready", "_hits")
+
+    def __init__(self, ws: ServerConnection, ip: str) -> None:
+        self.ws, self.ip = ws, ip
+        self.aid: str | None = None
+        self.did: str | None = None
+        self.ready = False
+        self._hits: list[float] = []
+
+    def rate_ok(self) -> bool:
+        now = time.monotonic()
+        self._hits = [t for t in self._hits if now - t < RATE_WINDOW_S]
+        self._hits.append(now)
+        return len(self._hits) <= RATE_MSGS
+
+
+class Live:
+    """An account with at least one connected device."""
+
+    __slots__ = ("acc", "conns", "xfers", "cmds", "xfer_lock")
+
+    def __init__(self, acc: dict) -> None:
+        self.acc = acc
+        self.conns: dict[str, Conn] = {}
+        self.xfers: dict[str, tuple[Conn, asyncio.Future]] = {}
+        self.cmds: dict[tuple, asyncio.TimerHandle] = {}
+        self.xfer_lock = asyncio.Lock()
+
+
+class Broker:
+    def __init__(self, data_dir: Path, trust_proxy: bool = False, google_audiences: set[str] | None = None,
+                 google_keys: GoogleKeys | None = None) -> None:
+        self.store = Store(data_dir)
+        self.trust_proxy = trust_proxy
+        self.audiences = set(google_audiences or ())
+        self.google_keys = google_keys or GoogleKeys()
+        self.rl = A.RateLimiter()
+        self.live: dict[str, Live] = {}
+        self.pair_codes: dict[str, tuple[str, float]] = {}
+        self.msgs = 0
+        self.config_path = Path(data_dir) / "config.json"
+
+    # -- plumbing ---------------------------------------------------------------------------------------------------
+    def client_ip(self, ws: ServerConnection) -> str:
+        peer = ws.remote_address[0] if ws.remote_address else "?"
+        if self.trust_proxy and peer in ("127.0.0.1", "::1"):
+            real = ws.request.headers.get("X-Real-IP") if ws.request else None
+            if real:
+                return real.strip()[:64]
+        return str(peer)
+
+    @staticmethod
+    async def send(conn: Conn, obj: dict) -> None:
+        try:
+            await asyncio.wait_for(conn.ws.send(json.dumps(obj, ensure_ascii=False, separators=(",", ":"))), 5.0)
+        except (ConnectionClosed, asyncio.TimeoutError, OSError):
+            pass
+
+    async def error(self, conn: Conn, re, code: str, message: str = "", **extra) -> None:
+        msg = {"t": "error", "code": code, **extra}
+        if re is not None:
+            msg["re"] = re
+        if message:
+            msg["message"] = message
+        await self.send(conn, msg)
+
+    async def broadcast(self, live: Live, obj: dict, skip: str | None = None) -> None:
+        await asyncio.gather(*(self.send(c, obj) for d, c in list(live.conns.items()) if d != skip))
+
+    def device_list(self, live: Live, for_ip: str | None) -> list[dict]:
+        st = live.acc["state"]
+        out = []
+        for did, dev in live.acc["devices"].items():
+            conn = live.conns.get(did)
+            if conn is None:
+                continue
+            out.append({"device_id": did, "name": dev.get("name"), "platform": dev.get("platform"),
+                        "model": dev.get("model", ""), "online": True,
+                        "is_active": did == st.get("active_device_id"), "caps": dev.get("caps") or {},
+                        "same_lan_hint": same_lan(conn.ip, for_ip), "last_seen": dev.get("last_seen")})
+        return out
+
+    def devices_msg(self, live: Live, for_ip: str | None) -> dict:
+        return {"t": "devices", "devices": self.device_list(live, for_ip), "host": self.host_info(live)}
+
+    # -- the account's one Focus host ---------------------------------------------------------------------------------
+    @staticmethod
+    def host_info(live: Live) -> dict | None:
+        did = live.acc.get("host_device_id")
+        dev = live.acc["devices"].get(did) if did else None
+        if dev is None:
+            return None
+        return {"device_id": did, "name": dev.get("name"), "platform": dev.get("platform"), "online": did in live.conns}
+
+    def _settle_host(self, live: Live, did: str, takeover: bool) -> str | None:
+        """Apply one device's gpu_host claim: one host per account.
+
+        A free role (or the device's own) is simply taken. A device that already belongs to someone else is taken
+        over only on an explicit user action (`host_takeover`), and the old host is switched off; otherwise the
+        claiming device is switched off (a stale setting must not steal the role on reconnect). Returns the device
+        that has to be told to stop hosting (`host.release`), if any.
+        """
+        acc = live.acc
+        dev = acc["devices"][did]
+        holder = acc.get("host_device_id")
+        if holder not in acc["devices"]:
+            holder = None
+        if not (dev.get("caps") or {}).get("gpu_host"):
+            acc["host_device_id"] = None if holder == did else holder
+            return None
+        if holder in (None, did):
+            acc["host_device_id"] = did
+            return None
+        if takeover:
+            acc["host_device_id"] = did
+            old = acc["devices"][holder]
+            old["caps"] = {**(old.get("caps") or {}), "gpu_host": False, "host_available": False}
+            log.info("account %s: Focus host moved to another device", acc["id"])
+            return holder
+        dev["caps"] = {**(dev.get("caps") or {}), "gpu_host": False, "host_available": False}
+        return did
+
+    async def _tell_released(self, live: Live, did: str | None) -> None:
+        c = live.conns.get(did) if did else None
+        if c is not None:
+            await self.send(c, {"t": "host.release", "host": self.host_info(live)})
+
+    def _prune_offline_devices(self, acc: dict, live_conns: dict, platform: str, name: str) -> None:
+        cutoff = now_ms() - 14 * 24 * 3600 * 1000
+        for did, dev in list(acc.get("devices", {}).items()):
+            if did in live_conns:
+                continue
+            same = dev.get("platform") == platform and dev.get("name") == name
+            stale = (dev.get("last_seen") or 0) < cutoff
+            if same or stale:
+                self.store.remove_device(acc, did)
+
+    async def push_devices(self, live: Live) -> None:
+        await asyncio.gather(*(self.send(c, self.devices_msg(live, c.ip)) for c in list(live.conns.values())))
+
+    def touch(self, live: Live) -> None:
+        self.store.mark(live.acc["id"])
+
+    # -- connection lifecycle ---------------------------------------------------------------------------------------
+    async def handler(self, ws: ServerConnection) -> None:
+        conn = Conn(ws, self.client_ip(ws))
+        guard = asyncio.get_running_loop().call_later(AUTH_TIMEOUT_S, self._auth_deadline, conn)
+        try:
+            header = ws.request.headers.get("Authorization", "") if ws.request else ""
+            if header.startswith("Bearer "):
+                await self.on_auth_token(conn, None, header[7:].strip())
+            async for raw in ws:
+                self.msgs += 1
+                if not conn.rate_ok():
+                    await ws.close(1008, "too many messages")
+                    break
+                if not isinstance(raw, str):
+                    await ws.close(1003, "text frames only")
+                    break
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    await self.error(conn, None, "bad_json")
+                    continue
+                if not isinstance(msg, dict) or not isinstance(msg.get("t"), str):
+                    await self.error(conn, None, "bad_message")
+                    continue
+                re = msg.get("id") if isinstance(msg.get("id"), (int, str)) else None
+                try:
+                    await self.dispatch(conn, msg)
+                except BadMessage as e:
+                    await self.error(conn, re, "bad_message", str(e))
+                except Exception:  # noqa: BLE001 - one bad message never kills the broker
+                    log.exception("handling %s", msg.get("t"))
+                    await self.error(conn, re, "internal")
+        except ConnectionClosed:
+            pass
+        finally:
+            guard.cancel()
+            await self.on_disconnect(conn)
+
+    def _auth_deadline(self, conn: Conn) -> None:
+        if not conn.ready:
+            asyncio.ensure_future(conn.ws.close(4003, "sign in first"))
+
+    async def on_disconnect(self, conn: Conn) -> None:
+        if not conn.aid:
+            return
+        live = self.live.get(conn.aid)
+        if live is None:
+            self.store.unload(conn.aid)  # signed in but left before hello
+            return
+        if live.conns.get(conn.did) is not conn:
+            return
+        del live.conns[conn.did]
+        dev = live.acc["devices"].get(conn.did)
+        if dev is not None:
+            dev["last_seen"] = now_ms()
+            self.touch(live)
+        released = self._release_offline_player(live)
+        if live.conns:
+            if released:
+                await self._publish(live, False)
+            await self.push_devices(live)
+        else:
+            for fut in live.xfers.values():
+                if not fut.done():
+                    fut.cancel()
+            for h in live.cmds.values():
+                h.cancel()
+            del self.live[conn.aid]
+            self.store.unload(conn.aid)
+
+    # -- dispatch ---------------------------------------------------------------------------------------------------
+    async def dispatch(self, conn: Conn, msg: dict) -> None:
+        t = msg["t"]
+        mid = _msg_id(msg.get("id"))
+        if t == "ping":
+            await self.send(conn, {"t": "pong"})
+            return
+        if t == "time":
+            s1 = now_ms()
+            c0 = msg.get("c0")
+            await self.send(conn, {"t": "time", "re": mid, "c0": c0 if isinstance(c0, (int, float)) else None,
+                                   "s1": s1, "s2": now_ms()})
+            return
+        if conn.did is None:
+            handler = {"auth.google": self.on_google, "auth.pair": self.on_pair,
+                       "auth.token": lambda c, i, m: self.on_auth_token(c, i, m.get("token"))}.get(t)
+            if handler is None:
+                await self.error(conn, mid, "auth_required")
+                return
+            await handler(conn, mid, msg)
+            return
+        if t == "hello":
+            await self.on_hello(conn, mid, msg)
+            return
+        if not conn.ready:
+            await self.error(conn, mid, "hello_required")
+            return
+        live = self.live[conn.aid]
+        if t == "transfer":
+            # Run off the WS reader loop so an active initiator can send `yielded` without self-deadlock.
+            asyncio.create_task(self._run_transfer(conn, live, mid, msg))
+            return
+        handler = {
+            "device.update": self.on_device_update, "pair.create": self.on_pair_create,
+            "device.revoke": self.on_revoke, "account.delete": self.on_delete,
+            "state.put": self.on_state_put, "queue.put": self.on_queue_put, "cmd": self.on_cmd,
+            "cmd.result": self.on_cmd_result, "yielded": self.on_yielded,
+            "history.get": self.on_history, "config.get": self.on_config,
+            "rtc.offer": self.on_rtc, "rtc.answer": self.on_rtc, "rtc.ice": self.on_rtc, "rtc.close": self.on_rtc,
+            "yt.sync.req": self.on_yt_sync, "yt.sync.res": self.on_yt_sync,
+        }.get(t)
+        if handler is None:
+            await self.error(conn, mid, "unknown_type", t[:40])
+            return
+        await handler(conn, live, mid, msg)
+
+    # -- sign-in ----------------------------------------------------------------------------------------------------
+    def _limited(self, conn: Conn) -> bool:
+        return not self.rl.allow("ip:" + conn.ip, 20, 60.0)
+
+    async def _signed_in(self, conn: Conn, mid, aid: str, did: str, token: str | None) -> None:
+        conn.aid, conn.did = aid, did
+        out = {"t": "auth.ok", "re": mid, "account_id": aid, "device_id": did}
+        if token:
+            out["device_token"] = token
+        await self.send(conn, out)
+
+    async def _google_claims(self, token) -> dict:
+        if not self.audiences:
+            raise TokenError("Google sign-in is not configured on this broker")
+        return await asyncio.to_thread(verify_id_token, token, self.audiences, self.google_keys)
+
+    @staticmethod
+    def _profile(claims: dict) -> dict:
+        pic = claims.get("picture")
+        return {"name": str(claims.get("name") or claims.get("email") or "")[:120],
+                "email": str(claims.get("email") or "")[:254],
+                "picture": pic[:1000] if isinstance(pic, str) and pic.startswith("https://") else None}
+
+    async def on_google(self, conn: Conn, mid, msg: dict) -> None:
+        """Sign in with Google: the first sign-in creates the account (name, email, photo from Google)."""
+        if self._limited(conn):
+            await self.error(conn, mid, "rate_limited")
+            return
+        info = device_info(msg.get("device"))
+        try:
+            claims = await self._google_claims(msg.get("id_token"))
+        except TokenError as e:
+            await self.error(conn, mid, "bad_google_token", str(e))
+            return
+        sub = claims["sub"]
+        profile = self._profile(claims)
+        aid = self.store.account_id_by_google(sub)
+        acc = self.store.load(aid) if aid else None
+        if acc is None:
+            acc = self.store.create_account(sub, profile)
+            log.info("account %s created by Google sign-in", acc["id"])
+        elif acc.get("profile") != profile:
+            acc["profile"] = profile
+            self.store.mark(acc["id"])
+        live = self.live.get(acc["id"])
+        self._prune_offline_devices(acc, live.conns if live else {}, info["platform"], info["name"])
+        did, token = self.store.add_device(acc, info)
+        await self._signed_in(conn, mid, acc["id"], did, token)
+
+    async def on_pair(self, conn: Conn, mid, msg: dict) -> None:
+        if self._limited(conn):
+            await self.error(conn, mid, "rate_limited")
+            return
+        code = msg.get("code")
+        info = device_info(msg.get("device"))
+        hit = self.pair_codes.get(code) if isinstance(code, str) else None
+        if not hit or hit[1] < time.monotonic():
+            await self.error(conn, mid, "bad_code")
+            return
+        del self.pair_codes[code]  # single use
+        acc = self.store.load(hit[0])
+        if acc is None:
+            await self.error(conn, mid, "bad_code")
+            return
+        live = self.live.get(acc["id"])
+        self._prune_offline_devices(acc, live.conns if live else {}, info["platform"], info["name"])
+        did, token = self.store.add_device(acc, info)
+        await self._signed_in(conn, mid, acc["id"], did, token)
+
+    async def on_auth_token(self, conn: Conn, mid, token) -> None:
+        if not self.rl.allow("tok:" + conn.ip, 30, 60.0):
+            await self.error(conn, mid, "rate_limited")
+            return
+        hit = self.store.device_by_token(A.token_hash(token)) if isinstance(token, str) and token else None
+        acc = self.store.load(hit[0]) if hit else None
+        if not acc or hit[1] not in acc["devices"]:
+            await self.error(conn, mid, "bad_token")
+            await conn.ws.close(4001, "bad token")
+            return
+        await self._signed_in(conn, mid, hit[0], hit[1], None)
+
+    # -- hello & devices --------------------------------------------------------------------------------------------
+    async def on_hello(self, conn: Conn, mid, msg: dict) -> None:
+        if msg.get("proto") != PROTO:
+            await self.error(conn, mid, "proto_unsupported", f"broker speaks proto {PROTO}", proto=PROTO)
+            await conn.ws.close(4004, "protocol version")
+            return
+        acc = self.store.load(conn.aid)
+        if acc is None or conn.did not in acc["devices"]:
+            await conn.ws.close(4001, "device removed")
+            return
+        dev = acc["devices"][conn.did]
+        dev.update(device_info(msg.get("device")))
+        dev["caps"] = caps(msg.get("caps") or {})
+        takeover = _bool(msg["host_takeover"]) if "host_takeover" in msg else False
+        dev["last_seen"] = now_ms()
+        live = self.live.get(conn.aid)
+        if live is None:
+            live = self.live[conn.aid] = Live(acc)
+            self._release_offline_player(live)
+        old = live.conns.get(conn.did)
+        live.conns[conn.did] = conn
+        conn.ready = True
+        self.touch(live)
+        if old is not None and old is not conn:
+            await old.ws.close(4000, "replaced by a newer connection")
+        released = self._settle_host(live, conn.did, takeover)
+        cfg = self._config()
+        await self.send(conn, {"t": "welcome", "re": mid, "account_id": conn.aid, "device_id": conn.did,
+                               "server_ts": now_ms(), "public_ip": conn.ip, "proto": PROTO, "buffering_clock": True, "playback_metadata": True,
+                               "config_ver": cfg.get("ver", 0) if cfg else 0, "profile": acc.get("profile") or {},
+                               "state": acc["state"],
+                               "queue": acc["queue"], "devices": self.device_list(live, conn.ip),
+                               "host": self.host_info(live)})
+        await asyncio.gather(*(self.send(c, self.devices_msg(live, c.ip))
+                               for d, c in list(live.conns.items()) if d != conn.did))
+        await self._tell_released(live, released)
+
+    async def on_device_update(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        dev = live.acc["devices"][conn.did]
+        released = None
+        if "caps" in msg:
+            dev["caps"] = {**(dev.get("caps") or {}), **caps(msg["caps"])}
+            takeover = _bool(msg["host_takeover"]) if "host_takeover" in msg else False
+            released = self._settle_host(live, conn.did, takeover)
+        if "name" in msg:
+            dev["name"] = _str(msg["name"], 64)
+        self.touch(live)
+        if mid is not None:
+            await self.send(conn, {"t": "ok", "re": mid})
+        await self.push_devices(live)
+        await self._tell_released(live, released)
+
+    async def on_pair_create(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        aid = live.acc["id"]
+        now = time.monotonic()
+        for code, (a, exp) in list(self.pair_codes.items()):
+            if a == aid or exp < now:
+                del self.pair_codes[code]
+        code = A.new_pair_code()
+        while code in self.pair_codes:
+            code = A.new_pair_code()
+        self.pair_codes[code] = (aid, now + PAIR_TTL_S)
+        await self.send(conn, {"t": "pair.code", "re": mid, "code": code, "expires_ts": now_ms() + int(PAIR_TTL_S * 1000)})
+
+    async def _drop_device(self, live: Live, did: str, code: int, reason: str) -> None:
+        self.store.remove_device(live.acc, did)
+        c = live.conns.pop(did, None)
+        if c is not None:
+            await c.ws.close(code, reason)
+
+    async def on_revoke(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        did = _str(msg.get("device_id"), 64)
+        if did not in live.acc["devices"]:
+            await self.error(conn, mid, "unknown_device")
+            return
+        await self.send(conn, {"t": "ok", "re": mid})
+        await self._drop_device(live, did, 4001, "device removed")
+        if live.conns:
+            await self.push_devices(live)
+            await self.broadcast(live, {"t": "state", "state": live.acc["state"]})
+        else:
+            del self.live[live.acc["id"]]
+            self.store.unload(live.acc["id"])
+
+    async def on_delete(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        """Deleting the account needs a fresh Google sign-in of the same account (not just a device token)."""
+        try:
+            claims = await self._google_claims(msg.get("id_token"))
+        except TokenError as e:
+            await self.error(conn, mid, "bad_google_token", str(e))
+            return
+        fresh = time.time() - float(claims.get("iat") or 0) <= FRESH_TOKEN_S
+        if claims["sub"] != live.acc.get("google_sub") or not fresh:
+            await self.error(conn, mid, "reauth_required")
+            return
+        await self.send(conn, {"t": "ok", "re": mid})
+        aid = live.acc["id"]
+        conns = list(live.conns.values())
+        del self.live[aid]
+        self.store.delete_account(live.acc)
+        for code, (a, _) in list(self.pair_codes.items()):
+            if a == aid:
+                del self.pair_codes[code]
+        log.info("account %s deleted", aid)
+        for c in conns:
+            await c.ws.close(4002, "account deleted")
+
+    # -- state ------------------------------------------------------------------------------------------------------
+    def _position_now(self, st: dict) -> int:
+        pos = int(st.get("position_ms") or 0)
+        if st.get("is_playing") and not st.get("is_buffering"):
+            pos += max(0, now_ms() - int(st.get("server_ts") or now_ms()))
+        return pos
+
+    def _title_of(self, acc: dict, vid: str | None) -> str:
+        for it in acc["queue"].get("items") or []:
+            if it.get("video_id") == vid:
+                return it.get("title") or ""
+        return ""
+
+    def _apply(self, live: Live, patch: dict, queue: dict | None, active: str | None = None) -> None:
+        acc = live.acc
+        st = acc["state"]
+        old_track, old_pos, old_dev = st.get("track_id"), self._position_now(st), st.get("active_device_id")
+        if queue is not None:
+            acc["queue"] = {"ver": int(acc["queue"].get("ver") or 0) + 1, **queue}
+            st["queue_ver"] = acc["queue"]["ver"]
+        if active is not None:
+            st["active_device_id"] = active
+        if "position_ms" not in patch:
+            st["position_ms"] = old_pos
+        if "is_playing" in patch or (active is not None and active != old_dev):
+            st["is_buffering"] = False
+        if patch.get("track_id", old_track) != old_track or patch.get("active_device_id", active or old_dev) != old_dev:
+            st.pop("playback_meta", None)
+        st.update(patch)
+        st["server_ts"] = now_ms()
+        st["rev"] = int(st.get("rev") or 0) + 1
+        if "track_id" in patch and patch["track_id"] != old_track and old_track:
+            self.store.append_history(acc, {"track_id": old_track, "title": self._title_of(acc, old_track),
+                                            "device_id": old_dev, "started_ts": acc.get("track_started_ts"),
+                                            "stopped_ts": now_ms(), "position_ms": old_pos})
+        if "track_id" in patch and patch["track_id"] != old_track:
+            acc["track_started_ts"] = now_ms()
+        self.touch(live)
+
+    async def _publish(self, live: Live, queue_changed: bool) -> None:
+        if queue_changed:
+            await self.broadcast(live, {"t": "queue", "queue": live.acc["queue"]})
+        await self.broadcast(live, {"t": "state", "state": live.acc["state"]})
+
+    def _release_offline_player(self, live: Live) -> bool:
+        state = live.acc["state"]
+        active = state.get("active_device_id")
+        if not active or active in live.conns:
+            return False
+        self._apply(live, {
+            "active_device_id": None,
+            "position_ms": self._position_now(state),
+            "is_playing": False,
+        }, None)
+        return True
+
+    def _may_write(self, live: Live, did: str, claiming_play: bool = False) -> bool:
+        st = live.acc["state"]
+        active = st.get("active_device_id")
+        if active == did or active not in live.conns:
+            return True
+        return not st.get("is_playing") and claiming_play
+
+    async def on_state_put(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        st = live.acc["state"]
+        patch = state_patch(msg.get("patch") or {})
+        if not self._may_write(live, conn.did, claiming_play=patch.get("is_playing") is True):
+            await self.error(conn, mid, "not_active", state=st)
+            return
+        if msg.get("base_rev") != st.get("rev"):
+            await self.error(conn, mid, "stale_rev", state=st)
+            return
+        queue = queue_body(msg["queue"]) if msg.get("queue") is not None else None
+        became_active = st.get("active_device_id") != conn.did
+        self._apply(live, patch, queue, active=conn.did)
+        if mid is not None:
+            await self.send(conn, {"t": "ok", "re": mid, "rev": st["rev"]})
+        await self._publish(live, queue is not None)
+        if became_active:
+            await self.push_devices(live)
+
+    async def on_queue_put(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        if not self._may_write(live, conn.did):
+            await self.error(conn, mid, "not_active", state=live.acc["state"])
+            return
+        if msg.get("base_ver") != live.acc["queue"].get("ver"):
+            await self.error(conn, mid, "stale_queue", queue=live.acc["queue"])
+            return
+        self._apply(live, {}, queue_body(msg.get("queue")), active=conn.did)
+        if mid is not None:
+            await self.send(conn, {"t": "ok", "re": mid, "ver": live.acc["queue"]["ver"]})
+        await self._publish(live, True)
+
+    async def on_history(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        limit = _int(msg.get("limit", 50), 1, 200)
+        items = list(reversed(live.acc.get("history") or []))[:limit]
+        await self.send(conn, {"t": "history", "re": mid, "items": items})
+
+    def _config(self) -> dict | None:
+        try:
+            body = self.config_path.read_text(encoding="utf-8")
+            sig = self.config_path.with_suffix(".json.sig").read_text(encoding="utf-8").strip()
+            return {"ver": int(json.loads(body).get("ver") or 0), "body": body, "sig": sig}
+        except (OSError, ValueError):
+            return None
+
+    async def on_config(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        cfg = self._config()
+        await self.send(conn, {"t": "config", "re": mid, **(cfg or {"ver": 0})})
+
+    # -- remote commands --------------------------------------------------------------------------------------------
+    async def on_cmd(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        action = msg.get("action")
+        if action not in ACTIONS:
+            raise BadMessage("unknown action")
+        if mid is None:
+            raise BadMessage("cmd needs an id")
+        args = msg.get("args") or {}
+        if not isinstance(args, dict) or len(json.dumps(args)) > 200_000:
+            raise BadMessage("bad args")
+        active = live.acc["state"].get("active_device_id")
+        if not active:
+            await self.error(conn, mid, "no_active_device")
+            return
+        target = live.conns.get(active)
+        if target is None:
+            await self.error(conn, mid, "active_offline")
+            return
+        key = (active, conn.did, mid)
+        old = live.cmds.pop(key, None)
+        if old:
+            old.cancel()
+        live.cmds[key] = asyncio.get_running_loop().call_later(
+            CMD_TIMEOUT_S, lambda: asyncio.ensure_future(self._cmd_timeout(live, key)))
+        await self.send(target, {"t": "cmd", "id": mid, "from": conn.did, "action": action, "args": args})
+
+    async def _cmd_timeout(self, live: Live, key: tuple) -> None:
+        if live.cmds.pop(key, None) is None:
+            return
+        author = live.conns.get(key[1])
+        if author is not None:
+            await self.error(author, key[2], "timeout")
+
+    async def on_cmd_result(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        re = _msg_id(msg.get("re"))
+        to = _str(msg.get("to"), 64)
+        h = live.cmds.pop((conn.did, to, re), None)
+        if h is None:
+            return  # timed out already, or not ours
+        h.cancel()
+        author = live.conns.get(to)
+        if author is not None:
+            out = {"t": "cmd.result", "re": re, "ok": bool(msg.get("ok"))}
+            if msg.get("error"):
+                out["error"] = _str(str(msg["error"]), 200)
+            await self.send(author, out)
+
+    # -- handoff ----------------------------------------------------------------------------------------------------
+    async def on_transfer(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        to = _str(msg.get("to"), 64)
+        play = _bool(msg.get("play", True))
+        async with live.xfer_lock:
+            target = live.conns.get(to)
+            dev = live.acc["devices"].get(to)
+            if dev is None or target is None:
+                await self.error(conn, mid, "device_offline")
+                return
+            if (dev.get("caps") or {}).get("playback") is False:
+                await self.error(conn, mid, "not_playback_capable")
+                return
+            st = live.acc["state"]
+            old = st.get("active_device_id")
+            old_conn = live.conns.get(old) if old and old != to else None
+            xfer = A.new_id("x")
+            queue_ver = live.acc["queue"].get("ver")
+            if old_conn is not None:
+                fut = asyncio.get_running_loop().create_future()
+                live.xfers[xfer] = (old_conn, fut)
+                await self.send(old_conn, {"t": "yield", "xfer": xfer, "to": to})
+                try:
+                    await asyncio.wait_for(fut, YIELD_TIMEOUT_S)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    log.info("transfer: %s did not yield in time", old)
+                finally:
+                    live.xfers.pop(xfer, None)
+            if self.live.get(live.acc["id"]) is not live or live.conns.get(to) is not target:
+                await self.error(conn, mid, "device_offline")
+                return
+            # freeze the position at this moment; the target resumes from it
+            self._apply(live, {"position_ms": self._position_now(st), "is_playing": False}, None, active=to)
+            await self._publish(live, live.acc["queue"].get("ver") != queue_ver)
+            await self.push_devices(live)
+            await self.send(target, {"t": "take", "xfer": xfer, "state": st, "queue": live.acc["queue"], "play": play})
+            await self.send(conn, {"t": "transfer.done", "re": mid, "to": to})
+
+    async def _run_transfer(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        try:
+            await self.on_transfer(conn, live, mid, msg)
+        except BadMessage as e:
+            await self.error(conn, mid, "bad_message", str(e))
+        except Exception:  # noqa: BLE001 - one bad message never kills the broker
+            log.exception("handling transfer")
+            await self.error(conn, mid, "internal")
+
+    async def on_yielded(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        xfer = msg.get("xfer")
+        pending = live.xfers.get(xfer) if isinstance(xfer, str) else None
+        if pending is None or pending[0] is not conn or pending[1].done():
+            return
+        y_patch: dict[str, Any] = {}
+        if msg.get("position_ms") is not None:
+            y_patch["position_ms"] = _int(msg["position_ms"], 0, 24 * 3600 * 1000)
+            y_patch["is_playing"] = False
+        if "track_id" in msg:
+            tid = msg.get("track_id")
+            y_patch["track_id"] = None if tid is None else _str(tid, 64)
+        if msg.get("index") is not None:
+            y_patch["index"] = _int(msg["index"], -1, 10000)
+        y_queue = queue_body(msg["queue"]) if isinstance(msg.get("queue"), dict) else None
+        if y_patch or y_queue is not None:
+            self._apply(live, y_patch, y_queue)
+        pending[1].set_result(True)
+
+    # -- WebRTC signalling ------------------------------------------------------------------------------------------
+    async def on_rtc(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        t = msg["t"]
+        to = _str(msg.get("to"), 64)
+        target = live.conns.get(to)
+        sid = msg.get("sid") if isinstance(msg.get("sid"), str) else None
+        if target is None or to == conn.did:
+            await self.error(conn, mid, "device_offline", sid=sid)
+            return
+        if t == "rtc.offer":
+            # Focus is served only by the account's one host, and only inside the home network.
+            if to != live.acc.get("host_device_id"):
+                await self.error(conn, mid, "not_host", sid=sid)
+                return
+            if not same_lan(conn.ip, target.ip):
+                await self.error(conn, mid, "not_same_lan", sid=sid)
+                return
+        out = {"t": t, "from": conn.did, "sid": _str(msg.get("sid"), 64)}
+        if t in ("rtc.offer", "rtc.answer"):
+            out["sdp"] = _str(msg.get("sdp"), 64_000)
+        elif t == "rtc.ice":
+            out["candidate"] = _str(msg.get("candidate", ""), 2_000, empty=True)
+            if msg.get("sdp_mid") is not None:
+                out["sdp_mid"] = _str(msg.get("sdp_mid"), 64, empty=True)
+            if msg.get("sdp_mline_index") is not None:
+                out["sdp_mline_index"] = _int(msg.get("sdp_mline_index"), 0, 64)
+        else:
+            out["reason"] = _str(msg.get("reason", ""), 200, empty=True)
+        await self.send(target, out)
+
+    async def on_yt_sync(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        """Relay E2E-encrypted YouTube session handoff strictly between online devices of one account."""
+        to = _str(msg.get("to"), 64)
+        target = live.conns.get(to)
+        if target is None or to == conn.did:
+            await self.error(conn, mid, "device_offline")
+            return
+        sid = _str(msg.get("sid"), 64)
+        if msg["t"] == "yt.sync.req":
+            if mid is None:
+                raise BadMessage("yt.sync.req needs an id")
+            await self.send(target, {"t": "yt.sync.req", "id": mid, "from": conn.did, "sid": sid})
+            return
+        out: dict[str, Any] = {"t": "yt.sync.res", "re": _msg_id(msg.get("re")), "from": conn.did, "sid": sid}
+        if msg.get("error"):
+            out["error"] = _str(str(msg["error"]), 64)
+        else:
+            out["nonce"] = _str(msg.get("nonce"), 64)
+            out["ct"] = _str(msg.get("ct"), 64_000)
+        await self.send(target, out)
+
+    # -- housekeeping -----------------------------------------------------------------------------------------------
+    async def housekeeping(self) -> None:
+        tick = 0
+        while True:
+            await asyncio.sleep(FLUSH_EVERY_S)
+            tick += 1
+            try:
+                batch = self.store.prepare_flush()
+                if batch:
+                    await asyncio.to_thread(self.store.write_prepared, batch)
+            except Exception:  # noqa: BLE001
+                log.exception("flush")
+            if tick % 30 == 0:  # every minute
+                now = time.monotonic()
+                for code in [c for c, (_, exp) in self.pair_codes.items() if exp < now]:
+                    del self.pair_codes[code]
+                self.rl.sweep()
+                conns = sum(len(l.conns) for l in self.live.values())
+                log.info("stats: %d connections, %d accounts live, %d loaded, %.1f msg/s, rss %s MB",
+                         conns, len(self.live), self.store.loaded, self.msgs / 60.0, _rss_mb())
+                self.msgs = 0
+
+
+def _rss_mb() -> str:
+    try:
+        with open("/proc/self/status", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return f"{int(line.split()[1]) / 1024:.1f}"
+    except OSError:
+        pass
+    return "?"
+
+
+def process_request(connection: ServerConnection, request):
+    if request.path == "/healthz":
+        return connection.respond(HTTPStatus.OK, "ok\n")
+    if request.path != "/v1/ws":
+        return connection.respond(HTTPStatus.NOT_FOUND, "not found\n")
+    return None
+
+
+async def run(host: str, port: int, data_dir: Path, trust_proxy: bool, ready: asyncio.Future | None = None,
+              stop: asyncio.Event | None = None, google_audiences: set[str] | None = None,
+              google_keys: GoogleKeys | None = None) -> None:
+    broker = Broker(data_dir, trust_proxy, google_audiences, google_keys)
+    stop = stop or asyncio.Event()
+    async with serve(broker.handler, host, port, process_request=process_request, max_size=MAX_MSG,
+                     max_queue=16, compression=None, ping_interval=30, ping_timeout=30, close_timeout=3) as server:
+        hk = asyncio.create_task(broker.housekeeping())
+        if ready is not None and not ready.done():
+            ready.set_result((broker, server))
+        log.info("xMusic Connect broker on %s:%d, data in %s, Google clients: %d", host, port, data_dir,
+                 len(broker.audiences))
+        try:
+            await stop.wait()
+        finally:
+            hk.cancel()
+            broker.store.flush()
+            log.info("stopped, state saved")

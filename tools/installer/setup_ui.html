@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: Onest; font-weight: 400; src: url(fonts/Onest-Regular.ttf); }
+  @font-face { font-family: Onest; font-weight: 600; src: url(fonts/Onest-SemiBold.ttf); }
+  @font-face { font-family: Onest; font-weight: 700; src: url(fonts/Onest-Bold.ttf); }
+  :root {
+    --bg: #FFFFFF; --sc: rgba(0,0,0,.035); --sch: rgba(0,0,0,.075); --well: rgba(0,0,0,.04);
+    --border: rgba(0,0,0,.10); --on: #161616; --onv: #525252; --outline: #7A7A7A; --ov: #D4D4D4;
+    --primary: #161616; --onp: #FFFFFF; --err: #B3261E; --onerr: #FFFFFF; --err-bg: rgba(179,38,30,.10);
+    color-scheme: light;
+  }
+  :root.dark {
+    --bg: #1C1C1C; --sc: rgba(255,255,255,.045); --sch: rgba(255,255,255,.085); --well: rgba(0,0,0,.28);
+    --border: #3A3A3A; --on: #EDEDED; --onv: #B3B3B3; --outline: #8C8C8C; --ov: #3A3A3A;
+    --primary: #EDEDED; --onp: #111111; --err: #F2B8B5; --onerr: #3A0B08; --err-bg: rgba(242,184,181,.16);
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not(.light):not(.dark) {
+      --bg: #1C1C1C; --sc: rgba(255,255,255,.045); --sch: rgba(255,255,255,.085); --well: rgba(0,0,0,.28);
+      --border: #3A3A3A; --on: #EDEDED; --onv: #B3B3B3; --outline: #8C8C8C; --ov: #3A3A3A;
+      --primary: #EDEDED; --onp: #111111; --err: #F2B8B5; --onerr: #3A0B08; --err-bg: rgba(242,184,181,.16);
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { background: var(--bg); color: var(--on); font: 400 14px/1.45 Onest, "Segoe UI", system-ui, sans-serif; user-select: none;
+    display: flex; flex-direction: column; border: 1px solid var(--ov); transition: background .2s, color .2s, border-color .2s; }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; padding: 0; }
+  svg { width: 16px; height: 16px; fill: currentColor; }
+  .bar { height: 42px; display: flex; align-items: center; gap: 6px; padding: 0 8px 0 18px; flex: none; border-bottom: 1px solid var(--sc); }
+  .logo { width: 24px; height: 24px; border-radius: 7px; background: var(--primary); color: var(--onp); display: grid; place-items: center; font-weight: 700; font-size: 14px; margin-right: 4px; }
+  .bar .t { font-weight: 600; font-size: 13px; flex: 1; }
+  .ctl { width: 32px; height: 28px; border-radius: 8px; display: grid; place-items: center; color: var(--onv); transition: background .15s, color .15s; }
+  .ctl:hover { background: var(--sch); color: var(--on); }
+  #closeBtn:hover { background: var(--err-bg); color: var(--err); }
+  .body { flex: 1; display: flex; flex-direction: column; padding: 14px 30px 22px; min-height: 0; }
+  .screen { flex: 1; display: none; flex-direction: column; min-height: 0; animation: in .28s ease both; }
+  .screen.on { display: flex; }
+  @keyframes in { from { opacity: 0; transform: translateY(6px); } }
+  .hero { display: flex; align-items: center; gap: 16px; margin: 2px 0 18px; }
+  .big { width: 58px; height: 58px; border-radius: 16px; background: var(--primary); color: var(--onp); display: grid; place-items: center; font: 700 30px/1 Onest; flex: none; }
+  .hero h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -.015em; }
+  .hero p { margin: 2px 0 0; font-size: 13px; color: var(--onv); word-break: break-all; }
+  .lbl { font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--onv); margin: 0 0 8px; }
+  .drives { display: flex; gap: 10px; margin-bottom: 12px; }
+  .drive { position: relative; flex: 1; min-width: 0; padding: 11px 13px; border-radius: 12px; background: var(--sc); text-align: left; border: 1.5px solid var(--border); transition: background .18s, border-color .18s; }
+  .drive:hover { background: var(--sch); }
+  .drive b { display: block; font-size: 14px; font-weight: 700; }
+  .drive span { font-size: 11.5px; color: var(--onv); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; margin-top: 1px; font-variant-numeric: tabular-nums; }
+  .meter { height: 5px; border-radius: 99px; background: var(--well); margin-top: 8px; overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--onv); border-radius: 99px; transition: background .18s; }
+  .drive.sel { border-color: var(--primary); background: var(--sch); }
+  .drive.sel .meter i { background: var(--primary); }
+  .drive.sel::after { content: ""; position: absolute; top: 10px; right: 10px; width: 8px; height: 8px; border-radius: 50%; background: var(--primary); }
+  .drive.low { opacity: .48; }
+  .path { display: flex; gap: 8px; align-items: center; }
+  .in { flex: 1; min-width: 0; height: 38px; border-radius: 11px; background: var(--well); border: 1px solid var(--border); display: flex; align-items: center; gap: 8px; padding: 0 12px; font-size: 12.5px; }
+  .in svg { width: 15px; height: 15px; color: var(--onv); flex: none; }
+  .in span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .chk { display: flex; align-items: center; gap: 10px; margin-top: 14px; font-size: 13px; cursor: pointer; width: fit-content; }
+  .box { width: 18px; height: 18px; border-radius: 5px; background: var(--primary); color: var(--onp); display: grid; place-items: center; flex: none; transition: background .15s, border-color .15s; }
+  .box svg { width: 13px; height: 13px; }
+  .chk.off .box { background: transparent; border: 1.5px solid var(--outline); }
+  .chk.off .box svg { display: none; }
+  .foot { margin-top: auto; display: flex; align-items: center; gap: 10px; padding-top: 12px; }
+  .foot .sp { flex: 1; font-size: 12px; color: var(--onv); font-variant-numeric: tabular-nums; }
+  .btn { height: 38px; padding: 0 20px; border-radius: 999px; font-size: 13px; font-weight: 600; transition: transform .15s, opacity .15s, background .15s; }
+  .btn:hover { transform: translateY(-1px); }
+  .btn:active { transform: scale(.98); }
+  .btn:disabled { opacity: .45; transform: none; cursor: default; }
+  .btn.primary { background: var(--primary); color: var(--onp); }
+  .btn.tonal { background: var(--sch); border: 1px solid var(--border); }
+  .btn.danger { background: var(--err); color: var(--onerr); }
+  .prog { margin: auto 0; }
+  .step { font-size: 18px; font-weight: 700; margin-bottom: 4px; }
+  .det { font-size: 12.5px; color: var(--onv); margin-bottom: 14px; min-height: 18px; font-variant-numeric: tabular-nums; }
+  .track { height: 7px; border-radius: 99px; background: var(--well); border: 1px solid var(--border); overflow: hidden; }
+  .track i { display: block; height: 100%; width: 0; border-radius: 99px; background: var(--primary); transition: width .25s ease; }
+  .steps { margin-top: 16px; display: grid; gap: 7px; font-size: 13px; }
+  .steps div { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 10px; background: var(--sc); border: 1px solid var(--border); color: var(--onv); }
+  .steps div.done, .steps div.now { color: var(--on); }
+  .steps div.now { border-color: var(--outline); background: var(--sch); }
+  .dot { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--outline); display: grid; place-items: center; flex: none; }
+  .done .dot { background: var(--primary); border-color: var(--primary); color: var(--onp); }
+  .now .dot { border-color: var(--primary); border-top-color: transparent; animation: spin 1s linear infinite; }
+  .dot svg { width: 11px; height: 11px; display: none; }
+  .done .dot svg { display: block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .center { margin: auto; text-align: center; max-width: 470px; }
+  .center .big { margin: 0 auto 16px; }
+  .center h2 { margin: 0 0 6px; font-size: 22px; }
+  .center p { margin: 0 0 22px; color: var(--onv); font-size: 13px; }
+  .center .foot { justify-content: center; margin-top: 0; }
+  .note { display: flex; align-items: flex-start; gap: 11px; padding: 12px 14px; border-radius: 12px; background: var(--sc); border: 1px solid var(--border); font-size: 13px; color: var(--onv); margin-top: 4px; }
+  .note svg { width: 18px; height: 18px; color: var(--on); flex: none; margin-top: 1px; }
+  .err { color: var(--err); }
+</style>
+</head>
+<body>
+<div class="bar pywebview-drag-region"><div class="logo">x</div><div class="t" id="title"></div>
+  <button class="ctl" id="themeBtn" title=""><svg id="themeIcon" viewBox="0 0 24 24"></svg></button>
+  <button class="ctl" id="minBtn" title=""><svg viewBox="0 0 24 24"><path d="M5 11h14v2H5z"/></svg></button>
+  <button class="ctl" id="closeBtn"><svg viewBox="0 0 24 24"><path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6z"/></svg></button></div>
+<div class="body">
+  <!-- install: choose place -->
+  <section class="screen" id="s-where">
+    <div class="hero"><div class="big">x</div><div><h2 id="hName"></h2><p data-t="tagline"></p></div></div>
+    <div class="lbl" data-t="where"></div>
+    <div class="drives" id="drives"></div>
+    <div class="path"><div class="in"><svg viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg><span id="path"></span></div><button class="btn tonal" id="browse" data-t="browse"></button></div>
+    <div class="chk" id="desk"><span class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></span><span data-t="desktop"></span></div>
+    <div class="foot"><span class="sp" id="need"></span><button class="btn tonal" data-t="cancel" id="cancel1"></button><button class="btn primary" id="go" data-t="install"></button></div>
+  </section>
+  <!-- install / uninstall: progress -->
+  <section class="screen" id="s-progress">
+    <div class="prog">
+      <div class="step" id="pStep"></div>
+      <div class="det" id="pDet"></div>
+      <div class="track"><i id="pBar"></i></div>
+      <div class="steps" id="pSteps"></div>
+    </div>
+  </section>
+  <!-- install: done -->
+  <section class="screen" id="s-done">
+    <div class="center"><div class="big">x</div><h2 data-t="doneTitle"></h2><p data-t="doneText"></p>
+      <div class="foot"><button class="btn tonal" data-t="close" id="close2"></button><button class="btn primary" data-t="launch" id="launch"></button></div></div>
+  </section>
+  <!-- uninstall: confirm -->
+  <section class="screen" id="s-confirm">
+    <div class="hero"><div class="big">x</div><div><h2 data-t="unTitle"></h2><p id="unPath"></p></div></div>
+    <div class="note"><svg viewBox="0 0 24 24"><path d="M12 1 3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg><span data-t="unNote"></span></div>
+    <div class="chk off" id="wipe"><span class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></span><span data-t="unWipe"></span></div>
+    <div class="foot"><span class="sp"></span><button class="btn tonal" data-t="cancel" id="cancel2"></button><button class="btn danger" data-t="remove" id="remove"></button></div>
+  </section>
+  <!-- uninstall: done -->
+  <section class="screen" id="s-removed">
+    <div class="center"><div class="big">x</div><h2 data-t="unDone"></h2><p id="unDoneText"></p>
+      <div class="foot"><button class="btn primary" data-t="finish" id="finish"></button></div></div>
+  </section>
+  <!-- failure -->
+  <section class="screen" id="s-fail">
+    <div class="center"><div class="big">!</div><h2 data-t="fail"></h2><p class="err" id="failText"></p>
+      <div class="foot"><button class="btn primary" data-t="close" id="close3"></button></div></div>
+  </section>
+</div>
+<script>
+const TXT = {
+  ru: { setup: "Установка xMusic", uninst: "Удаление xMusic", tagline: "YouTube Music для Windows · вокал убирается одной кнопкой",
+    where: "Куда установить", browse: "Обзор…", desktop: "Ярлык на рабочем столе", cancel: "Отмена", install: "Установить",
+    need: "Нужно ~{mb} МБ · без прав администратора", needAdmin: "Нужно ~{mb} МБ · Windows один раз спросит разрешение", noWindows: "В папку Windows ставить нельзя", free: "свободно {gb} ГБ", sys: "Система", disk: "Диск",
+    installing: "Устанавливаю…", removing: "Удаляю…", doneTitle: "Готово",
+    doneText: "xMusic установлен. Обновления будут приходить сами — кнопкой «Обновить» в приложении.", close: "Закрыть", launch: "Запустить xMusic",
+    unTitle: "Удалить xMusic?", unNote: "Будут удалены программа, ярлыки, запись в «Установленных приложениях» и вход в Google. Музыка нигде не хранится — удалять больше нечего.",
+    unWipe: "Удалить также настройки (эквалайзер, качество, клавиши)", remove: "Удалить", unDone: "xMusic удалён",
+    unKeep: "Вход в Google удалён. Настройки сохранены — при повторной установке они подхватятся.", unAll: "Вход в Google и настройки удалены.",
+    finish: "Готово", fail: "Не получилось", lowSpace: "Мало места на диске", min: "Свернуть",
+    toLight: "Светлая тема", toDark: "Тёмная тема",
+    s_check: "Проверка целостности пакета", s_unpack: "Распаковка xMusic", s_tools: "Компоненты (deno)", s_links: "Ярлыки и запись в «Приложениях»",
+    s_stop: "Закрываю xMusic", s_files: "Удаляю файлы", s_login: "Удаляю вход и ярлыки" },
+  en: { setup: "Install xMusic", uninst: "Uninstall xMusic", tagline: "YouTube Music for Windows · vocals off with one button",
+    where: "Install to", browse: "Browse…", desktop: "Desktop shortcut", cancel: "Cancel", install: "Install",
+    need: "Needs ~{mb} MB · no administrator rights", needAdmin: "Needs ~{mb} MB · Windows asks for permission once", noWindows: "Can't install into the Windows folder", free: "{gb} GB free", sys: "System", disk: "Disk",
+    installing: "Installing…", removing: "Removing…", doneTitle: "Done",
+    doneText: "xMusic is installed. Updates arrive by themselves — with the Update button in the app.", close: "Close", launch: "Launch xMusic",
+    unTitle: "Uninstall xMusic?", unNote: "The app, its shortcuts, its entry in Installed apps and the Google sign-in will be removed. Music is never stored, so there is nothing else to delete.",
+    unWipe: "Also remove settings (equalizer, quality, keys)", remove: "Uninstall", unDone: "xMusic is uninstalled",
+    unKeep: "Google sign-in removed. Settings are kept for a future install.", unAll: "Google sign-in and settings removed.",
+    finish: "Done", fail: "Something went wrong", lowSpace: "Not enough disk space", min: "Minimize",
+    toLight: "Light theme", toDark: "Dark theme",
+    s_check: "Checking the package", s_unpack: "Unpacking xMusic", s_tools: "Components (deno)", s_links: "Shortcuts and Installed apps entry",
+    s_stop: "Closing xMusic", s_files: "Removing files", s_login: "Removing sign-in and shortcuts" },
+};
+const SUN = '<path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0-5h0a1 1 0 0 1 1 1v1a1 1 0 1 1-2 0V3a1 1 0 0 1 1-1zm0 17a1 1 0 0 1 1 1v1a1 1 0 1 1-2 0v-1a1 1 0 0 1 1-1zM4.22 5.64a1 1 0 0 1 1.42-1.42l.7.71a1 1 0 0 1-1.41 1.41l-.71-.7zm12.73 12.73a1 1 0 0 1 1.41-1.41l.71.7a1 1 0 1 1-1.42 1.42l-.7-.71zM2 12a1 1 0 0 1 1-1h1a1 1 0 1 1 0 2H3a1 1 0 0 1-1-1zm17 0a1 1 0 0 1 1-1h1a1 1 0 1 1 0 2h-1a1 1 0 0 1-1-1zM5.64 19.78a1 1 0 0 1-1.42-1.42l.71-.7a1 1 0 0 1 1.41 1.41l-.7.71zM18.36 7.05a1 1 0 0 1-1.41-1.41l.7-.71a1 1 0 1 1 1.42 1.42l-.71.7z"/>';
+const MOON = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+let L = TXT.ru, info = null, chosen = null, desktop = true, wipe = false, dark = true;
+const $ = s => document.querySelector(s);
+const api = () => window.pywebview.api;
+const fmt = (s, v) => s.replace(/\{(\w+)\}/g, (m, k) => v[k] ?? m);
+function show(id) { document.querySelectorAll(".screen").forEach(s => s.classList.toggle("on", s.id === id)); }
+function applyTheme(isDark) {
+  dark = !!isDark;
+  document.documentElement.classList.toggle("dark", dark);
+  document.documentElement.classList.toggle("light", !dark);
+  $("#themeIcon").innerHTML = dark ? SUN : MOON;
+  $("#themeBtn").title = dark ? L.toLight : L.toDark;
+}
+function texts() {
+  document.querySelectorAll("[data-t]").forEach(e => e.textContent = L[e.dataset.t] || "");
+  $("#minBtn").title = L.min;
+  $("#themeBtn").title = dark ? L.toLight : L.toDark;
+}
+
+function drawDrives() {
+  const box = $("#drives"); box.replaceChildren();
+  for (const d of info.drives) {
+    const b = document.createElement("button");
+    b.className = "drive" + (chosen && chosen.toUpperCase().startsWith(d.letter) ? " sel" : "") + (d.free_mb < info.need_mb ? " low" : "");
+    const used = d.total ? Math.round((1 - d.free / d.total) * 100) : 0;
+    b.innerHTML = `<b></b><span></span><div class="meter"><i style="width:${used}%"></i></div>`;
+    b.querySelector("b").textContent = d.letter + ":";
+    b.querySelector("span").textContent = [d.system ? L.sys : (d.label || L.disk), fmt(L.free, { gb: Math.round(d.free / 1e9) })].join(" · ");
+    b.onclick = async () => { chosen = await api().path_for(d.letter); drawWhere(); };
+    box.append(b);
+  }
+}
+function drawWhere() {
+  $("#path").textContent = chosen; $("#path").title = chosen;
+  drawDrives();
+  const d = info.drives.find(x => chosen.toUpperCase().startsWith(x.letter));
+  const low = d && d.free_mb < info.need_mb;
+  const pf = /\\program files(\s*\(x86\))?(\\|$)/i.test(chosen);
+  const win = /^[a-z]:\\windows(\\|$)/i.test(chosen);
+  $("#need").textContent = low ? L.lowSpace : win ? L.noWindows : fmt(pf ? L.needAdmin : L.need, { mb: info.need_mb });
+  $("#need").classList.toggle("err", !!(low || win));
+  $("#go").disabled = !!(low || win);
+}
+function drawSteps(st) {
+  const box = $("#pSteps"); box.replaceChildren();
+  st.steps.forEach((k, i) => {
+    const div = document.createElement("div");
+    div.className = i < st.index ? "done" : i === st.index ? "now" : "";
+    div.innerHTML = '<span class="dot"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></span><span></span>';
+    div.lastChild.textContent = L[k] || k;
+    box.append(div);
+  });
+}
+async function follow(doneScreen) {
+  show("s-progress");
+  for (;;) {
+    const st = await api().progress();
+    $("#pBar").style.width = Math.round(st.pct) + "%";
+    $("#pDet").textContent = (L[st.steps[st.index]] || "") + (st.pct ? ` · ${Math.round(st.pct)} %` : "");
+    drawSteps(st);
+    if (st.phase === "done") { show(doneScreen); return st; }
+    if (st.phase === "error") { $("#failText").textContent = st.error; show("s-fail"); return st; }
+    await new Promise(r => setTimeout(r, 200));
+  }
+}
+
+window.addEventListener("error", e => {
+  try { api().log_js(`js error: ${e.message} @ ${e.lineno}`); } catch (_) {}
+});
+window.addEventListener("unhandledrejection", e => {
+  try { api().log_js(`js rejection: ${e.reason}`); } catch (_) {}
+});
+window.__testReady = false;
+window.__testSetPath = p => { chosen = p; drawWhere(); };
+
+window.addEventListener("pywebviewready", async () => {
+  try {
+    info = await api().info();
+    L = TXT[info.lang] || TXT.en;
+    document.documentElement.lang = info.lang;
+    applyTheme(info.theme === "dark");
+    texts();
+    $("#themeBtn").onclick = () => applyTheme(!dark);
+    $("#minBtn").onclick = () => api().minimize();
+    $("#closeBtn").onclick = $("#cancel1").onclick = $("#cancel2").onclick = $("#close2").onclick = $("#close3").onclick = () => api().close();
+    if (info.mode === "uninstall") {
+      $("#title").textContent = L.uninst;
+      $("#unPath").textContent = `${info.path} · ${info.version}`;
+      $("#wipe").onclick = () => { wipe = !wipe; $("#wipe").classList.toggle("off", !wipe); };
+      $("#remove").onclick = async () => {
+        $("#remove").disabled = true;
+        $("#pStep").textContent = L.removing;
+        $("#closeBtn").style.visibility = "hidden";
+        show("s-progress");
+        try {
+          await api().uninstall(wipe);
+          await follow("s-removed");
+          $("#unDoneText").textContent = wipe ? L.unAll : L.unKeep;
+        } catch (e) {
+          api().log_js("uninstall click error: " + e);
+          $("#failText").textContent = String(e);
+          show("s-fail");
+        } finally {
+          $("#remove").disabled = false;
+          $("#closeBtn").style.visibility = "";
+        }
+      };
+      $("#finish").onclick = () => api().close();
+      show("s-confirm");
+      window.__testReady = true;
+      return;
+    }
+    $("#title").textContent = L.setup;
+    $("#hName").textContent = "xMusic " + info.version;
+    chosen = info.default_path;
+    $("#desk").onclick = () => { desktop = !desktop; $("#desk").classList.toggle("off", !desktop); };
+    $("#browse").onclick = async () => {
+      try { const p = await api().browse(); if (p) { chosen = p; drawWhere(); } }
+      catch (e) { api().log_js("browse error: " + e); }
+    };
+    $("#go").onclick = async () => {
+      $("#go").disabled = true;
+      try { api().log_js("click install: " + chosen + " desktop=" + desktop); } catch (_) {}
+      $("#pStep").textContent = L.installing;
+      $("#closeBtn").style.visibility = "hidden";
+      show("s-progress");
+      try {
+        const r = await api().install(chosen, desktop);
+        if (r && r.error) { $("#failText").textContent = r.error; show("s-fail"); return; }
+        await follow("s-done");
+      } catch (e) {
+        try { api().log_js("install click error: " + e); } catch (_) {}
+        $("#failText").textContent = String(e);
+        show("s-fail");
+      } finally {
+        $("#go").disabled = false;
+        $("#closeBtn").style.visibility = "";
+      }
+    };
+    $("#launch").onclick = () => api().launch();
+    drawWhere();
+    show("s-where");
+    window.__testReady = true;
+  } catch (e) {
+    try { api().log_js("boot error: " + e); } catch (_) {}
+    $("#failText").textContent = String(e);
+    show("s-fail");
+  }
+});
+</script>
+</body>
+</html>

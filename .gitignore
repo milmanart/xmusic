@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+models/*.onnx
+models/*.tmp
+models/*.part
+dist/
+build/
+
+# own repository (github milmanart/xmusic-mobile)
+mobile/
+.claude/
+*.tmp
+tools/installer/csharp/bin/
+tools/installer/csharp/obj/

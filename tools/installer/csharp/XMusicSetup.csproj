@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- xMusic setup / uninstaller: a small .NET Framework 4.8 WinForms host for the HTML UI (setup_ui.html) in WebView2.
+       The app payload is appended to the built exe by tools/installer/build_installer.py. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>xMusicSetup</AssemblyName>
+    <RootNamespace>XMusicSetup</RootNamespace>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationIcon>..\..\..\xmusic\ui\xmusic.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Product>xMusic</Product>
+    <Company>xMusic</Company>
+    <AssemblyTitle>xMusic</AssemblyTitle>
+    <DebugType>none</DebugType>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Microsoft.Web.WebView2.Core">
+      <HintPath>..\..\..\.venv\Lib\site-packages\webview\lib\Microsoft.Web.WebView2.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.Web.WebView2.WinForms">
+      <HintPath>..\..\..\.venv\Lib\site-packages\webview\lib\Microsoft.Web.WebView2.WinForms.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="Microsoft.CSharp" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- everything travels inside the exe: the managed WebView2 assemblies are loaded from these resources,
+         the native loader and the UI files are written to %TEMP% at start -->
+    <EmbeddedResource Include="..\..\..\.venv\Lib\site-packages\webview\lib\Microsoft.Web.WebView2.Core.dll" LogicalName="lib/Microsoft.Web.WebView2.Core.dll" />
+    <EmbeddedResource Include="..\..\..\.venv\Lib\site-packages\webview\lib\Microsoft.Web.WebView2.WinForms.dll" LogicalName="lib/Microsoft.Web.WebView2.WinForms.dll" />
+    <EmbeddedResource Include="..\..\..\.venv\Lib\site-packages\webview\lib\runtimes\win-x64\native\WebView2Loader.dll" LogicalName="lib/WebView2Loader.dll" />
+    <EmbeddedResource Include="..\setup_ui.html" LogicalName="ui/setup_ui.html" />
+    <EmbeddedResource Include="..\..\..\xmusic\ui\fonts\Onest-Regular.ttf" LogicalName="ui/fonts/Onest-Regular.ttf" />
+    <EmbeddedResource Include="..\..\..\xmusic\ui\fonts\Onest-SemiBold.ttf" LogicalName="ui/fonts/Onest-SemiBold.ttf" />
+    <EmbeddedResource Include="..\..\..\xmusic\ui\fonts\Onest-Bold.ttf" LogicalName="ui/fonts/Onest-Bold.ttf" />
+    <EmbeddedResource Include="..\..\..\xmusic\ui\xmusic.ico" LogicalName="ui/xmusic.ico" />
+  </ItemGroup>
+</Project>

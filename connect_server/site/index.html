@@ -1,0 +1,24 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>xMusic</title><link rel="stylesheet" href="/style.css"></head><body><main>
+<h1><span class="x">x</span>Music</h1>
+<p>Клиент YouTube Music для Windows и Android: удаление вокала одной кнопкой (минус считается на вашем ПК или на телефоне),
+весь звук только в оперативной памяти, синхронизация между устройствами одного аккаунта (xMusic Connect).</p>
+<p class="lang">A YouTube Music client for Windows and Android: one-button vocal removal computed on your own PC or phone, audio kept
+in RAM only, and playback sync between the devices of one account (xMusic Connect).</p>
+<div class="dl">
+<a class="btn" href="/download/windows">Скачать для Windows</a>
+<a class="btn ghost off" id="android" href="/download/android" aria-disabled="true">Android — скоро</a>
+</div>
+<p class="lang" id="ver">Windows 10/11, 64 бит. Обновления приходят сами с этого сервера и проверяются подписью xMusic.<br>
+Windows 10/11, 64-bit. Updates arrive by themselves from this server and are checked against the xMusic signature.</p>
+<div class="card"><p>Этот адрес — сервер синхронизации xMusic Connect. Звук через него не идёт.<br>
+This address is the xMusic Connect sync server. No audio passes through it.</p>
+<p><a href="/privacy">Политика конфиденциальности / Privacy policy</a></p></div>
+</main>
+<script>
+// show the current versions; the Android button wakes up once the first APK is published
+async function v(p){try{const r=await fetch("/updates/"+p+"/latest.json",{cache:"no-cache"});return r.ok?await r.json():null}catch(e){return null}}
+v("windows").then(m=>{if(m){const e=document.getElementById("ver");e.firstChild.textContent="Версия "+m.version+" · "+e.firstChild.textContent}});
+v("android").then(m=>{if(m){const a=document.getElementById("android");a.textContent="Скачать для Android ("+m.version+")";a.classList.remove("off");a.removeAttribute("aria-disabled")}});
+</script>
+</body></html>

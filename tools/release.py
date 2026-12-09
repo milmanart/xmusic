@@ -1,0 +1,324 @@
+"""Publish signed updates to the cloud feed on the Oracle server (https://xmusic.milmanart.win/updates/<platform>/).
+
+    python tools/release.py [windows] [--notes "что нового"] [--notes-en "what's new"]        the app (zip) for installed Windows clients
+    python tools/release.py installer                               dist/xMusic-Setup-<v>.exe for first installs
+    python tools/release.py android --apk <release.apk> [--notes … --notes-en …]  the Android app (release build, release key)
+
+* bumps nothing: set ``xmusic/__init__.py`` __version__ (or the Android versionCode) first, never reuse a version;
+* ``windows`` writes ``xmusic/update_config.json`` (cloud feed + public key) so every build trusts only this key;
+* manifests are ``latest.json`` + ``latest.json.sig`` (hex Ed25519 over the exact bytes, key
+  ``<home>/signing/update-ed25519.pem``); clients trust nothing before the signature, SHA-256 and size check out;
+* the server keeps one version per platform: the new file goes up first, then the manifest, then older files go.
+  The Windows zip is also staged in ``<home>/updates`` (the feed of builds before 0.3.11).
+* download links for first installs: /download/windows → updates/windows/xMusic-Setup.exe,
+  /download/android → updates/android/xMusic.apk (aliases of the newest files).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+SRC = Path(__file__).resolve().parent.parent
+HOME = Path.home() / "xMusic"
+FEED = HOME / "updates"  # local staging (and the feed builds up to 0.3.10 still read)
+KEY = HOME / "signing" / "update-ed25519.pem"
+CLOUD = "https://xmusic.milmanart.win/updates"
+SSH_HOST = os.environ.get("XMUSIC_SSH_HOST", "xserver")
+REMOTE = "/opt/apps/xmusic-connect/site/updates"
+ALIASES = {"windows": "xMusic-Setup.exe", "android": "xMusic.apk"}
+VERSION_RE = re.compile(r"^\d+(\.\d+){1,3}$")
+
+
+def load_key() -> Ed25519PrivateKey:
+    if not KEY.is_file():
+        KEY.parent.mkdir(parents=True, exist_ok=True)
+        key = Ed25519PrivateKey.generate()
+        KEY.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                          serialization.NoEncryption()))
+        print("new signing key:", KEY)
+    return serialization.load_pem_private_key(KEY.read_bytes(), password=None)
+
+
+def version() -> str:
+    text = (SRC / "xmusic" / "__init__.py").read_text(encoding="utf-8")
+    return re.search(r'__version__\s*=\s*"([^"]+)"', text).group(1)
+
+
+def checked_version(v: str) -> str:
+    """Versions end up in file names and in the server's shell: digits and dots only."""
+    if not VERSION_RE.fullmatch(v):
+        raise SystemExit(f"bad version {v!r}: digits and dots only, e.g. 0.3.11")
+    return v
+
+
+def signed_manifest(key: Ed25519PrivateKey, fields: dict) -> tuple[bytes, str]:
+    raw = json.dumps(fields, ensure_ascii=False, indent=2).encode("utf-8")
+    return raw, key.sign(raw).hex()
+
+
+def publish_script(platform: str, keep: list[str], alias: tuple[str, str] | None) -> str:
+    """Shell run on the server after the uploads (as ``.part`` files): put them in place (file first, manifest last)
+    and remove every other version, so the folder always holds one version of each kind."""
+    d = f"{REMOTE}/{platform}"
+    q = shlex.quote
+    lines = ["set -eu", f"cd {q(d)}"]
+    for name in keep:
+        if name not in ("latest.json", "latest.json.sig"):
+            lines.append(f"mv -f {q('.' + name + '.part')} {q(name)}")
+    if "latest.json" in keep:
+        lines.append(f"mv -f {q('.latest.json.sig.part')} latest.json.sig")
+        lines.append(f"mv -f {q('.latest.json.part')} latest.json")
+    if alias:
+        lines.append(f"ln -sfn {q(alias[1])} {q(alias[0])}")
+    kinds = {Path(n).suffix for n in keep if n.startswith("xMusic-")}
+    for suffix in sorted(kinds):
+        current = [n for n in keep if n.endswith(suffix) and n.startswith("xMusic-")]
+        alias_name = alias[0] if alias and alias[0].endswith(suffix) else ""
+        keep_args = " ".join(q(n) for n in current + ([alias_name] if alias_name else []))
+        lines.append(f'for f in xMusic-*{suffix}; do [ -e "$f" ] || continue; '
+                     f'case " {keep_args} " in *" $f "*) ;; *) rm -f -- "$f"; echo "removed $f";; esac; done')
+    lines.append("rm -f .*.part")
+    return "\n".join(lines) + "\n"
+
+
+def upload(platform: str, files: dict[str, bytes | Path], alias: tuple[str, str] | None = None) -> None:
+    """Upload ``files`` (name → bytes or local path) to updates/<platform> on the server and publish them."""
+    with tempfile.TemporaryDirectory() as tmp:
+        local = []
+        for name, data in files.items():
+            if isinstance(data, Path):
+                src = data
+            else:
+                src = Path(tmp) / name
+                src.write_bytes(data)
+            local.append((src, f".{name}.part"))
+        subprocess.run(["ssh", SSH_HOST, f"mkdir -p {shlex.quote(REMOTE + '/' + platform)}"], check=True)
+        for src, part in local:
+            print(f"uploading {src.name} ({src.stat().st_size / 1e6:.1f} MB)")
+            subprocess.run(["scp", "-q", str(src), f"{SSH_HOST}:{REMOTE}/{platform}/{part}"], check=True)
+        script = publish_script(platform, list(files), alias)
+        # bytes, not text: on Windows a text pipe turns LF into CRLF and the server's sh chokes on it
+        r = subprocess.run(["ssh", SSH_HOST, "sh -s"], input=script.encode("utf-8"), capture_output=True)
+        if r.returncode != 0:
+            raise SystemExit(f"publish on the server failed: {r.stderr.decode(errors='replace').strip()}")
+        if r.stdout.strip():
+            print(r.stdout.decode(errors="replace").strip())
+    print(f"live: {CLOUD}/{platform}/")
+
+
+def release_windows(args, key: Ed25519PrivateKey) -> int:
+    pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    feed_cfg = args.feed_url.strip() or f"{CLOUD}/windows"
+    (SRC / "xmusic" / "update_config.json").write_text(
+        json.dumps({"feed": feed_cfg, "publicKey": pub}, indent=2), encoding="utf-8")
+    v = checked_version(version())
+    FEED.mkdir(parents=True, exist_ok=True)
+    name = f"xMusic-{v}.zip"
+    if (FEED / name).exists():
+        print(f"{name} is already published: bump __version__ first", file=sys.stderr)
+        return 1
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in sorted((SRC / "xmusic").rglob("*")):
+            if p.is_dir() or "__pycache__" in p.parts or p.suffix in (".pyc", ".tmp"):
+                continue
+            z.write(p, p.relative_to(SRC).as_posix())
+        z.write(SRC / "requirements.txt", "requirements.txt")
+    data = buf.getvalue()
+    manifest, sig = signed_manifest(key, {"version": v, "file": name, "size": len(data),
+                                          "sha256": hashlib.sha256(data).hexdigest(), "notes": args.notes,
+                                          "notes_en": args.notes_en})
+    (FEED / name).write_bytes(data)
+    (FEED / "latest.json").write_bytes(manifest)
+    (FEED / "latest.json.sig").write_text(sig, encoding="utf-8")
+    for old in sorted(FEED.glob("xMusic-*.zip"), key=lambda p: p.stat().st_mtime)[:-2]:  # keep the newest two
+        old.unlink()
+    print(f"staged {name} ({len(data) / 1e6:.1f} MB) in {FEED}")
+    if not args.local_only:
+        # the installer stays next to the zip (one of each kind); `release.py installer` replaces it
+        upload("windows", {name: data, "latest.json": manifest, "latest.json.sig": sig.encode()})
+    return 0
+
+
+def newest_installer() -> Path | None:
+    found = sorted((SRC / "dist").glob("xMusic-Setup-*.exe"), key=lambda p: p.stat().st_mtime)
+    return found[-1] if found else None
+
+
+def release_installer(args) -> int:
+    exe = Path(args.exe) if args.exe else newest_installer()
+    if exe is None or not exe.is_file():
+        print("no dist/xMusic-Setup-<v>.exe: run tools/installer/build_installer.py first", file=sys.stderr)
+        return 1
+    m = re.fullmatch(r"xMusic-Setup-(.+)\.exe", exe.name)
+    if not m:
+        print(f"unexpected installer name {exe.name}", file=sys.stderr)
+        return 1
+    checked_version(m.group(1))
+    upload("windows", {exe.name: exe}, alias=(ALIASES["windows"], exe.name))
+    print("download: https://xmusic.milmanart.win/download/windows")
+    return 0
+
+
+PACKAGE = "win.milmanart.xmusic"
+# SHA-256 of the release key's certificate (public; the key is ~/xMusic/signing/android-release.jks). Updates install
+# only over the same signature, so a build signed with anything else must never reach the feed.
+RELEASE_CERT_SHA256 = "803ed5af8d5442ace1084252e6a8725198a3a3cd6afada559786ddafa1971ff8"
+
+
+def build_tools() -> Path:
+    """The newest Android SDK build-tools folder (aapt2, apksigner)."""
+    roots = [os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"),
+             str(Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk")]
+    for root in filter(None, roots):
+        bt = Path(root) / "build-tools"
+        if bt.is_dir():
+            versions = sorted((d for d in bt.iterdir() if (d / "aapt2.exe").is_file() or (d / "aapt2").is_file()),
+                              key=lambda d: tuple(int(x) if x.isdigit() else 0 for x in d.name.split(".")))
+            if versions:
+                return versions[-1]
+    raise SystemExit("Android SDK build-tools not found (set ANDROID_HOME): an APK is never published unchecked")
+
+
+def parse_badging(text: str) -> dict:
+    """``aapt2 dump badging``: package, versions, minSdk and whether the app is debuggable."""
+    m = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", text, re.M)
+    if not m:
+        raise SystemExit("aapt2 gave no package line: not an APK?")
+    sdk = re.search(r"^(?:minSdkVersion|sdkVersion):'(\d+)'", text, re.M)
+    return {"package": m.group(1), "versionCode": int(m.group(2)), "versionName": m.group(3),
+            "minSdk": int(sdk.group(1)) if sdk else 1,
+            "debuggable": re.search(r"^application-debuggable\s*$", text, re.M) is not None}
+
+
+def parse_signers(text: str) -> list[str]:
+    """``apksigner verify --print-certs``: the SHA-256 of every signer's certificate."""
+    return sorted(set(re.findall(r"certificate SHA-256 digest: ([0-9a-f]{64})", text)))
+
+
+def apk_problems(info: dict, signers: list[str], verified: bool, variant: str | None) -> list[str]:
+    """Why this APK must not go out (empty when it may)."""
+    out = []
+    if info["package"] != PACKAGE:
+        out.append(f"package is {info['package']}, not {PACKAGE}")
+    if info["debuggable"]:
+        out.append("the APK is debuggable (a debug/qa build)")
+    if variant is not None and variant != "release":
+        out.append(f"build variant is {variant!r}, not 'release'")
+    if not verified:
+        out.append("apksigner could not verify the signature")
+    if signers != [RELEASE_CERT_SHA256]:
+        out.append("not signed with the xMusic release key only")
+    return out
+
+
+def inspect_apk(apk: Path) -> tuple[dict, list[str], bool, str | None]:
+    bt = build_tools()
+    aapt2 = bt / ("aapt2.exe" if (bt / "aapt2.exe").is_file() else "aapt2")
+    badging = subprocess.run([str(aapt2), "dump", "badging", str(apk)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace")
+    if badging.returncode != 0:
+        raise SystemExit(f"aapt2 failed: {badging.stderr.strip()[:300]}")
+    apksigner = bt / ("apksigner.bat" if (bt / "apksigner.bat").is_file() else "apksigner")
+    signed = subprocess.run([str(apksigner), "verify", "--print-certs", str(apk)], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+    variant = None
+    meta_path = apk.parent / "output-metadata.json"
+    if meta_path.is_file():
+        variant = json.loads(meta_path.read_text(encoding="utf-8")).get("variantName")
+    return parse_badging(badging.stdout), parse_signers(signed.stdout), signed.returncode == 0, variant
+
+
+def focus_pack_problems(archive: zipfile.ZipFile) -> list[str]:
+    """The NPU payload is not in the APK (since 0.1.37): its assets/focus-pack.json must list the quantized model,
+    and every file it lists must already be on the server (mobile/tools/publish_focus_pack.py) with that size."""
+    name = "assets/focus-pack.json"
+    if name not in archive.namelist():
+        return [f"missing {name}; build with -Pxmusic.release.qnnAssetsDir"]
+    try:
+        pack = json.loads(archive.read(name))
+        files = pack["files"]
+        base = pack["base"]
+    except (ValueError, KeyError, TypeError) as e:
+        return [f"bad {name} ({e})"]
+    problems = []
+    if not any(f.get("kind") == "model" for f in files):
+        problems.append(f"{name} lists no Focus model; build with -Pxmusic.release.qnnAssetsDir")
+    for f in files:
+        url = f"{base}{f.get('sha256')}.gz"
+        # Cloudflare refuses urllib's default User-Agent.
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "xMusic-release"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                size = int(resp.headers.get("Content-Length", "-1"))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            problems.append(f"Focus pack file {f.get('name')} not reachable ({e}); run mobile/tools/publish_focus_pack.py")
+            continue
+        if size != f.get("gzSize"):
+            problems.append(f"Focus pack file {f.get('name')} has {size} bytes on the server, expected {f.get('gzSize')}")
+    return problems
+
+
+def release_android(args, key: Ed25519PrivateKey) -> int:
+    apk = Path(args.apk)
+    if not apk.is_file():
+        print(f"no such APK: {apk}", file=sys.stderr)
+        return 1
+    info, signers, verified, variant = inspect_apk(apk)
+    problems = apk_problems(info, signers, verified, variant)
+    with zipfile.ZipFile(apk) as archive:
+        problems += focus_pack_problems(archive)
+    if problems:
+        print(f"refusing to publish {apk.name}:", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
+    name_v, code, min_sdk = checked_version(info["versionName"]), info["versionCode"], info["minSdk"]
+    data = apk.read_bytes()
+    file = f"xMusic-{name_v}.apk"
+    manifest, sig = signed_manifest(key, {"version": name_v, "versionCode": code, "file": file, "size": len(data),
+                                          "sha256": hashlib.sha256(data).hexdigest(), "notes": args.notes,
+                                          "notes_en": args.notes_en, "minSdk": min_sdk})
+    upload("android", {file: apk, "latest.json": manifest, "latest.json.sig": sig.encode()},
+           alias=(ALIASES["android"], file))
+    print(f"android {name_v} (versionCode {code}) published; download: https://xmusic.milmanart.win/download/android")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("target", nargs="?", default="windows", choices=("windows", "installer", "android"))
+    ap.add_argument("--notes", default="")
+    ap.add_argument("--notes-en", default="", help="the same «what's new» in English (an English UI shows only this)")
+    ap.add_argument("--feed-url", default="", help="windows: feed written into update_config.json (default: cloud)")
+    ap.add_argument("--local-only", action="store_true", help="windows: stage locally, do not upload")
+    ap.add_argument("--exe", default="", help="installer: the setup exe (default: newest in dist/)")
+    ap.add_argument("--apk", default="", help="android: the signed release APK")
+    args = ap.parse_args(argv)
+    if args.target == "installer":
+        return release_installer(args)
+    key = load_key()
+    if args.target == "android":
+        if not args.apk:
+            ap.error("android needs --apk")
+        return release_android(args, key)
+    return release_windows(args, key)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
