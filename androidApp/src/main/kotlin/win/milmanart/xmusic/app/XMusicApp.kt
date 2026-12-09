@@ -96,6 +96,8 @@ class XMusicApp : Application() {
             p.attachOffload(offload)
             // Focus survives a restart, process death and an in-app update (it never switches itself off).
             p.onVocalModeChanged = { on -> prefs.put(PREF_FOCUS, if (on) "1" else null) }
+            // The queue saved right before an in-app update wins over the account's place on the server.
+            p.serverResumeAllowed = { !Resume.hasUpdateSave(prefs) }
             if (prefs.get(PREF_FOCUS) == "1") p.restoreVocalMode(true)
         }
     }
@@ -145,6 +147,13 @@ class XMusicApp : Application() {
     /** Item 43: the queue survives a kill/swipe; only the device that owns playback writes it. */
     private fun startAutoSave() {
         autoSaveScope.launch {
+            // Linked but the broker never answered (offline, broker down): the phone's own last queue comes back.
+            delay(RESUME_FALLBACK_MS)
+            if (connect.ui.value.linked && !connect.ui.value.ready && player.ui.value.current == null) {
+                Resume.restore(this@XMusicApp, afterUpdate = false, fallback = true)
+            }
+        }
+        autoSaveScope.launch {
             while (true) {
                 delay(AUTO_SAVE_TICK_MS)
                 runCatching { saveAutoResume() }
@@ -159,7 +168,11 @@ class XMusicApp : Application() {
         val point = player.resumePoint() ?: return
         val ids = point.queue.map { it.videoId }
         val now = Platform.nowMs()
-        if (ids == autoSaveIds && point.index == autoSaveIndex && now - autoSaveAt < AUTO_SAVE_FORCE_MS) return
+        if (ids == autoSaveIds && point.index == autoSaveIndex && now - autoSaveAt < AUTO_SAVE_FORCE_MS) {
+            // Same queue and track: only the position moves, a two-key write instead of the whole queue.
+            Resume.saveAutoPosition(prefs, point.positionMs)
+            return
+        }
         Resume.saveAuto(prefs, point)
         autoSaveIds = ids
         autoSaveIndex = point.index
@@ -239,6 +252,7 @@ class XMusicApp : Application() {
         const val PREF_NAME = "connect.name"
         const val DEFAULT_URL = "wss://xmusic.milmanart.win/v1/ws"
         private const val AUTO_SAVE_TICK_MS = 30_000L
+        private const val RESUME_FALLBACK_MS = 15_000L
         // The write is repeated this often even without a change, so a kill loses very little of the position.
         private const val AUTO_SAVE_FORCE_MS = 60_000L
     }

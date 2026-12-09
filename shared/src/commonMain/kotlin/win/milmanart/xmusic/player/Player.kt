@@ -186,6 +186,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private var localSnapshot: Pair<PlayerUi, Progress>? = null
     private var publishedQueueIds: List<String> = emptyList()
     private var publishedWindowStart = 0
+    /** The account's saved place is taken at most once per process: a reconnect's `welcome` never moves the player. */
+    private var serverResumeChecked = false
     private var lastPublishAt = 0L
     private var lastPublishedBuffering = false
     private var lastPublishedMetadata: PlaybackMetadata? = null
@@ -230,6 +232,12 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     // ---- Connect (phase M2) ----
 
     /** Wires the Connect link: remote control in, our own playback out (docs/ARCHITECTURE.md §6). */
+    /**
+     * False while a local save that wins over the account's place is pending (the queue saved right before an in-app
+     * update): the platform sets it.
+     */
+    var serverResumeAllowed: () -> Boolean = { true }
+
     fun attachConnect(c: ConnectClient) {
         connect = c
         c.onCmd = { action, args -> handleConnectCmd(action, args) }
@@ -239,6 +247,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             var wasReady = false
             c.ui.collect { presence ->
                 syncRemoteMirror()
+                if (presence.ready && !wasReady && !serverResumeChecked) {
+                    serverResumeChecked = true
+                    resumeFromServer(c)
+                }
                 if (remoteMirror) {
                     tickRemote(c)
                 } else if (presence.ready && !wasReady && _ui.value.wantPlay && _ui.value.current != null) {
@@ -542,7 +554,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     fun resumePoint(): ResumePoint? {
         val u = _ui.value
         if (u.queue.isEmpty()) return null
-        val posMs = (engine.status().cursor / 48).coerceAtLeast(0)
+        // A parked track (shown, not loaded) has no engine cursor: its place is the displayed position.
+        val posMs = if (cur != null) (engine.status().cursor / 48).coerceAtLeast(0) else _progress.value.positionMs
         return ResumePoint(u.queue, u.index.coerceIn(0, u.queue.lastIndex), posMs, u.wantPlay)
     }
 
@@ -551,8 +564,58 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (p.queue.isEmpty()) return
         val index = p.index.coerceIn(0, p.queue.lastIndex)
         scope.launch {
+            if (!p.playing) {
+                // Paused: shown at its place, nothing downloaded or published until «play».
+                park(p.queue, index, p.positionMs.coerceAtLeast(0))
+                return@launch
+            }
             radioFor = null
             setQueue(p.queue, index, p.positionMs.coerceAtLeast(0), p.playing)
+        }
+    }
+
+    // ---- the account's saved place (cold start) ----
+
+    /**
+     * Cold start, first `welcome`: an empty player continues from the account's track, queue and position, paused.
+     * Nothing is published, so this phone does not become the active device (and never interrupts another one).
+     */
+    private fun resumeFromServer(c: ConnectClient) {
+        val u = _ui.value
+        if (remoteMirror || u.current != null || u.queue.isNotEmpty() || opening?.isActive == true) return
+        if (!serverResumeAllowed()) return
+        val presence = c.ui.value
+        val online = presence.devices.filter { it.online }.map { it.deviceId }.toSet()
+        val plan = serverResumePlan(c.state.value, c.queue.value.items, presence.deviceId, online) ?: return
+        xlog("resume: track ${plan.index + 1} of ${plan.items.size} at ${plan.positionMs} ms from the account (paused)")
+        park(plan.items, plan.index, plan.positionMs)
+    }
+
+    /**
+     * Shows [songs] at [index] and [posMs] without loading the stream: «play» opens it there ([playNow] with no slot),
+     * next/prev/jump work on this queue as usual. Nothing goes to Connect from here.
+     */
+    private fun park(songs: List<Song>, index: Int, posMs: Long) {
+        if (songs.isEmpty()) return
+        opening?.cancel()
+        opening = null
+        val old = cur
+        cur = null
+        dropNext()
+        if (old != null) {
+            engine.setTrack(null, 0)
+            old.close()
+            offload?.onTrackClosed()
+        }
+        radioFor = null
+        val i = index.coerceIn(0, songs.lastIndex)
+        _ui.update {
+            it.copy(queue = songs, index = i, wantPlay = false, playing = false, load = Load.Idle, badge = null,
+                premium = false, focusBadge = null, vocalReady = false)
+        }
+        _progress.update {
+            Progress(positionMs = posMs, durationMs = songs[i].durationMs, seekRevision = it.seekRevision + 1,
+                atMs = Platform.monoMs())
         }
     }
 
@@ -576,6 +639,11 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private fun seekNow(ms: Long): Boolean {
         val song = _ui.value.current ?: return false
         val target = seekPosition(ms)
+        if (cur == null && opening?.isActive != true && !_ui.value.wantPlay) {
+            // A parked track: only the place moves; «play» opens the stream there.
+            showSeek(target)
+            return true
+        }
         if (_ui.value.load == Load.Resolving) {
             showSeek(target)
             publishState(positionMs = target, playingOverride = _ui.value.wantPlay)

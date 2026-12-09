@@ -582,6 +582,10 @@ internal object Resume {
     private const val K_POSITION = "resume.position"
     private const val K_PLAYING = "resume.playing"
     private const val K_AT = "resume.at"
+    /** "auto" for the periodic save; absent (older builds) or "update" for the save made right before an install. */
+    private const val K_KIND = "resume.kind"
+    private const val KIND_AUTO = "auto"
+    private const val KIND_UPDATE = "update"
 
     private const val MAX_AGE_MS = 24 * 60 * 60 * 1000L
     private const val FRESH_MS = 30 * 60 * 1000L
@@ -595,11 +599,22 @@ internal object Resume {
     /** Written by the periodic loop and on service teardown: the queue comes back, but paused. */
     fun saveAuto(prefs: Prefs, point: ResumePoint) {
         if (updatePending) return
-        save(prefs, point.copy(playing = false))
+        save(prefs, point.copy(playing = false), KIND_AUTO)
     }
 
-    fun save(prefs: Prefs, point: ResumePoint) {
+    /** The position of the queue [saveAuto] wrote last (only while that save is an auto one). */
+    fun saveAutoPosition(prefs: Prefs, positionMs: Long) {
+        if (updatePending || prefs.get(K_KIND) != KIND_AUTO) return
+        prefs.put(K_POSITION, positionMs.coerceAtLeast(0).toString())
+        prefs.put(K_AT, Platform.nowMs().toString())
+    }
+
+    /** True while the save made before an in-app update waits: it wins over the account's place on the server. */
+    fun hasUpdateSave(prefs: Prefs): Boolean = prefs.get(K_QUEUE) != null && prefs.get(K_KIND) != KIND_AUTO
+
+    fun save(prefs: Prefs, point: ResumePoint, kind: String = KIND_UPDATE) {
         if (point.queue.isEmpty()) return
+        prefs.put(K_KIND, kind)
         prefs.put(K_QUEUE, json.encodeToString(ListSerializer(Song.serializer()), point.queue))
         prefs.put(K_INDEX, point.index.toString())
         prefs.put(K_POSITION, point.positionMs.toString())
@@ -614,7 +629,7 @@ internal object Resume {
         val position = prefs.get(K_POSITION)?.toLongOrNull()
         val playing = prefs.get(K_PLAYING) == "1"
         val at = prefs.get(K_AT)?.toLongOrNull()
-        for (key in listOf(K_QUEUE, K_INDEX, K_POSITION, K_PLAYING, K_AT)) prefs.put(key, null)
+        for (key in listOf(K_QUEUE, K_INDEX, K_POSITION, K_PLAYING, K_AT, K_KIND)) prefs.put(key, null)
         if (index == null || position == null || at == null) return null
         val queue = runCatching { json.decodeFromString(ListSerializer(Song.serializer()), raw) }.getOrNull()
         if (queue.isNullOrEmpty()) return null
@@ -625,10 +640,14 @@ internal object Resume {
      * [afterUpdate] is the MY_PACKAGE_REPLACED receiver: the save is fresh and playback starts again (or stays paused
      * if the system refuses the foreground service). On a plain app start a save older than 30 minutes comes back
      * paused. A save older than 24 hours is dropped.
+     *
+     * A periodic ("auto") save of a phone linked to Connect waits instead: the account's place on the server is newer
+     * whenever another device played since. [fallback] is the app's later call when the broker never answered.
      */
-    fun restore(app: XMusicApp, afterUpdate: Boolean) {
+    fun restore(app: XMusicApp, afterUpdate: Boolean, fallback: Boolean = false) {
         // The process is alive and already plays: an activity re-create must not replace the queue with an old save.
         if (app.player.ui.value.current != null) return
+        if (!afterUpdate && !fallback && app.prefs.get(K_KIND) == KIND_AUTO && app.connect.ui.value.linked) return
         val (point, at) = take(app.prefs) ?: return
         if (Platform.nowMs() - at > MAX_AGE_MS) return
         val playing = point.playing && (afterUpdate || Platform.nowMs() - at < FRESH_MS)

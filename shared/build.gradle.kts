@@ -15,7 +15,8 @@ kotlin {
         minSdk = 26
         androidResources { enable = true }
         // Unit tests of the offload protocol (XaFrame, window math) run on the host JVM: :shared:testAndroidHostTest.
-        withHostTestBuilder {}.configure {}
+        // Player tests run its real clock (Platform.monoMs -> SystemClock): framework stubs answer 0 instead of throwing.
+        withHostTestBuilder {}.configure { isReturnDefaultValues = true }
     }
     // iOS (phase M5) is built on macOS only; on Windows these targets are skipped.
     iosArm64()
