@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import multiprocessing as mp
+import threading
 from multiprocessing import shared_memory
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from ..i18n import _
 log = logging.getLogger(__name__)
 
 _BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+CLOSE_LOCK_WAIT_S = 3.0  # how long close() waits for a window that is still running before killing the child
+JOIN_WAIT_S = 3.0
 
 
 def _child(conn, in_name: str, out_name: str, model_key: str, path: str, device: str, denoise: bool) -> None:
@@ -76,6 +79,10 @@ class SeparatorProcess:
     def __init__(self, model: MdxModel, path: Path, device: str = "auto", denoise: bool = True,
                  start_timeout: float = 240.0) -> None:
         self.chunk = model.chunk
+        # One window at a time over the pipe; close() takes the same lock, so a "quit" can never land in the middle of
+        # a request/response pair (the child would then answer a command nobody waits for, or die with a reply queued).
+        self._lock = threading.Lock()
+        self._closing = False
         nbytes = 2 * model.chunk * 4
         self._shm_in = shared_memory.SharedMemory(create=True, size=nbytes)
         self._shm_out = shared_memory.SharedMemory(create=True, size=nbytes)
@@ -111,27 +118,50 @@ class SeparatorProcess:
                  self.gpu_name or "-")
 
     def separate(self, mix: np.ndarray, denoise: bool | None = None) -> np.ndarray:
-        self._x[:] = mix
-        self._conn.send("run" if denoise is None else ("run", denoise))
-        if not self._conn.poll(120.0):
-            raise RuntimeError(_("модель не ответила"))
-        kind, value = self._conn.recv()
-        if kind != "done":
-            raise RuntimeError(value)
-        self.last_ms = value
-        return self._y.copy()
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("separator is closing")  # same wording as render.py's "separator unavailable"
+            self._x[:] = mix
+            self._conn.send("run" if denoise is None else ("run", denoise))
+            if not self._conn.poll(120.0):
+                raise RuntimeError(_("модель не ответила"))
+            kind, value = self._conn.recv()
+            if kind != "done":
+                raise RuntimeError(value)
+            self.last_ms = value
+            return self._y.copy()
 
     def close(self) -> None:
-        try:
-            self._conn.send("quit")
-        except Exception:  # noqa: BLE001
-            pass
+        """Stop the child without racing a running window.
+
+        The pipe is used under ``self._lock``, so closing takes the same lock and waits for a bounded time; a window
+        that does not let go (GPU stuck, model still loading) has its process killed, which breaks its ``poll``/``recv``
+        at once instead of waiting out the 120 s model timeout.
+        """
         proc = getattr(self, "_proc", None)
+        if self._lock.acquire(timeout=CLOSE_LOCK_WAIT_S):
+            try:
+                self._closing = True
+                try:
+                    self._conn.send("quit")
+                except Exception:  # noqa: BLE001 - the child may already be gone
+                    pass
+            finally:
+                self._lock.release()
+        else:
+            self._closing = True
+            log.warning("separator %s is still busy: killing it", getattr(proc, "pid", "?"))
         if proc is not None:
-            proc.join(3.0)
+            proc.join(JOIN_WAIT_S)
             if proc.is_alive():
                 proc.terminate()
-                proc.join(2.0)
+                proc.join(JOIN_WAIT_S)
+            if proc.is_alive():
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001 - already gone
+                    pass
+                proc.join(1.0)
         for name in ("_x", "_y"):
             if hasattr(self, name):
                 delattr(self, name)

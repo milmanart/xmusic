@@ -8,6 +8,9 @@ import logging.handlers
 import sys
 import threading
 import time
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from . import __version__
 from .paths import config_dir, data_dir, ensure_winget_on_path, find_ffmpeg, ui_dir
@@ -16,6 +19,36 @@ from .i18n import _
 log = logging.getLogger("xmusic")
 WARMUP_VIDEO = "rrTMQweIUzs"  # any public YouTube Music song: only warms the stream resolver
 VOLUME_STEP = 0.05  # one press of the volume hotkeys
+
+
+def _is_local_ui_url(url: str) -> bool:
+    """Is ``url`` the packaged ``ui/index.html`` (a file path or a loopback http server)?
+
+    pywebview's js_api bridge belongs to the window, not to a document: any other page that lands there could call
+    into xMusic, so the window must only ever show this file.
+    """
+    if not url:
+        return False
+    if len(url) > 2 and url[1] == ":" and url[2] in ("\\", "/") and url[0].isalpha():
+        url = Path(url).as_uri()  # a plain Windows drive path parses as a one-letter "scheme"
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    local = (ui_dir() / "index.html").resolve()
+    if parsed.scheme == "file":
+        try:
+            return Path(url2pathname(parsed.path)).resolve() == local
+        except (OSError, ValueError):
+            return False
+    if not parsed.scheme:
+        try:
+            return Path(url).resolve() == local
+        except (OSError, ValueError):
+            return False
+    if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        return Path(unquote(parsed.path or "/")).name == "index.html"
+    return False
 
 
 def _setup_logging(debug: bool) -> None:
@@ -214,6 +247,9 @@ class App:
         os._exit(0)
 
     def _on_loaded(self) -> None:
+        self._disable_external_drop()
+        if not self._guard_window_url():
+            return  # the reloaded local page fires 'loaded' again; startup work waits for it
         self._apply_window_theme()
         from .updater import confirm_started
 
@@ -232,6 +268,50 @@ class App:
             threading.Thread(target=lambda: __import__("aiortc"), name="aiortc-warm", daemon=True).start()
         if self.provider.signed_in:
             self._probe_premium()
+
+    def _guard_window_url(self) -> bool:
+        """Load the packaged UI again if the window shows any other page; ``True`` means it is still local."""
+        win = self.window
+        if win is None:
+            return True
+        try:
+            url = str(win.get_current_url() or "")
+        except Exception:  # noqa: BLE001 - a backend without the call must not break startup
+            log.debug("window URL is unavailable", exc_info=True)
+            return True
+        if _is_local_ui_url(url):
+            return True
+        log.warning("xMusic window shows a foreign page (%s); loading the local UI again", url)
+        try:
+            win.load_url(str(ui_dir() / "index.html"))
+        except Exception:  # noqa: BLE001 - a failed reload must not kill the app
+            log.warning("could not reload the local xMusic UI", exc_info=True)
+        return False
+
+    def _disable_external_drop(self) -> None:
+        """A link dragged into a WebView2 window would navigate there, and that page could call the js_api bridge."""
+        form = getattr(self.window, "native", None)
+        if form is None or not hasattr(form, "Invoke"):
+            return  # not the WinForms backend
+
+        def _set():
+            try:
+                form.webview.AllowExternalDrop = False
+            except Exception:  # noqa: BLE001 - MSHTML fallback or an older WebView2 runtime: no such property
+                pass
+
+        # Every touch of WebView2, even reading a property (hasattr), must happen on its UI thread: doing it from
+        # this event thread deadlocked the whole app (measured 09.12.2026). pywebview marshals the same way.
+        try:
+            try:
+                from System import Func, Type  # pythonnet, loaded by the WinForms backend
+
+                call = Func[Type](_set)
+            except ImportError:
+                call = _set  # no .NET here (tests, another backend): Invoke gets a plain callable
+            form.Invoke(call)
+        except Exception:  # noqa: BLE001
+            log.debug("could not disable external drag-and-drop", exc_info=True)
 
     def _resume_file(self):
         return config_dir() / "resume.json"

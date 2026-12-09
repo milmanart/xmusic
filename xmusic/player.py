@@ -2,6 +2,7 @@
 step."""
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -16,6 +17,18 @@ from .track import Track
 from .i18n import _
 
 log = logging.getLogger(__name__)
+
+# Connect publishes a window of the queue, not all of it: ~330 B per item means 1000 items are ~330 KB, more than the
+# 256 KiB message cap on both ends (the broker then closes the socket). 200 items are ~66 KB.
+QUEUE_WINDOW = 200
+QUEUE_BEFORE = 50  # how many of the window's items sit before the current track
+QUEUE_MAX_BYTES = 200 * 1024  # hard guard, checked before sending
+MAX_FAILED_IN_ROW = 3  # after this many failed tracks in a row playback stops instead of skipping on
+
+
+def _wire_size(obj: dict) -> int:
+    """Bytes this object takes on the wire (the client and the broker both use the compact separators)."""
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 class Player:
@@ -44,21 +57,26 @@ class Player:
         self._last_connect_buffering = False
         self._last_connect_metadata: dict | None = None
         self._remote_display: tuple[Track, float, float] | None = None
+        self._queue_offset = 0  # absolute index of the first item of the queue window last published to Connect
+        self._failed_in_row = 0  # tracks that ended with an error one after another (see _on_ended)
         threading.Thread(target=self._events, name="player-events", daemon=True).start()
         threading.Thread(target=self._checkpoint_loop, name="connect-checkpoint", daemon=True).start()
 
     def _checkpoint_loop(self) -> None:
         while True:
             time.sleep(0.25)
-            conn = self.connect
-            if conn is None or not conn.connected or self._is_remote():
-                continue
-            buffering = self.engine.playing and self.engine.buffering
-            buffering_changed = conn.buffering_clock and buffering != self._last_connect_buffering
-            metadata_changed = conn.playback_metadata and self._playback_metadata() != self._last_connect_metadata
-            due = buffering_changed or time.monotonic() - self._last_checkpoint >= 30.0
-            if (metadata_changed and conn.is_active_device) or (self.engine.playing and (metadata_changed or due)):
-                self._publish_connect(include_queue=not conn.is_active_device)
+            try:
+                conn = self.connect
+                if conn is None or not conn.connected or self._is_remote():
+                    continue
+                buffering = self.engine.playing and self.engine.buffering
+                buffering_changed = conn.buffering_clock and buffering != self._last_connect_buffering
+                metadata_changed = conn.playback_metadata and self._playback_metadata() != self._last_connect_metadata
+                due = buffering_changed or time.monotonic() - self._last_checkpoint >= 30.0
+                if (metadata_changed and conn.is_active_device) or (self.engine.playing and (metadata_changed or due)):
+                    self._publish_connect(include_queue=not conn.is_active_device)
+            except Exception:  # noqa: BLE001 - one bad iteration (a reconnect race) must not stop position sync forever
+                log.exception("connect checkpoint")
 
     def attach_connect(self, connect) -> None:
         self.connect = connect
@@ -93,11 +111,39 @@ class Player:
         )
 
     def _connect_queue_payload(self) -> dict:
+        """A window of the queue around the current track, never the whole list: the message cap is 256 KiB on both
+        ends and 1000 items of ~330 B exceed it, which used to kill the connection. ``offset`` is the absolute index
+        of the first item so ``index`` can be published relative to the window (the broker keeps only ``context`` and
+        ``items``, so there is no field to carry the offset over the wire)."""
         with self._lock:
-            return {
-                "context": self.context or "",
-                "items": [self._track_to_connect(t) for t in self.queue[:1000]],
-            }
+            n = len(self.queue)
+            if n <= QUEUE_WINDOW:
+                start = 0
+            else:
+                start = min(max(0, self.index - QUEUE_BEFORE), n - QUEUE_WINDOW)
+            items = [self._track_to_connect(t) for t in self.queue[start:start + QUEUE_WINDOW]]
+            payload = {"context": self.context or "", "items": items, "offset": start}
+            # Hard guard for unusually long titles/thumbs: drop from the far tail, then from the far head, but never
+            # the current track itself.
+            cur = self.index - start if 0 <= self.index < n else 0
+            if _wire_size(payload) > QUEUE_MAX_BYTES:
+                while len(items) > 1 and _wire_size(payload) > QUEUE_MAX_BYTES:
+                    if cur < len(items) - 1:
+                        items.pop()
+                    elif cur > 0:
+                        items.pop(0)
+                        cur -= 1
+                        start += 1
+                    else:
+                        break
+                payload["offset"] = start
+            self._queue_offset = start
+            return payload
+
+    def _remote_index(self, i: int) -> int:
+        """Other devices see only the published window, so their ``jump``/``remove`` indices are window-relative."""
+        with self._lock:
+            return int(i) + self._queue_offset
 
     def _playback_metadata(self) -> dict | None:
         track, audio = self.current_track(), self.engine.current()
@@ -122,11 +168,21 @@ class Player:
         with self._lock:
             cur = self.current_track()
             idx = self.index if 0 <= self.index < len(self.queue) else -1
+            # The other devices hold only the published window: when the current track nears its edge (a long queue
+            # played on), slide the window with it, or they would lose the current track.
+            if not include_queue and idx >= 0 and len(self.queue) > QUEUE_WINDOW:
+                lo = self._queue_offset + 5 if self._queue_offset > 0 else 0
+                end = self._queue_offset + QUEUE_WINDOW
+                hi = end - 5 if end < len(self.queue) else end
+                if not lo <= idx < hi:
+                    include_queue = True
             q_payload = self._connect_queue_payload() if include_queue else None
+            offset = self._queue_offset
         q_opt = self.settings.audio_quality if self.settings.audio_quality in ("auto", "high", "low") else "auto"
         patch = {
             "track_id": cur.video_id if cur else None,
-            "index": idx,
+            # Relative to the published window: that is the queue the other devices hold.
+            "index": idx - offset if idx >= 0 else -1,
             "position_ms": max(0, int(self.engine.transport_position() / SR * 1000)),
             "is_playing": bool(self.engine.playing),
             "volume": round(float(self.engine.volume), 4),
@@ -282,6 +338,7 @@ class Player:
                 log.exception("player event %s", kind)
 
     def _on_advanced(self, ta: TrackAudio) -> None:
+        self._failed_in_row = 0
         with self._lock:
             for j in range(self.index + 1, len(self.queue)):
                 if self.queue[j].video_id == ta.track.video_id:
@@ -295,6 +352,19 @@ class Player:
     def _on_ended(self, ta: TrackAudio | None) -> None:
         if ta is not None and ta.error:
             self.toast(_("Не удалось воспроизвести «{t}»: {e}", t=ta.track.title, e=ta.error), "error")
+            self._failed_in_row += 1
+        else:
+            self._failed_in_row = 0
+        if self._failed_in_row >= MAX_FAILED_IN_ROW:
+            # Offline (or YouTube refusing every stream) each track fails within seconds: going on would run through
+            # the whole queue. Stop on the failed track instead; the next play starts counting again.
+            self._failed_in_row = 0
+            log.warning("%d tracks in a row failed: playback stopped", MAX_FAILED_IN_ROW)
+            self.toast(_("Несколько треков подряд не загрузились, воспроизведение остановлено. Проверьте интернет"),
+                       "error")
+            self._presence()
+            self._publish_connect()
+            return
         with self._lock:
             has_next = self.index + 1 < len(self.queue)
         if has_next:
@@ -489,10 +559,10 @@ class Player:
             self.prev(_local=True)
             return True, None
         if action == "jump":
-            self.jump(int(args.get("index") or 0), _local=True)
+            self.jump(self._remote_index(int(args.get("index") or 0)), _local=True)
             return True, None
         if action == "remove":
-            self.remove(int(args.get("index") or 0), _local=True)
+            self.remove(self._remote_index(int(args.get("index") or 0)), _local=True)
             return True, None
         if action == "enqueue":
             it = args.get("item")
@@ -540,10 +610,12 @@ class Player:
                 return {}
             idx = self.index if 0 <= self.index < len(self.queue) else -1
             q_payload = self._connect_queue_payload() if self.queue else None
+            offset = self._queue_offset
         if self.engine.playing:
             self.engine.pause()
         self._presence()
-        out = {"position_ms": pos_ms, "is_playing": False, "track_id": cur.video_id, "index": idx}
+        out = {"position_ms": pos_ms, "is_playing": False, "track_id": cur.video_id,
+               "index": idx - offset if idx >= 0 else -1}
         if q_payload is not None:
             out["queue"] = q_payload
         return out

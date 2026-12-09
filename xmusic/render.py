@@ -185,6 +185,8 @@ class RenderScheduler:
             threading.Thread(target=sep.close, name="separator-close", daemon=True).start()
 
     def _separator(self) -> SeparatorProcess | None:
+        if self._stopping:
+            return None  # stop() already closed the model: never start a new child process during shutdown
         preset = self.settings.preset
         device = "cpu" if self._force_cpu else self.settings.device
         key = (DEFAULT_MODEL, device, preset["denoise"])
@@ -242,6 +244,8 @@ class RenderScheduler:
             ta, k, urgent = job
             try:
                 with self._sep_lock:
+                    if self._stopping:
+                        return
                     sep = self._separator()
                     if sep is None:
                         self._kick.wait(10.0)

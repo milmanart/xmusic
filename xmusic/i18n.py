@@ -306,5 +306,7 @@ EN: dict[str, str] = {
     # language
     "Язык": "Language", "По умолчанию — язык Windows": "Windows' language by default",
     "Язык сменится после перезапуска": "The language changes after a restart",
-    "Перезапустить сейчас": "Restart now", "Не удалось перезапустить: {e}": "Couldn't restart: {e}",
+    "Перезапустить сейчас": "Restart now",
+    "Несколько треков подряд не загрузились, воспроизведение остановлено. Проверьте интернет":
+        "Several tracks in a row failed to load, playback stopped. Check your connection", "Не удалось перезапустить: {e}": "Couldn't restart: {e}",
 }

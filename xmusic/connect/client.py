@@ -136,7 +136,10 @@ class ConnectClient:
             self._device_id = data.get("device_id")
             self._profile = dict(data.get("profile") or {})
             self._google_sub = data.get("google_sub")
-        self._secret.save(data)
+        try:
+            self._secret.save(data)
+        except OSError as e:  # a read-only or full profile must not kill the connect loop
+            log.warning("could not save Connect credentials: %s", e)
 
     def _clear_creds(self) -> None:
         with self._lock:
@@ -173,7 +176,10 @@ class ConnectClient:
             self._google_sub = str(sub) if sub else None
             self._creds["google_sub"] = self._google_sub
             creds_to_save = dict(self._creds)
-        self._secret.save(creds_to_save)
+        try:
+            self._secret.save(creds_to_save)
+        except OSError as e:
+            log.warning("could not save Connect credentials: %s", e)
 
     @property
     def device_id(self) -> str | None:
@@ -411,7 +417,6 @@ class ConnectClient:
                         self._connected = True
                         self._ready = False
                         self._last_error = None
-                    attempt = 0
 
                     # 1. Authenticate
                     reader_task = asyncio.create_task(self._reader_loop(ws))
@@ -438,6 +443,9 @@ class ConnectClient:
                         welcome = await self._rpc(hello, timeout=12.0)
                         self._host_takeover_pending = False
                         self._apply_welcome(welcome)
+                        # Only a session that got past auth and hello counts as a fresh start: a broker that accepts
+                        # the socket and then rejects/close it must back off, not reconnect twice a second.
+                        attempt = 0
                         await self._sync_clock()
                         if auth_fut is not None and not auth_fut.done():
                             auth_fut.set_result({"ok": True, "account_id": self._account_id, "device_id": self._device_id})
@@ -570,7 +578,10 @@ class ConnectClient:
             else:
                 creds_to_save = None
         if creds_to_save is not None:
-            self._secret.save(creds_to_save)
+            try:
+                self._secret.save(creds_to_save)
+            except OSError as e:  # welcome must still apply even if the profile cannot be written
+                log.warning("could not save Connect credentials: %s", e)
         if self._on_remote_state:
             self._on_remote_state(dict(self._state), dict(self._queue))
 
@@ -703,8 +714,9 @@ class ConnectClient:
 
     def pair_with_code(self, code: str) -> dict:
         clean = "".join(ch for ch in str(code or "") if ch.isdigit())
-        if len(clean) != 6:
-            raise ConnectError("bad_code", "Code must be 6 digits")
+        # 6 digits for older brokers, 8 now (item 23 of the review): accept both instead of refusing a valid code.
+        if not 6 <= len(clean) <= 8:
+            raise ConnectError("bad_code", "Code must be 6 to 8 digits")
         return self._authenticate({"t": "auth.pair", "code": clean})
 
     def login_google_token(self, id_token: str) -> dict:

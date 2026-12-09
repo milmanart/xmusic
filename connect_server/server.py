@@ -24,12 +24,19 @@ log = logging.getLogger("connect")
 
 PROTO = 1
 MAX_MSG = 256 * 1024
+PREAUTH_MSG = 16 * 1024  # nothing a connection says before sign-in is allowed to be bigger than this
+MAX_CONNS_PER_IP = 32
+MAX_CONNS_TOTAL = 2000
 AUTH_TIMEOUT_S = 15.0
 YIELD_TIMEOUT_S = 1.5
 CMD_TIMEOUT_S = 5.0
 PAIR_TTL_S = 300.0
+PAIR_MISSES = 5  # a code is deleted after this many wrong attempts on it
+PAIR_ATTEMPTS_PER_ACCOUNT = 20  # ... and an account may only consume that many pairing attempts per TTL window
 FLUSH_EVERY_S = 2.0
 RATE_MSGS, RATE_WINDOW_S = 100, 10.0
+FANOUT_MSGS, FANOUT_WINDOW_S = 300, 10.0  # per account, all its devices together
+FANOUT_LATE_S = 0.5  # a throttled account still gets the latest state, just not every intermediate one
 FRESH_TOKEN_S = 600  # account.delete wants a Google sign-in from the last 10 minutes
 
 ACTIONS = {"play", "pause", "seek", "next", "prev", "jump", "set_queue", "enqueue", "play_next", "remove",
@@ -219,7 +226,7 @@ class Conn:
 class Live:
     """An account with at least one connected device."""
 
-    __slots__ = ("acc", "conns", "xfers", "cmds", "xfer_lock")
+    __slots__ = ("acc", "conns", "xfers", "cmds", "xfer_lock", "fanout", "late", "late_queue")
 
     def __init__(self, acc: dict) -> None:
         self.acc = acc
@@ -227,6 +234,9 @@ class Live:
         self.xfers: dict[str, tuple[Conn, asyncio.Future]] = {}
         self.cmds: dict[tuple, asyncio.TimerHandle] = {}
         self.xfer_lock = asyncio.Lock()
+        self.fanout: list[float] = []
+        self.late: asyncio.TimerHandle | None = None
+        self.late_queue = False
 
 
 class Broker:
@@ -239,6 +249,9 @@ class Broker:
         self.rl = A.RateLimiter()
         self.live: dict[str, Live] = {}
         self.pair_codes: dict[str, tuple[str, float]] = {}
+        self.pair_misses: dict[str, int] = {}  # wrong attempts per submitted code, see _pair_miss
+        self.conns_per_ip: dict[str, int] = {}
+        self.conns_total = 0
         self.msgs = 0
         self.config_path = Path(data_dir) / "config.json"
 
@@ -327,8 +340,10 @@ class Broker:
         if c is not None:
             await self.send(c, {"t": "host.release", "host": self.host_info(live)})
 
-    def _prune_offline_devices(self, acc: dict, live_conns: dict, platform: str, name: str) -> None:
+    def _prune_offline_devices(self, acc: dict, live_conns: dict, platform: str, name: str) -> list[str]:
+        """Forget devices that are gone for good; returns the ids so their sockets can be dropped as well."""
         cutoff = now_ms() - 14 * 24 * 3600 * 1000
+        gone: list[str] = []
         for did, dev in list(acc.get("devices", {}).items()):
             if did in live_conns:
                 continue
@@ -336,6 +351,34 @@ class Broker:
             stale = (dev.get("last_seen") or 0) < cutoff
             if same or stale:
                 self.store.remove_device(acc, did)
+                gone.append(did)
+        return gone
+
+    async def _link_device(self, acc: dict, info: dict) -> tuple[str, str]:
+        """Add a device to the account, and drop the live socket of every device the account had to forget."""
+        live = self.live.get(acc["id"])
+        gone = self._prune_offline_devices(acc, live.conns if live else {}, info["platform"], info["name"])
+        did, token = self.store.add_device(acc, info, gone)  # the cap evicts the longest unseen device
+        if live is not None and gone:
+            await self._close_evicted(live, gone)
+        return did, token
+
+    async def _close_evicted(self, live: Live, gone: list[str]) -> None:
+        """A forgotten device must stop receiving the account at once, exactly like an explicit revoke."""
+        dropped = False
+        for did in gone:
+            if did in live.conns:
+                await self._drop_device(live, did, 4001, "device removed")
+                dropped = True
+        if not dropped:
+            return
+        if live.conns:
+            await self.push_devices(live)
+            await self.broadcast(live, {"t": "state", "state": live.acc["state"]})
+        else:
+            self._cancel_late(live)
+            del self.live[live.acc["id"]]
+            self.store.unload(live.acc["id"])
 
     async def push_devices(self, live: Live) -> None:
         await asyncio.gather(*(self.send(c, self.devices_msg(live, c.ip)) for c in list(live.conns.values())))
@@ -344,8 +387,27 @@ class Broker:
         self.store.mark(live.acc["id"])
 
     # -- connection lifecycle ---------------------------------------------------------------------------------------
+    def _admit(self, ip: str) -> bool:
+        """Count a socket before a single byte is read: an unauthenticated socket still holds queue memory."""
+        if self.conns_total >= MAX_CONNS_TOTAL or self.conns_per_ip.get(ip, 0) >= MAX_CONNS_PER_IP:
+            return False
+        self.conns_total += 1
+        self.conns_per_ip[ip] = self.conns_per_ip.get(ip, 0) + 1
+        return True
+
+    def _release(self, ip: str) -> None:
+        self.conns_total = max(0, self.conns_total - 1)
+        left = self.conns_per_ip.get(ip, 0) - 1
+        if left > 0:
+            self.conns_per_ip[ip] = left
+        else:
+            self.conns_per_ip.pop(ip, None)
+
     async def handler(self, ws: ServerConnection) -> None:
         conn = Conn(ws, self.client_ip(ws))
+        if not self._admit(conn.ip):
+            await ws.close(1013, "try again later")
+            return
         guard = asyncio.get_running_loop().call_later(AUTH_TIMEOUT_S, self._auth_deadline, conn)
         try:
             header = ws.request.headers.get("Authorization", "") if ws.request else ""
@@ -353,6 +415,10 @@ class Broker:
                 await self.on_auth_token(conn, None, header[7:].strip())
             async for raw in ws:
                 self.msgs += 1
+                if conn.did is None and len(raw) > PREAUTH_MSG:
+                    # before sign-in the only legal messages are tiny; a big one is just queue memory
+                    await ws.close(1009, "message too big")
+                    break
                 if not conn.rate_ok():
                     await ws.close(1008, "too many messages")
                     break
@@ -361,7 +427,7 @@ class Broker:
                     break
                 try:
                     msg = json.loads(raw)
-                except ValueError:
+                except (ValueError, RecursionError):  # very deep nesting raises RecursionError, not ValueError
                     await self.error(conn, None, "bad_json")
                     continue
                 if not isinstance(msg, dict) or not isinstance(msg.get("t"), str):
@@ -379,6 +445,7 @@ class Broker:
             pass
         finally:
             guard.cancel()
+            self._release(conn.ip)
             await self.on_disconnect(conn)
 
     def _auth_deadline(self, conn: Conn) -> None:
@@ -410,6 +477,7 @@ class Broker:
                     fut.cancel()
             for h in live.cmds.values():
                 h.cancel()
+            self._cancel_late(live)
             del self.live[conn.aid]
             self.store.unload(conn.aid)
 
@@ -503,29 +571,58 @@ class Broker:
         elif acc.get("profile") != profile:
             acc["profile"] = profile
             self.store.mark(acc["id"])
-        live = self.live.get(acc["id"])
-        self._prune_offline_devices(acc, live.conns if live else {}, info["platform"], info["name"])
-        did, token = self.store.add_device(acc, info)
+        did, token = await self._link_device(acc, info)
         await self._signed_in(conn, mid, acc["id"], did, token)
+
+    def _pair_miss(self, code: str) -> None:
+        """Charge a wrong guess to the code itself: after PAIR_MISSES the code is deleted, not just slowed down."""
+        if not code:
+            return
+        misses = self.pair_misses.get(code, 0) + 1
+        if misses < PAIR_MISSES:
+            if len(self.pair_misses) > 10_000:  # a guessing flood must not grow this map without a bound
+                self.pair_misses.clear()
+            self.pair_misses[code] = misses
+            return
+        self.pair_misses.pop(code, None)
+        if self.pair_codes.pop(code, None) is not None:
+            log.info("pair code deleted after %d wrong attempts", PAIR_MISSES)
+
+    def _pair_budget_ok(self, aid: str) -> bool:
+        """... and one account may only be paired this often, however many IPs try it."""
+        return self.rl.allow("pair_acc:" + aid, PAIR_ATTEMPTS_PER_ACCOUNT, PAIR_TTL_S)
+
+    def _burn_pair_codes(self, aid: str) -> None:
+        for code, (a, _) in list(self.pair_codes.items()):
+            if a == aid:
+                del self.pair_codes[code]
 
     async def on_pair(self, conn: Conn, mid, msg: dict) -> None:
         if self._limited(conn):
             await self.error(conn, mid, "rate_limited")
             return
-        code = msg.get("code")
+        raw = msg.get("code")
+        code = raw if isinstance(raw, str) and 0 < len(raw) <= 32 else ""
         info = device_info(msg.get("device"))
-        hit = self.pair_codes.get(code) if isinstance(code, str) else None
-        if not hit or hit[1] < time.monotonic():
+        hit = self.pair_codes.get(code) if code else None
+        if hit is not None and hit[1] < time.monotonic():
+            self.pair_codes.pop(code, None)  # expired, forget it now instead of at the next housekeeping tick
+            hit = None
+        if hit is None:
+            self._pair_miss(code)
+            await self.error(conn, mid, "bad_code")
+            return
+        if not self._pair_budget_ok(hit[0]):  # the account that owns the code is being hammered: its codes die
+            self._burn_pair_codes(hit[0])
             await self.error(conn, mid, "bad_code")
             return
         del self.pair_codes[code]  # single use
         acc = self.store.load(hit[0])
         if acc is None:
+            self._pair_miss(code)
             await self.error(conn, mid, "bad_code")
             return
-        live = self.live.get(acc["id"])
-        self._prune_offline_devices(acc, live.conns if live else {}, info["platform"], info["name"])
-        did, token = self.store.add_device(acc, info)
+        did, token = await self._link_device(acc, info)
         await self._signed_in(conn, mid, acc["id"], did, token)
 
     async def on_auth_token(self, conn: Conn, mid, token) -> None:
@@ -621,6 +718,7 @@ class Broker:
             await self.push_devices(live)
             await self.broadcast(live, {"t": "state", "state": live.acc["state"]})
         else:
+            self._cancel_late(live)
             del self.live[live.acc["id"]]
             self.store.unload(live.acc["id"])
 
@@ -638,6 +736,7 @@ class Broker:
         await self.send(conn, {"t": "ok", "re": mid})
         aid = live.acc["id"]
         conns = list(live.conns.values())
+        self._cancel_late(live)
         del self.live[aid]
         self.store.delete_account(live.acc)
         for code, (a, _) in list(self.pair_codes.items()):
@@ -686,10 +785,42 @@ class Broker:
             acc["track_started_ts"] = now_ms()
         self.touch(live)
 
+    def _fanout_ok(self, live: Live) -> bool:
+        """All devices of one account share one broadcast budget: past it the senders are coalesced, not served."""
+        now = time.monotonic()
+        live.fanout = [t for t in live.fanout if now - t < FANOUT_WINDOW_S]
+        if len(live.fanout) >= FANOUT_MSGS:
+            return False
+        live.fanout.append(now)
+        return True
+
     async def _publish(self, live: Live, queue_changed: bool) -> None:
+        if not self._fanout_ok(live):
+            # Keep only the latest: the sender already has its ack, receivers just need the current snapshot.
+            live.late_queue = live.late_queue or queue_changed
+            if live.late is None:
+                live.late = asyncio.get_running_loop().call_later(
+                    FANOUT_LATE_S, lambda: asyncio.ensure_future(self._late_publish(live)))
+            return
         if queue_changed:
             await self.broadcast(live, {"t": "queue", "queue": live.acc["queue"]})
         await self.broadcast(live, {"t": "state", "state": live.acc["state"]})
+
+    async def _late_publish(self, live: Live) -> None:
+        """One trailing broadcast for an account that went over its budget."""
+        live.late = None
+        queue_changed, live.late_queue = live.late_queue, False
+        if self.live.get(live.acc["id"]) is not live:
+            return
+        if queue_changed:
+            await self.broadcast(live, {"t": "queue", "queue": live.acc["queue"]})
+        await self.broadcast(live, {"t": "state", "state": live.acc["state"]})
+
+    @staticmethod
+    def _cancel_late(live: Live) -> None:
+        if live.late is not None:
+            live.late.cancel()
+            live.late = None
 
     def _release_offline_player(self, live: Live) -> bool:
         state = live.acc["state"]

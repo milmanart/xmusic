@@ -267,7 +267,8 @@ namespace XMusicSetup
                         throw new Exception(T("Установщик повреждён (контрольная сумма не совпала) — скачайте его заново.",
                                               "The installer is damaged (checksum mismatch) — download it again."));
                 }
-                // 2. unpack (an existing install is updated in place; settings and sign-in live elsewhere)
+                // 2. unpack into a fresh .xmusic-new; the working install is replaced only once every file is written
+                //    (settings and sign-in live elsewhere). A full disk or a crash leaves the old version runnable.
                 job.Next();
                 Program.Log("install: unpack to " + root);
                 if (!CanWrite(root))
@@ -277,24 +278,19 @@ namespace XMusicSetup
                                                "No write access to “" + root + "” — choose another folder."));
                 }
                 KillRunning(root);
-                foreach (var name in new[] { "versions", "runtime" })
-                    if (Directory.Exists(Path.Combine(root, name))) Directory.Delete(Path.Combine(root, name), true);
-                using (var zs = _payload.OpenZip())
-                using (var zip = new ZipArchive(zs, ZipArchiveMode.Read))
+                var fresh = Path.Combine(root, ".xmusic-new");
+                try
                 {
-                    long total = Math.Max(1, zip.Entries.Sum(e => e.Length)), acc = 0;
-                    var rootFull = Path.GetFullPath(root).TrimEnd('\\') + "\\";
-                    foreach (var e in zip.Entries)
-                    {
-                        var dest = Path.GetFullPath(Path.Combine(root, e.FullName));
-                        if (!dest.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)) throw new Exception("bad path in package");
-                        if (e.FullName.EndsWith("/")) { Directory.CreateDirectory(dest); continue; }
-                        Directory.CreateDirectory(Path.GetDirectoryName(dest));
-                        e.ExtractToFile(dest, true);
-                        acc += e.Length;
-                        job.Pct = acc * 100.0 / total;
-                    }
+                    TryDelete(fresh);  // a leftover from a crashed run must not be mixed with this payload
+                    Unpack(fresh, job);
+                    SwapIn(fresh, root);
                 }
+                catch
+                {
+                    TryDelete(fresh);  // versions/ and runtime/ of the old install were never removed
+                    throw;
+                }
+                TryDelete(fresh);
                 // 3. deno (PyAV bundles FFmpeg in-process)
                 job.Next();
                 Program.Log("install: tools");
@@ -313,6 +309,99 @@ namespace XMusicSetup
                 job.Error = ex.Message;
                 job.Phase = "error";
             }
+        }
+
+        /// <summary>Unpack the payload into ``dir``: nothing in the working install is touched while this runs.</summary>
+        private void Unpack(string dir, Job job)
+        {
+            Directory.CreateDirectory(dir);
+            using (var zs = _payload.OpenZip())
+            using (var zip = new ZipArchive(zs, ZipArchiveMode.Read))
+            {
+                long total = Math.Max(1, zip.Entries.Sum(e => e.Length)), acc = 0;
+                var dirFull = Path.GetFullPath(dir).TrimEnd('\\') + "\\";
+                foreach (var e in zip.Entries)
+                {
+                    var dest = Path.GetFullPath(Path.Combine(dir, e.FullName));
+                    if (!dest.StartsWith(dirFull, StringComparison.OrdinalIgnoreCase)) throw new Exception("bad path in package");
+                    if (e.FullName.EndsWith("/")) { Directory.CreateDirectory(dest); continue; }
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                    e.ExtractToFile(dest, true);
+                    acc += e.Length;
+                    job.Pct = acc * 100.0 / total;
+                }
+            }
+        }
+
+        /// <summary>Move the unpacked tree in: the old versions/ and runtime/ are renamed to .old first, the new ones
+        /// take their place, and only then are the old folders deleted. Any failure here renames them back, so an
+        /// existing install always keeps a runnable version.</summary>
+        private static void SwapIn(string fresh, string root)
+        {
+            try
+            {
+                foreach (var name in new[] { "versions", "runtime" })
+                {
+                    var from = Path.Combine(fresh, name);
+                    if (!Directory.Exists(from)) continue;
+                    var to = Path.Combine(root, name);
+                    TryDelete(to + ".old");
+                    if (Directory.Exists(to)) Directory.Move(to, to + ".old");
+                    Directory.Move(from, to);
+                }
+                CopyRest(fresh, root);
+            }
+            catch
+            {
+                foreach (var name in new[] { "versions", "runtime" })
+                {
+                    var to = Path.Combine(root, name);
+                    var old = to + ".old";
+                    try
+                    {
+                        if (!Directory.Exists(old)) continue;
+                        if (Directory.Exists(to)) Directory.Delete(to, true);
+                        Directory.Move(old, to);
+                        Program.Log("install: restored " + name);
+                    }
+                    catch (Exception ex) { Program.Log("could not restore " + name + ": " + ex.Message); }
+                }
+                throw;
+            }
+            foreach (var name in new[] { "versions", "runtime" }) TryDelete(Path.Combine(root, name + ".old"));
+        }
+
+        /// <summary>Everything the payload brings besides versions/ and runtime/ (current.json, launcher.pyw,
+        /// xmusic.ico, models/): copied over the old files one by one, so there is no moment without them.</summary>
+        private static void CopyRest(string fresh, string root)
+        {
+            foreach (var entry in Directory.GetFileSystemEntries(fresh))
+            {
+                var name = Path.GetFileName(entry);
+                if (string.Equals(name, "versions", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "runtime", StringComparison.OrdinalIgnoreCase)) continue;
+                var target = Path.Combine(root, name);
+                if (Directory.Exists(entry))
+                {
+                    foreach (var file in Directory.GetFiles(entry, "*", SearchOption.AllDirectories))
+                    {
+                        var dst = Path.Combine(target, file.Substring(entry.Length).TrimStart('\\'));
+                        Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                        File.Copy(file, dst, true);
+                    }
+                }
+                else File.Copy(entry, target, true);
+            }
+        }
+
+        /// <summary>Best effort: a folder that is still there is harmless and the next install replaces it.</summary>
+        private static void TryDelete(string path)
+        {
+            try
+            {
+                if (Directory.Exists(path)) Directory.Delete(path, true);
+            }
+            catch (Exception ex) { Program.Log("could not remove " + path + ": " + ex.Message); }
         }
 
         private static string WinGetLinks => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WinGet", "Links");

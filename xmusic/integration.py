@@ -27,6 +27,8 @@ del "%APPDATA%\Microsoft\Windows\Start Menu\Programs\xMusic.lnk" >nul 2>&1
 for /f "usebackq delims=" %%d in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"`) do del "%%d\xMusic.lnk" >nul 2>&1
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\xMusic" /f >nul 2>&1
 del "%APPDATA%\xMusic\session.bin" "%APPDATA%\xMusic\oauth-token.bin" "%APPDATA%\xMusic\oauth-client.bin" "%APPDATA%\xMusic\resume.json" >nul 2>&1
+del "%APPDATA%\xMusic\connect.bin" >nul 2>&1
+rmdir /s /q "%LOCALAPPDATA%\xMusic\webview" >nul 2>&1
 cd /d "%TEMP%"
 (goto) 2>nul & rmdir /s /q "%~dp0"
 """

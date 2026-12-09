@@ -39,7 +39,7 @@ def test_path_b_falls_back_from_visionos_to_ios_producer():
             "streamingData": {
                 "adaptiveFormats": [
                     {"itag": 140, "mimeType": 'audio/mp4; codecs="mp4a.40.2"', "bitrate": 129000,
-                     "audioSampleRate": "44100", "contentLength": "2900000", "url": "https://cdn/audio140"},
+                     "audioSampleRate": "44100", "contentLength": "2900000", "url": "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140"},
                 ],
             },
         }, None
@@ -48,7 +48,7 @@ def test_path_b_falls_back_from_visionos_to_ios_producer():
     info = res.extract("vid1")
     assert info["client"] == "ios_producer"
     assert info["formats"][0]["format_id"] == "140"
-    assert info["formats"][0]["url"] == "https://cdn/audio140"
+    assert info["formats"][0]["url"] == "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140"
     assert any(c == "VISIONOS" for _, c in calls) and any(c == "IOS_PRODUCER" for _, c in calls)
 
 
@@ -68,7 +68,7 @@ def test_path_b_skips_demoted_client():
             "streamingData": {
                 "adaptiveFormats": [
                     {"itag": 140, "mimeType": 'audio/mp4; codecs="mp4a.40.2"', "bitrate": 128000,
-                     "url": "https://cdn/140"},
+                     "url": "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140"},
                 ],
             },
         }, None
@@ -101,7 +101,7 @@ def test_ad_wait_sets_available_at():
             "streamingData": {
                 "adaptiveFormats": [
                     {"itag": 251, "mimeType": 'audio/webm; codecs="opus"', "bitrate": 145000,
-                     "audioSampleRate": "48000", "contentLength": "123456", "url": "https://cdn/251"},
+                     "audioSampleRate": "48000", "contentLength": "123456", "url": "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251"},
                 ],
             },
         }, None
@@ -145,7 +145,7 @@ def test_path_a_uses_cookies_and_solves_cipher_and_n():
                         "bitrate": 263000,
                         "audioSampleRate": "48000",
                         "contentLength": "6500000",
-                        "signatureCipher": "sp=sig&s=RAW_SIG&url=https%3A%2F%2Fcdn%2Fvideoplayback%3Fn%3DRAW_N%26itag%3D774",
+                        "signatureCipher": "sp=sig&s=RAW_SIG&url=https%3A%2F%2Frr1---sn-abc.googlevideo.com%2Fvideoplayback%3Fn%3DRAW_N%26itag%3D774",
                     },
                 ],
             },
@@ -217,7 +217,7 @@ def test_maximum_checks_later_profiles_even_after_cooldown(monkeypatch):
         seen.append(name)
         itag = 774 if name == "tv" else 251
         data = {"streamingData": {"adaptiveFormats": [
-            {"itag": itag, "mimeType": 'audio/webm; codecs="opus"', "url": "https://cdn/audio"},
+            {"itag": itag, "mimeType": 'audio/webm; codecs="opus"', "url": "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251"},
         ]}}
         return data, "test", None
 

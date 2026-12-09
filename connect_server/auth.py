@@ -20,6 +20,8 @@ def new_id(prefix: str) -> str:
 
 
 def new_pair_code() -> str:
+    """Six digits: the phone's pairing field takes exactly six. Guessing is stopped by the broker instead: a code
+    is burned after a few wrong attempts and attempts are also limited per account (review item 23)."""
     return f"{secrets.randbelow(10 ** 6):06d}"
 
 

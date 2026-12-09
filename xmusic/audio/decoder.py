@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .bytestore import ByteStore, ByteStoreFile, RangeFetcher, first_gap_in
+from .bytestore import ByteStore, ByteStoreFile, RangeFetcher, StallError, first_gap_in
 from .track_audio import SR, TrackAudio
 from ..i18n import _
 
@@ -135,6 +135,13 @@ class StreamDecoder:
             try:
                 self._run_pyav()
                 return
+            except StallError as e:
+                # The download went quiet (lid closed, captive portal): fail the track instead of "finishing" it with
+                # silence where the audio stops, and do not re-download everything through the ffmpeg fallback.
+                log.warning("decode %s stalled: %s", self.ta.track.video_id, e)
+                if not self._stop.is_set() and not self.ta.error:
+                    self.ta.fail(_("сеть: {e}", e=e))
+                return
             except Exception as e:  # noqa: BLE001 - fall back to ffmpeg subprocess on live stream failures
                 if self._stop.is_set() or self.ta.error or self.ta.decoded > 0 or not self.ffmpeg or self._store is None:
                     if not self._stop.is_set() and not self.ta.error:
@@ -218,6 +225,10 @@ class StreamDecoder:
                 try:
                     pkt = next(demux)
                 except StopIteration:
+                    if not store.complete and not store.ended:
+                        # PyAV saw the end of the demuxer only because a read returned nothing: the track is not over.
+                        raise StallError(
+                            f"demux ended at {store.bytes_loaded} of {store.content_length} bytes") from None
                     # Flush remaining resampled frames
                     for out_fr in resampler.resample(None):
                         arr = out_fr.to_ndarray().reshape(-1, 2)

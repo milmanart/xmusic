@@ -70,6 +70,14 @@ def run_end_at(ranges: list[list[int]], pos: int) -> int:
 
 
 # -- ByteStore --------------------------------------------------------------------------------------------------------
+class StallError(TimeoutError):
+    """The store delivered nothing for longer than the deadline while still being incomplete: the network stalled.
+
+    This is *not* the end of the file: a decoder that treats it as EOF silently cuts the track and plays the rest as
+    silence (a 20 s stall when the lid is closed, a captive portal), so it is raised instead of returning ``b""``.
+    """
+
+
 class ByteStore:
     """Thread-safe sparse RAM byte map backed by fixed pages."""
 
@@ -197,8 +205,13 @@ class ByteStore:
         with self._cond:
             return self._read_contiguous_locked(max(0, offset), size)
 
-    def wait_read(self, offset: int, size: int, timeout: float = 20.0) -> bytes:
-        """Read from ``offset``, requesting priority download if absent and blocking until bytes arrive or EOF."""
+    def wait_read(self, offset: int, size: int, timeout: float = 20.0, raise_on_stall: bool = False) -> bytes:
+        """Read from ``offset``, requesting priority download if absent and blocking until bytes arrive or EOF.
+
+        ``b""`` means end of file (complete, closed or failed). With ``raise_on_stall`` a deadline that passes while
+        the store is still incomplete raises :class:`StallError` instead, so a seekable decoder fails the track rather
+        than taking a network pause for the end of the file.
+        """
         if offset < 0:
             offset = 0
         deadline = time.monotonic() + timeout
@@ -217,6 +230,9 @@ class ByteStore:
                 self._cond.notify_all()
                 left = deadline - time.monotonic()
                 if left <= 0:
+                    if raise_on_stall:
+                        raise StallError(f"no data at byte {offset} for {timeout:g} s "
+                                         f"({self.bytes_loaded} of {self.content_length} bytes)")
                     return b""
                 self._cond.wait(min(left, 0.25))
 
@@ -234,9 +250,10 @@ class ByteStore:
 class ByteStoreFile:
     """Seekable read-only binary stream over ``ByteStore`` for ``av.open(..., mode='r')``."""
 
-    def __init__(self, store: ByteStore) -> None:
+    def __init__(self, store: ByteStore, stall_timeout: float = 20.0) -> None:
         self._store = store
         self._pos = 0
+        self._stall_timeout = stall_timeout
 
     def readable(self) -> bool:
         return True
@@ -254,7 +271,21 @@ class ByteStoreFile:
         want = 65536 if size is None or size < 0 else int(size)
         if want == 0:
             return b""
-        data = self._store.wait_read(self._pos, want)
+        # A stalled download is neither the end of the track (that cut it and played the rest as silence) nor an error
+        # (that skipped to the next track, and offline the whole queue went by): keep waiting, the player shows
+        # buffering and goes on from here when the network is back. Stopping the decoder closes the store, which
+        # ends the wait at once; a fetcher that gives up sets store.error, which ends it as well.
+        stalled_since = None
+        while True:
+            try:
+                data = self._store.wait_read(self._pos, want, timeout=self._stall_timeout, raise_on_stall=True)
+                break
+            except StallError:
+                if stalled_since is None:
+                    stalled_since = time.monotonic()
+                    log.warning("download stalled at byte %d; waiting for the network", self._pos)
+        if stalled_since is not None:
+            log.info("download resumed after %.0f s", time.monotonic() - stalled_since)
         self._pos += len(data)
         return data
 

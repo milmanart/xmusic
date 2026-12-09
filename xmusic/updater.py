@@ -3,9 +3,10 @@
 Installed layout (``INSTALL_ROOT``, e.g. ``C:\\Users\\<you>\\AppData\\Local\\Programs\\xMusic`` or ``D:\\xMusic``)::
 
     launcher.pyw            stable entry point: picks the version from current.json, rolls back a failed one
-    current.json            {"version", "previous", "pending", "tries"}
+    current.json            {"version", "previous", "pending", "tries", "started_at"}
     runtime\\                portable Python with dependencies (or legacy ``venv\\``)
     versions\\<v>\\xmusic\\    the app itself, one folder per version
+    versions\\<v>\\deps\\     packages pinned by this version's requirements.lock (put first on sys.path)
     models\\                 the vocal-removal model (shared by all versions)
 
 Feed (``update_config.json`` → ``feed``): ``latest.json`` + ``latest.json.sig`` (Ed25519 over the exact bytes) and
@@ -19,9 +20,11 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -109,6 +112,124 @@ def _read(src: str, name: str, timeout: float = 15, expected_size: int | None = 
                     on_progress(pct)
             return buf.getvalue()
     return (Path(src) / name).read_bytes()
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    """Write JSON so a power cut leaves either the old file or the whole new one, never half of it."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _replace_file_atomic(src: Path, target: Path) -> None:
+    """Refresh a stable file (the launcher) through a temp copy, so a crash cannot leave it truncated."""
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_current(root: Path) -> dict:
+    """current.json is a hint for the next launch: a corrupt one must not block an update."""
+    try:
+        cur = json.loads((root / "current.json").read_text(encoding="utf-8"))
+        return cur if isinstance(cur, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def verify_and_extract(data: bytes, man: dict, dest: Path) -> None:
+    """Check size/SHA-256 and unpack into ``dest``, refusing any member that would land outside it.
+
+    Shared with ``tools/install_app.py`` so a one-off install gets exactly the same checks as in-app updates.
+    """
+    if len(data) != int(man["size"]) or hashlib.sha256(data).hexdigest() != man["sha256"]:
+        raise RuntimeError(_("архив обновления повреждён (размер или SHA-256 не совпали)"))
+    dest = dest.resolve()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for n in z.namelist():
+            # is_relative_to also rejects a sibling that merely shares our name prefix (".1.0.tmpX").
+            if not (dest / n).resolve().is_relative_to(dest):
+                raise RuntimeError(_("недопустимый путь в архиве"))
+        z.extractall(dest)
+
+
+_PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*==\s*([^\s;#]+)")
+_VERSION_SEP_RE = re.compile(r"[-_.]+")
+
+
+def _dist_key(name: str) -> str:
+    """PEP 503 normalisation, so ``onnxruntime-directml`` matches ``onnxruntime_directml``."""
+    return _VERSION_SEP_RE.sub("-", name).lower()
+
+
+def _lock_lines(text: str) -> list[str]:
+    """One logical line per requirement: pip-compile continues a long hash list with a trailing backslash."""
+    out: list[str] = []
+    buf = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.endswith("\\"):
+            buf += line[:-1].rstrip() + " "
+            continue
+        buf += line
+        if buf:
+            out.append(buf.strip())
+        buf = ""
+    if buf:
+        out.append(buf.strip())
+    return out
+
+
+def _base_site_packages(root: Path) -> Path:
+    """Where the shared interpreter keeps its packages: portable runtime first, legacy venv second."""
+    runtime = root / "runtime" / "Lib" / "site-packages"
+    if runtime.is_dir():
+        return runtime
+    return root / "venv" / "Lib" / "site-packages"
+
+
+def _installed_versions(site_packages: Path) -> dict[str, str]:
+    """Versions present in the *base* runtime (never the running interpreter's own sys.path)."""
+    from importlib import metadata
+
+    found: dict[str, str] = {}
+    try:
+        for dist in metadata.distributions(path=[str(site_packages)]):
+            name = dist.metadata["Name"] if dist.metadata else None
+            if name:
+                found[_dist_key(name)] = str(dist.version)
+    except Exception:  # noqa: BLE001 - without readable metadata every pin must be treated as changed
+        log.debug("could not read installed versions from %s", site_packages, exc_info=True)
+    return found
+
+
+def _changed_pins(lock_text: str, installed: dict[str, str]) -> list[str]:
+    """Keep only pins whose version differs, or that the base runtime does not have at all."""
+    changed: list[str] = []
+    for line in _lock_lines(lock_text):
+        if not line or line.startswith(("#", "-")):
+            continue
+        match = _PIN_RE.match(line)
+        if not match:
+            # Not a plain name==version pin: keep it rather than silently leaving it out of the install.
+            changed.append(line)
+        elif installed.get(_dist_key(match.group(1))) != match.group(2):
+            changed.append(line)
+    return changed
 
 
 def verify_manifest(raw: bytes, sig_hex: str, public_key_hex: str) -> dict:
@@ -246,37 +367,30 @@ class Updater:
             self._changed()
             versions = root / "versions"
             tmp = versions / f".{ver}.tmp"
-            shutil.rmtree(tmp, ignore_errors=True)
-            tmp.mkdir(parents=True)
-
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                for n in z.namelist():
-                    p = (tmp / n).resolve()
-                    if not str(p).startswith(str(tmp.resolve())):
-                        raise RuntimeError(_("недопустимый путь в архиве"))
-                z.extractall(tmp)
-            if not (tmp / "xmusic" / "__init__.py").is_file():
-                raise RuntimeError(_("в архиве нет приложения"))
-            new_req = (tmp / "requirements.txt").read_text(encoding="utf-8") if (tmp / "requirements.txt").is_file() else ""
-            cur_req_path = PKG_DIR.parent / "requirements.txt"
-            cur_req = cur_req_path.read_text(encoding="utf-8") if cur_req_path.is_file() else ""
-            if new_req and new_req != cur_req:
-                self.progress = _("Ставлю зависимости…")
-                self._changed()
-                py = _python_exe(root)
-                r = subprocess.run([str(py), "-m", "pip", "install", "-q", "-r", str(tmp / "requirements.txt")],
-                                   capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=1800)
-                if r.returncode != 0:
-                    raise RuntimeError("pip: " + (r.stderr.strip().splitlines() or [_("ошибка")])[-1][:200])
+            try:
+                shutil.rmtree(tmp, ignore_errors=True)
+                tmp.mkdir(parents=True)
+                verify_and_extract(data, man, tmp)
+                if not (tmp / "xmusic" / "__init__.py").is_file():
+                    raise RuntimeError(_("в архиве нет приложения"))
+                self._install_dependencies(root, tmp)
+            except Exception:
+                # A half-unpacked tree must never linger: it could be mistaken for an installed version.
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
             final = versions / ver
             shutil.rmtree(final, ignore_errors=True)
             tmp.rename(final)
             version_icon = final / "xmusic" / "ui" / "xmusic.ico"
             if version_icon.is_file():
                 _replace_installed_icon(root, version_icon)
-            cur = json.loads((root / "current.json").read_text(encoding="utf-8"))
-            (root / "current.json").write_text(json.dumps(
-                {"version": ver, "previous": cur.get("version"), "pending": True, "tries": 0}), encoding="utf-8")
+            version_launcher = final / "launcher.pyw"
+            if version_launcher.is_file():
+                # The fixed launcher must reach installs that only updated the app package.
+                _replace_file_atomic(version_launcher, root / "launcher.pyw")
+            cur = _read_current(root)
+            _write_json_atomic(root / "current.json", {"version": ver, "previous": cur.get("version") or __version__,
+                                                       "pending": True, "tries": 0})
             log.info("update %s installed, restarting", ver)
             self.state, self.progress = "restarting", _("Перезапускаю…")
             self._changed()
@@ -290,6 +404,61 @@ class Updater:
             self.state, self.error, self.progress = "available", _("Обновление не установилось: {e}", e=e), ""
             self._changed()
 
+    def _install_dependencies(self, root: Path, tmp: Path) -> None:
+        """Prepare the new version's packages while it is still only a ``.tmp`` folder.
+
+        With a pinned ``requirements.lock`` the base runtime is left untouched: only pins that differ from it are
+        installed into this version's own ``deps`` folder. So a rollback keeps running with the old packages, and
+        native wheels (numpy, av, onnxruntime) are never overwritten under the running process. A legacy feed
+        without the lock keeps the old behaviour: compare requirements.txt and install into the shared runtime.
+        """
+        lock = tmp / "requirements.lock"
+        if lock.is_file():
+            installed = _installed_versions(_base_site_packages(root))
+            # Start from the running version's own packages (a local copy) so an update downloads only pins that
+            # really changed, not again everything an older runtime lacks.
+            running_deps = PKG_DIR.parent / "deps"
+            if running_deps.is_dir():
+                shutil.copytree(running_deps, tmp / "deps", dirs_exist_ok=True)
+                installed.update(_installed_versions(tmp / "deps"))
+            changed = _changed_pins(lock.read_text(encoding="utf-8"), installed)
+            if not changed:
+                return
+            self.progress = _("Ставлю зависимости…")
+            self._changed()
+            fd, req_name = tempfile.mkstemp(suffix=".lock", prefix="xmusic-deps-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write("\n".join(changed) + "\n")
+                # --upgrade: with --target pip otherwise refuses to replace a package already copied in above.
+                cmd = [str(_python_exe(root)), "-m", "pip", "install", "--no-deps", "--require-hashes",
+                       "--only-binary=:all:", "--upgrade", "--target", str(tmp / "deps"), "-r", req_name]
+                r = subprocess.run(cmd, capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=1800)
+                if r.returncode != 0:
+                    # A pin that exists only as an sdist (proxy_tools) can never satisfy --only-binary; the hash
+                    # still protects it, so retry without that flag instead of failing the whole update.
+                    r = subprocess.run([c for c in cmd if c != "--only-binary=:all:"], capture_output=True,
+                                       text=True, creationflags=_NO_WINDOW, timeout=1800)
+            finally:
+                try:
+                    os.unlink(req_name)
+                except OSError:
+                    pass
+            if r.returncode != 0:
+                raise RuntimeError("pip: " + (r.stderr.strip().splitlines() or [_("ошибка")])[-1][:200])
+            return
+        new_req = (tmp / "requirements.txt").read_text(encoding="utf-8") if (tmp / "requirements.txt").is_file() else ""
+        cur_req_path = PKG_DIR.parent / "requirements.txt"
+        cur_req = cur_req_path.read_text(encoding="utf-8") if cur_req_path.is_file() else ""
+        if new_req and new_req != cur_req:
+            self.progress = _("Ставлю зависимости…")
+            self._changed()
+            py = _python_exe(root)
+            r = subprocess.run([str(py), "-m", "pip", "install", "-q", "-r", str(tmp / "requirements.txt")],
+                               capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=1800)
+            if r.returncode != 0:
+                raise RuntimeError("pip: " + (r.stderr.strip().splitlines() or [_("ошибка")])[-1][:200])
+
 
 def confirm_started() -> None:
     """Called once the new version's window is up: it is good, keep it (and drop versions older than previous)."""
@@ -301,12 +470,31 @@ def confirm_started() -> None:
         cur = json.loads(path.read_text(encoding="utf-8"))
         if cur.get("pending") and cur.get("version") == __version__:
             cur["pending"], cur["tries"] = False, 0
-            path.write_text(json.dumps(cur), encoding="utf-8")
+            _write_json_atomic(path, cur)
             log.info("version %s confirmed", __version__)
-        keep = {cur.get("version"), cur.get("previous")}
-        for d in (root / "versions").iterdir():
-            if d.is_dir() and d.name not in keep and not d.name.startswith("."):
+        # A rollback may leave current.json pointing at the previous version while this one already runs; deleting
+        # the folder of the process we are in would break it, so the running version always stays.
+        keep = {cur.get("version"), cur.get("previous"), __version__}
+        versions = root / "versions"
+        for d in versions.iterdir():
+            if not d.is_dir():
+                continue
+            if d.name.startswith("."):
+                # Leftovers of an interrupted install are never a version; drop them now that we are stable.
+                if d.name.endswith(".tmp"):
+                    shutil.rmtree(d, ignore_errors=True)
+                continue
+            if d.name not in keep:
                 shutil.rmtree(d, ignore_errors=True)
+        running_launcher = versions / __version__ / "launcher.pyw"
+        target_launcher = root / "launcher.pyw"
+        if running_launcher.is_file():
+            try:
+                same = target_launcher.is_file() and target_launcher.read_bytes() == running_launcher.read_bytes()
+            except OSError:
+                same = False
+            if not same:
+                _replace_file_atomic(running_launcher, target_launcher)
     except (OSError, ValueError) as e:
         log.warning("confirm version: %s", e)
 

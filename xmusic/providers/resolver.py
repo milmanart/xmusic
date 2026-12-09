@@ -13,6 +13,7 @@ import http.cookiejar
 import itertools
 import json
 import logging
+import queue
 import re
 import subprocess
 import threading
@@ -32,6 +33,9 @@ _PLAYER_TTL_S = 6 * 3600.0
 _VISITOR_TTL_S = 6 * 3600.0
 _DEMOTE_THRESHOLD = 3
 _DEMOTE_COOLDOWN_S = 30 * 60.0
+# A wedged solver (new YouTube JS, a full stderr pipe) must not block every track: wait this long, then fall back to
+# yt-dlp. Read in ``_rpc`` at call time so tests can shorten it.
+SOLVER_TIMEOUT_S = 20.0
 
 _FALLBACK_CLIENTS = {
     "web_music": {
@@ -174,6 +178,9 @@ class WarmJsSolver:
         self._proc: subprocess.Popen | None = None
         self._ids = itertools.count(1)
         self._cached_keys: set[str] = set()
+        # One queue per child process: a reader thread pumps stdout into it, so ``_rpc`` can wait with a deadline
+        # (select() does not work on Windows pipes, and reading stdout directly can block forever).
+        self._out_q: queue.Queue[str | None] = queue.Queue()
 
     def _script_paths(self) -> tuple[str, Path, Path]:
         deno = self._deno_override or find_deno()
@@ -201,17 +208,34 @@ class WarmJsSolver:
             f"--allow-read={allow_read}", str(_EJS_WORKER), str(lib_path), str(core_path),
         ]
         self._cached_keys.clear()
+        out_q: queue.Queue[str | None] = queue.Queue()
+        self._out_q = out_q
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            # Nobody reads stderr: a pipe nobody drains fills up and blocks the child for good.
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             creationflags=_NO_WINDOW,
             bufsize=1,
         )
-        return self._proc
+        proc = self._proc
+
+        def pump() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    out_q.put(line)
+            except Exception:  # noqa: BLE001 - a broken pipe means the child is gone
+                pass
+            finally:
+                # EOF marker: a response that never comes fails fast instead of waiting out the timeout.
+                out_q.put(None)
+
+        threading.Thread(target=pump, name="deno-solver-stdout", daemon=True).start()
+        return proc
 
     def close(self) -> None:
         with self._lock:
@@ -225,30 +249,52 @@ class WarmJsSolver:
                 except Exception:  # noqa: BLE001
                     proc.kill()
 
+    def _read_line(self, deadline: float) -> str:
+        """The next line the child prints, waiting no longer than ``deadline`` (``time.monotonic()``)."""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"deno solver did not answer within {SOLVER_TIMEOUT_S:.0f} s")
+            try:
+                line = self._out_q.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                continue
+            if line is None:
+                raise RuntimeError("deno solver closed stdout")
+            return line
+
+    def _drop_proc(self) -> None:
+        bad, self._proc = self._proc, None
+        if bad is not None and bad.poll() is None:
+            try:
+                bad.kill()
+            except OSError:
+                pass
+
     def _rpc(self, payload: dict) -> dict:
         for attempt in range(2):
-            proc = self._ensure_proc()
+            self._ensure_proc()
+            deadline = time.monotonic() + SOLVER_TIMEOUT_S
             try:
-                assert proc.stdin and proc.stdout
+                proc = self._proc
+                assert proc is not None and proc.stdin
                 proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
                 proc.stdin.flush()
-                line = proc.stdout.readline()
-                if not line:
-                    err = proc.stderr.read().strip() if proc.stderr else ""
-                    raise RuntimeError(f"deno solver closed stdin/stdout: {err or proc.poll()}")
+                line = self._read_line(deadline)
                 out = json.loads(line)
                 if out.get("type") == "error" and "player_required" in str(out.get("error")) and attempt == 0:
                     self._cached_keys.discard(payload.get("player_key", ""))
                     raise KeyError("player evicted")
                 return out
+            except TimeoutError:
+                # A silent solver will not answer: kill it and let the caller fall back to yt-dlp right away (a
+                # second attempt would only buy another whole timeout).
+                self._cached_keys.discard(payload.get("player_key", ""))
+                self._drop_proc()
+                raise
             except Exception:  # noqa: BLE001
                 self._cached_keys.discard(payload.get("player_key", ""))
-                bad, self._proc = self._proc, None
-                if bad is not None and bad.poll() is None:
-                    try:
-                        bad.kill()
-                    except OSError:
-                        pass
+                self._drop_proc()
                 if attempt == 1:
                     raise
         raise RuntimeError("solver failed")
@@ -545,11 +591,12 @@ class StreamResolver:
                 updates["n"] = n_map[n_val]
             if updates:
                 url = _replace_qs(url, updates)
-            if video:
-                host = urllib.parse.urlsplit(url)
-                if host.scheme == "https" and (host.hostname or "").endswith(".googlevideo.com"):
-                    return {"url": url}
+            # Audio URLs get the same check as video ones: never hand the engine a non-https or foreign host.
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme != "https" or not (parts.hostname or "").endswith(".googlevideo.com"):
                 continue
+            if video:
+                return {"url": url}
             br = f.get("bitrate") or f.get("averageBitrate") or 0
             cl = f.get("contentLength")
             asr = f.get("audioSampleRate")

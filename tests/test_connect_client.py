@@ -104,7 +104,7 @@ def test_two_clients_sync_commands_handoff_and_revoke(tmp_path):
         assert _wait_until(lambda: a.connected)
 
         pair = a.create_pair_code()
-        assert len(pair["code"]) == 6
+        assert 6 <= len(pair["code"]) <= 8  # the broker moved from 6 to 8 digits (review item 23)
 
         res_b = b.pair_with_code(pair["code"])
         assert res_b["ok"]

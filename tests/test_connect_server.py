@@ -515,7 +515,7 @@ def test_pair_code_is_single_use(tmp_path):
         pc = await env.sign_in_google()
         await pc.hello(PC)
         code = (await pc.req("pair.create"))["code"]
-        assert len(code) == 6 and code.isdigit()
+        assert len(code) == 6 and code.isdigit()  # the phone takes six; guessing is stopped per code (item 23)
         tablet = await env.client()
         ok = await tablet.req("auth.pair", code=code, device={**PHONE, "name": "Tab"})
         assert ok["t"] == "auth.ok" and ok["device_token"]

@@ -51,8 +51,11 @@ PREROLL_S = 0.08  # an Opus/AAC decoder needs this long to converge after starti
 AHEAD_S = 30.0  # decoders run at most this far past the client's window
 MAX_DECODERS = 3
 MAX_JOBS = 2  # the current track and the next one
+MAX_JOB_DURATION_S = 3 * 3600  # a client-declared track length above this is a bug or an attack, not a song
 EARLY_HOLD_S = 10.0  # source frames that beat their job.open (different SCTP streams) wait this long
 EARLY_MAX_BYTES = 16 * 1024 * 1024
+OFFER_LIMIT = 10  # rtc.offer messages one device may send per OFFER_WINDOW_S
+OFFER_WINDOW_S = 10.0
 OPUS_FRAME = 960
 
 
@@ -86,15 +89,60 @@ def unpack_frame(buf: bytes) -> Frame:
     return Frame(kind=kind, flags=flags, job=job, epoch=epoch, offset=offset, seq=seq, payload=payload)
 
 
-def _is_host_candidate(candidate_str: str) -> bool:
+def _is_host_candidate(candidate_str: str, local_addrs: list[str] | None = None) -> bool:
+    """A candidate the host may use: ``typ host`` on a home-network address only.
+
+    Server-reflexive/relay candidates are dropped (Focus is served inside the home network only), and a plain
+    private address is not enough either: an offerer can put any address in a host candidate, so the host would
+    probe (and thereby scan) unrelated subnets. ``local_addrs`` is this PC's own IPv4 list; the caller passes it
+    for live signaling. Without it the subnet rule cannot be applied (SDP filtering happens before we look at our
+    interfaces) and only the typ/private test is done.
+    """
     if not candidate_str:
         return True  # end-of-candidates signal
     parts = candidate_str.split()
     try:
         idx = parts.index("typ")
-        return parts[idx + 1].lower() == "host"
+        typ = parts[idx + 1].lower()
     except (ValueError, IndexError):
         return False
+    if typ != "host":
+        return False
+    try:
+        addr = ipaddress.ip_address(parts[4])
+    except (ValueError, IndexError):
+        # An mDNS ``*.local`` name resolves on the LAN only and was always accepted; anything else cannot be
+        # matched against our own subnets, so it is not worth a probe.
+        return len(parts) > 4 and parts[4].lower().endswith(".local")
+    if not (addr.is_private or addr.is_link_local):
+        return False
+    if addr.version == 4 and local_addrs is not None:
+        subnet = int(addr) & 0xFFFFFF00
+        for local in local_addrs:
+            try:
+                lip = ipaddress.ip_address(local)
+            except ValueError:
+                continue
+            if lip.version == 4 and int(lip) & 0xFFFFFF00 == subnet:
+                return True
+        return False
+    return True
+
+
+def _local_ipv4s() -> list[str]:
+    """Every IPv4 address of this PC (a VPN or Hyper-V adapter is a subnet the client may really be on)."""
+    found: list[str] = []
+    try:
+        for _fam, _typ, _proto, _canon, sockaddr in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = sockaddr[0]
+            if ip not in found:
+                found.append(ip)
+    except OSError:
+        pass
+    primary = _primary_ipv4()
+    if primary and primary not in found:
+        found.insert(0, primary)
+    return found
 
 
 def _lan_only_sdp(sdp: str) -> str:
@@ -245,6 +293,32 @@ class PcmRuns:
         with self._lock:
             return self._runs[-1][1] if self._runs else 0
 
+    def trim(self, lo: int, hi: int) -> None:
+        """Keep only ``[lo, hi)``: after a seek the old window's audio would sit in RAM for the whole job (§27).
+
+        Runs are merged and their chunks are contiguous, so the window maps to a slice of chunks; list slicing
+        keeps this cheap even when a track has millions of decoded frames.
+        """
+        with self._lock:
+            kept: list[list] = []
+            for start, end, starts, chunks in self._runs:
+                if end <= lo or start >= hi:
+                    continue
+                i = max(0, bisect.bisect_right(starts, lo) - 1)
+                j = bisect.bisect_left(starts, hi)
+                if i >= j:
+                    continue
+                new_starts = starts[i:j]
+                new_chunks = chunks[i:j]
+                if new_starts[0] < lo:
+                    cut = lo - new_starts[0]
+                    new_chunks = [new_chunks[0][cut:]] + new_chunks[1:]
+                    new_starts = [lo] + new_starts[1:]
+                if new_starts[-1] + len(new_chunks[-1]) > hi:
+                    new_chunks = new_chunks[:-1] + [new_chunks[-1][: hi - new_starts[-1]]]
+                kept.append([new_starts[0], new_starts[-1] + len(new_chunks[-1]), new_starts, new_chunks])
+            self._runs = kept
+
     def clear(self) -> None:
         with self._lock:
             self._runs.clear()
@@ -394,6 +468,8 @@ class OffloadJob:
         if self.sr not in (SR, 48000):
             raise ValueError(f"unsupported sample rate {self.sr}")
         self.duration_samples = max(0, int(msg.get("duration_samples") or 0))
+        if self.duration_samples > MAX_JOB_DURATION_S * self.sr:
+            raise ValueError(f"duration_samples {self.duration_samples} exceeds {MAX_JOB_DURATION_S} s at {self.sr} Hz")
         self.win_from = max(0, int(msg.get("from") or 0))
         self.win_until = max(self.win_from, int(msg.get("until") or 0))
         self._separator_fn = separator_fn
@@ -517,6 +593,10 @@ class OffloadJob:
         elif self._emit_at is not None and frm > self._emit_at + self.sr:
             self._emit_at = None  # the client moved on past what we sent: start again at its playhead
         self.win_from, self.win_until = frm, until
+        # The client never plays outside its window: drop everything a previous seek left behind, plus the
+        # look-ahead the decoders legitimately keep (they stop at win_until + AHEAD_S).
+        self.pcm.trim(max(0, self.win_from - self._lead_samples()),
+                      self.win_until + int((AHEAD_S + 1.0) * self.sr))
         with self._room:
             self._room.notify_all()
         self.schedule()
@@ -929,6 +1009,9 @@ class GpuHost:
         self.connect = connect
         self.separator_fn = separator_fn or renderer.separate_external
         self._peers: dict[str, _HostPeer] = {}
+        self._offers: dict[str, list[float]] = {}  # device id -> recent rtc.offer times (flood protection)
+        self._offer_lock = threading.Lock()
+        self._local_v4: list[str] | None = None  # read lazily: it is only needed once a candidate arrives
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._loop_ready = threading.Event()
@@ -991,14 +1074,33 @@ class GpuHost:
         if t and t.is_alive():
             t.join(timeout=2.0)
 
+    def _allow_offer(self, from_id: str) -> bool:
+        """A broken or hostile client must not be able to make the host build peers in a loop (§28)."""
+        now = time.monotonic()
+        with self._offer_lock:
+            recent = [t for t in self._offers.get(from_id, ()) if now - t < OFFER_WINDOW_S]
+            if len(recent) >= OFFER_LIMIT:
+                self._offers[from_id] = recent
+                return False
+            recent.append(now)
+            self._offers[from_id] = recent
+            return True
+
     def handle_signal(self, msg: dict) -> None:
         """Called by ConnectClient when rtc.offer / rtc.ice / rtc.close arrives."""
         if not self.settings.connect_gpu_host:
             return
+        if msg.get("t") == "rtc.offer":
+            from_id = str(msg.get("from") or "")
+            if from_id and not self._allow_offer(from_id):
+                log.warning("gpu host: dropping rtc.offer from %s: more than %d in %.0f s",
+                            from_id, OFFER_LIMIT, OFFER_WINDOW_S)
+                return
         self.start()
         loop = self._loop
         if loop and not loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self._on_signal(msg), loop)
+            fut = asyncio.run_coroutine_threadsafe(self._on_signal(msg), loop)
+            fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
 
     async def _on_signal(self, msg: dict) -> None:
         from aiortc import RTCSessionDescription
@@ -1009,34 +1111,50 @@ class GpuHost:
         from_id = str(msg.get("from") or "")
         if not sid or not from_id:
             return
-        if t == "rtc.offer":
-            if self.renderer is not None:
-                asyncio.ensure_future(asyncio.to_thread(self.renderer.warm_separator))
-            old = self._peers.pop(sid, None)
-            if old:
-                await old.close()
-            peer = _HostPeer(self, from_id, sid)
-            self._peers[sid] = peer
-            await peer.pc.setRemoteDescription(RTCSessionDescription(sdp=_lan_only_sdp(str(msg["sdp"])), type="offer"))
-            ans = await peer.pc.createAnswer()
-            await peer.pc.setLocalDescription(ans)
-            self.connect.send_rtc("rtc.answer", from_id, sid, sdp=peer.pc.localDescription.sdp)
-        elif t == "rtc.ice":
-            peer = self._peers.get(sid)
-            if peer is None:
-                return
-            cand = str(msg.get("candidate") or "")
-            if not _is_host_candidate(cand):
-                return
-            if not cand:
-                await peer.pc.addIceCandidate(None)
-            else:
-                sdp_cand = cand[len("candidate:"):] if cand.startswith("candidate:") else cand
-                ice = candidate_from_sdp(sdp_cand)
-                ice.sdpMid = msg.get("sdp_mid") or "0"
-                ice.sdpMLineIndex = int(msg.get("sdp_mline_index") or 0)
-                await peer.pc.addIceCandidate(ice)
-        elif t == "rtc.close":
-            peer = self._peers.pop(sid, None)
-            if peer:
-                await peer.close()
+        peer: _HostPeer | None = None
+        try:
+            if t == "rtc.offer":
+                if self.renderer is not None:
+                    asyncio.ensure_future(asyncio.to_thread(self.renderer.warm_separator))
+                old = self._peers.pop(sid, None)
+                if old:
+                    await old.close()
+                peer = _HostPeer(self, from_id, sid)
+                self._peers[sid] = peer
+                await peer.pc.setRemoteDescription(
+                    RTCSessionDescription(sdp=_lan_only_sdp(str(msg["sdp"])), type="offer"))
+                ans = await peer.pc.createAnswer()
+                await peer.pc.setLocalDescription(ans)
+                self.connect.send_rtc("rtc.answer", from_id, sid, sdp=peer.pc.localDescription.sdp)
+            elif t == "rtc.ice":
+                peer = self._peers.get(sid)
+                if peer is None:
+                    return
+                cand = str(msg.get("candidate") or "")
+                if not _is_host_candidate(cand, self._local_addrs()):
+                    return
+                if not cand:
+                    await peer.pc.addIceCandidate(None)
+                else:
+                    sdp_cand = cand[len("candidate:"):] if cand.startswith("candidate:") else cand
+                    ice = candidate_from_sdp(sdp_cand)
+                    ice.sdpMid = msg.get("sdp_mid") or "0"
+                    ice.sdpMLineIndex = int(msg.get("sdp_mline_index") or 0)
+                    await peer.pc.addIceCandidate(ice)
+            elif t == "rtc.close":
+                peer = self._peers.pop(sid, None)
+                if peer:
+                    await peer.close()
+        except Exception as e:  # noqa: BLE001 - a malformed offer must not leave a half-built peer behind
+            log.warning("gpu host: bad %s from %s (%s): %s", t, from_id, sid, e)
+            self._peers.pop(sid, None)
+            if peer is not None:
+                try:
+                    await peer.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _local_addrs(self) -> list[str]:
+        if self._local_v4 is None:
+            self._local_v4 = _local_ipv4s()
+        return self._local_v4

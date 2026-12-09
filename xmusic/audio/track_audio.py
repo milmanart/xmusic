@@ -6,6 +6,7 @@ segments around the playhead (~0.5 MB each) and drops what has been played.
 """
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -16,8 +17,14 @@ import numpy as np
 from .bytestore import has_interval, merge_interval, run_end_at
 from ..track import Track
 
+log = logging.getLogger(__name__)
+
 SR = 44100
 _I16 = 1.0 / 32768.0
+# The original lives in RAM for the whole listen, so a 10 h podcast/video would ask for ~6 GB (three tracks in the
+# cache). Tracks longer than this are cut here: the first MAX_TRACK_SECONDS play, the rest is never buffered.
+MAX_TRACK_SECONDS = 90 * 60
+MAX_TRACK_FRAMES = MAX_TRACK_SECONDS * SR
 
 
 class RenderPlan:
@@ -163,8 +170,9 @@ class TrackAudio:
         self.plan = plan
         self.lock = threading.RLock()
         seconds = est_seconds or track.duration or 240.0
-        cap = int((max(seconds, 20.0) + 3.0) * SR)
+        cap = min(int((max(seconds, 20.0) + 3.0) * SR), MAX_TRACK_FRAMES)
         self.orig = np.zeros((cap, 2), dtype=np.int16)
+        self._capped = False  # the decoder ran past MAX_TRACK_SECONDS: the rest of the track is dropped
         self.inst: dict[int, np.ndarray] = {}  # segment -> int16 [step, 2], only around the playhead
         self.decoded = 0
         self._pcm_ranges: list[list[int]] = []
@@ -184,21 +192,46 @@ class TrackAudio:
         cap = len(self.orig)
         if need <= cap:
             return
-        new_cap = max(need, cap + 30 * SR)
+        # Never grow past the cap: the caller stops feeding the track when it is reached (see ``_stop_at_cap``).
+        new_cap = min(max(need, cap + 30 * SR), MAX_TRACK_FRAMES)
+        if new_cap <= cap:
+            return
         new = np.zeros((new_cap, 2), dtype=np.int16)
         new[:cap] = self.orig
         self.orig = new
 
+    def _room(self, start: int) -> int:
+        """Frames that still fit into the capped buffer from ``start`` (0 once MAX_TRACK_SECONDS is reached)."""
+        return max(0, MAX_TRACK_FRAMES - int(start))
+
+    def _stop_at_cap(self) -> None:
+        """Called with ``self.lock`` held: the track is longer than the cap, so it ends where the buffer ends."""
+        if not self._capped:
+            self._capped = True
+            log.warning("track %s is longer than %d min: playing the first %d min only",
+                        self.track.video_id, MAX_TRACK_SECONDS // 60, MAX_TRACK_SECONDS // 60)
+        self.complete = True
+        self.state = "ready"
+        self.plan.ensure(self.plan.segments_for(self.decoded))
+
     def append(self, pcm: np.ndarray) -> None:
         if not len(pcm):
             return
+        capped = False
         with self.lock:
             start = self.decoded
-            end = start + len(pcm)
-            self._grow(end)
-            self.orig[start : end] = pcm
-            self.decoded = end
-            merge_interval(self._pcm_ranges, start, end)
+            room = self._room(start)
+            if len(pcm) > room:
+                pcm = pcm[:room]
+                capped = True
+            if len(pcm):
+                end = start + len(pcm)
+                self._grow(end)
+                self.orig[start : end] = pcm
+                self.decoded = end
+                merge_interval(self._pcm_ranges, start, end)
+            if capped:
+                self._stop_at_cap()
         self._notify()
 
     def write_pcm(self, start: int, pcm: np.ndarray) -> None:
@@ -206,6 +239,11 @@ class TrackAudio:
         if not len(pcm) or start < 0:
             return
         with self.lock:
+            room = self._room(start)
+            if room <= 0:
+                return  # a seek before the cap only: past it nothing is buffered
+            if len(pcm) > room:
+                pcm = pcm[:room]
             end = start + len(pcm)
             self._grow(end)
             self.orig[start : end] = pcm

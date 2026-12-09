@@ -3,25 +3,25 @@ shortcut at it. Run once with the project's Python: .venv\\Scripts\\python.exe t
 Later versions arrive through the «Обновить» button in the app."""
 from __future__ import annotations
 
-import io
 import json
 import shutil
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent
 HOME = Path.home() / "xMusic"
 sys.path.insert(0, str(SRC))
-from xmusic.updater import verify_manifest  # noqa: E402
+from xmusic import updater  # noqa: E402
 
 
 def main() -> int:
     cfg = json.loads((SRC / "xmusic" / "update_config.json").read_text(encoding="utf-8"))
-    feed = Path(cfg["feed"])
-    raw = (feed / "latest.json").read_bytes()
-    man = verify_manifest(raw, (feed / "latest.json.sig").read_text(), cfg["publicKey"])
+    # The feed may be a local folder or an https URL; _read handles both, a bare Path() would break the latter.
+    feed = str(cfg["feed"])
+    raw = updater._read(feed, "latest.json")
+    man = updater.verify_manifest(raw, updater._read(feed, "latest.json.sig", timeout=15).decode("utf-8"),
+                                  cfg["publicKey"])
     v = man["version"]
     venv = HOME / "venv"
     if not (venv / "Scripts" / "python.exe").is_file():
@@ -29,17 +29,17 @@ def main() -> int:
         subprocess.run(["py", "-3.12", "-m", "venv", str(venv)], check=True)
     dest = HOME / "versions" / v
     if not (dest / "xmusic").is_dir():
-        data = (feed / man["file"]).read_bytes()
+        # Same size/SHA-256 check and zip-slip guard as the in-app updater.
+        data = updater._read(feed, man["file"], timeout=120, expected_size=int(man["size"]))
         dest.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            z.extractall(dest)
+        updater.verify_and_extract(data, man, dest)
     print("installing dependencies…")
     subprocess.run([str(venv / "Scripts" / "python.exe"), "-m", "pip", "install", "-q", "--upgrade", "pip"], check=True)
     subprocess.run([str(venv / "Scripts" / "python.exe"), "-m", "pip", "install", "-q", "-r",
                     str(dest / "requirements.txt")], check=True)
     shutil.copy2(SRC / "tools" / "launcher.pyw", HOME / "launcher.pyw")
-    (HOME / "current.json").write_text(json.dumps({"version": v, "previous": None, "pending": False, "tries": 0}),
-                                       encoding="utf-8")
+    updater._write_json_atomic(HOME / "current.json",
+                               {"version": v, "previous": None, "pending": False, "tries": 0})
     models = HOME / "models"
     models.mkdir(exist_ok=True)
     for m in (SRC / "models").glob("*.onnx"):

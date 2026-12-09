@@ -5,6 +5,8 @@
     python tools/release.py android --apk <release.apk> [--notes … --notes-en …]  the Android app (release build, release key)
 
 * bumps nothing: set ``xmusic/__init__.py`` __version__ (or the Android versionCode) first, never reuse a version;
+* nothing goes out on red tests (``pytest -q`` in the repo root) and the key must be the one in
+  ``xmusic/update_config.json``: a missing key is an error, never a new channel;
 * ``windows`` writes ``xmusic/update_config.json`` (cloud feed + public key) so every build trusts only this key;
 * manifests are ``latest.json`` + ``latest.json.sig`` (hex Ed25519 over the exact bytes, key
   ``<home>/signing/update-ed25519.pem``); clients trust nothing before the signature, SHA-256 and size check out;
@@ -37,6 +39,8 @@ SRC = Path(__file__).resolve().parent.parent
 HOME = Path.home() / "xMusic"
 FEED = HOME / "updates"  # local staging (and the feed builds up to 0.3.10 still read)
 KEY = HOME / "signing" / "update-ed25519.pem"
+CONFIG = SRC / "xmusic" / "update_config.json"  # the public key every build trusts is written here
+MOBILE = SRC / "mobile"
 CLOUD = "https://xmusic.milmanart.win/updates"
 SSH_HOST = os.environ.get("XMUSIC_SSH_HOST", "xserver")
 REMOTE = "/opt/apps/xmusic-connect/site/updates"
@@ -45,13 +49,58 @@ VERSION_RE = re.compile(r"^\d+(\.\d+){1,3}$")
 
 
 def load_key() -> Ed25519PrivateKey:
+    """The one key the installed clients trust. A missing or other key must stop the release instead of signing with
+    a fresh one: installed clients would reject that update and the channel would fork with no way back."""
     if not KEY.is_file():
-        KEY.parent.mkdir(parents=True, exist_ok=True)
-        key = Ed25519PrivateKey.generate()
-        KEY.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                          serialization.NoEncryption()))
-        print("new signing key:", KEY)
-    return serialization.load_pem_private_key(KEY.read_bytes(), password=None)
+        raise SystemExit(f"no signing key at {KEY}: restore it from the offline backup (a new key would fork the "
+                         "update channel, installed clients trust only the published one)")
+    key = serialization.load_pem_private_key(KEY.read_bytes(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise SystemExit(f"{KEY} is not an Ed25519 private key")
+    if not CONFIG.is_file():
+        raise SystemExit(f"no {CONFIG}: it holds the public key clients check, so it must exist before a release")
+    pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    expected = str(json.loads(CONFIG.read_text(encoding="utf-8")).get("publicKey", "")).lower()
+    if pub != expected:
+        raise SystemExit(f"{KEY} is not the key in {CONFIG}: refusing to publish an update the installed clients "
+                         "would reject (the file must hold the raw 32-byte Ed25519 public key in hex)")
+    return key
+
+
+def run_tests(repo: Path | None = None) -> tuple[int, str]:
+    """Run the suite the way a person would, in the repo root: a release never goes out on red tests."""
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=str(repo or SRC), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
+def tests_gate(repo: Path | None = None) -> bool:
+    """Print the tail of the suite and say whether publishing may go on."""
+    print("running the test suite before publishing ...")
+    code, out = run_tests(repo)
+    for line in out.splitlines()[-15:]:
+        print(line)
+    if code != 0:
+        print("refusing to publish: the test suite is red", file=sys.stderr)
+        return False
+    return True
+
+
+def mobile_commit_time(mobile: Path | None = None) -> float:
+    """The commit time of the last change in mobile/: an APK built before it is missing that change."""
+    d = mobile or MOBILE
+    r = subprocess.run(["git", "-C", str(d), "log", "-1", "--format=%ct"], capture_output=True, text=True)
+    stamp = (r.stdout or "").strip()
+    if r.returncode != 0 or not stamp.isdigit():
+        raise SystemExit(f"cannot read the last commit in {d}: {(r.stderr or '').strip()[:200]}")
+    return float(stamp)
+
+
+def stale_apk_problems(apk: Path, mobile: Path | None = None) -> list[str]:
+    """Why this APK must not go out because mobile/ changed after it was built (empty when it is current)."""
+    if apk.stat().st_mtime <= mobile_commit_time(mobile):
+        return [f"{apk.name} is older than the last commit in mobile/: build the release APK again"]
+    return []
 
 
 def version() -> str:
@@ -124,8 +173,7 @@ def upload(platform: str, files: dict[str, bytes | Path], alias: tuple[str, str]
 def release_windows(args, key: Ed25519PrivateKey) -> int:
     pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
     feed_cfg = args.feed_url.strip() or f"{CLOUD}/windows"
-    (SRC / "xmusic" / "update_config.json").write_text(
-        json.dumps({"feed": feed_cfg, "publicKey": pub}, indent=2), encoding="utf-8")
+    CONFIG.write_text(json.dumps({"feed": feed_cfg, "publicKey": pub}, indent=2), encoding="utf-8")
     v = checked_version(version())
     FEED.mkdir(parents=True, exist_ok=True)
     name = f"xMusic-{v}.zip"
@@ -139,6 +187,9 @@ def release_windows(args, key: Ed25519PrivateKey) -> int:
                 continue
             z.write(p, p.relative_to(SRC).as_posix())
         z.write(SRC / "requirements.txt", "requirements.txt")
+        # the pins an installed client installs its next dependencies from, and the launcher it starts through
+        z.write(SRC / "requirements.lock", "requirements.lock")
+        z.write(SRC / "tools" / "launcher.pyw", "launcher.pyw")
     data = buf.getvalue()
     manifest, sig = signed_manifest(key, {"version": v, "file": name, "size": len(data),
                                           "sha256": hashlib.sha256(data).hexdigest(), "notes": args.notes,
@@ -279,6 +330,12 @@ def release_android(args, key: Ed25519PrivateKey) -> int:
     if not apk.is_file():
         print(f"no such APK: {apk}", file=sys.stderr)
         return 1
+    stale = stale_apk_problems(apk)
+    if stale:
+        print(f"refusing to publish {apk.name}:", file=sys.stderr)
+        for problem in stale:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
     info, signers, verified, variant = inspect_apk(apk)
     problems = apk_problems(info, signers, verified, variant)
     with zipfile.ZipFile(apk) as archive:
@@ -310,12 +367,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exe", default="", help="installer: the setup exe (default: newest in dist/)")
     ap.add_argument("--apk", default="", help="android: the signed release APK")
     args = ap.parse_args(argv)
+    if args.target == "android" and not args.apk:
+        ap.error("android needs --apk")
+    if not tests_gate():
+        return 1
     if args.target == "installer":
         return release_installer(args)
     key = load_key()
     if args.target == "android":
-        if not args.apk:
-            ap.error("android needs --apk")
         return release_android(args, key)
     return release_windows(args, key)
 

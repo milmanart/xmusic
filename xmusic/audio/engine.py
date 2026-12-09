@@ -61,6 +61,9 @@ class DualTrackAudioEngine:
         self._device = device or None
         self._stream = None
         self._closed = False
+        # Serialises close-old/create/start of the output: set_device() and the watchdog both call _open() and must
+        # never leave a second (invisible, still running) stream behind.
+        self._open_lock = threading.Lock()
         self._watchdog = threading.Thread(target=self._watch, name="audio-watchdog", daemon=True)
         from .eq import Equalizer
 
@@ -72,42 +75,47 @@ class DualTrackAudioEngine:
         self._watchdog.start()
 
     def _open(self) -> None:
-        import sounddevice as sd
+        with self._open_lock:
+            if self._closed:
+                return  # close() won the race (quit, update restart): the device must stay closed
+            import sounddevice as sd
 
-        if self._stream is not None:
+            if self._stream is not None:
+                try:
+                    self._stream.close(ignore_errors=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._stream = None
+            kwargs = dict(samplerate=SR, channels=2, dtype="float32", callback=self._callback, latency=0.12)
+            device = self._device
+            if device is None:
+                # Prefer shared-mode WASAPI (the Windows mixer resamples 44.1 kHz itself); fall back to the default.
+                try:
+                    api = next(i for i, h in enumerate(sd.query_hostapis()) if "WASAPI" in h["name"])
+                    device = sd.query_hostapis(api)["default_output_device"]
+                    kwargs["extra_settings"] = sd.WasapiSettings(autoconvert=True)
+                except Exception:  # noqa: BLE001
+                    device = None
             try:
-                self._stream.close(ignore_errors=True)
-            except Exception:  # noqa: BLE001
-                pass
-            self._stream = None
-        kwargs = dict(samplerate=SR, channels=2, dtype="float32", callback=self._callback, latency=0.12)
-        device = self._device
-        if device is None:
-            # Prefer shared-mode WASAPI (the Windows mixer resamples 44.1 kHz itself); fall back to the default.
-            try:
-                api = next(i for i, h in enumerate(sd.query_hostapis()) if "WASAPI" in h["name"])
-                device = sd.query_hostapis(api)["default_output_device"]
-                kwargs["extra_settings"] = sd.WasapiSettings(autoconvert=True)
-            except Exception:  # noqa: BLE001
-                device = None
-        try:
-            self._stream = sd.OutputStream(device=device, **kwargs)
-        except Exception as e:  # noqa: BLE001 - any host API trouble: use the plain default device
-            log.warning("WASAPI output failed (%s), using the default device", e)
-            kwargs.pop("extra_settings", None)
-            self._stream = sd.OutputStream(**kwargs)
-        self._stream.start()
-        self._last_cb = time.monotonic()
-        log.info("audio out: %s", self._stream.device)
+                self._stream = sd.OutputStream(device=device, **kwargs)
+            except Exception as e:  # noqa: BLE001 - any host API trouble: use the plain default device
+                log.warning("WASAPI output failed (%s), using the default device", e)
+                kwargs.pop("extra_settings", None)
+                self._stream = sd.OutputStream(**kwargs)
+            self._stream.start()
+            self._last_cb = time.monotonic()
+            log.info("audio out: %s", self._stream.device)
 
     def set_device(self, name: str | None) -> None:
         self._device = name or None
         self._open()
 
     def close(self) -> None:
-        self._closed = True
-        if self._stream is not None:
-            self._stream.close(ignore_errors=True)
+        # The same lock as _open(), so a stream that is being created right now is closed instead of staying open.
+        with self._open_lock:
+            self._closed = True
+            if self._stream is not None:
+                self._stream.close(ignore_errors=True)
 
     def _watch(self) -> None:
         """Reopen the stream if the device vanished (headphones unplugged, driver reset)."""
