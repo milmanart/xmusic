@@ -59,6 +59,7 @@ class Player:
         self._remote_display: tuple[Track, float, float] | None = None
         self._queue_offset = 0  # absolute index of the first item of the queue window last published to Connect
         self._failed_in_row = 0  # tracks that ended with an error one after another (see _on_ended)
+        self._server_session_checked = False  # the first welcome of this run may continue the account session
         threading.Thread(target=self._events, name="player-events", daemon=True).start()
         threading.Thread(target=self._checkpoint_loop, name="connect-checkpoint", daemon=True).start()
 
@@ -232,7 +233,11 @@ class Player:
             return
         if not _local and self._is_remote():
             idx = max(0, min(start, len(tracks) - 1))
-            q = {"context": context or "", "items": [self._track_to_connect(t) for t in tracks[:1000]]}
+            # The same window as for our own queue: 1000 items do not fit the 256 KiB message cap.
+            lo = 0 if len(tracks) <= QUEUE_WINDOW else min(max(0, idx - QUEUE_BEFORE), len(tracks) - QUEUE_WINDOW)
+            q = {"context": context or "",
+                 "items": [self._track_to_connect(t) for t in tracks[lo:lo + QUEUE_WINDOW]]}
+            idx -= lo
             self.connect.send_cmd_async("set_queue", {
                 "queue": q, "index": idx, "position_ms": max(0, int(at_seconds * 1000)), "play": bool(play),
             })
@@ -677,6 +682,11 @@ class Player:
                  else ("on, no source reported" if rstate.get("vocal_off") else "off"))
 
     def handle_connect_remote_state(self, rstate: dict, rqueue: dict | None) -> None:
+        if rqueue is not None and not self._server_session_checked and self.connect is not None:
+            # Only the first welcome of a run (a queue arrives with it); reconnects never re-adopt.
+            self._server_session_checked = True
+            threading.Thread(target=self._adopt_server_session, args=(dict(rstate), dict(rqueue)),
+                             name="connect-resume", daemon=True).start()
         with self._lock:
             conn = self.connect
             if conn is None:
@@ -690,6 +700,35 @@ class Player:
                     dev = conn.remote_device()
                     if dev and dev.get("name"):
                         self.toast(_("Играет на {d}", d=dev["name"]))
+
+
+    def _adopt_server_session(self, state: dict, queue: dict) -> None:
+        """Cold start: continue where the account stopped (track, moment, queue), paused. The broker keeps that
+        state and froze the position when the device that played went away, so nothing advanced meanwhile.
+
+        Skipped when this run already has a queue (an update resume, a click), and when another online device holds
+        the session (this PC is then its remote, which already shows that track).
+        """
+        try:
+            with self._lock:
+                if self.queue:
+                    return
+            if self._is_remote():
+                return
+            items = [it for it in queue.get("items") or [] if isinstance(it, dict) and it.get("video_id")]
+            idx = _remote_track_index(items, state)
+            if idx < 0:
+                return
+            tracks = [self._track_from_connect(it) for it in items]
+            pos = max(0, int(state.get("position_ms") or 0)) / 1000.0
+            dur = tracks[idx].duration or 0.0
+            if dur and pos >= dur - 1.0:
+                pos = 0.0  # it had played to the end: start that track over rather than at its last second
+            log.info("continuing the account session: %s at %.0f s, %d tracks, paused",
+                     tracks[idx].video_id, pos, len(tracks))
+            self.play_list(tracks, idx, queue.get("context") or None, at_seconds=pos, play=False, _local=True)
+        except Exception:  # noqa: BLE001 - a session that cannot be continued just starts empty
+            log.exception("continue the account session")
 
 
     # -- UI state -------------------------------------------------------------------------------------------------
