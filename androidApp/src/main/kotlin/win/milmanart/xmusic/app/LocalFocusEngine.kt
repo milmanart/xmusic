@@ -48,7 +48,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import win.milmanart.xmusic.BuildConfig
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.personalization.Telemetry
 import win.milmanart.xmusic.audio.MdxNative
 import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.diagnostics.DiagCode
@@ -110,6 +114,10 @@ class LocalFocusEngine(
     @Volatile private var benchmarking = false
     @Volatile private var retryAt = 0L
     private var idleUnloadJob: Job? = null
+    @Volatile private var prewarmForeground = false
+    @Volatile private var speculativeSession = false
+    private var lastPrewarmAttemptMs: Long? = null
+    private var balancedCachedSession = false
 
     @Volatile
     private var seekVersion = 0L
@@ -267,14 +275,18 @@ class LocalFocusEngine(
             benchmarkJob = null
             noQuestions = false
             scope.launch {
-                closeSession()
+                if (prefs.get(MODULE_KEY) != "0") return@launch
                 stopWorker()
-                hostFailed = true
-                failHostQueue()
-                _state.value = LocalFocusState.Unavailable(
-                    "module off",
-                    tr("Модуль шумоподавления не подключён", "The noise-cancelling module is not enabled"),
-                )
+                workerLock.withLock {
+                    if (prefs.get(MODULE_KEY) != "0") return@withLock
+                    closeSession()
+                    hostFailed = true
+                    failHostQueue()
+                    _state.value = LocalFocusState.Unavailable(
+                        "module off",
+                        tr("Модуль шумоподавления не подключён", "The noise-cancelling module is not enabled"),
+                    )
+                }
             }
         }
     }
@@ -486,13 +498,15 @@ class LocalFocusEngine(
         workerJob?.cancel()
     }
 
-    private fun scheduleIdleUnload() {
+    private fun scheduleIdleUnload(timeoutMs: Long = IDLE_UNLOAD_MS, speculativeOnly: Boolean = false) {
         idleUnloadJob?.cancel()
         idleUnloadJob = scope.launch {
-            delay(IDLE_UNLOAD_MS)
+            delay(timeoutMs)
             workerLock.withLock {
                 // Hosting alone keeps the model: the next host job must not pay for a reload.
-                if (!active && !hostEnabled) closeSession()
+                if (!active && !hostEnabled && (!speculativeOnly || (speculativeSession && !prewarmForeground))) {
+                    closeSession()
+                }
             }
         }
     }
@@ -513,10 +527,121 @@ class LocalFocusEngine(
         return staticModel
     }
 
+    fun setPrewarmForeground(visible: Boolean) {
+        prewarmForeground = visible
+        if (!visible && speculativeSession) scope.launch {
+            if (!prewarmForeground && speculativeSession && !active && !hostEnabled) {
+                scheduleIdleUnload(PREWARM_IDLE_MS, speculativeOnly = true)
+            }
+        }
+    }
+
+    /**
+     * Speculatively open a verified Snapdragon context and prime it with one synthetic block.
+     * The playback mode and queues stay untouched. There is no download or benchmark here.
+     */
+    suspend fun prewarmCachedFocus(stillUseful: () -> Boolean) = withContext(Dispatchers.IO) {
+        if (!prewarmForeground || !stillUseful() || !workerLock.tryLock()) return@withContext
+        try {
+            val now = Platform.monoMs()
+            if (lastPrewarmAttemptMs?.let { now - it < PREWARM_IDLE_MS } == true ||
+                active || hostEnabled || sessionReady || prefs.get(MODULE_KEY) != "1" || pinned != PIN_U16U8 ||
+                device.vendor != SocVendor.QUALCOMM || !supportsQnnPlugin() ||
+                !candidateContext.isFile || workerJob?.isActive == true || !benchmarkLock.tryLock()
+            ) return@withContext
+            try {
+                val (thermal, saver) = readThermalAndSaver()
+                if (saver || thermal >= android.os.PowerManager.THERMAL_STATUS_MODERATE) return@withContext
+                val candidates = benchmarkCandidates()
+                val fingerprint = currentPinFingerprint(candidates)
+                val stored = prefs.get(PIN_FINGERPRINT_KEY)
+                val legacyPin = stored != fingerprint && FOCUS_RUNTIME_VERSION == LEGACY_QNN_RUNTIME &&
+                    pack.manifest?.qnn == "2.52.0" && stored == computeFocusPinFingerprint(
+                        pack.manifest, candidates, Build.FINGERPRINT.orEmpty(), LEGACY_PIN_FINGERPRINT_RUNTIME,
+                    )
+                if (stored != fingerprint && !legacyPin) return@withContext
+                // The compiled context embeds the model. The raw quantized weights may have been trimmed.
+                val runtimeFiles = pack.required(htpArch()).filterNot { it == pack.model }
+                if (runtimeFiles.isEmpty() || pack.missing(runtimeFiles).isNotEmpty() ||
+                    !prewarmForeground || !stillUseful()
+                ) return@withContext
+                lastPrewarmAttemptMs = now
+                val at = Platform.monoMs()
+                var openedMs: Long? = null
+                var firstRunMs: Long? = null
+                try {
+                    val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
+                    synchronized(qnnLock) {
+                        qnnDevices ?: discoverQnnDevices(ortEnv).also { qnnDevices = it }
+                    }
+                    if (!prewarmForeground || !stillUseful()) return@withContext
+                    backendTier = 4
+                    maybeUsePreparedQnn(cacheOnly = true)
+                    val warmed = session ?: return@withContext
+                    openedMs = Platform.monoMs() - at
+                    speculativeSession = !active && !hostEnabled
+                    if (speculativeSession && prewarmForeground && prefs.get(MODULE_KEY) == "1" && stillUseful()) {
+                        val runAt = Platform.monoMs()
+                        val silence = ByteBuffer.allocateDirect(MdxNative.SPEC_FLOATS * Float.SIZE_BYTES)
+                            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                        OnnxTensor.createTensor(ortEnv, silence, INPUT_SHAPE).use { tensor ->
+                            warmed.run(mapOf(inputName to tensor)).use { /* Discard the synthetic output. */ }
+                        }
+                        directSpecBuf = silence
+                        firstRunMs = Platform.monoMs() - runAt
+                        // Migrate only the known QNN runtime combination, after this actual cached context runs.
+                        if (legacyPin && pinned == PIN_U16U8 && prefs.get(PIN_FINGERPRINT_KEY) == stored) {
+                            prefs.put(PIN_FINGERPRINT_KEY, fingerprint)
+                        }
+                    }
+                    if (speculativeSession && !prewarmForeground && !active && !hostEnabled) {
+                        scheduleIdleUnload(PREWARM_IDLE_MS, speculativeOnly = true)
+                    }
+                } catch (e: CancellationException) {
+                    if (speculativeSession && !active && !hostEnabled) closeSession()
+                    throw e
+                } catch (_: Exception) {
+                    if (speculativeSession) closeSession()
+                    diagnostic("optional Focus prewarm failed")
+                } catch (_: LinkageError) {
+                    if (speculativeSession) closeSession()
+                    diagnostic("optional Focus prewarm runtime unavailable")
+                } finally {
+                    Telemetry.log("focus_prewarm", source = "FOCUS", payload = buildJsonObject {
+                        put("elapsedMs", Platform.monoMs() - at)
+                        put("openMs", openedMs)
+                        put("firstRunMs", firstRunMs)
+                        put("ready", sessionReady)
+                    })
+                }
+            } finally {
+                benchmarkLock.unlock()
+            }
+        } finally {
+            workerLock.unlock()
+        }
+    }
+
     private suspend fun runLoop() {
         // An NPU phone runs the quantized model of the Focus pack: the 59 MB FP32 download (and its static copy) is
         // skipped and only fetched (after asking) if the NPU path ever fails.
-        ensureSession()
+        val openedAt = Platform.monoMs()
+        val reusedSession = sessionReady
+        val prewarmed = speculativeSession
+        speculativeSession = false
+        try {
+            ensureSession()
+        } finally {
+            if (active) Telemetry.log("focus_session_open", source = "FOCUS", payload = buildJsonObject {
+                put("elapsedMs", Platform.monoMs() - openedAt)
+                put("reusedSession", reusedSession)
+                put("prewarmed", prewarmed)
+                put("ready", sessionReady)
+                put("backend", shortBackendName())
+            })
+        }
+        val modelReadyAt = Platform.monoMs()
+        var loggedFirstLocalBlock = false
         if (!active && !hostEnabled) return
         publishLocalActive()
 
@@ -671,6 +796,16 @@ class LocalFocusEngine(
                     continue
                 }
             }
+            if (validEnd > 0 && !loggedFirstLocalBlock) {
+                loggedFirstLocalBlock = true
+                Telemetry.log("focus_first_block", source = "FOCUS", payload = buildJsonObject {
+                    put("modelOpenMs", modelReadyAt - openedAt)
+                    put("afterModelReadyMs", (tChunk0 - modelReadyAt).coerceAtLeast(0L))
+                    put("processBlockMs", lastChunkMs)
+                    put("totalMs", Platform.monoMs() - openedAt)
+                    put("backend", shortBackendName())
+                })
+            }
             segStart += MdxNative.STEP_48
         }
     }
@@ -807,7 +942,16 @@ class LocalFocusEngine(
             try {
                 OnnxTensor.createTensor(ortEnv, buf, INPUT_SHAPE).use { tensor ->
                     val modelStart = Platform.monoMs()
-                    sess.run(mapOf(inputName to tensor)).use { result ->
+                    val inputs = mapOf(inputName to tensor)
+                    val output = if (balancedCachedSession) {
+                        OrtSession.RunOptions().use { options ->
+                            options.addRunConfigEntry("qnn.perf_mode", HTP_PERFORMANCE_MODE)
+                            sess.run(inputs, options)
+                        }
+                    } else {
+                        sess.run(inputs)
+                    }
+                    output.use { result ->
                         inferenceMs = Platform.monoMs() - modelStart
                         val outTensor = result[0] as? OnnxTensor ?: error("unexpected ORT output type")
                         val outBuf = outTensor.floatBuffer
@@ -980,7 +1124,7 @@ class LocalFocusEngine(
                 )
                 return@withLock
             }
-            // Check pin compatibility against pack hashes, runtime/candidates, policy, OS fingerprint, and app version.
+            // Check pin compatibility against pack hashes, runtime/candidates, policy and the OS fingerprint.
             verifyPinFingerprint(benchmarkCandidates())
             // The module is on but the process died during the first probe (or this is a restored older install):
             // finish the one-time probe now. There is no silent fallback to the old multi-tier chain.
@@ -1424,6 +1568,7 @@ class LocalFocusEngine(
     private fun prepareQnnContext(ortEnv: OrtEnvironment) {
         if (candidatePreparation != null || candidateContext.isFile) return
         val job = scope.launch(Dispatchers.IO) {
+            val compileAt = Platform.monoMs()
             val temp = File(candidateContext.parentFile, "${candidateContext.name}.part")
             try {
                 diagnostic("preparing portable QNN U16/U8 model")
@@ -1472,6 +1617,11 @@ class LocalFocusEngine(
                 diagnostic("QNN U16/U8 compilation unavailable (${e.message})")
             } catch (e: LinkageError) {
                 diagnostic("QNN U16/U8 compilation unavailable (${e.message})")
+            } finally {
+                Telemetry.log("focus_qnn_compile", source = "FOCUS", payload = buildJsonObject {
+                    put("elapsedMs", Platform.monoMs() - compileAt)
+                    put("cacheReady", candidateContext.isFile)
+                })
             }
         }
         candidatePreparation = job
@@ -1486,8 +1636,9 @@ class LocalFocusEngine(
         npuRetryAt = Platform.monoMs() + NPU_RETRY_MS * (npuRetries + 1)
     }
 
-    private suspend fun maybeUsePreparedQnn() {
-        if (candidateRejected && !npuBroken && npuRetries < NPU_MAX_RETRIES && Platform.monoMs() >= npuRetryAt &&
+    private suspend fun maybeUsePreparedQnn(cacheOnly: Boolean = false) {
+        if (!cacheOnly && candidateRejected && !npuBroken &&
+            npuRetries < NPU_MAX_RETRIES && Platform.monoMs() >= npuRetryAt &&
             candidateContext.isFile && candidatePreparation?.isActive != true
         ) {
             npuRetries += 1
@@ -1506,10 +1657,11 @@ class LocalFocusEngine(
                 OrtSession.SessionOptions().use { opts ->
                     // No CPU-EP ban here: a context compiled with the fallback carries a few CPU nodes, and banning
                     // them would refuse the whole session. A pure context has none, so this changes nothing for it.
-                    opts.enableProfiling(profile.absolutePath)
+                    if (!cacheOnly) opts.enableProfiling(profile.absolutePath)
                     opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
                         "backend_type" to "htp",
-                        "htp_performance_mode" to HTP_PERFORMANCE_MODE,
+                        // Use the playback performance mode only on actual audio runs of an early session.
+                        "htp_performance_mode" to if (cacheOnly) "balanced" else HTP_PERFORMANCE_MODE,
                     ))
                     ortEnv.createSession(candidateContext.absolutePath, opts)
                 }
@@ -1518,6 +1670,7 @@ class LocalFocusEngine(
             throw e
         } catch (e: Exception) {
             diagnostic("QNN U16/U8 cache unavailable (${e.message})")
+            if (cacheOnly) return
             if (e is AcceleratorStartDeferred) {
                 rejectCandidate()
             } else {
@@ -1526,18 +1679,21 @@ class LocalFocusEngine(
             }
             return
         } catch (e: LinkageError) {
-            rejectCandidate(broken = true)
+            if (!cacheOnly) rejectCandidate(broken = true)
             diagnostic("QNN U16/U8 cache unavailable (${e.message})")
             return
         }
         closeSession()
         useSession(prepared, QNN_PORTABLE_BACKEND)
+        balancedCachedSession = cacheOnly
         backendTier = 0
-        candidateProfile = prepared
+        candidateProfile = prepared.takeUnless { cacheOnly }
         candidateProfileBlocks = 0
         diagnostic("QNN U16/U8 ready from device context")
-        publishLocalActive()
-        scope.launch(Dispatchers.IO) { trimAfterNpuReady() }
+        if (!cacheOnly) {
+            publishLocalActive()
+            scope.launch(Dispatchers.IO) { trimAfterNpuReady() }
+        }
     }
 
     /**
@@ -1815,6 +1971,8 @@ class LocalFocusEngine(
         runCatching { lite?.close() }
         lite = null
         sessionReady = false
+        speculativeSession = false
+        balancedCachedSession = false
         firstChunkForSession = true
     }
 
@@ -1898,7 +2056,10 @@ class LocalFocusEngine(
         private const val PIN_KEY = "focus.pinned"
         internal const val PIN_FINGERPRINT_KEY = "focus.pinned.fingerprint"
         internal const val BENCHMARK_POLICY_VERSION = "v1:1.15x"
-        internal const val FOCUS_RUNTIME_VERSION = "ort-1.29.0-litert-2.1.2"
+        internal val FOCUS_RUNTIME_VERSION = BuildConfig.FOCUS_RUNTIME_VERSION
+        private const val LEGACY_PIN_FINGERPRINT_RUNTIME = "ort-1.29.0-litert-2.1.2"
+        private const val LEGACY_QNN_RUNTIME = "ort=1.29.0|qnn-ep=2.8.0|qnn=2.52.0|litert=2.4.1"
+        private const val PREWARM_IDLE_MS = 60_000L
 
         /** Versioned compatibility fingerprint for a pinned Focus backend. */
         internal fun computeFocusPinFingerprint(

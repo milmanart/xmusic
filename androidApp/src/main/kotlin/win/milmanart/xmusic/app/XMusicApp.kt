@@ -300,20 +300,21 @@ class XMusicApp : Application() {
         val c = connect
         if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return
         flushTelemetry(2_000L)
-        val events = personalizationStore.allEvents(limit = 5_000)
-        if (events.isEmpty()) return
+        val generation = personalizationStore.dataGeneration()
+        val accountId = c.ui.value.accountId
         val cursor = prefs.get(PREF_ANALYTICS_CURSOR)
         val sep = cursor?.indexOf('|') ?: -1
         val cursorTs = if (sep > 0) cursor!!.substring(0, sep).toLongOrNull() ?: Long.MIN_VALUE else Long.MIN_VALUE
         val cursorId = if (sep > 0) cursor!!.substring(sep + 1) else ""
-        val pending = events.filter {
-            it.createdUtcMs > cursorTs || (it.createdUtcMs == cursorTs && it.eventId > cursorId)
-        }
+        val pending = personalizationStore.eventsAfter(cursorTs, cursorId, limit = 960)
         if (pending.isEmpty()) return
         var index = 0
         var batches = 0
         var lastUploaded = 0
-        while (index < pending.size && batches < 16 && c.ui.value.ready) {
+        fun sameHistory(): Boolean = c.ui.value.ready && c.ui.value.accountId == accountId &&
+            personalizationStore.historyEnabled() && personalizationStore.dataGeneration() == generation
+
+        while (index < pending.size && batches < 16 && sameHistory()) {
             val batch = ArrayList<AnalyticsEvent>(60)
             val json = ArrayList<JsonObject>(60)
             var bytes = 0
@@ -333,11 +334,12 @@ class XMusicApp : Application() {
             }
             if (batch.isEmpty()) break
             val accepted = c.uploadAnalytics(json)
-            if (accepted <= 0) break
-            val last = batch.last()
+            if (!sameHistory() || accepted !in 1..batch.size) break
+            val last = batch[accepted - 1]
             prefs.put(PREF_ANALYTICS_CURSOR, "${last.createdUtcMs}|${last.eventId}")
-            lastUploaded = batch.size
+            lastUploaded = accepted
             batches++
+            if (accepted < batch.size) break
         }
         if (batches > 0) xlog("analytics: uploaded $batches batch(es), last=$lastUploaded events")
     }

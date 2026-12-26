@@ -57,6 +57,7 @@ object ShadowEvaluator {
             nonAbstained.count { it.impressionLogged }.toDouble() / nonAbstained.size
         } else 0.0
 
+        val evaluationAlpha = if (currentAlpha <= 0.0) 0.25 else MAX_ALPHA
         val predById = predictions.associateBy { it.predictionId }
         val pairs = mutableListOf<EvalPair>()
         val seenPredictions = mutableSetOf<String>()
@@ -78,8 +79,8 @@ object ShadowEvaluator {
             val idx = p.candidates.indexOfFirst { it.candidateId == cid }
             if (idx < 0) continue
             val rProbs = p.rulesProbs
-            val lProbs = p.linearProbs
-            val nProbs = p.nnProbs
+            val lProbs = serveProbabilities(rProbs, p.linearProbs, evaluationAlpha)
+            val nProbs = serveProbabilities(rProbs, p.nnProbs, evaluationAlpha)
             val sProbs = p.servedProbs
             val rp = rProbs[idx]
             val lp = lProbs[idx]

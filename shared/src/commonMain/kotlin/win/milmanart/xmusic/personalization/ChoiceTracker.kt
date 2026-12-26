@@ -419,7 +419,8 @@ class ChoiceTracker(
     private fun resolvePrediction(meta: SelectionMeta, sessionId: String, now: Long): Pair<PredictionRecord?, String> {
         if (meta.predictionId != null) {
             val explicit = store.getPrediction(meta.predictionId)
-            return if (explicit != null && explicit.createdUtcMs <= now) explicit to "explicit" else null to "none"
+            return if (explicit != null && now - explicit.createdUtcMs in 0..PREDICTION_MATCH_WINDOW_MS
+            ) explicit to "explicit" else null to "none"
         }
         // Only an ordinary playlist/chip choice may fall back to the latest prediction, and only in the
         // same session, before any newer prediction, within 10 minutes of it.
@@ -445,11 +446,8 @@ class ChoiceTracker(
         val context = prediction.contextSnapshot ?: return
         val habits = prediction.habitSnapshot ?: return
         val covered = choice.candidateId != null && cands.any { it.candidateId == choice.candidateId }
-        val priors = if (prediction.rulesProbs.size == cands.size) {
-            prediction.rulesProbs
-        } else {
-            List(cands.size) { 1.0 / cands.size }
-        }
+        val priors = prediction.rulesProbs
+        if (priors.size != cands.size || priors.any { !it.isFinite() || it <= 0.0 }) return
         val ex = TrainingExample(
             exampleId = "ex_${choice.choiceId}",
             choiceId = choice.choiceId,

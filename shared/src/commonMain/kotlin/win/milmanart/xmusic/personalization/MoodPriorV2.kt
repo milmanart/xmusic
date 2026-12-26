@@ -258,59 +258,9 @@ object MoodPriorV2 {
             pSlot[k] = ((cSlot[k] ?: 0.0) + 8.0 * (pGlobal[k] ?: 0.1)) / (nSlot + 8.0)
         }
 
-        val m = month.coerceIn(1, 12)
-        val mPrev = if (m == 1) 12 else m - 1
-        val mNext = if (m == 12) 1 else m + 1
-        var activeMonths = 0
-        for (mi in 1..12) {
-            val sub = cMonths[mi.toString()] ?: continue
-            var mt = 0.0
-            for (k in MOOD_KEYS) mt += max(0.0, sub[k] ?: 0.0)
-            if (mt >= 1.0) activeMonths++
-        }
-
-        val pMonth = if (activeMonths >= 2) {
-            val curM = cMonths[m.toString()].orEmpty()
-            val prvM = cMonths[mPrev.toString()].orEmpty()
-            val nxtM = cMonths[mNext.toString()].orEmpty()
-            val cMs = LinkedHashMap<String, Double>(MOOD_KEYS.size)
-            var nMs = 0.0
-            for (k in MOOD_KEYS) {
-                val v = max(0.0, curM[k] ?: 0.0) +
-                    0.35 * max(0.0, prvM[k] ?: 0.0) +
-                    0.35 * max(0.0, nxtM[k] ?: 0.0)
-                cMs[k] = v
-                nMs += v
-            }
-            LinkedHashMap<String, Double>(MOOD_KEYS.size).apply {
-                for (k in MOOD_KEYS) {
-                    put(k, ((cMs[k] ?: 0.0) + 12.0 * (pGlobal[k] ?: 0.1)) / (nMs + 12.0))
-                }
-            }
-        } else {
-            pGlobal
-        }
-
-        val rawHier = LinkedHashMap<String, Double>(MOOD_KEYS.size)
-        for (k in MOOD_KEYS) {
-            rawHier[k] = exp(
-                0.60 * ln(max(pSlot[k] ?: 1e-6, 1e-6)) +
-                    0.25 * ln(max(pMonth[k] ?: 1e-6, 1e-6)) +
-                    0.15 * ln(max(pGlobal[k] ?: 1e-6, 1e-6)),
-            )
-        }
-        val pHier = normalize(rawHier)
-
-        val rawBase = LinkedHashMap<String, Double>(MOOD_KEYS.size)
-        for (k in MOOD_KEYS) {
-            val clicks = max(0.0, cGlobal[k] ?: 0.0)
-            val imps = max(0.0, cImpressions[k] ?: 0.0)
-            val ignored = max(0.0, imps - clicks)
-            val ctr = (clicks + 1.0) / (clicks + ignored + 10.0)
-            val mCtr = clamp(ctr / 0.10, 0.35, 1.5)
-            rawBase[k] = max((pHier[k] ?: 1e-4) * mCtr, 1e-4)
-        }
-        return normalize(rawBase)
+        // The slot already shrinks toward global taste. Keep month and impression aggregates
+        // for history until the same season recurs and exposed choices can be joined.
+        return normalize(pSlot)
     }
 
     /** Zero-centered mobile sensor residual over all 10 categories (strictly zero sum, bounded [-0.8, 0.8]). */

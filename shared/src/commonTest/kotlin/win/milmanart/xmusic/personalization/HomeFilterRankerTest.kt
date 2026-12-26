@@ -173,6 +173,29 @@ class HomeFilterRankerTest {
     }
 
     @Test
+    fun directPredictionScoresTheWholeRowWithoutPromotingUnknowns() {
+        val titles = listOf("Подкасты", "Тренировка", "Новая категория", "Бодрость",
+            "Концентрация", "Сон", "Отдых", "Хорошее настроение", "Вечеринка")
+        val probs = mapOf("focus" to 0.30, "energize" to 0.18, "feel_good" to 0.16, "relax" to 0.12,
+            "workout" to 0.06, "party" to 0.01, "sleep" to 0.002)
+        val rec = HomeRecommendationUi(ready = true, moodProbs = probs)
+        val ranked = HomeFilterRanker.rank(titles, rec)
+
+        assertEquals(listOf(4, 6, 3, 7, 1, 8, 5, 2, 0), ranked.map { it.index })
+        assertTrue(ranked.zipWithNext().all { (a, b) -> a.relevance >= b.relevance && a.gradient >= b.gradient })
+        assertTrue(ranked[1].probability < ranked[2].probability)
+        assertEquals(0.0, ranked[7].probability)
+
+        val strongerHabit = HomeFilterRanker.rank(titles, rec.copy(moodProbs = probs + ("workout" to 0.26)))
+        assertEquals(listOf("focus", "workout", "relax"), strongerHabit.take(3).map { it.canonicalKey })
+
+        val tied = HomeFilterRanker.rank(titles, rec.copy(moodProbs = mapOf(
+            "relax" to 0.4, "energize" to 0.4, "sleep" to 0.1, "workout" to 0.1,
+        )))
+        assertEquals(listOf("energize", "relax", "workout", "sleep"), tied.take(4).map { it.canonicalKey })
+    }
+
+    @Test
     fun stableOrderForTiesAndEmptyPredictions() {
         assertTrue(HomeFilterRanker.rank(emptyList(), null).isEmpty())
 

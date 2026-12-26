@@ -192,14 +192,14 @@ class ResidualMlpModel(
     }
 }
 
-/** Mixes rules prior and candidate model probabilities: p_serve = (1 - alpha) * p0 + alpha * pModel. */
+/** Scale the learned residual in logit space. pModel is softmax(log(p0) + residual). */
 fun serveProbabilities(p0: List<Double>, pModel: List<Double>, alpha: Double): List<Double> {
     if (p0.isEmpty()) return emptyList()
     val a = alpha.takeIf { it.isFinite() }?.coerceIn(0.0, 0.5) ?: 0.0
     if (a == 0.0 || pModel.size != p0.size) return p0
-    val out = DoubleArray(p0.size) { i -> (1.0 - a) * p0[i] + a * pModel[i] }
-    val sum = out.sum().coerceAtLeast(1e-9)
-    return out.map { it / sum }
+    return softmax(DoubleArray(p0.size) { i ->
+        (1.0 - a) * safeLog(p0[i]) + a * safeLog(pModel[i])
+    }).toList()
 }
 
 data class TrainResult(
@@ -244,6 +244,7 @@ object ShadowTrainer {
         alpha: Double = 0.0,
         consecutiveWins: Int = 0,
         schema: FeatureSchema = FeatureSchemaV1,
+        validationAfterUtcMs: Long? = null,
         shouldContinue: () -> Boolean = { true },
     ): TrainResult? {
         val eligible = examples
@@ -282,9 +283,14 @@ object ShadowTrainer {
             .map { it.key }
         if (orderedSessions.size < 2) return null
         val valSessionCount = max(1, orderedSessions.size / 5)
-        val valSessions = orderedSessions.takeLast(valSessionCount).toSet()
-        val trainSet = prepared.filter { it.session !in valSessions }
+        val firstBySession = prepared.groupBy { it.session }.mapValues { (_, rows) -> rows.minOf { it.ts } }
+        val valSessions = orderedSessions.filter {
+            validationAfterUtcMs == null || firstBySession.getValue(it) > validationAfterUtcMs
+        }.takeLast(valSessionCount).toSet()
         val valSet = prepared.filter { it.session in valSessions }
+        val firstValidation = valSet.minOfOrNull { it.ts } ?: return null
+        val trainSet = prepared.groupBy { it.session }.values
+            .filter { rows -> rows.all { it.ts < firstValidation } }.flatten()
         if (trainSet.isEmpty() || valSet.isEmpty()) return null
 
         val effectiveN = prepared.sumOf { it.weight }
@@ -303,11 +309,11 @@ object ShadowTrainer {
             linear = linear.toArtifact(
                 "$tag-lin", generatorVersion, nowUtcMs, cutoff, dataGeneration, alpha, seed,
                 prepared.size, effectiveN, linValLoss, rulesValLoss, consecutiveWins,
-            ),
+            ).copy(observedThroughUtcMs = prepared.maxOf { it.ts }),
             mlp = mlp.toArtifact(
                 "$tag-mlp", generatorVersion, nowUtcMs, cutoff, dataGeneration, alpha, seed,
                 prepared.size, effectiveN, mlpValLoss, rulesValLoss, consecutiveWins,
-            ),
+            ).copy(observedThroughUtcMs = prepared.maxOf { it.ts }),
             rulesValLoss = rulesValLoss,
             linearValLoss = linValLoss,
             mlpValLoss = mlpValLoss,

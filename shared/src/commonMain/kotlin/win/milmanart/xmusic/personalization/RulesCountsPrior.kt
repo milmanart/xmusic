@@ -4,7 +4,7 @@ import kotlin.math.max
 
 /** Maps cached user playlists and YouTube Moods playlists into a deterministic candidate list. */
 object CandidateGenerator {
-    const val VERSION = "cand-v2"
+    const val VERSION = "cand-v3"
 
     fun canonicalPlaylistId(id: String): String = id.trim().removePrefix("VL")
 
@@ -94,7 +94,7 @@ data class RulesOutput(
  * NONE is a reject threshold (abstain), never a trained output class.
  */
 object RulesCountsPrior {
-    const val VERSION = "rules-v1"
+    const val VERSION = "rules-v3"
     const val MIN_TOP_PROB = 0.45
     const val MIN_MARGIN = 0.15
 
@@ -102,6 +102,7 @@ object RulesCountsPrior {
         snapshot: ContextSnapshot,
         habits: HabitSnapshot,
         candidates: List<RecommendationCandidate>,
+        moodProbs: Map<String, Double> = emptyMap(),
     ): RulesOutput {
         // Base weights (NONE reject weight = 2.0 so weak evidence abstains).
         var calm = 1.0
@@ -207,13 +208,29 @@ object RulesCountsPrior {
             else -> null
         }
 
-        // Candidate prior p0_i combines matching theme probability and decayed playlist popularity.
+        // A per-playlist time-of-day share, with backoff to global taste and a nonzero prior.
+        val keys = candidates.map { candidateHistoryKey(it.playlistId, it.candidateId) ?: it.candidateId }
+        val global = keys.map { max(0.0, habits.candidateCounts[it] ?: 0.0) }
+        val cell = keys.map { max(0.0, habits.candidateCellCounts["${snapshot.cellKey}|$it"] ?: 0.0) }
+        val globalTotal = global.sum() + candidates.size
+        val cellTotal = cell.sum()
         val rawCands = DoubleArray(candidates.size) { i ->
-            val c = candidates[i]
-            val tProb = themeMap[c.themeHint.name] ?: (1.0 / 3.0)
-            val themeBoost = if (topTheme != ThemeClass.NEUTRAL && c.themeHint == topTheme) 1.5 else 1.0
-            val popBoost = 1.0 + 0.15 * kotlin.math.ln(1.0 + max(0.0, c.recentPlayCount))
-            max(1e-4, tProb * themeBoost * popBoost)
+            val candidate = candidates[i]
+            val moodKey = candidate.moodCategoryId?.let(HomeFilterRanker::canonicalMoodKey)
+                ?: HomeFilterRanker.canonicalMoodKey(candidate.title)
+            val tProb = moodKey?.let(moodProbs::get) ?: if (moodProbs.isEmpty()) {
+                themeMap[candidate.themeHint.name] ?: (1.0 / 3.0)
+            } else {
+                val keysForTheme = when (candidate.themeHint) {
+                    ThemeClass.CALM -> listOf("relax", "sleep", "focus")
+                    ThemeClass.ENERGY -> listOf("energize", "workout", "party", "feel_good")
+                    else -> MoodPriorV2.MOOD_KEYS
+                }
+                keysForTheme.map { moodProbs[it] ?: 0.1 }.average()
+            }
+            val globalShare = (global[i] + 1.0) / globalTotal
+            val cellShare = (cell[i] + 5.0 * globalShare) / (cellTotal + 5.0)
+            max(1e-6, tProb * cellShare)
         }
         val cSum = rawCands.sum().coerceAtLeast(1e-9)
         val candPriors = rawCands.map { it / cSum }

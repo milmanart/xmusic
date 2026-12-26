@@ -2150,6 +2150,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val vocalReady = vocalOff && st.vocalMix >= 1000
         if (vocalReady && vocalOnAt > 0) {
             xlog("vocal off: instrumental after ${now - vocalOnAt} ms")
+            Telemetry.log("focus_first_audible", source = "FOCUS", payload = buildJsonObject {
+                put("elapsedMs", now - vocalOnAt)
+                put("source", offload?.focusBadge())
+            })
             vocalOnAt = 0L
         }
         val dlPct = (offload?.localState?.value as? win.milmanart.xmusic.offload.LocalFocusState.Downloading)?.pct

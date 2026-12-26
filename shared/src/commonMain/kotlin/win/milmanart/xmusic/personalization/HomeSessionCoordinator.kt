@@ -77,6 +77,7 @@ class HomeSessionCoordinator(
                 put("schemaHash", FeatureSchemaV2.SCHEMA_HASH)
                 put("preferredModel", m.preferredModel)
                 put("appliedAlpha", m.appliedAlpha)
+                put("evaluationAlpha", if (m.appliedAlpha <= 0.0) 0.25 else ShadowEvaluator.MAX_ALPHA)
                 put("recommendedAlpha", m.recommendedAlpha)
                 put("gateReason", m.gateReason)
                 put("rollbackTriggered", m.rollbackTriggered)
@@ -148,10 +149,22 @@ class HomeSessionCoordinator(
             if (cur.dismissed || cur.candidate != null) return false
             if (candidates.isEmpty()) return false
         }
-        val rules = RulesCountsPrior.score(snap, habits, candidates)
+        val ownDid = deviceIdProvider()
+        val nowMs = nowUtcMs()
+        val mergedMoods = MoodPriorV2.mergeAccountBuckets(
+            store.mergedPreferenceBuckets(nowMs, ownDid),
+            ownDid,
+            nowMs,
+        )
+        val moodProbs = MoodPriorV2.scoreMobile(snap, mergedMoods, alpha = 0.0)
+        val rules = RulesCountsPrior.score(snap, habits, candidates, moodProbs)
 
-        val linArtifact = registry.active("residual_linear")?.takeIf { it.dataGeneration == gen }
-        val mlpArtifact = registry.active("residual_mlp")?.takeIf { it.dataGeneration == gen }
+        val linArtifact = registry.active("residual_linear")?.takeIf {
+            it.dataGeneration == gen && it.generatorVersion == CandidateGenerator.VERSION
+        }
+        val mlpArtifact = registry.active("residual_mlp")?.takeIf {
+            it.dataGeneration == gen && it.generatorVersion == CandidateGenerator.VERSION
+        }
         val linModel = linArtifact?.let(ResidualLinearModel::fromArtifact)
         val mlpModel = mlpArtifact?.let(ResidualMlpModel::fromArtifact)
 
@@ -195,6 +208,7 @@ class HomeSessionCoordinator(
             nnProbs = nnProbs,
             servedProbs = servedProbs,
             themeProbs = rules.themeProbs,
+            moodProbs = moodProbs,
             recommendedCandidateId = chosenCand?.candidateId,
             recommendedTheme = if (chosenCand != null) rules.topTheme else null,
             abstained = chosenCand == null,
@@ -225,6 +239,7 @@ class HomeSessionCoordinator(
                 put("margin", pred.margin)
                 put("reasonText", rules.reasonText)
                 put("candidateCount", candidates.size)
+                put("moodProbs", buildJsonObject { moodProbs.forEach { (key, value) -> put(key, value) } })
                 put("alpha", pred.alpha)
                 put("modelVersion", pred.modelVersion)
                 put("linearModelVersion", pred.linearModelVersion)
@@ -247,14 +262,6 @@ class HomeSessionCoordinator(
             dataGeneration = gen,
         )
         store.appendEvent(predEvent, gen)
-        val ownDid = deviceIdProvider()
-        val nowMs = nowUtcMs()
-        val mergedMoods = MoodPriorV2.mergeAccountBuckets(
-            store.mergedPreferenceBuckets(nowMs, ownDid),
-            ownDid,
-            nowMs,
-        )
-        val moodProbs = MoodPriorV2.scoreMobile(snap, mergedMoods, alpha = 0.0)
         _lastPrediction.value = pred
         _ui.value = HomeRecommendationUi(
             predictionId = pred.predictionId,
@@ -396,8 +403,8 @@ class HomeSessionCoordinator(
             ex.priorProbs.size == ex.candidates.size
 
     /**
-     * Retrains shadow models (linear + MLP, schema v1 until v1/v2 comparison is reviewed) when eligible:
-     * max once per 24h and at least 10 new eligible examples after the persisted training cutoff.
+     * Retrains the linear model and MLP in shadow on prediction-time v2 features.
+     * Automatic training runs at most once per 24h with 10 new eligible examples after the last observed sample.
      * The data generation is captured BEFORE reading examples and checked again before activation, so eraseAll
      * can never be undone by a late worker.
      * Alpha stays at its current applied value; [ShadowMetrics.recommendedAlpha] is never auto-applied.
@@ -409,9 +416,13 @@ class HomeSessionCoordinator(
         val examples = store.allTrainingExamples().filter { it.dataGeneration == gen }
         val persisted = activeArtifact()
         val boundary = persisted?.let {
-            if (it.trainingCutoffUtcMs > 0L) it.trainingCutoffUtcMs else it.createdUtcMs
+            it.observedThroughUtcMs.takeIf { ts -> ts > 0L } ?: it.createdUtcMs
         }
-        val freshEligible = examples.count {
+        val trainExamples = examples.filter {
+            it.generatorVersion == CandidateGenerator.VERSION &&
+                ShadowTrainer.schemaSupportsExample(FeatureSchemaV2, it)
+        }
+        val freshEligible = trainExamples.count {
             isEligibleExample(it) && (boundary == null || it.createdUtcMs > boundary)
         }
         val lastTrainAt = maxOf(lastTrainUtcMs, persisted?.createdUtcMs ?: 0L)
@@ -421,12 +432,13 @@ class HomeSessionCoordinator(
         }
         val prevWins = maxOf(consecutiveWins, persisted?.consecutiveWins ?: 0)
         val result = ShadowTrainer.train(
-            examples = examples,
+            examples = trainExamples,
             dataGeneration = gen,
             nowUtcMs = now,
             alpha = currentAlpha,
             consecutiveWins = prevWins,
-            schema = FeatureSchemaV1,
+            schema = FeatureSchemaV2,
+            validationAfterUtcMs = boundary,
             shouldContinue = { store.historyEnabled() && store.dataGeneration() == gen },
         ) ?: return null
 

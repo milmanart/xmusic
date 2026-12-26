@@ -11,16 +11,39 @@ data class RankedFilterEntry(
     val gradient: Float,
     val isPodcast: Boolean,
     val theme: ThemeClass,
+    val relevance: Double = 0.0,
 )
 
 /**
  * Ranks native YouTube Music Home filter chips right after "All":
  * - Podcasts are always pinned to the very end (plain muted style, probability 0).
- * - Other chips are ordered by predicted probability descending from theme probabilities,
- *   contextual multipliers, and decayed personal mood-category habits.
+ * - The highest-probability moods lead. Remaining moods combine predicted probability and affinity to the leaders.
  * - Produces a normalized monochrome [RankedFilterEntry.gradient] (0..1) reflecting separation.
  */
 object HomeFilterRanker {
+    // Shared with the desktop ranker in personalization.py.
+    private val closeMoodGroups = listOf(
+        setOf("relax", "sleep"),
+        setOf("relax", "focus"),
+        setOf("relax", "sad", "romance"),
+        setOf("energize", "workout"),
+        setOf("energize", "party", "feel_good"),
+        setOf("energize", "commute", "feel_good"),
+    )
+    private val relatedMoodGroups = listOf(
+        setOf("sleep", "sad"),
+        setOf("focus", "commute"),
+        setOf("romance", "feel_good"),
+        setOf("workout", "party", "commute"),
+    )
+
+    private fun moodAffinityWeight(key: String?, leaders: Set<String>): Double = when {
+        key == null -> 0.5
+        key in leaders || closeMoodGroups.any { key in it && it.any(leaders::contains) } -> 1.0
+        relatedMoodGroups.any { key in it && it.any(leaders::contains) } -> 0.75
+        else -> 0.5
+    }
+
     fun isPodcast(title: String): Boolean {
         val s = title.lowercase()
         return "podcast" in s || "подкаст" in s
@@ -83,27 +106,36 @@ object HomeFilterRanker {
             return entries + podcasts
         }
 
-        // Direct 10-mood MoodPriorV2 (+ zero-centered mobile sensor/linear residual) ranking.
         if (rec.moodProbs.isNotEmpty()) {
-            data class DirectScored(val index: Int, val title: String, val key: String?, val score: Double, val theme: ThemeClass)
-            val direct = regular.map { (idx, title) ->
+            data class Mood(val index: Int, val title: String, val key: String?, val probability: Double)
+            val moods = regular.map { (idx, title) ->
                 val key = canonicalMoodKey(title)
-                val p = if (key != null) rec.moodProbs[key] ?: 0.05 else 0.05
-                DirectScored(idx, title, key, max(1e-4, p), CandidateGenerator.moodThemeHint(title))
+                val p = key?.let(rec.moodProbs::get)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+                Mood(idx, title, key, p)
             }
-            val sum = direct.sumOf { it.score }.coerceAtLeast(1e-9)
-            val sorted = direct.map { it to (it.score / sum) }
-                .sortedWith(compareByDescending<Pair<DirectScored, Double>> { it.second }.thenBy { it.first.index })
-            val maxP = sorted.first().second
-            val minP = sorted.last().second
-            val diff = maxP - minP
-            val spread = if (diff > 1e-6) (diff / max(maxP, 1e-6)).coerceIn(0.35, 1.0).toFloat() else 0f
-            val rankedDirect = sorted.map { (item, prob) ->
-                val g = if (sorted.size <= 1 || diff <= 1e-6) 0f
-                else (((prob - minP) / diff).toFloat().coerceIn(0f, 1f) * spread).coerceIn(0f, 1f)
-                RankedFilterEntry(item.index, item.title, item.key, prob, g, false, item.theme)
-            }
-            return rankedDirect + podcasts
+            val total = moods.sumOf { it.probability }.takeIf { it > 0.0 } ?: 1.0
+            val top = moods.maxOf { it.probability }
+            val leaders = moods.filter { it.probability > 0.0 && it.probability == top }
+                .mapNotNull { it.key }.toSet()
+            val ranked = moods
+                .map { it to (it.probability / total * moodAffinityWeight(it.key, leaders)) }
+                .sortedWith(compareByDescending<Pair<Mood, Double>> { it.second }
+                    .thenByDescending { it.first.probability }.thenBy { it.first.index })
+            val topScore = ranked.first().second
+            val bottomScore = ranked.lastOrNull { it.second > 0.0 }?.second ?: 0.0
+            return ranked.map { (mood, score) ->
+                val gradient = if (score > 0.0 && topScore > 0.0) (score - bottomScore) / topScore else 0.0
+                RankedFilterEntry(
+                    index = mood.index,
+                    title = mood.title,
+                    canonicalKey = mood.key,
+                    probability = mood.probability / total,
+                    gradient = gradient.toFloat(),
+                    isPodcast = false,
+                    theme = CandidateGenerator.moodThemeHint(mood.title),
+                    relevance = score,
+                )
+            } + podcasts
         }
 
         val rawCalm = (rec.themeProbs[ThemeClass.CALM.name] ?: (1.0 / 3.0)).coerceAtLeast(0.0)

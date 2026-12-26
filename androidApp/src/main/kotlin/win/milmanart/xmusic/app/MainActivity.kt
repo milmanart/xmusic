@@ -23,6 +23,10 @@ import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -48,6 +52,7 @@ import win.milmanart.xmusic.ui.PersonalizationSettingsCard
 import win.milmanart.xmusic.xlog
 
 class MainActivity : ComponentActivity() {
+    private var focusPrewarm: Job? = null
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         Telemetry.log(
             "notification_permission",
@@ -470,6 +475,19 @@ class MainActivity : ComponentActivity() {
         app.updates.onForeground(this)
         // Same for the playback service: Android may have refused the background start while music was queued.
         PlaybackService.retryPending(this)
+        app.localFocus.setPrewarmForeground(true)
+        focusPrewarm?.cancel()
+        focusPrewarm = lifecycleScope.launch {
+            // Render the first screen before opening a native model. A linked account gets a
+            // brief chance to report a PC host, even though no track or Focus toggle is required.
+            delay(200L)
+            if (app.connect.ui.value.linked && !app.connect.ui.value.ready) {
+                withTimeoutOrNull(600L) { app.connect.ui.first { it.ready || !it.linked } }
+            }
+            app.localFocus.prewarmCachedFocus {
+                !app.connect.ui.value.remoteActive && !app.offload.hasViableHost()
+            }
+        }
         // Fresh Home session snapshot & score on each foreground return (no 30-min lock), off the main thread.
         lifecycleScope.launch(app.personalizationDispatcher) {
             runCatching { app.homeSession.startFreshSession() }
@@ -478,6 +496,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        focusPrewarm?.cancel()
+        focusPrewarm = null
+        (application as XMusicApp).localFocus.setPrewarmForeground(false)
         (application as XMusicApp).homeSession.onBackground()
         (application as XMusicApp).updates.onBackground(this)
         super.onPause()

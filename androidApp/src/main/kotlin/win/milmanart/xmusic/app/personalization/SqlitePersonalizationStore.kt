@@ -328,6 +328,22 @@ class SqlitePersonalizationStore(context: Context) :
         rows
     }
 
+    /** Uses the same order as the upload cursor so a backlog or tied timestamps cannot skip rows. */
+    fun eventsAfter(ts: Long, eventId: String, limit: Int): List<AnalyticsEvent> = synchronized(lock) {
+        val rows = ArrayList<AnalyticsEvent>()
+        readableDatabase.rawQuery(
+            "SELECT json FROM events WHERE created_utc_ms >= ? AND " +
+                "(created_utc_ms > ? OR event_id > ?) ORDER BY created_utc_ms, event_id LIMIT ?",
+            arrayOf(ts.toString(), ts.toString(), eventId, limit.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                runCatching { json.decodeFromString(AnalyticsEvent.serializer(), cursor.getString(0)) }
+                    .getOrNull()?.let(rows::add)
+            }
+        }
+        rows
+    }
+
     /** Streams every stored event as one JSON object per line without loading the whole table into memory. */
     fun exportEventsJsonl(out: OutputStream): Int {
         var count = 0

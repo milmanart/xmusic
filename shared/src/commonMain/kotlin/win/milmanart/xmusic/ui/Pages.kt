@@ -420,6 +420,9 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
                     put("probs", buildJsonArray {
                         orderedFilters.forEach { (_, e) -> add(JsonPrimitive(e.probability)) }
                     })
+                    put("relevance", buildJsonArray {
+                        orderedFilters.forEach { (_, e) -> add(JsonPrimitive(e.relevance)) }
+                    })
                 },
             )
         }
@@ -455,7 +458,24 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
                     selected = filter,
                     all = tr("Все", "All"),
                     sessionId = homeRec?.sessionId,
-                    onMoodChipsVisible = onMoodChipsVisible,
+                    predictionId = homeRec?.predictionId,
+                    onMoodChipsVisible = { session, items ->
+                        items.forEach { (key, rank) ->
+                            Telemetry.log(
+                                "home_filter_impression",
+                                source = "HOME",
+                                predictionId = homeRec?.predictionId,
+                                label = key,
+                                payload = buildJsonObject {
+                                    put("sessionId", session)
+                                    put("canonicalKey", key)
+                                    put("rank", rank)
+                                    put("probability", orderedFilters.getOrNull(rank)?.second?.probability)
+                                },
+                            )
+                        }
+                        onMoodChipsVisible?.invoke(session, items)
+                    },
                 ) { chosen, rank, entry ->
                     if (chosen != cache.homeFilter) {
                         Telemetry.log(
@@ -468,6 +488,7 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
                                 put("to", chosen?.title ?: "all")
                                 put("rank", rank)
                                 entry?.let {
+                                    put("canonicalKey", it.canonicalKey)
                                     put("probability", it.probability)
                                     put("isPodcast", it.isPodcast)
                                 }
@@ -577,14 +598,15 @@ private fun HomeFilters(
     selected: HomeFilter?,
     all: String,
     sessionId: String? = null,
+    predictionId: String? = null,
     onMoodChipsVisible: ((String, List<Pair<String, Int>>) -> Unit)? = null,
     onSelect: (HomeFilter?, Int, RankedFilterEntry?) -> Unit,
 ) {
     val rowState = rememberLazyListState()
-    val reportedKeys = remember(sessionId) { mutableSetOf<String>() }
+    val reportedKeys = remember(sessionId, predictionId) { mutableSetOf<String>() }
     val currentFilters by rememberUpdatedState(filters)
     val currentOnVisible by rememberUpdatedState(onMoodChipsVisible)
-    LaunchedEffect(rowState, sessionId) {
+    LaunchedEffect(rowState, sessionId, predictionId) {
         val sid = sessionId ?: return@LaunchedEffect
         fun currentlyVisibleKeys(): Set<String> {
             val info = rowState.layoutInfo

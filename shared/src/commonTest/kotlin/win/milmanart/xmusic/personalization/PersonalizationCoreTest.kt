@@ -501,8 +501,8 @@ class PersonalizationCoreTest {
                 generatorVersion = CandidateGenerator.VERSION, rulesVersion = RulesCountsPrior.VERSION,
                 schemaHash = FeatureSchemaV2.SCHEMA_HASH, candidates = testCandidates,
                 linearModelVersion = "lin-v1", nnModelVersion = "nn-v1",
-                rulesProbs = listOf(0.45, 0.30, 0.25), linearProbs = listOf(0.10, 0.80, 0.10),
-                nnProbs = listOf(0.10, 0.80, 0.10), servedProbs = listOf(0.45, 0.30, 0.25),
+                rulesProbs = listOf(0.30, 0.45, 0.25), linearProbs = listOf(0.10, 0.80, 0.10),
+                nnProbs = listOf(0.10, 0.80, 0.10), servedProbs = listOf(0.30, 0.45, 0.25),
                 recommendedCandidateId = "curated:energy", impressionLogged = true,
             )
             predictions += pred
@@ -520,7 +520,7 @@ class PersonalizationCoreTest {
                 generatorVersion = CandidateGenerator.VERSION, predictionId = pid, sessionId = session,
                 snapshot = snapshot(utcMs = ts), habits = HabitSnapshot(), candidates = testCandidates,
                 targetCandidateId = "curated:energy", candidateCovered = true,
-                priorProbs = listOf(0.45, 0.30, 0.25), effectiveWeight = 1.0, prompted = false,
+                priorProbs = listOf(0.30, 0.45, 0.25), effectiveWeight = 1.0, prompted = false,
                 origin = ChoiceOrigin.PHONE_LOCAL, predictionShown = true, habitsSchemaVersion = "v2", dataGeneration = 1L,
             )
         }
@@ -539,6 +539,15 @@ class PersonalizationCoreTest {
         assertEquals("promote_to_0.25", m.gateReason)
         // Coordinator does not apply diagnostics automatically: appliedAlpha stays 0.
         assertEquals(0.0, m.appliedAlpha)
+
+        // The raw correction wins, but at 25% the replacement is underconfident.
+        // Promoting a different distribution than the one tested would hide this.
+        val caution = ShadowEvaluator.evaluate(
+            predictions.map { it.copy(rulesProbs = listOf(0.45, 0.30, 0.25)) }, choices, examples,
+            currentAlpha = 0.0, consecutiveWins = 2,
+        )
+        assertEquals(0.0, caution.recommendedAlpha)
+        assertEquals("calibration_degraded", caution.gateReason)
     }
 
     @Test

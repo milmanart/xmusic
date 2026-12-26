@@ -291,6 +291,11 @@ class OffloadClient(
         }
     }
 
+    fun hasViableHost(): Boolean {
+        val ui = connect()?.ui?.value ?: return false
+        return ui.ready && pickBestHost(ui.devices, ui.host, ui.deviceId) != null
+    }
+
     private suspend fun step() {
         val c = connect()
         if (!enabled) {
