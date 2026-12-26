@@ -1,0 +1,27 @@
+plugins {
+    alias(libs.plugins.android.application) apply false
+    alias(libs.plugins.android.kmp.library) apply false
+    alias(libs.plugins.kotlin.multiplatform) apply false
+    alias(libs.plugins.kotlin.serialization) apply false
+    alias(libs.plugins.compose.compiler) apply false
+    alias(libs.plugins.compose.multiplatform) apply false
+}
+
+// Native xcore directory passed to every desktopTest JVM as `xmusic.xcore.dir`:
+// -PxcoreDir=<path relative to unified/ or absolute>, or `native/xcore/build/windows-x64` when it exists.
+val xcoreDir: String? = run {
+    val prop = providers.gradleProperty("xcoreDir").orNull
+    when {
+        prop != null -> rootProject.file(prop).absolutePath
+        rootProject.file("native/xcore/build/windows-x64").isDirectory -> rootProject.file("native/xcore/build/windows-x64").absolutePath
+        else -> null
+    }
+}
+
+subprojects {
+    if (xcoreDir != null) {
+        tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+            systemProperty("xmusic.xcore.dir", xcoreDir)
+        }
+    }
+}

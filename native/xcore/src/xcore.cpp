@@ -1,0 +1,173 @@
+// C ABI wrappers around xc::Engine / xc::Track.
+#include "xcore.h"
+
+#include <atomic>
+#include <memory>
+#include <new>
+
+#include "engine.h"
+#include "mdx_stft.h"
+#include "track.h"
+
+struct xc_engine {
+    std::unique_ptr<xc::Engine> e;
+};
+
+struct xc_track {
+    std::shared_ptr<xc::Track> t;
+    xc_engine* owner;
+};
+
+namespace {
+// Host tracks belong to no engine, so their ids come from a process-wide counter that never repeats.
+std::atomic<int64_t> g_host_track_ids{0};
+}  // namespace
+
+extern "C" {
+
+xc_engine* xc_engine_create(int32_t sample_rate, int32_t period_ms) {
+    try {
+        auto h = std::make_unique<xc_engine>();
+        h->e = std::make_unique<xc::Engine>(sample_rate, period_ms);
+        return h.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void xc_engine_destroy(xc_engine* e) { delete e; }
+int xc_engine_start(xc_engine* e) { return e ? e->e->start() : XC_ERR_ARG; }
+int xc_engine_stop(xc_engine* e) { return e ? e->e->stop() : XC_ERR_ARG; }
+
+int xc_engine_set_track(xc_engine* e, xc_track* t, int64_t start_sample) {
+    if (!e) return XC_ERR_ARG;
+    return e->e->set_track(t ? t->t : nullptr, start_sample);
+}
+
+int xc_engine_set_next(xc_engine* e, xc_track* t) {
+    if (!e) return XC_ERR_ARG;
+    return e->e->set_next(t ? t->t : nullptr);
+}
+
+int xc_engine_play(xc_engine* e, int32_t fade_ms) { return e ? e->e->play(fade_ms) : XC_ERR_ARG; }
+int xc_engine_pause(xc_engine* e, int32_t fade_ms) { return e ? e->e->pause(fade_ms) : XC_ERR_ARG; }
+int xc_engine_seek(xc_engine* e, int64_t sample) { return e ? e->e->seek(sample) : XC_ERR_ARG; }
+void xc_engine_set_volume(xc_engine* e, float volume) { if (e) e->e->set_volume(volume); }
+void xc_engine_set_vocal_off(xc_engine* e, int32_t on) { if (e) e->e->set_vocal_off(on != 0); }
+void xc_engine_tap_start(xc_engine* e, int64_t frames) { if (e && frames > 0) e->e->tap_start(frames); }
+int64_t xc_engine_tap_read(xc_engine* e, float* dst, int64_t max_frames) {
+    return (e && dst) ? e->e->tap_read(dst, max_frames) : 0;
+}
+
+int xc_engine_status_get(xc_engine* e, xc_engine_status* out) {
+    if (!e || !out) return XC_ERR_ARG;
+    e->e->status(out);
+    return XC_OK;
+}
+
+int xc_engine_poll_event(xc_engine* e, xc_event* out) {
+    if (!e || !out) return 0;
+    return e->e->poll_event(out) ? 1 : 0;
+}
+
+xc_track* xc_track_create(xc_engine* e, int64_t content_length, int64_t index_end) {
+    if (!e || content_length <= 0) return nullptr;
+    try {
+        auto h = std::make_unique<xc_track>();
+        h->t = std::make_shared<xc::Track>(e->e->next_track_id(), e->e->shared(), content_length, index_end);
+        h->owner = e;
+        return h.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void xc_track_release(xc_track* t) { delete t; }
+
+int xc_track_feed(xc_track* t, int64_t offset, const uint8_t* data, size_t len) {
+    return t ? t->t->feed(offset, data, len) : XC_ERR_ARG;
+}
+
+int xc_track_next_fetch(xc_track* t, int32_t max_len, int64_t* from, int64_t* to) {
+    if (!t || !from || !to) return 0;
+    return t->t->next_fetch(max_len, from, to) ? 1 : 0;
+}
+
+void xc_track_set_fetch_limit_ms(xc_track* t, int64_t ms) { if (t) t->t->set_fetch_limit_ms(ms); }
+
+int xc_track_info_get(xc_track* t, xc_track_info* out) {
+    if (!t || !out) return XC_ERR_ARG;
+    t->t->info(out);
+    return XC_OK;
+}
+
+int64_t xc_track_id(xc_track* t) { return t ? t->t->id : 0; }
+
+size_t xc_track_read_bytes(xc_track* t, int64_t offset, uint8_t* dst, size_t len) {
+    return t && dst ? t->t->read_bytes(offset, dst, len) : 0;
+}
+
+int xc_track_cluster_at(xc_track* t, int64_t sample, int64_t* offset, int64_t* cluster_sample, int64_t* cluster_end) {
+    if (!t || !offset || !cluster_sample || !cluster_end) return XC_ERR_ARG;
+    return t->t->cluster_at(sample, offset, cluster_sample, cluster_end);
+}
+
+int64_t xc_track_init_size(xc_track* t) { return t ? t->t->init_size() : 0; }
+
+int xc_track_inst_write(xc_track* t, uint32_t epoch, int64_t first_sample, const int16_t* pcm, size_t frames) {
+    if (!t || !pcm) return XC_ERR_ARG;
+    return t->t->inst_write(epoch, first_sample, pcm, frames);
+}
+
+uint32_t xc_track_inst_reset(xc_track* t) { return t ? t->t->inst_reset() : 0; }
+int64_t xc_track_inst_ready_until(xc_track* t, int64_t from) { return t ? t->t->inst_ready_until(from) : from; }
+
+int xc_track_host_inst_write(xc_track* t, uint32_t epoch, int64_t first_sample, const int16_t* pcm, size_t frames) {
+    if (!t || !pcm) return XC_ERR_ARG;
+    return t->t->inst_write(epoch, first_sample, pcm, frames, true);
+}
+
+uint32_t xc_track_host_inst_reset(xc_track* t) { return t ? t->t->inst_reset(true) : 0; }
+int64_t xc_track_host_inst_ready_until(xc_track* t, int64_t from) { return t ? t->t->inst_ready_until(from, true) : from; }
+int xc_track_host_inst_selected(xc_track* t) { return t && t->t->host_inst_selected.load(std::memory_order_relaxed); }
+
+size_t xc_track_orig_read(xc_track* t, int64_t first_sample, int16_t* dst, size_t frames) {
+    return t ? t->t->orig_read(first_sample, dst, frames) : 0;
+}
+
+int xc_mdx_forward(const int16_t* pcm48, size_t n48, float* spec_out) {
+    return xc::mdx::forward(pcm48, n48, spec_out) ? XC_OK : XC_ERR_ARG;
+}
+
+int xc_mdx_inverse(const float* spec_in, float compensate, int16_t* pcm48_out, size_t n48_out) {
+    return xc::mdx::inverse(spec_in, compensate, pcm48_out, n48_out) ? XC_OK : XC_ERR_ARG;
+}
+
+xc_track* xc_host_track_create(int64_t content_length, int64_t index_end) {
+    if (content_length <= 0) return nullptr;
+    try {
+        auto h = std::make_unique<xc_track>();
+        // Its own Shared: callback_idle stays true and wake() is a no-op (no engine, no decoder worker).
+        auto sh = std::make_shared<xc::Shared>();
+        h->t = std::make_shared<xc::Track>(g_host_track_ids.fetch_add(1) + 1, sh, content_length, index_end);
+        h->owner = nullptr;
+        return h.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+int64_t xc_host_track_decode(xc_track* t, int64_t from, int64_t to) {
+    if (!t) return XC_ERR_ARG;
+    if (from < 0) from = 0;
+    if (to < from) return XC_ERR_ARG;
+    return t->t->host_decode(from, to, 64);
+}
+
+void xc_host_track_evict(xc_track* t, int64_t keep_from, int64_t keep_to) {
+    if (t) t->t->evict_range(keep_from, keep_to);
+}
+
+const char* xc_version(void) { return "xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)"; }
+
+}  // extern "C"

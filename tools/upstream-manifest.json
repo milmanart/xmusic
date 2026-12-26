@@ -1,0 +1,806 @@
+{
+    "schemaVersion":  1,
+    "upstreamRoot":  "old/xmusic-mobile",
+    "targetRoot":  ".",
+    "generatedBy":  "tools/sync-mobile.ps1",
+    "entries":  [
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/audio/AudioEngine.android.kt",
+                        "target":  "audio/src/androidMain/kotlin/win/milmanart/xmusic/audio/AudioEngine.android.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "4cfb01173dd5fccf613b4b5fcb58d97dbfb55489ff49610e38b732f1374b112a",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/audio/MdxNative.kt",
+                        "target":  "audio/src/androidMain/kotlin/win/milmanart/xmusic/audio/MdxNative.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "d763d0b088f2125a530bea09ef5900803a93a4c3c5a44f5d5722fe89c8863cd3",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/audio/XCoreNative.kt",
+                        "target":  "audio/src/androidMain/kotlin/win/milmanart/xmusic/audio/XCoreNative.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "8c893c5a3826545ced2b38fcce13d7a1c54a390d73004c1d703136c3ee31f3c5",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/audio/AudioEngine.kt",
+                        "target":  "audio/src/commonMain/kotlin/win/milmanart/xmusic/audio/AudioEngine.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "a6c58cd48caf8246914c99b966e661317a9877a5da53d0e1c1377d33f0d8d797",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/iosMain/kotlin/win/milmanart/xmusic/audio/AudioEngine.ios.kt",
+                        "target":  "audio/src/iosMain/kotlin/win/milmanart/xmusic/audio/AudioEngine.ios.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "38424372c80cf5b98cb7d9e5b6d2b811e11cc78e944f612fda023f6395959ca3",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/audiomood/DspFeatureExtractor.kt",
+                        "target":  "audiomood/src/commonMain/kotlin/win/milmanart/xmusic/audiomood/DspFeatureExtractor.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "2f31414e1d6cb9d02e07b3ab53051618ae17035004a7c65f10c7b67ab81b394a",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/audiomood/MelFrontend96.kt",
+                        "target":  "audiomood/src/commonMain/kotlin/win/milmanart/xmusic/audiomood/MelFrontend96.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "a0db68d96fb3e5a1e79d94a615922bc3d5d48ebca927035df65b49ccc639c6c5",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/audiomood/StreamingMoodAggregator.kt",
+                        "target":  "audiomood/src/commonMain/kotlin/win/milmanart/xmusic/audiomood/StreamingMoodAggregator.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "e1fb8022c3905b7779dccfb40d1e8103cfc631872c23c9e1fdd222976d6df436",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/audiomood/AudioMoodTest.kt",
+                        "target":  "audiomood/src/commonTest/kotlin/win/milmanart/xmusic/audiomood/AudioMoodTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "b541e707d87fedb2ff62401252e59d94c9a3833b0e81c121e341892aeb49cfe7",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/AppLanguage.android.kt",
+                        "target":  "base/src/androidMain/kotlin/win/milmanart/xmusic/AppLanguage.android.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "bdc3d872f7194e64c60d5b05e35b599a93e81d13434735f69c320c5b0a8122dd",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/Platform.android.kt",
+                        "target":  "base/src/androidMain/kotlin/win/milmanart/xmusic/Platform.android.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "9407fc199470ddecae637416852368db1d13b90e330132019b81c8313d99e3c6",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/CrashLog.kt",
+                        "target":  "base/src/commonMain/kotlin/win/milmanart/xmusic/CrashLog.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "dcd0cb08e393b9835b8285d81c5dec09410d8b64934cd21b4d1cc84d6c525113",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/diagnostics/StructuredLog.kt",
+                        "target":  "base/src/commonMain/kotlin/win/milmanart/xmusic/diagnostics/StructuredLog.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "dec517502434de88c998b6d29ff9630d1ca9c9ee7897df1a9283d40e63a86530",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/Lang.kt",
+                        "target":  "base/src/commonMain/kotlin/win/milmanart/xmusic/Lang.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "dfde3635344e132de7deca8bf55caf9c1604ea14d78cda5cd338498022ae69a8",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/Platform.kt",
+                        "target":  "base/src/commonMain/kotlin/win/milmanart/xmusic/Platform.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "63b9f5aaaa0acc0b03707379f62d3e8fd2684eecdea9287ce7e06c53fd7dd48b",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/diagnostics/StructuredLogTest.kt",
+                        "target":  "base/src/commonTest/kotlin/win/milmanart/xmusic/diagnostics/StructuredLogTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "0f8c1dfef062d9047144923124cf16afe09b12434a703d4a0595afbcbcaa96ed",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/iosMain/kotlin/win/milmanart/xmusic/AppLanguage.ios.kt",
+                        "target":  "base/src/iosMain/kotlin/win/milmanart/xmusic/AppLanguage.ios.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "41fb52cf5dc8ff64673ca2effff379abd6d0817c7dd112286cadea53c022ee43",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/iosMain/kotlin/win/milmanart/xmusic/Platform.ios.kt",
+                        "target":  "base/src/iosMain/kotlin/win/milmanart/xmusic/Platform.ios.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "fb17edaa575dae2f4d017daf715b8d292bb61ef8ca1e93576f3b933d7d1dff64",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/connect/ConnectHttp.android.kt",
+                        "target":  "connect/src/androidMain/kotlin/win/milmanart/xmusic/connect/ConnectHttp.android.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "242505dbeb8a011fa4ae9e6b73099956104f8469194d8a0b5dfbb5c1a692f66a",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/connect/KeystoreSecretStore.kt",
+                        "target":  "connect/src/androidMain/kotlin/win/milmanart/xmusic/connect/KeystoreSecretStore.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "3c9a5a712cda7461b47bcd0e532cc48270b2808714462285bef5d4421852b3db",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/connect/ConnectClient.kt",
+                        "target":  "connect/src/commonMain/kotlin/win/milmanart/xmusic/connect/ConnectClient.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "24fa31dfdbd7dddb088583b8cc66c6f139c162ddf58de083c170133af108422c",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/connect/ConnectHttp.kt",
+                        "target":  "connect/src/commonMain/kotlin/win/milmanart/xmusic/connect/ConnectHttp.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "86a5d380bdfc4333c3ba0d2b3f43665964e774b89f14f485345b57acee33e8e5",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/connect/ConnectModels.kt",
+                        "target":  "connect/src/commonMain/kotlin/win/milmanart/xmusic/connect/ConnectModels.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "8fdf8803e0cd532fe6b6f6f32fd2c2203af3c0b732506c843a82576355fe567e",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/connect/SecretStore.kt",
+                        "target":  "connect/src/commonMain/kotlin/win/milmanart/xmusic/connect/SecretStore.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "4bfa94fd53cd30f027bd023f40bd140779133f5b1894cf90936d46785ff38def",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/connect/ConnectHostTest.kt",
+                        "target":  "connect/src/commonTest/kotlin/win/milmanart/xmusic/connect/ConnectHostTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "69c54523417881f1c7b282fa1bfdb13ddf22b2defd2210fcea840eb1d9c7cf41",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/connect/RemotePlaybackTest.kt",
+                        "target":  "connect/src/commonTest/kotlin/win/milmanart/xmusic/connect/RemotePlaybackTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "3c831676d14e7b62d84946baa2fca97941315f639098b0030cfc7cf9611b9b81",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/iosMain/kotlin/win/milmanart/xmusic/connect/ConnectHttp.ios.kt",
+                        "target":  "connect/src/iosMain/kotlin/win/milmanart/xmusic/connect/ConnectHttp.ios.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "00a7ce32f80ed3f86d4e18788d64abde8486129bef088eeb0e8a0b2977e65651",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/innertube/AudioQualityPolicy.kt",
+                        "target":  "net/src/commonMain/kotlin/win/milmanart/xmusic/innertube/AudioQualityPolicy.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "5ac1d6dab0437e2cd6e241d8fce4e5aa7a91037ad10d7de3196492511a02e9ad",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/innertube/InnerTube.kt",
+                        "target":  "net/src/commonMain/kotlin/win/milmanart/xmusic/innertube/InnerTube.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "1015973d6c66b9d59b718c3e8079afdc3fa031239647657ea8b092d87388b605",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/innertube/JsChallengeSolver.kt",
+                        "target":  "net/src/commonMain/kotlin/win/milmanart/xmusic/innertube/JsChallengeSolver.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "e9d02f3d3d93ae3442c2998b5977290950e5cf883a5833632b5c7da3d7335878",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/innertube/JsonPath.kt",
+                        "target":  "net/src/commonMain/kotlin/win/milmanart/xmusic/innertube/JsonPath.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "cf7b5babdb6928de91e87cfe88801ffdc37e1281604ff86e5092e927154be888",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/innertube/Models.kt",
+                        "target":  "net/src/commonMain/kotlin/win/milmanart/xmusic/innertube/Models.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "a4a7b7ee0ae01b88c77288372908bd101a1ad2353fc1e700861c1a1d52944797",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/innertube/ArtistPageTest.kt",
+                        "target":  "net/src/commonTest/kotlin/win/milmanart/xmusic/innertube/ArtistPageTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "5e3e361a47c8fd5d460ce6df473c8f10b3562beb1e451d9abfe2fcb891e197a7",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/innertube/AudioQualityPolicyTest.kt",
+                        "target":  "net/src/commonTest/kotlin/win/milmanart/xmusic/innertube/AudioQualityPolicyTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "8d6ed1367d36c4166fa5063f4aa95485be686732fe7363581efdf16e71e51f09",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/innertube/CaptionSelectionTest.kt",
+                        "target":  "net/src/commonTest/kotlin/win/milmanart/xmusic/innertube/CaptionSelectionTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "372e0d575a6f635ff51ac324f9df102496f820199ae48a670379af14a3e00b15",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/innertube/InnerTubeGenresTest.kt",
+                        "target":  "net/src/commonTest/kotlin/win/milmanart/xmusic/innertube/InnerTubeGenresTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "426a89198f3224c97c4ba8df6f2f2071a444bcb31624e709bc1537a6f267a1d1",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/innertube/InnerTubePremiumTest.kt",
+                        "target":  "net/src/commonTest/kotlin/win/milmanart/xmusic/innertube/InnerTubePremiumTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "873d12fe87f952cad0cb4e2f39843abce5944ea78f2f0e97bf23bfbd697b7fbb",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/innertube/SameSongKeyTest.kt",
+                        "target":  "net/src/commonTest/kotlin/win/milmanart/xmusic/innertube/SameSongKeyTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "374c0fd94d5f2f110e211d6b12a2194baff878f56c301f4fc54bd5cd148bd834",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/offload/host/AnswererHostLink.kt",
+                        "target":  "offload/src/androidMain/kotlin/win/milmanart/xmusic/offload/host/AnswererHostLink.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "4f446c82e6f625f3bca829ff78f7748eb72d4912646116698ab8787a3f746860",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/offload/host/XcoreHostSource.kt",
+                        "target":  "offload/src/androidMain/kotlin/win/milmanart/xmusic/offload/host/XcoreHostSource.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "6dfa1523f2abf49140364aba653728ddbbf086e83d455b390ae1d3beb16dba32",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/offload/RtcLink.android.kt",
+                        "target":  "offload/src/androidMain/kotlin/win/milmanart/xmusic/offload/RtcLink.android.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "a3e1ef6ca55fa9133bb72283f39a7863a9dd83e1643b66e1a8857281ce9f3562",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/FocusHostCore.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/FocusHostCore.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "73f64adaf5fba56d085c913db7123211ad49181bd8e473570c11cfa7c2a89bba",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/HostGrid.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/HostGrid.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "a399570cc7d3c7a334d113160a9c4d90f0a7bcfbdde106688a15a0b52d36bd99",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/HostLink.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/HostLink.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "a0c4d9d3863241721389b00ac7f8c05359e39209a43205b745a62e3b79e33c05",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/HostSeparator.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/HostSeparator.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "47a8e2475873ab20f130106d1db61b64b9d624716a210ea16131fe8bfe98b3e0",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/HostSource.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/host/HostSource.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "a3faa02e58e63959aefbafade07fb768eeeef7577b483cb28d610aa632c9016d",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/IceFilter.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/IceFilter.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "0a9fee559dd442219ece455081dcac954289d1299ac2103f65507f27c9bc09d2",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/LocalFocus.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/LocalFocus.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "45bff67c20ce9cc0109b1a5829cb45afb1d9abef0d14a8cbc11f1505d4f5ba3d",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/OffloadClient.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/OffloadClient.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "efdac3ad057312aa51e237230dd88ebcf57fd3db5c4cc25474287fd3478a6cd3",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/RtcLink.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/RtcLink.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "9e6fd49111ceab63f40a3a35c6034da1d52b13a64c68fbe1dcdf0d70b2bced8f",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/offload/XaFrame.kt",
+                        "target":  "offload/src/commonMain/kotlin/win/milmanart/xmusic/offload/XaFrame.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "77999edce46465446a41ea5df5c1ac22fb5a298c0bbb7a60f578f54012ca8d0c",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/offload/host/FocusHostCoreTest.kt",
+                        "target":  "offload/src/commonTest/kotlin/win/milmanart/xmusic/offload/host/FocusHostCoreTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "7ba9af0a40edda6693335192ba2cf3e4b7439df093d1760113aa6e7a62152b45",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/offload/host/HostTestSupport.kt",
+                        "target":  "offload/src/commonTest/kotlin/win/milmanart/xmusic/offload/host/HostTestSupport.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "4f12da887ffb7b5ce39dac93bb437533803b8f3ac2da2591281566f965421c3b",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/offload/IceFilterTest.kt",
+                        "target":  "offload/src/commonTest/kotlin/win/milmanart/xmusic/offload/IceFilterTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "56c033777f9a55b19782b869acf050d4ed5f7843cf64642923cc4f946f460433",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/offload/OffloadClientTest.kt",
+                        "target":  "offload/src/commonTest/kotlin/win/milmanart/xmusic/offload/OffloadClientTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "1b6bc906e24ae4e6563cf059d92a9b890e86ec07f3ed6d7a30d16966cbc3b605",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/offload/XaFrameTest.kt",
+                        "target":  "offload/src/commonTest/kotlin/win/milmanart/xmusic/offload/XaFrameTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "2a773c92fe39e603aca56e2dfb78ef7ea0396d5975518e3e52346cb3b363e53a",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/iosMain/kotlin/win/milmanart/xmusic/offload/RtcLink.ios.kt",
+                        "target":  "offload/src/iosMain/kotlin/win/milmanart/xmusic/offload/RtcLink.ios.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "dbbb487cac9704c63b7f9dac3e3da9d578bc24e4958d52145823c651647f9577",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/ChoiceTracker.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/ChoiceTracker.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "7fa9f5353bae236c17aaf02bce81bf37e5f4df54025dfb72b260d61b3561d9cd",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/CryptoHash.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/CryptoHash.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "b9a84886bf96427f763334d599c19bd67fa4dad9d01d1297f7941c9e5dfa2e32",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/FeatureSchemaV1.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/FeatureSchemaV1.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "f75e807e1bb64358f569ccf06ef86b1fa6f3bb1c328717b372fc720839198001",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/FeatureSchemaV2.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/FeatureSchemaV2.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "162978a94677263efc78c4b7a2bced76e3faeb37d9ed90d6d65fb9dcf4499e8c",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/HomeFilterRanker.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/HomeFilterRanker.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "7a77d47d40cd9653ef3af17b7091e716626d12da79e351d46de95a80cc9517ab",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/HomeSessionCoordinator.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/HomeSessionCoordinator.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "e0b0e41edb894d860f72f0a855b4d8d64c32f42fcf6de4cdf72f7b5f29259dfa",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/ModelRegistry.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/ModelRegistry.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "8a4276d486b8e8146e69ae0963187966aee7defcfe69cd0648a72a78ccf6ddb1",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/MoodPriorV2.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/MoodPriorV2.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "3d271cb3bd44434b08da61447e10a40144340f467b92ae1c981023c554e57d10",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/PersonalizationModels.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/PersonalizationModels.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "6e7545cd1abcb8d747f90b54af19d6eb53ab90dac28e2be163b20738ff9a8e75",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/PersonalizationStore.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/PersonalizationStore.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "9de3ac24dbd748cbc80c87a3b285310cc40c7711b8e7229c966373f8a324a384",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/RulesCountsPrior.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/RulesCountsPrior.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "c6cd42484934cbe9bdd57d9c781dcae8417b9b262758199a5b5671c0e4961acc",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/ShadowEvaluator.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/ShadowEvaluator.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "c9195905c138d5e6a016a3d6d6ffdd29dff4a5cee3e3e95e800679ad845a5c51",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/ShadowModels.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/ShadowModels.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "e666f31c2928a7c9217501bb984ffe58711a86c4e597637ce4185ec4b2575ee4",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/personalization/Telemetry.kt",
+                        "target":  "personalization/src/commonMain/kotlin/win/milmanart/xmusic/personalization/Telemetry.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "49ece5e1757f36ee75dd9f1ff507b8e176b2d69f39ba8e7cf184a7fa83517d8d",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/personalization/HomeFilterRankerTest.kt",
+                        "target":  "personalization/src/commonTest/kotlin/win/milmanart/xmusic/personalization/HomeFilterRankerTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "e22fd8a7d2b251515547cf751008787f1e10bed84764d805f07dc6abfdf1bfb2",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/personalization/PersonalizationCoreTest.kt",
+                        "target":  "personalization/src/commonTest/kotlin/win/milmanart/xmusic/personalization/PersonalizationCoreTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "67d5e8ecaad82f7b1742802fe7b70f3f9e426a70cab905d87e211c681c2d9460",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/personalization/TelemetryLoggingTest.kt",
+                        "target":  "personalization/src/commonTest/kotlin/win/milmanart/xmusic/personalization/TelemetryLoggingTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "668cc840180c6f7b848ade4ddc137a273a238dec2c43781beba4ee49d45ffacc",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/player/Downloads.kt",
+                        "target":  "player/src/commonMain/kotlin/win/milmanart/xmusic/player/Downloads.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "c8f52efbfdbca9ca57a51eb7065eb3eded3c55e22f4b74c09f3194ae909167cd",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/player/LocalVolumeBridge.kt",
+                        "target":  "player/src/commonMain/kotlin/win/milmanart/xmusic/player/LocalVolumeBridge.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "543c35da58b592fa24023cc67b14d526bb12366a595262eb0b532fc2d004556c",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/player/Player.kt",
+                        "target":  "player/src/commonMain/kotlin/win/milmanart/xmusic/player/Player.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "a6fb870d6fce2704d3721531d570fdfcba3f8b3595bf197f87093def34010206",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/player/QueueWindow.kt",
+                        "target":  "player/src/commonMain/kotlin/win/milmanart/xmusic/player/QueueWindow.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "edb7c30922479db664989f6aa40ceaed0a4ea34c3a4d587f24aaaaa1f1b66d76",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/player/ServerResume.kt",
+                        "target":  "player/src/commonMain/kotlin/win/milmanart/xmusic/player/ServerResume.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "a1e0ca9ef9a4d71b3615aee1d9c37cbdd4778f4b494a8fda42685d3a3ad72ae8",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/player/StreamLoader.kt",
+                        "target":  "player/src/commonMain/kotlin/win/milmanart/xmusic/player/StreamLoader.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "e58b8b7fce40fa8bb4ec0daa1e4d6199b04d9b7039dc1dbfdd2291bf97f9036d",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/player/DownloadsTest.kt",
+                        "target":  "player/src/commonTest/kotlin/win/milmanart/xmusic/player/DownloadsTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "fbc0ab128af6d498b6a99f693f31cb2d7da21c31e7650f831ffe915a2b2864e0",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/player/PlayerVolumeTest.kt",
+                        "target":  "player/src/commonTest/kotlin/win/milmanart/xmusic/player/PlayerVolumeTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "c88778070d74bb47d4828e7bc8e36a7b2fa09b552e40d130511c4e870cd1b580",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/player/QueueWindowTest.kt",
+                        "target":  "player/src/commonTest/kotlin/win/milmanart/xmusic/player/QueueWindowTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "8f79be92cfbe9db260504eb0bdadcc2019d91986acdef13892dab80dbbaed3f3",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/player/ServerResumeTest.kt",
+                        "target":  "player/src/commonTest/kotlin/win/milmanart/xmusic/player/ServerResumeTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "23896c44bb3fa9b81904c093801e381b95987afda4cd5bdb689ef22834610e80",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/ui/BackHandler.android.kt",
+                        "target":  "ui/src/androidMain/kotlin/win/milmanart/xmusic/ui/BackHandler.android.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "ea055899b6f78f4ae9b6bce6ebcf8d0857797549c76971b6be6933b033faf238",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/ui/ChunkedClipSource.kt",
+                        "target":  "ui/src/androidMain/kotlin/win/milmanart/xmusic/ui/ChunkedClipSource.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "bc4a23c9922bdef1a60f769f879cfbb674ab9c732efe0c2c16dbc901cd334ecb",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/ui/SubtitleTranslator.kt",
+                        "target":  "ui/src/androidMain/kotlin/win/milmanart/xmusic/ui/SubtitleTranslator.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "6d5f391dc32051e9d0879e82f728f49c4c4197a06ca2525792a5f81175d55044",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/androidMain/kotlin/win/milmanart/xmusic/ui/TrackVideo.android.kt",
+                        "target":  "ui/src/androidMain/kotlin/win/milmanart/xmusic/ui/TrackVideo.android.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "1f97a52dda11a796922291285bed76e93c043dfa18442ca4ad972a70e8c2caa0",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/composeResources/drawable/google_translate_attribution.png",
+                        "target":  "ui/src/commonMain/composeResources/drawable/google_translate_attribution.png",
+                        "mode":  "copy",
+                        "upstreamSha256":  "13ba2624dd65b0bd00b41cf775df73f5a1d6c898c78ea7675485dc8b10715380",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/composeResources/files/OFL-Onest.txt",
+                        "target":  "ui/src/commonMain/composeResources/files/OFL-Onest.txt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "071195d8806e226faeee60259c28ca67b458227af5195a73f5cfcab06e3003bc",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/composeResources/font/onest_bold.ttf",
+                        "target":  "ui/src/commonMain/composeResources/font/onest_bold.ttf",
+                        "mode":  "copy",
+                        "upstreamSha256":  "902b69a06f8d86dff51b95115b915db92cd2ae4f5681092c25a5cd063c57f6fc",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/composeResources/font/onest_medium.ttf",
+                        "target":  "ui/src/commonMain/composeResources/font/onest_medium.ttf",
+                        "mode":  "copy",
+                        "upstreamSha256":  "9717a0daf665630fa9a826782c5bfb681c551c57164a2b79a080e9d0a6bfc6a4",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/composeResources/font/onest_regular.ttf",
+                        "target":  "ui/src/commonMain/composeResources/font/onest_regular.ttf",
+                        "mode":  "copy",
+                        "upstreamSha256":  "a0a852d52e328faeb1272c61c37cb36cd4e0ce4623ab3601d74a7c549e01c877",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/composeResources/font/onest_semibold.ttf",
+                        "target":  "ui/src/commonMain/composeResources/font/onest_semibold.ttf",
+                        "mode":  "copy",
+                        "upstreamSha256":  "7acbdc5207585d66cac7a9ab9aa365807a4b1c590e90c748834e669a16cec96e",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/qr/Qr.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/qr/Qr.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "cbefbea4151f5bbcddbdc961f112569f26fcbcca37ca88db92abefc3bf3e3335",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/ActionsSheet.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/ActionsSheet.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "d2e0675aad7c68cd0253f24ddb4bae9ff7bf55d507b9c1ebb254e42a91367e8b",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "3dcaba1f1d7765408a265c2028ccdd2dfbbec11429ad0c0965bb0b514ca5ed88",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/ConnectViews.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/ConnectViews.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "ae880e5ed8488379889a69d13c19d407bc67790848d302a1a28d242591d81a74",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/Design.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/Design.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "7998896d4dcdfa9d3ea6a7204a10ac47db98a4d3d431e3664d79b9d1156dc8e7",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/FocusModelDialog.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/FocusModelDialog.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "5f3b41e55fdacd1c374a0fa21b05c3661b41b0fe3cd22b7c02b59daceb0eabab",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/Icons.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/Icons.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "aee6c150f7371854291ee8bd5778154b5a417b259d7a2a4fa11e3d1e9efcb6f9",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/Pages.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/Pages.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "a4b3ad003d13c82dbb63a29cb9785131128a2aaf8499c97ca66ce630cd82ab4f",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/PersonalizationUi.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/PersonalizationUi.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "830fd29daef9a6dcbba640b0d03e3643f623393dea09c746fc83310c0d2cc655",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/PlayerBar.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/PlayerBar.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "c6b4a256d9004f2ea3f4e4168a80a523293e2aaf86d9c682089f53a2d9ba9b74",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/SubtitleTranslator.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/SubtitleTranslator.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "ff9b3c54293fadf6b781424b6b7825872d55d65ef5de9125316892ca13e62b2c",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/Theme.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/Theme.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "e0a2c4a10a83e5d6d6ce2de8d1085701470f855ab8bcb196fd86ad4afeeb2f04",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/TrackVideo.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/TrackVideo.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "9d3fbbeac12e600d364406a50673c35c73f8366ab703ed5c753d36c236df42d3",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/UpdateCard.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/UpdateCard.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "44b4582c9b2ea142d67a449a8b7ed8200311ccd9d7e3368b40afc1a84da3036c",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonMain/kotlin/win/milmanart/xmusic/update/UpdateUi.kt",
+                        "target":  "ui/src/commonMain/kotlin/win/milmanart/xmusic/update/UpdateUi.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "66937ee30ec40cc3ebae52cb91936d7eb62325667d9b0d889a249e4115a5e23a",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/qr/QrTest.kt",
+                        "target":  "ui/src/commonTest/kotlin/win/milmanart/xmusic/qr/QrTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "2b59d12b8b34ce5f43b83c3172f7cb01e55f34d0c790626599f5cf4eed2387fa",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/ui/ArtistLineTest.kt",
+                        "target":  "ui/src/commonTest/kotlin/win/milmanart/xmusic/ui/ArtistLineTest.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "739b76625f305926a6b44c7ceb8064ee2790f098a3b7861ac5ecbe2393d8e496",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/iosMain/kotlin/win/milmanart/xmusic/ui/BackHandler.ios.kt",
+                        "target":  "ui/src/iosMain/kotlin/win/milmanart/xmusic/ui/BackHandler.ios.kt",
+                        "mode":  "copy",
+                        "upstreamSha256":  "02f0a17abea6256e1735d809caf534b5c4ebd1b5879f0ded004157977794b2d6",
+                        "note":  "Exact copy of upstream (recorded by Generate)."
+                    },
+                    {
+                        "upstream":  "shared/src/iosMain/kotlin/win/milmanart/xmusic/ui/SubtitleTranslator.kt",
+                        "target":  "ui/src/iosMain/kotlin/win/milmanart/xmusic/ui/SubtitleTranslator.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "6b2bfb6a17dc92c96e0d45de80f4dd5ceecfaf8945b0a57b997cb89688547d65",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    },
+                    {
+                        "upstream":  "shared/src/iosMain/kotlin/win/milmanart/xmusic/ui/TrackVideo.ios.kt",
+                        "target":  "ui/src/iosMain/kotlin/win/milmanart/xmusic/ui/TrackVideo.ios.kt",
+                        "mode":  "adapt",
+                        "upstreamSha256":  "ae664ed120d2a8b37302cbf9faaddc0797857f8a7439c51c7549597c36c6c770",
+                        "note":  "Adapted copy; target differs from upstream. Manual port required when upstream changes."
+                    }
+                ]
+}

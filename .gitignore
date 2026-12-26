@@ -1,0 +1,12 @@
+.gradle/
+build/
+**/build/
+local.properties
+.kotlin/
+*.iml
+.idea/
+*.log
+*.tmp
+native/xcore/build/
+xcache
+old/
