@@ -1,0 +1,124 @@
+import org.gradle.api.tasks.Sync
+import org.gradle.jvm.tasks.Jar
+import java.io.File
+
+plugins {
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.compose.multiplatform)
+    alias(libs.plugins.compose.compiler)
+    alias(libs.plugins.kotlin.serialization)
+}
+
+kotlin {
+    jvm("desktop")
+
+    sourceSets {
+        getByName("desktopMain").dependencies {
+            implementation(project(":base"))
+            implementation(project(":net"))
+            implementation(project(":connect"))
+            implementation(project(":audio"))
+            implementation(project(":personalization"))
+            implementation(project(":audiomood"))
+            implementation(project(":offload"))
+            implementation(project(":player"))
+            implementation(project(":ui"))
+            implementation(project(":ml"))
+            implementation(compose.desktop.currentOs)
+            implementation(compose.runtime)
+            implementation(compose.foundation)
+            implementation(compose.material3)
+            implementation(compose.ui)
+            implementation(compose.components.resources)
+            implementation(libs.kotlinx.coroutines.core)
+            implementation(libs.kotlinx.coroutines.swing)
+            implementation(libs.kotlinx.serialization.json)
+            implementation(libs.ktor.client.core)
+            implementation(libs.ktor.client.okhttp)
+            implementation(libs.lifecycle.runtime.compose)
+            implementation(libs.coil.compose)
+            implementation(libs.coil.network.ktor)
+        }
+        getByName("desktopTest").dependencies {
+            implementation(kotlin("test"))
+        }
+    }
+}
+
+// -PxcoreDir=<path relative to unified/ or absolute>, or native/xcore/build/windows-x64 when present.
+val xcoreDir: String? = run {
+    val prop = providers.gradleProperty("xcoreDir").orNull
+    when {
+        prop != null -> rootProject.file(prop).absolutePath
+        rootProject.file("native/xcore/build/windows-x64").isDirectory -> rootProject.file("native/xcore/build/windows-x64").absolutePath
+        else -> null
+    }
+}
+
+val isWindowsHost: Boolean = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
+
+compose.desktop {
+    application {
+        mainClass = "win.milmanart.xmusic.desktop.MainKt"
+        if (xcoreDir != null) {
+            jvmArgs.add("-Dxmusic.xcore.dir=$xcoreDir")
+        }
+        // Windows: use the OS root certificate store (Norton/enterprise TLS interception on this PC);
+        // tls is also set first thing in Main.kt before any HTTP client exists.
+        if (isWindowsHost) {
+            jvmArgs.add("-Djavax.net.ssl.trustStoreType=Windows-ROOT")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Direct-launch staging for cold-start metrics / smoke runs without the Gradle daemon in the measured path:
+//   .\gradlew.bat :apps:desktop:stageDesktopRuntime
+//   build\stage\xmusic.bat --smoke-exit-ms=2500
+// or:
+//   java @build\stage\jvmArgs.txt --smoke-exit-ms=2500
+// ---------------------------------------------------------------------------------------------------------
+// Resolved runtime classpath of desktop/main: conflict-resolved single versions of every dependency.
+val desktopRuntimeClasspath = configurations.getByName("desktopRuntimeClasspath")
+
+val stageDesktopRuntime by tasks.registering(Sync::class) {
+    group = "application"
+    description = "Stages runtime jars, jvmArgs.txt and xmusic.bat into build/stage for a direct java.exe launch."
+    dependsOn("desktopJar")
+    val stageDir = layout.buildDirectory.dir("stage")
+    into(stageDir.map { it.dir("lib") })
+    from(tasks.named<Jar>("desktopJar").flatMap { it.archiveFile })
+    from(desktopRuntimeClasspath)
+    doLast {
+        val root = stageDir.get().asFile
+        val libDir = File(root, "lib")
+        // Keep Gradle's resolved runtime order (app jar first, then its runtime classpath), matching :apps:desktop:run.
+        val ordered = LinkedHashSet<File>()
+        ordered += tasks.named<Jar>("desktopJar").get().archiveFile.get().asFile
+        desktopRuntimeClasspath.files.forEach { file -> if (file.isFile && file.name.endsWith(".jar")) ordered += file }
+        val jars = ordered.toList()
+        val classpath = jars.joinToString(File.pathSeparator) { File(libDir, it.name).absolutePath.replace('\\', '/') }
+        val args = mutableListOf<String>()
+        if (xcoreDir != null) args += "-Dxmusic.xcore.dir=" + xcoreDir.replace('\\', '/')
+        if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
+        args += "-Dfile.encoding=UTF-8"
+        args += "-cp"
+        args += "\"$classpath\""
+        args += "win.milmanart.xmusic.desktop.MainKt"
+        File(root, "jvmArgs.txt").writeText(args.joinToString("\n") + "\n", Charsets.UTF_8)
+
+        val gradleJava = File(System.getProperty("java.home"), "bin/java.exe").absolutePath
+        val launcher = """
+            |@echo off
+            |setlocal
+            |set "JAVA_EXE=%JAVA_HOME%\bin\java.exe"
+            |if not defined JAVA_HOME set "JAVA_EXE=$gradleJava"
+            |if not exist "%JAVA_EXE%" set "JAVA_EXE=$gradleJava"
+            |"%JAVA_EXE%" @"%~dp0jvmArgs.txt" %*
+            |""".trimMargin().replace("\n", "\r\n") + "\r\n"
+        File(root, "xmusic.bat").writeText(launcher, Charsets.UTF_8)
+        logger.lifecycle(
+            "stageDesktopRuntime: ${jars.size} jars in $libDir, launcher ${File(root, "xmusic.bat")}, args ${File(root, "jvmArgs.txt")}",
+        )
+    }
+}

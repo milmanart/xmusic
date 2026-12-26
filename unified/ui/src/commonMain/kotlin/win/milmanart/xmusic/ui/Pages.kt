@@ -1,0 +1,1955 @@
+package win.milmanart.xmusic.ui
+
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.collectAsState
+import win.milmanart.xmusic.tr
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import win.milmanart.xmusic.Lang
+import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.capability.CapabilitySnapshot
+import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectUi
+import win.milmanart.xmusic.innertube.Collection
+import win.milmanart.xmusic.innertube.DiscoveryTopic
+import win.milmanart.xmusic.innertube.dedupeSongs
+import win.milmanart.xmusic.innertube.HomeDiscovery
+import win.milmanart.xmusic.innertube.HomeFeed
+import win.milmanart.xmusic.innertube.HomeFilter
+import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.ExploreView
+import win.milmanart.xmusic.innertube.LibraryCategory
+import win.milmanart.xmusic.innertube.LibraryOrder
+import win.milmanart.xmusic.innertube.LibraryPageData
+import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.innertube.SearchResults
+import win.milmanart.xmusic.innertube.Shelf
+import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.innertube.Tile
+import win.milmanart.xmusic.innertube.TrackArtist
+import win.milmanart.xmusic.personalization.CandidateGenerator
+import win.milmanart.xmusic.personalization.CandidateKind
+import win.milmanart.xmusic.personalization.ChoiceSource
+import win.milmanart.xmusic.personalization.HomeFilterRanker
+import win.milmanart.xmusic.personalization.HomeRecommendationUi
+import win.milmanart.xmusic.personalization.RankedFilterEntry
+import win.milmanart.xmusic.personalization.RecommendationCandidate
+import win.milmanart.xmusic.personalization.SelectionMeta
+import win.milmanart.xmusic.personalization.Telemetry
+import win.milmanart.xmusic.player.BYTES_PER_GB
+import win.milmanart.xmusic.player.Downloads
+import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.player.PlayerUi
+import win.milmanart.xmusic.player.downloadBudgetPercent
+import win.milmanart.xmusic.player.downloadMaxGb
+import win.milmanart.xmusic.update.State as UpdateState
+import win.milmanart.xmusic.update.UpdateUi
+
+enum class Page { HOME, SEARCH, LIBRARY, SETTINGS, COLLECTION }
+enum class SearchFilter { ALL, SONGS, VIDEOS, ARTISTS, ALBUMS, PLAYLISTS }
+
+/** Page state that survives switching pages (the desktop keeps search results and the home feed the same way). */
+class PageCache {
+    var query by mutableStateOf("")
+    var search by mutableStateOf<SearchResults?>(null)
+    var searchFilter by mutableStateOf(SearchFilter.ALL)
+    var home by mutableStateOf<HomeFeed?>(null)
+    var publicHome by mutableStateOf<HomeFeed?>(null)
+    var homeFilter by mutableStateOf<HomeFilter?>(null)
+    var filteredHome by mutableStateOf<HomeFeed?>(null)
+    var showingDiscovery by mutableStateOf(false)
+    var exploreView by mutableStateOf(ExploreView.ALL)
+    var libraryTab by mutableIntStateOf(0)
+    var libraryCategory by mutableStateOf(LibraryCategory.ALL)
+    var libraryOrder by mutableStateOf(LibraryOrder.ACTIVITY)
+    var discovery by mutableStateOf<HomeDiscovery?>(null)
+    var homeTopic by mutableStateOf<DiscoveryTopic?>(null)
+    var homeTopicShelves by mutableStateOf<List<Shelf>?>(null)
+    var library by mutableStateOf<LibraryPageData?>(null)
+    var rankedFiltersSource by mutableStateOf<List<HomeFilter>>(emptyList())
+    var rankedFiltersSessionId by mutableStateOf<String?>(null)
+    var rankedFiltersReady by mutableStateOf(false)
+    var rankedFilters by mutableStateOf<List<Pair<HomeFilter, RankedFilterEntry>>>(emptyList())
+    var lastFilterRankLoggedPredId by mutableStateOf<String?>(null)
+}
+
+/** `.stage`: a page column with the desktop's paddings; the last rows can scroll above the floating chrome. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun Stage(
+    tag: String,
+    refreshing: Boolean = false,
+    onRefresh: (() -> Unit)? = null,
+    content: LazyListScope.() -> Unit,
+) {
+    val chrome = LocalChrome.current
+    val layout = LocalWindowLayout.current
+    val compact = layout == WindowLayout.COMPACT
+    val list = rememberLazyListState()
+    // Only the phone layout has a floating bottom rail that tucks away under the player card. In the side layouts
+    // the page sits inside the scaffold next to the non-floating rail/mini player, so the gesture is not attached.
+    val connection = remember(chrome, list, compact) {
+        if (compact) RailScrollConnection(chrome, list) else null
+    }
+    val page: @Composable () -> Unit = {
+        LazyColumn(
+            Modifier.fillMaxSize().testTag(tag)
+                .then(if (connection != null) Modifier.nestedScroll(connection) else Modifier),
+            state = list,
+            // Phone: the floating chrome hangs over the full-height page. Medium/expanded: the scaffold already
+            // reserves the mini player, so the page gets normal margins and no hidden bottom gap.
+            contentPadding = PaddingValues(
+                start = if (compact) 4.dp else 20.dp,
+                end = if (compact) 4.dp else 20.dp,
+                top = if (compact) 0.dp else 8.dp,
+                bottom = if (compact) chrome.contentInset() else WindowLayoutSpec.SIDE_LAYOUT_PAGE_BOTTOM_INSET,
+            ),
+            content = content,
+        )
+    }
+    if (onRefresh == null) {
+        page()
+    } else {
+        val x = LocalX.current
+        val pull = rememberPullToRefreshState()
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = onRefresh,
+            state = pull,
+            modifier = Modifier.fillMaxSize(),
+            indicator = {
+                PullToRefreshDefaults.Indicator(
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    isRefreshing = refreshing,
+                    state = pull,
+                    containerColor = x.surfaceContainerHigh,
+                    color = x.primary,
+                )
+            },
+        ) { page() }
+    }
+}
+
+suspend fun <T> retryCatalogRequest(load: suspend () -> T): T {
+    var pauseMs = 1000L
+    while (true) {
+        try {
+            return load()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            delay(pauseMs)
+            pauseMs = (pauseMs * 2).coerceAtMost(30_000L)
+        }
+    }
+}
+
+private class CatalogRefresh {
+    var request by mutableIntStateOf(0)
+        private set
+    var completed = 0
+    var refreshing by mutableStateOf(false)
+
+    fun refresh() {
+        refreshing = true
+        request++
+    }
+}
+
+@Composable
+private fun rememberCatalogRefresh(
+    key: Any?,
+    loaded: Boolean,
+    enabled: Boolean = true,
+    load: suspend () -> Unit,
+): CatalogRefresh {
+    val refresh = remember(key) { CatalogRefresh() }
+    val latestLoad by rememberUpdatedState(load)
+    LaunchedEffect(refresh, refresh.request, loaded, enabled) {
+        val request = refresh.request
+        val manual = request != refresh.completed
+        if (!enabled || (loaded && !manual)) return@LaunchedEffect
+        retryCatalogRequest {
+            refresh.refreshing = manual
+            try {
+                latestLoad()
+                refresh.completed = request
+            } finally {
+                refresh.refreshing = false
+            }
+        }
+    }
+    return refresh
+}
+
+/** Hides the rail while the page scrolls down and brings it back on the way up or at the very top. */
+private class RailScrollConnection(
+    private val chrome: ChromeState,
+    private val list: LazyListState,
+) : NestedScrollConnection {
+    private var travelled = 0f
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput) return Offset.Zero
+        // The rail is there for navigation: it never goes away while there is no player card to tuck under.
+        if (chrome.playerHeightPx == 0) {
+            chrome.railVisible = true
+            return Offset.Zero
+        }
+        travelled += consumed.y
+        if (travelled <= -24f) {
+            chrome.railVisible = false
+            travelled = 0f
+        } else if (travelled >= 24f) {
+            chrome.railVisible = true
+            travelled = 0f
+        }
+        if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) chrome.railVisible = true
+        return Offset.Zero
+    }
+}
+
+/** `.row-scroll` of tiles. */
+private fun LazyListScope.tileRow(key: String, tiles: List<Tile>, open: (Tile) -> Unit,
+                                  onLongPress: ((Tile) -> Unit)? = null) {
+    item(key) {
+        LazyRow(contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            items(tiles, key = { it.kind.name + it.id }) { tile ->
+                TileCard(tile, onLongPress = onLongPress?.let { { it(tile) } }) { open(tile) }
+            }
+        }
+    }
+}
+
+// ---- Главная ----
+
+@Composable
+fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open: (Tile) -> Unit,
+             update: UpdateUi = UpdateUi(), onPlay: (List<Song>) -> Unit, onInstall: () -> Unit = {},
+             onOpenArtist: ((String, String) -> Unit)? = null,
+             homeRec: HomeRecommendationUi? = null,
+             onRecImpression: ((String) -> Unit)? = null,
+             onMoodChipsVisible: ((String, List<Pair<String, Int>>) -> Unit)? = null,
+             onCandidatesDiscovered: ((List<RecommendationCandidate>) -> Unit)? = null,
+             onSongLongPress: ((Song) -> Unit)? = null, onTileLongPress: ((Tile) -> Unit)? = null,
+             onOpenTopic: ((DiscoveryTopic) -> Unit)? = null) {
+    val personal = if (ytSignedIn) cache.home else null
+    val publicFeed = cache.publicHome
+    val baseFeed = personal ?: publicFeed
+    val showingDiscovery = cache.showingDiscovery
+    val filter = cache.homeFilter
+    val feed = if (filter != null) cache.filteredHome else baseFeed
+    val discovery = cache.discovery
+    val selected = cache.homeTopic
+    val selectedShelves = cache.homeTopicShelves
+    val exploreView = cache.exploreView
+    val refreshPublic = rememberCatalogRefresh(Unit, publicFeed != null, enabled = !showingDiscovery) {
+        cache.publicHome = yt.home(personalized = false)
+    }
+    val refreshDiscovery = rememberCatalogRefresh(exploreView to ytSignedIn, discovery != null, enabled = showingDiscovery) {
+        val result = yt.discovery(exploreView, personalized = ytSignedIn)
+        if (cache.exploreView == exploreView && yt.signedIn.value == ytSignedIn) cache.discovery = result
+    }
+    val refreshPersonal = rememberCatalogRefresh(ytSignedIn, personal != null, enabled = ytSignedIn) {
+        val loaded = yt.home(personalized = true)
+        if (yt.signedIn.value) cache.home = loaded
+    }
+    val refreshFilter = rememberCatalogRefresh(ytSignedIn to filter, cache.filteredHome != null,
+        enabled = !showingDiscovery && filter != null) {
+        filter?.let {
+            val loaded = yt.home(personalized = ytSignedIn, filter = it)
+            if (cache.homeFilter == it && yt.signedIn.value == ytSignedIn) cache.filteredHome = loaded
+        }
+    }
+    val refreshTopic = rememberCatalogRefresh(selected, selectedShelves != null, enabled = showingDiscovery && selected != null) {
+        selected?.let { topic ->
+            val shelves = yt.topicPlaylists(topic)
+            if (cache.homeTopic == topic) cache.homeTopicShelves = shelves
+            val themeHint = CandidateGenerator.moodThemeHint(topic.title)
+            val discovered = shelves.flatMap { it.tiles }
+                .filter { it.kind == Tile.Kind.PLAYLIST }
+                .map { t ->
+                    RecommendationCandidate(
+                        candidateId = "curated:${t.id}",
+                        kind = CandidateKind.CURATED_MOOD,
+                        playlistId = t.id,
+                        title = t.title,
+                        subtitle = t.subtitle,
+                        thumb = t.thumb,
+                        themeHint = themeHint,
+                        moodCategoryId = topic.title,
+                    )
+                }
+            if (discovered.isNotEmpty()) onCandidatesDiscovered?.invoke(discovered)
+        }
+    }
+    val refreshing = if (showingDiscovery) refreshPublic.refreshing || refreshDiscovery.refreshing || refreshTopic.refreshing
+        else refreshPublic.refreshing || refreshPersonal.refreshing || refreshFilter.refreshing
+    // Fill the candidate cache from already loaded Home shelves (a clean install has no Library cache yet).
+    LaunchedEffect(feed) {
+        val discovered = feed?.shelves.orEmpty().flatMap { shelf ->
+            shelf.tiles.mapNotNull { t ->
+                if (t.kind != Tile.Kind.PLAYLIST) return@mapNotNull null
+                val canonical = CandidateGenerator.canonicalPlaylistId(t.id)
+                if (canonical.isBlank() || canonical == "LM") return@mapNotNull null
+                val kind = CandidateKind.CURATED_MOOD
+                RecommendationCandidate(
+                    candidateId = CandidateGenerator.candidateId(kind, canonical),
+                    kind = kind,
+                    playlistId = canonical,
+                    title = t.title,
+                    subtitle = t.subtitle,
+                    thumb = t.thumb,
+                    themeHint = CandidateGenerator.moodThemeHint("${shelf.title} ${t.title}"),
+                    moodCategoryId = shelf.title.takeIf { it.isNotBlank() },
+                )
+            }
+        }.distinctBy { it.playlistId }
+        if (discovered.isNotEmpty()) onCandidatesDiscovered?.invoke(discovered)
+    }
+    val filters = baseFeed?.filters.orEmpty()
+    val recReady = homeRec?.ready == true
+    val rankKey = homeRec?.predictionId ?: homeRec?.sessionId
+    val needRank = filters != cache.rankedFiltersSource ||
+        (recReady && (!cache.rankedFiltersReady || rankKey != cache.rankedFiltersSessionId))
+    val orderedFilters = remember(filters, recReady, rankKey, needRank, cache.rankedFilters) {
+        if (needRank) {
+            HomeFilterRanker.rank(
+                filters.map { it.title },
+                if (recReady) homeRec else null,
+            ).map { entry -> filters[entry.index] to entry }
+        } else {
+            cache.rankedFilters
+        }
+    }
+    LaunchedEffect(needRank, orderedFilters, filters, recReady, rankKey) {
+        if (needRank) {
+            cache.rankedFiltersSource = filters
+            cache.rankedFiltersReady = recReady
+            cache.rankedFiltersSessionId = if (recReady) rankKey else null
+            cache.rankedFilters = orderedFilters
+        }
+    }
+    LaunchedEffect(showingDiscovery, orderedFilters, homeRec?.predictionId, recReady) {
+        val predId = homeRec?.predictionId
+        if (!showingDiscovery && recReady && predId != null && orderedFilters.isNotEmpty() && cache.lastFilterRankLoggedPredId != predId) {
+            cache.lastFilterRankLoggedPredId = predId
+            Telemetry.log(
+                "home_filter_rank",
+                source = "HOME",
+                label = orderedFilters.first().first.title,
+                predictionId = predId,
+                payload = buildJsonObject {
+                    put("predictionId", predId)
+                    put("filters", buildJsonArray {
+                        orderedFilters.forEach { (f, _) -> add(JsonPrimitive(f.title)) }
+                    })
+                    put("probs", buildJsonArray {
+                        orderedFilters.forEach { (_, e) -> add(JsonPrimitive(e.probability)) }
+                    })
+                    put("relevance", buildJsonArray {
+                        orderedFilters.forEach { (_, e) -> add(JsonPrimitive(e.relevance)) }
+                    })
+                },
+            )
+        }
+    }
+    Stage("home", refreshing, {
+        when {
+            showingDiscovery -> {
+                refreshDiscovery.refresh()
+                if (selected != null) refreshTopic.refresh()
+            }
+            filter != null -> refreshFilter.refresh()
+            ytSignedIn -> {
+                refreshPersonal.refresh()
+                if (personal == null) refreshPublic.refresh()
+            }
+            else -> refreshPublic.refresh()
+        }
+    }) {
+        item { PageTitle(tr("Главная", "Home")) }
+        item("update") { UpdateBanner(update, onInstall) }
+        item("home-views") {
+            val options = listOf(false to tr("Для вас", "For you"), true to tr("Навигатор", "Explore"))
+            Box(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 16.dp)) {
+                Segment(options, showingDiscovery) { cache.showingDiscovery = it }
+            }
+        }
+
+        if (!showingDiscovery) {
+            if (orderedFilters.isNotEmpty()) item("home-filters") {
+                HomeFilters(
+                    filters = orderedFilters,
+                    hasPrediction = recReady || cache.rankedFiltersReady,
+                    selected = filter,
+                    all = tr("Все", "All"),
+                    sessionId = homeRec?.sessionId,
+                    predictionId = homeRec?.predictionId,
+                    onMoodChipsVisible = { session, items ->
+                        items.forEach { (key, rank) ->
+                            Telemetry.log(
+                                "home_filter_impression",
+                                source = "HOME",
+                                predictionId = homeRec?.predictionId,
+                                label = key,
+                                payload = buildJsonObject {
+                                    put("sessionId", session)
+                                    put("canonicalKey", key)
+                                    put("rank", rank)
+                                    put("probability", orderedFilters.getOrNull(rank)?.second?.probability)
+                                },
+                            )
+                        }
+                        onMoodChipsVisible?.invoke(session, items)
+                    },
+                ) { chosen, rank, entry ->
+                    if (chosen != cache.homeFilter) {
+                        Telemetry.log(
+                            "home_filter_change",
+                            source = "HOME",
+                            label = chosen?.title ?: "all",
+                            predictionId = homeRec?.predictionId,
+                            payload = buildJsonObject {
+                                put("from", cache.homeFilter?.title ?: "all")
+                                put("to", chosen?.title ?: "all")
+                                put("rank", rank)
+                                entry?.let {
+                                    put("canonicalKey", it.canonicalKey)
+                                    put("probability", it.probability)
+                                    put("isPodcast", it.isPodcast)
+                                }
+                                homeRec?.predictionId?.let { put("predictionId", it) }
+                            },
+                        )
+                        cache.filteredHome = null
+                        cache.homeFilter = chosen
+                    }
+                }
+            }
+            if (feed == null) item("feed-loading") { SkeletonRows(4) }
+            feed?.shelves.orEmpty().forEachIndexed { index, shelf ->
+                catalogShelf("feed-$index", shelf, open, onPlay, onOpenArtist, onSongLongPress, onTileLongPress, onOpenTopic)
+            }
+            if (feed?.continuation != null) item("feed-more") {
+                val signedSource = if (filter != null) ytSignedIn else personal != null
+                LaunchedEffect(feed, signedSource, filter) {
+                    val updated = retryCatalogRequest { yt.homeMore(feed, signedSource) }
+                    when {
+                        filter != null && cache.filteredHome === feed && cache.homeFilter == filter &&
+                            yt.signedIn.value == ytSignedIn -> cache.filteredHome = updated
+                        filter == null && signedSource && cache.home === feed && yt.signedIn.value -> cache.home = updated
+                        filter == null && !signedSource && cache.publicHome === feed -> cache.publicHome = updated
+                        else -> Unit
+                    }
+                }
+                SkeletonRows(1)
+            }
+            return@Stage
+        }
+
+        item("explore-links") {
+            val links = listOf(
+                Triple(ExploreView.RELEASES, tr("Новинки", "New releases"), XIcons.Library),
+                Triple(ExploreView.CHARTS, tr("Чарты", "Charts"), XIcons.Queue),
+                Triple(ExploreView.MOODS, tr("Настроения и жанры", "Moods and genres"), XIcons.Search),
+            )
+            Row(Modifier.fillMaxWidth().padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((view, label, icon) in links) {
+                    val x = LocalX.current
+                    Column(
+                        Modifier.weight(1f).pressable(.98f, .97f) {
+                            val nextView = if (view == exploreView) ExploreView.ALL else view
+                            Telemetry.log(
+                                "explore_view_toggle",
+                                source = "HOME",
+                                label = view.name,
+                                payload = buildJsonObject {
+                                    put("from", exploreView.name)
+                                    put("to", nextView.name)
+                                },
+                            )
+                            cache.discovery = null
+                            cache.homeTopic = null
+                            cache.homeTopicShelves = null
+                            cache.exploreView = nextView
+                        }.glass(RoundedCornerShape(18.dp), if (view == exploreView) x.glassFillStrong else x.glassFill)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(icon, contentDescription = null, tint = if (x.dark) Color.White else x.onSurface)
+                        Text(label, style = t(13, FontWeight.SemiBold), maxLines = 2)
+                    }
+                }
+            }
+        }
+        if (discovery == null) item("explore-loading") { SkeletonRows(4) }
+        discovery?.shelves.orEmpty().forEachIndexed { index, shelf ->
+            val title = if (shelf.title.isBlank() && exploreView == ExploreView.RELEASES) {
+                tr("Новые альбомы и синглы", "New albums and singles")
+            } else shelf.title
+            catalogShelf("explore-$index", shelf.copy(title = title), open, onPlay, onOpenArtist, onSongLongPress, onTileLongPress, onOpenTopic)
+        }
+        discovery?.groups.orEmpty().forEachIndexed { index, group ->
+            if (group.title.isNotBlank()) item("topics-title-$index") { SectionTitle(group.title) }
+            item("topics-$index") {
+                HomeTopics(group.topics, selected) { topic ->
+                    val next = topic.takeUnless { it == selected }
+                    Telemetry.log(
+                        "topic_select",
+                        source = "HOME",
+                        label = topic.title,
+                        payload = buildJsonObject {
+                            put("from", selected?.title)
+                            put("to", next?.title)
+                        },
+                    )
+                    cache.homeTopicShelves = null
+                    cache.homeTopic = next
+                }
+            }
+            if (group.topics.any { it == selected }) {
+                if (selectedShelves == null) item("topic-loading-$index") { SkeletonRows(2) }
+                selectedShelves.orEmpty().forEachIndexed { shelfIndex, shelf ->
+                    catalogShelf("topic-$index-$shelfIndex", shelf, open, onPlay, onOpenArtist, onSongLongPress, onTileLongPress, onOpenTopic)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeFilters(
+    filters: List<Pair<HomeFilter, RankedFilterEntry>>,
+    hasPrediction: Boolean,
+    selected: HomeFilter?,
+    all: String,
+    sessionId: String? = null,
+    predictionId: String? = null,
+    onMoodChipsVisible: ((String, List<Pair<String, Int>>) -> Unit)? = null,
+    onSelect: (HomeFilter?, Int, RankedFilterEntry?) -> Unit,
+) {
+    val rowState = rememberLazyListState()
+    val reportedKeys = remember(sessionId, predictionId) { mutableSetOf<String>() }
+    val currentFilters by rememberUpdatedState(filters)
+    val currentOnVisible by rememberUpdatedState(onMoodChipsVisible)
+    LaunchedEffect(rowState, sessionId, predictionId) {
+        val sid = sessionId ?: return@LaunchedEffect
+        fun currentlyVisibleKeys(): Set<String> {
+            val info = rowState.layoutInfo
+            val vpStart = info.viewportStartOffset
+            val vpEnd = info.viewportEndOffset
+            return info.visibleItemsInfo.mapNotNull { item ->
+                val listIdx = item.index - 1
+                if (listIdx !in currentFilters.indices || item.size <= 0) return@mapNotNull null
+                val visStart = maxOf(item.offset, vpStart)
+                val visEnd = minOf(item.offset + item.size, vpEnd)
+                val visFrac = (visEnd - visStart).toFloat() / item.size.toFloat()
+                if (visFrac < 0.5f) return@mapNotNull null
+                val entry = currentFilters[listIdx].second
+                val key = entry.canonicalKey ?: return@mapNotNull null
+                if (entry.isPodcast) null else key
+            }.toSet()
+        }
+        snapshotFlow {
+            val info = rowState.layoutInfo
+            val vpStart = info.viewportStartOffset
+            val vpEnd = info.viewportEndOffset
+            info.visibleItemsInfo.mapNotNull { item ->
+                val listIdx = item.index - 1 // item 0 is "All"
+                if (listIdx !in currentFilters.indices || item.size <= 0) return@mapNotNull null
+                val visStart = maxOf(item.offset, vpStart)
+                val visEnd = minOf(item.offset + item.size, vpEnd)
+                val visFrac = (visEnd - visStart).toFloat() / item.size.toFloat()
+                if (visFrac < 0.5f) return@mapNotNull null
+                val entry = currentFilters[listIdx].second
+                val key = entry.canonicalKey ?: return@mapNotNull null
+                if (entry.isPodcast) return@mapNotNull null
+                key to listIdx
+            }
+        }.distinctUntilChanged().collectLatest { visible ->
+            val fresh = visible.filter { (key, _) -> key !in reportedKeys }
+            if (fresh.isEmpty()) return@collectLatest
+            delay(1_000L)
+            val stillVisible = currentlyVisibleKeys()
+            val confirmed = fresh.filter { (key, _) -> key in stillVisible && reportedKeys.add(key) }
+            if (confirmed.isNotEmpty()) currentOnVisible?.invoke(sid, confirmed)
+        }
+    }
+    LazyRow(
+        Modifier.testTag("home-filters"),
+        state = rowState,
+        contentPadding = PaddingValues(start = 4.dp, end = 4.dp, bottom = 18.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item { HomeChip(all, selected == null) { onSelect(null, 0, null) } }
+        itemsIndexed(filters, key = { _, (filter, _) -> filter.params }) { idx, (filter, entry) ->
+            HomeChip(
+                title = filter.title,
+                active = selected == filter,
+                gradient = entry.gradient,
+                isPodcast = entry.isPodcast,
+                hasPrediction = hasPrediction,
+            ) {
+                onSelect(filter.takeUnless { it == selected }, idx + 1, entry)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeChip(
+    title: String,
+    active: Boolean,
+    gradient: Float = 0f,
+    isPodcast: Boolean = false,
+    hasPrediction: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val x = LocalX.current
+    val shape = RoundedCornerShape(999.dp)
+    val g = if (isPodcast || !hasPrediction) 0f else gradient.coerceIn(0f, 1f)
+    val bg = if (active) x.primary else lerp(x.surfaceContainer, x.primary.copy(alpha = if (x.dark) 0.22f else 0.16f), g)
+    val borderColor = if (active) x.primary else lerp(x.outlineVariant, x.primary.copy(alpha = if (x.dark) 0.68f else 0.50f), g)
+    val textColor = when {
+        active -> x.onPrimary
+        hasPrediction && !isPodcast -> lerp(x.onSurfaceVariant, x.onSurface, 0.35f + 0.65f * g)
+        isPodcast -> x.onSurfaceVariant
+        else -> x.onSurface
+    }
+    Box(
+        Modifier.clip(shape)
+            .background(bg)
+            .border(1.dp, borderColor, shape)
+            .selectable(active, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 15.dp),
+    ) {
+        Text(title, style = t(13, FontWeight.SemiBold, color = textColor),
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+private fun LazyListScope.catalogShelf(
+    key: String, shelf: Shelf, open: (Tile) -> Unit, onPlay: (List<Song>) -> Unit,
+    onOpenArtist: ((String, String) -> Unit)? = null, onSongLongPress: ((Song) -> Unit)? = null,
+    onTileLongPress: ((Tile) -> Unit)? = null, onOpenTopic: ((DiscoveryTopic) -> Unit)? = null,
+) {
+    if (shelf.topics.isNotEmpty()) {
+        if (shelf.title.isNotBlank()) item("$key-title") { SectionTitle(shelf.title) }
+        item("$key-topics") {
+            HomeTopics(shelf.topics, null) { topic -> onOpenTopic?.invoke(topic) }
+        }
+        item("$key-space") { Spacer(Modifier.height(10.dp)) }
+        return
+    }
+    val songs = shelf.tiles.mapNotNull { it.song }
+    val compact = shelf.compact && songs.isNotEmpty() && songs.size == shelf.tiles.size
+    if (shelf.title.isNotBlank()) item("$key-title") {
+        if (compact) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Box(Modifier.weight(1f)) { SectionTitle(shelf.title) }
+                val label = tr("Слушать всё", "Play all")
+                IconBtn(XIcons.Play, label) { onPlay(songs) }
+            }
+        } else SectionTitle(shelf.title)
+    }
+    if (compact) item(key) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(shelf.tiles.chunked(4)) { group ->
+                Column(Modifier.width(276.dp).glass(RoundedCornerShape(18.dp)).padding(4.dp)) {
+                    group.forEach { tile -> tile.song?.let { song ->
+                        TrackRow(shelf.tiles.indexOf(tile) + 1, song, false, onOpenArtist,
+                            onSongLongPress?.let { { it(song) } }) { open(tile) }
+                    } }
+                }
+            }
+        }
+    } else tileRow(key, shelf.tiles, open, onTileLongPress)
+    item("$key-space") { Spacer(Modifier.height(10.dp)) }
+}
+
+@Composable
+private fun HomeTopics(topics: List<DiscoveryTopic>, selected: DiscoveryTopic?, onSelect: (DiscoveryTopic) -> Unit) {
+    val columns = remember(topics) { topics.chunked(2) }
+    LazyRow(
+        Modifier.testTag("home-topics"),
+        contentPadding = PaddingValues(start = 4.dp, end = 4.dp, bottom = 18.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(columns, key = { it.first().params }) { column ->
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (topic in column) {
+                    HomeChip(topic.title, topic == selected) { onSelect(topic) }
+                }
+            }
+        }
+    }
+}
+
+// ---- Поиск ----
+
+@Composable
+fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, open: (Tile) -> Unit,
+               onOpenArtist: ((String, String) -> Unit)? = null, onSongLongPress: ((Song) -> Unit)? = null,
+               onTileLongPress: ((Tile) -> Unit)? = null, focusRequest: Int = 0) {
+    val x = LocalX.current
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val requester = remember { FocusRequester() }
+    val shortcuts = LocalShortcutState.current
+    var submitted by remember { mutableStateOf(cache.search?.query.orEmpty()) }
+    var focused by remember { mutableStateOf(false) }
+    val resultsLoaded = cache.search?.query == submitted
+    val refresh = rememberCatalogRefresh(submitted, resultsLoaded, enabled = submitted.isNotBlank()) {
+        cache.search = yt.search(submitted)
+    }
+
+    fun run() {
+        val q = cache.query.trim()
+        if (q.isEmpty()) return
+        focus.clearFocus()
+        keyboard?.hide()
+        Telemetry.log(
+            "search_submit",
+            source = "SEARCH",
+            label = "query",
+            payload = buildJsonObject {
+                put("queryLength", q.length)
+                put("repeatQuery", submitted == q)
+                put("resultsLoadedBefore", resultsLoaded)
+                if (Telemetry.isDetailed()) {
+                    put("query", q)
+                    put("previousQuery", submitted)
+                }
+            },
+        )
+        if (submitted == q) refresh.refresh() else submitted = q
+    }
+    LaunchedEffect(Unit) { if (cache.search == null && focusRequest == 0) requester.requestFocus() }
+    // Ctrl/Cmd+F (or a repeated search shortcut) asks the page to focus the field again.
+    LaunchedEffect(focusRequest) { if (focusRequest > 0) runCatching { requester.requestFocus() } }
+
+    // Always keep PullToRefreshBox in the composition: switching it on/off when the query goes
+    // empty <-> non-empty recreates the LazyColumn and drops focus, closing the keyboard.
+    Stage("search", refresh.refreshing, ::run) {
+        item { PageTitle(tr("Поиск", "Search")) }
+        item {
+            // `.search-box .field`: 52 dp pill, outline, focus ring in the primary colour.
+            val shape = RoundedCornerShape(999.dp)
+            Row(
+                Modifier.padding(start = 4.dp, end = 4.dp, bottom = 14.dp).fillMaxWidth().height(52.dp)
+                    .then(if (focused) Modifier.shadow(0.dp, shape).border(3.dp, x.primary.copy(alpha = .22f), shape) else Modifier)
+                    .clip(shape).background(x.surfaceContainer)
+                    .border(1.dp, if (focused) x.primary else x.outlineVariant, shape)
+                    .padding(start = 16.dp, end = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(XIcons.Search, null, Modifier.size(24.dp), tint = x.onSurfaceVariant)
+                Spacer(Modifier.width(10.dp))
+                Box(Modifier.weight(1f)) {
+                    if (cache.query.isEmpty()) Text(tr("Песни, альбомы, исполнители", "Songs, albums, artists"), style = t(16, color = x.outline), maxLines = 1)
+                    BasicTextField(
+                        value = cache.query,
+                        onValueChange = { cache.query = it },
+                        singleLine = true,
+                        textStyle = t(16),
+                        cursorBrush = SolidColor(x.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { run() }),
+                        modifier = Modifier.fillMaxWidth().focusRequester(requester).onFocusChanged { focused = it.isFocused }
+                            .trackTextInputFocus("search", shortcuts)
+                            .testTag("search-field"),
+                    )
+                }
+            }
+        }
+        item("search-filters") {
+            val tabs = listOf(
+                SearchFilter.ALL to tr("Все", "All"),
+                SearchFilter.SONGS to tr("Песни", "Songs"),
+                SearchFilter.VIDEOS to tr("Видео", "Videos"),
+                SearchFilter.ARTISTS to tr("Исполнители", "Artists"),
+                SearchFilter.ALBUMS to tr("Альбомы", "Albums"),
+                SearchFilter.PLAYLISTS to tr("Плейлисты", "Playlists"),
+            )
+            LazyRow(
+                Modifier.testTag("search-filters"),
+                contentPadding = PaddingValues(start = 4.dp, end = 4.dp, bottom = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(tabs, key = { it.first.name }) { (tab, label) ->
+                    HomeChip(label, cache.searchFilter == tab) { cache.searchFilter = tab }
+                }
+            }
+        }
+        val r = cache.search
+        val activeFilter = cache.searchFilter
+        val allEmpty = r != null && r.songs.isEmpty() && r.videos.isEmpty() && r.artists.isEmpty() &&
+            r.albums.isEmpty() && r.playlists.isEmpty()
+        val tabEmpty = r != null && when (activeFilter) {
+            SearchFilter.ALL -> allEmpty
+            SearchFilter.SONGS -> r.songs.isEmpty()
+            SearchFilter.VIDEOS -> r.videos.isEmpty()
+            SearchFilter.ARTISTS -> r.artists.isEmpty()
+            SearchFilter.ALBUMS -> r.albums.isEmpty()
+            SearchFilter.PLAYLISTS -> r.playlists.isEmpty()
+        }
+        when {
+            submitted.isNotBlank() && !resultsLoaded -> item { SkeletonRows(8) }
+            r == null -> Unit
+            tabEmpty -> item { EmptyCard(tr("Ничего не нашлось", "Nothing found")) }
+            else -> {
+                val showSongs = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.SONGS) && r.songs.isNotEmpty()
+                val showVideos = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.VIDEOS) && r.videos.isNotEmpty()
+                val showArtists = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.ARTISTS) && r.artists.isNotEmpty()
+                val showAlbums = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.ALBUMS) && r.albums.isNotEmpty()
+                val showPlaylists = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.PLAYLISTS) && r.playlists.isNotEmpty()
+                if (showSongs) {
+                    if (activeFilter == SearchFilter.ALL) item("songs-t") { SectionTitle(tr("Песни", "Songs")) }
+                    item("songs") {
+                        TrackList(r.songs, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
+                            val song = r.songs[i]
+                            Telemetry.log(
+                                "search_select",
+                                source = "SEARCH",
+                                label = "song",
+                                payload = buildJsonObject {
+                                    put("kind", "song")
+                                    put("position", i)
+                                    put("resultCount", r.songs.size)
+                                    put("videoId", song.videoId)
+                                    put("title", song.title)
+                                    put("artists", song.artists.joinToString(", "))
+                                    if (Telemetry.isDetailed()) put("query", submitted)
+                                },
+                            )
+                            player.playSong(song, SelectionMeta(source = ChoiceSource.SEARCH))
+                        }
+                        Spacer(Modifier.height(26.dp))
+                    }
+                }
+                if (showVideos) {
+                    if (activeFilter == SearchFilter.ALL) item("videos-t") { SectionTitle(tr("Видео", "Videos")) }
+                    item("videos") {
+                        TrackList(r.videos, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
+                            val video = r.videos[i]
+                            Telemetry.log(
+                                "search_select",
+                                source = "SEARCH",
+                                label = "video",
+                                payload = buildJsonObject {
+                                    put("kind", "video")
+                                    put("position", i)
+                                    put("resultCount", r.videos.size)
+                                    put("videoId", video.videoId)
+                                    put("title", video.title)
+                                    put("artists", video.artists.joinToString(", "))
+                                    if (Telemetry.isDetailed()) put("query", submitted)
+                                },
+                            )
+                            player.playSong(video, SelectionMeta(source = ChoiceSource.SEARCH))
+                        }
+                        Spacer(Modifier.height(26.dp))
+                    }
+                }
+                if (showArtists) {
+                    if (activeFilter == SearchFilter.ALL) item("artists-t") { SectionTitle(tr("Исполнители", "Artists")) }
+                    tileRow("artists", r.artists, { tile ->
+                        Telemetry.log(
+                            "search_select",
+                            source = "SEARCH",
+                            label = "artist",
+                            payload = buildJsonObject {
+                                put("kind", "artist")
+                                put("position", r.artists.indexOf(tile))
+                                put("resultCount", r.artists.size)
+                                put("tileId", tile.id)
+                                put("title", tile.title)
+                                if (Telemetry.isDetailed()) put("query", submitted)
+                            },
+                        )
+                        open(tile)
+                    }, onTileLongPress)
+                    item("artists-s") { Spacer(Modifier.height(12.dp)) }
+                }
+                if (showAlbums) {
+                    if (activeFilter == SearchFilter.ALL) item("albums-t") { SectionTitle(tr("Альбомы", "Albums")) }
+                    tileRow("albums", r.albums, { tile ->
+                        Telemetry.log(
+                            "search_select",
+                            source = "SEARCH",
+                            label = "album",
+                            payload = buildJsonObject {
+                                put("kind", "album")
+                                put("position", r.albums.indexOf(tile))
+                                put("resultCount", r.albums.size)
+                                put("tileId", tile.id)
+                                put("title", tile.title)
+                                if (Telemetry.isDetailed()) put("query", submitted)
+                            },
+                        )
+                        open(tile)
+                    }, onTileLongPress)
+                    item("albums-s") { Spacer(Modifier.height(12.dp)) }
+                }
+                if (showPlaylists) {
+                    if (activeFilter == SearchFilter.ALL) item("pl-t") { SectionTitle(tr("Плейлисты", "Playlists")) }
+                    tileRow("pl", r.playlists, { tile ->
+                        Telemetry.log(
+                            "search_select",
+                            source = "SEARCH",
+                            label = "playlist",
+                            payload = buildJsonObject {
+                                put("kind", "playlist")
+                                put("position", r.playlists.indexOf(tile))
+                                put("resultCount", r.playlists.size)
+                                put("tileId", tile.id)
+                                put("title", tile.title)
+                                if (Telemetry.isDetailed()) put("query", submitted)
+                            },
+                        )
+                        open(tile)
+                    }, onTileLongPress)
+                }
+            }
+        }
+    }
+}
+
+// ---- Библиотека ----
+
+@Composable
+fun LibraryPage(
+    cache: PageCache,
+    yt: InnerTube,
+    ytSignedIn: Boolean,
+    player: Player,
+    ui: PlayerUi,
+    open: (Tile) -> Unit,
+    onYouTubeSignIn: (() -> Unit)? = null,
+    connectLinked: Boolean = false,
+    onQrSyncClick: (() -> Unit)? = null,
+    onQuickSignIn: (() -> Unit)? = null,
+    onOpenArtist: ((String, String) -> Unit)? = null,
+    onCandidatesDiscovered: ((List<RecommendationCandidate>) -> Unit)? = null,
+    onSongLongPress: ((Song) -> Unit)? = null,
+    onTileLongPress: ((Tile) -> Unit)? = null,
+    signInAvailable: Boolean = true,
+    downloadsEnabled: Boolean = true,
+) {
+    // Without usable offline downloads the «Скачанное» tab is not offered; a previously selected tab falls back to
+    // the library itself instead of opening an empty/dead downloads view.
+    val tab = if (cache.libraryTab == 1 && !downloadsEnabled) 0 else cache.libraryTab
+    LaunchedEffect(downloadsEnabled) { if (cache.libraryTab == 1 && !downloadsEnabled) cache.libraryTab = 0 }
+    val category = if (tab == 2) LibraryCategory.UPLOADS else cache.libraryCategory
+    val order = cache.libraryOrder
+    val refresh = rememberCatalogRefresh(Triple(ytSignedIn, category, order), cache.library != null,
+        enabled = ytSignedIn && tab != 1) {
+        val data = yt.libraryPage(category, order)
+        if (cache.libraryTab == tab && (tab == 2 || cache.libraryCategory == category) && cache.libraryOrder == order) {
+            cache.library = data
+            val discovered = data.items
+                .filter { it.kind == Tile.Kind.PLAYLIST && CandidateGenerator.canonicalPlaylistId(it.id) != "LM" }
+                .map { t ->
+                    val canonical = CandidateGenerator.canonicalPlaylistId(t.id)
+                    RecommendationCandidate(
+                        candidateId = CandidateGenerator.candidateId(CandidateKind.OWN_PLAYLIST, canonical),
+                        kind = CandidateKind.OWN_PLAYLIST,
+                        playlistId = canonical,
+                        title = t.title,
+                        subtitle = t.subtitle,
+                        thumb = t.thumb,
+                        themeHint = CandidateGenerator.moodThemeHint(t.title),
+                    )
+                }
+            if (discovered.isNotEmpty()) onCandidatesDiscovered?.invoke(discovered)
+        }
+    }
+    val downloads = player.downloads
+    val offline = downloads?.state?.collectAsState()?.value
+    var filter by remember { mutableStateOf("") }
+    Stage("library", refresh.refreshing, if (ytSignedIn && tab != 1) refresh::refresh else null) {
+        item { PageTitle(tr("Библиотека", "Library")) }
+        item("library-tabs") {
+            val tabs = buildList {
+                add(0 to tr("Библиотека", "Library"))
+                if (downloadsEnabled) add(1 to tr("Скачанное", "Downloads"))
+                add(2 to tr("Загруженное", "Uploads"))
+            }
+            Segment(tabs, tab) { selected ->
+                if (selected != tab) {
+                    Telemetry.log(
+                        "library_tab_change",
+                        source = "LIBRARY",
+                        label = selected.toString(),
+                        payload = buildJsonObject {
+                            put("from", tab)
+                            put("to", selected)
+                        },
+                    )
+                    cache.library = null
+                    cache.libraryTab = selected
+                }
+            }
+        }
+        if (tab == 1 && downloads != null && offline != null) {
+            val byId = offline.saved.associateBy { it.song.videoId }
+            val tracks = when (filter) {
+                "smart" -> offline.saved.filterNot { it.manual }
+                else -> offline.groups[filter]?.ids?.mapNotNull { byId[it] } ?: offline.saved
+            }.map { it.song }
+            item("offline-filters") {
+                val mb = offline.saved.sumOf { it.bytes } / 1048576
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item { Btn(tr("Все · $mb МБ", "All · $mb MB"), null, filter.isEmpty()) {
+                        if (filter.isNotEmpty()) Telemetry.log("download_filter", source = "DOWNLOADS", label = "all", payload = buildJsonObject { put("from", filter) })
+                        filter = ""
+                    } }
+                    item { Btn(tr("Умные загрузки", "Smart downloads"), null, filter == "smart") {
+                        if (filter != "smart") Telemetry.log("download_filter", source = "DOWNLOADS", label = "smart", payload = buildJsonObject { put("from", filter) })
+                        filter = "smart"
+                    } }
+                    offline.groups.forEach { (key, group) ->
+                        item { Btn(group.title, null, filter == key) {
+                            if (filter != key) Telemetry.log("download_filter", source = "DOWNLOADS", label = group.title, payload = buildJsonObject { put("from", filter) })
+                            filter = key
+                        } }
+                    }
+                }
+            }
+            if (tracks.isEmpty()) item { StatusLine(tr("Пока нет загрузок", "No downloads yet")) }
+            items(tracks.size, key = { "offline:" + tracks[it].videoId }) { i ->
+                val song = tracks[i]
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        TrackRow(i + 1, song, song.videoId == ui.current?.videoId,
+                            onLongPress = { onSongLongPress?.invoke(song) }) { player.playQueue(tracks, i) }
+                    }
+                    IconBtn(XIcons.Close, tr("Удалить загрузку", "Remove download"), size = 40.dp, iconSize = 18.dp) {
+                        downloads.remove(song.videoId)
+                    }
+                }
+            }
+            return@Stage
+        }
+        if (!ytSignedIn) {
+            item {
+                if (!signInAvailable) {
+                    Card(tr("Гостевой режим", "Guest mode")) {
+                        StatusLine(tr("Вход в аккаунт недоступен на этом устройстве. Поиск и публичные подборки работают без входа.",
+                            "Sign-in is unavailable on this device. Search and public picks still work without an account."))
+                    }
+                } else Card(tr("Войдите в аккаунт", "Sign in to your account")) {
+                    StatusLine(
+                        if (connectLinked) tr("Отсканируйте QR на ПК или войдите в браузере, чтобы подтянуть библиотеку и рекомендации.",
+                            "Scan the QR code on your PC or sign in in the browser to load your library and recommendations.")
+                        else tr("Войдите через Google, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
+                            "Sign in with Google to load your personal recommendations, playlists and PC sync.")
+                    )
+                    if (connectLinked && onQrSyncClick != null) {
+                        Spacer(Modifier.height(14.dp))
+                        Btn(tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true) { onQrSyncClick() }
+                        if (onYouTubeSignIn != null) {
+                            Spacer(Modifier.height(10.dp))
+                            Btn(tr("Войти в браузере", "Sign in in browser"), XIcons.User, primary = false) { onYouTubeSignIn() }
+                        }
+                    } else {
+                        if (onYouTubeSignIn != null) {
+                            Spacer(Modifier.height(14.dp))
+                            Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true) { onYouTubeSignIn() }
+                        }
+                        if (onQuickSignIn != null) {
+                            Spacer(Modifier.height(10.dp))
+                            Btn(tr("Быстрый вход (аккаунт + QR)", "Quick sign-in (account + QR)"), null, primary = onYouTubeSignIn == null) { onQuickSignIn() }
+                        }
+                    }
+                }
+            }
+        } else {
+            item("library-controls") {
+                if (tab == 0) {
+                    val labels = listOf(
+                        tr("Все", "All"), tr("Плейлисты", "Playlists"), tr("Песни", "Songs"), tr("Альбомы", "Albums"),
+                        tr("Исполнители", "Artists"), tr("Профили", "Profiles"), tr("Подкасты", "Podcasts"),
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(LibraryCategory.entries.dropLast(1).zip(labels)) { (choice, label) ->
+                            HomeChip(label, choice == category) {
+                                if (choice != category) {
+                                    Telemetry.log(
+                                        "library_category_change",
+                                        source = "LIBRARY",
+                                        label = choice.name,
+                                        payload = buildJsonObject {
+                                            put("from", category.name)
+                                            put("to", choice.name)
+                                        },
+                                    )
+                                    cache.library = null
+                                    cache.libraryCategory = choice
+                                }
+                            }
+                        }
+                    }
+                }
+                var openSort by remember { mutableStateOf(false) }
+                val labels = listOf(
+                    tr("Недавние действия", "Recent activity"), tr("Недавно добавленные", "Recently added"),
+                    tr("По алфавиту", "Alphabetical"), tr("В обратном порядке", "Reverse alphabetical"),
+                )
+                Box(Modifier.padding(top = 8.dp, bottom = 10.dp)) {
+                    Btn(labels[order.ordinal], null, primary = false) { openSort = true }
+                    DropdownMenu(expanded = openSort, onDismissRequest = { openSort = false }) {
+                        LibraryOrder.entries.forEach { choice ->
+                            DropdownMenuItem(text = { Text(labels[choice.ordinal]) }, onClick = {
+                                openSort = false
+                                if (choice != order) {
+                                    Telemetry.log(
+                                        "library_sort_change",
+                                        source = "LIBRARY",
+                                        label = choice.name,
+                                        payload = buildJsonObject {
+                                            put("from", order.name)
+                                            put("to", choice.name)
+                                        },
+                                    )
+                                    cache.library = null
+                                    cache.libraryOrder = choice
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+            val lib = cache.library
+            val cards = lib?.items.orEmpty().filterNot { it.kind == Tile.Kind.PLAYLIST && it.id.removePrefix("VL") == "LM" }
+            val items = when (order) {
+                LibraryOrder.TITLE -> cards.sortedBy { it.title.lowercase() }
+                LibraryOrder.REVERSE_TITLE -> cards.sortedByDescending { it.title.lowercase() }
+                else -> cards
+            }
+            if (category == LibraryCategory.ALL || category == LibraryCategory.PLAYLISTS) item("library-liked") {
+                val label = tr("Понравившиеся", "Liked Music")
+                Btn(label, XIcons.Heart, primary = false) { open(Tile(Tile.Kind.PLAYLIST, "VLLM", label, "", null)) }
+                Spacer(Modifier.height(12.dp))
+            }
+            if (lib == null) item("library-loading") { SkeletonRows(5) }
+            if (lib != null && items.isEmpty() && lib.next == null && category !in setOf(LibraryCategory.ALL, LibraryCategory.PLAYLISTS)) {
+                item("library-empty") { StatusLine(tr("Пока пусто", "Nothing here yet")) }
+            }
+            if (category == LibraryCategory.SONGS && items.isNotEmpty()) item("library-songs") {
+                val songs = items.mapNotNull { it.song }
+                TrackList(songs, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
+                    player.playQueue(songs, i, SelectionMeta(source = ChoiceSource.LIBRARY))
+                }
+            } else {
+                items(items.chunked(2)) { group ->
+                    Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        group.forEach { tile ->
+                            Box(Modifier.weight(1f)) {
+                                TileCard(tile, width = 300.dp, onLongPress = onTileLongPress?.let { { it(tile) } }) { open(tile) }
+                            }
+                        }
+                        if (group.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+            if (lib?.next != null) item("library-more") {
+                var requested by remember(lib.next) { mutableStateOf(false) }
+                if (requested) {
+                    LaunchedEffect(lib, tab, order, category) {
+                        val more = retryCatalogRequest { yt.libraryPage(category, order, lib.next) }
+                        if (cache.library === lib) {
+                            cache.library = more.copy(items = (lib.items + more.items).distinctBy { it.kind to it.id })
+                        }
+                    }
+                    SkeletonRows(1)
+                } else Btn(tr("Показать ещё", "Show more"), null, primary = false) { requested = true }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun QueueSheet(ui: PlayerUi, player: Player, onOpenArtist: ((String, String) -> Unit)? = null,
+               onSongLongPress: ((Song) -> Unit)? = null, onClose: () -> Unit) {
+    val x = LocalX.current
+    ModalBottomSheet(onDismissRequest = onClose, containerColor = x.surface) {
+        QueueContent(
+            ui = ui,
+            player = player,
+            onOpenArtist = onOpenArtist,
+            onSongLongPress = onSongLongPress,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp),
+            listModifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
+        )
+    }
+}
+
+/**
+ * Queue rows shared by the phone/medium bottom sheet and the expanded right pane: tracks from the current one
+ * onwards, tap to jump, remove button for everything after the current track. Callers guarantee that only one
+ * instance is on screen (the expanded layout never opens [QueueSheet] and shows this content in the side pane).
+ */
+@Composable
+fun QueueContent(
+    ui: PlayerUi,
+    player: Player,
+    onOpenArtist: ((String, String) -> Unit)? = null,
+    onSongLongPress: ((Song) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    listModifier: Modifier = Modifier,
+    showTitle: Boolean = true,
+) {
+    Column(modifier.fillMaxWidth()) {
+        if (showTitle) SectionTitle(tr("Очередь", "Queue"))
+        if (ui.queue.isEmpty()) StatusLine(tr("Очередь пуста", "Queue is empty"))
+        else LazyColumn(listModifier.fillMaxWidth()) {
+            items((ui.index.coerceAtLeast(0) until ui.queue.size).toList()) { i ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        TrackRow(i + 1, ui.queue[i], i == ui.index, onOpenArtist,
+                            onSongLongPress?.let { { it(ui.queue[i]) } }) { player.jump(i) }
+                    }
+                    if (i != ui.index) {
+                        IconBtn(XIcons.Close, tr("Удалить", "Remove"), size = 36.dp, iconSize = 16.dp) {
+                            player.removeAt(i)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Настройки ----
+
+private val QUALITY_INFO: Map<Quality, String> get() = mapOf(
+    Quality.AUTO to tr("Подстраивается под интернет: на быстром — максимум, при медленном или затыках — легче, чтобы не прерывалось.",
+        "Adapts to your connection: maximum on fast internet, lighter on slow or stuttering links so playback keeps going."),
+    Quality.HIGH to tr("Максимум, что YouTube отдаёт вашему аккаунту.",
+        "The highest quality YouTube gives your account."),
+    Quality.LOW to tr("Экономит трафик. В режиме фокуса звук из такого потока заметно проще.",
+        "Saves data. In Focus mode this stream sounds noticeably simpler."),
+)
+
+@Composable
+fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQuality: (Quality) -> Unit,
+                 version: String, update: UpdateUi = UpdateUi(), onInstall: () -> Unit = {},
+                 onCheckUpdate: (() -> Unit)? = null,
+                 onAutoCheckUpdate: (() -> Unit)? = null,
+                 connect: ConnectClient? = null, connectUi: ConnectUi = ConnectUi(),
+                 onGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? = null,
+                 ytSignedIn: Boolean = false, onYouTubeSignIn: (() -> Unit)? = null, onYouTubeSignOut: (() -> Unit)? = null,
+                 onQrYouTubeSync: (suspend () -> Result<Unit>)? = null, onOpenQrSync: (() -> Unit)? = null,
+                 onToast: (String) -> Unit = {},
+                 developerMode: Boolean,
+                 onDeveloperMode: (Boolean) -> Unit,
+                 onCopyFocusDiagnostics: (() -> Boolean)? = null,
+                 onCopyPlaybackDiagnostics: (() -> Unit)? = null,
+                 onRecheckFocusModel: (() -> Unit)? = null,
+                 focusModuleOn: Boolean = false,
+                 onFocusModuleToggle: ((Boolean) -> Unit)? = null,
+                 tab: SettingsTab = SettingsTab.GENERAL,
+                 onTab: (SettingsTab) -> Unit = {},
+                 focusHost: FocusHostUi = FocusHostUi(),
+                 onFocusHostToggle: ((Boolean) -> Unit)? = null,
+                 deviceName: String = "",
+                 onDeviceNameSave: ((String) -> Unit)? = null,
+                 onPlayHistory: ((String, String) -> Unit)? = null,
+                 onOpenYtSyncQr: (() -> Unit)? = null,
+                 language: String = "system",
+                 onLanguage: (String) -> Unit = {},
+                 downloads: Downloads? = null,
+                 personalizationCard: (@Composable () -> Unit)? = null,
+                 modelsDevCard: (@Composable () -> Unit)? = null,
+                 capabilities: CapabilitySnapshot? = null) {
+    val x = LocalX.current
+    val uriHandler = LocalUriHandler.current
+    val langRu = Lang.isRu
+    // A null snapshot keeps the legacy (pre-registry) Settings untouched. With a snapshot every feature is gated
+    // honestly: unavailable ones show a status row with the reason instead of a control that cannot work.
+    val downloadsVisible = shouldShowDownloadsTab(capabilities)
+    val updatesVisible = shouldShowUpdates(capabilities)
+    // A previously saved DOWNLOADS tab falls back to General when downloads are not usable here.
+    val effectiveTab = if (tab == SettingsTab.DOWNLOADS && !downloadsVisible) SettingsTab.GENERAL else tab
+    LaunchedEffect(effectiveTab, tab) { if (effectiveTab != tab) onTab(effectiveTab) }
+    LaunchedEffect(Unit) { if (updatesVisible) onAutoCheckUpdate?.invoke() }
+    Stage("settings") {
+        item { PageTitle(tr("Настройки", "Settings")) }
+        if (updatesVisible) item("update") { UpdateBanner(update, onInstall) }
+        // Categories as on Windows 0.3.33 (owner, 06.12.2026): the same segment as «Для вас / Навигатор» on Home.
+        // No «Горячие клавиши» on a phone: headset and notification buttons go through MediaSession.
+        item("settings-tabs") {
+            Box(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 16.dp)) {
+                Segment(buildList {
+                    add(SettingsTab.GENERAL to tr("Общие", "General"))
+                    add(SettingsTab.PLAYBACK to tr("Звук", "Sound"))
+                    if (downloadsVisible) add(SettingsTab.DOWNLOADS to tr("Загрузки", "Downloads"))
+                }, effectiveTab, onTab)
+            }
+        }
+        item("settings-panel") {
+            AnimatedContent(
+                targetState = effectiveTab,
+                transitionSpec = { fadeIn(soft()) togetherWith fadeOut(tween(90)) },
+                label = "settings-tab",
+            ) { shown ->
+                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    when (shown) {
+                        SettingsTab.GENERAL -> {
+                            if (connect != null) {
+                                if (capabilities == null || capabilityCanInteract(capabilities, FeatureKey.CONNECT_SYNC)) {
+                                    ConnectSettingsCard(
+                                        ui = connectUi,
+                                        connect = connect,
+                                        onGoogleSignIn = onGoogleSignIn,
+                                        ytSignedIn = ytSignedIn,
+                                        onYouTubeSignIn = onYouTubeSignIn,
+                                        onYouTubeSignOut = onYouTubeSignOut,
+                                        onQrYouTubeSync = onQrYouTubeSync,
+                                        onOpenQrSync = onOpenQrSync,
+                                        onToast = onToast,
+                                        focusHost = focusHost,
+                                        developerMode = developerMode,
+                                        onFocusHostToggle = onFocusHostToggle,
+                                        deviceName = deviceName,
+                                        onDeviceNameSave = onDeviceNameSave,
+                                        onPlayHistory = onPlayHistory,
+                                        onOpenYtSyncQr = onOpenYtSyncQr,
+                                        capabilities = capabilities,
+                                    )
+                                } else {
+                                    Card(tr("Аккаунт", "Account")) {
+                                        if (!capabilityCanInteract(capabilities, FeatureKey.YOUTUBE_SIGN_IN)) {
+                                            StatusLine(guestModeStatusText(capabilities[FeatureKey.YOUTUBE_SIGN_IN], langRu))
+                                        }
+                                        CapabilityStatusRow(
+                                            tr("Синхронизация устройств", "Device sync"),
+                                            capabilities[FeatureKey.CONNECT_SYNC],
+                                            testTag = "capability-CONNECT_SYNC",
+                                        )
+                                    }
+                                }
+                            } else if (capabilities != null && !capabilityCanInteract(capabilities, FeatureKey.YOUTUBE_SIGN_IN)) {
+                                Card(tr("Аккаунт", "Account")) {
+                                    StatusLine(guestModeStatusText(capabilities[FeatureKey.YOUTUBE_SIGN_IN], langRu))
+                                }
+                            }
+                            Card(tr("Оформление", "Appearance")) {
+                                SetRow(tr("Тема", "Theme"), null) {
+                                    Segment(listOf("system" to tr("Как в системе", "System"), "light" to tr("Светлая", "Light"),
+                                        "dark" to tr("Тёмная", "Dark")), theme, onTheme)
+                                }
+                                // Language names are written in their own language, never translated.
+                                SetRow(tr("Язык", "Language"), null) {
+                                    Segment(listOf("system" to tr("Как в системе", "System"), "ru" to "Русский", "en" to "English"),
+                                        language, onLanguage)
+                                }
+                            }
+                            Card(tr("О программе", "About")) {
+                                Text(aboutClientLine(version, Platform.name, langRu),
+                                    style = t(14, color = x.onSurfaceVariant))
+                                if (SubtitleTranslator.languages.isNotEmpty() &&
+                                    capabilityIsUsable(capabilities, FeatureKey.SUBTITLE_TRANSLATION)) {
+                                    Text(
+                                        tr("Перевод субтитров на устройстве с Google Translate",
+                                            "On-device subtitle translation with Google Translate"),
+                                        style = t(12, color = x.onSurfaceVariant),
+                                        modifier = Modifier.pressable(.98f) {
+                                            uriHandler.openUri("https://developers.google.com/ml-kit/language/translation")
+                                        }.padding(top = 8.dp),
+                                    )
+                                }
+                                if (onCheckUpdate != null && updatesVisible) {
+                                    Spacer(Modifier.height(12.dp))
+                                    val canCheck = !update.checking && when (update.state) {
+                                        UpdateState.IDLE, UpdateState.AVAILABLE, UpdateState.ERROR -> true
+                                        else -> false
+                                    }
+                                    Btn(if (update.checking) tr("Проверка…", "Checking…")
+                                        else tr("Проверить обновления", "Check for updates"), null,
+                                        primary = false, enabled = canCheck, onClick = onCheckUpdate,
+                                    )
+                                    if (!update.checkMessage.isNullOrBlank()) {
+                                        StatusLine(update.checkMessage)
+                                    }
+                                }
+                            }
+                            Card(tr("Режим разработчика", "Developer mode")) {
+                                Btn(if (developerMode) tr("Выключить дев-мод", "Turn off dev mode")
+                                    else tr("Включить дев-мод", "Turn on dev mode"), null, primary = false) {
+                                    onDeveloperMode(!developerMode)
+                                }
+                                if (developerMode && onCopyPlaybackDiagnostics != null) {
+                                    Spacer(Modifier.height(16.dp))
+                                    val label = tr("Скопировать журнал воспроизведения", "Copy playback log")
+                                    Btn(label, null, primary = false, onClick = onCopyPlaybackDiagnostics)
+                                }
+                                if (developerMode && onRecheckFocusModel != null &&
+                                    capabilityCanInteract(capabilities, FeatureKey.FOCUS_LOCAL)) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Btn(tr("Перепроверить модель Фокуса", "Re-check the Focus model"), null,
+                                        primary = false, onClick = onRecheckFocusModel)
+                                }
+                                if (developerMode && onCopyFocusDiagnostics != null) {
+                                    Spacer(Modifier.height(16.dp))
+                                    Text(tr("Диагностика Focus", "Focus diagnostics"), style = t(14, FontWeight.SemiBold))
+                                    Spacer(Modifier.height(8.dp))
+                                    Btn(tr("Скопировать замеры", "Copy measurements"), null, primary = false) {
+                                        val copied = onCopyFocusDiagnostics()
+                                        onToast(if (copied) tr("Замеры Focus скопированы", "Focus measurements copied")
+                                            else tr("Не удалось скопировать замеры", "Couldn't copy measurements"))
+                                    }
+                                }
+                            }
+                            personalizationCard?.invoke()
+                            if (developerMode) modelsDevCard?.invoke()
+                        }
+                        SettingsTab.PLAYBACK -> {
+                            Card(tr("Звук", "Audio")) {
+                                SetRow(tr("Поток", "Stream"),
+                                    tr("Новое качество включится со следующего трека", "New quality applies from the next track")) {
+                                    Segment(listOf(Quality.AUTO to tr("Авто", "Auto"), Quality.HIGH to tr("Высокое", "High"),
+                                        Quality.LOW to tr("Экономия", "Data saver")), quality, onQuality)
+                                }
+                                StatusLine(QUALITY_INFO.getValue(quality))
+                            }
+                            if (onFocusModuleToggle != null) {
+                                val focusState = capabilities?.get(FeatureKey.FOCUS_LOCAL)
+                                Card(tr("Шумоподавление", "Noise cancelling")) {
+                                    if (focusState == null || capabilityIsInteractive(focusState)) {
+                                        SetRow(
+                                            tr("Модуль шумоподавления", "Noise-cancelling module"),
+                                            if (focusModuleOn) {
+                                                tr("Включён: модель один раз подбирается под процессор и закрепляется за устройством",
+                                                    "On: the model is picked once for this processor and pinned to the device")
+                                            } else {
+                                                tr("Выключен: модель не скачивается, локальный Фокус недоступен",
+                                                    "Off: nothing is downloaded and local Focus is unavailable")
+                                            },
+                                        ) {
+                                            Segment(listOf(false to tr("Выкл", "Off"), true to tr("Вкл", "On")),
+                                                focusModuleOn) { on -> onFocusModuleToggle.invoke(on) }
+                                        }
+                                        if (focusState != null && focusState !is FeatureState.Ready) {
+                                            StatusLine(capabilityStatusText(focusState, langRu))
+                                        }
+                                    } else {
+                                        // Unavailable/probing/unknown: no dead toggle, only the honest reason.
+                                        CapabilityStatusRow(
+                                            tr("Модуль шумоподавления", "Noise-cancelling module"),
+                                            focusState,
+                                            testTag = "capability-FOCUS_LOCAL",
+                                        )
+                                    }
+                                }
+                            }
+                            if (capabilities != null) {
+                                // Focus placement as reported by the registry: local engine, NPU, GPU and host role.
+                                Card(tr("Focus", "Focus")) {
+                                    for (key in listOf(FeatureKey.FOCUS_LOCAL, FeatureKey.FOCUS_NPU,
+                                        FeatureKey.FOCUS_GPU, FeatureKey.FOCUS_HOST)) {
+                                        CapabilityStatusRow(
+                                            focusCapabilityTitle(key, langRu),
+                                            capabilities[key],
+                                            testTag = "capability-${key.name}",
+                                        )
+                                    }
+                                }
+                                val eqState = capabilities[FeatureKey.EQUALIZER]
+                                Card(tr("Эквалайзер", "Equalizer")) {
+                                    CapabilityStatusRow(
+                                        tr("10-полосный эквалайзер", "10-band equalizer"),
+                                        eqState,
+                                        testTag = "capability-EQUALIZER",
+                                    )
+                                    if (eqState is FeatureState.Degraded || eqState is FeatureState.Unavailable) {
+                                        // Profile/presets may exist, but without a Ready DSP path no slider is offered.
+                                        StatusLine(tr(
+                                            "Профиль и пресеты могут сохраняться, но звук не обрабатывается, пока DSP не активен.",
+                                            "The profile and presets may be saved, but audio is not processed while DSP is inactive.",
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        SettingsTab.DOWNLOADS -> {
+                            DownloadSettingsCard(downloads)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadSettingsCard(downloads: Downloads?) {
+    val x = LocalX.current
+    if (downloads == null) {
+        Card(tr("Сохранение песен", "Saved songs")) {
+            StatusLine(tr("Загрузки недоступны на этом устройстве", "Downloads are unavailable on this device"))
+        }
+        return
+    }
+    LaunchedEffect(downloads) { downloads.refreshStorage() }
+    val offline = downloads.state.collectAsState().value
+    val usedMb = offline.saved.sumOf { it.bytes } / (1024L * 1024L)
+    val maxGb = downloadMaxGb(offline.availableBytes)
+    val committedGb = ((offline.maxBytes + BYTES_PER_GB / 2) / BYTES_PER_GB).toInt().coerceIn(1, maxGb)
+    var sliderGb by remember(committedGb, maxGb) { mutableIntStateOf(committedGb) }
+    val pct = downloadBudgetPercent(sliderGb, maxGb)
+    Card(tr("Сохранение песен", "Saved songs")) {
+        SetRow(
+            tr("Режим", "Mode"),
+            tr("Вручную — только выбранные вами треки. Умное — автоматически сохраняет любимые треки (4+ прослушивания за 30 дней; без прослушиваний за 30 дней удаляются автоматически) в пределах лимита.",
+                "Manual — only tracks you save yourself. Smart — automatically keeps favourite tracks (4+ plays in 30 days; unplayed for 30 days are auto-removed) within the limit."),
+        ) {
+            Segment(listOf(false to tr("Вручную", "Manual"), true to tr("Умное", "Smart")), offline.smart) { on ->
+                Telemetry.log(
+                    "download_smart_toggle",
+                    source = "DOWNLOADS",
+                    label = if (on) "on" else "off",
+                    payload = buildJsonObject {
+                        put("from", offline.smart)
+                        put("to", on)
+                    },
+                )
+                downloads.smart(on)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(tr("Лимит памяти", "Storage limit"), style = t(14, FontWeight.SemiBold))
+            Text(
+                tr("$sliderGb ГБ ($pct%)", "$sliderGb GB ($pct%)"),
+                style = t(14, FontWeight.SemiBold),
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        val sliderColors = SliderDefaults.colors(
+            thumbColor = x.primary,
+            activeTrackColor = x.primary,
+            inactiveTrackColor = x.surfaceContainerHigh,
+            disabledThumbColor = x.outline,
+            disabledActiveTrackColor = x.outline,
+            disabledInactiveTrackColor = x.surfaceContainerHigh,
+        )
+        if (maxGb > 1) {
+            Slider(
+                value = sliderGb.toFloat(),
+                onValueChange = { sliderGb = it.roundToInt().coerceIn(1, maxGb) },
+                onValueChangeFinished = {
+                    val bytes = sliderGb.toLong() * BYTES_PER_GB
+                    if (bytes != offline.maxBytes) {
+                        Telemetry.log(
+                            "download_limit_set",
+                            source = "DOWNLOADS",
+                            payload = buildJsonObject {
+                                put("fromBytes", offline.maxBytes)
+                                put("toBytes", bytes)
+                            },
+                        )
+                        downloads.setMaxBytes(bytes)
+                    }
+                },
+                valueRange = 1f..maxGb.toFloat(),
+                steps = 0,
+                colors = sliderColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
+            Slider(
+                value = 1f,
+                onValueChange = {},
+                valueRange = 0f..1f,
+                enabled = false,
+                colors = sliderColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(tr("1 ГБ", "1 GB"), style = t(11, color = x.onSurfaceVariant))
+            Text(
+                tr("Свободно: $maxGb ГБ (100%)", "Free: $maxGb GB (100%)"),
+                style = t(11, color = x.onSurfaceVariant),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            tr("Занято $usedMb МБ · ${offline.saved.size} треков",
+                "$usedMb MB used · ${offline.saved.size} tracks"),
+            style = t(12, color = x.onSurfaceVariant),
+        )
+        Spacer(Modifier.height(8.dp))
+        StatusLine(
+            tr("Треки сохраняются в памяти приложения и доступны без интернета. Ручные загрузки не удаляются автоматически.",
+                "Tracks are saved inside app storage for offline playback. Manual downloads are never evicted automatically."),
+        )
+        offline.progress?.let { StatusLine(it) }
+    }
+}
+
+/** Settings categories (Windows has a third, «Горячие клавиши»). */
+enum class SettingsTab { GENERAL, PLAYBACK, DOWNLOADS }
+
+/** `.card.glass` with an `h2`. */
+@Composable
+fun Card(title: String, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(20.dp)) {
+        Text(title, style = t(18, FontWeight.SemiBold), modifier = Modifier.padding(bottom = 6.dp))
+        content()
+    }
+}
+
+/** `.set-row`: label (bold + muted line) and its control; on a phone the control goes under the label. */
+@Composable
+fun SetRow(title: String, sub: String?, control: @Composable () -> Unit) {
+    val x = LocalX.current
+    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column {
+            Text(title, style = t(14, FontWeight.SemiBold))
+            if (sub != null) Text(sub, style = t(13, color = x.onSurfaceVariant))
+        }
+        control()
+    }
+}
+
+/** `.status-line`. */
+@Composable
+fun StatusLine(text: String) {
+    val x = LocalX.current
+    Text(text, style = t(13, color = x.onSurfaceVariant),
+        modifier = Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer)
+            .padding(horizontal = 12.dp, vertical = 10.dp))
+}
+
+// ---- Альбом / плейлист ----
+
+@Composable
+private fun ArtistAction(text: String, icon: ImageVector, primary: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(999.dp)
+    val foreground = if (primary) Color.Black else Color.White
+    val background = if (primary) Color.White else Color.White.copy(alpha = .16f)
+    Row(
+        Modifier.heightIn(min = 44.dp).pressable(1.05f, .9f, enabled = enabled, onClick = onClick)
+            .graphicsLayer { alpha = if (enabled) 1f else .5f }
+            .clip(shape).background(background)
+            .border(1.dp, Color.White.copy(alpha = .26f), shape).padding(horizontal = 15.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(icon, null, Modifier.size(20.dp), tint = foreground)
+        Text(text, style = t(14, FontWeight.SemiBold, foreground))
+    }
+}
+
+@Composable
+fun ArtistPage(
+    tile: Tile,
+    yt: InnerTube,
+    player: Player,
+    ui: PlayerUi,
+    onBack: () -> Unit,
+    onCopyText: ((String) -> Unit)?,
+    onOpenArtist: ((String, String) -> Unit)? = null,
+    onSongLongPress: ((Song) -> Unit)? = null,
+    onOpenTile: ((Tile) -> Unit)? = null,
+) {
+    val x = LocalX.current
+    var artist by remember(tile.id, tile.title) { mutableStateOf<TrackArtist?>(null) }
+    var loaded by remember(tile.id, tile.title) { mutableStateOf(false) }
+    var expandedAbout by remember(tile.id, tile.title) { mutableStateOf(false) }
+    val refresh = rememberCatalogRefresh(tile.id to tile.title, loaded) {
+        val id = tile.id.ifBlank { yt.findTrackArtist(tile.title).orEmpty() }
+        artist = if (id.isBlank()) null else yt.trackArtist(id)
+        loaded = true
+    }
+    Stage("artist", refresh.refreshing, refresh::refresh) {
+        val data = artist
+        val heroName = data?.name?.takeIf { it.isNotBlank() } ?: tile.title
+        val heroArt = data?.portrait ?: tile.thumb ?: data?.songs?.firstOrNull()?.thumb
+        val subtitle = data?.audience?.takeIf { it.isNotBlank() } ?: tile.subtitle.takeIf { it.isNotBlank() }
+        val meta = SelectionMeta(source = ChoiceSource.ARTIST, playlistTitle = heroName)
+        item("artist-hero") {
+            // `.artist-hero`: full-width artwork, dark gradient and the desktop's typography.
+            Box(Modifier.fillMaxWidth().padding(top = 4.dp).heightIn(min = 300.dp)
+                .clip(RoundedCornerShape(24.dp)).background(x.surfaceContainer)) {
+                if (heroArt != null) Art(heroArt, Modifier.matchParentSize(), 0.dp)
+                Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+                    0f to Color.Black.copy(alpha = .06f),
+                    .42f to Color.Black.copy(alpha = .48f),
+                    1f to Color.Black.copy(alpha = .84f),
+                )))
+                Box(Modifier.align(Alignment.TopStart).padding(10.dp).size(40.dp)
+                    .clip(CircleShape).background(Color.Black.copy(alpha = .32f))
+                    .pressable(.88f, onClick = onBack), contentAlignment = Alignment.Center) {
+                    Icon(XIcons.Back, tr("Назад", "Back"), Modifier.size(23.dp), tint = Color.White)
+                }
+                Column(Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 64.dp, bottom = 18.dp)) {
+                    Text(tr("ИСПОЛНИТЕЛЬ", "ARTIST"),
+                        style = t(12, FontWeight.SemiBold, Color.White.copy(alpha = .78f), spacing = .08f))
+                    Text(heroName, style = t(34, FontWeight.Bold, Color.White, spacing = -.03f).copy(lineHeight = 38.sp),
+                        maxLines = 3, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 8.dp, bottom = 8.dp).copyableText(heroName, onCopyText))
+                    if (subtitle != null) Text(subtitle, style = t(14, color = Color.White.copy(alpha = .84f)))
+                    if (data != null) {
+                        Spacer(Modifier.height(18.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ArtistAction(tr("Слушать", "Play"), XIcons.Play, primary = true, enabled = data.songs.isNotEmpty()) {
+                                player.playQueue(data.songs, 0, meta)
+                            }
+                            ArtistAction(tr("Перемешать", "Shuffle"), XIcons.Shuffle, primary = false, enabled = data.songs.size > 1) {
+                                player.playQueue(data.songs.shuffled(), 0, meta)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        when {
+            !loaded -> item { SkeletonRows(5) }
+            data == null -> item { EmptyCard(tr("Исполнитель не найден", "Artist not found")) }
+            else -> {
+                data.description?.takeIf { it.isNotBlank() }?.let { text ->
+                    item {
+                        Text(text, style = t(14, color = x.onSurfaceVariant),
+                            maxLines = if (expandedAbout) Int.MAX_VALUE else 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 12.dp)
+                                .clickable { expandedAbout = !expandedAbout })
+                    }
+                }
+                if (data.songs.isNotEmpty()) {
+                    item {
+                        Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 4.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(tr("Популярные треки", "Popular tracks"), style = t(18, FontWeight.SemiBold),
+                                modifier = Modifier.weight(1f))
+                            val allSongsId = data.allSongsId
+                            if (allSongsId != null && onOpenTile != null) {
+                                val all = tr("Все песни", "All songs")
+                                Text(all, style = t(14, FontWeight.SemiBold, x.primary),
+                                    modifier = Modifier.clip(CircleShape).clickable {
+                                        onOpenTile(Tile(Tile.Kind.PLAYLIST, allSongsId, all, heroName, heroArt))
+                                    }.padding(12.dp))
+                            }
+                        }
+                        TrackList(data.songs, ui.current?.videoId, onOpenArtist, onSongLongPress) {
+                            player.playQueue(data.songs, it, meta)
+                        }
+                    }
+                }
+                data.shelves.forEachIndexed { index, shelf ->
+                    if (shelf.tiles.isNotEmpty() && onOpenTile != null) {
+                        if (shelf.title.isNotBlank()) item("artist-shelf-title-$index") {
+                            Text(shelf.title, style = t(18, FontWeight.SemiBold),
+                                modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 12.dp, bottom = 2.dp))
+                        }
+                        tileRow("artist-shelf-$index", shelf.tiles, onOpenTile)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CollectionPage(
+    tile: Tile,
+    yt: InnerTube,
+    player: Player,
+    ui: PlayerUi,
+    onOpenArtist: ((String, String) -> Unit)? = null,
+    selectionMeta: SelectionMeta? = null,
+    onCuratedTracks: ((moodCategoryId: String, playlistId: String, trackIds: List<String>) -> Unit)? = null,
+    onSongLongPress: ((Song) -> Unit)? = null,
+    downloadsEnabled: Boolean = true,
+) {
+    val x = LocalX.current
+    var data by remember(tile.id) { mutableStateOf<Collection?>(null) }
+    var loaded by remember(tile.id) { mutableStateOf(false) }
+    val refresh = rememberCatalogRefresh(tile.id, loaded) {
+        var c = yt.collection(tile.id).let { data ->
+            data.copy(title = data.title.ifBlank { tile.title }, subtitle = data.subtitle.ifBlank { tile.subtitle },
+                thumb = data.thumb ?: tile.thumb)
+        }
+        data = c
+        val moodId = selectionMeta?.moodCategoryId
+        if (!moodId.isNullOrBlank() && c.songs.isNotEmpty()) {
+            onCuratedTracks?.invoke(moodId, c.browseId, c.songs.map { it.videoId })
+        }
+        var token = c.continuation
+        val isMix = c.browseId.removePrefix("VL").startsWith("RD")
+        val seen = mutableSetOf<String>()
+        while (token != null && (!isMix || seen.size < 3) && seen.add(token)) {
+            val current = token
+            val (more, next) = retryCatalogRequest { yt.collectionMore(c.browseId, current) }
+            if (more.isEmpty()) break
+            val combined = c.songs + more
+            c = c.copy(
+                songs = if (isMix) combined.dedupeSongs() else combined.distinctBy { it.videoId },
+                continuation = next,
+            )
+            data = c
+            token = next
+        }
+        loaded = true
+    }
+    Stage("collection", refresh.refreshing, refresh::refresh) {
+        val d = data
+        when {
+            d == null -> item { SkeletonRows(8) }
+            else -> {
+                item {
+                    // `.hero`: cover, kind, title, muted line, actions.
+                    Row(Modifier.padding(top = 10.dp, bottom = 16.dp), verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                        Art(d.thumb ?: tile.thumb,
+                            Modifier.size(140.dp).shadow(10.dp, RoundedCornerShape(20.dp), spotColor = Color.Black.copy(alpha = .45f)), 20.dp)
+                        Column(Modifier.weight(1f)) {
+                            Text(if (d.isAlbum) tr("АЛЬБОМ", "ALBUM") else tr("ПЛЕЙЛИСТ", "PLAYLIST"),
+                                style = t(12, FontWeight.SemiBold, x.onSurfaceVariant, spacing = .08f))
+                            Text(d.title.ifBlank { tile.title }, style = t(26, FontWeight.Bold, spacing = -.02f).copy(lineHeight = androidx.compose.ui.unit.TextUnit(29f, androidx.compose.ui.unit.TextUnitType.Sp)),
+                                maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 6.dp))
+                            Text(listOf(d.subtitle, tr("${d.songs.size} треков", "${d.songs.size} tracks")).filter { it.isNotBlank() }.joinToString(" · "),
+                                style = t(14, color = x.onSurfaceVariant), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                item {
+                    val colMeta = (selectionMeta ?: SelectionMeta(
+                        source = if (d.isAlbum) ChoiceSource.ALBUM else ChoiceSource.PLAYLIST,
+                    )).copy(
+                        playlistId = d.browseId,
+                        playlistTitle = d.title.ifBlank { tile.title },
+                    )
+                    FlowRow(Modifier.padding(bottom = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Btn(tr("Слушать", "Play"), XIcons.Play, primary = true, enabled = d.songs.isNotEmpty()) { player.playQueue(d.songs, 0, colMeta) }
+                        Btn(tr("Перемешать", "Shuffle"), XIcons.Shuffle, primary = false, enabled = d.songs.size > 1) { player.playQueue(d.songs.shuffled(), 0, colMeta) }
+                        if (downloadsEnabled) player.downloads?.let { downloads ->
+                            Btn(if (d.isAlbum) tr("Скачать альбом", "Download album") else tr("Скачать плейлист", "Download playlist"),
+                                XIcons.Download, false, loaded && d.songs.isNotEmpty()) {
+                                downloads.save(d.songs, d.browseId, d.title.ifBlank { tile.title })
+                            }
+                        }
+                    }
+                }
+                item {
+                    val colMeta = (selectionMeta ?: SelectionMeta(
+                        source = if (d.isAlbum) ChoiceSource.ALBUM else ChoiceSource.PLAYLIST,
+                    )).copy(
+                        playlistId = d.browseId,
+                        playlistTitle = d.title.ifBlank { tile.title },
+                    )
+                    if (d.songs.isEmpty()) EmptyCard(tr("Здесь пока пусто", "Nothing here yet"))
+                    else TrackList(d.songs, ui.current?.videoId, onOpenArtist, onSongLongPress) { i -> player.playQueue(d.songs, i, colMeta) }
+                }
+            }
+        }
+    }
+}

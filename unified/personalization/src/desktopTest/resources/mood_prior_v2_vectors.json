@@ -1,0 +1,294 @@
+{
+  "moodKeys": [
+    "relax",
+    "energize",
+    "sad",
+    "sleep",
+    "romance",
+    "party",
+    "commute",
+    "feel_good",
+    "workout",
+    "focus"
+  ],
+  "vectors": [
+    {
+      "name": "cold_desktop_weekday_afternoon",
+      "localHour": 14,
+      "dayOfWeek": 3,
+      "isWeekend": false,
+      "month": 5,
+      "deviceKind": "desktop",
+      "focusMode": false,
+      "cGlobal": {},
+      "cHours": {},
+      "cMonths": {},
+      "cImpressions": {},
+      "expected": {
+        "relax": 0.07575757575757576,
+        "energize": 0.13636363636363638,
+        "sad": 0.07575757575757576,
+        "sleep": 0.02272727272727273,
+        "romance": 0.07575757575757576,
+        "party": 0.07575757575757576,
+        "commute": 0.07575757575757576,
+        "feel_good": 0.13636363636363638,
+        "workout": 0.11363636363636365,
+        "focus": 0.2121212121212121
+      }
+    },
+    {
+      "name": "cold_desktop_focus_mode",
+      "localHour": 14,
+      "dayOfWeek": 3,
+      "isWeekend": false,
+      "month": 5,
+      "deviceKind": "desktop",
+      "focusMode": true,
+      "cGlobal": {},
+      "cHours": {},
+      "cMonths": {},
+      "cImpressions": {},
+      "expected": {
+        "relax": 0.09333333333333332,
+        "energize": 0.12000000000000002,
+        "sad": 0.06666666666666667,
+        "sleep": 0.020000000000000004,
+        "romance": 0.06666666666666667,
+        "party": 0.06666666666666667,
+        "commute": 0.06666666666666667,
+        "feel_good": 0.12000000000000002,
+        "workout": 0.1,
+        "focus": 0.27999999999999997
+      }
+    },
+    {
+      "name": "cold_mobile_friday_evening",
+      "localHour": 19,
+      "dayOfWeek": 5,
+      "isWeekend": false,
+      "month": 7,
+      "deviceKind": "mobile",
+      "focusMode": false,
+      "cGlobal": {},
+      "cHours": {},
+      "cMonths": {},
+      "cImpressions": {},
+      "expected": {
+        "relax": 0.13333333333333333,
+        "energize": 0.10303030303030303,
+        "sad": 0.08484848484848484,
+        "sleep": 0.06060606060606061,
+        "romance": 0.09696969696969697,
+        "party": 0.16969696969696968,
+        "commute": 0.1272727272727273,
+        "feel_good": 0.10303030303030303,
+        "workout": 0.06060606060606061,
+        "focus": 0.06060606060606061
+      }
+    },
+    {
+      "name": "cold_mobile_night",
+      "localHour": 23,
+      "dayOfWeek": 2,
+      "isWeekend": false,
+      "month": 12,
+      "deviceKind": "mobile",
+      "focusMode": false,
+      "cGlobal": {},
+      "cHours": {},
+      "cMonths": {},
+      "cImpressions": {},
+      "expected": {
+        "relax": 0.18705035971223022,
+        "energize": 0.07194244604316546,
+        "sad": 0.11510791366906474,
+        "sleep": 0.23021582733812948,
+        "romance": 0.1079136690647482,
+        "party": 0.07194244604316546,
+        "commute": 0.03597122302158273,
+        "feel_good": 0.07194244604316546,
+        "workout": 0.03597122302158273,
+        "focus": 0.07194244604316546
+      }
+    },
+    {
+      "name": "relax_suppressed_by_ctr",
+      "localHour": 22,
+      "dayOfWeek": 2,
+      "isWeekend": false,
+      "month": 11,
+      "deviceKind": "desktop",
+      "focusMode": false,
+      "cGlobal": {
+        "focus": 12.0,
+        "sad": 4.0
+      },
+      "cHours": {
+        "wd:22": {
+          "focus": 6.0,
+          "sad": 3.0
+        }
+      },
+      "cMonths": {
+        "11": {
+          "focus": 12.0,
+          "sad": 4.0
+        }
+      },
+      "cImpressions": {
+        "relax": 25.0,
+        "focus": 14.0,
+        "sad": 6.0
+      },
+      "expected": {
+        "relax": 0.033855268726195514,
+        "energize": 0.01302125720238289,
+        "sad": 0.2697027898043556,
+        "sleep": 0.04166802304762524,
+        "romance": 0.019531885803574334,
+        "party": 0.01302125720238289,
+        "commute": 0.006510628601191445,
+        "feel_good": 0.01302125720238289,
+        "workout": 0.006510628601191445,
+        "focus": 0.5831570038087177
+      }
+    },
+    {
+      "name": "seasonality_single_month_disabled",
+      "localHour": 15,
+      "dayOfWeek": 3,
+      "isWeekend": false,
+      "month": 12,
+      "deviceKind": "desktop",
+      "focusMode": false,
+      "cGlobal": {
+        "sad": 10.0,
+        "focus": 5.0
+      },
+      "cHours": {},
+      "cMonths": {
+        "12": {
+          "sad": 10.0,
+          "focus": 5.0
+        }
+      },
+      "cImpressions": {},
+      "expected": {
+        "relax": 0.03030303030303031,
+        "energize": 0.054545454545454564,
+        "sad": 0.4303030303030304,
+        "sleep": 0.009090909090909094,
+        "romance": 0.03030303030303031,
+        "party": 0.03030303030303031,
+        "commute": 0.03030303030303031,
+        "feel_good": 0.054545454545454564,
+        "workout": 0.04545454545454546,
+        "focus": 0.2848484848484849
+      }
+    },
+    {
+      "name": "seasonality_circular_dec_jan",
+      "localHour": 15,
+      "dayOfWeek": 3,
+      "isWeekend": false,
+      "month": 12,
+      "deviceKind": "desktop",
+      "focusMode": false,
+      "cGlobal": {
+        "sad": 8.0,
+        "energize": 8.0
+      },
+      "cHours": {},
+      "cMonths": {
+        "1": {
+          "sad": 12.0
+        },
+        "11": {
+          "sad": 6.0
+        },
+        "7": {
+          "energize": 14.0
+        }
+      },
+      "cImpressions": {},
+      "expected": {
+        "relax": 0.029137529137529136,
+        "energize": 0.3601398601398601,
+        "sad": 0.33682983682983686,
+        "sleep": 0.008741258741258744,
+        "romance": 0.029137529137529136,
+        "party": 0.029137529137529136,
+        "commute": 0.029137529137529136,
+        "feel_good": 0.052447552447552455,
+        "workout": 0.04370629370629371,
+        "focus": 0.08158508158508158
+      }
+    },
+    {
+      "name": "uniform_20_impressions_no_distortion",
+      "localHour": 23,
+      "dayOfWeek": 2,
+      "isWeekend": false,
+      "month": 12,
+      "deviceKind": "desktop",
+      "focusMode": false,
+      "cGlobal": {},
+      "cHours": {},
+      "cMonths": {},
+      "cImpressions": {
+        "relax": 20.0,
+        "energize": 20.0,
+        "sad": 20.0,
+        "sleep": 20.0,
+        "romance": 20.0,
+        "party": 20.0,
+        "commute": 20.0,
+        "feel_good": 20.0,
+        "workout": 20.0,
+        "focus": 20.0
+      },
+      "expected": {
+        "relax": 0.18705035971223022,
+        "energize": 0.07194244604316546,
+        "sad": 0.11510791366906474,
+        "sleep": 0.23021582733812948,
+        "romance": 0.1079136690647482,
+        "party": 0.07194244604316546,
+        "commute": 0.03597122302158273,
+        "feel_good": 0.07194244604316546,
+        "workout": 0.03597122302158273,
+        "focus": 0.07194244604316546
+      }
+    },
+    {
+      "name": "decay_90d_equal_clicks_imps_neutral",
+      "localHour": 15,
+      "dayOfWeek": 3,
+      "isWeekend": false,
+      "month": 5,
+      "deviceKind": "desktop",
+      "focusMode": false,
+      "cGlobal": {
+        "relax": 1.0
+      },
+      "cHours": {},
+      "cMonths": {},
+      "cImpressions": {
+        "relax": 5.0
+      },
+      "expected": {
+        "relax": 0.15977961432506887,
+        "energize": 0.12396694214876035,
+        "sad": 0.06887052341597796,
+        "sleep": 0.020661157024793392,
+        "romance": 0.06887052341597796,
+        "party": 0.06887052341597796,
+        "commute": 0.06887052341597796,
+        "feel_good": 0.12396694214876035,
+        "workout": 0.10330578512396695,
+        "focus": 0.19283746556473827
+      }
+    }
+  ]
+}

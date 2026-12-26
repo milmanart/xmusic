@@ -1,0 +1,434 @@
+package win.milmanart.xmusic.desktop
+
+import io.ktor.client.HttpClient
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import win.milmanart.xmusic.AppLanguage
+import win.milmanart.xmusic.Lang
+import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.audio.AudioEngine
+import win.milmanart.xmusic.audio.createAudioEngine
+import win.milmanart.xmusic.audio.shutdownAudioEngine
+import win.milmanart.xmusic.capability.CapabilityRegistry
+import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.closeHttpClient
+import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.personalization.ChoiceTracker
+import win.milmanart.xmusic.personalization.ContextSnapshot
+import win.milmanart.xmusic.personalization.InMemoryPersonalizationStore
+import win.milmanart.xmusic.personalization.localCalendarOf
+import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.xlog
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Per-process dependency graph of the unified desktop client (first runnable slice, guest-only).
+ *
+ * Construction order:
+ * 1. `AppLanguage.refresh()` so `Lang.current` (UI strings + InnerTube `hl`) is valid before any UI.
+ * 2. [FilePrefs] in the isolated `xMusic-Unified` profile directory (never the Python client's profile).
+ * 3. `Platform.httpClient()` (OkHttp, no disk cache) → `InnerTube(http, prefs, jsSolver = null)` (guest path).
+ * 4. `createAudioEngine()` in a guarded attempt; on failure an [UnavailableAudioEngine] is used and
+ *    `AUDIO_ENGINE` is registered as `Unavailable(RUNTIME_MISSING, ...)` — the app still browses the catalog.
+ * 5. `Player(yt, http, engine)` with persisted quality/volume, local-only `InMemoryPersonalizationStore` +
+ *    `ChoiceTracker` attached. No Connect broker (`connect = null`), no downloads (`downloads = null`), no
+ *    offload/RTC (`attachOffload` is not called), no sign-in or update callbacks, no telemetry upload.
+ * 6. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice.
+ *
+ * [shutdown] is deterministic, bounded, idempotent and thread-safe; [shutdownBlocking] is the wrapper for
+ * non-suspending callers (window close, JVM shutdown hook).
+ */
+class DesktopGraph private constructor(
+    /** Effective isolated profile directory (`%LOCALAPPDATA%\xMusic-Unified`, macOS Application Support, etc.). */
+    val profileDir: Path,
+    /** Thread-safe, atomically written `prefs.json` (service data only, never secrets). */
+    val prefs: FilePrefs,
+    /** Session-only secret store; DPAPI/Keychain is deferred, nothing is persisted. */
+    val secrets: DesktopSecretStore,
+    /** Honest capability snapshot for the whole UI. */
+    val capabilities: CapabilityRegistry,
+    /** Real xcore engine, or [UnavailableAudioEngine] when the native library/engine could not start. */
+    val engine: AudioEngine,
+    /** Non-null when native engine creation failed (diagnostics; also attached to [UnavailableAudioEngine.cause]). */
+    val engineFailure: Throwable?,
+    /** Process HTTP client from `Platform.httpClient()` (closed by [closeHttpClient] on shutdown). */
+    val http: HttpClient,
+    /** Guest-only InnerTube (`jsSolver = null`, never signed in). */
+    val yt: InnerTube,
+    /** Session-only in-memory personalization store (nothing is persisted or uploaded). */
+    val personalization: InMemoryPersonalizationStore,
+    /** Choice tracker writing into [personalization]; attached to [player]. */
+    val choiceTracker: ChoiceTracker,
+    /** The one player of the process (guest-only: no Connect, no offload, no downloads). */
+    val player: Player,
+    /** OS integration bridges; all no-ops in this slice. */
+    val integration: DesktopIntegration,
+) : AutoCloseable {
+    private val shutdownLock = Any()
+    private var shutdownStarted = false
+    private var shutdownComplete = false
+    private val engineCloseOnce = AtomicBoolean(false)
+
+    /** True while the graph is running with a real (non-fallback) xcore engine; false after shutdown. */
+    val audioEngineAvailable: Boolean get() = !isShutdownComplete() && engine !is UnavailableAudioEngine
+
+    /** Current `AUDIO_ENGINE` capability state (Ready while running with a real engine, Unknown after shutdown). */
+    val audioEngineState: FeatureState get() = capabilities.get(FeatureKey.AUDIO_ENGINE)
+
+    /** Human-readable (technical) reason when the native engine is unavailable; null when it is real. */
+    val audioEngineUnavailableReason: String? get() = (engine as? UnavailableAudioEngine)?.reason
+
+    /** Version string of the active engine, or `"unavailable"` for [UnavailableAudioEngine]. */
+    val xcoreVersion: String get() = engine.version
+
+    /**
+     * Deterministic shutdown: stops the player (`player.shutdown()`, bounded by [PLAYER_SHUTDOWN_TIMEOUT_MS]),
+     * closes the OS integration bridges, closes the audio engine exactly once (plus the process-wide
+     * `shutdownAudioEngine()` safety net), clears the session secret store, marks `AUDIO_ENGINE` as `Unknown`,
+     * closes the shared HTTP client/OkHttp dispatcher/pool and flushes prefs.
+     *
+     * The cleanup itself runs in a [NonCancellable] context from the first caller only, so cancelling a caller
+     * cannot leave the engine or OkHttp threads behind. Concurrent callers wait (bounded by [timeoutMs]) for
+     * the first caller to finish; later calls return immediately. Calling it twice is safe.
+     */
+    suspend fun shutdown(timeoutMs: Long = DEFAULT_SHUTDOWN_TIMEOUT_MS) {
+        val owner = synchronized(shutdownLock) {
+            when {
+                shutdownComplete -> return
+                shutdownStarted -> false
+                else -> {
+                    shutdownStarted = true
+                    true
+                }
+            }
+        }
+        if (!owner) {
+            withTimeoutOrNull(timeoutMs) {
+                while (!isShutdownComplete()) delay(10)
+            }
+            return
+        }
+        try {
+            withContext(NonCancellable) {
+                val playerResult = withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) {
+                    runCatching { player.shutdown() }
+                }
+                if (playerResult == null) {
+                    xlog("desktop: player shutdown timed out after $PLAYER_SHUTDOWN_TIMEOUT_MS ms")
+                } else if (playerResult.isFailure) {
+                    xlog("desktop: player shutdown failed (${playerResult.exceptionOrNull()?.let { it::class.simpleName }})")
+                }
+
+                runCatching { integration.close() }
+                    .onFailure { xlog("desktop: integration close failed (${it::class.simpleName})") }
+
+                if (engineCloseOnce.compareAndSet(false, true)) {
+                    runCatching { engine.close() }
+                        .onFailure { xlog("desktop: audio engine close failed (${it::class.simpleName})") }
+                }
+                // Safety net for any other engine created through createAudioEngine() in this process.
+                runCatching { shutdownAudioEngine() }
+                    .onFailure { xlog("desktop: shutdownAudioEngine failed (${it::class.simpleName})") }
+
+                // Session-only secret: drop it when the app stops (nothing is persisted to the profile).
+                runCatching { secrets.clear() }
+
+                // The engine is closed: do not keep claiming AUDIO_ENGINE is ready.
+                runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, FeatureState.Unknown) }
+
+                // Releases OkHttp dispatcher/connection pool so no non-daemon threads keep the JVM alive.
+                runCatching { closeHttpClient() }
+                    .onFailure { xlog("desktop: closeHttpClient failed (${it::class.simpleName})") }
+
+                runCatching { prefs.flush() }
+                    .onFailure { xlog("desktop: prefs flush failed (${it::class.simpleName})") }
+            }
+        } finally {
+            synchronized(shutdownLock) {
+                shutdownComplete = true
+                shutdownStarted = false
+            }
+        }
+    }
+
+    /**
+     * Blocking shutdown for the window close handler, the JVM shutdown hook and tests that are not in a
+     * coroutine. Waits at most [timeoutMs] for [shutdown] to finish; returns true when shutdown is complete.
+     */
+    fun shutdownBlocking(timeoutMs: Long = DEFAULT_SHUTDOWN_TIMEOUT_MS): Boolean {
+        if (isShutdownComplete()) return true
+        return runBlocking {
+            withTimeoutOrNull(timeoutMs) {
+                shutdown(timeoutMs)
+                true
+            } ?: isShutdownComplete()
+        }
+    }
+
+    private fun isShutdownComplete(): Boolean = synchronized(shutdownLock) { shutdownComplete }
+
+    override fun close() {
+        shutdownBlocking()
+    }
+
+    companion object {
+        /** Display/version string of the unified desktop slice. */
+        const val APP_VERSION = "0.4.0-unified"
+
+        /** Upper bound for waiting on `player.shutdown()` before continuing with the rest of cleanup. */
+        const val PLAYER_SHUTDOWN_TIMEOUT_MS = 3_000L
+
+        /** Default bound for the whole blocking/suspending shutdown (player wait + engine + HTTP + prefs). */
+        const val DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000L
+
+        const val PREF_AUDIO_VOLUME = "audio.volume"
+        const val PREF_AUDIO_QUALITY = "audio.quality"
+
+        /** Default local output volume when `audio.volume` is absent or invalid (matches the Python desktop). */
+        const val DEFAULT_VOLUME = 0.8f
+
+        /**
+         * Builds the graph. Performs no network requests and never touches the Python profile or production
+         * broker/update endpoints.
+         *
+         * @param profileDir isolated profile directory; defaults to [DesktopProfile.resolveProfileDir].
+         * @param audioEngineFactory engine factory, injectable for tests; defaults to the native xcore factory.
+         */
+        fun create(
+            profileDir: Path = DesktopProfile.resolveProfileDir(),
+            audioEngineFactory: () -> AudioEngine = { createAudioEngine() },
+        ): DesktopGraph {
+            // One language decision before any UI string or YouTube `hl` is produced.
+            AppLanguage.refresh()
+
+            val dir = profileDir.toAbsolutePath().normalize()
+            require(!DesktopProfile.isLegacyPythonProfileDir(dir)) {
+                "Refusing to use the existing Python xMusic profile directory ($dir); " +
+                    "the unified desktop keeps its own xMusic-Unified profile."
+            }
+            runCatching { Files.createDirectories(dir) }
+                .onFailure { xlog("desktop: cannot create profile directory (${it::class.simpleName})") }
+
+            val prefs = FilePrefs(DesktopProfile.prefsFile(dir))
+            val secrets = DesktopSecretStore()
+            val capabilities = CapabilityRegistry()
+
+            // Platform.httpClient(): OkHttp, no disk cache; shared process-wide and closed on shutdown.
+            val http = Platform.httpClient()
+            // Guest-only: no JS challenge solver, no cookies, never signed in.
+            val yt = InnerTube(http, prefs, jsSolver = null)
+
+            val engineAttempt = runCatching { audioEngineFactory() }
+            val engineFailure = engineAttempt.exceptionOrNull()
+            val engine: AudioEngine
+            val engineState: FeatureState
+            if (engineFailure == null) {
+                engine = engineAttempt.getOrThrow()
+                engineState = FeatureState.Ready(engine.version)
+            } else {
+                val reason = describeEngineFailure(engineFailure)
+                xlog("desktop: xcore audio engine unavailable: $reason")
+                engine = UnavailableAudioEngine(reason, engineFailure)
+                engineState = FeatureState.Unavailable(
+                    ReasonCode.RUNTIME_MISSING,
+                    audioEngineUnavailableMessage(reason),
+                )
+            }
+
+            val store = InMemoryPersonalizationStore()
+            val tracker = ChoiceTracker(
+                store = store,
+                snapshotProvider = { desktopContextSnapshot() },
+                nowUtcMs = { Platform.nowMs() },
+            )
+
+            val player = Player(yt, http, engine).also { p ->
+                // Guest-only desktop slice: downloads/offload/Connect deliberately stay unwired.
+                p.downloads = null
+                p.quality = prefs.get(PREF_AUDIO_QUALITY)
+                    ?.trim()
+                    ?.let { runCatching { Quality.valueOf(it) }.getOrNull() }
+                    ?: Quality.AUTO
+                val restoredVolume = prefs.get(PREF_AUDIO_VOLUME)
+                    ?.trim()
+                    ?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(0f, 1f)
+                    ?: DEFAULT_VOLUME
+                p.restoreVolume(restoredVolume)
+                // Persist later user changes through the same atomic prefs file.
+                p.onVolumeChanged = { v -> prefs.put(PREF_AUDIO_VOLUME, v.toString()) }
+                p.onQualityChanged = { q -> prefs.put(PREF_AUDIO_QUALITY, q.name) }
+                p.attachChoiceTracker(tracker)
+            }
+
+            val integration = DesktopIntegration.noop()
+            capabilities.setAll(desktopCapabilities(engineState, integration))
+
+            return DesktopGraph(
+                profileDir = dir,
+                prefs = prefs,
+                secrets = secrets,
+                capabilities = capabilities,
+                engine = engine,
+                engineFailure = engineFailure,
+                http = http,
+                yt = yt,
+                personalization = store,
+                choiceTracker = tracker,
+                player = player,
+                integration = integration,
+            )
+        }
+
+        /** Honest capability states of the first desktop slice: everything except a working audio engine is unavailable. */
+        fun desktopCapabilities(
+            engineState: FeatureState,
+            integration: DesktopIntegration = DesktopIntegration.noop(),
+        ): Map<FeatureKey, FeatureState> {
+            val ru = Lang.isRu
+            fun msg(ruText: String, enText: String) = if (ru) ruText else enText
+            fun unavailable(reason: ReasonCode, ruText: String, enText: String) =
+                FeatureState.Unavailable(reason, msg(ruText, enText))
+
+            val states = LinkedHashMap<FeatureKey, FeatureState>()
+            states[FeatureKey.AUDIO_ENGINE] = engineState
+            states[FeatureKey.AUDIO_FEATURES] = unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                "Извлечение аудиопризнаков не подключено в desktop-срезе",
+                "Audio feature extraction is not wired in the desktop slice",
+            )
+            states[FeatureKey.EQUALIZER] = unavailable(
+                ReasonCode.NOT_IMPLEMENTED,
+                "Профиль, пресеты и FIR-дизайн EQ есть в :audio, но слышимый FIR-DSP в xcore ещё не подключён",
+                "EQ profile, presets and FIR design exist in :audio, but audible FIR DSP is not wired into xcore yet",
+            )
+            states[FeatureKey.FOCUS_LOCAL] = unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                "Локальный ML-адаптер Focus не подключён в unified desktop; Python-разделитель остаётся эталоном",
+                "Local Focus ML adapter is not wired in the unified desktop slice; the Python separator remains the reference",
+            )
+            states[FeatureKey.FOCUS_NPU] = unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                "NPU-адаптер Focus не подключён на desktop",
+                "Focus NPU adapter is not wired on desktop",
+            )
+            states[FeatureKey.FOCUS_GPU] = unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                "GPU-адаптер Focus (DirectML/CoreML) не подключён на desktop",
+                "Focus GPU adapter (DirectML/CoreML) is not wired on desktop",
+            )
+            states[FeatureKey.FOCUS_HOST] = unavailable(
+                ReasonCode.NOT_IMPLEMENTED,
+                "Focus host по RTC/WebRTC не реализован на desktop",
+                "Focus host over RTC/WebRTC is not implemented on desktop",
+            )
+            states[FeatureKey.AUDIO_MOOD] = unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                "Потоковый анализ настроения (AudioMood) не подключён на desktop",
+                "Streaming AudioMood analysis is not wired on desktop",
+            )
+            states[FeatureKey.PERSONALIZATION_SYNC] = unavailable(
+                ReasonCode.NOT_IMPLEMENTED,
+                "Синхронизация персонализации между устройствами требует Connect и недоступна; локальные данные этого запуска живут только в памяти",
+                "Personalization sync across devices needs Connect and is unavailable; local personalization of this run is in-memory only",
+            )
+            states[FeatureKey.CONNECT_SYNC] = unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                "Первый desktop-срез работает без брокера Connect (connect = null); существующий код Connect сохранён",
+                "First desktop slice runs without the Connect broker (connect = null); existing Connect code is preserved",
+            )
+            states[FeatureKey.YOUTUBE_SIGN_IN] = unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                "Desktop-срез работает только в гостевом режиме; вход в YouTube намеренно не подключён, существующий login не изменён",
+                "Guest-only desktop slice: YouTube sign-in is intentionally not wired; existing login code is untouched",
+            )
+            states[FeatureKey.OFFLINE_DOWNLOADS] = unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                "Офлайн-загрузки не подключены в desktop-срезе",
+                "Offline downloads are not wired in the desktop slice",
+            )
+            states[FeatureKey.TRACK_VIDEO] = unavailable(
+                ReasonCode.NOT_IMPLEMENTED,
+                "Видеоклипы треков не реализованы на desktop",
+                "Track video playback is not implemented on desktop",
+            )
+            states[FeatureKey.SUBTITLE_TRANSLATION] = unavailable(
+                ReasonCode.NOT_IMPLEMENTED,
+                "Перевод субтитров не реализован на desktop (нет ML Kit)",
+                "Subtitle translation is not implemented on desktop (no ML Kit runtime)",
+            )
+            states[FeatureKey.UPDATES] = unavailable(
+                ReasonCode.NOT_IMPLEMENTED,
+                "Проверка и установка обновлений не подключены в desktop-срезе",
+                "Update checks and installation are not wired in the desktop slice",
+            )
+            states[FeatureKey.WIDGETS] = unavailable(
+                ReasonCode.NOT_IMPLEMENTED,
+                "Виджеты рабочего стола не реализованы",
+                "Desktop widgets are not implemented",
+            )
+            // SYSTEM_TRAY, GLOBAL_HOTKEYS, MEDIA_SESSION, SLEEP_INHIBIT come from the bridges' real support flags.
+            states.putAll(integration.capabilityStates())
+            // Defensive: every known key gets an explicit honest state (none should stay Unknown).
+            for (key in FeatureKey.entries) {
+                if (key !in states) {
+                    states[key] = unavailable(
+                        ReasonCode.NOT_IMPLEMENTED,
+                        "Функция не реализована в desktop-срезе",
+                        "Feature is not implemented in the desktop slice",
+                    )
+                }
+            }
+            return states
+        }
+
+        /** Localized "audio engine unavailable" text used both for the capability message and the UI banner. */
+        fun audioEngineUnavailableMessage(reason: String): String =
+            if (Lang.isRu) "Аудиоядро xcore недоступно: $reason"
+            else "xcore audio engine unavailable: $reason"
+
+        private fun describeEngineFailure(error: Throwable): String {
+            val root = generateSequence(error) { it.cause }.last()
+            val name = root::class.simpleName ?: "Error"
+            val detail = root.message
+                ?.lineSequence()
+                ?.firstOrNull { it.isNotBlank() }
+                ?.trim()
+                ?.take(240)
+            return if (detail.isNullOrEmpty()) name else "$name: $detail"
+        }
+    }
+}
+
+/**
+ * System-only context for personalization decisions on desktop: local time/date/season from the OS clock and
+ * timezone. Device sensors (pose/light/motion/charging/DND) are unknown — we never fabricate sensor data.
+ */
+internal fun desktopContextSnapshot(
+    nowUtcMs: Long = Platform.nowMs(),
+    tzOffsetMin: Int = TimeZone.getDefault().getOffset(nowUtcMs) / 60_000,
+): ContextSnapshot {
+    val cal = localCalendarOf(nowUtcMs, tzOffsetMin)
+    return ContextSnapshot(
+        snapshotId = ChoiceTracker.newId("snap"),
+        capturedUtcMs = nowUtcMs,
+        tzOffsetMin = tzOffsetMin,
+        localDate = cal.localDate,
+        localHour = cal.localHour,
+        localMinute = cal.localMinute,
+        dayOfWeek = cal.dayOfWeek,
+        isWeekend = cal.isWeekend,
+        month = cal.month,
+        season = cal.season,
+    )
+}

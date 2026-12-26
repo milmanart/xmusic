@@ -1,0 +1,100 @@
+cmake_minimum_required(VERSION 3.22)
+project(xcore C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(XCORE_ANDROID_JNI "Build the Android JNI bridge into libxcore.so" OFF)
+option(XCORE_DESKTOP_JNI "Build the desktop JNI bridge into the xcore shared library" OFF)
+
+# libopus, decoder side only; no DNN extras (DRED/OSCE/deep PLC) to keep the binary small.
+set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_DRED OFF CACHE BOOL "" FORCE)
+set(OPUS_OSCE OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/opus EXCLUDE_FROM_ALL)
+
+set(XCORE_SOURCES
+    src/xcore.cpp
+    src/bytestore.cpp
+    src/webm.cpp
+    src/pcmstore.cpp
+    src/mdx_stft.cpp
+    src/track.cpp
+    src/engine.cpp
+    src/miniaudio_impl.c
+)
+
+# Shared target setup for the core library (used by xcore and, with desktop JNI, by the static test core).
+function(xcore_configure_target tgt)
+    target_include_directories(${tgt} PUBLIC include PRIVATE src third_party/miniaudio)
+    if(MSVC)
+        target_compile_options(${tgt} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:/W3 /wd4100 /wd4244 /wd4267 /wd4996 /utf-8>
+            $<$<COMPILE_LANGUAGE:C>:/W3 /wd4100 /wd4244 /wd4267 /wd4996 /utf-8>)
+    else()
+        target_compile_options(${tgt} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
+            $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Wno-unused-parameter>)
+    endif()
+    # miniaudio loads the Windows system libraries (ole32, winmm, avrt) at run time with LoadLibrary,
+    # so no extra link libraries are needed on Windows.
+endfunction()
+
+if(XCORE_ANDROID_JNI)
+    add_library(xcore SHARED ${XCORE_SOURCES} android/xcore_jni.cpp)
+elseif(XCORE_DESKTOP_JNI)
+    add_library(xcore SHARED ${XCORE_SOURCES} desktop/xcore_jni_desktop.cpp)
+    # JNI headers: JAVA_HOME (CMake variable or environment) first, then FindJNI.
+    set(_xcore_java_home "$ENV{JAVA_HOME}")
+    if(JAVA_HOME)
+        set(_xcore_java_home "${JAVA_HOME}")
+    endif()
+    if(_xcore_java_home AND EXISTS "${_xcore_java_home}/include/jni.h")
+        if(WIN32)
+            set(_xcore_jni_platform win32)
+        elseif(APPLE)
+            set(_xcore_jni_platform darwin)
+        else()
+            set(_xcore_jni_platform linux)
+        endif()
+        target_include_directories(xcore PRIVATE "${_xcore_java_home}/include"
+                                                   "${_xcore_java_home}/include/${_xcore_jni_platform}")
+    else()
+        find_package(JNI REQUIRED)
+        target_include_directories(xcore PRIVATE ${JNI_INCLUDE_DIRS})
+    endif()
+else()
+    add_library(xcore STATIC ${XCORE_SOURCES})
+endif()
+
+xcore_configure_target(xcore)
+target_link_libraries(xcore PRIVATE opus)
+
+if(ANDROID)
+    find_library(log-lib log)
+    target_link_libraries(xcore PRIVATE ${log-lib} dl m)
+    # 16 KB page alignment (required for new Play uploads on Android 15+ devices).
+    target_link_options(xcore PRIVATE "-Wl,-z,max-page-size=16384")
+endif()
+
+# Host-side tests run on the emulator via adb (built with the NDK as a plain executable).
+if(XCORE_BUILD_TESTS)
+    if(XCORE_DESKTOP_JNI AND NOT XCORE_ANDROID_JNI)
+        # The desktop xcore is a shared library that exports only the JNI entry points; build the same core
+        # statically for the host test executable.
+        add_library(xcore_tests_core STATIC ${XCORE_SOURCES})
+        xcore_configure_target(xcore_tests_core)
+        target_link_libraries(xcore_tests_core PRIVATE opus)
+        set(_xcore_tests_core xcore_tests_core)
+    else()
+        set(_xcore_tests_core xcore)
+    endif()
+    add_executable(xcore_tests tests/xcore_tests.cpp)
+    target_link_libraries(xcore_tests PRIVATE ${_xcore_tests_core} opus)
+    target_include_directories(xcore_tests PRIVATE src third_party/miniaudio)
+endif()
