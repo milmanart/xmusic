@@ -93,20 +93,24 @@ class Api:
             return _err(e)
 
     def home(self, filter_params: str = "", continuation: str = "", guest: bool = False):
-        res = self._call(self._app.provider.home, str(filter_params or "")[:2048], str(continuation or "")[:4096],
-                         bool(guest), session_sensitive=not guest)
-        if isinstance(res, dict) and not continuation and res.get("filters"):
-            try:
-                from .personalization import rank_home_filters
-                import uuid
+        return self._call(self._app.provider.home, str(filter_params or "")[:2048], str(continuation or "")[:4096],
+                          bool(guest), session_sensitive=not guest)
 
-                probs = self._app.personalization.score_now(focus_mode=bool(self._app.player.inst_on))
-                res = dict(res)
-                res["filters"] = rank_home_filters(list(res["filters"]), probs)
-                res["rankSessionId"] = f"pc_home_{uuid.uuid4().hex[:12]}"
-            except Exception:  # noqa: BLE001 - ranking failure must never break Home
-                log.debug("home filter ranking failed", exc_info=True)
-        return res
+    def home_filter_ranking(self, filters: list | None = None):
+        if not isinstance(filters, list) or not filters:
+            return {}
+        try:
+            from .personalization import rank_home_filters
+            import uuid
+
+            probs = self._app.personalization.score_now(focus_mode=bool(self._app.player.inst_on))
+            return {
+                "filters": rank_home_filters(filters, probs),
+                "rankSessionId": f"pc_home_{uuid.uuid4().hex[:12]}",
+            }
+        except Exception:  # noqa: BLE001 - ranking failure must never break Home
+            log.debug("home filter ranking failed", exc_info=True)
+            return {}
 
     def home_chip_impressions(self, session_id: str = "", items: list | None = None):
         if not session_id or not isinstance(items, list):

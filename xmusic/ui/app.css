@@ -223,6 +223,8 @@ select.field { appearance: none; padding-right: 40px; background-image: linear-g
 .np-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .np-art img:not([src]), .np-art img[src=""] { visibility: hidden; }
 .np-meta { min-width: 0; }
+.np > .like { flex: 0 0 40px; }
+.np > .like:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--primary); }
 .np-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .np-title { text-align: left; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 /* stream quality badge, like Spotify's «Lossless»: outlined, filled when it is the Premium 256 kbps stream */

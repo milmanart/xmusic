@@ -470,6 +470,7 @@ function tile(item, from) {
 
 /* ---------- pages ---------- */
 const homeView = { tab: "feed", explore: "", filter: "", filterTitle: "", topic: "", topicTitle: "", revision: 0 };
+const homeFilterRanks = new WeakMap(); // Keep a ranking while interacting with the current Home page.
 let homeObserver = null;
 let chipImpressionObserver = null;
 const chipImpressionTimers = new Map();
@@ -661,8 +662,16 @@ async function pageHome(root) {
   const data = await getFeed(filter, guest);
   if (!active() || !data) return;
   const baseMeta = cache.feeds.get(keyFor("", guest));
-  const filters = data.filters.length ? data.filters : baseMeta?.filters || [];
-  const rankSessionId = data.rankSessionId || baseMeta?.rankSessionId || "";
+  const rawFilters = baseMeta?.filters?.length ? baseMeta.filters : data.filters;
+  let ranking = homeFilterRanks.get(root);
+  if (ranking?.source !== rawFilters && rawFilters.length) {
+    const result = await api().home_filter_ranking(rawFilters).catch(() => null);
+    if (!active()) return;
+    ranking = result?.rankSessionId ? { ...result, source: rawFilters } : null;
+    if (ranking) homeFilterRanks.set(root, ranking);
+  }
+  const filters = ranking?.source === rawFilters ? ranking.filters : rawFilters;
+  const rankSessionId = ranking?.source === rawFilters ? ranking.rankSessionId : "";
   const controls = homeChips([{ params: "", title: tr("Все") }, ...filters], filter,
     tr("Фильтры рекомендаций"), (params, item) => {
       if (params !== filter) {

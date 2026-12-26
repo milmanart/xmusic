@@ -284,8 +284,6 @@ def score_mood_prior_v2(
     """Exact 10-mood MoodPriorV2 distribution (must match Kotlin ``MoodPriorV2.scoreBase`` within ``1e-9``)."""
     cg = c_global or {}
     ch = c_hours or {}
-    cm = c_months or {}
-    ci = c_impressions or {}
 
     p_rules = rule_priors(local_hour, day_of_week, is_weekend, device_kind, focus_mode)
 
@@ -313,65 +311,38 @@ def score_mood_prior_v2(
         for k in MOOD_KEYS
     }
 
-    m = max(1, min(12, int(month)))
-    m_prev = 12 if m == 1 else m - 1
-    m_next = 1 if m == 12 else m + 1
-    active_months = 0
-    for mi in range(1, 13):
-        sub = cm.get(str(mi))
-        if sub:
-            mt = 0.0
-            for k in MOOD_KEYS:
-                mt += max(0.0, float(sub.get(k, 0.0)))
-            if mt >= 1.0:
-                active_months += 1
+    # The slot already shrinks toward global taste. A month without a recorded year is not
+    # evidence of recurring seasonality, and total listens cannot supply a chip's CTR.
+    return _normalize(p_slot)
 
-    if active_months >= 2:
-        cur_m = cm.get(str(m)) or {}
-        prv_m = cm.get(str(m_prev)) or {}
-        nxt_m = cm.get(str(m_next)) or {}
-        c_ms = {
-            k: (
-                max(0.0, float(cur_m.get(k, 0.0)))
-                + 0.35 * max(0.0, float(prv_m.get(k, 0.0)))
-                + 0.35 * max(0.0, float(nxt_m.get(k, 0.0)))
-            )
-            for k in MOOD_KEYS
-        }
-        n_ms = 0.0
-        for k in MOOD_KEYS:
-            n_ms += c_ms[k]
-        p_month = {
-            k: (c_ms[k] + 12.0 * p_global[k]) / (n_ms + 12.0)
-            for k in MOOD_KEYS
-        }
-    else:
-        p_month = dict(p_global)
 
-    raw_hier = {
-        k: math.exp(
-            0.60 * math.log(max(p_slot[k], 1e-6))
-            + 0.25 * math.log(max(p_month[k], 1e-6))
-            + 0.15 * math.log(max(p_global[k], 1e-6))
-        )
-        for k in MOOD_KEYS
-    }
-    p_hier = _normalize(raw_hier)
+# Shared with Android HomeFilterRanker. These are affinity groups for ordering alternatives to a leading mood.
+_CLOSE_MOOD_GROUPS = (
+    frozenset(("relax", "sleep")),
+    frozenset(("relax", "focus")),
+    frozenset(("relax", "sad", "romance")),
+    frozenset(("energize", "workout")),
+    frozenset(("energize", "party", "feel_good")),
+    frozenset(("energize", "commute", "feel_good")),
+)
+_RELATED_MOOD_GROUPS = (
+    frozenset(("sleep", "sad")),
+    frozenset(("focus", "commute")),
+    frozenset(("romance", "feel_good")),
+    frozenset(("workout", "party", "commute")),
+)
 
-    raw_base = {}
-    for k in MOOD_KEYS:
-        clicks = max(0.0, float(cg.get(k, 0.0)))
-        imps = max(0.0, float(ci.get(k, 0.0)))
-        ignored = max(0.0, imps - clicks)
-        ctr = (clicks + 1.0) / (clicks + ignored + 10.0)
-        m_ctr = _clamp(ctr / 0.10, 0.35, 1.5)
-        raw_base[k] = max(p_hier[k] * m_ctr, 1e-4)
 
-    return _normalize(raw_base)
+def _mood_affinity_weight(key: str | None, leaders: set[str | None]) -> float:
+    if key in leaders or any(key in group and leaders & group for group in _CLOSE_MOOD_GROUPS):
+        return 1.0
+    if any(key in group and leaders & group for group in _RELATED_MOOD_GROUPS):
+        return 0.75
+    return 0.5
 
 
 def rank_home_filters(filters: list[dict], probs: dict[str, float] | None) -> list[dict]:
-    """Order Home mood filter chips by MoodPriorV2 probabilities, pinning Podcasts last."""
+    """Rank the full Home row, keeping the predicted leaders and weighing the remaining moods by affinity."""
     if not filters:
         return []
     regular: list[tuple[int, dict, str | None]] = []
@@ -388,6 +359,7 @@ def rank_home_filters(filters: list[dict], probs: dict[str, float] | None) -> li
                 "params": params,
                 "canonicalKey": "podcasts",
                 "probability": 0.0,
+                "relevance": 0.0,
                 "gradient": 0.0,
                 "isPodcast": True,
             })
@@ -403,6 +375,7 @@ def rank_home_filters(filters: list[dict], probs: dict[str, float] | None) -> li
                 "params": item["params"],
                 "canonicalKey": key,
                 "probability": uni,
+                "relevance": 0.0,
                 "gradient": 0.0,
                 "isPodcast": False,
             }
@@ -411,31 +384,28 @@ def rank_home_filters(filters: list[dict], probs: dict[str, float] | None) -> li
 
     scored: list[tuple[int, dict, str | None, float]] = []
     for idx, item, key in regular:
-        p = float(probs.get(key, 0.05)) if key else 0.05
-        scored.append((idx, item, key, max(1e-4, p)))
-    total = sum(x[3] for x in scored) or 1.0
-    normalized = sorted(
-        [(idx, item, key, s / total) for idx, item, key, s in scored],
-        key=lambda x: (-x[3], x[0]),
+        p = probs.get(key, 0.0) if key else 0.0
+        scored.append((idx, item, key, p if math.isfinite(p) and p > 0.0 else 0.0))
+    total = sum(row[3] for row in scored) or 1.0
+    top = max(row[3] for row in scored)
+    leaders = {key for _, _, key, p in scored if p == top and p > 0.0}
+    ranked = sorted(
+        [(idx, item, key, p / total, p / total * _mood_affinity_weight(key, leaders))
+         for idx, item, key, p in scored],
+        key=lambda row: (-row[4], -row[3], row[0]),
     )
-    max_p = normalized[0][3]
-    min_p = normalized[-1][3]
-    diff = max_p - min_p
-    spread = _clamp(diff / max(max_p, 1e-6), 0.35, 1.0) if diff > 1e-6 else 0.0
-
+    top_score = ranked[0][4]
+    bottom_score = min((row[4] for row in ranked if row[4] > 0.0), default=0.0)
     out: list[dict] = []
-    for _idx, item, key, prob in normalized:
-        if len(normalized) <= 1 or diff <= 1e-6:
-            grad = 0.0
-        else:
-            rel = _clamp((prob - min_p) / diff, 0.0, 1.0)
-            grad = _clamp(rel * spread, 0.0, 1.0)
+    for _idx, item, key, prob, score in ranked:
+        gradient = (score - bottom_score) / top_score if score > 0.0 and top_score > 0.0 else 0.0
         out.append({
             "title": item["title"],
             "params": item["params"],
             "canonicalKey": key,
             "probability": round(prob, 6),
-            "gradient": round(grad, 4),
+            "relevance": round(score, 6),
+            "gradient": round(gradient, 4),
             "isPodcast": False,
         })
     return out + podcasts

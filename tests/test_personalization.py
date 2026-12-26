@@ -50,14 +50,14 @@ def test_canonical_mood_key_cross_language():
     assert canonical_mood_key("Unknown Mystery Mood") is None
 
 
-def test_never_listened_relax_suppressed_and_recovers_after_manual_pick():
+def test_real_plays_change_ranking_without_treating_impressions_as_clicks():
     # Cold night favors sleep & relax.
     cold = score_mood_prior_v2(
         local_hour=23, day_of_week=2, is_weekend=False, month=12, device_kind="desktop",
     )
     assert cold["relax"] > cold["focus"]
 
-    # After 20 visible impressions of Relax with 0 plays, Relax is strongly suppressed below Focus.
+    # Global and time-slot choices favor Focus and Sad. Unattributed impressions have no effect.
     suppressed = score_mood_prior_v2(
         local_hour=23, day_of_week=2, is_weekend=False, month=12, device_kind="desktop",
         c_global={"focus": 10.0, "sad": 5.0},
@@ -66,6 +66,11 @@ def test_never_listened_relax_suppressed_and_recovers_after_manual_pick():
     )
     assert suppressed["relax"] < suppressed["focus"]
     assert suppressed["relax"] < suppressed["sad"]
+    assert suppressed == score_mood_prior_v2(
+        local_hour=23, day_of_week=2, is_weekend=False, month=12, device_kind="desktop",
+        c_global={"focus": 10.0, "sad": 5.0},
+        c_hours={"wd:23": {"focus": 6.0, "sad": 3.0}},
+    )
 
     # After user picks Relax manually, Relax immediately climbs back up (no permanent ban).
     recovered = score_mood_prior_v2(
@@ -74,10 +79,10 @@ def test_never_listened_relax_suppressed_and_recovers_after_manual_pick():
         c_hours={"wd:23": {"focus": 6.0, "sad": 3.0, "relax": 4.0}},
         c_impressions={"relax": 21.0, "focus": 12.0, "sad": 7.0},
     )
-    assert recovered["relax"] > suppressed["relax"] * 3.0
+    assert recovered["relax"] > suppressed["relax"]
 
 
-def test_monthly_seasonality_circular_and_first_month_guard():
+def test_undated_monthly_buckets_do_not_imply_seasonality():
     # Single active month: seasonality disabled (matches no-month baseline).
     base = score_mood_prior_v2(
         local_hour=15, day_of_week=3, is_weekend=False, month=12, device_kind="desktop",
@@ -91,7 +96,7 @@ def test_monthly_seasonality_circular_and_first_month_guard():
     for k in MOOD_KEYS:
         assert math.isclose(base[k], one_month[k], abs_tol=1e-9)
 
-    # With >=2 active months, Dec picks up neighboring Jan/Nov smoothly vs July.
+    # Old buckets do not preserve which years a month was observed in.
     dec = score_mood_prior_v2(
         local_hour=15, day_of_week=3, is_weekend=False, month=12, device_kind="desktop",
         c_global={"sad": 8.0, "energize": 8.0},
@@ -102,8 +107,7 @@ def test_monthly_seasonality_circular_and_first_month_guard():
         c_global={"sad": 8.0, "energize": 8.0},
         c_months={"1": {"sad": 12.0}, "7": {"energize": 12.0}},
     )
-    assert dec["sad"] > jul["sad"]
-    assert jul["energize"] > dec["energize"]
+    assert dec == jul
 
 
 def test_rank_home_filters_pins_podcasts_last():
@@ -123,6 +127,30 @@ def test_rank_home_filters_pins_podcasts_last():
     assert ranked[-1]["canonicalKey"] == "podcasts"
     assert ranked[-1]["isPodcast"] is True
     assert ranked[-1]["gradient"] == 0.0
+
+
+def test_rank_home_filters_scores_the_whole_row_without_promoting_unknowns():
+    titles = ["Podcasts", "Workout", "New category", "Energize", "Focus", "Sleep", "Relax", "Feel Good", "Party"]
+    raw = [{"title": title, "params": str(idx)} for idx, title in enumerate(titles)]
+    probs = {"focus": 0.30, "energize": 0.18, "feel_good": 0.16, "relax": 0.12,
+             "workout": 0.06, "party": 0.01, "sleep": 0.002}
+
+    ranked = rank_home_filters(raw, probs)
+    assert [row["title"] for row in ranked] == [
+        "Focus", "Relax", "Energize", "Feel Good", "Workout", "Party", "Sleep", "New category", "Podcasts",
+    ]
+    assert [row["params"] for row in ranked] == ["4", "6", "3", "7", "1", "8", "5", "2", "0"]
+    for field in ("relevance", "gradient"):
+        values = [row[field] for row in ranked]
+        assert values == sorted(values, reverse=True)
+    assert ranked[1]["probability"] < ranked[2]["probability"]
+    assert ranked[-2]["probability"] == 0.0
+
+    with_strong_habit = rank_home_filters(raw, {**probs, "workout": 0.26})
+    assert [row["title"] for row in with_strong_habit[:3]] == ["Focus", "Workout", "Relax"]
+
+    tied = rank_home_filters(raw, {"relax": 0.4, "energize": 0.4, "sleep": 0.1, "workout": 0.1})
+    assert [row["title"] for row in tied[:4]] == ["Energize", "Relax", "Workout", "Sleep"]
 
 
 def test_desktop_store_tracker_dedup_qualification_and_tombstone(tmp_path):
