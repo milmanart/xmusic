@@ -94,6 +94,7 @@ int Engine::start() {
 }
 
 int Engine::start_locked() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
     // Test-only hook: unit tests set XCORE_TEST_NO_DEVICE so play() keeps commands on the control path and
     // render() is driven deterministically by hand instead of racing a real output-device callback.
     static const bool test_no_device = [] {
@@ -101,6 +102,7 @@ int Engine::start_locked() {
         return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
     }();
     if (test_no_device) return XC_OK;
+#endif
     // A stream the system took away (alarm, call) leaves running_ set while nothing renders: the command ring then
     // never drains and the app stays silent for good, so such a device has to be reopened.
     if (running_.load() && dev_inited_ && !ma_device_is_started(&dev_)) stop_locked();
@@ -400,6 +402,7 @@ void Engine::push_event(int type, int64_t arg, int64_t track_id) {
 void Engine::tap_start(int64_t frames) {
     tap_cap_.store(0, std::memory_order_release);
     tap_len_.store(0, std::memory_order_release);
+    if (frames <= 0 || frames > (1LL << 26)) return;
     tap_.assign(static_cast<size_t>(frames) * 6, 0.f);
     tap_cap_.store(frames, std::memory_order_release);
 }

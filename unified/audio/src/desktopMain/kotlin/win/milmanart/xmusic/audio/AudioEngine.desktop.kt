@@ -300,7 +300,7 @@ object EngineTap {
     /** The capture once full (null while it is still filling or never started). */
     fun read(frames: Int): FloatArray? = synchronized(lock) {
         val h = handle
-        if (h == 0L) {
+        if (h == 0L || frames <= 0 || frames > Int.MAX_VALUE / 6) {
             null
         } else {
             val dst = FloatArray(frames * 6)

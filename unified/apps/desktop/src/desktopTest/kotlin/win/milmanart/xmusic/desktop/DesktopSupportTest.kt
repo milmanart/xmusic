@@ -1,5 +1,7 @@
 package win.milmanart.xmusic.desktop
 
+import win.milmanart.xmusic.AppLanguage
+import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
@@ -277,5 +279,61 @@ class DesktopSupportTest {
         assertTrue(snap.brightnessMissing)
         assertNull(snap.screenBrightness)
         assertNull(snap.minutesToNextAlarm)
+    }
+
+    @Test
+    fun appLanguageRespectsProfileDirOverrideAndUsesLocalAppData() {
+        val dir = tempDir()
+        val prevProp = System.getProperty(DesktopProfile.PROFILE_DIR_PROPERTY)
+        val prevLang = Lang.current
+        try {
+            val winLocal = mapOf(
+                "LOCALAPPDATA" to "C:\\Users\\tester\\AppData\\Local",
+                "APPDATA" to "C:\\Users\\tester\\AppData\\Roaming",
+            )
+            val defaultFile = AppLanguage.languageFile(
+                override = null,
+                osName = "Windows 11",
+                env = winLocal,
+                home = "C:\\Users\\tester",
+            )
+            assertEquals(
+                Paths.get("C:\\Users\\tester\\AppData\\Local", "xMusic-Unified", "language.txt").toFile(),
+                defaultFile,
+            )
+            assertFalse(defaultFile.path.contains("Roaming"))
+
+            System.setProperty(DesktopProfile.PROFILE_DIR_PROPERTY, dir.toString())
+            AppLanguage.setChoice("en")
+            assertEquals("en", AppLanguage.choice())
+            assertEquals("en", Lang.current)
+            assertTrue(Files.isRegularFile(dir.resolve("language.txt")))
+        } finally {
+            if (prevProp == null) System.clearProperty(DesktopProfile.PROFILE_DIR_PROPERTY)
+            else System.setProperty(DesktopProfile.PROFILE_DIR_PROPERTY, prevProp)
+            Lang.set(prevLang)
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun desktopCapabilitiesRefreshWhenLanguageChangesAndClipboardIsHeadlessSafe() {
+        val prev = Lang.current
+        try {
+            Lang.set("ru")
+            val ruCaps = DesktopGraph.desktopCapabilities(FeatureState.Ready("test"))
+            val ruFocus = assertIs<FeatureState.Unavailable>(ruCaps[FeatureKey.FOCUS_LOCAL])
+            assertTrue(ruFocus.message.contains("недоступен", ignoreCase = true))
+
+            Lang.set("en")
+            val enCaps = DesktopGraph.desktopCapabilities(FeatureState.Ready("test"))
+            val enFocus = assertIs<FeatureState.Unavailable>(enCaps[FeatureKey.FOCUS_LOCAL])
+            assertTrue(enFocus.message.contains("not available", ignoreCase = true))
+
+            assertFalse(copyToDesktopClipboard(""))
+            assertFalse(copyToDesktopClipboard("   "))
+        } finally {
+            Lang.set(prev)
+        }
     }
 }

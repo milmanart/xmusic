@@ -33,9 +33,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +52,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -57,8 +62,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -159,6 +166,20 @@ class ChromeState {
 
 val LocalChrome = staticCompositionLocalOf { ChromeState() }
 
+enum class ToastKind { INFO, ERROR }
+
+data class ToastMsg(val id: Long, val text: String, val kind: ToastKind = ToastKind.INFO)
+
+/** Classifies a free-form toast message as error or neutral info so only real errors turn red. */
+internal fun inferToastKind(message: String): ToastKind {
+    val lower = message.lowercase()
+    val errorMarkers = listOf(
+        "ошибк", "не удалось", "нет связи", "недоступн", "невозможно", "сбой",
+        "error", "couldn't", "could not", "no connection", "failed", "unavailable",
+    )
+    return if (errorMarkers.any { lower.contains(it) }) ToastKind.ERROR else ToastKind.INFO
+}
+
 private data class Route(
     val page: Page,
     val tile: Tile? = null,
@@ -204,6 +225,8 @@ fun App(
     // Optional registry from :base. Null = legacy callers (Android app before wiring): all gating helpers treat the
     // features as available, so login, Focus, downloads and updates behave exactly as before.
     capabilities: CapabilityRegistry? = null,
+    // Optional window-level key dispatcher wired by desktop hosts so shortcuts keep working regardless of focus.
+    windowKeyDispatcher: WindowKeyDispatcher? = null,
 ) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
@@ -387,13 +410,17 @@ fun App(
         PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && showYtSyncQr) { closeYtSyncQr() }
         PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && !showYtSyncQr && route.page == Page.COLLECTION && !expanded) { leaveCollection() }
 
-        val toasts = remember { mutableStateListOf<Pair<Long, String>>() }
+        val toasts = remember { mutableStateListOf<ToastMsg>() }
+        var nextToastId by remember { mutableLongStateOf(1L) }
+        fun pushToast(text: String, kind: ToastKind = inferToastKind(text)) {
+            toasts.add(ToastMsg(nextToastId++, text, kind))
+        }
         var clipboardNotice by remember { mutableStateOf<Pair<Long, String>?>(null) }
         val copyText: ((String) -> Unit)? = onCopyText?.let { copy ->
             { text ->
                 val copied = copy(text)
                 val message = if (copied) tr("Скопировано", "Copied") else tr("Не удалось скопировать", "Could not copy")
-                clipboardNotice = Platform.monoMs() to message
+                clipboardNotice = nextToastId++ to message
             }
         }
         LaunchedEffect(clipboardNotice) {
@@ -407,17 +434,17 @@ fun App(
             val c = connect ?: return false
             val picker = gatedGoogleSignIn ?: return false
             val ch = c.requestAuthChallenge("sign_in").getOrElse { err ->
-                toasts.add(Platform.monoMs() to (err.message ?: tr("Нет связи с сервером", "No connection to the server")))
+                pushToast(err.message ?: tr("Нет связи с сервером", "No connection to the server"), ToastKind.ERROR)
                 return false
             }
             val tok = picker(ch).getOrElse { err ->
                 val msg = err.message ?: tr("Ошибка входа", "Sign-in error")
-                if (msg != tr("Вход отменён", "Sign-in cancelled")) toasts.add(Platform.monoMs() to msg)
+                if (msg != tr("Вход отменён", "Sign-in cancelled")) pushToast(msg, ToastKind.ERROR)
                 return false
             }
             val res = c.signInGoogle(tok, ch)
             if (res.isFailure) {
-                toasts.add(Platform.monoMs() to (res.exceptionOrNull()?.message ?: tr("Ошибка входа", "Sign-in error")))
+                pushToast(res.exceptionOrNull()?.message ?: tr("Ошибка входа", "Sign-in error"), ToastKind.ERROR)
                 return false
             }
             if (!yt.signedIn.value) {
@@ -438,7 +465,7 @@ fun App(
             }
         }
         LaunchedEffect(Unit) {
-            player.toasts.collect { msg -> toasts.add(Platform.monoMs() to msg) }
+            player.toasts.collect { msg -> pushToast(msg) }
         }
 
         // The page is the haze source: the floating cards blur whatever scrolls under them.
@@ -473,7 +500,14 @@ fun App(
 
         val shortcuts = remember { ShortcutState() }
         val rootFocus = remember { FocusRequester() }
-        CompositionLocalProvider(LocalChrome provides chrome, LocalShortcutState provides shortcuts) {
+        val focusManager = LocalFocusManager.current
+        var restoreVolume by remember { mutableFloatStateOf(0.5f) }
+        LaunchedEffect(ui.volume) { if (ui.volume > 0.02f) restoreVolume = ui.volume }
+        CompositionLocalProvider(
+            LocalChrome provides chrome,
+            LocalShortcutState provides shortcuts,
+            LocalRootFocus provides rootFocus,
+        ) {
             SharedTransitionLayout {
                 Box(
                     Modifier.fillMaxSize().background(if (expanded) x.glassFillStrong else x.bg)
@@ -487,6 +521,7 @@ fun App(
                         LaunchedEffect(rootFocus) { runCatching { rootFocus.requestFocus() } }
                         val isCompact = layout == WindowLayout.COMPACT
                         val expandedLayout = layout == WindowLayout.EXPANDED
+                        val wideRail = useWideSideRail(maxWidth)
                         val compactArtwork = useCompactArtwork(maxHeight)
                         val paneWidth = sidePaneWidthFor(maxWidth.value)
                         val devicesAction: (() -> Unit)? = if (connect != null) {
@@ -507,7 +542,7 @@ fun App(
                         }
                         // Layers that belong to this window (sheets + expanded player) versus dialog windows, which
                         // handle their own Escape. While any modal is open, transport/navigation shortcuts are not
-                        // intercepted; Escape first closes the topmost layer and only then goes back.
+                        // intercepted; Escape first closes the topmost layer and only then blurs input / goes back.
                         val sheetOpen = songActions != null || tileActions != null ||
                             (showQueue && !expandedLayout) || (showDevices && connect != null) ||
                             (showQrSyncSheet && gatedQrYouTubeSync != null) || (showYtSyncQr && signInAllowed)
@@ -527,36 +562,83 @@ fun App(
                                 else -> Unit // a dialog window handles its own Escape
                             }
                         }
-                        val chromeHeight = if (isCompact) chrome.height() else 0.dp
+                        val toastBottom = when {
+                            isCompact -> chrome.height() + 8.dp
+                            layout == WindowLayout.MEDIUM && ui.current != null -> 88.dp
+                            else -> 16.dp
+                        }
+                        fun handleKeyEvent(event: KeyEvent): Boolean {
+                            if (event.type != KeyEventType.KeyDown) return false
+                            val action = shortcutFor(
+                                key = shortcutKeyOf(event.key),
+                                ctrlMeta = event.isCtrlPressed || event.isMetaPressed,
+                                textInputFocused = shortcuts.textInputFocused,
+                                alt = event.isAltPressed,
+                                shift = event.isShiftPressed,
+                                modalOpen = modalOpen,
+                                topLayerOpen = modalOpen || fullPlayerOpen,
+                                canGoBack = canGoBack,
+                            )
+                            return when (action) {
+                                ShortcutAction.NONE -> false
+                                ShortcutAction.TOGGLE_PLAY -> { if (ui.current != null) player.toggle(); true }
+                                ShortcutAction.PREVIOUS -> { if (ui.current != null) player.prev(); true }
+                                ShortcutAction.NEXT -> { if (ui.current != null) player.next(); true }
+                                ShortcutAction.SEEK_BACK -> {
+                                    if (ui.current != null) {
+                                        val p = player.progress.value
+                                        if (p.durationMs > 0) player.seekTo((p.positionMs - SHORTCUT_SEEK_STEP_MS).coerceAtLeast(0L))
+                                    }
+                                    true
+                                }
+                                ShortcutAction.SEEK_FORWARD -> {
+                                    if (ui.current != null) {
+                                        val p = player.progress.value
+                                        if (p.durationMs > 0) player.seekTo((p.positionMs + SHORTCUT_SEEK_STEP_MS).coerceAtMost(p.durationMs))
+                                    }
+                                    true
+                                }
+                                ShortcutAction.VOLUME_UP -> {
+                                    player.setVolume((ui.volume + SHORTCUT_VOLUME_STEP).coerceIn(0f, 1f), commit = true)
+                                    true
+                                }
+                                ShortcutAction.VOLUME_DOWN -> {
+                                    player.setVolume((ui.volume - SHORTCUT_VOLUME_STEP).coerceIn(0f, 1f), commit = true)
+                                    true
+                                }
+                                ShortcutAction.TOGGLE_MUTE -> {
+                                    if (ui.volume > 0.02f) player.setVolume(0f, commit = true)
+                                    else player.setVolume(restoreVolume.coerceAtLeast(0.1f), commit = true)
+                                    true
+                                }
+                                ShortcutAction.FOCUS_SEARCH -> {
+                                    catalogHistory.clear()
+                                    if (route.page != Page.SEARCH) route = Route(Page.SEARCH)
+                                    shortcuts.requestSearchFocus()
+                                    true
+                                }
+                                ShortcutAction.BLUR_INPUT -> {
+                                    focusManager.clearFocus(force = true)
+                                    runCatching { rootFocus.requestFocus() }
+                                    true
+                                }
+                                ShortcutAction.DISMISS_TOP -> {
+                                    dismissTopLayer()
+                                    runCatching { rootFocus.requestFocus() }
+                                    true
+                                }
+                                ShortcutAction.BACK -> { leaveCollection(); true }
+                            }
+                        }
+                        if (windowKeyDispatcher != null) {
+                            SideEffect { windowKeyDispatcher.handler = ::handleKeyEvent }
+                            DisposableEffect(windowKeyDispatcher) {
+                                onDispose { windowKeyDispatcher.handler = null }
+                            }
+                        }
                         Box(
                             Modifier.fillMaxSize()
-                                .onPreviewKeyEvent { event ->
-                                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                    val action = shortcutFor(
-                                        key = shortcutKeyOf(event.key),
-                                        ctrlMeta = event.isCtrlPressed || event.isMetaPressed,
-                                        textInputFocused = shortcuts.textInputFocused,
-                                        alt = event.isAltPressed,
-                                        shift = event.isShiftPressed,
-                                        modalOpen = modalOpen,
-                                        topLayerOpen = modalOpen || fullPlayerOpen,
-                                        canGoBack = canGoBack,
-                                    )
-                                    when (action) {
-                                        ShortcutAction.NONE -> false
-                                        ShortcutAction.TOGGLE_PLAY -> { if (ui.current != null) player.toggle(); true }
-                                        ShortcutAction.PREVIOUS -> { if (ui.current != null) player.prev(); true }
-                                        ShortcutAction.NEXT -> { if (ui.current != null) player.next(); true }
-                                        ShortcutAction.FOCUS_SEARCH -> {
-                                            catalogHistory.clear()
-                                            if (route.page != Page.SEARCH) route = Route(Page.SEARCH)
-                                            shortcuts.requestSearchFocus()
-                                            true
-                                        }
-                                        ShortcutAction.DISMISS_TOP -> { dismissTopLayer(); true }
-                                        ShortcutAction.BACK -> { leaveCollection(); true }
-                                    }
-                                }
+                                .then(if (windowKeyDispatcher == null) Modifier.onPreviewKeyEvent(::handleKeyEvent) else Modifier)
                                 .focusRequester(rootFocus)
                                 .focusable(),
                         ) {
@@ -566,10 +648,14 @@ fun App(
                                 sidePaneWidth = paneWidth,
                                 sideRail = if (!isCompact) {
                                     {
-                                        SideNavigationRail(active = rail, onGo = { p ->
-                                            catalogHistory.clear()
-                                            route = Route(p)
-                                        })
+                                        SideNavigationRail(
+                                            active = rail,
+                                            wide = wideRail,
+                                            onGo = { p ->
+                                                catalogHistory.clear()
+                                                route = Route(p)
+                                            },
+                                        )
                                     }
                                 } else null,
                                 bottomBar = if (layout == WindowLayout.MEDIUM) {
@@ -583,6 +669,7 @@ fun App(
                                             onOpenQueue = { showQueue = true },
                                             onOpenDevices = devicesAction,
                                             focusAvailable = focusLocalAllowed,
+                                            onSongContextMenu = { songActions = it },
                                         )
                                     }
                                 } else null,
@@ -595,17 +682,24 @@ fun App(
                                             onCopyText = copyText,
                                             onSongLongPress = { songActions = it },
                                             onOpenDevices = devicesAction,
+                                            onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), false) },
+                                            signedIn = ytSignedIn,
+                                            onSignIn = gatedYouTubeSignIn,
+                                            onLikeChanged = { cache.library = null },
                                             focusAvailable = focusLocalAllowed,
                                             downloadsAvailable = offlineAllowed,
                                             compactArtwork = compactArtwork,
+                                            capabilities = capSnapshot,
                                             modifier = Modifier.fillMaxHeight(),
                                         )
                                     }
                                 } else null,
                             ) {
                         // `.page { animation: page-in }`: fade + rise on --spring-soft.
+                        // Haze source is only attached on compact (phone) where ExpandedPlayer blurs the page behind it.
                         AnimatedContent(
                             targetState = route,
+                            modifier = Modifier.fillMaxSize().then(if (isCompact) Modifier.hazeSource(haze) else Modifier),
                             transitionSpec = {
                                 (fadeIn(soft()) + slideInVertically(soft()) { 14 } + scaleIn(soft(), initialScale = .985f)) togetherWith
                                     fadeOut(tween(90))
@@ -699,7 +793,7 @@ fun App(
                                     onOpenQrSync = if (gatedQrYouTubeSync != null) {
                                         { qrAutoLaunch = true; showQrSyncSheet = true }
                                     } else null,
-                                    onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
+                                    onToast = { msg -> pushToast(msg) },
                                     developerMode = developerMode,
                                     onDeveloperMode = {
                                         Telemetry.log("setting_developer_mode", source = "SETTINGS", label = if (it) "on" else "off", payload = buildJsonObject {
@@ -720,12 +814,16 @@ fun App(
                                         {
                                             // The probe needs the model to itself: the module must be on and Focus off.
                                             if (!focusModuleOn) {
-                                                toasts.add(Platform.monoMs() to
+                                                pushToast(
                                                     tr("Сначала включите модуль шумоподавления",
-                                                        "Turn on the noise-cancelling module first"))
+                                                        "Turn on the noise-cancelling module first"),
+                                                    ToastKind.INFO,
+                                                )
                                             } else if (ui.vocalOff) {
-                                                toasts.add(Platform.monoMs() to
-                                                    tr("Сначала выключите Focus", "Turn Focus off first"))
+                                                pushToast(
+                                                    tr("Сначала выключите Focus", "Turn Focus off first"),
+                                                    ToastKind.INFO,
+                                                )
                                             } else recheck()
                                         }
                                     },
@@ -775,18 +873,18 @@ fun App(
                                     val tile = r.tile ?: return@AnimatedContent
                                     if (tile.kind == Tile.Kind.ARTIST) {
                                         ArtistPage(tile, yt, player, ui, ::leaveCollection, copyText, openArtistFromPage,
-                                            { songActions = it }, ::open)
+                                            { songActions = it }, ::open, { tileActions = it })
                                     } else {
                                         CollectionPage(tile, yt, player, ui, openArtistFromPage, r.selectionMeta, onCuratedTracks,
-                                            { songActions = it }, downloadsEnabled = offlineAllowed)
+                                            { songActions = it }, downloadsEnabled = offlineAllowed, onBack = ::leaveCollection)
                                     }
                                 }
                             }
                         }
                     }
-                    // `.toasts`: bottom centre, glass-strong cards; errors in the error container.
+                    // `.toasts`: bottom centre, monochrome glass-strong cards for INFO; red error container strictly for ERROR.
                     Column(
-                        Modifier.align(Alignment.BottomCenter).padding(bottom = chromeHeight + 8.dp),
+                        Modifier.align(Alignment.BottomCenter).padding(bottom = toastBottom).testTag("toast-host"),
                         verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         ui.volumeHud?.let { hud ->
@@ -795,7 +893,7 @@ fun App(
                                     .padding(horizontal = 18.dp, vertical = 10.dp))
                         }
                         for (toast in toasts.toList()) {
-                            androidx.compose.runtime.key(toast.first) {
+                            androidx.compose.runtime.key(toast.id) {
                                 var shown by remember { mutableStateOf(false) }
                                 LaunchedEffect(Unit) {
                                     shown = true
@@ -804,10 +902,19 @@ fun App(
                                     delay(250)
                                     toasts.remove(toast)
                                 }
+                                val isError = toast.kind == ToastKind.ERROR
+                                val fill = if (isError) x.errContainer else x.glassFillStrong
+                                val fg = if (isError) x.err else x.onSurface
                                 AnimatedVisibility(shown, enter = fadeIn(lively()) + slideInVertically(lively()) { it / 2 },
                                     exit = fadeOut(tween(220)) + slideOutVertically(tween(220)) { it / 3 }) {
-                                    Text(toast.second, style = t(14, FontWeight.Medium, x.err),
-                                        modifier = Modifier.glass(RoundedCornerShape(16.dp), x.errContainer).padding(horizontal = 18.dp, vertical = 12.dp))
+                                    Text(
+                                        toast.text,
+                                        style = t(14, FontWeight.Medium, fg),
+                                        modifier = Modifier
+                                            .glass(RoundedCornerShape(16.dp), fill)
+                                            .padding(horizontal = 18.dp, vertical = 12.dp)
+                                            .testTag(if (isError) "toast-error" else "toast-info"),
+                                    )
                                 }
                             }
                         }
@@ -860,6 +967,7 @@ fun App(
                             focusAvailable = focusLocalAllowed,
                             downloadsAvailable = offlineAllowed,
                             capabilities = capSnapshot,
+                            onSongContextMenu = { songActions = it },
                         )
                     } else if (fullPlayerOpen) {
                         // Medium layout: tapping the fixed mini bar opens the same full-screen player overlay.
@@ -886,12 +994,13 @@ fun App(
                             focusAvailable = focusLocalAllowed,
                             downloadsAvailable = offlineAllowed,
                             capabilities = capSnapshot,
+                            onSongContextMenu = { songActions = it },
                         )
                     }
                     AnimatedContent(
                         targetState = clipboardNotice?.second,
                         modifier = Modifier.align(Alignment.BottomCenter)
-                            .padding(bottom = if (expanded) 76.dp else chromeHeight + 8.dp),
+                            .padding(bottom = if (expanded) 76.dp else toastBottom),
                         transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(160)) },
                         label = "clipboard",
                     ) { notice ->
@@ -907,8 +1016,10 @@ fun App(
                             song = song,
                             onPlayNext = {
                                 player.playNext(song)
-                                toasts.add(Platform.monoMs() to
-                                    tr("Добавлено в плейлист: {t}", "Added to playlist: {t}").replace("{t}", song.title))
+                                pushToast(
+                                    tr("Добавлено в плейлист: {t}", "Added to playlist: {t}").replace("{t}", song.title),
+                                    ToastKind.INFO,
+                                )
                             },
                             onEnqueue = { player.enqueue(song) },
                             onDownload = if (offlineAllowed) player.downloads?.let { { it.save(listOf(song)) } } else null,
@@ -952,7 +1063,7 @@ fun App(
                                 openSettingsTab(SettingsTab.GENERAL)  // account and devices live under «Общие»
                                 route = Route(Page.SETTINGS)
                             },
-                            onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
+                            onToast = { msg -> pushToast(msg) },
                         )
                     }
                     if (showQrSyncSheet && gatedQrYouTubeSync != null) {
@@ -963,7 +1074,7 @@ fun App(
                                 { showQrSyncSheet = false; qrAutoLaunch = false; gatedYouTubeSignIn() }
                             } else null,
                             onClose = { showQrSyncSheet = false; qrAutoLaunch = false },
-                            onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
+                            onToast = { msg -> pushToast(msg) },
                         )
                     }
                     if (showYtSyncQr && signInAllowed) {

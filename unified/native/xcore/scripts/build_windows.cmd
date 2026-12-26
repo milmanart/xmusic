@@ -11,7 +11,7 @@ set "ROOT=%~dp0.."
 for %%I in ("%ROOT%") do set "ROOT=%%~fI"
 
 if not defined XCORE_VCVARS set "XCORE_VCVARS=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-if not defined XCORE_CMAKE_BIN if exist "C:\Users\milma\AppData\Local\Android\Sdk\cmake\3.22.1\bin\cmake.exe" set "XCORE_CMAKE_BIN=C:\Users\milma\AppData\Local\Android\Sdk\cmake\3.22.1\bin"
+if not defined XCORE_CMAKE_BIN if exist "%LOCALAPPDATA%\Android\Sdk\cmake\3.22.1\bin\cmake.exe" set "XCORE_CMAKE_BIN=%LOCALAPPDATA%\Android\Sdk\cmake\3.22.1\bin"
 if not defined JAVA_HOME set "JAVA_HOME=C:\Program Files\Java\jdk-21.0.10"
 if not defined XCORE_BUILD_TYPE set "XCORE_BUILD_TYPE=Release"
 

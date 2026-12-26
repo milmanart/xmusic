@@ -1,7 +1,7 @@
 package win.milmanart.xmusic.ui
 
 import androidx.compose.animation.core.tween
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import win.milmanart.xmusic.tr
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.fadeOut
@@ -10,30 +10,34 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -77,6 +81,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
@@ -85,6 +91,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
@@ -183,22 +190,28 @@ fun Stage(
         if (compact) RailScrollConnection(chrome, list) else null
     }
     val page: @Composable () -> Unit = {
-        LazyColumn(
-            Modifier.fillMaxSize().testTag(tag)
-                .then(if (connection != null) Modifier.nestedScroll(connection) else Modifier),
-            state = list,
-            // Phone: the floating chrome hangs over the full-height page. Medium/expanded: the scaffold already
-            // reserves the mini player, so the page gets normal margins and no hidden bottom gap.
-            contentPadding = PaddingValues(
-                start = if (compact) 4.dp else 20.dp,
-                end = if (compact) 4.dp else 20.dp,
-                top = if (compact) 0.dp else 8.dp,
-                bottom = if (compact) chrome.contentInset() else WindowLayoutSpec.SIDE_LAYOUT_PAGE_BOTTOM_INSET,
-            ),
-            content = content,
-        )
+        Box(Modifier.fillMaxSize()) {
+            LazyColumn(
+                Modifier.fillMaxSize().testTag(tag)
+                    .then(if (connection != null) Modifier.nestedScroll(connection) else Modifier),
+                state = list,
+                // Phone: the floating chrome hangs over the full-height page. Medium/expanded: the scaffold already
+                // reserves the mini player, so the page gets normal margins and no hidden bottom gap.
+                contentPadding = PaddingValues(
+                    start = if (compact) 4.dp else 20.dp,
+                    end = if (compact) 4.dp else 20.dp,
+                    top = if (compact) 0.dp else 8.dp,
+                    bottom = if (compact) chrome.contentInset() else WindowLayoutSpec.SIDE_LAYOUT_PAGE_BOTTOM_INSET,
+                ),
+                content = content,
+            )
+            PlatformVerticalScrollbar(
+                state = list,
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 3.dp, top = 6.dp, bottom = 6.dp),
+            )
+        }
     }
-    if (onRefresh == null) {
+    if (onRefresh == null || !compact) {
         page()
     } else {
         val x = LocalX.current
@@ -304,8 +317,10 @@ private class RailScrollConnection(
 private fun LazyListScope.tileRow(key: String, tiles: List<Tile>, open: (Tile) -> Unit,
                                   onLongPress: ((Tile) -> Unit)? = null) {
     item(key) {
-        LazyRow(contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        HorizontalShelfRow(
+            contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
             items(tiles, key = { it.kind.name + it.id }) { tile ->
                 TileCard(tile, onLongPress = onLongPress?.let { { it(tile) } }) { open(tile) }
             }
@@ -446,7 +461,7 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
             )
         }
     }
-    Stage("home", refreshing, {
+    val refreshHome: () -> Unit = {
         when {
             showingDiscovery -> {
                 refreshDiscovery.refresh()
@@ -459,8 +474,27 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
             }
             else -> refreshPublic.refresh()
         }
-    }) {
-        item { PageTitle(tr("Главная", "Home")) }
+    }
+    val nonCompact = LocalWindowLayout.current != WindowLayout.COMPACT
+    Stage("home", refreshing, refreshHome) {
+        item {
+            PageTitle(
+                text = tr("Главная", "Home"),
+                trailing = if (nonCompact) {
+                    {
+                        IconBtn(
+                            icon = XIcons.Refresh,
+                            desc = tr("Обновить", "Refresh"),
+                            size = 38.dp,
+                            iconSize = 20.dp,
+                            enabled = !refreshing,
+                            modifier = Modifier.testTag("home-refresh"),
+                            onClick = refreshHome,
+                        )
+                    }
+                } else null,
+            )
+        }
         item("update") { UpdateBanner(update, onInstall) }
         item("home-views") {
             val options = listOf(false to tr("Для вас", "For you"), true to tr("Навигатор", "Explore"))
@@ -668,8 +702,8 @@ private fun HomeFilters(
             if (confirmed.isNotEmpty()) currentOnVisible?.invoke(sid, confirmed)
         }
     }
-    LazyRow(
-        Modifier.testTag("home-filters"),
+    HorizontalShelfRow(
+        modifier = Modifier.testTag("home-filters"),
         state = rowState,
         contentPadding = PaddingValues(start = 4.dp, end = 4.dp, bottom = 18.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -698,10 +732,17 @@ private fun HomeChip(
     hasPrediction: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val compact = LocalWindowLayout.current == WindowLayout.COMPACT
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
     val x = LocalX.current
     val shape = RoundedCornerShape(999.dp)
     val g = if (isPodcast || !hasPrediction) 0f else gradient.coerceIn(0f, 1f)
-    val bg = if (active) x.primary else lerp(x.surfaceContainer, x.primary.copy(alpha = if (x.dark) 0.22f else 0.16f), g)
+    val bg = when {
+        active -> x.primary
+        hovered -> lerp(x.surfaceContainerHigh, x.primary.copy(alpha = if (x.dark) 0.28f else 0.20f), g)
+        else -> lerp(x.surfaceContainer, x.primary.copy(alpha = if (x.dark) 0.22f else 0.16f), g)
+    }
     val borderColor = if (active) x.primary else lerp(x.outlineVariant, x.primary.copy(alpha = if (x.dark) 0.68f else 0.50f), g)
     val textColor = when {
         active -> x.onPrimary
@@ -710,11 +751,15 @@ private fun HomeChip(
         else -> x.onSurface
     }
     Box(
-        Modifier.clip(shape)
+        Modifier.heightIn(min = if (compact) 44.dp else 36.dp)
+            .clip(shape)
             .background(bg)
             .border(1.dp, borderColor, shape)
-            .selectable(active, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 15.dp),
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .selectable(active, interactionSource = interaction, indication = null, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = if (compact) 13.dp else 8.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(title, style = t(13, FontWeight.SemiBold, color = textColor),
             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -746,12 +791,20 @@ private fun LazyListScope.catalogShelf(
         } else SectionTitle(shelf.title)
     }
     if (compact) item(key) {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(shelf.tiles.chunked(4)) { group ->
-                Column(Modifier.width(276.dp).glass(RoundedCornerShape(18.dp)).padding(4.dp)) {
-                    group.forEach { tile -> tile.song?.let { song ->
-                        TrackRow(shelf.tiles.indexOf(tile) + 1, song, false, onOpenArtist,
-                            onSongLongPress?.let { { it(song) } }) { open(tile) }
+        val colWidth = if (LocalWindowLayout.current == WindowLayout.COMPACT) 276.dp else 300.dp
+        val chunks = remember(shelf.tiles) { shelf.tiles.chunked(4) }
+        HorizontalShelfRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 8.dp)) {
+            itemsIndexed(chunks) { chunkIdx, group ->
+                Column(Modifier.width(colWidth).glass(RoundedCornerShape(18.dp)).padding(4.dp)) {
+                    group.forEachIndexed { rowIdx, tile -> tile.song?.let { song ->
+                        TrackRow(
+                            n = chunkIdx * 4 + rowIdx + 1,
+                            song = song,
+                            current = false,
+                            onOpenArtist = onOpenArtist,
+                            onLongPress = onSongLongPress?.let { { it(song) } },
+                            compact = true,
+                        ) { open(tile) }
                     } }
                 }
             }
@@ -763,8 +816,8 @@ private fun LazyListScope.catalogShelf(
 @Composable
 private fun HomeTopics(topics: List<DiscoveryTopic>, selected: DiscoveryTopic?, onSelect: (DiscoveryTopic) -> Unit) {
     val columns = remember(topics) { topics.chunked(2) }
-    LazyRow(
-        Modifier.testTag("home-topics"),
+    HorizontalShelfRow(
+        modifier = Modifier.testTag("home-topics"),
         contentPadding = PaddingValues(start = 4.dp, end = 4.dp, bottom = 18.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -788,6 +841,7 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val requester = remember { FocusRequester() }
+    val rootFocus = LocalRootFocus.current
     val shortcuts = LocalShortcutState.current
     var submitted by remember { mutableStateOf(cache.search?.query.orEmpty()) }
     var focused by remember { mutableStateOf(false) }
@@ -800,6 +854,7 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
         val q = cache.query.trim()
         if (q.isEmpty()) return
         focus.clearFocus()
+        runCatching { rootFocus?.requestFocus() }
         keyboard?.hide()
         Telemetry.log(
             "search_submit",
@@ -826,14 +881,14 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
     Stage("search", refresh.refreshing, ::run) {
         item { PageTitle(tr("Поиск", "Search")) }
         item {
-            // `.search-box .field`: 52 dp pill, outline, focus ring in the primary colour.
+            // `.search-box .field`: 52 dp pill, outline, focus ring in the primary colour, max 640 dp wide.
             val shape = RoundedCornerShape(999.dp)
             Row(
-                Modifier.padding(start = 4.dp, end = 4.dp, bottom = 14.dp).fillMaxWidth().height(52.dp)
+                Modifier.padding(start = 4.dp, end = 4.dp, bottom = 14.dp).widthIn(max = 640.dp).fillMaxWidth().height(52.dp)
                     .then(if (focused) Modifier.shadow(0.dp, shape).border(3.dp, x.primary.copy(alpha = .22f), shape) else Modifier)
                     .clip(shape).background(x.surfaceContainer)
                     .border(1.dp, if (focused) x.primary else x.outlineVariant, shape)
-                    .padding(start = 16.dp, end = 16.dp),
+                    .padding(start = 16.dp, end = if (cache.query.isNotEmpty()) 8.dp else 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(XIcons.Search, null, Modifier.size(24.dp), tint = x.onSurfaceVariant)
@@ -853,24 +908,38 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
                             .testTag("search-field"),
                     )
                 }
+                if (cache.query.isNotEmpty()) {
+                    IconBtn(
+                        icon = XIcons.Close,
+                        desc = tr("Очистить", "Clear"),
+                        size = 34.dp,
+                        iconSize = 18.dp,
+                        modifier = Modifier.testTag("search-clear"),
+                    ) {
+                        cache.query = ""
+                        runCatching { requester.requestFocus() }
+                    }
+                }
             }
         }
-        item("search-filters") {
-            val tabs = listOf(
-                SearchFilter.ALL to tr("Все", "All"),
-                SearchFilter.SONGS to tr("Песни", "Songs"),
-                SearchFilter.VIDEOS to tr("Видео", "Videos"),
-                SearchFilter.ARTISTS to tr("Исполнители", "Artists"),
-                SearchFilter.ALBUMS to tr("Альбомы", "Albums"),
-                SearchFilter.PLAYLISTS to tr("Плейлисты", "Playlists"),
-            )
-            LazyRow(
-                Modifier.testTag("search-filters"),
-                contentPadding = PaddingValues(start = 4.dp, end = 4.dp, bottom = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(tabs, key = { it.first.name }) { (tab, label) ->
-                    HomeChip(label, cache.searchFilter == tab) { cache.searchFilter = tab }
+        if (cache.search != null || submitted.isNotBlank()) {
+            item("search-filters") {
+                val tabs = listOf(
+                    SearchFilter.ALL to tr("Все", "All"),
+                    SearchFilter.SONGS to tr("Песни", "Songs"),
+                    SearchFilter.VIDEOS to tr("Видео", "Videos"),
+                    SearchFilter.ARTISTS to tr("Исполнители", "Artists"),
+                    SearchFilter.ALBUMS to tr("Альбомы", "Albums"),
+                    SearchFilter.PLAYLISTS to tr("Плейлисты", "Playlists"),
+                )
+                HorizontalShelfRow(
+                    modifier = Modifier.testTag("search-filters"),
+                    contentPadding = PaddingValues(start = 4.dp, end = 4.dp, bottom = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(tabs, key = { it.first.name }) { (tab, label) ->
+                        HomeChip(label, cache.searchFilter == tab) { cache.searchFilter = tab }
+                    }
                 }
             }
         }
@@ -888,7 +957,14 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
         }
         when {
             submitted.isNotBlank() && !resultsLoaded -> item { SkeletonRows(8) }
-            r == null -> Unit
+            r == null -> item("search-empty-hint") {
+                Box(Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
+                    EmptyCard(
+                        tr("Поиск по каталогу", "Search the catalog"),
+                        tr("Введите песню, альбом или исполнителя и нажмите Enter", "Type a song, album or artist and press Enter"),
+                    )
+                }
+            }
             tabEmpty -> item { EmptyCard(tr("Ничего не нашлось", "Nothing found")) }
             else -> {
                 val showSongs = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.SONGS) && r.songs.isNotEmpty()
@@ -1058,205 +1134,242 @@ fun LibraryPage(
         }
     }
     val downloads = player.downloads
-    val offline = downloads?.state?.collectAsState()?.value
+    val offline = downloads?.state?.collectAsStateWithLifecycle()?.value
     var filter by remember { mutableStateOf("") }
-    Stage("library", refresh.refreshing, if (ytSignedIn && tab != 1) refresh::refresh else null) {
-        item { PageTitle(tr("Библиотека", "Library")) }
-        item("library-tabs") {
-            val tabs = buildList {
-                add(0 to tr("Библиотека", "Library"))
-                if (downloadsEnabled) add(1 to tr("Скачанное", "Downloads"))
-                add(2 to tr("Загруженное", "Uploads"))
-            }
-            Segment(tabs, tab) { selected ->
-                if (selected != tab) {
-                    Telemetry.log(
-                        "library_tab_change",
-                        source = "LIBRARY",
-                        label = selected.toString(),
-                        payload = buildJsonObject {
-                            put("from", tab)
-                            put("to", selected)
-                        },
-                    )
-                    cache.library = null
-                    cache.libraryTab = selected
-                }
-            }
-        }
-        if (tab == 1 && downloads != null && offline != null) {
-            val byId = offline.saved.associateBy { it.song.videoId }
-            val tracks = when (filter) {
-                "smart" -> offline.saved.filterNot { it.manual }
-                else -> offline.groups[filter]?.ids?.mapNotNull { byId[it] } ?: offline.saved
-            }.map { it.song }
-            item("offline-filters") {
-                val mb = offline.saved.sumOf { it.bytes } / 1048576
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { Btn(tr("Все · $mb МБ", "All · $mb MB"), null, filter.isEmpty()) {
-                        if (filter.isNotEmpty()) Telemetry.log("download_filter", source = "DOWNLOADS", label = "all", payload = buildJsonObject { put("from", filter) })
-                        filter = ""
-                    } }
-                    item { Btn(tr("Умные загрузки", "Smart downloads"), null, filter == "smart") {
-                        if (filter != "smart") Telemetry.log("download_filter", source = "DOWNLOADS", label = "smart", payload = buildJsonObject { put("from", filter) })
-                        filter = "smart"
-                    } }
-                    offline.groups.forEach { (key, group) ->
-                        item { Btn(group.title, null, filter == key) {
-                            if (filter != key) Telemetry.log("download_filter", source = "DOWNLOADS", label = group.title, payload = buildJsonObject { put("from", filter) })
-                            filter = key
-                        } }
-                    }
-                }
-            }
-            if (tracks.isEmpty()) item { StatusLine(tr("Пока нет загрузок", "No downloads yet")) }
-            items(tracks.size, key = { "offline:" + tracks[it].videoId }) { i ->
-                val song = tracks[i]
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
-                        TrackRow(i + 1, song, song.videoId == ui.current?.videoId,
-                            onLongPress = { onSongLongPress?.invoke(song) }) { player.playQueue(tracks, i) }
-                    }
-                    IconBtn(XIcons.Close, tr("Удалить загрузку", "Remove download"), size = 40.dp, iconSize = 18.dp) {
-                        downloads.remove(song.videoId)
-                    }
-                }
-            }
-            return@Stage
-        }
-        if (!ytSignedIn) {
+    val compact = LocalWindowLayout.current == WindowLayout.COMPACT
+    val canRefresh = ytSignedIn && tab != 1
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val contentWidthDp = (maxWidth.value - if (compact) 8f else 40f).coerceAtLeast(320f)
+        val gridCols = if (compact) 2 else maxOf(2, (contentWidthDp / 184f).toInt())
+        Stage("library", refresh.refreshing, if (canRefresh) refresh::refresh else null) {
             item {
-                if (!signInAvailable) {
-                    Card(tr("Гостевой режим", "Guest mode")) {
-                        StatusLine(tr("Вход в аккаунт недоступен на этом устройстве. Поиск и публичные подборки работают без входа.",
-                            "Sign-in is unavailable on this device. Search and public picks still work without an account."))
-                    }
-                } else Card(tr("Войдите в аккаунт", "Sign in to your account")) {
-                    StatusLine(
-                        if (connectLinked) tr("Отсканируйте QR на ПК или войдите в браузере, чтобы подтянуть библиотеку и рекомендации.",
-                            "Scan the QR code on your PC or sign in in the browser to load your library and recommendations.")
-                        else tr("Войдите через Google, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
-                            "Sign in with Google to load your personal recommendations, playlists and PC sync.")
-                    )
-                    if (connectLinked && onQrSyncClick != null) {
-                        Spacer(Modifier.height(14.dp))
-                        Btn(tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true) { onQrSyncClick() }
-                        if (onYouTubeSignIn != null) {
-                            Spacer(Modifier.height(10.dp))
-                            Btn(tr("Войти в браузере", "Sign in in browser"), XIcons.User, primary = false) { onYouTubeSignIn() }
+                PageTitle(
+                    text = tr("Библиотека", "Library"),
+                    trailing = if (!compact && canRefresh) {
+                        {
+                            IconBtn(
+                                icon = XIcons.Refresh,
+                                desc = tr("Обновить", "Refresh"),
+                                size = 38.dp,
+                                iconSize = 20.dp,
+                                enabled = !refresh.refreshing,
+                                modifier = Modifier.testTag("library-refresh"),
+                                onClick = refresh::refresh,
+                            )
                         }
-                    } else {
-                        if (onYouTubeSignIn != null) {
-                            Spacer(Modifier.height(14.dp))
-                            Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true) { onYouTubeSignIn() }
-                        }
-                        if (onQuickSignIn != null) {
-                            Spacer(Modifier.height(10.dp))
-                            Btn(tr("Быстрый вход (аккаунт + QR)", "Quick sign-in (account + QR)"), null, primary = onYouTubeSignIn == null) { onQuickSignIn() }
-                        }
-                    }
-                }
+                    } else null,
+                )
             }
-        } else {
-            item("library-controls") {
-                if (tab == 0) {
-                    val labels = listOf(
-                        tr("Все", "All"), tr("Плейлисты", "Playlists"), tr("Песни", "Songs"), tr("Альбомы", "Albums"),
-                        tr("Исполнители", "Artists"), tr("Профили", "Profiles"), tr("Подкасты", "Podcasts"),
-                    )
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(LibraryCategory.entries.dropLast(1).zip(labels)) { (choice, label) ->
-                            HomeChip(label, choice == category) {
-                                if (choice != category) {
-                                    Telemetry.log(
-                                        "library_category_change",
-                                        source = "LIBRARY",
-                                        label = choice.name,
-                                        payload = buildJsonObject {
-                                            put("from", category.name)
-                                            put("to", choice.name)
-                                        },
-                                    )
-                                    cache.library = null
-                                    cache.libraryCategory = choice
-                                }
+            if (ytSignedIn || downloadsEnabled) {
+                item("library-tabs") {
+                    val tabs = buildList {
+                        add(0 to tr("Библиотека", "Library"))
+                        if (downloadsEnabled) add(1 to tr("Скачанное", "Downloads"))
+                        add(2 to tr("Загруженное", "Uploads"))
+                    }
+                    Box(Modifier.padding(bottom = 12.dp)) {
+                        Segment(tabs, tab) { selected ->
+                            if (selected != tab) {
+                                Telemetry.log(
+                                    "library_tab_change",
+                                    source = "LIBRARY",
+                                    label = selected.toString(),
+                                    payload = buildJsonObject {
+                                        put("from", tab)
+                                        put("to", selected)
+                                    },
+                                )
+                                cache.library = null
+                                cache.libraryTab = selected
                             }
                         }
                     }
                 }
-                var openSort by remember { mutableStateOf(false) }
-                val labels = listOf(
-                    tr("Недавние действия", "Recent activity"), tr("Недавно добавленные", "Recently added"),
-                    tr("По алфавиту", "Alphabetical"), tr("В обратном порядке", "Reverse alphabetical"),
-                )
-                Box(Modifier.padding(top = 8.dp, bottom = 10.dp)) {
-                    Btn(labels[order.ordinal], null, primary = false) { openSort = true }
-                    DropdownMenu(expanded = openSort, onDismissRequest = { openSort = false }) {
-                        LibraryOrder.entries.forEach { choice ->
-                            DropdownMenuItem(text = { Text(labels[choice.ordinal]) }, onClick = {
-                                openSort = false
-                                if (choice != order) {
-                                    Telemetry.log(
-                                        "library_sort_change",
-                                        source = "LIBRARY",
-                                        label = choice.name,
-                                        payload = buildJsonObject {
-                                            put("from", order.name)
-                                            put("to", choice.name)
-                                        },
-                                    )
-                                    cache.library = null
-                                    cache.libraryOrder = choice
-                                }
-                            })
+            }
+            if (tab == 1 && downloads != null && offline != null) {
+                val byId = offline.saved.associateBy { it.song.videoId }
+                val tracks = when (filter) {
+                    "smart" -> offline.saved.filterNot { it.manual }
+                    else -> offline.groups[filter]?.ids?.mapNotNull { byId[it] } ?: offline.saved
+                }.map { it.song }
+                item("offline-filters") {
+                    val mb = offline.saved.sumOf { it.bytes } / 1048576
+                    HorizontalShelfRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item { Btn(tr("Все · $mb МБ", "All · $mb MB"), null, filter.isEmpty()) {
+                            if (filter.isNotEmpty()) Telemetry.log("download_filter", source = "DOWNLOADS", label = "all", payload = buildJsonObject { put("from", filter) })
+                            filter = ""
+                        } }
+                        item { Btn(tr("Умные загрузки", "Smart downloads"), null, filter == "smart") {
+                            if (filter != "smart") Telemetry.log("download_filter", source = "DOWNLOADS", label = "smart", payload = buildJsonObject { put("from", filter) })
+                            filter = "smart"
+                        } }
+                        offline.groups.forEach { (key, group) ->
+                            item { Btn(group.title, null, filter == key) {
+                                if (filter != key) Telemetry.log("download_filter", source = "DOWNLOADS", label = group.title, payload = buildJsonObject { put("from", filter) })
+                                filter = key
+                            } }
                         }
                     }
                 }
+                if (tracks.isEmpty()) item { StatusLine(tr("Пока нет загрузок", "No downloads yet")) }
+                items(tracks.size, key = { "offline:" + tracks[it].videoId }) { i ->
+                    val song = tracks[i]
+                    TrackRow(
+                        n = i + 1,
+                        song = song,
+                        current = song.videoId == ui.current?.videoId,
+                        onLongPress = { onSongLongPress?.invoke(song) },
+                        trailing = {
+                            IconBtn(XIcons.Close, tr("Удалить загрузку", "Remove download"), size = 40.dp, iconSize = 18.dp) {
+                                downloads.remove(song.videoId)
+                            }
+                        },
+                    ) { player.playQueue(tracks, i) }
+                }
+                return@Stage
             }
-            val lib = cache.library
-            val cards = lib?.items.orEmpty().filterNot { it.kind == Tile.Kind.PLAYLIST && it.id.removePrefix("VL") == "LM" }
-            val items = when (order) {
-                LibraryOrder.TITLE -> cards.sortedBy { it.title.lowercase() }
-                LibraryOrder.REVERSE_TITLE -> cards.sortedByDescending { it.title.lowercase() }
-                else -> cards
-            }
-            if (category == LibraryCategory.ALL || category == LibraryCategory.PLAYLISTS) item("library-liked") {
-                val label = tr("Понравившиеся", "Liked Music")
-                Btn(label, XIcons.Heart, primary = false) { open(Tile(Tile.Kind.PLAYLIST, "VLLM", label, "", null)) }
-                Spacer(Modifier.height(12.dp))
-            }
-            if (lib == null) item("library-loading") { SkeletonRows(5) }
-            if (lib != null && items.isEmpty() && lib.next == null && category !in setOf(LibraryCategory.ALL, LibraryCategory.PLAYLISTS)) {
-                item("library-empty") { StatusLine(tr("Пока пусто", "Nothing here yet")) }
-            }
-            if (category == LibraryCategory.SONGS && items.isNotEmpty()) item("library-songs") {
-                val songs = items.mapNotNull { it.song }
-                TrackList(songs, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
-                    player.playQueue(songs, i, SelectionMeta(source = ChoiceSource.LIBRARY))
+            if (!ytSignedIn) {
+                item {
+                    if (!signInAvailable) {
+                        Box(Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
+                            Card(tr("Гостевой режим", "Guest mode")) {
+                                StatusLine(tr("Вход в аккаунт недоступен на этом устройстве. Поиск и публичные подборки работают без входа.",
+                                    "Sign-in is unavailable on this device. Search and public picks still work without an account."))
+                            }
+                        }
+                    } else Card(tr("Войдите в аккаунт", "Sign in to your account")) {
+                        StatusLine(
+                            if (connectLinked) tr("Отсканируйте QR на ПК или войдите в браузере, чтобы подтянуть библиотеку и рекомендации.",
+                                "Scan the QR code on your PC or sign in in the browser to load your library and recommendations.")
+                            else tr("Войдите через Google, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
+                                "Sign in with Google to load your personal recommendations, playlists and PC sync.")
+                        )
+                        if (connectLinked && onQrSyncClick != null) {
+                            Spacer(Modifier.height(14.dp))
+                            Btn(tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true) { onQrSyncClick() }
+                            if (onYouTubeSignIn != null) {
+                                Spacer(Modifier.height(10.dp))
+                                Btn(tr("Войти в браузере", "Sign in in browser"), XIcons.User, primary = false) { onYouTubeSignIn() }
+                            }
+                        } else {
+                            if (onYouTubeSignIn != null) {
+                                Spacer(Modifier.height(14.dp))
+                                Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true) { onYouTubeSignIn() }
+                            }
+                            if (onQuickSignIn != null) {
+                                Spacer(Modifier.height(10.dp))
+                                Btn(tr("Быстрый вход (аккаунт + QR)", "Quick sign-in (account + QR)"), null, primary = onYouTubeSignIn == null) { onQuickSignIn() }
+                            }
+                        }
+                    }
                 }
             } else {
-                items(items.chunked(2)) { group ->
-                    Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        group.forEach { tile ->
-                            Box(Modifier.weight(1f)) {
-                                TileCard(tile, width = 300.dp, onLongPress = onTileLongPress?.let { { it(tile) } }) { open(tile) }
+                item("library-controls") {
+                    val x = LocalX.current
+                    if (tab == 0) {
+                        val labels = listOf(
+                            tr("Все", "All"), tr("Плейлисты", "Playlists"), tr("Песни", "Songs"), tr("Альбомы", "Albums"),
+                            tr("Исполнители", "Artists"), tr("Профили", "Profiles"), tr("Подкасты", "Podcasts"),
+                        )
+                        HorizontalShelfRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(LibraryCategory.entries.dropLast(1).zip(labels)) { (choice, label) ->
+                                HomeChip(label, choice == category) {
+                                    if (choice != category) {
+                                        Telemetry.log(
+                                            "library_category_change",
+                                            source = "LIBRARY",
+                                            label = choice.name,
+                                            payload = buildJsonObject {
+                                                put("from", category.name)
+                                                put("to", choice.name)
+                                            },
+                                        )
+                                        cache.library = null
+                                        cache.libraryCategory = choice
+                                    }
+                                }
                             }
                         }
-                        if (group.size == 1) Spacer(Modifier.weight(1f))
                     }
-                }
-            }
-            if (lib?.next != null) item("library-more") {
-                var requested by remember(lib.next) { mutableStateOf(false) }
-                if (requested) {
-                    LaunchedEffect(lib, tab, order, category) {
-                        val more = retryCatalogRequest { yt.libraryPage(category, order, lib.next) }
-                        if (cache.library === lib) {
-                            cache.library = more.copy(items = (lib.items + more.items).distinctBy { it.kind to it.id })
+                    var openSort by remember { mutableStateOf(false) }
+                    val labels = listOf(
+                        tr("Недавние действия", "Recent activity"), tr("Недавно добавленные", "Recently added"),
+                        tr("По алфавиту", "Alphabetical"), tr("В обратном порядке", "Reverse alphabetical"),
+                    )
+                    Box(Modifier.padding(top = 8.dp, bottom = 10.dp)) {
+                        Btn(labels[order.ordinal], null, primary = false) { openSort = true }
+                        DropdownMenu(
+                            expanded = openSort,
+                            onDismissRequest = { openSort = false },
+                            containerColor = x.glassFillStrong,
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            LibraryOrder.entries.forEach { choice ->
+                                DropdownMenuItem(text = { Text(labels[choice.ordinal], style = t(14)) }, onClick = {
+                                    openSort = false
+                                    if (choice != order) {
+                                        Telemetry.log(
+                                            "library_sort_change",
+                                            source = "LIBRARY",
+                                            label = choice.name,
+                                            payload = buildJsonObject {
+                                                put("from", order.name)
+                                                put("to", choice.name)
+                                            },
+                                        )
+                                        cache.library = null
+                                        cache.libraryOrder = choice
+                                    }
+                                })
+                            }
                         }
                     }
-                    SkeletonRows(1)
-                } else Btn(tr("Показать ещё", "Show more"), null, primary = false) { requested = true }
+                }
+                val lib = cache.library
+                val cards = lib?.items.orEmpty().filterNot { it.kind == Tile.Kind.PLAYLIST && it.id.removePrefix("VL") == "LM" }
+                val items = when (order) {
+                    LibraryOrder.TITLE -> cards.sortedBy { it.title.lowercase() }
+                    LibraryOrder.REVERSE_TITLE -> cards.sortedByDescending { it.title.lowercase() }
+                    else -> cards
+                }
+                if (category == LibraryCategory.ALL || category == LibraryCategory.PLAYLISTS) item("library-liked") {
+                    val label = tr("Понравившиеся", "Liked Music")
+                    Btn(label, XIcons.Heart, primary = false) { open(Tile(Tile.Kind.PLAYLIST, "VLLM", label, "", null)) }
+                    Spacer(Modifier.height(12.dp))
+                }
+                if (lib == null) item("library-loading") { SkeletonRows(5) }
+                if (lib != null && items.isEmpty() && lib.next == null && category !in setOf(LibraryCategory.ALL, LibraryCategory.PLAYLISTS)) {
+                    item("library-empty") { StatusLine(tr("Пока пусто", "Nothing here yet")) }
+                }
+                if (category == LibraryCategory.SONGS && items.isNotEmpty()) item("library-songs") {
+                    val songs = items.mapNotNull { it.song }
+                    TrackList(songs, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
+                        player.playQueue(songs, i, SelectionMeta(source = ChoiceSource.LIBRARY))
+                    }
+                } else {
+                    items(items.chunked(gridCols)) { group ->
+                        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            group.forEach { tile ->
+                                Box(Modifier.weight(1f)) {
+                                    TileCard(tile, width = Dp.Unspecified, onLongPress = onTileLongPress?.let { { it(tile) } }) { open(tile) }
+                                }
+                            }
+                            repeat(gridCols - group.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                }
+                if (lib?.next != null) item("library-more") {
+                    var requested by remember(lib.next) { mutableStateOf(false) }
+                    if (requested) {
+                        LaunchedEffect(lib, tab, order, category) {
+                            val more = retryCatalogRequest { yt.libraryPage(category, order, lib.next) }
+                            if (cache.library === lib) {
+                                cache.library = more.copy(items = (lib.items + more.items).distinctBy { it.kind to it.id })
+                            }
+                        }
+                        SkeletonRows(1)
+                    } else Btn(tr("Показать ещё", "Show more"), null, primary = false) { requested = true }
+                }
             }
         }
     }
@@ -1293,24 +1406,34 @@ fun QueueContent(
     modifier: Modifier = Modifier,
     listModifier: Modifier = Modifier,
     showTitle: Boolean = true,
+    compact: Boolean = false,
 ) {
+    val listState = rememberLazyListState()
     Column(modifier.fillMaxWidth()) {
         if (showTitle) SectionTitle(tr("Очередь", "Queue"))
         if (ui.queue.isEmpty()) StatusLine(tr("Очередь пуста", "Queue is empty"))
-        else LazyColumn(listModifier.fillMaxWidth()) {
-            items((ui.index.coerceAtLeast(0) until ui.queue.size).toList()) { i ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
-                        TrackRow(i + 1, ui.queue[i], i == ui.index, onOpenArtist,
-                            onSongLongPress?.let { { it(ui.queue[i]) } }) { player.jump(i) }
-                    }
-                    if (i != ui.index) {
-                        IconBtn(XIcons.Close, tr("Удалить", "Remove"), size = 36.dp, iconSize = 16.dp) {
-                            player.removeAt(i)
-                        }
-                    }
+        else Box(listModifier.fillMaxWidth()) {
+            LazyColumn(Modifier.fillMaxSize().testTag("queue-list"), state = listState) {
+                items((ui.index.coerceAtLeast(0) until ui.queue.size).toList()) { i ->
+                    val song = ui.queue[i]
+                    TrackRow(
+                        n = i + 1,
+                        song = song,
+                        current = i == ui.index,
+                        onOpenArtist = onOpenArtist,
+                        onLongPress = onSongLongPress?.let { { it(song) } },
+                        compact = compact,
+                        trailing = if (i != ui.index) {
+                            {
+                                IconBtn(XIcons.Close, tr("Удалить", "Remove"), size = 32.dp, iconSize = 16.dp) {
+                                    player.removeAt(i)
+                                }
+                            }
+                        } else null,
+                    ) { player.jump(i) }
                 }
             }
+            PlatformVerticalScrollbar(listState, Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
         }
     }
 }
@@ -1388,7 +1511,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                 transitionSpec = { fadeIn(soft()) togetherWith fadeOut(tween(90)) },
                 label = "settings-tab",
             ) { shown ->
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(Modifier.widthIn(max = 860.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     when (shown) {
                         SettingsTab.GENERAL -> {
                             if (connect != null) {
@@ -1508,41 +1631,39 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                 }
                                 StatusLine(QUALITY_INFO.getValue(quality))
                             }
-                            if (onFocusModuleToggle != null) {
-                                val focusState = capabilities?.get(FeatureKey.FOCUS_LOCAL)
+                            val focusState = capabilities?.get(FeatureKey.FOCUS_LOCAL)
+                            val showNoiseCancellingToggle = onFocusModuleToggle != null &&
+                                (focusState == null || capabilityIsInteractive(focusState))
+                            if (showNoiseCancellingToggle) {
                                 Card(tr("Шумоподавление", "Noise cancelling")) {
-                                    if (focusState == null || capabilityIsInteractive(focusState)) {
-                                        SetRow(
-                                            tr("Модуль шумоподавления", "Noise-cancelling module"),
-                                            if (focusModuleOn) {
-                                                tr("Включён: модель один раз подбирается под процессор и закрепляется за устройством",
-                                                    "On: the model is picked once for this processor and pinned to the device")
-                                            } else {
-                                                tr("Выключен: модель не скачивается, локальный Фокус недоступен",
-                                                    "Off: nothing is downloaded and local Focus is unavailable")
-                                            },
-                                        ) {
-                                            Segment(listOf(false to tr("Выкл", "Off"), true to tr("Вкл", "On")),
-                                                focusModuleOn) { on -> onFocusModuleToggle.invoke(on) }
-                                        }
-                                        if (focusState != null && focusState !is FeatureState.Ready) {
-                                            StatusLine(capabilityStatusText(focusState, langRu))
-                                        }
-                                    } else {
-                                        // Unavailable/probing/unknown: no dead toggle, only the honest reason.
-                                        CapabilityStatusRow(
-                                            tr("Модуль шумоподавления", "Noise-cancelling module"),
-                                            focusState,
-                                            testTag = "capability-FOCUS_LOCAL",
-                                        )
+                                    SetRow(
+                                        tr("Модуль шумоподавления", "Noise-cancelling module"),
+                                        if (focusModuleOn) {
+                                            tr("Включён: модель один раз подбирается под процессор и закрепляется за устройством",
+                                                "On: the model is picked once for this processor and pinned to the device")
+                                        } else {
+                                            tr("Выключен: модель не скачивается, локальный Фокус недоступен",
+                                                "Off: nothing is downloaded and local Focus is unavailable")
+                                        },
+                                    ) {
+                                        Segment(listOf(false to tr("Выкл", "Off"), true to tr("Вкл", "On")),
+                                            focusModuleOn) { on -> onFocusModuleToggle?.invoke(on) }
+                                    }
+                                    if (focusState != null && focusState !is FeatureState.Ready) {
+                                        StatusLine(capabilityStatusText(focusState, langRu))
                                     }
                                 }
                             }
                             if (capabilities != null) {
-                                // Focus placement as reported by the registry: local engine, NPU, GPU and host role.
+                                // Focus placement as reported by the registry without duplicating FOCUS_LOCAL.
+                                val focusKeys = buildList {
+                                    if (!showNoiseCancellingToggle) add(FeatureKey.FOCUS_LOCAL)
+                                    add(FeatureKey.FOCUS_NPU)
+                                    add(FeatureKey.FOCUS_GPU)
+                                    add(FeatureKey.FOCUS_HOST)
+                                }
                                 Card(tr("Focus", "Focus")) {
-                                    for (key in listOf(FeatureKey.FOCUS_LOCAL, FeatureKey.FOCUS_NPU,
-                                        FeatureKey.FOCUS_GPU, FeatureKey.FOCUS_HOST)) {
+                                    for (key in focusKeys) {
                                         CapabilityStatusRow(
                                             focusCapabilityTitle(key, langRu),
                                             capabilities[key],
@@ -1557,11 +1678,11 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         eqState,
                                         testTag = "capability-EQUALIZER",
                                     )
-                                    if (eqState is FeatureState.Degraded || eqState is FeatureState.Unavailable) {
+                                    if (eqState is FeatureState.Degraded) {
                                         // Profile/presets may exist, but without a Ready DSP path no slider is offered.
                                         StatusLine(tr(
-                                            "Профиль и пресеты могут сохраняться, но звук не обрабатывается, пока DSP не активен.",
-                                            "The profile and presets may be saved, but audio is not processed while DSP is inactive.",
+                                            "Профиль и пресеты сохраняются, но обработка звука отключена, пока DSP не активен.",
+                                            "Profile and presets are saved, but audio processing is off while DSP is inactive.",
                                         ))
                                     }
                                 }
@@ -1587,7 +1708,7 @@ private fun DownloadSettingsCard(downloads: Downloads?) {
         return
     }
     LaunchedEffect(downloads) { downloads.refreshStorage() }
-    val offline = downloads.state.collectAsState().value
+    val offline = downloads.state.collectAsStateWithLifecycle().value
     val usedMb = offline.saved.sumOf { it.bytes } / (1024L * 1024L)
     val maxGb = downloadMaxGb(offline.availableBytes)
     val committedGb = ((offline.maxBytes + BYTES_PER_GB / 2) / BYTES_PER_GB).toInt().coerceIn(1, maxGb)
@@ -1703,16 +1824,34 @@ fun Card(title: String, content: @Composable () -> Unit) {
     }
 }
 
-/** `.set-row`: label (bold + muted line) and its control; on a phone the control goes under the label. */
+/** `.set-row`: label (bold + muted line) and its control; horizontal on desktop, stacked on phones. */
 @Composable
 fun SetRow(title: String, sub: String?, control: @Composable () -> Unit) {
     val x = LocalX.current
-    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Column {
-            Text(title, style = t(14, FontWeight.SemiBold))
-            if (sub != null) Text(sub, style = t(13, color = x.onSurfaceVariant))
+    val compact = LocalWindowLayout.current == WindowLayout.COMPACT
+    if (compact) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column {
+                Text(title, style = t(14, FontWeight.SemiBold))
+                if (sub != null) Text(sub, style = t(13, color = x.onSurfaceVariant))
+            }
+            control()
         }
-        control()
+    } else {
+        Column(Modifier.fillMaxWidth()) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(x.outlineVariant.copy(alpha = 0.45f)))
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = t(14, FontWeight.SemiBold))
+                    if (sub != null) Text(sub, style = t(13, color = x.onSurfaceVariant))
+                }
+                control()
+            }
+        }
     }
 }
 
@@ -1756,8 +1895,10 @@ fun ArtistPage(
     onOpenArtist: ((String, String) -> Unit)? = null,
     onSongLongPress: ((Song) -> Unit)? = null,
     onOpenTile: ((Tile) -> Unit)? = null,
+    onTileLongPress: ((Tile) -> Unit)? = null,
 ) {
     val x = LocalX.current
+    val nonCompact = LocalWindowLayout.current != WindowLayout.COMPACT
     var artist by remember(tile.id, tile.title) { mutableStateOf<TrackArtist?>(null) }
     var loaded by remember(tile.id, tile.title) { mutableStateOf(false) }
     var expandedAbout by remember(tile.id, tile.title) { mutableStateOf(false) }
@@ -1784,8 +1925,16 @@ fun ArtistPage(
                 )))
                 Box(Modifier.align(Alignment.TopStart).padding(10.dp).size(40.dp)
                     .clip(CircleShape).background(Color.Black.copy(alpha = .32f))
-                    .pressable(.88f, onClick = onBack), contentAlignment = Alignment.Center) {
+                    .pressable(.88f, focusShape = CircleShape, onClick = onBack), contentAlignment = Alignment.Center) {
                     Icon(XIcons.Back, tr("Назад", "Back"), Modifier.size(23.dp), tint = Color.White)
+                }
+                if (nonCompact) {
+                    Box(Modifier.align(Alignment.TopEnd).padding(10.dp).size(40.dp)
+                        .clip(CircleShape).background(Color.Black.copy(alpha = .32f))
+                        .pressable(.88f, enabled = !refresh.refreshing, focusShape = CircleShape) { refresh.refresh() },
+                        contentAlignment = Alignment.Center) {
+                        Icon(XIcons.Refresh, tr("Обновить", "Refresh"), Modifier.size(20.dp), tint = Color.White)
+                    }
                 }
                 Column(Modifier.align(Alignment.BottomStart).fillMaxWidth()
                     .padding(start = 16.dp, end = 16.dp, top = 64.dp, bottom = 18.dp)) {
@@ -1849,7 +1998,7 @@ fun ArtistPage(
                             Text(shelf.title, style = t(18, FontWeight.SemiBold),
                                 modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 12.dp, bottom = 2.dp))
                         }
-                        tileRow("artist-shelf-$index", shelf.tiles, onOpenTile)
+                        tileRow("artist-shelf-$index", shelf.tiles, onOpenTile, onTileLongPress)
                     }
                 }
             }
@@ -1868,8 +2017,10 @@ fun CollectionPage(
     onCuratedTracks: ((moodCategoryId: String, playlistId: String, trackIds: List<String>) -> Unit)? = null,
     onSongLongPress: ((Song) -> Unit)? = null,
     downloadsEnabled: Boolean = true,
+    onBack: (() -> Unit)? = null,
 ) {
     val x = LocalX.current
+    val nonCompact = LocalWindowLayout.current != WindowLayout.COMPACT
     var data by remember(tile.id) { mutableStateOf<Collection?>(null) }
     var loaded by remember(tile.id) { mutableStateOf(false) }
     val refresh = rememberCatalogRefresh(tile.id, loaded) {
@@ -1900,6 +2051,42 @@ fun CollectionPage(
         loaded = true
     }
     Stage("collection", refresh.refreshing, refresh::refresh) {
+        if (onBack != null || nonCompact) {
+            item("collection-nav") {
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onBack != null) {
+                        val pill = RoundedCornerShape(999.dp)
+                        Row(
+                            Modifier.height(36.dp)
+                                .glass(pill, x.glassFill)
+                                .pressable(.96f, focusShape = pill, onClick = onBack)
+                                .padding(horizontal = 12.dp)
+                                .testTag("collection-back"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(XIcons.Back, null, Modifier.size(18.dp), tint = x.onSurface)
+                            Text(tr("Назад", "Back"), style = t(13, FontWeight.SemiBold, x.onSurface))
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (nonCompact) {
+                        IconBtn(
+                            icon = XIcons.Refresh,
+                            desc = tr("Обновить", "Refresh"),
+                            size = 38.dp,
+                            iconSize = 20.dp,
+                            enabled = !refresh.refreshing,
+                            modifier = Modifier.testTag("collection-refresh"),
+                            onClick = refresh::refresh,
+                        )
+                    }
+                }
+            }
+        }
         val d = data
         when {
             d == null -> item { SkeletonRows(8) }

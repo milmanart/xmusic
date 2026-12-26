@@ -9,14 +9,36 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 
 /** Keys that the app gives a meaning to inside its window. Everything else is left to the focused control. */
-enum class ShortcutKey { SPACE, ARROW_LEFT, ARROW_RIGHT, F, ESCAPE, OTHER }
+enum class ShortcutKey { SPACE, ARROW_LEFT, ARROW_RIGHT, ARROW_UP, ARROW_DOWN, F, M, ESCAPE, OTHER }
 
 /** Action decided by [shortcutFor]. */
-enum class ShortcutAction { NONE, TOGGLE_PLAY, PREVIOUS, NEXT, FOCUS_SEARCH, DISMISS_TOP, BACK }
+enum class ShortcutAction {
+    NONE,
+    TOGGLE_PLAY,
+    PREVIOUS,
+    NEXT,
+    SEEK_BACK,
+    SEEK_FORWARD,
+    VOLUME_UP,
+    VOLUME_DOWN,
+    TOGGLE_MUTE,
+    FOCUS_SEARCH,
+    BLUR_INPUT,
+    DISMISS_TOP,
+    BACK,
+}
+
+/** Seek step for bare Left/Right arrow shortcuts (ms). */
+const val SHORTCUT_SEEK_STEP_MS = 5_000L
+
+/** Volume step for Up/Down shortcuts (0..1 fraction = 5%). */
+const val SHORTCUT_VOLUME_STEP = 0.05f
 
 /**
  * Maps a Compose [Key] to a [ShortcutKey]. Only these keys are ever considered; hardware media keys
@@ -27,7 +49,10 @@ fun shortcutKeyOf(key: Key): ShortcutKey = when (key) {
     Key.Spacebar -> ShortcutKey.SPACE
     Key.DirectionLeft -> ShortcutKey.ARROW_LEFT
     Key.DirectionRight -> ShortcutKey.ARROW_RIGHT
+    Key.DirectionUp -> ShortcutKey.ARROW_UP
+    Key.DirectionDown -> ShortcutKey.ARROW_DOWN
     Key.F -> ShortcutKey.F
+    Key.M -> ShortcutKey.M
     Key.Escape -> ShortcutKey.ESCAPE
     else -> ShortcutKey.OTHER
 }
@@ -36,14 +61,15 @@ fun shortcutKeyOf(key: Key): ShortcutKey = when (key) {
  * Pure shortcut policy, independent of Compose/AWT key events.
  *
  * - Space toggles play/pause when no text field is focused and no Ctrl/Meta/Shift/Alt is held.
+ * - M toggles mute when no text field is focused and no modifiers are held.
  * - Ctrl/Meta + ArrowLeft/ArrowRight switches to the previous/next track.
- * - Ctrl/Meta + F opens Search and focuses its field.
- * - Escape first closes the topmost layer (sheet/player overlay/dialog via [topLayerOpen]); without a layer it goes
- *   back when [canGoBack] is true (e.g. an artist/album page opened from a list). Escape is not swallowed inside a
- *   bare text field with nothing to close.
- * - While a modal layer is open ([modalOpen]) or a text input has focus ([textInputFocused]) the transport and
- *   navigation shortcuts are NOT intercepted, so Space types a space, arrows move the caret and IME/system combos
- *   keep working. Alt (AltGr), Shift and unknown keys always return [ShortcutAction.NONE].
+ * - Bare ArrowLeft/ArrowRight seeks backward/forward by 5 seconds when no text field is focused.
+ * - ArrowUp/ArrowDown (with or without Ctrl/Meta) adjusts volume by ±5% when no text field is focused.
+ * - Ctrl/Meta + F opens Search and focuses its field — even from another text field (e.g. Settings).
+ * - Escape first closes the topmost layer ([topLayerOpen]); next blurs a focused text input ([BLUR_INPUT]);
+ *   finally navigates back when [canGoBack] is true.
+ * - While a modal layer is open ([modalOpen]) or a text input has focus ([textInputFocused]) transport and
+ *   non-Ctrl+F shortcuts are NOT intercepted, so typing, caret movement and IME keep working.
  */
 fun shortcutFor(
     key: ShortcutKey,
@@ -58,26 +84,38 @@ fun shortcutFor(
     if (key == ShortcutKey.ESCAPE) {
         return when {
             topLayerOpen -> ShortcutAction.DISMISS_TOP
-            textInputFocused -> ShortcutAction.NONE
+            textInputFocused -> ShortcutAction.BLUR_INPUT
             canGoBack -> ShortcutAction.BACK
             else -> ShortcutAction.NONE
         }
     }
     if (modalOpen) return ShortcutAction.NONE
     if (alt) return ShortcutAction.NONE
+    // Ctrl/Meta + F jumps to Search even when another text field (e.g. device name) owns focus.
+    if (key == ShortcutKey.F && ctrlMeta && !shift) return ShortcutAction.FOCUS_SEARCH
     if (textInputFocused) return ShortcutAction.NONE
     return when (key) {
         ShortcutKey.SPACE -> if (!ctrlMeta && !shift) ShortcutAction.TOGGLE_PLAY else ShortcutAction.NONE
-        ShortcutKey.ARROW_LEFT -> if (ctrlMeta && !shift) ShortcutAction.PREVIOUS else ShortcutAction.NONE
-        ShortcutKey.ARROW_RIGHT -> if (ctrlMeta && !shift) ShortcutAction.NEXT else ShortcutAction.NONE
-        ShortcutKey.F -> if (ctrlMeta && !shift) ShortcutAction.FOCUS_SEARCH else ShortcutAction.NONE
-        ShortcutKey.ESCAPE, ShortcutKey.OTHER -> ShortcutAction.NONE
+        ShortcutKey.M -> if (!ctrlMeta && !shift) ShortcutAction.TOGGLE_MUTE else ShortcutAction.NONE
+        ShortcutKey.ARROW_LEFT -> when {
+            shift -> ShortcutAction.NONE
+            ctrlMeta -> ShortcutAction.PREVIOUS
+            else -> ShortcutAction.SEEK_BACK
+        }
+        ShortcutKey.ARROW_RIGHT -> when {
+            shift -> ShortcutAction.NONE
+            ctrlMeta -> ShortcutAction.NEXT
+            else -> ShortcutAction.SEEK_FORWARD
+        }
+        ShortcutKey.ARROW_UP -> if (!shift) ShortcutAction.VOLUME_UP else ShortcutAction.NONE
+        ShortcutKey.ARROW_DOWN -> if (!shift) ShortcutAction.VOLUME_DOWN else ShortcutAction.NONE
+        ShortcutKey.F, ShortcutKey.ESCAPE, ShortcutKey.OTHER -> ShortcutAction.NONE
     }
 }
 
 /**
  * Tiny shared state of the in-window shortcuts:
- * - [textInputFocused] is true while any text field (search box, device-name field) owns the focus;
+ * - [textInputFocused] is true while any text field (search box, device-name field, password dialog) owns focus;
  * - [searchFocusRequest] is bumped by Ctrl+F; SearchPage observes it and focuses its field.
  *
  * Text fields register with [trackTextInputFocus] and remove themselves on dispose, so leaving the Search page
@@ -101,8 +139,22 @@ class ShortcutState {
     }
 }
 
+/**
+ * Window-level key event bridge so desktop hosts (`Window(onPreviewKeyEvent = dispatcher::dispatch)`) can route
+ * shortcuts even if focus temporarily left the root Compose node.
+ */
+@Stable
+class WindowKeyDispatcher {
+    internal var handler: ((KeyEvent) -> Boolean)? = null
+
+    fun dispatch(event: KeyEvent): Boolean = handler?.invoke(event) ?: false
+}
+
 /** Provided by App at the root; `null` in previews/tests that do not need text-focus tracking. */
 val LocalShortcutState = staticCompositionLocalOf<ShortcutState?> { null }
+
+/** Root focus requester provided by App so text inputs can restore keyboard focus after clearing focus. */
+val LocalRootFocus = staticCompositionLocalOf<FocusRequester?> { null }
 
 /** Marks a text input as a keyboard-shortcut guard while it is focused. Safe when [state] is null. */
 @Composable

@@ -57,6 +57,7 @@ object StructuredLog {
     private fun <T> locked(block: () -> T): T = platformLocked(lock, block)
     private val ring = ArrayDeque<DiagEvent>()
     var persistHook: ((DiagEvent) -> Unit)? = null
+        get() = locked { field }
         set(value) {
             locked { field = value }
         }

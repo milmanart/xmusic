@@ -84,6 +84,20 @@ class DesktopGraph private constructor(
     /** Current `AUDIO_ENGINE` capability state (Ready while running with a real engine, Unknown after shutdown). */
     val audioEngineState: FeatureState get() = capabilities.get(FeatureKey.AUDIO_ENGINE)
 
+    /** Re-publishes localized capability descriptions after a runtime language switch (no restart required). */
+    fun refreshCapabilitiesForLanguage() {
+        if (isShutdownComplete()) return
+        val engineState = if (engine is UnavailableAudioEngine) {
+            FeatureState.Unavailable(
+                ReasonCode.RUNTIME_MISSING,
+                audioEngineUnavailableMessage(engine.reason),
+            )
+        } else {
+            FeatureState.Ready(engine.version)
+        }
+        capabilities.setAll(desktopCapabilities(engineState, integration))
+    }
+
     /** Human-readable (technical) reason when the native engine is unavailable; null when it is real. */
     val audioEngineUnavailableReason: String? get() = (engine as? UnavailableAudioEngine)?.reason
 
@@ -304,78 +318,78 @@ class DesktopGraph private constructor(
             states[FeatureKey.AUDIO_ENGINE] = engineState
             states[FeatureKey.AUDIO_FEATURES] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
-                "Извлечение аудиопризнаков не подключено в desktop-срезе",
-                "Audio feature extraction is not wired in the desktop slice",
+                "Анализ аудиопризнаков пока недоступен на компьютере",
+                "Audio feature analysis is not available on desktop yet",
             )
             states[FeatureKey.EQUALIZER] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
-                "Профиль, пресеты и FIR-дизайн EQ есть в :audio, но слышимый FIR-DSP в xcore ещё не подключён",
-                "EQ profile, presets and FIR design exist in :audio, but audible FIR DSP is not wired into xcore yet",
+                "Обработка звука эквалайзером пока в разработке",
+                "Equalizer audio processing is still in development",
             )
             states[FeatureKey.FOCUS_LOCAL] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
-                "Локальный ML-адаптер Focus не подключён в unified desktop; Python-разделитель остаётся эталоном",
-                "Local Focus ML adapter is not wired in the unified desktop slice; the Python separator remains the reference",
+                "Режим Focus на компьютере пока недоступен",
+                "On-device Focus mode is not available on desktop yet",
             )
             states[FeatureKey.FOCUS_NPU] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
-                "NPU-адаптер Focus не подключён на desktop",
-                "Focus NPU adapter is not wired on desktop",
+                "Ускорение NPU пока недоступно на компьютере",
+                "NPU acceleration is not available on desktop yet",
             )
             states[FeatureKey.FOCUS_GPU] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
-                "GPU-адаптер Focus (DirectML/CoreML) не подключён на desktop",
-                "Focus GPU adapter (DirectML/CoreML) is not wired on desktop",
+                "Ускорение GPU пока недоступно на компьютере",
+                "GPU acceleration is not available on desktop yet",
             )
             states[FeatureKey.FOCUS_HOST] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
-                "Focus host по RTC/WebRTC не реализован на desktop",
-                "Focus host over RTC/WebRTC is not implemented on desktop",
+                "Роль хоста Фокуса пока недоступна на компьютере",
+                "Focus host mode is not available on desktop yet",
             )
             states[FeatureKey.AUDIO_MOOD] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
-                "Потоковый анализ настроения (AudioMood) не подключён на desktop",
-                "Streaming AudioMood analysis is not wired on desktop",
+                "Определение настроения по звуку пока недоступно на компьютере",
+                "Live audio mood detection is not available on desktop yet",
             )
             states[FeatureKey.PERSONALIZATION_SYNC] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
-                "Синхронизация персонализации между устройствами требует Connect и недоступна; локальные данные этого запуска живут только в памяти",
-                "Personalization sync across devices needs Connect and is unavailable; local personalization of this run is in-memory only",
+                "Синхронизация рекомендаций требует входа и сейчас недоступна",
+                "Personalization sync requires sign-in and is currently unavailable",
             )
             states[FeatureKey.CONNECT_SYNC] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
-                "Первый desktop-срез работает без брокера Connect (connect = null); существующий код Connect сохранён",
-                "First desktop slice runs without the Connect broker (connect = null); existing Connect code is preserved",
+                "Синхронизация устройств пока недоступна в этой версии",
+                "Device sync is not available in this build yet",
             )
             states[FeatureKey.YOUTUBE_SIGN_IN] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
-                "Desktop-срез работает только в гостевом режиме; вход в YouTube намеренно не подключён, существующий login не изменён",
-                "Guest-only desktop slice: YouTube sign-in is intentionally not wired; existing login code is untouched",
+                "Вход в YouTube Music пока недоступен — каталог и поиск работают без аккаунта",
+                "YouTube Music sign-in is not available yet — catalog and search work without an account",
             )
             states[FeatureKey.OFFLINE_DOWNLOADS] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
-                "Офлайн-загрузки не подключены в desktop-срезе",
-                "Offline downloads are not wired in the desktop slice",
+                "Сохранение треков для прослушивания офлайн пока недоступно",
+                "Offline track downloads are not available yet",
             )
             states[FeatureKey.TRACK_VIDEO] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
-                "Видеоклипы треков не реализованы на desktop",
-                "Track video playback is not implemented on desktop",
+                "Видеоклипы треков пока недоступны на компьютере",
+                "Track music videos are not available on desktop yet",
             )
             states[FeatureKey.SUBTITLE_TRANSLATION] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
-                "Перевод субтитров не реализован на desktop (нет ML Kit)",
-                "Subtitle translation is not implemented on desktop (no ML Kit runtime)",
+                "Перевод субтитров на устройстве пока недоступен на компьютере",
+                "On-device subtitle translation is not available on desktop yet",
             )
             states[FeatureKey.UPDATES] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
-                "Проверка и установка обновлений не подключены в desktop-срезе",
-                "Update checks and installation are not wired in the desktop slice",
+                "Автоматические обновления пока недоступны в этой версии",
+                "Automatic updates are not available in this build yet",
             )
             states[FeatureKey.WIDGETS] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
-                "Виджеты рабочего стола не реализованы",
-                "Desktop widgets are not implemented",
+                "Виджеты рабочего стола пока недоступны",
+                "Desktop widgets are not available yet",
             )
             // SYSTEM_TRAY, GLOBAL_HOTKEYS, MEDIA_SESSION, SLEEP_INHIBIT come from the bridges' real support flags.
             states.putAll(integration.capabilityStates())
@@ -384,8 +398,8 @@ class DesktopGraph private constructor(
                 if (key !in states) {
                     states[key] = unavailable(
                         ReasonCode.NOT_IMPLEMENTED,
-                        "Функция не реализована в desktop-срезе",
-                        "Feature is not implemented in the desktop slice",
+                        "Функция пока недоступна в этой версии",
+                        "This feature is not available in this build yet",
                     )
                 }
             }

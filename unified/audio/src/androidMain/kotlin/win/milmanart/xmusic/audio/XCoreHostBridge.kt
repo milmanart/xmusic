@@ -37,7 +37,7 @@ object XCoreHostBridge {
     /** Fills [out] with `trackInfo()`: [headerReady, error, sampleRate, channels, preSkip, clusters,
      * durationSamples, contentLength, bytesResident, pcmBytes, decodedUntil]. */
     fun info(handle: Long, out: LongArray) {
-        if (handle != 0L) XCoreNative.trackInfo(handle, out)
+        if (handle != 0L && out.size >= 11) XCoreNative.trackInfo(handle, out)
     }
 
     fun release(handle: Long) {

@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,11 +10,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,7 +23,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import win.milmanart.xmusic.personalization.ContextSnapshot
 import win.milmanart.xmusic.personalization.FeatureSchemaV1
 import win.milmanart.xmusic.personalization.FeatureSchemaV2
@@ -38,6 +43,7 @@ fun PersonalizationSettingsCard(
     onImportBackup: (() -> Unit)? = null,
     onExportActionLog: (() -> Unit)? = null,
 ) {
+    val x = LocalX.current
     var confirmErase by remember { mutableStateOf(false) }
     Card(tr("Персонализация", "Personalization")) {
         SetRow(
@@ -64,24 +70,29 @@ fun PersonalizationSettingsCard(
         Btn(tr("Очистить историю", "Erase history"), null, primary = false) { confirmErase = true }
     }
     if (confirmErase) {
-        AlertDialog(
-            onDismissRequest = { confirmErase = false },
-            title = { Text(tr("Очистить историю?", "Erase history?")) },
-            text = {
-                Text(tr("Все локальные события, оценки, обучающие примеры и веса теневой модели будут удалены.",
-                    "All local events, labels, training examples and shadow model weights will be deleted."))
-            },
-            confirmButton = {
-                TextButton(onClick = { confirmErase = false; onEraseHistory() }) {
-                    Text(tr("Очистить", "Erase"))
+        Dialog(onDismissRequest = { confirmErase = false }) {
+            Column(
+                Modifier.widthIn(max = 420.dp).fillMaxWidth()
+                    .glass(RoundedCornerShape(22.dp), x.glassFillStrong)
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(tr("Очистить историю?", "Erase history?"), style = t(17, FontWeight.SemiBold))
+                Text(
+                    tr("Все локальные события, оценки, обучающие примеры и веса теневой модели будут удалены.",
+                        "All local events, labels, training examples and shadow model weights will be deleted."),
+                    style = t(13, color = x.onSurfaceVariant),
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.weight(1f)) {
+                        Btn(tr("Отмена", "Cancel"), null, primary = false) { confirmErase = false }
+                    }
+                    Box(Modifier.weight(1f)) {
+                        Btn(tr("Очистить", "Erase"), null, primary = true) { confirmErase = false; onEraseHistory() }
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmErase = false }) {
-                    Text(tr("Отмена", "Cancel"))
-                }
-            },
-        )
+            }
+        }
     }
 }
 
@@ -129,41 +140,53 @@ fun BackupPasswordDialog(
     onConfirm: (String) -> Unit,
 ) {
     val x = LocalX.current
+    val shortcuts = LocalShortcutState.current
     var pwText by remember(isExport) { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(if (isExport) tr("Пароль для копии", "Backup password") else tr("Пароль от копии", "Backup password"))
-        },
-        text = {
+    val fieldShape = RoundedCornerShape(12.dp)
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.widthIn(max = 420.dp).fillMaxWidth()
+                .glass(RoundedCornerShape(22.dp), x.glassFillStrong)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                if (isExport) tr("Пароль для копии", "Backup password") else tr("Пароль от копии", "Backup password"),
+                style = t(17, FontWeight.SemiBold),
+            )
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(tr("Минимум 4 символа", "At least 4 characters"), style = t(12, color = x.onSurfaceVariant))
                 Box(
                     Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(fieldShape)
                         .background(x.surfaceContainer)
+                        .border(1.dp, x.outlineVariant, fieldShape)
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                 ) {
                     BasicTextField(
                         value = pwText,
                         onValueChange = { pwText = it },
                         singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         textStyle = t(14, color = x.onSurface),
                         cursorBrush = SolidColor(x.primary),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().trackTextInputFocus("backup-password", shortcuts),
                     )
                 }
             }
-        },
-        confirmButton = {
-            TextButton(enabled = pwText.length >= 4, onClick = { onConfirm(pwText) }) {
-                Text(tr("Продолжить", "Continue"))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.weight(1f)) {
+                    Btn(tr("Отмена", "Cancel"), null, primary = false, onClick = onDismiss)
+                }
+                Box(Modifier.weight(1f)) {
+                    Btn(tr("Продолжить", "Continue"), null, primary = true, enabled = pwText.length >= 4) {
+                        onConfirm(pwText)
+                    }
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("Отмена", "Cancel")) }
-        },
-    )
+        }
+    }
 }
 
 private fun fmt2(v: Double): String {

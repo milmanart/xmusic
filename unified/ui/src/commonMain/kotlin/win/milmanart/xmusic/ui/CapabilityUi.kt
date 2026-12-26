@@ -142,9 +142,17 @@ fun capabilityStatusText(state: FeatureState, langRu: Boolean): String {
     }
 }
 
-/** Short guest-mode line for places where sign-in is unavailable. */
-fun guestModeStatusText(state: FeatureState, langRu: Boolean): String =
-    (if (langRu) "Гостевой режим · " else "Guest mode · ") + capabilityStatusText(state, langRu)
+/** Short guest-mode line for places where sign-in is unavailable (avoids duplicating "Unavailable:"). */
+fun guestModeStatusText(state: FeatureState, langRu: Boolean): String {
+    val prefix = if (langRu) "Гостевой режим" else "Guest mode"
+    val detail = when (state) {
+        is FeatureState.Unavailable -> state.message.ifBlank { capabilityReasonText(state.reasonCode, langRu) }
+        is FeatureState.Degraded -> state.message.ifBlank { capabilityReasonText(state.reasonCode, langRu) }
+        is FeatureState.NeedsConsent -> state.summary.ifBlank { capabilityReasonText(state.reasonCode, langRu) }
+        else -> capabilityStatusText(state, langRu)
+    }
+    return "$prefix · $detail"
+}
 
 /**
  * The "About" line of Settings without the misleading "for Android" claim on desktop. [platformName] is

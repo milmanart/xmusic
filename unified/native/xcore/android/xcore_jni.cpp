@@ -11,18 +11,9 @@
 static inline xc_engine* E(jlong h) { return reinterpret_cast<xc_engine*>(h); }
 static inline xc_track* T(jlong h) { return reinterpret_cast<xc_track*>(h); }
 
-// A pinned Java array that is released on every way out, a thrown C++ exception included: leaving a critical
-// region open would stall the garbage collector of the whole app.
-struct Critical {
-    JNIEnv* env;
-    jarray array;
-    jint mode;
-    void* ptr;
-    Critical(JNIEnv* e, jarray a, jint m) : env(e), array(a), mode(m), ptr(e->GetPrimitiveArrayCritical(a, nullptr)) {}
-    ~Critical() { if (ptr) env->ReleasePrimitiveArrayCritical(array, ptr, mode); }
-    Critical(const Critical&) = delete;
-    Critical& operator=(const Critical&) = delete;
-};
+static inline bool has_longs(JNIEnv* env, jlongArray a, jsize need) {
+    return a != nullptr && env->GetArrayLength(a) >= need;
+}
 
 // A C++ exception must never cross the JNI boundary: it would abort the process. A call that throws returns the
 // value the Kotlin side already reads as "nothing happened" — 0 for handles and counts, JNI_FALSE, nullptr, or the
@@ -90,6 +81,7 @@ JNIEXPORT jlong JNICALL FN(engineTapRead)(JNIEnv* env, jobject, jlong e, jfloatA
     XC_GUARD(0, {
         if (!dst) return 0;
         const jsize n = env->GetArrayLength(dst);
+        if (n < 6) return 0;
         std::vector<float> buf(static_cast<size_t>(n));
         const int64_t got = xc_engine_tap_read(E(e), buf.data(), n / 6);
         if (got > 0) env->SetFloatArrayRegion(dst, 0, static_cast<jsize>(got * 6), buf.data());
@@ -97,9 +89,10 @@ JNIEXPORT jlong JNICALL FN(engineTapRead)(JNIEnv* env, jobject, jlong e, jfloatA
     })
 }
 
-// out: [state, buffering, cursor, framesPlayed, underruns, sampleRate, vocalMix, trackId, softPauses]
+// out: [state, buffering, cursor, framesPlayed, underruns, sampleRate, vocalMix, trackId, softPauses, outputLatencyMs]
 JNIEXPORT void JNICALL FN(engineStatus)(JNIEnv* env, jobject, jlong e, jlongArray out) {
     XC_GUARD((void)0, {
+        if (!has_longs(env, out, 10)) return;
         xc_engine_status s;
         if (xc_engine_status_get(E(e), &s) != XC_OK) return;
         jlong v[10] = {s.state, s.buffering, s.cursor, s.frames_played, s.underruns, s.sample_rate, s.vocal_mix, s.track_id,
@@ -111,6 +104,7 @@ JNIEXPORT void JNICALL FN(engineStatus)(JNIEnv* env, jobject, jlong e, jlongArra
 // out: [type, arg, trackId]
 JNIEXPORT jboolean JNICALL FN(enginePollEvent)(JNIEnv* env, jobject, jlong e, jlongArray out) {
     XC_GUARD(JNI_FALSE, {
+        if (!has_longs(env, out, 3)) return JNI_FALSE;
         xc_event ev;
         if (!xc_engine_poll_event(E(e), &ev)) return JNI_FALSE;
         jlong v[3] = {ev.type, ev.arg, ev.track_id};
@@ -144,6 +138,7 @@ JNIEXPORT jint JNICALL FN(trackFeed)(JNIEnv* env, jobject, jlong t, jlong offset
 // out: [from, to]
 JNIEXPORT jboolean JNICALL FN(trackNextFetch)(JNIEnv* env, jobject, jlong t, jint max_len, jlongArray out) {
     XC_GUARD(JNI_FALSE, {
+        if (!has_longs(env, out, 2)) return JNI_FALSE;
         int64_t from = 0, to = 0;
         if (!xc_track_next_fetch(T(t), max_len, &from, &to)) return JNI_FALSE;
         jlong v[2] = {from, to};
@@ -160,6 +155,7 @@ JNIEXPORT void JNICALL FN(trackSetFetchLimitMs)(JNIEnv*, jobject, jlong t, jlong
 //       bytesResident, pcmBytes, decodedUntil]
 JNIEXPORT void JNICALL FN(trackInfo)(JNIEnv* env, jobject, jlong t, jlongArray out) {
     XC_GUARD((void)0, {
+        if (!has_longs(env, out, 11)) return;
         xc_track_info i;
         if (xc_track_info_get(T(t), &i) != XC_OK) return;
         jlong v[11] = {i.header_ready, i.error, i.sample_rate, i.channels, i.pre_skip, i.clusters,
@@ -181,6 +177,7 @@ JNIEXPORT jint JNICALL FN(trackReadBytes)(JNIEnv* env, jobject, jlong t, jlong o
 // out: [offset, clusterSample, clusterEnd]
 JNIEXPORT jboolean JNICALL FN(trackClusterAt)(JNIEnv* env, jobject, jlong t, jlong sample, jlongArray out) {
     XC_GUARD(JNI_FALSE, {
+        if (!has_longs(env, out, 3)) return JNI_FALSE;
         int64_t off = 0, cs = 0, ce = 0;
         if (xc_track_cluster_at(T(t), sample, &off, &cs, &ce) != XC_OK) return JNI_FALSE;
         jlong v[3] = {off, cs, ce};
@@ -248,6 +245,7 @@ JNIEXPORT jboolean JNICALL FN(mdxForward)(JNIEnv* env, jobject, jshortArray pcm4
             || env->GetArrayLength(specOut) < kSpecFloats) return JNI_FALSE;
         std::vector<int16_t> in(static_cast<size_t>(n48) * 2);
         env->GetShortArrayRegion(pcm48, 0, n48 * 2, in.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
         std::vector<float> spec(kSpecFloats);
         if (xc_mdx_forward(in.data(), static_cast<size_t>(n48), spec.data()) != XC_OK) return JNI_FALSE;
         env->SetFloatArrayRegion(specOut, 0, kSpecFloats, spec.data());
@@ -262,6 +260,7 @@ JNIEXPORT jboolean JNICALL FN(mdxInverse)(JNIEnv* env, jobject, jfloatArray spec
             || n48Out > env->GetArrayLength(pcm48Out) / 2) return JNI_FALSE;
         std::vector<float> spec(kSpecFloats);
         env->GetFloatArrayRegion(specIn, 0, kSpecFloats, spec.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
         std::vector<int16_t> out(static_cast<size_t>(n48Out) * 2);
         if (xc_mdx_inverse(spec.data(), compensate, out.data(), static_cast<size_t>(n48Out)) != XC_OK) return JNI_FALSE;
         env->SetShortArrayRegion(pcm48Out, 0, n48Out * 2, out.data());

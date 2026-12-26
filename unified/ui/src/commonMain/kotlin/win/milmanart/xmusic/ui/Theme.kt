@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -95,6 +96,28 @@ fun t(size: Int = 14, weight: FontWeight = FontWeight.Normal, color: Color = Loc
     TextStyle(fontFamily = LocalFont.current, fontSize = size.sp, fontWeight = weight, color = color,
         lineHeight = (size * 1.45f).sp, letterSpacing = (size * spacing).sp)
 
+/** Material3 typography wired to Onest so DropdownMenu, Dialog and other M3 surfaces match xMusic. */
+fun xTypography(font: FontFamily): Typography {
+    val base = Typography()
+    return base.copy(
+        displayLarge = base.displayLarge.copy(fontFamily = font),
+        displayMedium = base.displayMedium.copy(fontFamily = font),
+        displaySmall = base.displaySmall.copy(fontFamily = font),
+        headlineLarge = base.headlineLarge.copy(fontFamily = font),
+        headlineMedium = base.headlineMedium.copy(fontFamily = font),
+        headlineSmall = base.headlineSmall.copy(fontFamily = font),
+        titleLarge = base.titleLarge.copy(fontFamily = font),
+        titleMedium = base.titleMedium.copy(fontFamily = font),
+        titleSmall = base.titleSmall.copy(fontFamily = font),
+        bodyLarge = base.bodyLarge.copy(fontFamily = font),
+        bodyMedium = base.bodyMedium.copy(fontFamily = font),
+        bodySmall = base.bodySmall.copy(fontFamily = font),
+        labelLarge = base.labelLarge.copy(fontFamily = font),
+        labelMedium = base.labelMedium.copy(fontFamily = font),
+        labelSmall = base.labelSmall.copy(fontFamily = font),
+    )
+}
+
 /** theme: "system" | "light" | "dark" (Settings → Тема, as on the PC). */
 @Composable
 fun XTheme(theme: String, content: @Composable () -> Unit) {
@@ -104,11 +127,12 @@ fun XTheme(theme: String, content: @Composable () -> Unit) {
         else -> isSystemInDarkTheme()
     }
     val x = if (dark) DarkX else LightX
+    val font = onest()
     val scheme = if (dark) darkColorScheme(primary = x.primary, onPrimary = x.onPrimary, background = x.bg, surface = x.surface,
         onSurface = x.onSurface, error = x.err)
     else lightColorScheme(primary = x.primary, onPrimary = x.onPrimary, background = x.bg, surface = x.surface,
         onSurface = x.onSurface, error = x.err)
-    CompositionLocalProvider(LocalX provides x, LocalFont provides onest()) {
-        MaterialTheme(colorScheme = scheme, content = content)
+    CompositionLocalProvider(LocalX provides x, LocalFont provides font) {
+        MaterialTheme(colorScheme = scheme, typography = xTypography(font), content = content)
     }
 }

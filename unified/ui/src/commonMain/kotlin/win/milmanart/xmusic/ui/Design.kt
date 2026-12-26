@@ -1,22 +1,33 @@
 package win.milmanart.xmusic.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -24,45 +35,70 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
+import kotlinx.coroutines.launch
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.Tile
 import win.milmanart.xmusic.tr
+import kotlin.math.roundToInt
 
 // ---- material ----------------------------------------------------------------------------------------------------
 
@@ -99,27 +135,82 @@ fun Modifier.glassLive(shape: Shape, haze: HazeState, fill: Color = LocalX.curre
         .glass(shape, fill)
 }
 
-/** [pressable] with a long press: the same press feedback, plus [onLongPress] (null = none). */
+/** Right-click (secondary mouse button) context action without blocking primary clicks or touch gestures. */
+fun Modifier.onSecondaryClick(enabled: Boolean = true, onContextMenu: () -> Unit): Modifier {
+    if (!enabled) return this
+    return pointerInput(onContextMenu) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent()
+                if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                    event.changes.forEach { it.consume() }
+                    onContextMenu()
+                }
+            }
+        }
+    }
+}
+
+/** [pressable] with a long press and secondary-click (RMB): same press/hover/focus feedback, plus [onLongPress]. */
 @Composable
-fun Modifier.pressableLong(sx: Float, sy: Float = sx, onLongPress: (() -> Unit)? = null, onClick: () -> Unit): Modifier {
-    val source = remember { MutableInteractionSource() }
+fun Modifier.pressableLong(
+    sx: Float,
+    sy: Float = sx,
+    onLongPress: (() -> Unit)? = null,
+    focusShape: Shape = RoundedCornerShape(16.dp),
+    hoverHighlight: Boolean = true,
+    interactionSource: MutableInteractionSource? = null,
+    onClick: () -> Unit,
+): Modifier {
+    val x = LocalX.current
+    val source = interactionSource ?: remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
+    val hovered by source.collectIsHoveredAsState()
+    val focused by source.collectIsFocusedAsState()
     val px by animateFloatAsState(if (pressed) sx else 1f, lively())
     val py by animateFloatAsState(if (pressed) sy else 1f, lively())
+    val hoverTint = x.onSurface.copy(alpha = if (x.dark) 0.06f else 0.045f)
     return this
         .graphicsLayer { scaleX = px; scaleY = py }
+        .hoverable(source)
+        .pointerHoverIcon(PointerIcon.Hand)
+        .then(if (focused) Modifier.border(2.dp, x.primary, focusShape) else Modifier)
+        .then(if (hoverHighlight && hovered) Modifier.drawWithContent {
+            drawContent()
+            drawRect(hoverTint)
+        } else Modifier)
+        .onSecondaryClick(enabled = onLongPress != null) { onLongPress?.invoke() }
         .combinedClickable(interactionSource = source, indication = null, onLongClick = onLongPress, onClick = onClick)
 }
 
-/** Press feedback of the desktop (`:active { transform: scale(...) }` on --spring-lively). */
+/** Press, hover, hand cursor and keyboard focus-ring feedback (`:active` / `:hover` / `:focus-visible`). */
 @Composable
-fun Modifier.pressable(sx: Float, sy: Float = sx, enabled: Boolean = true, onClick: () -> Unit): Modifier {
-    val source = remember { MutableInteractionSource() }
+fun Modifier.pressable(
+    sx: Float,
+    sy: Float = sx,
+    enabled: Boolean = true,
+    focusShape: Shape = RoundedCornerShape(14.dp),
+    hoverHighlight: Boolean = true,
+    interactionSource: MutableInteractionSource? = null,
+    onClick: () -> Unit,
+): Modifier {
+    val x = LocalX.current
+    val source = interactionSource ?: remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
+    val hovered by source.collectIsHoveredAsState()
+    val focused by source.collectIsFocusedAsState()
     val px by animateFloatAsState(if (pressed) sx else 1f, lively())
     val py by animateFloatAsState(if (pressed) sy else 1f, lively())
+    val hoverTint = x.onSurface.copy(alpha = if (x.dark) 0.07f else 0.05f)
     return this
         .graphicsLayer { scaleX = px; scaleY = py }
+        .hoverable(source, enabled = enabled)
+        .then(if (enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
+        .then(if (enabled && focused) Modifier.border(2.dp, x.primary, focusShape) else Modifier)
+        .then(if (enabled && hoverHighlight && hovered) Modifier.drawWithContent {
+            drawContent()
+            drawRect(hoverTint)
+        } else Modifier)
         .clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
 }
 
@@ -128,25 +219,39 @@ fun Modifier.copyableText(
     onCopy: ((String) -> Unit)?,
     onTap: (() -> Unit)? = null,
 ): Modifier {
-    if (onCopy == null || text.isBlank()) return if (onTap == null) this else clickable(onClick = onTap)
-    return combinedClickable(
-        interactionSource = null,
-        indication = null,
-        onLongClickLabel = tr("Копировать", "Copy"),
-        onLongClick = { onCopy(text) },
-        onClick = onTap ?: {},
-    )
+    val canCopy = onCopy != null && text.isNotBlank()
+    val cursorMod = if (onTap != null) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier
+    if (!canCopy) return if (onTap == null) this else this.then(cursorMod).clickable(onClick = onTap)
+    return this
+        .then(cursorMod)
+        .onSecondaryClick(enabled = true) { onCopy?.invoke(text) }
+        .combinedClickable(
+            interactionSource = null,
+            indication = null,
+            onLongClickLabel = tr("Копировать", "Copy"),
+            onLongClick = { onCopy?.invoke(text) },
+            onClick = onTap ?: {},
+        )
 }
 
 // ---- controls ----------------------------------------------------------------------------------------------------
 
 /** `.icon-btn`: 40 dp circle, on-surface-variant icon. */
 @Composable
-fun IconBtn(icon: ImageVector, desc: String, size: Dp = 40.dp, iconSize: Dp = 24.dp, on: Boolean = false,
-            enabled: Boolean = true, onClick: () -> Unit) {
+fun IconBtn(
+    icon: ImageVector,
+    desc: String,
+    size: Dp = 40.dp,
+    iconSize: Dp = 24.dp,
+    on: Boolean = false,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val x = LocalX.current
     Box(
-        Modifier.size(size).clip(CircleShape).pressable(.88f, enabled = enabled, onClick = onClick),
+        modifier.size(size).clip(CircleShape)
+            .pressable(.88f, enabled = enabled, focusShape = CircleShape, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, desc, Modifier.size(iconSize),
@@ -159,9 +264,12 @@ fun IconBtn(icon: ImageVector, desc: String, size: Dp = 40.dp, iconSize: Dp = 24
 fun PlayBtn(playing: Boolean, size: Dp = 46.dp, onClick: () -> Unit) {
     val x = LocalX.current
     Box(
-        Modifier.size(size).pressable(1.08f, .88f, onClick = onClick)
+        Modifier.size(size)
             .shadow(6.dp, CircleShape, ambientColor = x.primary.copy(alpha = .5f), spotColor = x.primary.copy(alpha = .5f))
-            .clip(CircleShape).background(x.primary).testTag("play"),
+            .clip(CircleShape)
+            .background(x.primary)
+            .pressable(1.08f, .88f, focusShape = CircleShape, hoverHighlight = false, onClick = onClick)
+            .testTag("play"),
         contentAlignment = Alignment.Center,
     ) {
         Icon(if (playing) XIcons.Pause else XIcons.Play,
@@ -175,38 +283,204 @@ fun Btn(text: String, icon: ImageVector?, primary: Boolean, enabled: Boolean = t
     val x = LocalX.current
     val bg = if (primary) x.primary else x.tonalFill
     val fg = if (primary) x.onPrimary else x.onSecondaryContainer
+    val pill = RoundedCornerShape(999.dp)
     Row(
-        Modifier.height(40.dp).pressable(1.05f, .9f, enabled = enabled, onClick = onClick)
+        Modifier.height(40.dp)
             .graphicsLayer { alpha = if (enabled) 1f else .5f }
-            .clip(RoundedCornerShape(999.dp)).background(bg).padding(horizontal = 22.dp),
+            .clip(pill)
+            .background(bg)
+            .pressable(1.05f, .9f, enabled = enabled, focusShape = pill, hoverHighlight = !primary, onClick = onClick)
+            .padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = fg)
-        Text(text, style = t(14, FontWeight.SemiBold, fg))
+        Text(text, style = t(14, FontWeight.SemiBold, fg), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
-/** `.segment`: tonal track with a sliding pill under the selected option. */
+/** `.segment`: tonal track with a sliding spring pill under the selected option. */
 @Composable
 fun <T> Segment(options: List<Pair<T, String>>, value: T, onChange: (T) -> Unit) {
     val x = LocalX.current
-    Row(
-        Modifier.clip(RoundedCornerShape(999.dp)).background(x.surfaceContainerHigh).padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(0.dp),
+    val density = LocalDensity.current
+    val pillShape = RoundedCornerShape(999.dp)
+    val selectedIdx = options.indexOfFirst { it.first == value }.coerceAtLeast(0)
+    val bounds = remember(options.size) { mutableStateMapOf<Int, Pair<Float, Float>>() }
+    val pillX = remember { Animatable(0f) }
+    val pillW = remember { Animatable(0f) }
+    var initialized by remember { mutableStateOf(false) }
+
+    val target = bounds[selectedIdx]
+    LaunchedEffect(selectedIdx, target, options.size) {
+        val b = target ?: return@LaunchedEffect
+        if (!initialized || pillW.value <= 0f) {
+            pillX.snapTo(b.first)
+            pillW.snapTo(b.second)
+            initialized = true
+        } else {
+            launch { pillX.animateTo(b.first, lively()) }
+            launch { pillW.animateTo(b.second, lively()) }
+        }
+    }
+
+    Box(
+        Modifier.clip(pillShape).background(x.surfaceContainerHigh).padding(4.dp),
     ) {
-        for ((v, label) in options) {
-            val sel = v == value
-            val bg by androidx.compose.animation.animateColorAsState(if (sel) x.secondaryContainer else Color.Transparent, soft())
+        if (initialized && pillW.value > 0f) {
+            val widthDp = with(density) { pillW.value.toDp() }
             Box(
-                Modifier.height(34.dp).pressable(1.05f, .9f) { onChange(v) }
-                    .then(if (sel) Modifier.shadow(1.dp, RoundedCornerShape(999.dp)) else Modifier)
-                    .clip(RoundedCornerShape(999.dp)).background(bg).padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(label, style = t(13, FontWeight.SemiBold, if (sel) x.onSecondaryContainer else x.onSurfaceVariant), maxLines = 1)
+                Modifier
+                    .offset { IntOffset(pillX.value.roundToInt(), 0) }
+                    .width(widthDp)
+                    .height(34.dp)
+                    .shadow(1.dp, pillShape)
+                    .clip(pillShape)
+                    .background(x.secondaryContainer),
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
+            options.forEachIndexed { idx, (v, label) ->
+                val sel = v == value
+                Box(
+                    Modifier
+                        .height(34.dp)
+                        .onGloballyPositioned { coords ->
+                            val xPos = coords.positionInParent().x
+                            val w = coords.size.width.toFloat()
+                            val prev = bounds[idx]
+                            if (prev == null || prev.first != xPos || prev.second != w) {
+                                bounds[idx] = xPos to w
+                            }
+                        }
+                        .clip(pillShape)
+                        .then(if (sel && !initialized) Modifier.background(x.secondaryContainer) else Modifier)
+                        .pressable(1.03f, .92f, focusShape = pillShape, hoverHighlight = !sel) { onChange(v) }
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        style = t(13, FontWeight.SemiBold, if (sel) x.onSecondaryContainer else x.onSurfaceVariant),
+                        maxLines = 1,
+                    )
+                }
             }
         }
+    }
+}
+
+// ---- horizontal shelf wrapper ------------------------------------------------------------------------------------
+
+/**
+ * Horizontal [LazyRow] enhanced for desktop mice:
+ * - on MEDIUM/EXPANDED shows glass prev/next buttons (`‹` / `›`) when scrolling is possible,
+ * - supports Shift+Wheel and horizontal mouse wheel scrolling,
+ * - shows a subtle monochrome [PlatformHorizontalScrollbar] on desktop.
+ * On COMPACT (< 600 dp) renders a plain touch [LazyRow] without extra chrome.
+ */
+@Composable
+fun HorizontalShelfRow(
+    modifier: Modifier = Modifier,
+    state: LazyListState = rememberLazyListState(),
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(12.dp),
+    content: LazyListScope.() -> Unit,
+) {
+    val layout = LocalWindowLayout.current
+    if (layout == WindowLayout.COMPACT) {
+        LazyRow(
+            modifier = modifier,
+            state = state,
+            contentPadding = contentPadding,
+            horizontalArrangement = horizontalArrangement,
+            content = content,
+        )
+        return
+    }
+    val x = LocalX.current
+    val scope = rememberCoroutineScope()
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+    val scrollStepPx = (viewportWidthPx * 0.72f).coerceAtLeast(280f)
+
+    Box(
+        modifier
+            .fillMaxWidth()
+            .onSizeChanged { viewportWidthPx = it.width }
+            .pointerInput(state) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.type == PointerEventType.Scroll) {
+                            val change = event.changes.firstOrNull() ?: continue
+                            val delta = change.scrollDelta
+                            val horizontalPx = when {
+                                delta.x != 0f -> delta.x * 64f
+                                event.keyboardModifiers.isShiftPressed && delta.y != 0f -> delta.y * 64f
+                                else -> 0f
+                            }
+                            if (horizontalPx != 0f) {
+                                change.consume()
+                                scope.launch { state.scrollBy(horizontalPx) }
+                            }
+                        }
+                    }
+                }
+            },
+    ) {
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            state = state,
+            contentPadding = contentPadding,
+            horizontalArrangement = horizontalArrangement,
+            content = content,
+        )
+        AnimatedVisibility(
+            visible = state.canScrollBackward,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier.align(Alignment.CenterStart).padding(start = 6.dp),
+        ) {
+            ShelfNavButton(
+                icon = XIcons.ChevronLeft,
+                desc = tr("Прокрутить влево", "Scroll left"),
+                tag = "shelf-prev",
+            ) {
+                scope.launch { state.animateScrollBy(-scrollStepPx, soft()) }
+            }
+        }
+        AnimatedVisibility(
+            visible = state.canScrollForward,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp),
+        ) {
+            ShelfNavButton(
+                icon = XIcons.ChevronRight,
+                desc = tr("Прокрутить вправо", "Scroll right"),
+                tag = "shelf-next",
+            ) {
+                scope.launch { state.animateScrollBy(scrollStepPx, soft()) }
+            }
+        }
+        PlatformHorizontalScrollbar(
+            state = state,
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
+private fun ShelfNavButton(icon: ImageVector, desc: String, tag: String, onClick: () -> Unit) {
+    val x = LocalX.current
+    Box(
+        Modifier.size(36.dp)
+            .glass(CircleShape, x.glassFillStrong)
+            .pressable(.9f, focusShape = CircleShape, onClick = onClick)
+            .testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, desc, Modifier.size(22.dp), tint = x.onSurface)
     }
 }
 
@@ -214,8 +488,19 @@ fun <T> Segment(options: List<Pair<T, String>>, value: T, onChange: (T) -> Unit)
 
 /** `.page-title`: 26 / 700, tight tracking. */
 @Composable
-fun PageTitle(text: String) {
-    Text(text, style = t(26, FontWeight.Bold, spacing = -.02f), modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 12.dp))
+fun PageTitle(text: String, trailing: (@Composable () -> Unit)? = null) {
+    if (trailing == null) {
+        Text(text, style = t(26, FontWeight.Bold, spacing = -.02f), modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 12.dp))
+    } else {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(text, style = t(26, FontWeight.Bold, spacing = -.02f), modifier = Modifier.weight(1f))
+            trailing()
+        }
+    }
 }
 
 /** `.section-title`: 18 / 600. */
@@ -292,7 +577,7 @@ fun artistSpans(song: Song): List<ArtistSpan> {
 
 /**
  * The artist line as one line of names (the desktop's `.artist-link`s): a tap on a name opens that artist, a long press
- * copies the line, a tap beside the names goes to [onTap]. Plain text when there is nowhere to go.
+ * or right-click copies the line, hover underlines the pointed artist name, a tap beside the names goes to [onTap].
  */
 @Composable
 fun ArtistLine(
@@ -312,51 +597,127 @@ fun ArtistLine(
         return
     }
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var hoveredIdx by remember(song) { mutableIntStateOf(-1) }
     val openArtist by rememberUpdatedState(onOpenArtist)
     val copy by rememberUpdatedState(onCopy)
     val tap by rememberUpdatedState(onTap)
+    val annotated = remember(line, spans, hoveredIdx) {
+        buildAnnotatedString {
+            append(line)
+            if (hoveredIdx in spans.indices) {
+                val s = spans[hoveredIdx]
+                addStyle(SpanStyle(textDecoration = TextDecoration.Underline), s.start, s.end)
+            }
+        }
+    }
     Text(
-        line,
+        annotated,
         style = t(size, color = color),
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         onTextLayout = { layout = it },
-        modifier = modifier.pointerInput(song, spans) {
-            detectTapGestures(
-                onLongPress = { copy?.invoke(line) },
-                onTap = { position ->
-                    val offset = layout?.getOffsetForPosition(position) ?: -1
-                    val span = spans.firstOrNull { offset >= it.start && offset < it.end }
-                    if (span != null) openArtist(span.id, span.name) else tap?.invoke()
-                },
-            )
-        },
+        modifier = modifier
+            .pointerHoverIcon(if (hoveredIdx >= 0) PointerIcon.Hand else PointerIcon.Default)
+            .onSecondaryClick(enabled = onCopy != null && line.isNotBlank()) { copy?.invoke(line) }
+            .pointerInput(song, spans) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        when (event.type) {
+                            PointerEventType.Move, PointerEventType.Enter -> {
+                                val pos = event.changes.firstOrNull()?.position
+                                val offset = if (pos != null) layout?.getOffsetForPosition(pos) ?: -1 else -1
+                                hoveredIdx = spans.indexOfFirst { offset >= it.start && offset < it.end }
+                            }
+                            PointerEventType.Exit -> hoveredIdx = -1
+                            else -> Unit
+                        }
+                    }
+                }
+            }
+            .pointerInput(song, spans) {
+                detectTapGestures(
+                    onLongPress = { copy?.invoke(line) },
+                    onTap = { position ->
+                        val offset = layout?.getOffsetForPosition(position) ?: -1
+                        val span = spans.firstOrNull { offset >= it.start && offset < it.end }
+                        if (span != null) openArtist(span.id, span.name) else tap?.invoke()
+                    },
+                )
+            },
     )
 }
 
-/** `.trow`: number, 44 dp thumb, title + artists, duration. The current track gets the secondary container. */
+/**
+ * `.trow`: number, 44 dp thumb, title + artists, duration. The current track gets the secondary container.
+ * When [compact] is true (e.g. inside NowPlayingPane queue or compact home shelves), number and duration are hidden
+ * and spacing/thumb shrink so the title keeps >= 120–150 dp even in narrow side panes.
+ */
 @Composable
-fun TrackRow(n: Int, song: Song, current: Boolean, onOpenArtist: ((String, String) -> Unit)? = null,
-             onLongPress: (() -> Unit)? = null, onClick: () -> Unit) {
+fun TrackRow(
+    n: Int,
+    song: Song,
+    current: Boolean,
+    onOpenArtist: ((String, String) -> Unit)? = null,
+    onLongPress: (() -> Unit)? = null,
+    compact: Boolean = false,
+    trailing: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     val x = LocalX.current
     val fg = if (current) x.onSecondaryContainer else x.onSurface
     val sub = if (current) x.onSecondaryContainer.copy(alpha = .8f) else x.onSurfaceVariant
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(14.dp)
+    val bg = when {
+        current -> x.secondaryContainer
+        hovered -> x.surfaceContainer
+        else -> Color.Transparent
+    }
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(14.dp))
-            .background(if (current) x.secondaryContainer else Color.Transparent)
-            .combinedClickable(onLongClick = onLongPress, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth()
+            .heightIn(min = if (compact) 48.dp else 56.dp)
+            .clip(shape)
+            .background(bg)
+            .then(if (focused) Modifier.border(2.dp, x.primary, shape) else Modifier)
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .onSecondaryClick(enabled = onLongPress != null) { onLongPress?.invoke() }
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onLongClick = onLongPress,
+                onClick = onClick,
+            )
+            .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp),
     ) {
-        Text("$n", style = t(13, color = sub), textAlign = TextAlign.End, modifier = Modifier.width(28.dp))
-        Art(song.thumb, Modifier.size(44.dp), 10.dp)
+        if (!compact) {
+            Text("$n", style = t(13, color = sub), textAlign = TextAlign.End, modifier = Modifier.width(28.dp))
+        }
+        Art(song.thumb, Modifier.size(if (compact) 40.dp else 44.dp), if (compact) 8.dp else 10.dp)
         Column(Modifier.weight(1f)) {
-            Text(song.title, style = t(14, FontWeight.SemiBold, fg), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                song.title,
+                style = t(14, FontWeight.SemiBold, fg),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("track-title"),
+            )
             ArtistLine(song, sub, onOpenArtist, onTap = onClick)
         }
-        Text(if (song.durationMs > 0) fmtTime(song.durationMs) else "", style = t(13, color = sub), textAlign = TextAlign.End,
-            modifier = Modifier.width(50.dp))
+        if (!compact) {
+            Text(
+                if (song.durationMs > 0) fmtTime(song.durationMs) else "",
+                style = t(13, color = sub),
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(50.dp),
+            )
+        }
+        trailing?.invoke()
     }
 }
 
@@ -375,12 +736,54 @@ fun TrackList(songs: List<Song>, currentId: String?, onOpenArtist: ((String, Str
 @Composable
 fun TileCard(tile: Tile, width: Dp = 160.dp, onLongPress: (() -> Unit)? = null, onClick: () -> Unit) {
     val x = LocalX.current
-    Column(
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val liftY by animateDpAsState(if (hovered) (-3).dp else 0.dp, soft())
+    val overlayAlpha by animateFloatAsState(if (hovered) 1f else 0f, soft())
+    val overlayScale by animateFloatAsState(if (hovered) 1f else 0.85f, lively())
+    val cardShape = RoundedCornerShape(18.dp)
+    val sizeMod = if (width == Dp.Unspecified) {
+        Modifier.fillMaxWidth()
+    } else {
         Modifier.width(if (tile.wide && width == 160.dp) 220.dp else width)
-            .pressableLong(.985f, .97f, onLongPress, onClick).glass(RoundedCornerShape(18.dp)).padding(10.dp),
+    }
+    val playable = tile.kind in setOf(Tile.Kind.SONG, Tile.Kind.ALBUM, Tile.Kind.PLAYLIST)
+    val artRadius = if (tile.kind in setOf(Tile.Kind.ARTIST, Tile.Kind.PROFILE)) 999.dp else 12.dp
+    Column(
+        sizeMod
+            .graphicsLayer { translationY = liftY.toPx() }
+            .glass(cardShape)
+            .pressableLong(
+                .985f, .97f,
+                onLongPress = onLongPress,
+                focusShape = cardShape,
+                interactionSource = interaction,
+                onClick = onClick,
+            )
+            .padding(10.dp),
     ) {
-        Art(tile.thumb, Modifier.fillMaxWidth().aspectRatio(if (tile.wide) 16f / 9f else 1f),
-            if (tile.kind in setOf(Tile.Kind.ARTIST, Tile.Kind.PROFILE)) 999.dp else 12.dp)
+        Box(Modifier.fillMaxWidth().aspectRatio(if (tile.wide) 16f / 9f else 1f)) {
+            Art(tile.thumb, Modifier.fillMaxSize(), artRadius)
+            if (playable && overlayAlpha > 0.01f) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .size(38.dp)
+                        .graphicsLayer {
+                            alpha = overlayAlpha
+                            scaleX = overlayScale
+                            scaleY = overlayScale
+                        }
+                        .shadow(6.dp, CircleShape, ambientColor = Color.Black.copy(alpha = .4f), spotColor = Color.Black.copy(alpha = .4f))
+                        .clip(CircleShape)
+                        .background(x.primary),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(XIcons.Play, null, Modifier.size(19.dp), tint = x.onPrimary)
+                }
+            }
+        }
         Spacer(Modifier.height(10.dp))
         Text(tile.title, style = t(14, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(tile.subtitle, style = t(12, color = x.onSurfaceVariant), maxLines = 1, overflow = TextOverflow.Ellipsis)

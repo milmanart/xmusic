@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -25,6 +26,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -387,6 +389,7 @@ fun ConnectSettingsCard(
                         checked = focusHost.enabled,
                         onCheckedChange = { on -> onFocusHostToggle?.invoke(on) },
                         enabled = onFocusHostToggle != null,
+                        colors = monochromeSwitchColors(),
                     )
                 }
             }
@@ -415,6 +418,7 @@ fun ConnectSettingsCard(
                         checked = focusHost.enabled,
                         onCheckedChange = { on -> onFocusHostToggle?.invoke(on) },
                         enabled = true,
+                        colors = monochromeSwitchColors(),
                     )
                 }
                 if (hostState !is FeatureState.Ready) {
@@ -508,15 +512,16 @@ fun DevicesSheet(
     val scope = rememberCoroutineScope()
     val playerUi by player.ui.collectAsStateWithLifecycle()
     val remoteName = playerUi.remoteDevice ?: ui.remoteDeviceName.takeIf { ui.remoteActive }
+    val compact = LocalWindowLayout.current == WindowLayout.COMPACT
     val scrimInteraction = remember { MutableInteractionSource() }
     Box(
         Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f))
             .clickable(interactionSource = scrimInteraction, indication = null, onClick = onClose),
-        contentAlignment = Alignment.BottomCenter,
+        contentAlignment = if (compact) Alignment.BottomCenter else Alignment.Center,
     ) {
         val cardInteraction = remember { MutableInteractionSource() }
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
+            Modifier.widthIn(max = 460.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
                 .glass(RoundedCornerShape(24.dp), x.glassFillStrong)
                 .clickable(interactionSource = cardInteraction, indication = null) {}
                 .padding(18.dp),
@@ -632,15 +637,16 @@ fun YtSyncSheet(
         if (autoLaunch) runScan()
     }
 
+    val compact = LocalWindowLayout.current == WindowLayout.COMPACT
     val scrimInteraction = remember { MutableInteractionSource() }
     Box(
         Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f))
             .clickable(interactionSource = scrimInteraction, indication = null, onClick = onClose),
-        contentAlignment = Alignment.BottomCenter,
+        contentAlignment = if (compact) Alignment.BottomCenter else Alignment.Center,
     ) {
         val cardInteraction = remember { MutableInteractionSource() }
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
+            Modifier.widthIn(max = 460.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
                 .glass(RoundedCornerShape(24.dp), x.glassFillStrong)
                 .clickable(interactionSource = cardInteraction, indication = null) {}
                 .padding(18.dp),
@@ -692,15 +698,16 @@ fun YtSyncShowSheet(offer: YtSyncOfferUi, onRefresh: () -> Unit, onClose: () -> 
     // As on the PC: the sheet closes itself once the other device has saved the session.
     LaunchedEffect(offer.done) { if (offer.done) onClose() }
 
+    val compact = LocalWindowLayout.current == WindowLayout.COMPACT
     val scrimInteraction = remember { MutableInteractionSource() }
     Box(
         Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f))
             .clickable(interactionSource = scrimInteraction, indication = null, onClick = onClose),
-        contentAlignment = Alignment.BottomCenter,
+        contentAlignment = if (compact) Alignment.BottomCenter else Alignment.Center,
     ) {
         val cardInteraction = remember { MutableInteractionSource() }
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
+            Modifier.widthIn(max = 460.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
                 .glass(RoundedCornerShape(24.dp), x.glassFillStrong)
                 .clickable(interactionSource = cardInteraction, indication = null) {}
                 .padding(18.dp),
@@ -814,4 +821,22 @@ private fun HistoryDialog(
             }
         }
     }
+}
+
+
+@Composable
+private fun monochromeSwitchColors() = LocalX.current.let { x ->
+    SwitchDefaults.colors(
+        checkedThumbColor = x.onPrimary,
+        checkedTrackColor = x.primary,
+        checkedBorderColor = x.primary,
+        uncheckedThumbColor = x.outline,
+        uncheckedTrackColor = x.surfaceContainerHigh,
+        uncheckedBorderColor = x.outlineVariant,
+        disabledCheckedThumbColor = x.onPrimary.copy(alpha = 0.6f),
+        disabledCheckedTrackColor = x.outline,
+        disabledUncheckedThumbColor = x.outlineVariant,
+        disabledUncheckedTrackColor = x.surfaceContainer,
+        disabledUncheckedBorderColor = x.outlineVariant,
+    )
 }
