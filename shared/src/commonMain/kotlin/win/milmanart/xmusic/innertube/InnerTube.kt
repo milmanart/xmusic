@@ -91,9 +91,16 @@ class InnerTube(
         val sid = map["__Secure-3PAPISID"] ?: map["SAPISID"] ?: map["__Secure-1PAPISID"]
         cookie = if (sid != null) trimmed else null
         sapisid = sid
-        _signedIn.value = sid != null
+        val prevSignedIn = _signedIn.value
+        val newSignedIn = sid != null
+        _signedIn.value = newSignedIn
         clientFails.clear()
         clientDemotedUntil.clear()
+        if (prevSignedIn != newSignedIn) {
+            visitorData = null
+            prefs?.put(KEY_VISITOR, null)
+            prefs?.put(KEY_VISITOR_TS, null)
+        }
     }
 
     // A getter: the language can change while the app runs (Settings → Язык / Language).
@@ -104,10 +111,21 @@ class InnerTube(
 
     suspend fun search(query: String): SearchResults = withContext(Dispatchers.Default) {
         val songs = async { parseSongs(remix("search", query = query, params = PARAMS_SONGS)) }
+        val videos = async { runCatching { parseSongs(remix("search", query = query, params = PARAMS_VIDEOS)) }.getOrDefault(emptyList()) }
+        val artists = async { runCatching { parseTiles(remix("search", query = query, params = PARAMS_ARTISTS)) }.getOrDefault(emptyList()) }
         val albums = async { runCatching { parseTiles(remix("search", query = query, params = PARAMS_ALBUMS)) }.getOrDefault(emptyList()) }
         val playlists = async { runCatching { parseTiles(remix("search", query = query, params = PARAMS_PLAYLISTS)) }.getOrDefault(emptyList()) }
-        SearchResults(query, songs.await(), albums.await().filter { it.kind == Tile.Kind.ALBUM },
-            playlists.await().filter { it.kind == Tile.Kind.PLAYLIST })
+        val songList = songs.await()
+        val seenIds = songList.map { it.videoId }.toSet()
+        val videoList = videos.await().filter { it.videoId !in seenIds }.take(12)
+        SearchResults(
+            query = query,
+            songs = songList,
+            albums = albums.await().filter { it.kind == Tile.Kind.ALBUM },
+            playlists = playlists.await().filter { it.kind == Tile.Kind.PLAYLIST },
+            videos = videoList,
+            artists = artists.await().filter { it.kind == Tile.Kind.ARTIST },
+        )
     }
 
     /** The home feed and its original filter chips, for either the signed-in or guest session. */
@@ -224,7 +242,7 @@ class InnerTube(
     private fun shelfTitle(shelf: JsonElement): String =
         shelf["header"].findFirst("title").text() ?: shelf["title"].text() ?: ""
 
-    private fun parseBrowseShelf(shelf: JsonElement): Shelf? {
+    internal fun parseBrowseShelf(shelf: JsonElement): Shelf? {
         val entries = (shelf["contents"] ?: shelf["items"] ?: shelf["continuationItems"]).list
         val tiles = entries.mapNotNull { item ->
             item["musicTwoRowItemRenderer"]?.let(::parseTwoRow)
@@ -234,9 +252,19 @@ class InnerTube(
                     }
                 }
         }.distinctBy { it.kind to it.id }
-        val compact = entries.filter { it["continuationItemRenderer"] == null }
+        // "Recommended genres" and similar shelves are built from musicNavigationButtonRenderer buttons.
+        val topics = entries.mapNotNull { item ->
+            val button = item["musicNavigationButtonRenderer"] ?: return@mapNotNull null
+            val endpoint = button.findFirst("browseEndpoint")
+            if (endpoint["browseId"].str != "FEmusic_moods_and_genres_category") return@mapNotNull null
+            val params = endpoint["params"].str?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val title = button["buttonText"].text()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            DiscoveryTopic(title, params)
+        }.distinctBy { it.params }
+        val compact = tiles.isNotEmpty() && entries.filter { it["continuationItemRenderer"] == null }
             .all { it["musicResponsiveListItemRenderer"] != null }
-        return Shelf(shelfTitle(shelf), tiles, compact).takeIf { tiles.isNotEmpty() }
+        return Shelf(shelfTitle(shelf), tiles, compact, topics)
+            .takeIf { it.tiles.isNotEmpty() || it.topics.isNotEmpty() }
     }
 
     suspend fun collection(browseId: String): Collection = withContext(Dispatchers.Default) {
@@ -256,7 +284,7 @@ class InnerTube(
         val isAlbum = id.startsWith("MPRE")
         val songs = parseSongs(shelf ?: r).map { s ->
             // Album rows carry neither a cover nor the album name: take them from the header.
-            if (isAlbum) s.copy(thumb = s.thumb ?: thumb, album = s.album ?: title) else s
+            if (isAlbum) s.copy(thumb = s.thumb ?: thumb, album = s.album ?: title, albumId = s.albumId ?: id) else s
         }
         return@withContext Collection(id, isAlbum, title, subtitle, thumb, songs, continuationOf(shelf ?: r))
     }
@@ -283,7 +311,7 @@ class InnerTube(
     }
 
     private fun panelSongs(panel: JsonElement?): List<Song> =
-        panel.findAll("playlistPanelVideoRenderer").mapNotNull(::parsePanelItem).distinctBy { it.videoId }
+        parsePanelSongs(panel)
 
     private fun mixContinuation(panel: JsonElement?): String? =
         panel.findFirst("nextRadioContinuationData")["continuation"].str ?: continuationOf(panel)
@@ -296,7 +324,7 @@ class InnerTube(
             put("isAudioOnly", true)
             put("tunerSettingValue", "AUTOMIX_SETTING_NORMAL")
         }
-        return@withContext r.findAll("playlistPanelVideoRenderer").mapNotNull { parsePanelItem(it) }
+        return@withContext parsePanelSongs(r, excludeVideoId = videoId)
     }
 
     internal suspend fun trackMedia(videoId: String): TrackMedia = withContext(Dispatchers.Default) {
@@ -367,21 +395,44 @@ class InnerTube(
 
     internal suspend fun trackArtist(artistId: String): TrackArtist = withContext(Dispatchers.Default) {
         val response = remix("browse") { put("browseId", artistId) }
+        parseArtist(response, artistId)
+    }
+
+    internal fun parseArtist(response: JsonElement, artistId: String): TrackArtist {
         val header = response.findFirst("musicImmersiveHeaderRenderer")
             ?: response.findFirst("musicVisualHeaderRenderer")
             ?: response.findFirst("musicResponsiveHeaderRenderer")
-        val about = header["description"].text()
-            ?: response.findFirst("musicDescriptionShelfRenderer")["description"].text()
-        val songs = response.findAll("musicShelfRenderer").firstNotNullOfOrNull {
-            parseSongs(it).takeIf(List<Song>::isNotEmpty)
-        }.orEmpty().distinctBy(Song::videoId).take(16)
-        return@withContext TrackArtist(
-            portrait = bestThumb(header.findFirst("thumbnails")),
-            description = about?.trim()?.takeIf { it.isNotEmpty() }?.take(600),
-            name = header["title"].text(),
-            audience = header["monthlyListenerCount"].text()
+        val name = header["title"].text()?.trim()?.takeIf { it.isNotEmpty() }
+        val about = response.findFirst("musicDescriptionShelfRenderer")["description"].text()
+            ?.takeIf { it.isNotBlank() } ?: header["description"].text()
+        val (songShelf, rows) = response.findAll("musicShelfRenderer").firstNotNullOfOrNull { shelf ->
+            parseSongs(shelf).takeIf { it.isNotEmpty() }?.let { shelf to it }
+        } ?: (null to emptyList())
+        val allSongsId = songShelf["title"].findFirst("browseEndpoint")["browseId"].str
+            ?.takeIf { it.startsWith("VL") && it.length > 2 }
+        val songs = rows.map { song ->
+            if (name != null && song.artists.isEmpty()) {
+                song.copy(artists = listOf(name), artistIds = listOf(artistId))
+            } else song
+        }
+        val shelves = response.findAll("musicCarouselShelfRenderer").mapNotNull(::parseBrowseShelf)
+            .mapNotNull { shelf ->
+                val tiles = shelf.tiles.filter { it.kind != Tile.Kind.SONG }
+                shelf.copy(tiles = tiles).takeIf { tiles.isNotEmpty() }
+            }
+            .distinctBy { shelf -> shelf.tiles.map { it.kind to it.id } }
+        val artwork = header["thumbnail"].findFirst("thumbnails")
+            ?: header["foregroundThumbnail"].findFirst("thumbnails")
+            ?: header.findFirst("thumbnails")
+        return TrackArtist(
+            portrait = bestThumb(artwork),
+            description = about?.trim()?.takeIf { it.isNotEmpty() },
+            name = name,
+            audience = header["monthlyListenerCount"].text()?.takeIf { it.isNotBlank() }
                 ?: header["subscriptionButton"].findFirst("subscriberCountText").text(),
             songs = songs,
+            shelves = shelves,
+            allSongsId = allSongsId,
         )
     }
 
@@ -675,6 +726,9 @@ class InnerTube(
         } ?: throw InnerTubeException("${c.name}: no matching Opus format", unplayable = true)
 
         val resolvedUrl = resolveFormatUrl(c.name, best, bundle)
+        if (!isTrustedStreamUrl(resolvedUrl)) {
+            throw InnerTubeException("${c.name}: untrusted stream host")
+        }
         val now = Platform.nowMs()
         val expires = sd["expiresInSeconds"].long ?: 21600
         return StreamInfo(
@@ -763,11 +817,33 @@ class InnerTube(
     // ---- transport ----
 
     private suspend fun ensureVisitor(): String? {
-        visitorData?.let { return it }
+        val cur = visitorData
+        val ts = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
+        if (cur != null && (ts <= 0L || Platform.nowMs() - ts <= VISITOR_TTL_MS)) {
+            if (ts <= 0L) prefs?.put(KEY_VISITOR_TS, Platform.nowMs().toString())
+            return cur
+        }
         visitorMutex.withLock {
+        visitorMutex.withLock {
+            val now = Platform.nowMs()
+            val storedTs = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
+            if (visitorData != null && storedTs > 0L && now - storedTs > VISITOR_TTL_MS) {
+                visitorData = null
+                prefs?.put(KEY_VISITOR, null)
+                prefs?.put(KEY_VISITOR_TS, null)
+            }
             if (visitorData == null) runCatching { remix("music/get_search_suggestions") { put("input", "a") } }
         }
+        }
         return visitorData
+    }
+
+    private fun isTrustedStreamUrl(rawUrl: String): Boolean {
+        val u = runCatching { Url(rawUrl) }.getOrNull() ?: return false
+        if (!u.protocol.name.equals("https", ignoreCase = true)) return false
+        val h = u.host.lowercase()
+        return h == "googlevideo.com" || h.endsWith(".googlevideo.com") ||
+            h == "youtube.com" || h.endsWith(".youtube.com")
     }
 
     private suspend fun remix(endpoint: String, query: String? = null, params: String? = null): JsonElement =
@@ -829,6 +905,7 @@ class InnerTube(
         if (visitorData == null) r["responseContext"]["visitorData"].str?.let {
             visitorData = it
             prefs?.put(KEY_VISITOR, it)
+            prefs?.put(KEY_VISITOR_TS, Platform.nowMs().toString())
         }
         return r
     }
@@ -848,6 +925,7 @@ class InnerTube(
         val artists = mutableListOf<String>()
         val artistIds = mutableListOf<String>()
         var album: String? = null
+        var albumId: String? = null
         var durationMs = 0L
         for (col in cols.drop(1)) {
             for (run in col["runs"].list) {
@@ -856,7 +934,10 @@ class InnerTube(
                 val id = be["browseId"].str
                 val page = be.findFirst("pageType").str
                 when {
-                    page == "MUSIC_PAGE_TYPE_ALBUM" || id?.startsWith("MPRE") == true -> album = album ?: t
+                    page == "MUSIC_PAGE_TYPE_ALBUM" || id?.startsWith("MPRE") == true -> {
+                        album = album ?: t
+                        albumId = albumId ?: id
+                    }
                     id?.startsWith("UC") == true || page == "MUSIC_PAGE_TYPE_ARTIST" || page == "MUSIC_PAGE_TYPE_USER_CHANNEL" -> {
                         artists += t
                         artistIds += id ?: ""
@@ -872,29 +953,7 @@ class InnerTube(
             // Plain-text byline ("Artist • Album • 3:45") without links.
             cols.getOrNull(1).text()?.split(" • ")?.firstOrNull()?.takeIf { s -> s.isNotBlank() }?.let { a -> artists += a }
         }
-        return Song(videoId, title, artists, artistIds, durationMs, bestThumb(it["thumbnail"].findFirst("thumbnails")), album)
-    }
-
-    private fun parsePanelItem(it: JsonElement): Song? {
-        val videoId = it["videoId"].str ?: return null
-        val title = it["title"].text() ?: return null
-        val artists = mutableListOf<String>()
-        val artistIds = mutableListOf<String>()
-        var album: String? = null
-        for (run in it["longBylineText"]["runs"].list) {
-            val t = run["text"].str ?: continue
-            val be = run["navigationEndpoint"]["browseEndpoint"]
-            when (be.findFirst("pageType").str) {
-                "MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL" -> {
-                    artists += t
-                    artistIds += be["browseId"].str ?: ""
-                }
-                "MUSIC_PAGE_TYPE_ALBUM" -> album = t
-            }
-        }
-        if (artists.isEmpty()) it["shortBylineText"].text()?.let { a -> artists += a }
-        val dur = it["lengthText"].text()?.trim()?.takeIf { d -> DURATION.matches(d) }?.let { d -> parseDuration(d) } ?: 0
-        return Song(videoId, title, artists, artistIds, dur, bestThumb(it["thumbnail"].findFirst("thumbnails")), album)
+        return Song(videoId, title, artists, artistIds, durationMs, bestThumb(it["thumbnail"].findFirst("thumbnails")), album, albumId)
     }
 
     private fun kindOf(browseId: String?, pageType: String?): Tile.Kind? = when {
@@ -961,10 +1020,13 @@ class InnerTube(
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
         private const val PARAMS_SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+        private const val PARAMS_VIDEOS = "EgWKAQIQAWoMEA4QChADEAQQCRAF"
         private const val PARAMS_PLAYLISTS = "Eg-KAQwIABAAGAAgACgBMABqChAEEAMQCRAFEAo="
         private const val PARAMS_ARTISTS = "EgWKAQIgAWoMEA4QChADEAQQCRAF"
         private const val PARAMS_ALBUMS = "EgWKAQIYAWoMEA4QChADEAQQCRAF"
         private const val KEY_VISITOR = "yt.visitorData"
+        private const val KEY_VISITOR_TS = "yt.visitorData.ts"
+        private const val VISITOR_TTL_MS = 6L * 60L * 60L * 1000L
         private const val SIGNED_OUT_SOCS = "SOCS=CAESHAgBEhJnd3NfMjAyNDAxMDEtMF9SQzIaAmVuIAEaBgiA_LyaBg"
         private const val PLAYER_TTL_MS = 6L * 3600L * 1000L
         private const val DEMOTE_THRESHOLD = 3
@@ -976,6 +1038,51 @@ class InnerTube(
         private val ECONOMY_ITAGS = listOf(250, 249, 251)
         private val SUPPORTED_HL = setOf("ru", "en", "uk", "pl", "de", "fr", "es", "it", "pt", "tr", "ja", "ko", "zh")
         private val DURATION = Regex("""^\d{1,2}(:\d{2}){1,2}$""")
+
+        internal fun parsePanelSongs(root: JsonElement?, excludeVideoId: String? = null): List<Song> {
+            val contents = root["contents"].list.ifEmpty {
+                root.findFirst("playlistPanelRenderer")["contents"].list
+            }
+            val parsed = contents.mapNotNull { entry ->
+                val wrapper = entry["playlistPanelVideoWrapperRenderer"]
+                val renderer = wrapper["primaryRenderer"]["playlistPanelVideoRenderer"]
+                    ?: entry["playlistPanelVideoRenderer"]
+                    ?: return@mapNotNull null
+                if (renderer["unplayableText"] != null) return@mapNotNull null
+                val counterpartId = wrapper["counterpart"].findFirst("playlistPanelVideoRenderer")["videoId"].str
+                parsePanelItem(renderer, counterpartId)
+            }
+            return parsed.dedupeSongs(excludeIds = setOfNotNull(excludeVideoId))
+        }
+
+        private fun parsePanelItem(it: JsonElement, counterpartId: String? = null): Song? {
+            val videoId = it["videoId"].str ?: return null
+            val title = it["title"].text() ?: return null
+            val artists = mutableListOf<String>()
+            val artistIds = mutableListOf<String>()
+            var album: String? = null
+            var albumId: String? = null
+            for (run in it["longBylineText"]["runs"].list) {
+                val t = run["text"].str ?: continue
+                val be = run["navigationEndpoint"]["browseEndpoint"]
+                when (be.findFirst("pageType").str) {
+                    "MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL" -> {
+                        artists += t
+                        artistIds += be["browseId"].str ?: ""
+                    }
+                    "MUSIC_PAGE_TYPE_ALBUM" -> {
+                        album = t
+                        albumId = be["browseId"].str
+                    }
+                }
+            }
+            if (artists.isEmpty()) it["shortBylineText"].text()?.let { a -> artists += a }
+            val dur = it["lengthText"].text()?.trim()?.takeIf { d -> DURATION.matches(d) }?.let { d -> parseDuration(d) } ?: 0
+            return Song(
+                videoId, title, artists, artistIds, dur,
+                bestThumb(it["thumbnail"].findFirst("thumbnails")), album, albumId, counterpartId,
+            )
+        }
 
         internal fun parseCipherParams(cipher: String): Map<String, String> {
             val out = LinkedHashMap<String, String>()

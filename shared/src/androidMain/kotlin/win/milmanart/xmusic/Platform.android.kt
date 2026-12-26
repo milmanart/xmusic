@@ -42,3 +42,5 @@ actual object Platform {
 actual fun xlog(msg: String) {
     android.util.Log.i("xmusic", msg)
 }
+
+actual fun <T> platformLocked(lock: Any, block: () -> T): T = synchronized(lock, block)

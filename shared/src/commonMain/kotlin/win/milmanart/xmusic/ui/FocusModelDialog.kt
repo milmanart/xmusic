@@ -103,3 +103,39 @@ fun FocusModelDialog(offer: FocusModelOffer, onAnswer: (Boolean) -> Unit) {
         }
     }
 }
+
+/**
+ * The one-time question at install: connect the noise-cancelling module (Focus) or not. «Да» starts the background
+ * probe that downloads the model for this processor, measures it and pins the one that holds real time.
+ */
+@Composable
+fun FocusModuleDialog(onAnswer: (Boolean) -> Unit) {
+    val x = LocalX.current
+    Dialog(onDismissRequest = { onAnswer(false) }, properties = DialogProperties(dismissOnClickOutside = false)) {
+        Column(
+            Modifier.fillMaxWidth().glass(RoundedCornerShape(22.dp), x.glassFillStrong).padding(16.dp),
+        ) {
+            Text(tr("Подключить шумоподавление?", "Enable noise cancelling?"), style = t(18, FontWeight.SemiBold))
+            Spacer(Modifier.height(10.dp))
+            Text(
+                tr(
+                    "Модуль убирает вокал из музыки прямо на телефоне. После ответа приложение в фоне скачает модель " +
+                        "под ваш процессор, измерит скорость и закрепит ту, которая тянет в реальном времени.",
+                    "The module removes vocals from music right on the phone. After your answer the app downloads the " +
+                        "model for your processor in the background, measures its speed and pins the one that keeps " +
+                        "up with real time.",
+                ),
+                style = t(14),
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Btn(tr("Нет", "No"), null, primary = false) { onAnswer(false) }
+                Btn(tr("Да", "Yes"), null, primary = true) { onAnswer(true) }
+            }
+        }
+    }
+}

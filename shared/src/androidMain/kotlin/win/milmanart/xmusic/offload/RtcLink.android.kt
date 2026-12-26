@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,16 +41,22 @@ import java.nio.ByteBuffer
  * Focus never leaves the home network: neither side configures an ICE server, only `typ host` candidates are used,
  * and the client filters host candidates out of the answer SDP before applying it.
  */
+private const val ICE_CAP = 64
+private const val XA_CAP = 256
+private const val XC_CAP = 64
+private const val MAX_XA_WIRE = XaFrame.HEADER_SIZE + XaFrame.MAX_PAYLOAD
+private const val MAX_XC_WIRE = 8 * 1024
+
 private class AndroidRtcLink : RtcLink {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("rtc"))
     private val _state = MutableStateFlow(LinkState.NEW)
     override val state: StateFlow<LinkState> = _state.asStateFlow()
 
-    private val ice = Channel<IceCand?>(Channel.UNLIMITED)
+    private val ice = Channel<IceCand?>(ICE_CAP, BufferOverflow.DROP_OLDEST)
     override val localIce: Flow<IceCand?> = ice.receiveAsFlow()
-    private val xaBytes = Channel<ByteArray>(Channel.UNLIMITED)
+    private val xaBytes = Channel<ByteArray>(XA_CAP)
     override val xaIn: Flow<ByteArray> = xaBytes.receiveAsFlow()
-    private val xcText = Channel<String>(Channel.UNLIMITED)
+    private val xcText = Channel<String>(XC_CAP)
     override val xcIn: Flow<String> = xcText.receiveAsFlow()
 
     private val pc: PeerConnection = PeerConnection(
@@ -100,12 +107,12 @@ private class AndroidRtcLink : RtcLink {
     }
 
     override suspend fun answer(sdp: String) {
-        pc.setRemoteDescription(SessionDescription(SessionDescriptionType.Answer, IceFilter.lanOnlySdp(sdp)))
+        pc.setRemoteDescription(SessionDescription(SessionDescriptionType.Answer, IceFilter.lanOnlySdp(sdp, localLanAddresses())))
     }
 
     override fun addRemoteIce(candidate: String, sdpMid: String?, sdpMLineIndex: Int) {
         if (candidate.isBlank() || closed) return
-        if (!IceFilter.isHostCandidate(candidate)) return
+        if (!IceFilter.isHostCandidate(candidate, localLanAddresses())) return
         scope.launch {
             runCatching { pc.addIceCandidate(IceCandidate(sdpMid ?: "0", sdpMLineIndex.coerceAtLeast(0), candidate)) }
         }
@@ -134,8 +141,20 @@ private class AndroidRtcLink : RtcLink {
         }
         scope.launch {
             dc.onMessage.collect { bytes ->
-                if (binary) xaBytes.trySend(bytes)
-                else xcText.trySend(bytes.toString(Charsets.UTF_8))
+                if (binary && bytes.size > MAX_XA_WIRE) {
+                    failOverload()
+                    return@collect
+                }
+                if (!binary && bytes.size > MAX_XC_WIRE) {
+                    failOverload()
+                    return@collect
+                }
+                val ok = if (binary) {
+                    xaBytes.trySend(bytes).isSuccess
+                } else {
+                    xcText.trySend(bytes.toString(Charsets.UTF_8)).isSuccess
+                }
+                if (!ok && !closed) failOverload()
             }
         }
         scope.launch {
@@ -146,10 +165,15 @@ private class AndroidRtcLink : RtcLink {
         }
     }
 
-    override fun close() {
+    override fun close() = closeWithState(LinkState.CLOSED)
+
+    private fun failOverload() = closeWithState(LinkState.FAILED)
+
+    @Synchronized
+    private fun closeWithState(finalState: LinkState) {
         if (closed) return
         closed = true
-        _state.value = LinkState.CLOSED
+        _state.value = finalState
         runCatching { xa?.close() }
         runCatching { xc?.close() }
         runCatching { pc.close() }
@@ -173,11 +197,11 @@ private class AndroidRtcAnswerer : RtcAnswerer {
     private val _state = MutableStateFlow(LinkState.NEW)
     override val state: StateFlow<LinkState> = _state.asStateFlow()
 
-    private val ice = Channel<IceCand?>(Channel.UNLIMITED)
+    private val ice = Channel<IceCand?>(ICE_CAP, BufferOverflow.DROP_OLDEST)
     override val localIce: Flow<IceCand?> = ice.receiveAsFlow()
-    private val xaBytes = Channel<ByteArray>(Channel.UNLIMITED)
+    private val xaBytes = Channel<ByteArray>(XA_CAP)
     override val xaIn: Flow<ByteArray> = xaBytes.receiveAsFlow()
-    private val xcText = Channel<String>(Channel.UNLIMITED)
+    private val xcText = Channel<String>(XC_CAP)
     override val xcIn: Flow<String> = xcText.receiveAsFlow()
 
     @Volatile private var xa: org.webrtc.DataChannel? = null
@@ -217,6 +241,11 @@ private class AndroidRtcAnswerer : RtcAnswerer {
                     return
                 }
             }
+            if ((binary && xa != null) || (!binary && xc != null)) {
+                runCatching { dc.close() }
+                runCatching { dc.dispose() }
+                return
+            }
             if (binary) xa = dc else xc = dc
             // Registered synchronously, before libwebrtc delivers anything: queued messages come to us.
             dc.registerObserver(ChannelObserver(dc, binary))
@@ -249,8 +278,25 @@ private class AndroidRtcAnswerer : RtcAnswerer {
 
         override fun onMessage(buffer: org.webrtc.DataChannel.Buffer) {
             val data = buffer.data
-            val bytes = ByteArray(data.remaining()).also { data.get(it) }
-            if (binary) xaBytes.trySend(bytes) else xcText.trySend(bytes.toString(Charsets.UTF_8))
+            val rem = data.remaining()
+            if (binary) {
+                if (!buffer.binary || rem <= 0 || rem > MAX_XA_WIRE) {
+                    failOverload()
+                    return
+                }
+            } else {
+                if (buffer.binary || rem <= 0 || rem > MAX_XC_WIRE) {
+                    failOverload()
+                    return
+                }
+            }
+            val bytes = ByteArray(rem).also { data.get(it) }
+            val ok = if (binary) {
+                xaBytes.trySend(bytes).isSuccess
+            } else {
+                xcText.trySend(bytes.toString(Charsets.UTF_8)).isSuccess
+            }
+            if (!ok && !closed) failOverload()
         }
     }
 
@@ -267,7 +313,7 @@ private class AndroidRtcAnswerer : RtcAnswerer {
     }
 
     override suspend fun accept(offerSdp: String): String {
-        val offer = org.webrtc.SessionDescription(org.webrtc.SessionDescription.Type.OFFER, IceFilter.lanOnlySdp(offerSdp))
+        val offer = org.webrtc.SessionDescription(org.webrtc.SessionDescription.Type.OFFER, IceFilter.lanOnlySdp(offerSdp, localLanAddresses()))
         sdpCall { pc.setRemoteDescription(it, offer) }
         if (_state.value == LinkState.NEW) _state.value = LinkState.CONNECTING
         val answer = sdpCreate { pc.createAnswer(it, org.webrtc.MediaConstraints()) }
@@ -277,7 +323,7 @@ private class AndroidRtcAnswerer : RtcAnswerer {
 
     override fun addRemoteIce(candidate: String, sdpMid: String?, sdpMLineIndex: Int) {
         if (candidate.isBlank() || closed) return
-        if (!IceFilter.isHostCandidate(candidate)) return
+        if (!IceFilter.isHostCandidate(candidate, localLanAddresses())) return
         runCatching { pc.addIceCandidate(org.webrtc.IceCandidate(sdpMid ?: "0", sdpMLineIndex.coerceAtLeast(0), candidate)) }
     }
 
@@ -295,10 +341,15 @@ private class AndroidRtcAnswerer : RtcAnswerer {
 
     override val xaBuffered: Long get() = runCatching { xa?.bufferedAmount() ?: 0L }.getOrDefault(0L)
 
-    override fun close() {
+    override fun close() = closeWithState(LinkState.CLOSED)
+
+    private fun failOverload() = closeWithState(LinkState.FAILED)
+
+    @Synchronized
+    private fun closeWithState(finalState: LinkState) {
         if (closed) return
         closed = true
-        _state.value = LinkState.CLOSED
+        _state.value = finalState
         for (dc in listOfNotNull(xa, xc)) {
             runCatching { dc.unregisterObserver() }
             runCatching { dc.close() }
@@ -345,6 +396,24 @@ private class AndroidRtcAnswerer : RtcAnswerer {
             com.shepeliev.webrtckmp.WebRtc.createPeerConnectionFactoryBuilder().createPeerConnectionFactory()
         }
     }
+}
+
+private fun localLanAddresses(): List<String>? {
+    val out = ArrayList<String>()
+    runCatching {
+        val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+        while (ifaces.hasMoreElements()) {
+            val iface = ifaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            val addrs = iface.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) continue
+                addr.hostAddress?.substringBefore('%')?.let(out::add)
+            }
+        }
+    }
+    return out.ifEmpty { null }
 }
 
 actual fun createRtcLink(): RtcLink = AndroidRtcLink()

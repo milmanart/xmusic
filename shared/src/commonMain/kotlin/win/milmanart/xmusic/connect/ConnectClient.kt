@@ -97,18 +97,33 @@ class ConnectClient(
     private val _queue = MutableStateFlow(RemoteQueue())
     val queue: StateFlow<RemoteQueue> = _queue.asStateFlow()
 
+    /** Optional envelope preserved by execCmd so the player can distinguish PC-originated commands from local choices. */
+    data class CmdEnvelope(val id: String?, val from: String?, val action: String, val args: JsonObject)
+
     /** Set by the player: we are the active device and got a remote control command. */
     var onCmd: (suspend (action: String, args: JsonObject) -> Boolean)? = null
+    /** Optional envelope-aware handler; when set, called instead of [onCmd]. */
+    var onCmdEnvelope: (suspend (CmdEnvelope) -> Boolean)? = null
     /** Set by the player: another device takes over; return the final patch (exact position, not playing). */
     var onYield: (suspend () -> JsonObject)? = null
-    /** Set by the player: we take over playback. */
-    var onTake: (suspend (RemoteState, RemoteQueue, play: Boolean) -> Unit)? = null
+    /** Set by the player: we take over playback; return true if playback/queue applied. */
+    var onTake: (suspend (RemoteState, RemoteQueue, play: Boolean) -> Boolean)? = null
+    /** Platform signature verifier for signed broker config (`"xmusic-config-v1\n" + body`). */
+    var verifyConfigSignature: ((body: ByteArray, sigHex: String) -> Boolean)? = null
+    /** Called when verified signed config parameters arrive from the broker. */
+    var onConfigApplied: ((Map<String, String>) -> Unit)? = null
     /** WebRTC signalling (phase M4); ignored while null. */
     var onRtc: ((JsonObject) -> Unit)? = null
     /** The answering (host) side of WebRTC signalling: `rtc.offer`, `rtc.ice`, `rtc.close`; ignored while null. */
     var onRtcHost: ((JsonObject) -> Unit)? = null
     /** The account's Focus host role moved to another device (`host.release`). */
     var onHostRelease: ((HostInfo?) -> Unit)? = null
+    /** Incoming `yt.sync.req`: another device wants the YouTube session this phone offers by QR; ignored while null. */
+    var onYtSyncRequest: ((from: String, reqId: Int, sid: String, challenge: String) -> Unit)? = null
+    /** Incoming `yt.sync.ack`: that device saved the session (or could not); ignored while null. */
+    var onYtSyncAck: ((from: String, sid: String, ok: Boolean, error: String) -> Unit)? = null
+    /** Account CRDT mood preference state pushed by the broker (`prefs.state`). */
+    var onPrefsState: ((JsonObject) -> Unit)? = null
     /** Caps of this device, owned by the app; defaults to a plain client. */
     @Volatile
     var capsProvider: () -> JsonObject = { DEFAULT_DEVICE_CAPS }
@@ -125,9 +140,14 @@ class ConnectClient(
     private val playbackMetadata = MutableStateFlow(false)
     val supportsPlaybackMetadata: Boolean get() = playbackMetadata.value
     private val pendingAuth = MutableStateFlow<PendingAuth?>(null)
-    private val pendingRpc = mutableMapOf<Int, CompletableDeferred<JsonObject>>()
+    private var authSeq = 0L
+    private val pendingRpc = mutableMapOf<Int, PendingRpc>()
+    private val usedSyncSids = ArrayDeque<String>()
+    private val activeSyncSids = mutableSetOf<String>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var nextId = 1
+    @Volatile
+    private var sessionGen = 0L
     private var loopJob: Job? = null
     @Volatile
     private var lastRxMs = 0L
@@ -146,6 +166,8 @@ class ConnectClient(
     private var error: String? = null
     private var pairCode: String? = null
     private var pairExpiresTs: Long? = null
+    private var pendingPairConfirm: PairConfirmRequest? = null
+    private var configVer: Int = prefs.get(KEY_CONFIG_VER)?.toIntOrNull() ?: 0
 
     /** A `host_takeover` asked for while offline rides on the next `hello` (spec B3). */
     private val takeoverPending = TakeoverPending()
@@ -153,7 +175,15 @@ class ConnectClient(
     private var lastCapsUpdateAt = 0L
     private var capsUpdateJob: Job? = null
 
-    private class PendingAuth(val msg: JsonObject, val result: CompletableDeferred<Result<Unit>>)
+    private class PendingAuth(val id: Long, val msg: JsonObject, val result: CompletableDeferred<Result<Unit>>)
+
+    private class PendingRpc(
+        val sessionGen: Long,
+        val expectedTypes: Set<String>?,
+        val expectedFrom: String?,
+        val expectedSid: String?,
+        val deferred: CompletableDeferred<JsonObject>,
+    )
 
     private class WsClosed(val code: Int, val reason: String) : Exception("closed ($code)")
 
@@ -228,22 +258,60 @@ class ConnectClient(
         return authenticate(buildJsonObject { put("t", "auth.pair"); put("code", clean) })
     }
 
-    /** Links with a Google ID token (`auth.google`); the broker creates the account on the first sign-in.
-     * The account follows the Google identity: a different `sub` revokes the old device first. */
-    suspend fun signInGoogle(idToken: String): Result<Unit> {
-        val tok = idToken.trim()
-        if (tok.isEmpty()) return Result.failure(ConnectException("bad_google_token", "Empty token"))
-        val sub = googleSubFromIdToken(tok)
-        val stored = withLock { googleSub }
-        val linked = withLock { deviceToken != null }
-        if (linked && stored != null && sub != null && stored != sub) {
-            log("google identity changed: revoking old device before relink")
-            runCatching { signOut() }
+    /** Obtains a one-time server challenge for Google sign-in or `account.delete`. */
+    suspend fun requestAuthChallenge(op: String = "sign_in"): Result<String> = runCatching {
+        if (op == "delete" || (_ui.value.ready && session.value != null)) {
+            val res = rpc(buildJsonObject { put("t", "auth.challenge"); put("op", op) }, AUTH_TIMEOUT_MS)
+            return@runCatching res.str("challenge")
+                ?: throw ConnectException("bad_challenge", "No challenge returned")
         }
-        return authenticate(buildJsonObject { put("t", "auth.google"); put("id_token", tok) }).also { r ->
+        val url = urlProvider().trim()
+        if (url.isEmpty()) throw ConnectException("offline", "No broker URL")
+        val s = http.webSocketSession {
+            url(url)
+            header(HttpHeaders.UserAgent, userAgent)
+        }
+        try {
+            s.send(Frame.Text(buildJsonObject { put("t", "auth.challenge"); put("id", 1); put("op", op) }.toString()))
+            val msg = withTimeout(AUTH_TIMEOUT_MS) {
+                var found: JsonObject? = null
+                for (frame in s.incoming) {
+                    if (frame !is Frame.Text) continue
+                    val parsed = runCatching { json.parseToJsonElement(frame.readText()) as? JsonObject }.getOrNull()
+                    if (parsed != null) {
+                        found = parsed
+                        break
+                    }
+                }
+                found ?: throw ConnectException("disconnected", "Connection closed")
+            }
+            if (msg.str("t") == "error") {
+                throw ConnectException(msg.str("code") ?: "error", msg.str("message") ?: "error", msg)
+            }
+            msg.str("challenge") ?: throw ConnectException("bad_challenge", "No challenge returned")
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { withTimeoutOrNull(500) { s.close() } }
+                runCatching { s.cancel() }
+            }
+        }
+    }
+
+    /** Links with a Google ID token (`auth.google`) bound to a broker [challenge]; never clears old creds on failure. */
+    suspend fun signInGoogle(idToken: String, challenge: String): Result<Unit> {
+        val tok = idToken.trim()
+        val ch = challenge.trim()
+        if (tok.isEmpty()) return Result.failure(ConnectException("bad_google_token", "Empty token"))
+        if (ch.isEmpty()) return Result.failure(ConnectException("bad_challenge", "Missing challenge"))
+        val sub = googleSubFromIdToken(tok)
+        return authenticate(buildJsonObject {
+            put("t", "auth.google")
+            put("id_token", tok)
+            put("challenge", ch)
+        }).also { r ->
             if (r.isSuccess && sub != null) {
                 mutate { googleSub = sub }
-                persistGoogleSub(sub)
+                runCatching { persistGoogleSub(sub) }
                 prefs.put(KEY_MANUAL_UNLINK, null)
             }
         }
@@ -313,8 +381,64 @@ class ConnectClient(
         }.map { }
     }
 
+    /** Deletes the Connect account and all server data after fresh Google re-auth bound to [challenge]. */
+    suspend fun deleteAccount(idToken: String, challenge: String): Result<Unit> = runCatching {
+        if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
+        rpc(
+            buildJsonObject {
+                put("t", "account.delete")
+                put("id_token", idToken.trim())
+                put("challenge", challenge.trim())
+                put("confirm", true)
+            },
+            AUTH_TIMEOUT_MS,
+        )
+        clearCreds()
+        prefs.put(KEY_MANUAL_UNLINK, "1")
+    }
+
+    /** Renames this device on the Connect account (`device.update`). */
+    suspend fun updateDeviceName(name: String): Result<Unit> = runCatching {
+        val clean = name.trim().take(64)
+        if (clean.isEmpty()) throw ConnectException("bad_message", "Empty name")
+        if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
+        rpc(buildJsonObject { put("t", "device.update"); put("name", clean) }, RPC_TIMEOUT_MS)
+    }
+
+    /** Responds to an incoming 6-digit pairing confirmation prompt (`pair.approve`). */
+    suspend fun respondPairConfirm(reqId: String, approve: Boolean): Result<Unit> = runCatching {
+        mutate {
+            if (pendingPairConfirm?.reqId == reqId) pendingPairConfirm = null
+        }
+        if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
+        rpc(buildJsonObject { put("t", "pair.approve"); put("req_id", reqId); put("approve", approve) }, RPC_TIMEOUT_MS)
+    }
+
+    /** Fetches up to [limit] playback history entries (`history.get`). */
+    suspend fun getHistory(limit: Int = 50): Result<List<HistoryEntry>> = runCatching {
+        if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
+        val res = rpc(buildJsonObject { put("t", "history.get"); put("limit", limit.coerceIn(1, 200)) }, RPC_TIMEOUT_MS)
+        val arr = res["items"] as? JsonArray ?: return@runCatching emptyList()
+        arr.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val tid = obj.str("track_id") ?: return@mapNotNull null
+            HistoryEntry(
+                trackId = tid,
+                title = obj.str("title") ?: tid,
+                deviceId = obj.str("device_id"),
+                startedTs = obj.long("started_ts"),
+                stoppedTs = obj.long("stopped_ts"),
+                positionMs = obj.long("position_ms") ?: 0L,
+            )
+        }
+    }
+
     /** Requests E2E-encrypted YouTube Music session cookies from a linked online PC (`yt.sync.req`). */
-    suspend fun requestYtSync(targetDeviceId: String, sid: String): Result<Pair<String, String>> {
+    suspend fun requestYtSync(
+        targetDeviceId: String,
+        sid: String,
+        challenge: String,
+    ): Result<Pair<String, String>> {
         if (withLock { deviceToken != null } && !_ui.value.ready) {
             repeat(30) {
                 if (_ui.value.ready) return@repeat
@@ -324,35 +448,96 @@ class ConnectClient(
         if (!_ui.value.ready) {
             return Result.failure(ConnectException("offline", tr("Нет связи с сервером", "No connection to the server")))
         }
-        return runCatching {
-            val res = rpc(
-                buildJsonObject {
-                    put("t", "yt.sync.req")
-                    put("to", targetDeviceId)
-                    put("sid", sid)
-                },
-                12_000L,
-            )
-            when (val err = res.str("error")) {
-                "expired" -> throw ConnectException(
-                    err,
-                    tr(
-                        "QR-код устарел — нажмите «Обновить» на ПК",
-                        "The QR code has expired — tap \"Refresh\" on the PC",
-                    ),
+        val accepted = withLock {
+            if (sid in usedSyncSids || !activeSyncSids.add(sid)) false else true
+        }
+        if (!accepted) {
+            return Result.failure(ConnectException("replay", tr("QR-код уже использован", "This QR code was already used")))
+        }
+        return try {
+            runCatching {
+                val res = rpc(
+                    buildJsonObject {
+                        put("t", "yt.sync.req")
+                        put("to", targetDeviceId)
+                        put("sid", sid)
+                        put("challenge", challenge)
+                    },
+                    12_000L,
+                    expectedTypes = setOf("yt.sync.res"),
+                    expectedFrom = targetDeviceId,
+                    expectedSid = sid,
                 )
-                "not_signed_in" -> throw ConnectException(
-                    err,
-                    tr("На ПК не выполнен вход в YouTube Music", "The PC is not signed in to YouTube Music"),
-                )
-                null -> Unit
-                else -> throw ConnectException(err, err)
+                when (val err = res.str("error")) {
+                    "expired" -> throw ConnectException(
+                        err,
+                        tr(
+                            "QR-код устарел — нажмите «Обновить» на устройстве, где он показан",
+                            "The QR code has expired — tap \"Refresh\" on the device showing it",
+                        ),
+                    )
+                    "not_signed_in" -> throw ConnectException(
+                        err,
+                        tr(
+                            "На устройстве-источнике не выполнен вход в YouTube Music",
+                            "The source device is not signed in to YouTube Music",
+                        ),
+                    )
+                    null -> Unit
+                    else -> throw ConnectException(err, err)
+                }
+                val nonce = res.str("nonce")
+                    ?: throw ConnectException("bad_response", tr("Пустой ответ от ПК", "Empty response from the PC"))
+                val ct = res.str("ct")
+                    ?: throw ConnectException("bad_response", tr("Пустой ответ от ПК", "Empty response from the PC"))
+                withLock {
+                    if (usedSyncSids.size >= 32) usedSyncSids.removeFirst()
+                    usedSyncSids.addLast(sid)
+                }
+                nonce to ct
             }
-            val nonce = res.str("nonce")
-                ?: throw ConnectException("bad_response", tr("Пустой ответ от ПК", "Empty response from the PC"))
-            val ct = res.str("ct")
-                ?: throw ConnectException("bad_response", tr("Пустой ответ от ПК", "Empty response from the PC"))
-            nonce to ct
+        } finally {
+            withLock { activeSyncSids.remove(sid) }
+        }
+    }
+
+    /** Sends `yt.sync.ack` after locally persisting (or failing to persist) the synced YouTube cookies. */
+    suspend fun sendYtSyncAck(targetDeviceId: String, sid: String, ok: Boolean, error: String? = null) {
+        if (!_ui.value.ready) return
+        runCatching {
+            send(buildJsonObject {
+                put("t", "yt.sync.ack")
+                put("to", targetDeviceId)
+                put("sid", sid)
+                put("ok", ok)
+                if (!ok && !error.isNullOrBlank()) put("error", error.take(120))
+            })
+        }
+    }
+
+    /** Answers an incoming `yt.sync.req` with the sealed session, or with the reason there is none. */
+    suspend fun sendYtSyncRes(
+        targetDeviceId: String,
+        reqId: Int,
+        sid: String,
+        nonce: String? = null,
+        ct: String? = null,
+        error: String? = null,
+    ) {
+        if (!_ui.value.ready) return
+        runCatching {
+            send(buildJsonObject {
+                put("t", "yt.sync.res")
+                put("to", targetDeviceId)
+                put("re", reqId)
+                put("sid", sid)
+                if (error != null) {
+                    put("error", error.take(64))
+                } else {
+                    put("nonce", nonce.orEmpty())
+                    put("ct", ct.orEmpty())
+                }
+            })
         }
     }
 
@@ -371,7 +556,12 @@ class ConnectClient(
             }
             if (_ui.value.activeDeviceId != target) return@launch
             try {
-                rpc(buildJsonObject { put("t", "cmd"); put("action", action); put("args", args) })
+                val res = rpc(buildJsonObject { put("t", "cmd"); put("action", action); put("args", args) })
+                if (res.str("t") == "cmd.result" && (res["ok"] as? JsonPrimitive)?.booleanOrNull == false) {
+                    val msg = res.str("error") ?: "command refused"
+                    log("cmd $action refused: $msg")
+                    setError(msg)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -397,6 +587,65 @@ class ConnectClient(
         if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
         send(JsonObject(buildJsonObject { put("t", t); put("to", to); put("sid", sid) } + extra))
     }
+
+    /**
+     * Uploads one batch of local analytics events to the broker's per-account storage so the owner (and the
+     * assistant, with the owner's consent) can inspect model/action diagnostics without manual export.
+     */
+    suspend fun uploadAnalytics(events: List<JsonObject>): Int {
+        if (events.isEmpty()) return 0
+        val res = rpc(
+            buildJsonObject {
+                put("t", "analytics")
+                put("events", JsonArray(events))
+            },
+            timeoutMs = 15_000L,
+            expectedTypes = setOf("analytics.ack"),
+        )
+        return (res["count"] as? JsonPrimitive)?.intOrNull ?: events.size
+    }
+
+    /** Owner erase: deletes the analytics file this account+device uploaded to the broker. */
+    suspend fun clearAnalytics() {
+        rpc(
+            buildJsonObject { put("t", "analytics.clear") },
+            timeoutMs = 10_000L,
+            expectedTypes = setOf("analytics.cleared"),
+        )
+    }
+
+    /** Pulls per-account CRDT mood preference buckets from the broker. */
+    suspend fun getPrefs(): JsonObject? = runCatching {
+        rpc(
+            buildJsonObject { put("t", "prefs.get") },
+            timeoutMs = 8_000L,
+            expectedTypes = setOf("prefs.state"),
+        )
+    }.getOrNull()
+
+    /** Pushes this device's own unmerged CRDT mood preference bucket to the broker. */
+    suspend fun putPrefs(bucket: JsonObject): JsonObject? = runCatching {
+        rpc(
+            buildJsonObject {
+                put("t", "prefs.put")
+                put("bucket", bucket)
+            },
+            timeoutMs = 8_000L,
+            expectedTypes = setOf("prefs.ack", "prefs.state"),
+        )
+    }.getOrNull()
+
+    /** Owner erase: bumps `erase_epoch` on the broker and clears all synced account preference buckets. */
+    suspend fun clearPrefs(eraseEpoch: Long): JsonObject? = runCatching {
+        rpc(
+            buildJsonObject {
+                put("t", "prefs.clear")
+                put("erase_epoch", eraseEpoch)
+            },
+            timeoutMs = 8_000L,
+            expectedTypes = setOf("prefs.cleared"),
+        )
+    }.getOrNull()
 
     /**
      * Sends `device.update` with [capsProvider]'s caps (and `host_takeover` when asked). Offline it only remembers the
@@ -431,14 +680,26 @@ class ConnectClient(
     }
 
     /** `state.put` with the current revision; retries once when the broker answers `stale_rev` (§6.4). */
-    fun publish(patch: JsonObject, queue: RemoteQueue? = null) {
-        if (!_ui.value.ready) return
+    fun publish(
+        patch: JsonObject,
+        queue: RemoteQueue? = null,
+        actionTs: Long? = null,
+        forceLastAction: Boolean = false,
+        onResult: ((Boolean) -> Unit)? = null,
+    ) {
+        if (!_ui.value.ready) {
+            onResult?.invoke(false)
+            return
+        }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            runCatching { publishLock.withLock { publishNow(patch, queue) } }.onFailure {
-                if (it is ConnectException && it.code != "offline" && it.code != "disconnected") {
-                    log("state.put failed (${it.code})")
+            val ok = runCatching { publishLock.withLock { publishNow(patch, queue, actionTs, forceLastAction) } }
+                .onFailure {
+                    if (it is ConnectException && it.code != "offline" && it.code != "disconnected") {
+                        log("state.put failed (${it.code})")
+                    }
                 }
-            }
+                .getOrDefault(false)
+            onResult?.invoke(ok)
         }
     }
 
@@ -456,13 +717,18 @@ class ConnectClient(
 
     private suspend fun authenticate(msg: JsonObject): Result<Unit> {
         start()
-        val pending = PendingAuth(msg, CompletableDeferred())
+        val id = withLock { ++authSeq }
+        val pending = PendingAuth(id, msg, CompletableDeferred())
         pendingAuth.value = pending
         // An open session is closed so the loop reconnects with this auth message (as on the desktop).
         runCatching { session.value?.close(CloseReason(CloseReason.Codes.NORMAL, "re-auth")) }
         wake.trySend(Unit)
-        return withTimeoutOrNull(AUTH_WAIT_MS) { pending.result.await() }
-            ?: Result.failure(ConnectException("timeout", "auth timed out"))
+        val res = withTimeoutOrNull(AUTH_WAIT_MS) { pending.result.await() }
+        if (res == null) {
+            pendingAuth.compareAndSet(pending, null)
+            return Result.failure(ConnectException("timeout", "auth timed out"))
+        }
+        return res
     }
 
     // ---- connection loop -----------------------------------------------------------------------------------------
@@ -534,6 +800,7 @@ class ConnectClient(
     }
 
     private suspend fun runSession(url: String, auth: PendingAuth?, token: String?) {
+        val gen = withLock { ++sessionGen }
         val s = http.webSocketSession {
             url(url)
             // Cloudflare rejects library user agents; the broker wants "xMusic/<version> (<platform>)" (§10).
@@ -544,7 +811,7 @@ class ConnectClient(
         mutate { connected = true; error = null }
         try {
             coroutineScope {
-                val reader = launch { readLoop(s) }
+                val reader = launch { readLoop(s, gen) }
 
                 val ok = if (auth != null) {
                     rpc(
@@ -603,7 +870,7 @@ class ConnectClient(
         }
     }
 
-    private suspend fun readLoop(s: DefaultClientWebSocketSession) {
+    private suspend fun readLoop(s: DefaultClientWebSocketSession, gen: Long) {
         try {
             for (frame in s.incoming) {
                 lastRxMs = Platform.monoMs()
@@ -611,7 +878,7 @@ class ConnectClient(
                 val msg = runCatching { json.parseToJsonElement(frame.readText()) as? JsonObject }.getOrNull()
                     ?: continue
                 val re = msg.int("re")
-                if (re != null && completeRpc(re, msg)) continue
+                if (re != null && completeRpc(re, msg, gen)) continue
                 dispatch(msg)
             }
         } catch (e: CancellationException) {
@@ -637,6 +904,34 @@ class ConnectClient(
             "host.release" -> {
                 val released = dispatchHostRelease(msg, json, onHostRelease)
                 mutate { host = released }
+            }
+            "pair.confirm" -> {
+                val reqId = msg.str("req_id") ?: return
+                val dev = msg["device"] as? JsonObject
+                mutate {
+                    pendingPairConfirm = PairConfirmRequest(
+                        reqId = reqId,
+                        deviceName = dev?.str("name") ?: tr("Новое устройство", "New device"),
+                        platform = dev?.str("platform").orEmpty(),
+                        ip = msg.str("ip").orEmpty(),
+                    )
+                }
+            }
+            "yt.sync.req" -> handlers.launch {
+                val from = msg.str("from") ?: return@launch
+                val reqId = msg.int("id") ?: return@launch
+                val sid = msg.str("sid") ?: return@launch
+                val challenge = msg.str("challenge") ?: return@launch
+                runCatching { onYtSyncRequest?.invoke(from, reqId, sid, challenge) }
+            }
+            "yt.sync.ack" -> handlers.launch {
+                val from = msg.str("from") ?: return@launch
+                val sid = msg.str("sid") ?: return@launch
+                val ok = (msg["ok"] as? JsonPrimitive)?.booleanOrNull == true
+                runCatching { onYtSyncAck?.invoke(from, sid, ok, msg.str("error").orEmpty()) }
+            }
+            "prefs.state" -> handlers.launch {
+                runCatching { onPrefsState?.invoke(msg) }
             }
             else -> if (t != null) {
                 val hasSid = (msg["sid"] as? JsonPrimitive)?.contentOrNull?.isNotEmpty() == true
@@ -703,7 +998,7 @@ class ConnectClient(
         mutate {
             accountId = msg.str("account_id") ?: accountId
             deviceId = msg.str("device_id") ?: deviceId
-            if (st != null) _state.value = st
+            if (st != null) applyStateLocked(st, force = true)
             if (q != null) _queue.value = q
             if (devs != null) devices = devs
             host = hostInfo
@@ -716,6 +1011,35 @@ class ConnectClient(
             ready = true
             error = null
         }
+        val remoteCfgVer = msg.int("config_ver") ?: 0
+        if (remoteCfgVer > configVer && verifyConfigSignature != null) {
+            scope.launch { refreshSignedConfig() }
+        }
+    }
+
+    private suspend fun refreshSignedConfig() {
+        val verifier = verifyConfigSignature ?: return
+        val res = runCatching { rpc(buildJsonObject { put("t", "config.get") }, RPC_TIMEOUT_MS) }.getOrNull() ?: return
+        val body = res.str("body") ?: return
+        val sig = res.str("sig") ?: return
+        val bodyBytes = body.encodeToByteArray()
+        if (bodyBytes.size > 65_536) return
+        val signedPayload = ("xmusic-config-v1\n" + body).encodeToByteArray()
+        if (!verifier(signedPayload, sig)) return
+        val parsed = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return
+        val ver = parsed.int("ver") ?: return
+        val curVer = withLock { configVer }
+        if (ver <= curVer) return
+        val exp = parsed.long("expires_ts")
+        if (exp != null && exp < Platform.nowMs()) return
+        val params = buildMap<String, String> {
+            for (k in ALLOWED_CONFIG_KEYS) {
+                parsed.str(k)?.take(64)?.let { put(k, it) }
+            }
+        }
+        mutate { configVer = ver }
+        prefs.put(KEY_CONFIG_VER, ver.toString())
+        onConfigApplied?.invoke(params)
     }
 
     private suspend fun applyDevices(arr: JsonArray?, hostElement: JsonElement?) {
@@ -728,13 +1052,33 @@ class ConnectClient(
         }
     }
 
-    private suspend fun applyStateObject(obj: JsonObject) = mutate { _state.value = parseState(obj) }
+    private fun applyStateLocked(st: RemoteState, force: Boolean = false) {
+        if (force || st.rev >= _state.value.rev) {
+            _state.value = st
+        }
+    }
 
-    private suspend fun applyQueueObject(obj: JsonObject) = mutate { _queue.value = parseQueue(obj) }
+    private suspend fun applyStateObject(obj: JsonObject) {
+        val st = parseState(obj) ?: return
+        mutate { applyStateLocked(st, force = false) }
+    }
 
-    private suspend fun applyTake(msg: JsonObject) = mutate {
-        (msg["state"] as? JsonObject)?.let { _state.value = parseState(it) }
-        (msg["queue"] as? JsonObject)?.let { _queue.value = parseQueue(it) }
+    private suspend fun applyQueueObject(obj: JsonObject) {
+        val q = parseQueue(obj) ?: return
+        mutate {
+            if (q.ver <= 0 || _queue.value.ver <= 0 || q.ver >= _queue.value.ver) {
+                _queue.value = q
+            }
+        }
+    }
+
+    private suspend fun applyTake(msg: JsonObject) {
+        val st = (msg["state"] as? JsonObject)?.let { parseState(it) }
+        val q = (msg["queue"] as? JsonObject)?.let { parseQueue(it) }
+        mutate {
+            if (st != null) applyStateLocked(st, force = true)
+            if (q != null) _queue.value = q
+        }
     }
 
     /** Our own `state.put` echo: the broker answers with the new `rev` instead of pushing to us. */
@@ -756,8 +1100,15 @@ class ConnectClient(
         val action = msg.str("action").orEmpty()
         val args = msg["args"] as? JsonObject ?: JsonObject(emptyMap())
         var ok = false
+        val envHandler = onCmdEnvelope
         val handler = onCmd
-        if (handler != null) {
+        if (envHandler != null) {
+            val env = CmdEnvelope(msg.str("id"), msg.str("from"), action, args)
+            ok = runCatching { envHandler(env) }.getOrElse {
+                log("cmd $action failed: ${it.message ?: it::class.simpleName}")
+                false
+            }
+        } else if (handler != null) {
             ok = runCatching { handler(action, args) }.getOrElse {
                 log("cmd $action failed: ${it.message ?: it::class.simpleName}")
                 false
@@ -801,17 +1152,46 @@ class ConnectClient(
         val st = (msg["state"] as? JsonObject)?.let { parseState(it) } ?: _state.value
         val q = (msg["queue"] as? JsonObject)?.let { parseQueue(it) } ?: _queue.value
         val play = (msg["play"] as? JsonPrimitive)?.booleanOrNull ?: true
-        val handler = onTake ?: return
-        runCatching { handler(st, q, play) }.onFailure { log("take failed: ${it.message}") }
+        val xfer = msg.str("xfer")
+        val handler = onTake
+        var ok = false
+        var errMsg: String? = null
+        if (handler != null) {
+            runCatching { handler(st, q, play) }
+                .onSuccess { ok = it; if (!ok) errMsg = "take refused" }
+                .onFailure {
+                    log("take failed: ${it.message}")
+                    errMsg = it.message ?: it::class.simpleName
+                }
+        }
+        if (xfer != null) {
+            runCatching {
+                send(buildJsonObject {
+                    put("t", "take.ack")
+                    put("xfer", xfer)
+                    put("ok", ok)
+                    if (!ok && !errMsg.isNullOrBlank()) put("error", errMsg!!.take(200))
+                })
+            }
+        }
     }
 
     // ---- rpc -----------------------------------------------------------------------------------------------------
 
-    private suspend fun rpc(obj: JsonObject, timeoutMs: Long = RPC_TIMEOUT_MS): JsonObject {
+    private suspend fun rpc(
+        obj: JsonObject,
+        timeoutMs: Long = RPC_TIMEOUT_MS,
+        expectedTypes: Set<String>? = null,
+        expectedFrom: String? = null,
+        expectedSid: String? = null,
+    ): JsonObject {
         val s = session.value ?: throw ConnectException("offline", "not connected")
+        val gen = withLock { sessionGen }
         val id = rpcLock.withLock { nextId++ }
         val deferred = CompletableDeferred<JsonObject>()
-        rpcLock.withLock { pendingRpc[id] = deferred }
+        rpcLock.withLock {
+            pendingRpc[id] = PendingRpc(gen, expectedTypes, expectedFrom, expectedSid, deferred)
+        }
         try {
             s.send(Frame.Text(JsonObject(obj + ("id" to JsonPrimitive(id))).toString()))
             val res = withTimeout(timeoutMs) { deferred.await() }
@@ -827,35 +1207,56 @@ class ConnectClient(
         }
     }
 
-    private suspend fun completeRpc(id: Int, msg: JsonObject): Boolean {
-        val deferred = rpcLock.withLock { pendingRpc[id] } ?: return false
-        deferred.complete(msg)
+    private suspend fun completeRpc(id: Int, msg: JsonObject, gen: Long): Boolean {
+        val pending = rpcLock.withLock { pendingRpc[id] } ?: return false
+        if (pending.sessionGen != gen) return false
+        val t = msg.str("t")
+        if (t != "error") {
+            if (pending.expectedTypes != null && t !in pending.expectedTypes) return false
+            if (pending.expectedFrom != null && msg.str("from") != pending.expectedFrom) return false
+            if (pending.expectedSid != null && msg.str("sid") != pending.expectedSid) return false
+        }
+        pending.deferred.complete(msg)
         return true
     }
 
-    private suspend fun publishNow(patch: JsonObject, queue: RemoteQueue?) {
+    private suspend fun publishNow(
+        patch: JsonObject,
+        queue: RemoteQueue?,
+        actionTs: Long? = null,
+        forceLastAction: Boolean = false,
+    ): Boolean {
         repeat(2) { attempt ->
             try {
+                val baseRev = withLock { _state.value.rev }
                 val res = rpc(
                     buildJsonObject {
                         put("t", "state.put")
-                        put("base_rev", _state.value.rev)
+                        put("base_rev", baseRev)
                         put("patch", patch)
                         if (queue != null) {
                             put("queue", json.encodeToJsonElement(RemoteQueue.serializer(), queue))
                         }
+                        if (actionTs != null) put("action_ts", actionTs)
+                        if (forceLastAction) put("force_last_action", true)
                     },
                 )
                 applyPublished(patch, queue, res.int("rev"))
-                return
+                return true
             } catch (e: ConnectException) {
                 if (e.code == "stale_rev" && attempt == 0) {
                     (e.payload?.get("state") as? JsonObject)?.let { applyStateObject(it) }
+                    val curActive = _state.value.activeDeviceId
+                    val me = selfId()
+                    val claimingPlay = (patch["is_playing"] as? JsonPrimitive)?.booleanOrNull == true
+                    val mayRetry = curActive == null || curActive == me || (!_state.value.isPlaying && claimingPlay)
+                    if (!mayRetry) return false
                 } else {
                     throw e
                 }
             }
         }
+        return false
     }
 
     private suspend fun send(obj: JsonObject) {
@@ -872,23 +1273,24 @@ class ConnectClient(
             pendingRpc.clear()
             all
         }
-        waiting.forEach { if (!it.isCompleted) it.completeExceptionally(lost) }
+        waiting.forEach { if (!it.deferred.isCompleted) it.deferred.completeExceptionally(lost) }
     }
 
     // ---- credentials ---------------------------------------------------------------------------------------------
 
     private suspend fun storeCreds(account: String?, device: String?, token: String) = mutate {
-        accountId = account ?: accountId
-        deviceId = device ?: deviceId
+        val newAccount = account ?: accountId
+        val newDevice = device ?: deviceId
+        val payload = buildJsonObject {
+            put("account_id", newAccount)
+            put("device_id", newDevice)
+            put("device_token", token)
+            googleSub?.let { put("google_sub", it) }
+        }.toString()
+        secrets.put(payload)
+        accountId = newAccount
+        deviceId = newDevice
         deviceToken = token
-        secrets.put(
-            buildJsonObject {
-                put("account_id", accountId)
-                put("device_id", deviceId)
-                put("device_token", deviceToken)
-                googleSub?.let { put("google_sub", it) }
-            }.toString(),
-        )
     }
 
     private fun persistGoogleSub(sub: String) {
@@ -906,6 +1308,7 @@ class ConnectClient(
         prefs.put(KEY_PROFILE_NAME, null)
         prefs.put(KEY_PROFILE_EMAIL, null)
         mutate {
+            sessionGen++
             accountId = null
             deviceId = null
             deviceToken = null
@@ -955,6 +1358,7 @@ class ConnectClient(
             error = error,
             pairCode = pairCode,
             pairExpiresTs = pairExpiresTs,
+            pendingPairConfirm = pendingPairConfirm,
         )
     }
 
@@ -966,12 +1370,12 @@ class ConnectClient(
         (el as? JsonObject)?.let { runCatching { json.decodeFromJsonElement(Device.serializer(), it) }.getOrNull() }
     }
 
-    private fun parseState(obj: JsonObject): RemoteState =
-        runCatching { json.decodeFromJsonElement(RemoteState.serializer(), obj) }
-            .getOrDefault(RemoteState())
+    private fun parseState(obj: JsonObject): RemoteState? =
+        runCatching { json.decodeFromJsonElement(RemoteState.serializer(), obj) }.getOrNull()
 
-    private fun parseQueue(obj: JsonObject): RemoteQueue {
-        val items = (obj["items"] as? JsonArray)?.mapNotNull { json.decodeQueueSong(it) }.orEmpty()
+    private fun parseQueue(obj: JsonObject): RemoteQueue? {
+        val itemsArr = obj["items"] as? JsonArray ?: return null
+        val items = itemsArr.mapNotNull { json.decodeQueueSong(it) }
         return RemoteQueue(ver = obj.int("ver") ?: 0, context = obj.str("context"), items = items)
     }
 
@@ -1005,7 +1409,7 @@ class ConnectClient(
     private fun log(msg: String) = xlog("connect: $msg")
 
     private companion object {
-        const val PROTO = 1
+        const val PROTO = 2
         const val AUTH_TIMEOUT_MS = 15_000L
         const val AUTH_WAIT_MS = 25_000L
         const val RPC_TIMEOUT_MS = 10_000L
@@ -1016,6 +1420,8 @@ class ConnectClient(
         const val KEY_PROFILE_NAME = "connect.profile.name"
         const val KEY_PROFILE_EMAIL = "connect.profile.email"
         const val KEY_MANUAL_UNLINK = "connect.manual.unlink"
+        const val KEY_CONFIG_VER = "connect.config.ver"
         const val CAPS_MIN_INTERVAL_MS = 300L
+        val ALLOWED_CONFIG_KEYS = listOf("innertube_web_version", "innertube_android_version", "innertube_ios_version")
     }
 }

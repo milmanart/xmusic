@@ -140,13 +140,14 @@ data class FocusDevice(
         )
         private val GOOGLE_CODENAMES = setOf("gs101", "gs201", "zuma", "zumapro", "laguna", "malibu")
 
-        /** Prefix-matched against the uppercase model; every key is five characters, so no prefix shadows another. */
+        /** Prefix-matched against the uppercase model; every key is six characters, so no prefix shadows another. */
         private val HTP_ARCHES = listOf(
             "SM8350" to 68,
             "SM7325" to 68,
             "SM8450" to 69,
             "SM8475" to 69,
             "SM7475" to 69,
+            "SM7550" to 73,
             "SM8550" to 73,
             "SM8635" to 73,
             "SM7675" to 73,

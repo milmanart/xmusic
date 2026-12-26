@@ -31,12 +31,9 @@ class KeystoreSecretStore(
     }
 
     override fun put(json: String) {
-        try {
-            val (iv, ct) = encrypt(json)
-            sp.edit().putString(prefKey, "$iv:$ct").apply()
-        } catch (e: Exception) {
-            // A broken Keystore entry can only be replaced by dropping it; the next pair code creates a new token.
-            sp.edit().remove(prefKey).apply()
+        val (iv, ct) = encrypt(json)
+        if (!sp.edit().putString(prefKey, "$iv:$ct").commit()) {
+            throw IllegalStateException("KeystoreSecretStore commit failed")
         }
     }
 
@@ -57,9 +54,9 @@ class KeystoreSecretStore(
         return cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP)).toString(Charsets.UTF_8)
     }
 
-    private fun key(): SecretKey {
+    private fun key(): SecretKey = synchronized(keyLock) {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return@synchronized it.secretKey }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
             KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -68,12 +65,13 @@ class KeystoreSecretStore(
                 .setKeySize(256)
                 .build(),
         )
-        return gen.generateKey()
+        gen.generateKey()
     }
 
     private fun b64(bytes: ByteArray): String = Base64.encodeToString(bytes, Base64.NO_WRAP)
 
     private companion object {
+        val keyLock = Any()
         const val ALIAS = "xmusic.connect"
         const val KEY = "token"
         const val TRANSFORMATION = "AES/GCM/NoPadding"

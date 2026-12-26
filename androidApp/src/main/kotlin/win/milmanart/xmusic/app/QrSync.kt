@@ -6,6 +6,7 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import java.net.URI
 import java.net.URLDecoder
+import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -51,8 +52,47 @@ fun parseYtSyncUri(raw: String): YtSyncPayload? = runCatching {
     YtSyncPayload(deviceId = deviceId, sid = sid, key = key)
 }.getOrNull()
 
+/** A short-lived offer of this phone's YouTube Music session: the QR another device scans to pull it. */
+class YtSyncOffer(val deviceId: String, val sid: String, val key: ByteArray, val uri: String)
+
+/** Builds the `xmusic://yt-sync?d=<device_id>&s=<sid>&k=<base64url_32B>` QR payload of this phone. */
+fun createYtSyncOffer(deviceId: String): YtSyncOffer {
+    val random = SecureRandom()
+    val encoder = Base64.getUrlEncoder().withoutPadding()
+    val sid = encoder.encodeToString(ByteArray(16).also { random.nextBytes(it) })
+    val key = ByteArray(32).also { random.nextBytes(it) }
+    return YtSyncOffer(deviceId, sid, key, "xmusic://yt-sync?d=$deviceId&s=$sid&k=${encoder.encodeToString(key)}")
+}
+
+/** AES-256-GCM encrypts this phone's YouTube Music cookies for one sender/receiver pair, session ID and challenge. */
+fun sealYtSync(
+    key: ByteArray,
+    sid: String,
+    senderDeviceId: String,
+    receiverDeviceId: String,
+    challenge: String,
+    cookieHeader: String,
+): Pair<String, String> {
+    require(key.size == 32) { tr("Неверный ключ шифрования", "Invalid encryption key") }
+    val nonce = ByteArray(12).also { SecureRandom().nextBytes(it) }
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+    cipher.updateAAD("$sid:$senderDeviceId:$receiverDeviceId:$challenge".toByteArray(Charsets.UTF_8))
+    val ct = cipher.doFinal(cookieHeader.toByteArray(Charsets.UTF_8))
+    val enc = Base64.getUrlEncoder().withoutPadding()
+    return enc.encodeToString(nonce) to enc.encodeToString(ct)
+}
+
 /** AES-256-GCM decrypts YouTube Music session cookies sent by the linked PC over the broker. */
-fun decryptYtSync(key: ByteArray, sid: String, myDeviceId: String, nonceB64: String, ctB64: String): String {
+fun decryptYtSync(
+    key: ByteArray,
+    sid: String,
+    senderDeviceId: String,
+    myDeviceId: String,
+    challenge: String,
+    nonceB64: String,
+    ctB64: String,
+): String {
     require(key.size == 32) { tr("Неверный ключ шифрования", "Invalid encryption key") }
     val dec = Base64.getUrlDecoder()
     val nonce = dec.decode(nonceB64.trim())
@@ -62,7 +102,7 @@ fun decryptYtSync(key: ByteArray, sid: String, myDeviceId: String, nonceB64: Str
     }
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
-    cipher.updateAAD("$sid:$myDeviceId".toByteArray(Charsets.UTF_8))
+    cipher.updateAAD("$sid:$senderDeviceId:$myDeviceId:$challenge".toByteArray(Charsets.UTF_8))
     val plain = String(cipher.doFinal(ct), Charsets.UTF_8)
     require("__Secure-3PAPISID=" in plain || "SAPISID=" in plain) {
         tr("В ответе нет кук YouTube Music", "The response has no YouTube Music cookies")
@@ -104,17 +144,25 @@ suspend fun scanAndSyncYouTube(activity: ComponentActivity, app: XMusicApp): Res
     val raw = scanQrCode(activity).getOrElse { return Result.failure(it) }
     val payload = parseYtSyncUri(raw)
         ?: return Result.failure(IllegalStateException(tr("Это не QR-код xMusic", "This is not an xMusic QR code")))
+    val challengeBytes = ByteArray(18).also { SecureRandom().nextBytes(it) }
+    val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(challengeBytes)
+    var gotRes = false
     return try {
-        val (nonce, ct) = app.connect.requestYtSync(payload.deviceId, payload.sid).getOrThrow()
+        val (nonce, ct) = app.connect.requestYtSync(payload.deviceId, payload.sid, challenge).getOrThrow()
+        gotRes = true
         val myDid = app.connect.ui.value.deviceId?.takeIf { it.isNotBlank() }
             ?: return Result.failure(
                 IllegalStateException(tr("Устройство не привязано", "This device is not linked")),
             )
-        val cookie = decryptYtSync(payload.key, payload.sid, myDid, nonce, ct)
-        app.saveYouTubeCookie(cookie)
+        val cookie = decryptYtSync(payload.key, payload.sid, payload.deviceId, myDid, challenge, nonce, ct)
+        if (!app.saveYouTubeCookie(cookie)) {
+            throw IllegalStateException(tr("Не удалось сохранить сессию в хранилище", "Could not save session to storage"))
+        }
+        app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true)
         Result.success(Unit)
     } catch (e: Throwable) {
-        val msg = e.message ?: tr("Не удалось получить сессию с ПК", "Could not get the session from the PC")
+        val msg = e.message ?: tr("Не удалось получить сессию с другого устройства", "Could not get the session from the other device")
+        if (gotRes) app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = msg)
         Result.failure(IllegalStateException(msg))
     } finally {
         payload.key.fill(0)

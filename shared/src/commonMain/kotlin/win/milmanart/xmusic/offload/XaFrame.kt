@@ -57,11 +57,12 @@ data class XaFrame(
         /** Parses one frame; refuses a short buffer, a foreign magic/version and an oversized payload. */
         fun unpack(bytes: ByteArray): XaFrame {
             require(bytes.size >= HEADER_SIZE) { "short frame: ${bytes.size} bytes" }
+            val payloadLen = bytes.size - HEADER_SIZE
+            require(payloadLen <= MAX_PAYLOAD) { "oversized frame payload: $payloadLen" }
             val magic = bytes[0].toInt() and 0xFF
             val version = bytes[1].toInt() and 0xFF
             require(magic == MAGIC && version == VERSION) { "bad header magic=$magic version=$version" }
             val payload = bytes.copyOfRange(HEADER_SIZE, bytes.size)
-            require(payload.size <= MAX_PAYLOAD) { "oversized frame payload: ${payload.size}" }
             return XaFrame(
                 kind = bytes[2].toInt() and 0xFF,
                 flags = bytes[3].toInt() and 0xFF,

@@ -20,6 +20,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -138,6 +139,9 @@ fun SharedTransitionScope.PlayerOverlay(
     onExpand: () -> Unit,
     onCollapse: () -> Unit,
     onOpenArtist: (String, String) -> Unit,
+    // From the compact card: «Назад» returns to the page behind it, the player stays collapsed.
+    onOpenArtistFromBar: (String, String) -> Unit = onOpenArtist,
+    onOpenAlbum: (String, String) -> Unit,
     onCopyText: ((String) -> Unit)?,
     signedIn: Boolean,
     onSignIn: (() -> Unit)?,
@@ -157,7 +161,7 @@ fun SharedTransitionScope.PlayerOverlay(
     ) { open ->
         if (open) {
             ExpandedPlayer(ui, player, haze, container, cover, this@AnimatedContent, onCollapse,
-                onOpenArtist, onCopyText, signedIn, onSignIn, onLikeChanged, onOpenQueue, connectUi, onOpenDevices)
+                onOpenArtist, onOpenAlbum, onCopyText, signedIn, onSignIn, onLikeChanged, onOpenQueue, connectUi, onOpenDevices)
         } else {
             Box(Modifier.fillMaxSize()) {
                 AnimatedVisibility(
@@ -176,8 +180,8 @@ fun SharedTransitionScope.PlayerOverlay(
                             .onSizeChanged { if (it.height > 0) chrome.playerHeightPx = it.height },
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        CompactPlayerBar(ui, player, container, cover, this@AnimatedContent, onExpand, onCopyText, onOpenDevices,
-                            Modifier.fillMaxWidth())
+                        CompactPlayerBar(ui, player, container, cover, this@AnimatedContent, onExpand, onCopyText,
+                            onOpenArtistFromBar, onOpenDevices, Modifier.fillMaxWidth())
                     }
                 }
             }
@@ -196,6 +200,7 @@ private fun SharedTransitionScope.CompactPlayerBar(
     avs: AnimatedVisibilityScope,
     onExpand: () -> Unit,
     onCopyText: ((String) -> Unit)?,
+    onOpenArtist: (String, String) -> Unit,
     onOpenDevices: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
@@ -238,10 +243,13 @@ private fun SharedTransitionScope.CompactPlayerBar(
                     if (song != null && ui.vocalOff && ui.focusBadge != null) QualityBadge(ui.focusBadge, ui.vocalReady)
                 }
                 val status = statusLine(ui, song)
-                val artist = song?.artistLine.orEmpty()
-                val artistText = if (status == artist) Modifier.copyableText(artist, onCopyText, onExpand) else Modifier
-                Text(status, style = t(13, color = if (ui.load is Load.Error) x.err else x.onSurfaceVariant),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = artistText)
+                val lineColor = if (ui.load is Load.Error) x.err else x.onSurfaceVariant
+                // The artist names, not a loading line: each one opens its page (as on the PC).
+                if (song != null && status == song.artistLine) {
+                    ArtistLine(song, lineColor, onOpenArtist, onCopyText, onExpand)
+                } else {
+                    Text(status, style = t(13, color = lineColor), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 if (ui.remoteDevice != null && onOpenDevices != null) {
                     RemotePlaybackLabel(ui.remoteDevice, onOpenDevices)
                 }
@@ -273,6 +281,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
     avs: AnimatedVisibilityScope,
     onCollapse: () -> Unit,
     onOpenArtist: (String, String) -> Unit,
+    onOpenAlbum: (String, String) -> Unit,
     onCopyText: ((String) -> Unit)?,
     signedIn: Boolean,
     onSignIn: (() -> Unit)?,
@@ -387,6 +396,12 @@ private fun SharedTransitionScope.ExpandedPlayer(
                                 modifier = Modifier.copyableText(song.title, onCopyText))
                             ArtistLinks(song, onCopyText, onOpenArtist)
                         }
+                        player.downloads?.let { library ->
+                            val offline by library.state.collectAsStateWithLifecycle()
+                            val saved = offline.saved.any { it.song.videoId == song.videoId && it.manual }
+                            IconBtn(XIcons.Download, if (saved) tr("Скачано", "Downloaded") else tr("Скачать трек", "Download track"),
+                                on = saved, enabled = !saved && offline.progress == null) { library.save(listOf(song)) }
+                        }
                     }
                     if (ui.remoteDevice != null && onOpenDevices != null) {
                         RemotePlaybackLabel(ui.remoteDevice, onOpenDevices, Modifier.padding(start = 4.dp))
@@ -456,6 +471,15 @@ private fun SharedTransitionScope.ExpandedPlayer(
                             }
                         }
                         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End) {
+                            IconBtn(XIcons.Shuffle, tr("Перемешать", "Shuffle"), size = 40.dp, iconSize = 20.dp,
+                                on = ui.shuffle) { player.setShuffle(!ui.shuffle) }
+                            val nextRep = when (ui.repeat) {
+                                "off" -> "all"
+                                "all" -> "one"
+                                else -> "off"
+                            }
+                            IconBtn(if (ui.repeat == "one") XIcons.RepeatOne else XIcons.Repeat, tr("Повтор", "Repeat"),
+                                size = 40.dp, iconSize = 20.dp, on = ui.repeat != "off") { player.setRepeat(nextRep) }
                             IconBtn(XIcons.Queue, tr("Очередь", "Queue"),
                                 size = 40.dp, iconSize = 22.dp, onClick = onOpenQueue)
                             if (onOpenDevices != null) {
@@ -482,10 +506,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
                                 likeBusy = true
                                 message = null
                                 scope.launch {
-                                    val updated = optionalTrackData {
-                                        player.setTrackLike(song.videoId, !liked)
-                                        true
-                                    } == true
+                                    val updated = player.setLike(song.videoId, !liked)
                                     likeBusy = false
                                     if (updated) {
                                         likeOverride = !liked
@@ -553,7 +574,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
                 preferVideo = true
                 showInfo = false
             }) else null
-            TrackInfoDialog(song, ui, media, artist, player, onOpenArtist, openVideo) { showInfo = false }
+            TrackInfoDialog(song, ui, media, artist, player, onOpenArtist, onOpenAlbum, openVideo) { showInfo = false }
         }
     }
 }
@@ -596,6 +617,7 @@ private fun TrackInfoDialog(
     artist: TrackArtist?,
     player: Player,
     onOpenArtist: (String, String) -> Unit,
+    onOpenAlbum: (String, String) -> Unit,
     onOpenVideo: (() -> Unit)?,
     onClose: () -> Unit,
 ) {
@@ -608,7 +630,13 @@ private fun TrackInfoDialog(
                 Text(tr("О треке", "Track details"), style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
                 IconBtn(XIcons.Close, tr("Закрыть", "Close"), size = 36.dp, iconSize = 18.dp, onClick = onClose)
             }
-            song.album?.let { TrackFact(tr("Альбом", "Album"), it) }
+            song.album?.let { album ->
+                val albumId = song.albumId?.takeIf { it.isNotBlank() }
+                val open: (() -> Unit)? = if (albumId == null) null else {
+                    { onClose(); onOpenAlbum(albumId, album) }
+                }
+                TrackFact(tr("Альбом", "Album"), album, open)
+            }
             if (progress.durationMs > 0) TrackFact(tr("Длительность", "Duration"), fmtTime(progress.durationMs))
             media.year?.let { TrackFact(tr("Год", "Year"), it) }
             ui.badge?.let { TrackFact(tr("Качество звука", "Audio quality"), it) }
@@ -627,7 +655,7 @@ private fun TrackInfoDialog(
                         onOpenArtist(id, name)
                     }
                 }
-                artist?.description?.let { Text(it, style = t(13, color = x.onSurfaceVariant)) }
+                artist?.description?.let { Text(it.take(600), style = t(13, color = x.onSurfaceVariant)) }
             }
         }
     }
@@ -674,11 +702,14 @@ private fun SubtitleLine(cue: CaptionCue, active: Boolean, onSeek: () -> Unit) {
 }
 
 @Composable
-private fun TrackFact(label: String, value: String) {
+private fun TrackFact(label: String, value: String, onClick: (() -> Unit)? = null) {
     val x = LocalX.current
     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(label, style = t(13, color = x.onSurfaceVariant))
-        Text(value, style = t(13, FontWeight.Medium), textAlign = TextAlign.End, modifier = Modifier.weight(1f))
+        // A fact that opens a page presses like the desktop's `.btn.text`.
+        Text(value, style = t(13, FontWeight.Medium), textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f).clip(RoundedCornerShape(5.dp))
+                .pressable(.98f, enabled = onClick != null) { onClick?.invoke() })
     }
 }
 
@@ -810,6 +841,92 @@ private fun SeekRow(player: Player) {
             )
         }
         Text(fmtTime(dur), style = t(12, color = x.onSurfaceVariant), textAlign = TextAlign.Center, modifier = Modifier.width(40.dp))
+    }
+}
+
+/**
+ * Volume of the active remote playback (shown in DevicesSheet on Android; local playback uses system volume).
+ * Engine-gain hosts also use it for the local slider.
+ */
+@Composable
+fun VolumeRow(player: Player) {
+    val x = LocalX.current
+    val ui by player.ui.collectAsStateWithLifecycle()
+    var drag by remember { mutableStateOf<Float?>(null) }
+    var restore by remember { mutableStateOf(0.5f) }
+    val leftToRight = LocalLayoutDirection.current == LayoutDirection.Ltr
+    val frac = (drag ?: ui.volume).coerceIn(0f, 1f)
+    LaunchedEffect(frac) { if (frac > 0.02f) restore = frac }
+    Row(
+        Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        androidx.compose.material3.Icon(
+            XIcons.Volume,
+            contentDescription = tr("Громкость / выключить звук", "Volume / mute"),
+            modifier = Modifier.size(32.dp).clip(CircleShape).clickable {
+                if (frac > 0.02f) player.setVolume(0f, commit = true)
+                else player.setVolume(restore.coerceAtLeast(0.1f), commit = true)
+            }.padding(6.dp),
+            tint = if (frac <= 0.02f) x.err else x.onSurfaceVariant,
+        )
+        BoxWithConstraints(
+            Modifier.weight(1f).height(32.dp).testTag("volume")
+                .pointerInput(leftToRight) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        if (size.width == 0) return@awaitEachGesture
+                        fun fraction(px: Float): Float {
+                            val value = (px / size.width).coerceIn(0f, 1f)
+                            return if (leftToRight) value else 1f - value
+                        }
+                        var value = fraction(down.position.x)
+                        var live: Float? = value
+                        drag = value
+                        player.setVolume(value, commit = false)
+                        down.consume()
+                        try {
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    value = fraction(change.position.x)
+                                    live = null
+                                    drag = null
+                                    player.setVolume(value, commit = true)
+                                    break
+                                }
+                                if (change.isConsumed) break
+                                value = fraction(change.position.x)
+                                live = value
+                                drag = value
+                                player.setVolume(value, commit = false)
+                                change.consume()
+                            }
+                        } finally {
+                            drag = null
+                            live?.let { player.setVolume(it, commit = true) }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            val w = maxWidth
+            Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)).background(x.surfaceContainerHigh)) {
+                Box(Modifier.fillMaxHeight().fillMaxWidth(frac).clip(RoundedCornerShape(999.dp)).background(x.primary))
+            }
+            Box(
+                Modifier.offset(x = w * frac - 7.dp).size(14.dp)
+                    .shadow(2.dp, CircleShape).clip(CircleShape).background(x.primary),
+            )
+        }
+        Text(
+            "${(frac * 100 + 0.5f).toInt()}%",
+            style = t(12, color = x.onSurfaceVariant),
+            textAlign = TextAlign.Center,
+            modifier = Modifier.width(40.dp),
+        )
     }
 }
 

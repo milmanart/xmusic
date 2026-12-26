@@ -294,24 +294,22 @@ int64_t Track::host_decode(int64_t from, int64_t to, int max_packets) {
 void Track::evict_range(int64_t keep_from, int64_t keep_to) {
     if (!ready.load(std::memory_order_acquire)) return;
     if (keep_to < keep_from) std::swap(keep_from, keep_to);
-    const uint64_t gen = sh_->gen.load(std::memory_order_acquire);
-    orig.evict_outside(keep_from, keep_to, &sh_->retirer, gen);
-    inst.evict_outside(keep_from, keep_to, &sh_->retirer, gen);
-    host_inst.evict_outside(keep_from, keep_to, &sh_->retirer, gen);
+    orig.evict_outside(keep_from, keep_to, &sh_->retirer, &sh_->gen);
+    inst.evict_outside(keep_from, keep_to, &sh_->retirer, &sh_->gen);
+    host_inst.evict_outside(keep_from, keep_to, &sh_->retirer, &sh_->gen);
     // A host track has no audio callback that could still hold a page pointer: free them right away.
-    sh_->retirer.collect(gen, true);
+    sh_->retirer.collect(sh_->gen.load(std::memory_order_acquire), true);
 }
 
 void Track::evict(int64_t cursor) {
     if (!ready.load(std::memory_order_acquire)) return;
-    const uint64_t gen = sh_->gen.load(std::memory_order_acquire);
     if (role.load(std::memory_order_relaxed) == kRoleNext) {
-        orig.evict_outside(0, 15 * kSampleRate, &sh_->retirer, gen);
+        orig.evict_outside(0, 15 * kSampleRate, &sh_->retirer, &sh_->gen);
         return;
     }
-    orig.evict_outside(cursor - kKeepBehind, cursor + kKeepAhead, &sh_->retirer, gen);
-    inst.evict_outside(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, gen);
-    host_inst.evict_outside(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, gen);
+    orig.evict_outside(cursor - kKeepBehind, cursor + kKeepAhead, &sh_->retirer, &sh_->gen);
+    inst.evict_outside(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, &sh_->gen);
+    host_inst.evict_outside(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, &sh_->gen);
     if (bytes_.length() > kMaxResidentBytes) {
         std::lock_guard<std::mutex> lk(mu_);
         if (h_.clusters.empty()) return;
@@ -359,19 +357,26 @@ int64_t Track::init_size() {
 }
 
 int Track::inst_write(uint32_t epoch, int64_t first, const int16_t* pcm, size_t frames, bool host) {
+    if (first < 0 || frames == 0 || pcm == nullptr || frames > static_cast<size_t>(INT64_MAX)) return XC_ERR_ARG;
+    int64_t count = static_cast<int64_t>(frames);
+    if (first > INT64_MAX - count) return XC_ERR_ARG;
     std::lock_guard<std::mutex> lk(inst_mu_);
     if (epoch != (host ? host_inst_epoch_ : inst_epoch_)) return XC_ERR_STATE;
     if (!ready.load(std::memory_order_acquire)) return XC_ERR_STATE;
     auto& store = host ? host_inst : inst;
-    store.write(first, pcm, static_cast<int64_t>(frames));
-    return XC_OK;
+    const int64_t end = end_samples.load(std::memory_order_acquire);
+    const int64_t cap = store.capacity();
+    const int64_t bound = (end > 0 && end < cap) ? end : cap;
+    if (bound <= 0 || first >= bound) return XC_ERR_ARG;
+    if (count > bound - first) count = bound - first;
+    return store.write(first, pcm, count) ? XC_OK : XC_ERR_ARG;
 }
 
 uint32_t Track::inst_reset(bool host) {
     std::lock_guard<std::mutex> lk(inst_mu_);
     auto& epoch = host ? host_inst_epoch_ : inst_epoch_;
     auto& store = host ? host_inst : inst;
-    if (ready.load(std::memory_order_acquire)) store.clear(&sh_->retirer, sh_->gen.load(std::memory_order_acquire));
+    if (ready.load(std::memory_order_acquire)) store.clear(&sh_->retirer, &sh_->gen);
     if (host) host_inst_selected.store(false, std::memory_order_relaxed);
     return ++epoch;
 }

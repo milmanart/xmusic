@@ -1,12 +1,13 @@
 package win.milmanart.xmusic.audio
 
+import win.milmanart.xmusic.xlog
 import java.util.concurrent.atomic.AtomicLong
 
 private class XCoreEngine : AudioEngine {
-    private val h: Long = XCoreNative.engineCreate(48000, 0).also { check(it != 0L) { "xcore engine" } }
+    private val ptr = AtomicLong(XCoreNative.engineCreate(48000, 0).also { check(it != 0L) { "xcore engine" } })
 
     init {
-        EngineTap.handle = h
+        EngineTap.handle = ptr.get()
     }
     private val st = LongArray(10)
     private val ev = LongArray(3)
@@ -14,37 +15,62 @@ private class XCoreEngine : AudioEngine {
     override val version: String = XCoreNative.version()
 
     override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack {
+        val h = ptr.get()
+        check(h != 0L) { "xcore engine closed" }
         val t = XCoreNative.trackCreate(h, contentLength, indexEnd)
         check(t != 0L) { "xcore track" }
         return XCoreTrack(t)
     }
 
     override fun setTrack(track: AudioTrack?, startSample: Long) {
-        XCoreNative.engineSetTrack(h, (track as XCoreTrack?)?.handle ?: 0L, startSample)
+        val h = ptr.get()
+        if (h == 0L) return
+        val rc = XCoreNative.engineSetTrack(h, (track as XCoreTrack?)?.handle ?: 0L, startSample)
+        if (rc != 0) xlog("xcore: setTrack error $rc")
     }
 
     override fun setNext(track: AudioTrack?) {
-        XCoreNative.engineSetNext(h, (track as XCoreTrack?)?.handle ?: 0L)
+        val h = ptr.get()
+        if (h == 0L) return
+        val rc = XCoreNative.engineSetNext(h, (track as XCoreTrack?)?.handle ?: 0L)
+        if (rc != 0) xlog("xcore: setNext error $rc")
     }
 
     override fun play(fadeMs: Int) {
-        XCoreNative.enginePlay(h, fadeMs)
+        val h = ptr.get()
+        if (h == 0L) return
+        val rc = XCoreNative.enginePlay(h, fadeMs)
+        if (rc != 0) xlog("xcore: play failed ($rc)")
     }
 
     override fun pause(fadeMs: Int) {
-        XCoreNative.enginePause(h, fadeMs)
+        val h = ptr.get()
+        if (h == 0L) return
+        val rc = XCoreNative.enginePause(h, fadeMs)
+        if (rc != 0) xlog("xcore: pause error $rc")
     }
 
     override fun seek(sample: Long) {
-        XCoreNative.engineSeek(h, sample)
+        val h = ptr.get()
+        if (h == 0L) return
+        val rc = XCoreNative.engineSeek(h, sample)
+        if (rc != 0) xlog("xcore: seek failed ($rc)")
     }
 
-    override fun setVolume(volume: Float) = XCoreNative.engineSetVolume(h, volume)
-    override fun setVocalOff(on: Boolean) = XCoreNative.engineSetVocalOff(h, on)
+    override fun setVolume(volume: Float) {
+        val h = ptr.get()
+        if (h != 0L) XCoreNative.engineSetVolume(h, volume)
+    }
+
+    override fun setVocalOff(on: Boolean) {
+        val h = ptr.get()
+        if (h != 0L) XCoreNative.engineSetVocalOff(h, on)
+    }
 
     @Synchronized
     override fun status(): EngineStatus {
-        XCoreNative.engineStatus(h, st)
+        val h = ptr.get()
+        if (h != 0L) XCoreNative.engineStatus(h, st) else st.fill(0L)
         return EngineStatus(
             state = PlayState.entries[st[0].toInt().coerceIn(0, 3)],
             buffering = st[1] != 0L,
@@ -61,7 +87,8 @@ private class XCoreEngine : AudioEngine {
 
     @Synchronized
     override fun pollEvent(): EngineEvent? {
-        if (!XCoreNative.enginePollEvent(h, ev)) return null
+        val h = ptr.get()
+        if (h == 0L || !XCoreNative.enginePollEvent(h, ev)) return null
         return when (ev[0].toInt()) {
             1 -> EngineEvent.TrackEnded(ev[2])
             2 -> EngineEvent.TrackChanged(ev[2])
@@ -71,7 +98,18 @@ private class XCoreEngine : AudioEngine {
     }
 
     override fun stopDevice() {
-        XCoreNative.engineStop(h)
+        val h = ptr.get()
+        if (h != 0L) XCoreNative.engineStop(h)
+    }
+
+    @Synchronized
+    fun close() {
+        val h = ptr.getAndSet(0L)
+        if (h != 0L) {
+            if (EngineTap.handle == h) EngineTap.handle = 0L
+            XCoreNative.engineStop(h)
+            XCoreNative.engineDestroy(h)
+        }
     }
 }
 

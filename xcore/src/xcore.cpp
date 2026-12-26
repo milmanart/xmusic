@@ -26,14 +26,13 @@ std::atomic<int64_t> g_host_track_ids{0};
 extern "C" {
 
 xc_engine* xc_engine_create(int32_t sample_rate, int32_t period_ms) {
-    auto* h = new (std::nothrow) xc_engine;
-    if (!h) return nullptr;
-    h->e.reset(new (std::nothrow) xc::Engine(sample_rate, period_ms));
-    if (!h->e) {
-        delete h;
+    try {
+        auto h = std::make_unique<xc_engine>();
+        h->e = std::make_unique<xc::Engine>(sample_rate, period_ms);
+        return h.release();
+    } catch (...) {
         return nullptr;
     }
-    return h;
 }
 
 void xc_engine_destroy(xc_engine* e) { delete e; }
@@ -73,11 +72,14 @@ int xc_engine_poll_event(xc_engine* e, xc_event* out) {
 
 xc_track* xc_track_create(xc_engine* e, int64_t content_length, int64_t index_end) {
     if (!e || content_length <= 0) return nullptr;
-    auto* h = new (std::nothrow) xc_track;
-    if (!h) return nullptr;
-    h->t = std::make_shared<xc::Track>(e->e->next_track_id(), e->e->shared(), content_length, index_end);
-    h->owner = e;
-    return h;
+    try {
+        auto h = std::make_unique<xc_track>();
+        h->t = std::make_shared<xc::Track>(e->e->next_track_id(), e->e->shared(), content_length, index_end);
+        h->owner = e;
+        return h.release();
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void xc_track_release(xc_track* t) { delete t; }
@@ -143,13 +145,16 @@ int xc_mdx_inverse(const float* spec_in, float compensate, int16_t* pcm48_out, s
 
 xc_track* xc_host_track_create(int64_t content_length, int64_t index_end) {
     if (content_length <= 0) return nullptr;
-    auto* h = new (std::nothrow) xc_track;
-    if (!h) return nullptr;
-    // Its own Shared: callback_idle stays true and wake() is a no-op (no engine, no decoder worker).
-    auto sh = std::make_shared<xc::Shared>();
-    h->t = std::make_shared<xc::Track>(g_host_track_ids.fetch_add(1) + 1, sh, content_length, index_end);
-    h->owner = nullptr;
-    return h;
+    try {
+        auto h = std::make_unique<xc_track>();
+        // Its own Shared: callback_idle stays true and wake() is a no-op (no engine, no decoder worker).
+        auto sh = std::make_shared<xc::Shared>();
+        h->t = std::make_shared<xc::Track>(g_host_track_ids.fetch_add(1) + 1, sh, content_length, index_end);
+        h->owner = nullptr;
+        return h.release();
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 int64_t xc_host_track_decode(xc_track* t, int64_t from, int64_t to) {

@@ -63,16 +63,26 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import win.milmanart.xmusic.AppLanguage
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
+import win.milmanart.xmusic.innertube.ExploreView
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.Tile
 import win.milmanart.xmusic.offload.FocusModelOffer
+import win.milmanart.xmusic.personalization.ChoiceSource
+import win.milmanart.xmusic.personalization.HomeRecommendationUi
+import win.milmanart.xmusic.personalization.RecommendationCandidate
+import win.milmanart.xmusic.personalization.SelectionMeta
+import win.milmanart.xmusic.personalization.Telemetry
+import win.milmanart.xmusic.personalization.telemetryJson
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.update.UpdateControl
@@ -134,7 +144,12 @@ class ChromeState {
 
 val LocalChrome = staticCompositionLocalOf { ChromeState() }
 
-private data class Route(val page: Page, val tile: Tile? = null, val from: Page = Page.HOME)
+private data class Route(
+    val page: Page,
+    val tile: Tile? = null,
+    val from: Page = Page.HOME,
+    val selectionMeta: SelectionMeta? = null,
+)
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -145,7 +160,7 @@ fun App(
     version: String,
     updates: UpdateControl? = null,
     connect: ConnectClient? = null,
-    onGoogleSignIn: (suspend () -> Result<String>)? = null,
+    onGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? = null,
     onYouTubeSignIn: (() -> Unit)? = null,
     onYouTubeSignOut: (() -> Unit)? = null,
     onQrYouTubeSync: (suspend () -> Result<Unit>)? = null,
@@ -155,6 +170,22 @@ fun App(
     onFocusHostToggle: ((Boolean) -> Unit)? = null,
     focusModelOffer: FocusModelOffer? = null,
     onFocusModelAnswer: (Boolean) -> Unit = {},
+    focusModuleUndecided: Boolean = false,
+    onFocusModuleAnswer: (Boolean) -> Unit = {},
+    focusModuleOn: Boolean = false,
+    onFocusModuleToggle: ((Boolean) -> Unit)? = null,
+    onRecheckFocusModel: (() -> Unit)? = null,
+    ytSyncOffer: YtSyncOfferUi = YtSyncOfferUi(),
+    onShowYtSyncQr: (() -> Unit)? = null,
+    onRefreshYtSyncQr: (() -> Unit)? = null,
+    onCloseYtSyncQr: (() -> Unit)? = null,
+    homeRec: HomeRecommendationUi? = null,
+    onRecImpression: ((String) -> Unit)? = null,
+    onMoodChipsVisible: ((String, List<Pair<String, Int>>) -> Unit)? = null,
+    onCuratedTracks: ((moodCategoryId: String, playlistId: String, trackIds: List<String>) -> Unit)? = null,
+    onCandidatesDiscovered: ((List<RecommendationCandidate>) -> Unit)? = null,
+    personalizationCard: (@Composable () -> Unit)? = null,
+    modelsDevCard: (@Composable () -> Unit)? = null,
 ) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
@@ -195,38 +226,132 @@ fun App(
                 cache.homeFilter = null
                 cache.filteredHome = null
                 cache.library = null
+                cache.rankedFiltersSource = emptyList()
+                cache.rankedFilters = emptyList()
+                cache.rankedFiltersReady = false
+                cache.rankedFiltersSessionId = null
             }
         }
         var route by remember { mutableStateOf(Route(Page.HOME)) }
-        var artistReturn by remember { mutableStateOf<Route?>(null) }
+        LaunchedEffect(route) {
+            val r = route
+            Telemetry.log(
+                "page_open",
+                source = "NAV",
+                label = r.page.name,
+                payload = buildJsonObject {
+                    put("page", r.page.name)
+                    put("from", r.from.name)
+                    put("tileKind", r.tile?.kind?.name)
+                    put("tileId", r.tile?.id)
+                    put("tileTitle", r.tile?.title)
+                    r.selectionMeta?.let { m ->
+                        put("selectionSource", m.source.name)
+                        put("prompted", m.prompted)
+                        put("playlistId", m.playlistId)
+                        put("playlistTitle", m.playlistTitle)
+                        put("predictionId", m.predictionId)
+                        put("candidateId", m.candidateId)
+                        put("moodCategoryId", m.moodCategoryId)
+                        if (Telemetry.isDetailed()) {
+                            put("selectionMeta", telemetryJson.encodeToJsonElement(SelectionMeta.serializer(), m))
+                        }
+                    }
+                },
+            )
+        }
+        val catalogHistory = remember { mutableStateListOf<Pair<Route, Boolean>>() }
         var expanded by remember { mutableStateOf(false) }
         var showQueue by remember { mutableStateOf(false) }
         val catalogUri = LocalUriHandler.current
         var showDevices by remember { mutableStateOf(false) }
         var showQrSyncSheet by remember { mutableStateOf(false) }
+        var showYtSyncQr by remember { mutableStateOf(false) }
+        // Long-press actions of a song or a card.
+        var songActions by remember { mutableStateOf<Song?>(null) }
+        var tileActions by remember { mutableStateOf<Tile?>(null) }
         var qrAutoLaunch by remember { mutableStateOf(false) }
         val rail = if (route.page == Page.COLLECTION) route.from else route.page
+        fun openCatalog(tile: Tile, fromPlayer: Boolean, selectionMeta: SelectionMeta? = null) {
+            val current = route.tile
+            if (current != null && current.kind == tile.kind &&
+                (current.id.isNotBlank() && current.id == tile.id ||
+                    current.id.isBlank() && tile.id.isBlank() && current.title == tile.title)) {
+                expanded = false
+                return
+            }
+            if (route.page != Page.COLLECTION) catalogHistory.clear()
+            catalogHistory.add(route to fromPlayer)
+            route = Route(Page.COLLECTION, tile, rail, selectionMeta)
+            expanded = false
+        }
+        fun activeHomeFilterTitle(): String? =
+            if (route.page == Page.HOME && !cache.showingDiscovery) cache.homeFilter?.title else null
+        fun activeHomeMoodMeta(tile: Tile? = null): SelectionMeta? {
+            if (route.page != Page.HOME) return null
+            return if (!cache.showingDiscovery) {
+                cache.homeFilter?.let { activeFilter ->
+                    SelectionMeta(
+                        source = ChoiceSource.HOME_CHIP,
+                        playlistId = tile?.id,
+                        playlistTitle = tile?.title,
+                        shelfTitle = activeFilter.title,
+                        moodCategoryId = activeFilter.title,
+                        prompted = true,
+                        predictionId = homeRec?.predictionId,
+                    )
+                }
+            } else if (cache.exploreView == ExploreView.MOODS) {
+                cache.homeTopic?.let { topic ->
+                    SelectionMeta(
+                        source = ChoiceSource.HOME_CHIP,
+                        playlistId = tile?.id,
+                        playlistTitle = tile?.title,
+                        shelfTitle = topic.title,
+                        moodCategoryId = topic.title,
+                        prompted = true,
+                    )
+                }
+            } else null
+        }
         fun open(tile: Tile) {
             when (tile.kind) {
-                Tile.Kind.SONG -> tile.song?.let { player.playSong(it) }
+                Tile.Kind.SONG -> tile.song?.let {
+                    val meta = activeHomeMoodMeta() ?: SelectionMeta(
+                        source = if (route.page == Page.HOME) ChoiceSource.HOME_SHELF else ChoiceSource.LIBRARY,
+                    )
+                    player.playSong(it, meta)
+                }
                 Tile.Kind.PROFILE -> catalogUri.openUri("https://music.youtube.com/channel/${tile.id}")
                 Tile.Kind.PODCAST -> catalogUri.openUri("https://music.youtube.com/browse/${tile.id}")
                 Tile.Kind.UPLOAD -> catalogUri.openUri("https://music.youtube.com/watch?v=${tile.id}")
                 else -> {
-                artistReturn = null
-                    route = Route(Page.COLLECTION, tile, rail)
+                    val meta = if (tile.kind == Tile.Kind.PLAYLIST || tile.kind == Tile.Kind.ALBUM) {
+                        activeHomeMoodMeta(tile)
+                    } else null
+                    openCatalog(tile, false, meta)
                 }
             }
         }
+        // An artist or album page: «Назад» returns to the full-screen player when it was opened from there, and to the
+        // page behind it when it was opened from a list or the compact card.
+        val openArtistFromPage: (String, String) -> Unit = { id, name ->
+            openCatalog(Tile(Tile.Kind.ARTIST, id, name, "", null), false)
+        }
         fun leaveCollection() {
-            val previous = artistReturn
-            artistReturn = null
-            route = previous ?: Route(route.from)
-            if (previous != null && ui.current != null) expanded = true
+            val previous = catalogHistory.removeLastOrNull()
+            route = previous?.first ?: Route(route.from)
+            if (previous?.second == true && ui.current != null) expanded = true
+        }
+        // Closing the QR sheet ends the offer: its key never outlives the code on screen.
+        fun closeYtSyncQr() {
+            showYtSyncQr = false
+            onCloseYtSyncQr?.invoke()
         }
         PlatformBackHandler(enabled = showQrSyncSheet) { showQrSyncSheet = false }
         PlatformBackHandler(enabled = !showQrSyncSheet && showDevices) { showDevices = false }
-        PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && route.page == Page.COLLECTION && !expanded) { leaveCollection() }
+        PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && showYtSyncQr) { closeYtSyncQr() }
+        PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && !showYtSyncQr && route.page == Page.COLLECTION && !expanded) { leaveCollection() }
 
         val toasts = remember { mutableStateListOf<Pair<Long, String>>() }
         var clipboardNotice by remember { mutableStateOf<Pair<Long, String>?>(null) }
@@ -247,12 +372,16 @@ fun App(
         suspend fun runQuickGoogleQrSignIn(): Boolean {
             val c = connect ?: return false
             val picker = onGoogleSignIn ?: return false
-            val tok = picker().getOrElse { err ->
+            val ch = c.requestAuthChallenge("sign_in").getOrElse { err ->
+                toasts.add(Platform.monoMs() to (err.message ?: tr("Нет связи с сервером", "No connection to the server")))
+                return false
+            }
+            val tok = picker(ch).getOrElse { err ->
                 val msg = err.message ?: tr("Ошибка входа", "Sign-in error")
                 if (msg != tr("Вход отменён", "Sign-in cancelled")) toasts.add(Platform.monoMs() to msg)
                 return false
             }
-            val res = c.signInGoogle(tok)
+            val res = c.signInGoogle(tok, ch)
             if (res.isFailure) {
                 toasts.add(Platform.monoMs() to (res.exceptionOrNull()?.message ?: tr("Ошибка входа", "Sign-in error")))
                 return false
@@ -326,8 +455,43 @@ fun App(
                             },
                         ) { r ->
                             when (r.page) {
-                                Page.HOME -> HomePage(cache, yt, ytSignedIn, ::open, update, { player.playQueue(it, 0) }) { updates?.install() }
-                                Page.SEARCH -> SearchPage(cache, yt, player, ui, ::open)
+                                Page.HOME -> HomePage(
+                                    cache, yt, ytSignedIn, ::open, update,
+                                    {
+                                        player.playQueue(
+                                            it, 0,
+                                            activeHomeMoodMeta() ?: SelectionMeta(source = ChoiceSource.HOME_SHELF),
+                                        )
+                                    },
+                                    onInstall = {
+                                        Telemetry.log("update_install", source = "UPDATE", label = version)
+                                        updates?.install()
+                                    },
+                                    onOpenArtist = openArtistFromPage,
+                                    onSongLongPress = { songActions = it },
+                                    onTileLongPress = { tileActions = it },
+                                    homeRec = homeRec,
+                                    onRecImpression = onRecImpression,
+                                    onMoodChipsVisible = onMoodChipsVisible,
+                                    onCandidatesDiscovered = onCandidatesDiscovered,
+                                    onOpenTopic = { topic ->
+                                        Telemetry.log(
+                                            "topic_open",
+                                            source = "HOME",
+                                            label = topic.title,
+                                            payload = buildJsonObject {
+                                                put("from", "recommended_genres")
+                                            },
+                                        )
+                                        cache.showingDiscovery = true
+                                        cache.exploreView = ExploreView.MOODS
+                                        cache.discovery = null
+                                        cache.homeTopic = topic
+                                        cache.homeTopicShelves = null
+                                    },
+                                )
+                                Page.SEARCH -> SearchPage(cache, yt, player, ui, ::open, openArtistFromPage,
+                                    { songActions = it }, { tileActions = it })
                                 Page.LIBRARY -> LibraryPage(
                                     cache = cache,
                                     yt = yt,
@@ -343,13 +507,32 @@ fun App(
                                     onQuickSignIn = if (connect != null && onGoogleSignIn != null && onQrYouTubeSync != null) {
                                         { appScope.launch { runQuickGoogleQrSignIn() } }
                                     } else null,
+                                    onOpenArtist = openArtistFromPage,
+                                    onCandidatesDiscovered = onCandidatesDiscovered,
+                                    onSongLongPress = { songActions = it },
+                                    onTileLongPress = { tileActions = it },
                                 )
                                 Page.SETTINGS -> SettingsPage(
-                                    theme, { theme = it; prefs.put("ui.theme", it) },
-                                    quality, { quality = it; prefs.put("audio.quality", it.name) },
-                                    version, update, { updates?.install() },
-                                    onCheckUpdate = if (updates != null) { { updates.checkNow(true) } } else null,
-                                    onAutoCheckUpdate = if (updates != null) { { updates.checkNow(false) } } else null,
+                                    theme, { next ->
+                                        Telemetry.log("setting_theme", source = "SETTINGS", payload = buildJsonObject {
+                                            put("from", theme)
+                                            put("to", next)
+                                        })
+                                        theme = next; prefs.put("ui.theme", next)
+                                    },
+                                    quality, { next ->
+                                        Telemetry.log("setting_quality", source = "SETTINGS", payload = buildJsonObject {
+                                            put("from", quality.name)
+                                            put("to", next.name)
+                                        })
+                                        quality = next; prefs.put("audio.quality", next.name)
+                                    },
+                                    version, update, {
+                                        Telemetry.log("update_install", source = "UPDATE", label = version)
+                                        updates?.install()
+                                    },
+                                    onCheckUpdate = if (updates != null) { { Telemetry.log("update_check", source = "SETTINGS", label = "manual"); updates.checkNow(true) } } else null,
+                                    onAutoCheckUpdate = if (updates != null) { { Telemetry.log("update_check", source = "SETTINGS", label = "auto"); updates.checkNow(false) } } else null,
                                     connect, connectUi, onGoogleSignIn,
                                     ytSignedIn, onYouTubeSignIn, onYouTubeSignOut,
                                     onQrYouTubeSync = onQrYouTubeSync,
@@ -359,10 +542,33 @@ fun App(
                                     onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
                                     developerMode = developerMode,
                                     onDeveloperMode = {
+                                        Telemetry.log("setting_developer_mode", source = "SETTINGS", label = if (it) "on" else "off", payload = buildJsonObject {
+                                            put("enabled", it)
+                                        })
                                         prefs.put("ui.developer_mode", if (it) "1" else null)
                                         developerMode = it
                                     },
                                     onCopyFocusDiagnostics = onCopyFocusDiagnostics,
+                                    focusModuleOn = focusModuleOn,
+                                    onFocusModuleToggle = { on ->
+                                        Telemetry.log("setting_focus_module", source = "SETTINGS", label = if (on) "on" else "off", payload = buildJsonObject {
+                                            put("enabled", on)
+                                        })
+                                        onFocusModuleToggle?.invoke(on)
+                                    },
+                                    onRecheckFocusModel = onRecheckFocusModel?.let { recheck ->
+                                        {
+                                            // The probe needs the model to itself: the module must be on and Focus off.
+                                            if (!focusModuleOn) {
+                                                toasts.add(Platform.monoMs() to
+                                                    tr("Сначала включите модуль шумоподавления",
+                                                        "Turn on the noise-cancelling module first"))
+                                            } else if (ui.vocalOff) {
+                                                toasts.add(Platform.monoMs() to
+                                                    tr("Сначала выключите Focus", "Turn Focus off first"))
+                                            } else recheck()
+                                        }
+                                    },
                                     onCopyPlaybackDiagnostics = copyText?.let { copy ->
                                         {
                                             val history = yt.playbackDiagnostics()
@@ -374,15 +580,44 @@ fun App(
                                     onTab = ::openSettingsTab,
                                     focusHost = focusHost,
                                     onFocusHostToggle = onFocusHostToggle,
+                                    deviceName = prefs.get("connect.name").orEmpty(),
+                                    onDeviceNameSave = { name ->
+                                        val clean = name.trim().take(64)
+                                        Telemetry.log("setting_device_name", source = "SETTINGS", payload = buildJsonObject {
+                                            put("length", clean.length)
+                                            put("empty", clean.isEmpty())
+                                        })
+                                        prefs.put("connect.name", clean.takeIf { it.isNotEmpty() })
+                                        if (clean.isNotEmpty() && connect != null) {
+                                            appScope.launch { connect.updateDeviceName(clean) }
+                                        }
+                                    },
+                                    onPlayHistory = { tid, title ->
+                                        player.playSong(Song(tid, title), SelectionMeta(source = ChoiceSource.HISTORY))
+                                    },
+                                    onOpenYtSyncQr = if (onShowYtSyncQr != null) {
+                                        { onShowYtSyncQr(); showYtSyncQr = true }
+                                    } else null,
                                     language = language,
-                                    onLanguage = { language = it; AppLanguage.setChoice(it) },
+                                    onLanguage = {
+                                        Telemetry.log("setting_language", source = "SETTINGS", payload = buildJsonObject {
+                                            put("from", language)
+                                            put("to", it)
+                                        })
+                                        language = it; AppLanguage.setChoice(it)
+                                    },
+                                    downloads = player.downloads,
+                                    personalizationCard = personalizationCard,
+                                    modelsDevCard = modelsDevCard,
                                 )
                                 Page.COLLECTION -> {
                                     val tile = r.tile ?: return@AnimatedContent
                                     if (tile.kind == Tile.Kind.ARTIST) {
-                                        ArtistPage(tile, yt, player, ui, ::leaveCollection, copyText)
+                                        ArtistPage(tile, yt, player, ui, ::leaveCollection, copyText, openArtistFromPage,
+                                            { songActions = it }, ::open)
                                     } else {
-                                        CollectionPage(tile, yt, player, ui)
+                                        CollectionPage(tile, yt, player, ui, openArtistFromPage, r.selectionMeta, onCuratedTracks,
+                                            { songActions = it })
                                     }
                                 }
                             }
@@ -393,6 +628,11 @@ fun App(
                         Modifier.align(Alignment.BottomCenter).padding(bottom = chromeHeight + 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
+                        ui.volumeHud?.let { hud ->
+                            Text(hud, style = t(15, FontWeight.SemiBold, x.onSurface),
+                                modifier = Modifier.glass(RoundedCornerShape(18.dp), x.glassFillStrong)
+                                    .padding(horizontal = 18.dp, vertical = 10.dp))
+                        }
                         for (toast in toasts.toList()) {
                             androidx.compose.runtime.key(toast.first) {
                                 var shown by remember { mutableStateOf(false) }
@@ -429,7 +669,7 @@ fun App(
                             .onSizeChanged { chrome.railHeightPx = it.height },
                     ) {
                         Rail(rail, chrome.railShown) { p ->
-                            artistReturn = null
+                            catalogHistory.clear()
                             route = Route(p)
                         }
                     }
@@ -443,11 +683,9 @@ fun App(
                         haze = haze,
                         onExpand = { if (ui.current != null) expanded = true },
                         onCollapse = { expanded = false },
-                        onOpenArtist = { id, name ->
-                            artistReturn = route
-                            route = Route(Page.COLLECTION, Tile(Tile.Kind.ARTIST, id, name, "", null), rail)
-                            expanded = false
-                        },
+                        onOpenArtist = { id, name -> openCatalog(Tile(Tile.Kind.ARTIST, id, name, "", null), true) },
+                        onOpenArtistFromBar = openArtistFromPage,
+                        onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), true) },
                         onCopyText = copyText,
                         signedIn = ytSignedIn,
                         onSignIn = onYouTubeSignIn,
@@ -475,11 +713,49 @@ fun App(
                                     .padding(horizontal = 16.dp, vertical = 9.dp))
                         }
                     }
-                    if (showQueue) QueueSheet(ui, player) { showQueue = false }
+                    songActions?.let { song ->
+                        SongActionsSheet(
+                            song = song,
+                            onPlayNext = {
+                                player.playNext(song)
+                                toasts.add(Platform.monoMs() to
+                                    tr("Добавлено в плейлист: {t}", "Added to playlist: {t}").replace("{t}", song.title))
+                            },
+                            onEnqueue = { player.enqueue(song) },
+                            onDownload = player.downloads?.let { { it.save(listOf(song)) } },
+                            onCopy = copyText?.let { { it(song.title + " — " + song.artistLine) } },
+                            onOpenArtist = song.artistIds.firstOrNull { it.isNotBlank() }?.let { id ->
+                                { openCatalog(Tile(Tile.Kind.ARTIST, id, song.artists.firstOrNull().orEmpty(), "", null), false) }
+                            },
+                            onOpenAlbum = song.albumId?.takeIf { it.isNotBlank() }?.let { id ->
+                                { openCatalog(Tile(Tile.Kind.ALBUM, id, song.album.orEmpty(), "", null), false) }
+                            },
+                            onClose = { songActions = null },
+                        )
+                    }
+                    tileActions?.let { tile ->
+                        TileActionsSheet(
+                            tile = tile,
+                            onOpen = { open(tile) },
+                            onPlayNext = tile.song?.let { song -> { player.playNext(song) } },
+                            onEnqueue = tile.song?.let { song -> { player.enqueue(song) } },
+                            onDownload = tile.song?.let { song -> player.downloads?.let { { it.save(listOf(song)) } } },
+                            onCopy = copyText?.let { { it(tile.title) } },
+                            onClose = { tileActions = null },
+                        )
+                    }
+                    if (showQueue) QueueSheet(ui, player,
+                        onSongLongPress = { songActions = it },
+                        onOpenArtist = { id, name ->
+                            showQueue = false
+                            openCatalog(Tile(Tile.Kind.ARTIST, id, name, "", null), false)
+                        },
+                        onClose = { showQueue = false })
                     if (showDevices && connect != null) {
                         DevicesSheet(
                             ui = connectUi,
                             connect = connect,
+                            player = player,
                             onClose = { showDevices = false },
                             onOpenSettings = {
                                 showDevices = false; expanded = false
@@ -500,9 +776,22 @@ fun App(
                             onToast = { msg -> toasts.add(Platform.monoMs() to msg) },
                         )
                     }
+                    if (showYtSyncQr) {
+                        YtSyncShowSheet(
+                            offer = ytSyncOffer,
+                            onRefresh = { onRefreshYtSyncQr?.invoke() },
+                            onClose = ::closeYtSyncQr,
+                        )
+                    }
                     // A missing Focus model: the whole app asks once, at the root, before anything is downloaded.
+                    if (focusModuleUndecided) FocusModuleDialog(onFocusModuleAnswer)
                     if (focusModelOffer != null) {
                         FocusModelDialog(focusModelOffer, onFocusModelAnswer)
+                    }
+                    connectUi.pendingPairConfirm?.let { req ->
+                        PairConfirmDialog(req) { approve ->
+                            connect?.let { c -> appScope.launch { c.respondPairConfirm(req.reqId, approve) } }
+                        }
                     }
                 }
             }

@@ -667,4 +667,36 @@ class FocusHostCoreTest {
         }
     }
 
+    @Test
+    fun stalledOpenJobTimesOutAndFutureEpochFrameIsIgnored() = runBlocking {
+        val timing = HostTiming(
+            jobWaitMs = 20L,
+            bufferPollMs = 2L,
+            needIdleMs = 30L,
+            needRepeatMs = 150L,
+            earlyHoldMs = 100L,
+            earlyMaxBytes = 8 * 1024 * 1024,
+            idleCloseMs = 5_000L,
+            idleGcMs = 30L,
+            jobStallMs = 80L,
+        )
+        val h = Harness(total = 3 * STEP, timing = timing)
+        try {
+            h.attach()
+            h.awaitLoop()
+            h.open(until = STEP)
+            h.awaitLoop()
+            assertEquals(1, h.core.jobsActive.value)
+            // Future epoch (2 instead of 1) must not feed data into job 1.
+            h.link.push(XaFrame(XaFrame.KIND_SRC_DATA, 0, job = 1, epoch = 2, offset = 0L, seq = 0, payload = ByteArray(100)))
+            h.awaitLoop()
+            assertEquals(0, h.separator.calls.value)
+            waitUntil(what = "stalled job closes and sends timeout") {
+                h.core.jobsActive.value == 0 && h.messages("job.error").any { it.strOf("code") == "timeout" }
+            }
+        } finally {
+            h.close()
+        }
+    }
+
 }

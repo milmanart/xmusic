@@ -51,6 +51,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.audio.MdxNative
 import win.milmanart.xmusic.crashLogger
+import win.milmanart.xmusic.diagnostics.DiagCode
+import win.milmanart.xmusic.diagnostics.DiagSeverity
+import win.milmanart.xmusic.diagnostics.StructuredLog
 import win.milmanart.xmusic.offload.FocusModelOffer
 import win.milmanart.xmusic.offload.FocusOfferKind
 import win.milmanart.xmusic.offload.LocalFocus
@@ -69,6 +72,7 @@ import kotlin.math.min
 class LocalFocusEngine(
     private val context: Context,
     private val http: HttpClient,
+    private val prefs: win.milmanart.xmusic.innertube.Prefs,
 ) : LocalFocus {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val scope = CoroutineScope(
@@ -90,10 +94,20 @@ class LocalFocusEngine(
     private class OfferDeclined : Exception("model download declined")
     private class NpuNeedsRestart : Exception("the NPU appears after an app restart")
 
+    /** The backend the one-time benchmark pinned; null until it ran, and then never switched. */
+    @Volatile private var pinned: String? = prefs.get(PIN_KEY)?.takeIf { it.isNotBlank() }
+    /** The benchmark runs without dialogs: the module question at install already answered them. */
+    @Volatile private var noQuestions = false
+
     @Volatile private var active = false
     private var nowProvider: (() -> OffloadNow?)? = null
     private var workerJob: Job? = null
     private val workerLock = Mutex()
+    /** Serializes the one-time benchmark with the worker: Focus waits for the pin instead of using a fallback chain. */
+    private val benchmarkLock = Mutex()
+    private var benchmarkJob: Job? = null
+    /** True while a candidate is being measured: no tier fallback may happen behind the benchmark's back. */
+    @Volatile private var benchmarking = false
     @Volatile private var retryAt = 0L
     private var idleUnloadJob: Job? = null
 
@@ -119,6 +133,8 @@ class LocalFocusEngine(
     private var npuRetryAt = 0L
     private var npuRetries = 0
     private var npuBroken = false
+    /** The NPU tiers are restarted from the top once per activation, not after every demotion. */
+    private var tierRestartUsed = false
     @Volatile private var activeModelFile: File? = null
     private val candidateContext by lazy {
         // In files/, not cache/: Android clears the cache under storage pressure, and a lost context means minutes
@@ -133,7 +149,37 @@ class LocalFocusEngine(
     }
     private var inputName: String = "input"
     @Volatile private var backendName: String = ""
-    private val diagnostics = FocusDiagnostics(REALTIME_DEMOTE_MS)
+    private val diagnostics = FocusDiagnostics(
+        blockMs = REALTIME_DEMOTE_MS,
+        prefs = prefs,
+        contextProvider = { readThermalAndSaver() },
+    )
+    private fun readThermalAndSaver(): Pair<Int, Boolean> {
+        val pm = runCatching { context.getSystemService(android.os.PowerManager::class.java) }.getOrNull()
+        val thermal = if (Build.VERSION.SDK_INT >= 29) runCatching { pm?.currentThermalStatus ?: -1 }.getOrDefault(-1) else -1
+        val saver = runCatching { pm?.isPowerSaveMode == true }.getOrDefault(false)
+        return thermal to saver
+    }
+    private fun currentPinFingerprint(candidates: List<String>): String =
+        computeFocusPinFingerprint(pack.manifest, candidates, Build.FINGERPRINT.orEmpty())
+    private fun verifyPinFingerprint(candidates: List<String>) {
+        val curPin = pinned ?: return
+        val expected = currentPinFingerprint(candidates)
+        val stored = prefs.get(PIN_FINGERPRINT_KEY)
+        if (stored != expected) {
+            pinned = null
+            prefs.put(PIN_KEY, null)
+            prefs.put(PIN_FINGERPRINT_KEY, null)
+            diagnostic("pin invalidated ($curPin): fingerprint changed")
+            StructuredLog.record(
+                code = DiagCode.FOCUS_PIN_INVALIDATED,
+                severity = DiagSeverity.INFO,
+                params = mapOf("old_pin" to curPin, "reason" to if (stored == null) "unversioned" else "fingerprint_changed"),
+                monoMs = Platform.monoMs(),
+                utcMs = Platform.nowMs(),
+            )
+        }
+    }
     private var firstChunkForSession = true
     private var candidateProfile: OrtSession? = null
     private var candidateProfileBlocks = 0
@@ -198,8 +244,47 @@ class LocalFocusEngine(
         offerAnswer?.complete(accept)
     }
 
+    /**
+     * The user's choice of the noise-cancelling module (first-run dialog or Settings). Off persists the refusal and
+     * stops any running probe/session; turning it back on runs the one-time benchmark if no model is pinned yet.
+     */
+    fun setModuleEnabled(on: Boolean) {
+        prefs.put(MODULE_KEY, if (on) "1" else "0")
+        if (on) {
+            offerDeclined = false
+            if (pinned == null) startBenchmark()
+            scope.launch {
+                if (active || hostEnabled) {
+                    stopWorker()
+                    startWorker()
+                }
+                if (active && session == null && lite == null) _state.value = LocalFocusState.Loading
+                else if (!active && !hostEnabled && _state.value is LocalFocusState.Unavailable) _state.value = LocalFocusState.Idle
+            }
+        } else {
+            offerDeclined = true
+            benchmarkJob?.cancel()
+            benchmarkJob = null
+            noQuestions = false
+            scope.launch {
+                closeSession()
+                stopWorker()
+                hostFailed = true
+                failHostQueue()
+                _state.value = LocalFocusState.Unavailable(
+                    "module off",
+                    tr("Модуль шумоподавления не подключён", "The noise-cancelling module is not enabled"),
+                )
+            }
+        }
+    }
+
     /** Shows the download question (the app renders [LocalFocusState.NeedsConsent]) and waits for the answer. */
     private suspend fun askOffer(offer: FocusModelOffer): Boolean {
+        if (noQuestions) {
+            diagnostic("download auto-accepted (the module was enabled at install)")
+            return true
+        }
         val answer = CompletableDeferred<Boolean>()
         offerAnswer?.cancel()
         offerAnswer = answer
@@ -424,6 +509,7 @@ class LocalFocusEngine(
         }
         val staticModel = ensureStaticModel(ensureModel())
         activeModelFile = staticModel
+        if (active) _state.value = LocalFocusState.Loading
         return staticModel
     }
 
@@ -447,6 +533,11 @@ class LocalFocusEngine(
 
         while ((active || hostEnabled) && scope.isActive) {
             maybeUsePreparedQnn()
+            if (session == null && lite == null) {
+                // No model yet (the NPU is being prepared or retried): never run the STFT without a session behind it.
+                waitForWork(120)
+                continue
+            }
             val n = nowProvider?.invoke()
 
             // One scheduler for both: serve the queued host job whose client is closer to starving, if it needs the
@@ -538,7 +629,7 @@ class LocalFocusEngine(
             }
             if (ok) {
                 lastChunkMs = Platform.monoMs() - tChunk0
-                if (backendTier < 4 && backendName != QNN_PORTABLE_BACKEND) {
+                if (pinned == null && backendTier < 4 && backendName != QNN_PORTABLE_BACKEND) {
                     if (!warmupDone) {
                         warmupDone = true
                         slowChunks = 0
@@ -684,13 +775,24 @@ class LocalFocusEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // A broken accelerator must not loop: this process goes on with the ONNX CPU path.
-                diagnostic("${l.label} failed (${e.message}), switching to the CPU model")
+                diagnostic("${l.label} failed (${e.message})")
                 liteBroken = true
                 closeSession()
+                if (pinned != null || benchmarking) {
+                    // A pinned LiteRT model is never swapped for another tier, and a benchmark candidate fails on
+                    // its own instead of dragging the ONNX fallback chain into the measurement.
+                    if (pinned != null && active) {
+                        _state.value = LocalFocusState.Unavailable(
+                            "pinned backend failed",
+                            tr("Модель Фокуса не отвечает", "The Focus model does not answer"),
+                        )
+                    }
+                    return false
+                }
+                // Unpinned fallback only (legacy/tests): try the next tier instead of looping on a broken accelerator.
                 val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
                 backendTier = 4
-                openTierSession(ortEnv, cpuModel(FocusOfferKind.CPU_AFTER_NPU_FAIL))
+                openTierSession(ortEnv) { cpuModel(FocusOfferKind.CPU_AFTER_NPU_FAIL) }
                 publishLocalActive()
                 return false
             }
@@ -720,11 +822,11 @@ class LocalFocusEngine(
                 }
                 break
             } catch (e: OrtException) {
-                if (backendTier < 4 && attempt < 4) {
+                if (pinned == null && !benchmarking && backendTier < 4 && attempt < 4) {
                     val failedContext = backendName == QNN_PORTABLE_BACKEND && e.code == OrtException.OrtErrorCode.ORT_EP_FAIL
                     diagnostic("$backendName failed (${e.message}), demoting tier")
                     demoteBackend(ortEnv)
-                    if (failedContext) rebuildFailedQnnContext(ortEnv)
+                    if (failedContext) rebuildFailedQnnContext()
                     publishLocalActive()
                 } else {
                     throw e
@@ -808,6 +910,7 @@ class LocalFocusEngine(
                 part.delete()
             }
             xlog("localFocus: model ready (${target.length()} bytes)")
+            if (active) _state.value = LocalFocusState.Loading
             target
         } catch (t: Throwable) {
             part.delete()
@@ -818,18 +921,22 @@ class LocalFocusEngine(
     private suspend fun ensureStaticModel(rawModelFile: File): File = withContext(Dispatchers.IO) {
         val dir = rawModelFile.parentFile ?: File(context.filesDir, "models").apply { mkdirs() }
         val target = File(dir, STATIC_MODEL_FILE)
-        val expectedSize = rawModelFile.length() - 20L
-        if (target.isFile && (target.length() == expectedSize || target.length() == rawModelFile.length())) {
+        val meta = File(dir, "$STATIC_MODEL_FILE.meta")
+        val expectedMeta = "v1|${rawModelFile.length()}|$MODEL_SHA256|batch=1"
+        if (target.isFile && target.length() > 0L && meta.isFile &&
+            runCatching { meta.readText().trim() == expectedMeta }.getOrDefault(false)) {
             return@withContext target
         }
         val t0 = Platform.monoMs()
         val patched = runCatching { OnnxStaticPatcher.freezeBatchSize(rawModelFile, target) }
             .onFailure {
                 target.delete()
+                meta.delete()
                 xlog("localFocus: static model patch failed (${it.message})")
             }
             .getOrDefault(false)
         if (patched && target.isFile) {
+            runCatching { meta.writeText(expectedMeta) }
             xlog("localFocus: static model ready (${target.length()} B) in ${Platform.monoMs() - t0}ms")
             target
         } else {
@@ -839,6 +946,24 @@ class LocalFocusEngine(
 
     private suspend fun ensureSession() = withContext(Dispatchers.IO) {
         if (session != null || lite != null) return@withContext
+        when (prefs.get(MODULE_KEY)) {
+            "0" -> {
+                _state.value = LocalFocusState.Unavailable(
+                    "module off",
+                    tr("Модуль шумоподавления не подключён", "The noise-cancelling module is not enabled"),
+                )
+                return@withContext
+            }
+            null -> {
+                _state.value = LocalFocusState.Unavailable(
+                    "module not configured",
+                    tr("Модуль шумоподавления не настроен", "The noise-cancelling module is not set up"),
+                )
+                return@withContext
+            }
+        }
+        acceleratorStartTimedOut = false  // a new activation gets a fresh start
+        tierRestartUsed = false
         if (active) _state.value = LocalFocusState.Loading
         diagnostic("initializing ONNX Runtime")
         val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
@@ -847,28 +972,252 @@ class LocalFocusEngine(
         }
         diagnostic("device: ${device.label.ifBlank { "unknown SoC" }}, ${device.cores} cores, " +
             "${device.maxFreqMhz} MHz, ${device.ramMb} MB RAM${if (device.weakCpu) ", weak CPU" else ""}")
-        if (npuCandidate()) {
-            backendTier = 4
-            ensurePack()
-            if (active) _state.value = LocalFocusState.Loading
-            if (qnnDevice(OrtHardwareDeviceType.NPU) == null) {
-                refreshQnnDevices(ortEnv)
-                // Not the CPU model on top of the pack just downloaded: the next start sees the NPU with its skels.
-                if (qnnDevice(OrtHardwareDeviceType.NPU) == null) throw NpuNeedsRestart()
+        benchmarkLock.withLock {
+            if (prefs.get(MODULE_KEY) != "1") {
+                _state.value = LocalFocusState.Unavailable(
+                    "module off",
+                    tr("Модуль шумоподавления не подключён", "The noise-cancelling module is not enabled"),
+                )
+                return@withLock
             }
-            if (candidateContext.isFile) maybeUsePreparedQnn()
-            if (session == null && !candidateContext.isFile && !candidateRejected) {
-                // First start on this firmware: wait for the NPU compilation instead of fetching the CPU model.
-                if (active) _state.value = LocalFocusState.Compiling
-                prepareQnnContext(ortEnv)
-                candidatePreparation?.join()
-                maybeUsePreparedQnn()
+            // Check pin compatibility against pack hashes, runtime/candidates, policy, OS fingerprint, and app version.
+            verifyPinFingerprint(benchmarkCandidates())
+            // The module is on but the process died during the first probe (or this is a restored older install):
+            // finish the one-time probe now. There is no silent fallback to the old multi-tier chain.
+            if (pinned == null) {
+                if (active) _state.value = LocalFocusState.Loading
+                benchmarkLocked(force = false)
             }
-            if (session == null) createCpuSession(ortEnv, cpuModel(FocusOfferKind.CPU_AFTER_NPU_FAIL))
-        } else {
-            if (liteCandidate()) openLite()
-            if (lite == null) openTierSession(ortEnv, cpuModel(FocusOfferKind.CPU))
+            val pin = pinned
+            if (pin == null) {
+                diagnostic("no pinned Focus model")
+                if (active) {
+                    _state.value = LocalFocusState.Unavailable(
+                        "no working model",
+                        tr("Не удалось подобрать модель Фокуса", "Could not pick a Focus model"),
+                    )
+                }
+            } else {
+                if (active) _state.value = LocalFocusState.Loading
+                // The benchmark already chose this phone's model: it is opened and kept, never switched.
+                runCatching { openPinned(pin, ortEnv) }
+                    .onFailure { diagnostic("pinned $pin failed (${it.message})") }
+                if (session == null && lite == null && active) {
+                    _state.value = LocalFocusState.Unavailable(
+                        "pinned backend failed",
+                        tr("Модель Фокуса не отвечает", "The Focus model does not answer"),
+                    )
+                }
+            }
         }
+    }
+
+    /** Opens exactly the backend [pin] names; nothing else is tried. */
+    private suspend fun openPinned(pin: String, ortEnv: OrtEnvironment) {
+        when (pin) {
+            PIN_U16U8 -> {
+                check(device.vendor == SocVendor.QUALCOMM && supportsQnnPlugin()) { "QNN is Qualcomm-only" }
+                backendTier = 4
+                ensurePack()
+                if (qnnDevice(OrtHardwareDeviceType.NPU) == null) {
+                    refreshQnnDevices(ortEnv)
+                    if (qnnDevice(OrtHardwareDeviceType.NPU) == null) throw NpuNeedsRestart()
+                }
+                if (candidateContext.isFile) maybeUsePreparedQnn()
+                if (session == null && !candidateContext.isFile) {
+                    if (active) _state.value = LocalFocusState.Compiling
+                    prepareQnnContext(ortEnv)
+                    candidatePreparation?.join()
+                    maybeUsePreparedQnn()
+                }
+            }
+            PIN_HTP_FP16, PIN_HYBRID -> {
+                check(device.vendor == SocVendor.QUALCOMM && supportsQnnPlugin()) { "QNN is Qualcomm-only" }
+                val tier = if (pin == PIN_HTP_FP16) 0 else 2
+                backendTier = tier
+                val opened = openAcceleratedTier(ortEnv, cpuModel(FocusOfferKind.CPU_AFTER_NPU_FAIL),
+                    allowPartialCpu = true)
+                if (opened && backendTier != tier) closeSession()  // it walked on: a pinned model never switches
+            }
+            PIN_LITE_NPU -> {
+                backendTier = 4
+                openLitePinned(requireNpu = true, requireGpu = false)
+            }
+            PIN_LITE_GPU -> {
+                backendTier = 4
+                openLitePinned(requireNpu = false, requireGpu = true)
+            }
+            PIN_CPU -> {
+                backendTier = 4
+                diagnostic("starting CPU session (pinned)")
+                createCpuSession(ortEnv, cpuModel(FocusOfferKind.CPU))
+            }
+            else -> error("unknown Focus model pin: $pin")
+        }
+    }
+
+    /**
+     * The one-time probe after the module is enabled: opens the candidates for this phone in the owner's order
+     * (Qualcomm QNN NPU tiers, MediaTek LiteRT NPU, LiteRT GPU on every supported chip, CPU last), measures the
+     * real-time factor on a synthetic block and pins the first one that holds real time. Runs in the background;
+     * Focus itself uses the pinned model from then on. Serialized by [benchmarkLock] with the worker.
+     */
+    private suspend fun benchmarkLocked(force: Boolean): String? = withContext(Dispatchers.IO) {
+        if (!force && pinned != null) return@withContext pinned
+        val oldPin = pinned
+        val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
+        synchronized(qnnLock) { qnnDevices ?: discoverQnnDevices(ortEnv).also { qnnDevices = it } }
+        val candidates = benchmarkCandidates()
+        diagnostic("benchmark candidates: ${candidates.joinToString(" -> ")}")
+        val pcm = ShortArray(MdxNative.CHUNK_48 * 2) { kotlin.random.Random.nextInt(-4000, 4000).toShort() }
+        val spec = FloatArray(MdxNative.SPEC_FLOATS)
+        val out = ShortArray(MdxNative.STEP_48 * 2)
+        val speeds = LinkedHashMap<String, Double>()
+        // Each candidate is measured as a standalone session: no old pin and no automatic tier fallback behind it.
+        pinned = null
+        benchmarking = true
+        liteBroken = false
+        npuBroken = false
+        candidateRejected = false
+        acceleratorStartTimedOut = false
+        tierRestartUsed = false
+        noQuestions = true
+        try {
+            for (pin in candidates) {
+                closeSession()
+                val opened = runCatching { openPinned(pin, ortEnv) }.isSuccess && (session != null || lite != null)
+                if (!opened) {
+                    diagnostic("benchmark $pin: could not open")
+                    liteBroken = false
+                    continue
+                }
+                try {
+                    repeat(2) { if (!inferChunk(pcm, spec, out)) error("warmup failed") }
+                    val times = (0 until 5).map {
+                        val t0 = Platform.monoMs()
+                        if (!inferChunk(pcm, spec, out)) error("run failed")
+                        Platform.monoMs() - t0
+                    }
+                    val median = times.sorted()[times.size / 2].coerceAtLeast(1)
+                    val speed = REALTIME_DEMOTE_MS.toDouble() / median
+                    speeds[pin] = speed
+                    diagnostic("benchmark " + pin + ": " + median + " ms per block, " +
+                        String.format(java.util.Locale.ROOT, "%.2f", speed) + "x")
+                    // The first candidate that holds real time is the one: nothing slower is downloaded or measured.
+                    if (speed >= MIN_BENCHMARK_SPEED) break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    diagnostic("benchmark $pin failed (${t::class.simpleName}: ${t.message})")
+                    liteBroken = false
+                }
+            }
+            val chosen = speeds.entries.firstOrNull { it.value >= MIN_BENCHMARK_SPEED }?.key
+                ?: speeds.maxByOrNull { it.value }?.key
+            if (chosen != null) {
+                prefs.put(PIN_KEY, chosen)
+                prefs.put(PIN_FINGERPRINT_KEY, currentPinFingerprint(candidates))
+                pinned = chosen
+                val chosenSpeed = speeds.getValue(chosen)
+                diagnostic("benchmark pinned " + chosen + " (" +
+                    String.format(java.util.Locale.ROOT, "%.2f", chosenSpeed) + "x)" +
+                    if (chosenSpeed < MIN_BENCHMARK_SPEED) " [below_realtime]" else "")
+            } else {
+                pinned = oldPin
+                diagnostic("benchmark found no working model" + if (oldPin != null) ", keeping $oldPin" else "")
+            }
+            chosen ?: oldPin
+        } catch (e: CancellationException) {
+            pinned = oldPin
+            throw e
+        } finally {
+            benchmarking = false
+            noQuestions = false
+            closeSession()
+            if (!active && !hostEnabled) _state.value = LocalFocusState.Idle
+        }
+    }
+
+    suspend fun benchmark(): String? = benchmarkLock.withLock { benchmarkLocked(force = false) }
+
+    /** Starts the one-time probe in the background (call it right after the module question is answered «Да»). */
+    fun startBenchmark() {
+        if (benchmarkJob?.isActive == true) return
+        benchmarkJob = scope.launch {
+            benchmarkLock.withLock { benchmarkLocked(force = false) }
+        }
+    }
+
+    /**
+     * Developer action: measure again without clearing the current pin until a new winner exists. The normal run
+     * measures once per device — the answer to the module question is kept, and [PIN_KEY] survives reboots and app
+     * updates, so nothing re-checks on its own.
+     */
+    fun recheckModel() {
+        if (prefs.get(MODULE_KEY) != "1") {
+            diagnostic("recheck skipped: module is off")
+            return
+        }
+        if (active || hostEnabled) {
+            diagnostic("recheck skipped: Focus is busy")
+            return
+        }
+        if (benchmarkJob?.isActive == true) return
+        benchmarkJob = scope.launch {
+            benchmarkLock.withLock {
+                if (!active && !hostEnabled) benchmarkLocked(force = true)
+            }
+        }
+    }
+
+    private fun benchmarkCandidates(): List<String> {
+        val qnnAvailable = device.vendor == SocVendor.QUALCOMM && supportsQnnPlugin() && hasPortableQnn &&
+            (qnnDevice(OrtHardwareDeviceType.NPU) != null || device.htpArch != null)
+        val liteAvailable = pack.liteModel != null &&
+            Build.SUPPORTED_ABIS.firstOrNull() in setOf("arm64-v8a", "x86_64")
+        return benchmarkOrder(device.vendor, qnnAvailable, liteAvailable, LiteRtFocus.mediatekNpu(device))
+    }
+
+    /** Downloads the LiteRT TFLite model if needed (asks first unless this is the module-install probe). */
+    private suspend fun liteModelFile(): File {
+        val entry = pack.liteModel ?: error("no LiteRT model in the Focus pack")
+        if (!pack.isInstalled(entry)) {
+            val npu = LiteRtFocus.mediatekNpu(device)
+            val kind = if (npu) FocusOfferKind.NPU else FocusOfferKind.GPU
+            if (!askOffer(FocusModelOffer(entry.gzSize, kind, device.label, device.weakCpu))) throw OfferDeclined()
+            var lastPct = -1
+            if (active) _state.value = LocalFocusState.Downloading(0, 0L, entry.size)
+            pack.download(listOf(entry)) { done, total ->
+                val pct = if (total > 0) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
+                if (pct != lastPct) {
+                    lastPct = pct
+                    if (active) _state.value = LocalFocusState.Downloading(pct, done, entry.size)
+                }
+            }
+            if (active) _state.value = LocalFocusState.Loading
+        }
+        return pack.fileFor(entry)
+    }
+
+    /** Opens the LiteRT TFLite model in the requested mode without silently pinning a different accelerator. */
+    private suspend fun openLitePinned(requireNpu: Boolean, requireGpu: Boolean) {
+        check(pack.liteModel != null && Build.SUPPORTED_ABIS.firstOrNull() in setOf("arm64-v8a", "x86_64")) {
+            "LiteRT is not available on this device"
+        }
+        val file = liteModelFile()
+        val t0 = Platform.monoMs()
+        val opened = LiteRtFocus.open(context, file, File(context.filesDir, "litert-cache"), requireNpu)
+        if ((requireNpu && !opened.npu) || (requireGpu && !opened.gpu)) {
+            runCatching { opened.close() }
+            error(if (requireNpu) "MediaTek NPU unavailable" else "LiteRT GPU unavailable")
+        }
+        lite = opened
+        backendTier = 4
+        backendName = opened.label
+        sessionReady = true
+        hostFailed = false
+        hostWake.trySend(Unit)
+        diagnostic("LiteRT ready in ${Platform.monoMs() - t0}ms (${opened.label})")
     }
 
     private fun liteCandidate(): Boolean =
@@ -879,25 +1228,11 @@ class LocalFocusEngine(
      * NPU or the GPU. Any failure leaves [lite] null and the caller falls back to the ONNX CPU path.
      */
     private suspend fun openLite() {
-        val entry = pack.liteModel ?: return
         val npu = LiteRtFocus.mediatekNpu(device)
-        if (!pack.isInstalled(entry)) {
-            val kind = if (npu) FocusOfferKind.NPU else FocusOfferKind.GPU
-            if (!askOffer(FocusModelOffer(entry.gzSize, kind, device.label, device.weakCpu))) throw OfferDeclined()
-            var lastPct = -1
-            if (active) _state.value = LocalFocusState.Downloading(0, 0L, entry.size)
-            pack.download(listOf(entry)) { done, total ->
-                val pct = if (total > 0) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
-                if (pct != lastPct) {
-                    lastPct = pct
-                    if (active) _state.value = LocalFocusState.Downloading(pct, done, total)
-                }
-            }
-            if (active) _state.value = LocalFocusState.Loading
-        }
-        val t0 = Platform.monoMs()
         try {
-            val opened = LiteRtFocus.open(context, pack.fileFor(entry), File(context.filesDir, "litert-cache"), npu)
+            val file = liteModelFile()
+            val t0 = Platform.monoMs()
+            val opened = LiteRtFocus.open(context, file, File(context.filesDir, "litert-cache"), npu)
             lite = opened
             backendTier = 4
             backendName = opened.label
@@ -906,6 +1241,8 @@ class LocalFocusEngine(
             hostWake.trySend(Unit)
             diagnostic("LiteRT ready in ${Platform.monoMs() - t0}ms (${opened.label})")
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: OfferDeclined) {
             throw e
         } catch (t: Throwable) {
             liteBroken = true
@@ -923,6 +1260,14 @@ class LocalFocusEngine(
         return device.vendor == SocVendor.QUALCOMM && device.htpArch != null &&
             pack.missing(pack.required(htpArch())).isNotEmpty()
     }
+
+    /**
+     * A phone that computes Focus on its NPU never runs the CPU model: it is far slower and would fetch a 56 MB model
+     * the NPU does not need (owner's rule, 15.12.2026). The NPU is retried on its schedule instead.
+     */
+    private fun npuOnly(): Boolean =
+        qnnDevice(OrtHardwareDeviceType.NPU) != null || npuAvailable ||
+            (pack.liteModel != null && LiteRtFocus.mediatekNpu(device))
 
     /** Asks QNN for its devices again (the skels have just arrived); the NPU may need an app restart otherwise. */
     private fun refreshQnnDevices(ortEnv: OrtEnvironment) {
@@ -1004,25 +1349,33 @@ class LocalFocusEngine(
     }
 
     private suspend fun demoteBackend(ortEnv: OrtEnvironment) {
+        if (pinned != null) {
+            // A pinned model is never swapped for another one: it is retried as it is.
+            closeSession()
+            if (active) {
+                _state.value = LocalFocusState.Unavailable(
+                    "pinned backend failed",
+                    tr("Модель Фокуса не отвечает", "The Focus model does not answer"),
+                )
+            }
+            return
+        }
         val wasPortableQnn = backendName == QNN_PORTABLE_BACKEND
         if (wasPortableQnn) rejectCandidate()
         closeSession()
         backendTier = if (wasPortableQnn) 4 else (backendTier + 1).coerceAtMost(4)
-        // The FP32 model may have been dropped once the NPU worked: fetch it again for the fallback.
-        openTierSession(ortEnv, cpuModel())
+        // The FP32 model may have been dropped once the NPU worked: fetch it again for the accelerated tiers
+        // (openTierSession keeps the CPU session off on an NPU phone).
+        openTierSession(ortEnv) { cpuModel() }
     }
 
-    private fun rebuildFailedQnnContext(ortEnv: OrtEnvironment) {
-        if (candidateContext.exists() && !candidateContext.delete()) {
-            diagnostic("QNN U16/U8 failed context could not be removed")
-            return
-        }
+    private fun rebuildFailedQnnContext() {
+        // The context compiled and opened; one failed run (a busy DSP, a bad chunk) says nothing about it, and
+        // rebuilding it on the spot only fails in turn and leaves the phone without any context. It is kept, so the
+        // retry schedule opens it again; maybeUsePreparedQnn rebuilds it only when opening it fails.
         if (candidateRecoveryAttempted) return
         candidateRecoveryAttempted = true
-        candidatePreparation = null
-        candidateRejected = false
-        diagnostic("Rebuilding failed QNN U16/U8 context once in the background")
-        prepareQnnContext(ortEnv)
+        diagnostic("keeping the QNN U16/U8 context for a later retry")
     }
 
     private class AcceleratorStartDeferred(message: String, val timedOut: Boolean = false) : Exception(message)
@@ -1039,19 +1392,18 @@ class LocalFocusEngine(
             // allow only one such call in flight, even if the caller is cancelled.
             val ready = withTimeoutOrNull(timeoutMs) {
                 opened = suspendCancellableCoroutine { continuation ->
-                    if (!acceleratorStarting.compareAndSet(false, true)) {
-                        continuation.resumeWithException(AcceleratorStartDeferred("previous accelerator startup still running"))
-                    } else {
-                        scope.launch(Dispatchers.IO) {
-                            val result = runCatching(initialize)
-                            acceleratorStarting.set(false)
-                            result.fold(
-                                onSuccess = { created ->
-                                    continuation.resume(created) { _, abandoned, _ -> closeAbandonedSession(abandoned) }
-                                },
-                                onFailure = continuation::resumeWithException,
-                            )
-                        }
+                    scope.launch(Dispatchers.IO) {
+                        // A start still in flight (a Focus toggle cancelled the previous worker) is waited out, not
+                        // rejected: rejecting pinned the NPU off for a minute right after a track change.
+                        while (!acceleratorStarting.compareAndSet(false, true)) delay(50)
+                        val result = runCatching(initialize)
+                        acceleratorStarting.set(false)
+                        result.fold(
+                            onSuccess = { created ->
+                                continuation.resume(created) { _, abandoned, _ -> closeAbandonedSession(abandoned) }
+                            },
+                            onFailure = continuation::resumeWithException,
+                        )
                     }
                 }
                 true
@@ -1071,7 +1423,7 @@ class LocalFocusEngine(
 
     private fun prepareQnnContext(ortEnv: OrtEnvironment) {
         if (candidatePreparation != null || candidateContext.isFile) return
-        candidatePreparation = scope.launch(Dispatchers.IO) {
+        val job = scope.launch(Dispatchers.IO) {
             val temp = File(candidateContext.parentFile, "${candidateContext.name}.part")
             try {
                 diagnostic("preparing portable QNN U16/U8 model")
@@ -1079,31 +1431,40 @@ class LocalFocusEngine(
                 val model = pack.fileFor(entry).takeIf { pack.isInstalled(entry) } ?: return@launch
                 if (!pack.preload()) diagnostic("QNN compiler library not loaded, compiling anyway")
                 createAcceleratedSession("QNN U16/U8 device compilation", QNN_COMPILE_MS) {
-                    temp.delete()
-                    try {
-                        OrtSession.SessionOptions().use { opts ->
-                            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                            opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
-                            opts.addConfigEntry("ep.context_enable", "1")
-                            opts.addConfigEntry("ep.context_embed_mode", "1")
-                            opts.addConfigEntry("ep.context_file_path", temp.absolutePath)
-                            opts.addConfigEntry("ep.qnnexecutionprovider.enable_htp_prepare_only", "1")
-                            opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
-                                "backend_type" to "htp",
-                                "offload_graph_io_quantization" to "0",
-                                "htp_graph_finalization_optimization_mode" to "1",
-                            ))
-                            ortEnv.createSession(model.absolutePath, opts)
-                        }.also {
-                            if (temp.isFile && temp.length() > 1024L && temp.renameTo(candidateContext)) {
-                                diagnostic("QNN U16/U8 context saved")
-                            } else {
-                                diagnostic("QNN U16/U8 context was not saved")
-                            }
-                        }
-                    } finally {
+                    // Strict first (every node on the NPU). A rebuild after a failed run may not get every node onto
+                    // the NPU again; the few it refuses then go to the CPU EP instead of the whole context failing,
+                    // which is what used to leave the phone on the CPU model (and its 56 MB download).
+                    var opened: OrtSession? = null
+                    for (strict in listOf(true, false)) {
                         temp.delete()
+                        try {
+                            opened = OrtSession.SessionOptions().use { opts ->
+                                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                                if (strict) opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                                opts.addConfigEntry("ep.context_enable", "1")
+                                opts.addConfigEntry("ep.context_embed_mode", "1")
+                                opts.addConfigEntry("ep.context_file_path", temp.absolutePath)
+                                opts.addConfigEntry("ep.qnnexecutionprovider.enable_htp_prepare_only", "1")
+                                opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
+                                    "backend_type" to "htp",
+                                    "offload_graph_io_quantization" to "0",
+                                    "htp_graph_finalization_optimization_mode" to "1",
+                                ))
+                                ortEnv.createSession(model.absolutePath, opts)
+                            }
+                            val saved = temp.isFile && temp.length() > 1024L && temp.renameTo(candidateContext)
+                            diagnostic(if (!saved) "QNN U16/U8 context was not saved"
+                                else if (strict) "QNN U16/U8 context saved"
+                                else "QNN U16/U8 context saved (with CPU fallback)")
+                            break
+                        } catch (e: Exception) {
+                            if (!strict) throw e
+                            diagnostic("QNN U16/U8 strict compilation failed (${e.message}), retrying with CPU fallback")
+                        } finally {
+                            temp.delete()
+                        }
                     }
+                    opened ?: throw IllegalStateException("QNN U16/U8 compilation produced no session")
                 }.use { /* The context loads into a separate inference session. */ }
             } catch (e: CancellationException) {
                 throw e
@@ -1113,6 +1474,9 @@ class LocalFocusEngine(
                 diagnostic("QNN U16/U8 compilation unavailable (${e.message})")
             }
         }
+        candidatePreparation = job
+        // A finished or failed preparation must not wedge every later retry for the rest of the process.
+        job.invokeOnCompletion { if (candidatePreparation === job) candidatePreparation = null }
     }
 
     /** Leaves the NPU for now; [maybeUsePreparedQnn] tries the cached context again later unless it is broken. */
@@ -1138,9 +1502,10 @@ class LocalFocusEngine(
         pack.preload()
         val profile = File(context.cacheDir, "xmusic-qnn-profile-${System.nanoTime()}")
         val prepared = try {
-            createAcceleratedSession("cached QNN U16/U8") {
+            createAcceleratedSession("cached QNN U16/U8", ACCELERATOR_OPEN_MS) {
                 OrtSession.SessionOptions().use { opts ->
-                    opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                    // No CPU-EP ban here: a context compiled with the fallback carries a few CPU nodes, and banning
+                    // them would refuse the whole session. A pure context has none, so this changes nothing for it.
                     opts.enableProfiling(profile.absolutePath)
                     opts.addQnnDevice(OrtHardwareDeviceType.NPU, mapOf(
                         "backend_type" to "htp",
@@ -1201,34 +1566,41 @@ class LocalFocusEngine(
                 diagnostic("QNN skel V$arch kept, ${freed / 1_048_576} MB of other skels removed")
             }
         }.onFailure { diagnostic("QNN skel trim failed (${it.message})") }
-        runCatching {
-            val models = File(context.filesDir, "models")
-            var freed = 0L
-            // The quantized model stays (15 MB): a firmware update needs it to compile a new context.
-            for (name in listOf(MODEL_FILE, STATIC_MODEL_FILE)) {
-                val f = File(models, name)
-                if (f.isFile) { freed += f.length(); f.delete() }
-            }
-            activeModelFile = null
-            if (freed > 0) diagnostic("NPU in use: ${freed / 1_048_576} MB of CPU-path models removed")
-        }.onFailure { diagnostic("model trim failed (${it.message})") }
+        // The FP32 model and its static copy stay once downloaded: the quantized context can fail later (a busy DSP,
+        // a firmware update), and fetching 59 MB again every time is exactly what the owner does not want. Only the
+        // redundant skels above are removed.
     }
 
-    private suspend fun openTierSession(ortEnv: OrtEnvironment, modelFile: File) {
+    private suspend fun openTierSession(ortEnv: OrtEnvironment, provideModel: suspend () -> File) {
+        // An NPU phone starts again at the top tier (QNN HTP with the FP32 model, which is what ran before the
+        // quantized pack): the CPU session below stays off, the NPU tiers are the only ones tried. Once per
+        // activation: restarting after every demotion would recompile and re-measure for ever.
+        if (npuOnly() && !tierRestartUsed) {
+            backendTier = 0
+            tierRestartUsed = true
+        }
         try {
-            if (!acceleratorStartTimedOut && openAcceleratedTier(ortEnv, modelFile)) return
+            if (!acceleratorStartTimedOut && openAcceleratedTier(ortEnv, provideModel())) return
         } catch (e: AcceleratorStartDeferred) {
             if (e.timedOut) acceleratorStartTimedOut = true
             diagnostic("${e.message}, falling back to CPU")
+        } catch (e: OfferDeclined) {
+            diagnostic("model download declined; no session")
+            return
+        }
+        if (npuOnly()) {
+            diagnostic("no accelerated tier left; this phone keeps the CPU path off")
+            return
         }
         backendTier = 4
         diagnostic("starting CPU session")
-        createCpuSession(ortEnv, modelFile)
+        createCpuSession(ortEnv, provideModel())
     }
 
     private suspend fun openAcceleratedTier(
         ortEnv: OrtEnvironment,
         modelFile: File,
+        allowPartialCpu: Boolean = false,
     ): Boolean {
         if (backendTier == 0 && qnnDevice(OrtHardwareDeviceType.NPU) == null) backendTier = 1
         pack.preload()
@@ -1237,7 +1609,7 @@ class LocalFocusEngine(
             if (ctxFile.isFile && ctxFile.length() > 1024L) {
                 try {
                     val t0 = Platform.monoMs()
-                    val cached = createAcceleratedSession("cached QNN HTP FP16") {
+                    val cached = createAcceleratedSession("cached QNN HTP FP16", ACCELERATOR_OPEN_MS) {
                         OrtSession.SessionOptions().use { opts ->
                             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                             opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
@@ -1260,7 +1632,7 @@ class LocalFocusEngine(
             }
             try {
                 val t0 = Platform.monoMs()
-                val compiled = createAcceleratedSession("QNN HTP FP16 compile") {
+                val compiled = createAcceleratedSession("QNN HTP FP16 compile", QNN_COMPILE_MS) {
                     val tmpCtx = File(modelFile.parentFile, "$CTX_CACHE_FILE.tmp").apply { delete() }
                     try {
                         OrtSession.SessionOptions().use { opts ->
@@ -1318,6 +1690,12 @@ class LocalFocusEngine(
                 diagnostic("QNN GPU unavailable (${t.message}), trying QNN HTP hybrid")
                 backendTier = 2
             }
+        }
+        if (npuOnly() && !allowPartialCpu) {
+            // No partial-CPU tiers in the automatic chain on an NPU phone: the hybrid (part of the graph on the CPU)
+            // runs at 0.8x and NNAPI is the same story; the NPU-only path is retried instead of sliding into them.
+            // The benchmark and a pinned hybrid may still ask for them by name.
+            return false
         }
         if (backendTier == 2 && qnnDevice(OrtHardwareDeviceType.NPU) == null) backendTier = 3
         if (backendTier == 2) {
@@ -1483,7 +1861,7 @@ class LocalFocusEngine(
                 }
             }
             runCatching {
-                val keep = setOf(MODEL_FILE, STATIC_MODEL_FILE, CTX_CACHE_FILE, "inst_hq_4_qnn_u16u8.qa.onnx",
+                val keep = setOf(MODEL_FILE, STATIC_MODEL_FILE, "$STATIC_MODEL_FILE.meta", CTX_CACHE_FILE, "inst_hq_4_qnn_u16u8.qa.onnx",
                     "inst_hq_4_qnn_u16u8.qa.onnx.sha", "inst_hq_4_fp16.tflite", "inst_hq_4_fp16.tflite.sha", current)
                 for (f in File(context.filesDir, "models").listFiles().orEmpty()) {
                     val n = f.name
@@ -1511,9 +1889,71 @@ class LocalFocusEngine(
         private val STUB_RE = Regex("""libQnnHtpV(\d+)Stub\.so""")
         private const val HTP_PERFORMANCE_MODE = "sustained_high_performance"
         private const val ACCELERATOR_INIT_MS = 20_000L
+        private const val ACCELERATOR_OPEN_MS = 60_000L
         private const val CTX_CACHE_FILE = "inst_hq_4_qnn_htp_qairt252.ctx.onnx"
         private const val QNN_CONTEXT_CACHE_PREFIX = "inst_hq_4_qnn_u16u8_qairt252_v1_"
         private const val QNN_PORTABLE_BACKEND = "QNN HTP U16/U8"
+        // prefs keys and the pinned backend ids the benchmark chooses between
+        private const val MODULE_KEY = "focus.module"
+        private const val PIN_KEY = "focus.pinned"
+        internal const val PIN_FINGERPRINT_KEY = "focus.pinned.fingerprint"
+        internal const val BENCHMARK_POLICY_VERSION = "v1:1.15x"
+        internal const val FOCUS_RUNTIME_VERSION = "ort-1.29.0-litert-2.1.2"
+
+        /** Versioned compatibility fingerprint for a pinned Focus backend. */
+        internal fun computeFocusPinFingerprint(
+            manifest: FocusPackManifest?,
+            candidates: List<String>,
+            buildFingerprint: String,
+            runtimeVersion: String = FOCUS_RUNTIME_VERSION,
+            policyVersion: String = BENCHMARK_POLICY_VERSION,
+        ): String {
+            val fileSpec = manifest?.files.orEmpty()
+                .sortedBy { "${it.kind}:${it.arch ?: -1}:${it.name}" }
+                .joinToString(",") { "${it.kind}:${it.arch ?: -1}:${it.sha256}" }
+            val raw = listOf(
+                "pack=${manifest?.version ?: 0}",
+                "qnn=${manifest?.qnn.orEmpty()}",
+                "files=$fileSpec",
+                "cands=${candidates.joinToString(",")}",
+                "policy=$policyVersion",
+                "os=$buildFingerprint",
+                "runtime=$runtimeVersion",
+            ).joinToString("|")
+            val digest = MessageDigest.getInstance("SHA-256").digest(raw.encodeToByteArray())
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+        internal const val PIN_U16U8 = "qnn-u16u8"
+        internal const val PIN_HTP_FP16 = "qnn-htp-fp16"
+        internal const val PIN_HYBRID = "qnn-hybrid"
+        internal const val PIN_LITE_NPU = "litert-npu"
+        internal const val PIN_LITE_GPU = "litert-gpu"
+        internal const val PIN_CPU = "cpu"
+
+        /**
+         * Candidate order: vendor-specific NPU tiers first, MediaTek NPU when supported, the vendor-neutral LiteRT
+         * GPU next, CPU last. QNN candidates exist only on Qualcomm, so other phones never download the QNN pack.
+         */
+        internal fun benchmarkOrder(
+            vendor: SocVendor,
+            qnnAvailable: Boolean,
+            liteAvailable: Boolean,
+            mediatekNpu: Boolean,
+        ): List<String> = buildList {
+            if (vendor == SocVendor.QUALCOMM && qnnAvailable) {
+                add(PIN_U16U8)
+                add(PIN_HTP_FP16)
+                add(PIN_HYBRID)
+            }
+            if (liteAvailable) {
+                if (mediatekNpu) add(PIN_LITE_NPU)
+                add(PIN_LITE_GPU)
+            }
+            add(PIN_CPU)
+        }
+
+        // A model must beat real time with headroom, or the next, simpler one is taken.
+        private const val MIN_BENCHMARK_SPEED = 1.15
         private const val QNN_COMPILE_MS = 120_000L
         private const val NPU_RETRY_MS = 60_000L
         private const val NPU_MAX_RETRIES = 3

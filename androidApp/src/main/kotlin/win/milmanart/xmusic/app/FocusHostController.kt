@@ -86,7 +86,17 @@ class FocusHostController(
 
     private val answerers = LinkedHashMap<String, Peer>()
     /** Remote candidates that arrive while their offer is still being answered (applied right after). */
-    private val pendingIce = HashMap<String, MutableList<Triple<String, String?, Int>>>()
+    private val pendingIce = HashMap<String, MutableList<PendingIce>>()
+
+    private data class PendingIce(
+        val from: String,
+        val candidate: String,
+        val mid: String?,
+        val index: Int,
+    )
+    private val pendingFrom = HashMap<String, String>()
+    private val offerGens = HashMap<String, Long>()
+    private var controllerGen = 0L
     private var started = false
     private var capsJob: Job? = null
 
@@ -144,6 +154,7 @@ class FocusHostController(
 
     private fun applyDisable(byUser: Boolean) {
         val wasEnabled = _enabled.value
+        controllerGen++
         prefs.put(PREF, null)
         _enabled.value = false
         localFocus.setHostEnabled(false)
@@ -237,19 +248,27 @@ class FocusHostController(
                 if (candidate.isBlank() || !IceFilter.isHostCandidate(candidate)) return
                 val mid = msg.str("sdp_mid")
                 val index = msg.str("sdp_mline_index")?.toIntOrNull() ?: 0
+                val sender = msg.str("from") ?: return
                 val peer = answerers[sid]
                 if (peer == null) {
                     // The client trickles right after its offer; the answer may still be in the making.
+                    if (pendingFrom[sid] != sender) return
                     val queue = pendingIce[sid] ?: return
-                    if (queue.size < MAX_PENDING_ICE) queue.add(Triple(candidate, mid, index))
+                    if (queue.size < MAX_PENDING_ICE) queue.add(PendingIce(sender, candidate, mid, index))
                     return
                 }
-                if (peer.from != msg.str("from")) return
+                if (peer.from != sender) return
                 peer.answerer.addRemoteIce(candidate, mid, index)
             }
             "rtc.close" -> {
                 // Only the client that owns the session may close it.
-                if (answerers[sid]?.from == msg.str("from")) detach(sid)
+                val sender = msg.str("from") ?: return
+                if (pendingFrom[sid] == sender) {
+                    offerGens.remove(sid)
+                    pendingFrom.remove(sid)
+                    pendingIce.remove(sid)
+                }
+                if (answerers[sid]?.from == sender) detach(sid)
             }
             "error" -> {
                 // Errors come from the broker itself; a peer cannot send t=error (and must not close others' peers).
@@ -259,46 +278,77 @@ class FocusHostController(
     }
 
     private suspend fun answerOffer(from: String, sid: String, sdp: String) {
-        // The same sid is a retry: replace it. At most MAX_PEERS sessions; the oldest makes room.
+        // The same sid is a retry: replace it. At most MAX_PEERS sessions (active + pending); the oldest makes room.
+        val existingPending = pendingFrom[sid]
+        if (existingPending != null && existingPending != from) {
+            xlog("focusHost: ignoring offer for pending sid ${sid.take(12)} from different peer")
+            return
+        }
         detach(sid)
-        pendingIce[sid] = mutableListOf()
-        while (answerers.size >= MAX_PEERS) {
+        while (answerers.size + pendingFrom.size >= MAX_PEERS) {
             val oldest = answerers.keys.firstOrNull() ?: break
             detach(oldest)
         }
+        if (answerers.size + pendingFrom.size >= MAX_PEERS) {
+            xlog("focusHost: peer limit reached")
+            return
+        }
+        val myGen = ++controllerGen
+        offerGens[sid] = myGen
+        pendingFrom[sid] = from
+        pendingIce[sid] = mutableListOf()
         val answerer = try {
             createRtcAnswerer()
         } catch (e: CancellationException) {
+            pendingFrom.remove(sid)
+            pendingIce.remove(sid)
+            offerGens.remove(sid)
             throw e
         } catch (t: Throwable) {
+            pendingFrom.remove(sid)
             pendingIce.remove(sid)
+            offerGens.remove(sid)
             xlog("focusHost: answerer unavailable (${t::class.simpleName})")
             return
         }
         val answer = try {
             answerer.accept(sdp)
         } catch (e: CancellationException) {
+            pendingFrom.remove(sid)
             pendingIce.remove(sid)
+            offerGens.remove(sid)
             answerer.close()
             throw e
         } catch (t: Throwable) {
+            pendingFrom.remove(sid)
             pendingIce.remove(sid)
+            offerGens.remove(sid)
             answerer.close()
             xlog("focusHost: offer failed (${t::class.simpleName})")
             return
         }
-        // The remote description is set now: candidates that came early can be applied.
-        pendingIce.remove(sid)?.forEach { (candidate, mid, index) -> answerer.addRemoteIce(candidate, mid, index) }
+        pendingFrom.remove(sid)
+        if (offerGens[sid] != myGen || !_enabled.value) {
+            pendingIce.remove(sid)
+            answerer.close()
+            return
+        }
+        // The remote description is set now: candidates that came early from the same peer can be applied.
+        pendingIce.remove(sid)?.forEach { p ->
+            if (p.from == from) answerer.addRemoteIce(p.candidate, p.mid, p.index)
+        }
         val connect = connectProvider()
-        if (connect == null || !_enabled.value) {
+        if (connect == null || !_enabled.value || offerGens[sid] != myGen) {
+            offerGens.remove(sid)
             answerer.close()
             return
         }
         val answered = runCatching {
             connect.sendRtc("rtc.answer", from, sid, buildJsonObject { put("sdp", answer) })
         }.isSuccess
-        if (!answered) {
-            // The broker socket is gone: there is no one to answer, so no peer is kept.
+        if (!answered || offerGens[sid] != myGen || !_enabled.value) {
+            // The broker socket is gone or superseded: there is no one to answer, so no peer is kept.
+            offerGens.remove(sid)
             answerer.close()
             return
         }
@@ -339,6 +389,9 @@ class FocusHostController(
     }
 
     private fun detach(sid: String) {
+        offerGens.remove(sid)
+        pendingFrom.remove(sid)
+        pendingIce.remove(sid)
         val peer = answerers.remove(sid) ?: return
         peer.iceJob.cancel()
         peer.stateJob.cancel()
@@ -347,6 +400,10 @@ class FocusHostController(
     }
 
     private fun closeAnswerers() {
+        controllerGen++
+        pendingFrom.clear()
+        pendingIce.clear()
+        offerGens.clear()
         for (sid in answerers.keys.toList()) detach(sid)
     }
 

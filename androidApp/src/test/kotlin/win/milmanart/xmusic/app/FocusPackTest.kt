@@ -190,5 +190,25 @@ class FocusPackTest {
         assertNull(parseFocusPackManifest(good.replace("libQnnGpu.so", "../libQnnGpu.so")))
         assertNull(parseFocusPackManifest(good.replace("libQnnGpu.so", "qnn/libQnnGpu.so")))
         assertNull(parseFocusPackManifest(good.replace("a".repeat(64), "a".repeat(63))))
+        assertNull(parseFocusPackManifest(good.replace("\"gzSize\":9", "\"gzSize\":0")))
+        val dup = good.replace(
+            "\"arch\":null}]}",
+            "\"arch\":null},{\"name\":\"libQnnGpu.so\",\"kind\":\"skel\",\"size\":10,\"gzSize\":9,\"sha256\":\"${"b".repeat(64)}\",\"arch\":73}]}",
+        )
+        assertNull(parseFocusPackManifest(dup))
+    }
+
+    @Test
+    fun compressedStreamExceedingGzSizeThrows() {
+        val bytes = payload()
+        val gz = gzip(bytes)
+        val f = file("libQnnHtpV75Skel.so", bytes).copy(gzSize = gz.size - 5L)
+        val target = File(tmp.root, "qnn/${f.name}")
+
+        assertFailsWith<IOException> {
+            installPackFile(ByteArrayInputStream(gz), f, target) {}
+        }
+        assertFalse(target.exists())
+        assertFalse(tmp.root.resolve("qnn").listFiles().orEmpty().any { it.name.endsWith(".part") })
     }
 }

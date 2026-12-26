@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -32,7 +33,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,8 +46,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -91,6 +97,18 @@ fun Modifier.glassLive(shape: Shape, haze: HazeState, fill: Color = LocalX.curre
             ),
         )
         .glass(shape, fill)
+}
+
+/** [pressable] with a long press: the same press feedback, plus [onLongPress] (null = none). */
+@Composable
+fun Modifier.pressableLong(sx: Float, sy: Float = sx, onLongPress: (() -> Unit)? = null, onClick: () -> Unit): Modifier {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val px by animateFloatAsState(if (pressed) sx else 1f, lively())
+    val py by animateFloatAsState(if (pressed) sy else 1f, lively())
+    return this
+        .graphicsLayer { scaleX = px; scaleY = py }
+        .combinedClickable(interactionSource = source, indication = null, onLongClick = onLongPress, onClick = onClick)
 }
 
 /** Press feedback of the desktop (`:active { transform: scale(...) }` on --spring-lively). */
@@ -257,16 +275,77 @@ fun Art(url: String?, modifier: Modifier, radius: Dp) {
     }
 }
 
+/** One name of `Song.artistLine`: where it starts and ends in that line, and where it opens. */
+internal data class ArtistSpan(val start: Int, val end: Int, val name: String, val id: String)
+
+/** The names of [Song.artistLine] with their places in it; a blank name keeps its place but gets no span. */
+internal fun artistSpans(song: Song): List<ArtistSpan> {
+    var offset = 0
+    return buildList {
+        song.artists.forEachIndexed { index, name ->
+            if (index > 0) offset += 2  // the ", " that artistLine puts between the names
+            if (name.isNotBlank()) add(ArtistSpan(offset, offset + name.length, name, song.artistIds.getOrNull(index).orEmpty()))
+            offset += name.length
+        }
+    }
+}
+
+/**
+ * The artist line as one line of names (the desktop's `.artist-link`s): a tap on a name opens that artist, a long press
+ * copies the line, a tap beside the names goes to [onTap]. Plain text when there is nowhere to go.
+ */
+@Composable
+internal fun ArtistLine(
+    song: Song,
+    color: Color,
+    onOpenArtist: ((String, String) -> Unit)?,
+    onCopy: ((String) -> Unit)? = null,
+    onTap: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    size: Int = 13,
+) {
+    val line = song.artistLine
+    val spans = remember(song) { artistSpans(song) }
+    if (onOpenArtist == null || spans.isEmpty()) {
+        Text(line, style = t(size, color = color), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = modifier.copyableText(line, onCopy, onTap))
+        return
+    }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val openArtist by rememberUpdatedState(onOpenArtist)
+    val copy by rememberUpdatedState(onCopy)
+    val tap by rememberUpdatedState(onTap)
+    Text(
+        line,
+        style = t(size, color = color),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        onTextLayout = { layout = it },
+        modifier = modifier.pointerInput(song, spans) {
+            detectTapGestures(
+                onLongPress = { copy?.invoke(line) },
+                onTap = { position ->
+                    val offset = layout?.getOffsetForPosition(position) ?: -1
+                    val span = spans.firstOrNull { offset >= it.start && offset < it.end }
+                    if (span != null) openArtist(span.id, span.name) else tap?.invoke()
+                },
+            )
+        },
+    )
+}
+
 /** `.trow`: number, 44 dp thumb, title + artists, duration. The current track gets the secondary container. */
 @Composable
-fun TrackRow(n: Int, song: Song, current: Boolean, onClick: () -> Unit) {
+fun TrackRow(n: Int, song: Song, current: Boolean, onOpenArtist: ((String, String) -> Unit)? = null,
+             onLongPress: (() -> Unit)? = null, onClick: () -> Unit) {
     val x = LocalX.current
     val fg = if (current) x.onSecondaryContainer else x.onSurface
     val sub = if (current) x.onSecondaryContainer.copy(alpha = .8f) else x.onSurfaceVariant
     Row(
         Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(14.dp))
             .background(if (current) x.secondaryContainer else Color.Transparent)
-            .clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 6.dp),
+            .combinedClickable(onLongClick = onLongPress, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -274,7 +353,7 @@ fun TrackRow(n: Int, song: Song, current: Boolean, onClick: () -> Unit) {
         Art(song.thumb, Modifier.size(44.dp), 10.dp)
         Column(Modifier.weight(1f)) {
             Text(song.title, style = t(14, FontWeight.SemiBold, fg), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(song.artistLine, style = t(13, color = sub), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            ArtistLine(song, sub, onOpenArtist, onTap = onClick)
         }
         Text(if (song.durationMs > 0) fmtTime(song.durationMs) else "", style = t(13, color = sub), textAlign = TextAlign.End,
             modifier = Modifier.width(50.dp))
@@ -283,18 +362,22 @@ fun TrackRow(n: Int, song: Song, current: Boolean, onClick: () -> Unit) {
 
 /** `.tracks.glass`: the card that holds the rows. */
 @Composable
-fun TrackList(songs: List<Song>, currentId: String?, onPlay: (Int) -> Unit) {
+fun TrackList(songs: List<Song>, currentId: String?, onOpenArtist: ((String, String) -> Unit)? = null,
+              onLongPress: ((Song) -> Unit)? = null, onPlay: (Int) -> Unit) {
     Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(6.dp).testTag("tracks")) {
-        songs.forEachIndexed { i, s -> TrackRow(i + 1, s, s.videoId == currentId) { onPlay(i) } }
+        songs.forEachIndexed { i, s ->
+            TrackRow(i + 1, s, s.videoId == currentId, onOpenArtist, onLongPress?.let { { it(s) } }) { onPlay(i) }
+        }
     }
 }
 
 /** `.tile.glass.lift`: 172 px card, 12 px-rounded square art, title 600, subtitle 12. */
 @Composable
-fun TileCard(tile: Tile, width: Dp = 160.dp, onClick: () -> Unit) {
+fun TileCard(tile: Tile, width: Dp = 160.dp, onLongPress: (() -> Unit)? = null, onClick: () -> Unit) {
     val x = LocalX.current
     Column(
-        Modifier.width(if (tile.wide && width == 160.dp) 220.dp else width).pressable(.985f, .97f, onClick = onClick).glass(RoundedCornerShape(18.dp)).padding(10.dp),
+        Modifier.width(if (tile.wide && width == 160.dp) 220.dp else width)
+            .pressableLong(.985f, .97f, onLongPress, onClick).glass(RoundedCornerShape(18.dp)).padding(10.dp),
     ) {
         Art(tile.thumb, Modifier.fillMaxWidth().aspectRatio(if (tile.wide) 16f / 9f else 1f),
             if (tile.kind in setOf(Tile.Kind.ARTIST, Tile.Kind.PROFILE)) 999.dp else 12.dp)

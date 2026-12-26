@@ -183,6 +183,7 @@ class OffloadClient(
     private val jobs = LinkedHashMap<Long, OffloadJob>()  // by AudioTrack id
     private var seekPending = false
     private var npuFallbackTrack: Long? = null
+    private var focusOffGen = 0L
     private val hostEvents = MutableStateFlow<List<String>>(emptyList())
 
     fun hostDiagnosticsReport(): String = hostEvents.value.joinToString("\n")
@@ -221,19 +222,26 @@ class OffloadClient(
         npuFallbackTrack = null
         toastShown = false
         if (on) {
+            focusOffGen++
             retry.reset()
             setStatus(OffloadStatus.CONNECTING)
             xlog("offload: on")
         } else {
             localFocus?.setActive(false) { now?.invoke() }
-            // Drop the instrumental the engine still holds: turned on again later, the mode must wait for fresh audio
-            // of the new job instead of jumping onto the old one and back when the new job resets it.
-            for (j in jobs.values) j.track.instReset(host = true)
-            now?.invoke()?.track?.let { track ->
-                if (!jobs.containsKey(track.id)) track.instReset(host = true)
-                track.instReset()
-            }
+            // Keep the already rendered instrumental for xcore's 1 s vocal fade-out (no volume dip / abrupt cut).
+            // It is cleared only after the fade; if Focus is turned on again before that, the new job owns it.
+            val gen = ++focusOffGen
+            val fadingTrack = now?.invoke()?.track
             closeJobs()
+            scope.launch {
+                delay(FOCUS_FADE_TAIL_MS)
+                if (!enabled && gen == focusOffGen) {
+                    fadingTrack?.let { track ->
+                        track.instReset(host = true)
+                        track.instReset()
+                    }
+                }
+            }
             setStatus(if (link == null) OffloadStatus.IDLE else status.value)
             xlog("offload: off")
         }
@@ -320,6 +328,19 @@ class OffloadClient(
             }
             lastConnectReady = ui.ready
             lastHostSig = sig
+            // Lightweight host check from the broker's device list (no extra network traffic):
+            // if a viable host is present, connect to it FIRST with the phone NPU kept off.
+            val viableHost = ui.ready && pickBestHost(ui.devices, ui.host, ui.deviceId) != null
+            if (viableHost) {
+                if (retry.canTry()) {
+                    localFocus?.setActive(false) { now?.invoke() }
+                    connectLink(c)
+                } else {
+                    // The previous host attempt failed; use the local NPU only during backoff.
+                    localFocus?.setActive(true) { now?.invoke() }
+                }
+                return
+            }
             localFocus?.setActive(true) { now?.invoke() }
             if (!retry.canTry()) return
             connectLink(c)
@@ -339,7 +360,11 @@ class OffloadClient(
                 val switched = job != null && n.playing && checkHostGap(job, n, hostSelected, remaining)
                 val ahead = (job?.track?.instReadyUntil(n.cursor, host = true) ?: n.cursor) - n.cursor
                 val backupLead = if (job?.backupActive != false) HOST_BACKUP_RELEASE_SAMPLES else HOST_BACKUP_LEAD_SAMPLES
-                val backup = switched || !hostSelected || ahead < min(backupLead, remaining)
+                // Give the host a short start-up grace before loading the phone NPU as backup.
+                val hostStarting = job != null && !job.hadHostAudio &&
+                    Platform.monoMs() - job.openedAt < HOST_START_GRACE_MS
+                val backup = switched || (hostSelected && ahead < min(backupLead, remaining)) ||
+                    (!hostSelected && !hostStarting)
                 if (job != null) job.backupActive = backup
                 localFocus?.setActive(backup) { now?.invoke() }
                 setStatus(if (hostSelected || switched) OffloadStatus.ACTIVE else OffloadStatus.CONNECTING)
@@ -406,6 +431,7 @@ class OffloadClient(
         var hadHostAudio = false
         var starved = false
         var backupActive = true
+        var openedAt = Platform.monoMs()
         val gapTimes = ArrayDeque<Long>()
         /** The host starts here ([START_LEAD_SAMPLES] past the playhead at open/seek); the window never goes back. */
         var floor = 0L
@@ -477,6 +503,7 @@ class OffloadClient(
         job.from = from
         job.until = until
         job.floor = from
+        job.openedAt = Platform.monoMs()
         job.lastWindowFrom = from
         job.lastWindowAt = Platform.monoMs()
         jobs[track.id] = job
@@ -512,6 +539,7 @@ class OffloadClient(
         job.nextByte = 0
         job.cluster = null
         job.endSent = false
+        job.openedAt = Platform.monoMs()
         job.lastWindowAt = Platform.monoMs()
         job.lastWindowFrom = job.from
         job.hostSentUntil = 0L
@@ -883,18 +911,10 @@ class OffloadClient(
         } catch (e: IllegalArgumentException) {
             return
         }
-        if (f.kind != XaFrame.KIND_INST_PCM) return
+        if (!validInstPcmFrame(f)) return
         val job = jobById(f.job) ?: return
         if (job.epoch != f.epoch) return
-        val frames = f.payload.size / 4
-        if (frames <= 0) return
-        val pcm = ShortArray(frames * 2)
-        for (i in pcm.indices) {
-            val lo = f.payload[2 * i].toInt() and 0xFF
-            val hi = f.payload[2 * i + 1].toInt() and 0xFF
-            pcm[i] = ((hi shl 8) or lo).toShort()
-        }
-        job.track.instWrite(f.epoch, f.offset, pcm, frames, host = true)
+        applyInstPcm(job.track, f)
     }
 
     private fun onXc(c: ConnectClient, text: String) {
@@ -917,11 +937,19 @@ class OffloadClient(
             }
             "job.ready" -> {
                 val until = (msg["until"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: return
-                if (job != null) job.hostSentUntil = maxOf(job.hostSentUntil, until)
+                if (until < 0L) return
+                if (job != null) {
+                    val dur = job.track.info().durationSamples
+                    val clamped = if (dur > 0L) minOf(until, dur) else until
+                    job.hostSentUntil = maxOf(job.hostSentUntil, clamped)
+                }
             }
             "job.need" -> {
                 if (job == null) return
                 val from = (msg["from"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: return
+                if (from < 0L) return
+                val dur = job.track.info().durationSamples
+                if (dur > 0L && from >= dur) return
                 val c0 = job.track.clusterAt(from) ?: return
                 if (c0.offset < job.nextByte) {
                     job.cluster = c0
@@ -933,6 +961,14 @@ class OffloadClient(
                 val code = (msg["code"] as? JsonPrimitive)?.contentOrNull ?: "error"
                 xlog("offload: job error ($code)")
                 failLink(c, "job error")
+            }
+            "host.state" -> {
+                val busy = (msg["busy"] as? JsonPrimitive)?.booleanOrNull == true
+                val depth = (msg["queue"] as? JsonPrimitive)?.intOrNull ?: 0
+                xlog("offload: host.state busy=$busy queue=$depth")
+                if (busy && job != null) {
+                    job.retryAt = maxOf(job.retryAt, Platform.monoMs() + 1_500L)
+                }
             }
         }
     }
@@ -965,6 +1001,29 @@ class OffloadClient(
 
         private val BACKOFF_MS = longArrayOf(20_000L, 60_000L, 300_000L)
 
+        /** Validates an incoming INST_PCM binary frame before decoding PCM samples. */
+        internal fun validInstPcmFrame(f: XaFrame): Boolean =
+            f.kind == XaFrame.KIND_INST_PCM && f.offset >= 0L && f.payload.isNotEmpty() && f.payload.size % 4 == 0
+
+        internal fun applyInstPcm(track: AudioTrack, f: XaFrame): Boolean {
+            if (!validInstPcmFrame(f)) return false
+            var frames = f.payload.size / 4
+            if (frames <= 0 || f.offset > Long.MAX_VALUE - frames) return false
+            val dur = track.info().durationSamples
+            if (dur > 0L) {
+                if (f.offset >= dur) return false
+                if (f.offset + frames > dur) frames = (dur - f.offset).toInt()
+            }
+            if (frames <= 0) return false
+            val pcm = ShortArray(frames * 2)
+            for (i in pcm.indices) {
+                val lo = f.payload[2 * i].toInt() and 0xFF
+                val hi = f.payload[2 * i + 1].toInt() and 0xFF
+                pcm[i] = ((hi shl 8) or lo).toShort()
+            }
+            return track.instWrite(f.epoch, f.offset, pcm, frames, host = true)
+        }
+
         /**
          * Changes whenever one of [pickBestHost]'s inputs changes, so a host that becomes usable resets the backoff.
          * `""` means there is no host at all.
@@ -985,6 +1044,7 @@ class OffloadClient(
 
         const val TICK_MS = 100L
         const val IDLE_TICK_MS = 1_000L
+        const val FOCUS_FADE_TAIL_MS = 1_300L
         const val WINDOW_MS = 500L
         const val WINDOW_STEP_SAMPLES = 24_000L  // 0.5 s at 48 kHz
         const val PRELOAD_LEAD_SAMPLES = 20L * OFFLOAD_SR
@@ -993,6 +1053,7 @@ class OffloadClient(
         const val HOST_BACKUP_RELEASE_SAMPLES = 7L * OFFLOAD_SR
         const val HOST_GAP_SAMPLES = 300L * OFFLOAD_SR / 1000L
         const val HOST_GAP_WINDOW_MS = 30_000L
+        const val HOST_START_GRACE_MS = 2_500L // try the PC host before loading the phone NPU as backup
         const val HOST_GAP_GRACE_SAMPLES = 15L * OFFLOAD_SR
         const val NPU_SWITCH_BUFFER_SAMPLES = 3L * OFFLOAD_SR
         const val NPU_KEEP_BUFFER_SAMPLES = OFFLOAD_SR.toLong()

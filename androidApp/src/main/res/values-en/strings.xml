@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_description">xMusic: like, Focus and playback controls</string>
+    <string name="widget_open">Open xMusic</string>
+    <string name="widget_like">Like</string>
+    <string name="widget_focus">Focus</string>
+    <string name="widget_prev">Previous track</string>
+    <string name="widget_play">Pause</string>
+    <string name="widget_next">Next track</string>
+</resources>

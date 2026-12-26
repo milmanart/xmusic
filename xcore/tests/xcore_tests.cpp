@@ -84,6 +84,53 @@ static void test_pcmstore() {
     r.collect(~0ull, true);
 }
 
+static void test_pcmstore_immutable_blocks() {
+    xc::PcmStore p;
+    p.init(48000);
+    std::vector<int16_t> first(2 * 960, 111);
+    CHECK(p.write(0, first.data(), 960));
+    CHECK(p.ready_run(0, 960) == 960);
+
+    // Overlapping write covering already-published frames [0, 960) plus gap [960, 1440)
+    // must keep [0, 960) bit-identical and fill only [960, 1440).
+    std::vector<int16_t> second(2 * 1440, 222);
+    CHECK(p.write(0, second.data(), 1440));
+    std::vector<int16_t> tail(2 * 480, 222);
+    CHECK(p.write(1440, tail.data(), 480));
+    CHECK(p.ready_run(0, 1920) == 1920);
+    std::vector<int16_t> out(2 * 1920);
+    p.read(0, 1920, out.data());
+    CHECK(out[0] == 111 && out[2 * 959] == 111);
+    CHECK(out[2 * 960] == 222 && out[2 * 1919] == 222);
+}
+
+static void test_xf_track_lifetime() {
+    auto file = tone_webm();
+    xc::Engine e(48000, 0);
+    auto a = std::make_shared<xc::Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(file.size()), 0);
+    auto b = std::make_shared<xc::Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(file.size()), 0);
+    a->feed(0, file.data(), file.size());
+    b->feed(0, file.data(), file.size());
+    for (int i = 0; i < 100 && (a->orig.ready_run(0, 48000 * 3) < 48000 * 3 || b->orig.ready_run(0, 48000 * 3) < 48000 * 3); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::weak_ptr<xc::Track> wa = a;
+    e.set_track(a, 0);
+    e.play(0);
+    std::vector<float> buf(2 * 960);
+    for (int i = 0; i < 5; ++i) e.render(buf.data(), 960);
+    a.reset();
+    e.set_track(b, 0);  // starts 15 ms crossfade tail on `a`
+    e.render(buf.data(), 240);  // render partial tail so xf_track stays active
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(!wa.expired());  // still held as xf_track while fading out
+    for (int i = 0; i < 4; ++i) e.render(buf.data(), 960);  // finish fade
+    b.reset();
+    e.set_track(nullptr, 0);
+    e.render(buf.data(), 240);
+    e.stop();
+}
+
 // Builds a minimal WebM in memory: EBML, Segment{Info, Tracks(A_OPUS), Cues, Cluster(Timecode, SimpleBlock x3)}.
 static void put_id(std::vector<uint8_t>& v, uint32_t id) {
     if (id > 0xFFFFFF) v.push_back(id >> 24);
@@ -539,6 +586,8 @@ int main() {
     test_intervals();
     test_bytestore();
     test_pcmstore();
+    test_pcmstore_immutable_blocks();
+    test_xf_track_lifetime();
     test_webm();
     test_track_seek();
     test_mid_cluster_lag();

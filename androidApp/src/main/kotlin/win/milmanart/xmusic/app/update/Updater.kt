@@ -55,7 +55,8 @@ import java.security.MessageDigest
 /** The APK feed of the Android app. Nothing there is trusted before [parseVerified]. */
 private const val FEED = "https://xmusic.milmanart.win/updates/android/"
 /** The pinned Ed25519 key of the feed (hex, 32 bytes). */
-private const val PUBLIC_KEY_HEX = "937a2a4a0086e3065dd197e9a7e91f88c8e116217147328d9abaf5c6306263dd"
+internal const val FEED_PUBLIC_KEY_HEX = "937a2a4a0086e3065dd197e9a7e91f88c8e116217147328d9abaf5c6306263dd"
+private const val PUBLIC_KEY_HEX = FEED_PUBLIC_KEY_HEX
 /** SHA-256 of the release signing certificate: only an APK signed with it may update itself. */
 private const val RELEASE_CERT_SHA256 = "803ed5af8d5442ace1084252e6a8725198a3a3cd6afada559786ddafa1971ff8"
 
@@ -390,7 +391,7 @@ class Updater(context: Context) : UpdateControl {
         val installer = pm.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(pkg)
-            setSize(apk.length())
+            setSize(m.size)
             if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
         }
         val id = withContext(Dispatchers.IO) { installer.createSession(params) }
@@ -398,9 +399,23 @@ class Updater(context: Context) : UpdateControl {
         try {
             withContext(Dispatchers.IO) {
                 installer.openSession(id).use { session ->
+                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    var copied = 0L
                     apk.inputStream().use { input ->
-                        session.openWrite("base.apk", 0, apk.length()).use { out ->
-                            input.copyTo(out)
+                        session.openWrite("base.apk", 0, m.size).use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                copied += n
+                                if (copied > m.size) throw UpdateError(ERR_DAMAGED)
+                                out.write(buf, 0, n)
+                                digest.update(buf, 0, n)
+                            }
+                            if (copied != m.size || digest.digest().toHex() != m.sha256) {
+                                throw UpdateError(ERR_DAMAGED)
+                            }
                             session.fsync(out)
                         }
                     }

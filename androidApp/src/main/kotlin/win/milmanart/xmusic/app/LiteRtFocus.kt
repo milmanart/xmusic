@@ -28,6 +28,8 @@ class LiteRtFocus private constructor(
     val label: String,
     /** True when the NPU was requested and LiteRT reported it available. */
     val npu: Boolean,
+    /** True when LiteRT opened the GPU accelerator (not the CPU-only fallback). */
+    val gpu: Boolean,
 ) : AutoCloseable {
     private val inputs: List<TensorBuffer> = on(thread) { model.createInputBuffers() }
     private val outputs: List<TensorBuffer> = on(thread) { model.createOutputBuffers() }
@@ -38,14 +40,12 @@ class LiteRtFocus private constructor(
         if (stuck) error("LiteRT is stuck")
         // A GPU driver that never returns must not hang Focus: the first run also compiles the GPU kernels.
         val limitMs = if (runs == 0) FIRST_RUN_MS else RUN_MS
-        val task = thread.submit {
+        val task = thread.submit<FloatArray> {
             inputs[0].writeFloat(spec)
             model.run(inputs, outputs)
-            val result = outputs[0].readFloat()
-            require(result.size >= out.size) { "LiteRT output has ${result.size} floats, expected ${out.size}" }
-            System.arraycopy(result, 0, out, 0, out.size)
+            outputs[0].readFloat()
         }
-        try {
+        val result = try {
             task.get(limitMs, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (e: java.util.concurrent.ExecutionException) {
             throw e.cause ?: e
@@ -54,6 +54,8 @@ class LiteRtFocus private constructor(
             stuck = true
             error("LiteRT run took over ${limitMs / 1000} s")
         }
+        require(result.size >= out.size) { "LiteRT output has ${result.size} floats, expected ${out.size}" }
+        System.arraycopy(result, 0, out, 0, out.size)
         runs++
     }
 
@@ -165,7 +167,7 @@ class LiteRtFocus private constructor(
                 val model = CompiledModel.create(modelFile.absolutePath, options, env)
                 val gpu = Accelerator.GPU in available
                 xlog("liteRt: model open (accelerators ${available.joinToString()})")
-                return LiteRtFocus(thread, env, model, if (gpu) "GPU LiteRT" else "CPU LiteRT", npu = false)
+                return LiteRtFocus(thread, env, model, if (gpu) "GPU LiteRT" else "CPU LiteRT", npu = false, gpu = gpu)
             } catch (t: Throwable) {
                 runCatching { env.close() }
                 throw t
@@ -189,7 +191,7 @@ class LiteRtFocus private constructor(
                     env,
                 )
                 xlog("liteRt: model open on the MediaTek NPU")
-                return LiteRtFocus(thread, env, model, "NPU MediaTek", npu = true)
+                return LiteRtFocus(thread, env, model, "NPU MediaTek", npu = true, gpu = false)
             } catch (t: Throwable) {
                 runCatching { env.close() }
                 throw t

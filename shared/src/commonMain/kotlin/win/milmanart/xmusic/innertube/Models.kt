@@ -2,6 +2,13 @@ package win.milmanart.xmusic.innertube
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
+
+private val SONG_VIDEO_TAG = Regex(
+    """\s*[(\[]\s*(?:official\s*)?(?:music\s*|lyric\s*|audio\s*)?(?:video|mv|m/v|visualizer|audio)\s*[)\]]""",
+    RegexOption.IGNORE_CASE,
+)
+private val SONG_SPACES = Regex("""\s+""")
 
 /** A playable item; field names match the Connect queue item (docs/ARCHITECTURE.md §6.4). */
 @Serializable
@@ -13,8 +20,50 @@ data class Song(
     @SerialName("duration_ms") val durationMs: Long = 0,
     val thumb: String? = null,
     val album: String? = null,
+    @SerialName("album_id") val albumId: String? = null,
+    @Transient val counterpartId: String? = null,
 ) {
     val artistLine: String get() = artists.joinToString(", ")
+
+    /**
+     * Title + first artist, normalised: the audio and the video upload of one song have different video ids but the
+     * same key (a radio returns both, so the queue showed every song twice). A "(Live)" or "(Remix)" is another song.
+     */
+    val sameSongKey: Pair<String, String>
+        get() = Pair(
+            title.replace(SONG_VIDEO_TAG, "").replace(SONG_SPACES, " ").trim().lowercase(),
+            (artists.firstOrNull() ?: "").replace(SONG_SPACES, " ").trim().lowercase(),
+        )
+}
+
+internal fun List<Song>.dedupeSongs(
+    existing: Iterable<Song> = emptyList(),
+    excludeIds: Set<String> = emptySet(),
+): List<Song> {
+    val seenIds = mutableSetOf<String>()
+    seenIds += excludeIds
+    val seenSongs = mutableSetOf<Pair<String, String>>()
+    for (s in existing) {
+        seenIds += s.videoId
+        s.counterpartId?.let(seenIds::add)
+        if (s.title.isNotBlank()) seenSongs += s.sameSongKey
+    }
+    val out = mutableListOf<Song>()
+    for (s in this) {
+        val cp = s.counterpartId
+        val key = s.sameSongKey
+        if (s.videoId in seenIds ||
+            (cp != null && cp in seenIds) ||
+            (s.title.isNotBlank() && key in seenSongs)
+        ) {
+            continue
+        }
+        seenIds += s.videoId
+        if (cp != null) seenIds += cp
+        if (s.title.isNotBlank()) seenSongs += key
+        out += s
+    }
+    return out
 }
 
 internal data class TrackMedia(
@@ -34,6 +83,8 @@ internal data class TrackArtist(
     val name: String? = null,
     val audience: String? = null,
     val songs: List<Song> = emptyList(),
+    val shelves: List<Shelf> = emptyList(),
+    val allSongsId: String? = null,
 )
 
 /** A tile: an album, a playlist, an artist or a single song (home shelves, search rows). */
@@ -49,7 +100,13 @@ data class Tile(
     enum class Kind { SONG, ALBUM, PLAYLIST, ARTIST, PROFILE, PODCAST, UPLOAD }
 }
 
-data class Shelf(val title: String, val tiles: List<Tile>, val compact: Boolean = false)
+data class Shelf(
+    val title: String,
+    val tiles: List<Tile>,
+    val compact: Boolean = false,
+    /** Genre/mood navigation buttons (e.g. YouTube Music's "Recommended genres" shelf). */
+    val topics: List<DiscoveryTopic> = emptyList(),
+)
 
 internal data class HomeFilter(val title: String, val params: String)
 internal data class HomeFeed(
@@ -60,7 +117,7 @@ internal data class HomeFeed(
     val seenContinuations: Set<String> = emptySet(),
 )
 
-internal data class DiscoveryTopic(val title: String, val params: String)
+data class DiscoveryTopic(val title: String, val params: String)
 internal enum class ExploreView(val browseId: String) {
     ALL("FEmusic_explore"), RELEASES("FEmusic_new_releases_albums"),
     CHARTS("FEmusic_charts"), MOODS("FEmusic_moods_and_genres")
@@ -94,6 +151,8 @@ data class SearchResults(
     val songs: List<Song>,
     val albums: List<Tile>,
     val playlists: List<Tile>,
+    val videos: List<Song> = emptyList(),
+    val artists: List<Tile> = emptyList(),
 )
 
 enum class Quality { AUTO, HIGH, LOW }
@@ -114,7 +173,7 @@ data class StreamInfo(
     val loudnessDb: Double?,
 ) {
     /** «Opus 160»: the player badge, same text as on the PC. */
-    val label: String get() = if (kbps > 0) "Opus $kbps" else "Opus"
+    val label: String get() = if (client == "offline") "Offline" else if (kbps > 0) "Opus $kbps" else "Opus"
 }
 
 class InnerTubeException(

@@ -73,6 +73,10 @@ class XaFrameTest {
         assertFailsWith<IllegalArgumentException> {
             XaFrame.pack(XaFrame.KIND_SRC_DATA, 0, 1, 1, 0, 0, ByteArray(XaFrame.MAX_PAYLOAD + 1))
         }
+        val oversizedWire = XaFrame.pack(XaFrame.KIND_SRC_DATA, 0, 1, 1, 0, 0, byteArrayOf(1)) + ByteArray(XaFrame.MAX_PAYLOAD)
+        assertFailsWith<IllegalArgumentException> {
+            XaFrame.unpack(oversizedWire)
+        }
     }
 
     @Test

@@ -17,8 +17,11 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.R
 import win.milmanart.xmusic.crashLogger
@@ -36,6 +39,7 @@ class FocusHostService : Service() {
     private var foreground = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lockRefreshJob: Job? = null
 
     private val controller: FocusHostController get() = (application as XMusicApp).focusHost
 
@@ -48,6 +52,7 @@ class FocusHostService : Service() {
             },
         )
         startForegroundCompat()
+        if (!foreground) return
         // After a sticky restart by the system there is no activity: bring up Connect and the controller here
         // (both idempotent), otherwise the notification would stay while nothing serves.
         val app = application as XMusicApp
@@ -124,7 +129,7 @@ class FocusHostService : Service() {
                 ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, LOCK_TAG)
                 ?.apply { setReferenceCounted(false) }
         }
-        runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire() }
+        runCatching { wakeLock?.acquire(LOCK_TIMEOUT_MS) }
         if (wifiLock == null) {
             val manager = applicationContext.getSystemService(WifiManager::class.java)
             val mode = if (Build.VERSION.SDK_INT >= 29) {
@@ -138,9 +143,21 @@ class FocusHostService : Service() {
             }.getOrNull()
         }
         runCatching { if (wifiLock?.isHeld != true) wifiLock?.acquire() }
+        if (lockRefreshJob?.isActive != true) {
+            lockRefreshJob = scope.launch {
+                while (isActive && controller.jobsActive.value > 0) {
+                    delay(LOCK_REFRESH_MS)
+                    if (controller.jobsActive.value > 0) {
+                        runCatching { wakeLock?.acquire(LOCK_TIMEOUT_MS) }
+                    }
+                }
+            }
+        }
     }
 
     private fun releaseLocks() {
+        lockRefreshJob?.cancel()
+        lockRefreshJob = null
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         wakeLock = null
@@ -152,6 +169,8 @@ class FocusHostService : Service() {
         private const val NOTIF_ID = 2
         private const val ACTION_DISABLE = "xmusic.focus_host.disable"
         private const val LOCK_TAG = "xmusic:focus-host"
+        private const val LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        private const val LOCK_REFRESH_MS = 5 * 60 * 1000L
 
         fun start(c: Context) {
             ContextCompat.startForegroundService(c, Intent(c, FocusHostService::class.java))

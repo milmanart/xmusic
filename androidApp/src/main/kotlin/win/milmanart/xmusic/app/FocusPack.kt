@@ -178,10 +178,35 @@ internal fun parseFocusPackManifest(text: String): FocusPackManifest? {
         ?: return null
     if (manifest.version != 1) return null
     if (!manifest.base.startsWith("https://")) return null
+    if (manifest.files.map { it.name }.toSet().size != manifest.files.size) return null
     val ok = manifest.files.all { f ->
-        f.name.isNotEmpty() && !f.name.contains('/') && !f.name.contains("..") && Sha256Hex.matches(f.sha256)
+        f.size > 0L && f.gzSize > 0L && f.name.isNotEmpty() && !f.name.contains('/') && !f.name.contains("..") &&
+            Sha256Hex.matches(f.sha256)
     }
     return if (ok) manifest else null
+}
+
+internal class BoundedInputStream(
+    private val delegate: InputStream,
+    private var remaining: Long,
+) : InputStream() {
+    override fun read(): Int {
+        if (remaining <= 0L) throw java.io.IOException("focus pack stream exceeded limit")
+        val b = delegate.read()
+        if (b >= 0) remaining--
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        if (remaining <= 0L) throw java.io.IOException("focus pack stream exceeded limit")
+        val cap = minOf(len.toLong(), remaining).toInt()
+        val n = delegate.read(b, off, cap)
+        if (n > 0) remaining -= n
+        return n
+    }
+
+    override fun close() = delegate.close()
 }
 
 /** The marker recording which sha256 the target holds (AC5). */
@@ -195,12 +220,12 @@ internal fun packMarkerFile(target: File): File = File(target.parentFile, target
 internal fun installPackFile(input: InputStream, f: FocusPackFile, target: File, progress: (Long) -> Unit) {
     val dir = target.parentFile ?: error("focus pack target has no directory")
     if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) error("focus pack directory is not writable")
-    val part = File(dir, target.name + ".part")
+    val part = File(dir, "${target.name}.${System.nanoTime()}.part")
     part.delete()
     val digest = MessageDigest.getInstance("SHA-256")
     var done = 0L
     try {
-        GZIPInputStream(input).use { gz ->
+        GZIPInputStream(BoundedInputStream(input, f.gzSize)).use { gz ->
             FileOutputStream(part).use { out ->
                 val buf = ByteArray(BUFFER_BYTES)
                 while (true) {
@@ -220,11 +245,10 @@ internal fun installPackFile(input: InputStream, f: FocusPackFile, target: File,
         if (hex != f.sha256) error("focus pack ${f.name} SHA-256 mismatch")
         // A stale marker must never vouch for the new bytes, even if the process dies right after the rename.
         packMarkerFile(target).delete()
-        part.setReadOnly()
+        if (!part.setReadOnly()) xlog("focusPack: could not set read-only on ${part.name}")
         if (!part.renameTo(target)) {
             target.delete()
-            part.copyTo(target, overwrite = true)
-            part.delete()
+            if (!part.renameTo(target)) throw java.io.IOException("cannot move ${part.name} to ${target.name}")
         }
         packMarkerFile(target).writeText(f.sha256)
     } catch (t: Throwable) {

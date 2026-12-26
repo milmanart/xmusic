@@ -107,9 +107,9 @@ private:
 
     int start_locked();
     void stop_locked();
-    void send_locked(const Command& c);
+    int send_locked(const Command& c);
     void apply(const Command& c);      // callback thread, or control thread while the device is stopped
-    void publish();                    // same threads as apply()
+    void publish(uint64_t applied_delta = 0);  // same threads as apply()
     void push_event(int type, int64_t arg, int64_t track_id);
     void decoder_main();
     void housekeeping_locked();
@@ -147,12 +147,15 @@ private:
     std::atomic<int64_t> pub_track_id_{0};
     std::atomic<Track*> pub_cur_{nullptr};
     std::atomic<Track*> pub_next_{nullptr};
+    std::atomic<Track*> pub_xf_{nullptr};
+    std::atomic<uint64_t> pub_seq_{0};
     std::atomic<int64_t> frames_played_{0};
     std::atomic<int32_t> latency_ms_{-1};
     std::atomic<int64_t> underruns_{0};
     std::atomic<int64_t> soft_pauses_{0};
     std::atomic<int> pub_gmix_{0};
     std::atomic<bool> pub_silent_{true};
+    std::atomic<uint64_t> events_dropped_{0};
 
     std::thread dec_thread_;
     std::mutex dec_mu_;

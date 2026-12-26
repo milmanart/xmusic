@@ -68,7 +68,7 @@ class YouTubeLoginActivity : ComponentActivity() {
     private var retriedInteractive = false
     private var done = false
 
-    private val oauthNonce = UUID.randomUUID().toString().replace("-", "")
+    @Volatile private var oauthNonce: String = ""
     private val oauthState = UUID.randomUUID().toString().replace("-", "")
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -198,9 +198,20 @@ class YouTubeLoginActivity : ComponentActivity() {
                 return
             }
             oauthPhase = true
-            runOnUiThread {
-                titleView?.text = tr("Подключаю аккаунт…", "Linking your account…")
-                webView?.loadUrl(oauthUrl(promptNone = true))
+            CoroutineScope(Dispatchers.IO + crashLogger("yt-challenge")).launch {
+                val ch = app.connect.requestAuthChallenge("sign_in").getOrNull()?.ifBlank { null }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || done) return@runOnUiThread
+                    if (ch == null) {
+                        done = true
+                        xlog("connect: unified oauth skipped (no challenge)")
+                        finish()
+                        return@runOnUiThread
+                    }
+                    oauthNonce = ch
+                    titleView?.text = tr("Подключаю аккаунт…", "Linking your account…")
+                    webView?.loadUrl(oauthUrl(promptNone = true))
+                }
             }
         }
     }
@@ -245,7 +256,7 @@ class YouTubeLoginActivity : ComponentActivity() {
             done = true
             val app = application as XMusicApp
             CoroutineScope(Dispatchers.IO + crashLogger("yt-login")).launch {
-                val r = runCatching { app.connect.signInGoogle(idTok) }.getOrElse { Result.failure(it) }
+                val r = runCatching { app.connect.signInGoogle(idTok, oauthNonce) }.getOrElse { Result.failure(it) }
                 xlog("connect: unified google sign-in ${if (r.isSuccess) "ok" else "failed (${r.exceptionOrNull()?.message})"}")
                 runOnUiThread { finish() }
             }
@@ -265,7 +276,18 @@ class YouTubeLoginActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        webView?.destroy()
+        webView?.let { wv ->
+            runCatching { wv.clearCache(true) }
+            runCatching { wv.clearHistory() }
+            runCatching { wv.clearFormData() }
+            runCatching { wv.destroy() }
+        }
+        runCatching {
+            CookieManager.getInstance().apply {
+                removeAllCookies(null)
+                flush()
+            }
+        }
         webView = null
         super.onDestroy()
     }

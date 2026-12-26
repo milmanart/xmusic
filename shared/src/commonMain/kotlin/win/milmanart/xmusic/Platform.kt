@@ -20,3 +20,6 @@ expect object Platform {
 
 /** Diagnostics to the platform log (logcat tag "xmusic"). Never logs URLs with tokens or account data. */
 expect fun xlog(msg: String)
+
+/** Cross-platform mutual exclusion for small in-memory sections shared by UI and worker threads. */
+expect fun <T> platformLocked(lock: Any, block: () -> T): T

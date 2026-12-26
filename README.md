@@ -10,7 +10,8 @@ The xMusic client for phones and tablets: Android now, iOS in phase M5. The shar
 | UI and app logic | Kotlin Multiplatform 2.4 + Compose Multiplatform 1.12 (`shared/`), Android host app (`androidApp/`) |
 | Audio core | `xcore/`: C++17 + C ABI (`xcore/include/xcore.h`). miniaudio 0.11.26 (AAudio / OpenSL ES / Core Audio), libopus 1.6.1, an in-house WebM reader, the mixer and the scheduled vocal switch |
 | Network | Ktor 3 (OkHttp on Android, Darwin on iOS), no disk cache |
-| Offload (M3) | WebRTC DataChannel through `webrtc-kmp` |
+| Offload (M3) | WebRTC DataChannel through `webrtc-kmp` (LAN-only ICE policy via `IceFilter`, `typ host` RFC1918/link-local/ULA/`*.local`) |
+| Connect | WebSocket sync protocol `proto: 2`: challenge-bound Google auth/delete, 2-step pairing approval, signed remote config, E2EE QR YouTube sync with ack, explicit transfer `take.ack`, offline device management, repeat/shuffle/history parity |
 
 ## Rules this code keeps
 

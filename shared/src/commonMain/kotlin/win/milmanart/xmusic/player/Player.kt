@@ -26,6 +26,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -51,8 +52,15 @@ import win.milmanart.xmusic.innertube.InnerTubeException
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.StreamInfo
+import win.milmanart.xmusic.innertube.dedupeSongs
 import win.milmanart.xmusic.offload.OffloadClient
 import win.milmanart.xmusic.offload.OffloadNow
+import win.milmanart.xmusic.personalization.ChoiceOrigin
+import win.milmanart.xmusic.personalization.ChoiceSource
+import win.milmanart.xmusic.personalization.ChoiceTracker
+import win.milmanart.xmusic.personalization.SelectionMeta
+import win.milmanart.xmusic.personalization.Telemetry
+import win.milmanart.xmusic.personalization.telemetryJson
 import win.milmanart.xmusic.topFrame
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
@@ -88,6 +96,12 @@ data class PlayerUi(
     val vocalPreparing: Boolean = false,
     /** Short source badge while Focus mode is active (`НПУ`, `CPU`, `Транс с компа`), else null. */
     val focusBadge: String? = null,
+    val repeat: String = "off",
+    val shuffle: Boolean = false,
+    /** Shared volume of the active playback, 0..1 (this phone's or the remote active device's). */
+    val volume: Float = 1f,
+    /** Short-lived indicator shown after hardware volume keys change a remote device («Galaxy Tab · 43%»). */
+    val volumeHud: String? = null,
 ) {
     val current: Song? get() = queue.getOrNull(index)
 }
@@ -118,6 +132,8 @@ data class ResumePoint(
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class Player(private val yt: InnerTube, private val http: HttpClient, private val engine: AudioEngine) {
+    var downloads: Downloads? = null
+    private val listens = ListenMeter()
     private val serial = Dispatchers.Default.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + serial + crashLogger("player"))
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("player"))
@@ -148,11 +164,145 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     internal suspend fun trackCaptions(videoId: String, clipId: String?) = yt.trackCaptions(videoId, clipId)
     internal suspend fun trackLyrics(lyricsId: String) = yt.trackLyrics(lyricsId)
 
+    /** The like mark of the current track for the media notification and the home-screen widget. */
+    private val _liked = MutableStateFlow(false)
+    val liked: StateFlow<Boolean> = _liked.asStateFlow()
+
+    /** Loads the like mark of the current track into [liked]; no track, no sign-in or a failure leaves it false. */
+    fun refreshLiked() {
+        val id = _ui.value.current?.videoId
+        if (id == null || !yt.signedIn.value) {
+            _liked.value = false
+            return
+        }
+        scope.launch {
+            val liked = runCatching { yt.trackMedia(id).liked }.getOrNull() ?: return@launch
+            if (_ui.value.current?.videoId == id) _liked.value = liked
+        }
+    }
+
+    /** Flips the like mark of the current track; needs a YouTube Music sign-in. */
+    fun toggleLike() {
+        val id = _ui.value.current?.videoId ?: return
+        if (!yt.signedIn.value) {
+            showToast(tr("Войдите в YouTube Music", "Sign in to YouTube Music"))
+            return
+        }
+        val next = !_liked.value
+        val song = _ui.value.current
+        _liked.value = next
+        Telemetry.log(
+            "like_toggle",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            label = if (next) "like" else "unlike",
+            payload = buildJsonObject {
+                put("videoId", id)
+                put("title", song?.title)
+                put("artists", song?.artists?.joinToString(", "))
+                put("album", song?.album)
+                put("liked", next)
+                put("wasLiked", !next)
+            },
+        )
+        scope.launch {
+            if (runCatching { yt.setTrackLike(id, next) }.isFailure) {
+                _liked.value = !next
+                Telemetry.log(
+                    "like_failed",
+                    source = "PLAYER",
+                    payload = buildJsonObject {
+                        put("videoId", id)
+                        put("requestedLiked", next)
+                    },
+                )
+                showToast(tr("Не удалось изменить отметку", "Couldn't update the like"))
+            }
+        }
+    }
+
+    /** Explicit like toggle from the full player (awaited, logged with the active choice and current volume UI). */
+    suspend fun setLike(videoId: String, liked: Boolean): Boolean {
+        val song = _ui.value.current?.takeIf { it.videoId == videoId }
+            ?: _ui.value.queue.firstOrNull { it.videoId == videoId }
+        Telemetry.log(
+            "like_toggle",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            label = if (liked) "like" else "unlike",
+            payload = buildJsonObject {
+                put("videoId", videoId)
+                put("title", song?.title)
+                put("artists", song?.artists?.joinToString(", "))
+                put("album", song?.album)
+                put("liked", liked)
+                put("wasLiked", !liked)
+            },
+        )
+        val ok = runCatching { yt.setTrackLike(videoId, liked) }.isSuccess
+        if (ok) {
+            if (_ui.value.current?.videoId == videoId) _liked.value = liked
+        } else {
+            Telemetry.log(
+                "like_failed",
+                source = "PLAYER",
+                choiceId = choiceTracker?.currentChoiceId(),
+                payload = buildJsonObject {
+                    put("videoId", videoId)
+                    put("requestedLiked", liked)
+                },
+            )
+        }
+        return ok
+    }
+
+    @Volatile
+    private var volume: Float = 1f
+
+    /** Android system stream volume bridge; when set, the engine gain stays at 1.0. */
+    var volumeBridge: LocalVolumeBridge? = null
+
+    /** Persists the local output gain when this device is the active one (non-bridge hosts). */
+    var onVolumeChanged: ((Float) -> Unit)? = null
+
+    private data class PendingVolume(val target: Float, val rev: Int, val deviceId: String?, val atMono: Long)
+
+    @Volatile
+    private var dragRemoteVolume: Float? = null
+    private var remoteVolumeJob: Job? = null
+    @Volatile
+    private var pendingVolume: PendingVolume? = null
+    private var pendingRemoteDeviceId: String? = null
+    private var lastRemoteSentVolume: Float? = null
+    private var lastRemoteSentDevice: String? = null
+    private var volumeHudJob: Job? = null
+    private var lastLocalSetMono = 0L
+    private var volumePublishJob: Job? = null
+
+    /** Drops a slider drag / pending remote confirmation when the active device changes or remote mode ends. */
+    private fun resetRemoteVolumeState(deviceId: String? = null) {
+        dragRemoteVolume = null
+        remoteVolumeJob?.cancel()
+        remoteVolumeJob = null
+        pendingVolume = null
+        lastRemoteSentVolume = null
+        lastRemoteSentDevice = deviceId
+    }
+
     @Volatile
     var quality: Quality = Quality.AUTO
         set(value) {
             if (field == value) return
+            val previous = field
             field = value
+            Telemetry.log(
+                "quality_change",
+                source = "SETTINGS",
+                payload = buildJsonObject {
+                    put("from", previous.name)
+                    put("to", value.name)
+                },
+            )
             scope.launch {
                 if (nxt?.quality?.let { it != quality } == true || preloading?.isActive == true) dropNext()
             }
@@ -183,6 +333,9 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private val connectJson = Json { encodeDefaults = true; explicitNulls = false }
     private var connect: ConnectClient? = null
     private var remoteMirror = false
+    /** The play button took the account's place: Focus stays as it is here (inheriting it would download a model). */
+    @Volatile private var takeOverKeepsFocus = false
+    @Volatile private var takeOverInFlight = false
     private var localSnapshot: Pair<PlayerUi, Progress>? = null
     private var publishedQueueIds: List<String> = emptyList()
     private var publishedWindowStart = 0
@@ -191,14 +344,35 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private var lastPublishAt = 0L
     private var lastPublishedBuffering = false
     private var lastPublishedMetadata: PlaybackMetadata? = null
+    private var offlineActionTs = 0L
     private data class RemoteSeek(val device: String?, val track: String, val rev: Int, val target: Long, val at: Long)
     private var remoteSeek: RemoteSeek? = null
     private var remoteRevision = -1
+
+    @Volatile private var repeatMode: String = "off"
+    @Volatile private var shuffleOn: Boolean = false
+    var onQualityChanged: ((Quality) -> Unit)? = null
 
     // Vocal removal (phase M3): the mode lives here, the offload link lives in OffloadClient.
     private var offload: OffloadClient? = null
     private var vocalOff = false
     private var vocalOnAt = 0L       // when the mode went on (for the «instrumental after N ms» log line)
+
+    // Personalization choice episode tracker (pure local analytics; optional).
+    @Volatile private var choiceTracker: ChoiceTracker? = null
+    fun attachChoiceTracker(tracker: ChoiceTracker) {
+        choiceTracker = tracker
+    }
+
+    /** Safe read-only snapshot for the incremental AudioMood PCM reader (caller must yield while Focus is busy). */
+    fun activePcmSource(): Triple<String, AudioTrack, Long>? {
+        val slot = cur ?: return null
+        val epoch = choiceTracker?.currentEpoch() ?: 0L
+        return Triple(slot.song.videoId, slot.track, epoch)
+    }
+
+    /** Current playback position in ms for incremental PCM reading. */
+    fun currentCursorMs(): Long = (engine.status().cursor / 48L).coerceAtLeast(0L)
 
     // measurements for the logcat checks
     private var openedAt = 0L
@@ -241,6 +415,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     fun attachConnect(c: ConnectClient) {
         connect = c
         c.onCmd = { action, args -> handleConnectCmd(action, args) }
+        c.onCmdEnvelope = { env -> handleConnectCmdEnvelope(env) }
         c.onYield = { handleConnectYield() }
         c.onTake = { state, queue, play -> handleConnectTake(state, queue, play) }
         scope.launch {
@@ -255,7 +430,15 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     tickRemote(c)
                 } else if (presence.ready && !wasReady && _ui.value.wantPlay && _ui.value.current != null) {
                     publishedQueueIds = emptyList()
-                    publishState(positionMs = _progress.value.positionMs, playingOverride = true)
+                    val pendingTs = offlineActionTs
+                    offlineActionTs = 0L
+                    val force = pendingTs > c.state.value.lastActionTs
+                    publishState(
+                        positionMs = _progress.value.positionMs,
+                        playingOverride = true,
+                        actionTs = pendingTs.takeIf { it > 0L },
+                        forceLastAction = force,
+                    )
                 }
                 wasReady = presence.ready
             }
@@ -326,6 +509,17 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         offload?.setEnabled(on)
         _ui.update { it.copy(vocalOff = on, vocalReady = on && engine.status().vocalMix >= 1000, focusBadge = null) }
         xlog("vocal off: ${if (on) "on" else "off"}")
+        Telemetry.log(
+            "focus_mode",
+            source = "PLAYER",
+            label = if (on) "on" else "off",
+            payload = buildJsonObject {
+                put("enabled", on)
+                put("published", publish)
+                put("trackId", _ui.value.current?.videoId)
+                put("remote", isRemote())
+            },
+        )
         onVocalModeChanged?.invoke(on)
         if (publish) publishState()
     }
@@ -348,9 +542,14 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
      * `state.put` (§6.4): makes this device the active one when nobody plays. The queue goes along whenever the list
      * changed since the last publish.
      */
-    private fun publishState(positionMs: Long? = null, playingOverride: Boolean? = null) {
+    private fun publishState(
+        positionMs: Long? = null,
+        playingOverride: Boolean? = null,
+        actionTs: Long? = null,
+        forceLastAction: Boolean = false,
+    ) {
         val c = connect ?: return
-        if (!c.ui.value.ready || c.ui.value.remoteActive) return
+        if (!c.ui.value.ready || (c.ui.value.remoteActive && !forceLastAction)) return
         val u = _ui.value
         val st = engine.status()
         val playing = playingOverride ?: (st.state == PlayState.PLAYING)
@@ -363,9 +562,11 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             put("position_ms", (positionMs ?: transportPosition(u, st)).coerceAtLeast(0))
             put("is_playing", playing)
             if (c.supportsBufferingClock) put("is_buffering", buffering)
-            put("volume", 1.0)
+            put("volume", volume.toDouble())
             put("vocal_off", vocalOff)
             put("quality", qualityName())
+            put("repeat", repeatMode)
+            put("shuffle", shuffleOn)
             if (c.supportsPlaybackMetadata) {
                 put("playback_meta", metadata?.let { connectJson.encodeToJsonElement(PlaybackMetadata.serializer(), it) }
                     ?: kotlinx.serialization.json.JsonNull)
@@ -379,7 +580,15 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             publishedWindowStart = window.start
             RemoteQueue(context = null, items = window.items)
         }
-        c.publish(patch, queue)
+        c.publish(
+            patch,
+            queue,
+            actionTs = actionTs,
+            forceLastAction = forceLastAction,
+            onResult = if (queue != null) {
+                { ok -> if (!ok && publishedQueueIds == ids) publishedQueueIds = emptyList() }
+            } else null,
+        )
         lastPublishedBuffering = buffering
         lastPublishedMetadata = metadata
         lastPublishAt = Platform.monoMs()
@@ -391,12 +600,34 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         Quality.AUTO -> "auto"
     }
 
+    private fun copyVolumeToUi(target: Float, bridge: LocalVolumeBridge?) {
+        if (bridge != null) {
+            val actual = runCatching { bridge.set(target) }.getOrDefault(target)
+                .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: target
+            volume = actual
+            engine.setVolume(1f)
+            lastLocalSetMono = Platform.monoMs()
+        } else {
+            volume = target
+            engine.setVolume(target)
+        }
+    }
+
     private fun takeOver(c: ConnectClient) {
         val me = c.ui.value.deviceId ?: return
+        // A second tap while the first transfer is still pending would send a second take and restart the track.
+        if (takeOverInFlight) return
+        takeOverInFlight = true
         scope.launch {
-            c.transfer(me, play = true).onFailure { e ->
-                val msg = e.message ?: tr("Не удалось перевести воспроизведение", "Could not transfer playback")
-                _toasts.tryEmit(msg)
+            takeOverKeepsFocus = true
+            try {
+                c.transfer(me, play = true).onFailure { e ->
+                    takeOverKeepsFocus = false
+                    val msg = e.message ?: tr("Не удалось перевести воспроизведение", "Could not transfer playback")
+                    _toasts.tryEmit(msg)
+                }
+            } finally {
+                takeOverInFlight = false
             }
         }
     }
@@ -434,11 +665,39 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     // ---- commands (any thread) ----
 
     /** Plays [song] and continues with YouTube Music's radio for it. */
-    fun playSong(song: Song) {
-        val playHere: () -> Unit = {
+    fun playSong(song: Song, selection: SelectionMeta = SelectionMeta(source = ChoiceSource.SEARCH)) {
+        val remoteActive = connect?.ui?.value?.remoteActive == true
+        Telemetry.log(
+            "play_song",
+            source = selection.source.name,
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("videoId", song.videoId)
+                put("title", song.title)
+                put("artists", song.artists.joinToString(", "))
+                put("album", song.album)
+                put("durationMs", song.durationMs)
+                put("source", selection.source.name)
+                put("prompted", selection.prompted || selection.source == ChoiceSource.HOME_CHIP)
+                put("playlistId", selection.playlistId)
+                put("playlistTitle", selection.playlistTitle)
+                put("shelfTitle", selection.shelfTitle)
+                put("moodCategoryId", selection.moodCategoryId)
+                put("predictionId", selection.predictionId)
+                put("candidateId", selection.candidateId)
+                put("remoteActive", remoteActive)
+                if (Telemetry.isDetailed()) {
+                    put("selection", telemetryJson.encodeToJsonElement(SelectionMeta.serializer(), selection))
+                }
+            },
+        )
+        val playHere: (Boolean) -> Unit = { recordChoice ->
             scope.launch {
                 syncRemoteMirror()
                 if (!remoteMirror) {
+                    if (recordChoice) {
+                        choiceTracker?.onChoice(song.videoId, song.title, song.durationMs, ChoiceOrigin.PHONE_LOCAL, selection)
+                    }
                     setQueue(listOf(song), 0)
                     radioFor = song.videoId
                     launchRadio(song.videoId)
@@ -447,17 +706,53 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         }
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
-            sendSetQueue(c, listOf(song), 0, 0, play = true, context = "radio", onUnavailable = playHere)
+            choiceTracker?.onChoice(
+                song.videoId, song.title, song.durationMs, ChoiceOrigin.PHONE_TO_PC, selection, remoteConfirmed = false,
+            )
+            sendSetQueue(c, listOf(song), 0, 0, play = true, context = "radio", onUnavailable = { playHere(true) })
         } else {
-            playHere()
+            playHere(true)
         }
     }
 
-    fun playQueue(songs: List<Song>, index: Int) {
-        val playHere: () -> Unit = {
+    fun playQueue(
+        songs: List<Song>,
+        index: Int,
+        selection: SelectionMeta = SelectionMeta(source = ChoiceSource.PLAYLIST),
+    ) {
+        val chosen = songs.getOrNull(index)
+        Telemetry.log(
+            "play_queue",
+            source = selection.source.name,
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("queueSize", songs.size)
+                put("index", index)
+                put("videoId", chosen?.videoId)
+                put("title", chosen?.title)
+                put("artists", chosen?.artists?.joinToString(", "))
+                put("source", selection.source.name)
+                put("prompted", selection.prompted || selection.source == ChoiceSource.HOME_CHIP)
+                put("playlistId", selection.playlistId)
+                put("playlistTitle", selection.playlistTitle)
+                put("shelfTitle", selection.shelfTitle)
+                put("moodCategoryId", selection.moodCategoryId)
+                put("predictionId", selection.predictionId)
+                put("candidateId", selection.candidateId)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+                if (Telemetry.isDetailed()) {
+                    put("selection", telemetryJson.encodeToJsonElement(SelectionMeta.serializer(), selection))
+                    put("queueIds", buildJsonArray { songs.forEach { add(JsonPrimitive(it.videoId)) } })
+                }
+            },
+        )
+        val playHere: (Boolean) -> Unit = { recordChoice ->
             scope.launch {
                 syncRemoteMirror()
                 if (!remoteMirror) {
+                    if (recordChoice && chosen != null) {
+                        choiceTracker?.onChoice(chosen.videoId, chosen.title, chosen.durationMs, ChoiceOrigin.PHONE_LOCAL, selection)
+                    }
                     radioFor = null
                     setQueue(songs, index)
                 }
@@ -465,16 +760,34 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         }
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
-            sendSetQueue(c, songs, index, 0, play = true, context = null, onUnavailable = playHere)
+            if (chosen != null) {
+                choiceTracker?.onChoice(
+                    chosen.videoId, chosen.title, chosen.durationMs, ChoiceOrigin.PHONE_TO_PC, selection, remoteConfirmed = false,
+                )
+            }
+            sendSetQueue(c, songs, index, 0, play = true, context = null, onUnavailable = { playHere(true) })
         } else {
-            playHere()
+            playHere(true)
         }
     }
 
     fun toggle() {
         val c = connect
+        Telemetry.log(
+            "play_toggle",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("trackId", _ui.value.current?.videoId)
+                put("title", _ui.value.current?.title)
+                put("wantPlay", _ui.value.wantPlay)
+                put("positionMs", _progress.value.positionMs)
+                put("remoteActive", c?.ui?.value?.remoteActive == true)
+            },
+        )
         if (c != null && c.ui.value.remoteActive) {
-            c.sendCmd(if (c.state.value.isPlaying) "pause" else "play")
+            // Nothing plays anywhere: the button pressed here plays here, not on the device that last played.
+            if (c.state.value.isPlaying) c.sendCmd("pause") else takeOver(c)
             return
         }
         scope.launch { if (_ui.value.wantPlay) pauseNow() else playNow() }
@@ -493,15 +806,55 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     fun pause() {
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
+            Telemetry.log("pause", source = "PLAYER", choiceId = choiceTracker?.currentChoiceId(), payload = buildJsonObject {
+                put("trackId", _ui.value.current?.videoId)
+                put("title", _ui.value.current?.title)
+                put("remote", true)
+            })
             c.sendCmd("pause")
             return
         }
         scope.launch { pauseNow() }
     }
 
+    /** Pause only local playback (audio focus / becoming noisy), never sending pause to a remote player. */
+    fun pauseLocal() {
+        scope.launch {
+            if (!remoteMirror) {
+                Telemetry.log(
+                    "pause",
+                    source = "PLAYER",
+                    choiceId = choiceTracker?.currentChoiceId(),
+                    label = "focus_or_noisy",
+                    payload = buildJsonObject {
+                        put("trackId", _ui.value.current?.videoId)
+                        put("title", _ui.value.current?.title)
+                        put("positionMs", _progress.value.positionMs)
+                        put("durationMs", _progress.value.durationMs)
+                        put("reason", "focus_or_noisy")
+                    },
+                )
+                pauseNow()
+            }
+        }
+    }
+
     fun seekTo(ms: Long) {
         val songId = _ui.value.current?.videoId ?: return
         val remoteDevice = _ui.value.remoteDevice
+        Telemetry.log(
+            "seek_request",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("trackId", songId)
+                put("title", _ui.value.current?.title)
+                put("requestedMs", ms)
+                put("positionMs", _progress.value.positionMs)
+                put("durationMs", _progress.value.durationMs)
+                put("remoteDevice", remoteDevice)
+            },
+        )
         scope.launch {
             if (_ui.value.current?.videoId != songId || _ui.value.remoteDevice != remoteDevice) return@launch
             val c = connect
@@ -522,6 +875,21 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     fun next() {
+        Telemetry.log(
+            "skip_next",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("trackId", _ui.value.current?.videoId)
+                put("title", _ui.value.current?.title)
+                put("index", _ui.value.index)
+                put("queueSize", _ui.value.queue.size)
+                put("positionMs", _progress.value.positionMs)
+                put("shuffle", shuffleOn)
+                put("repeat", repeatMode)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+            },
+        )
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
             c.sendCmd("next")
@@ -531,6 +899,19 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     fun prev() {
+        Telemetry.log(
+            "skip_prev",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("trackId", _ui.value.current?.videoId)
+                put("title", _ui.value.current?.title)
+                put("index", _ui.value.index)
+                put("queueSize", _ui.value.queue.size)
+                put("positionMs", _progress.value.positionMs)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+            },
+        )
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
             c.sendCmd("prev")
@@ -540,12 +921,384 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     fun jump(index: Int) {
+        Telemetry.log(
+            "queue_jump",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("fromIndex", _ui.value.index)
+                put("toIndex", index)
+                put("trackId", _ui.value.queue.getOrNull(index)?.videoId)
+                put("title", _ui.value.queue.getOrNull(index)?.title)
+                put("queueSize", _ui.value.queue.size)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+            },
+        )
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
-            c.sendCmd("jump", buildJsonObject { put("index", index) })
+            c.sendCmd("jump", buildJsonObject {
+                put("index", index)
+                put("queue_ver", c.queue.value.ver)
+            })
             return
         }
+        noteOfflineAction()
         scope.launch { jumpNow(index) }
+    }
+
+    fun enqueue(song: Song) {
+        Telemetry.log(
+            "queue_enqueue",
+            source = "PLAYER",
+            payload = buildJsonObject {
+                put("videoId", song.videoId)
+                put("title", song.title)
+                put("artists", song.artists.joinToString(", "))
+                put("queueSize", _ui.value.queue.size)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+            },
+        )
+        val c = connect
+        if (c != null && c.ui.value.remoteActive) {
+            c.sendCmd("enqueue", buildJsonObject {
+                put("item", connectJson.encodeToJsonElement(Song.serializer(), song))
+            })
+            return
+        }
+        noteOfflineAction()
+        scope.launch {
+            val u = _ui.value
+            if (u.queue.isEmpty()) setQueue(listOf(song), 0)
+            else {
+                _ui.update { it.copy(queue = it.queue + song) }
+                publishState()
+            }
+        }
+    }
+
+    /**
+     * «Играть следующим»: the first track goes right after the current one, and every next one after those already
+     * added this way — the rest of the queue stays behind them. The cursor is dropped when the track changes.
+     */
+    private var nextInsertAt: Int? = null
+    private var nextInsertTrackId: String? = null
+
+    fun playNext(song: Song) {
+        Telemetry.log(
+            "queue_play_next",
+            source = "PLAYER",
+            payload = buildJsonObject {
+                put("videoId", song.videoId)
+                put("title", song.title)
+                put("artists", song.artists.joinToString(", "))
+                put("queueSize", _ui.value.queue.size)
+                put("currentTrackId", _ui.value.current?.videoId)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+            },
+        )
+        val c = connect
+        if (c != null && c.ui.value.remoteActive) {
+            c.sendCmd("play_next", buildJsonObject {
+                put("item", connectJson.encodeToJsonElement(Song.serializer(), song))
+            })
+            return
+        }
+        noteOfflineAction()
+        scope.launch {
+            val u = _ui.value
+            if (u.queue.isEmpty()) setQueue(listOf(song), 0)
+            else {
+                val trackId = u.current?.videoId
+                val at = nextInsertAt?.takeIf { nextInsertTrackId == trackId && it in 0..u.queue.size }
+                    ?: (u.index + 1).coerceIn(0, u.queue.size)
+                val q = u.queue.toMutableList().apply { add(at, song) }
+                _ui.update { it.copy(queue = q) }
+                nextInsertAt = at + 1
+                nextInsertTrackId = trackId
+                if (at == u.index + 1) dropNext()
+                publishState()
+            }
+        }
+    }
+
+    fun removeAt(index: Int) {
+        Telemetry.log(
+            "queue_remove",
+            source = "PLAYER",
+            payload = buildJsonObject {
+                put("index", index)
+                put("trackId", _ui.value.queue.getOrNull(index)?.videoId)
+                put("title", _ui.value.queue.getOrNull(index)?.title)
+                put("currentIndex", _ui.value.index)
+                put("queueSize", _ui.value.queue.size)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+            },
+        )
+        val c = connect
+        if (c != null && c.ui.value.remoteActive) {
+            c.sendCmd("remove", buildJsonObject {
+                put("index", index)
+                put("queue_ver", c.queue.value.ver)
+            })
+            return
+        }
+        noteOfflineAction()
+        scope.launch { removeNow(index) }
+    }
+
+    fun setRepeat(mode: String) {
+        val clean = if (mode in listOf("off", "all", "one")) mode else "off"
+        Telemetry.log(
+            "repeat_set",
+            source = "PLAYER",
+            label = clean,
+            payload = buildJsonObject {
+                put("mode", clean)
+                put("previous", repeatMode)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+            },
+        )
+        val c = connect
+        if (c != null && c.ui.value.remoteActive) {
+            c.sendCmd("set_repeat", buildJsonObject { put("mode", clean) })
+            return
+        }
+        noteOfflineAction()
+        scope.launch {
+            repeatMode = clean
+            _ui.update { it.copy(repeat = clean) }
+            publishState()
+        }
+    }
+
+    fun setShuffle(on: Boolean) {
+        Telemetry.log(
+            "shuffle_set",
+            source = "PLAYER",
+            label = if (on) "on" else "off",
+            payload = buildJsonObject {
+                put("on", on)
+                put("previous", shuffleOn)
+                put("queueSize", _ui.value.queue.size)
+                put("remoteActive", connect?.ui?.value?.remoteActive == true)
+            },
+        )
+        val c = connect
+        if (c != null && c.ui.value.remoteActive) {
+            c.sendCmd("set_shuffle", buildJsonObject { put("on", on) })
+            return
+        }
+        noteOfflineAction()
+        scope.launch {
+            shuffleOn = on
+            _ui.update { it.copy(shuffle = on) }
+            publishState()
+        }
+    }
+
+    /** Connects the Android system-volume bridge and initializes the shared volume from it. */
+    fun attachVolumeBridge(bridge: LocalVolumeBridge) {
+        volumeBridge = bridge
+        val initial = runCatching { bridge.get() }.getOrNull()
+            ?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: volume
+        volume = initial
+        engine.setVolume(1f)
+        _ui.update { it.copy(volume = initial) }
+    }
+
+    /** Restores the persisted local engine volume without publishing it (hosts without a system bridge). */
+    fun restoreVolume(v: Float) {
+        val clean = v.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: return
+        volume = clean
+        engine.setVolume(if (volumeBridge != null) 1f else clean)
+        _ui.update { it.copy(volume = clean) }
+    }
+
+    /**
+     * Changes the volume of the active playback: system/engine volume on this phone, or `set_volume` to the active
+     * device when another Connect device plays. `commit=false` is a live slider drag: local sound follows at once,
+     * a remote command is coalesced to ~8/s, and `commit=true` sends/publishes the final value.
+     */
+    fun setVolume(v: Float, commit: Boolean = true) {
+        val target = v.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: return
+        val c = connect
+        val remote = c != null && c.ui.value.remoteActive
+        if (remote) {
+            val cc = c!!
+            val activeId = cc.ui.value.activeDeviceId
+            val previous = _ui.value.volume
+            if (target == previous && !commit && pendingVolume?.target == target) return
+            _ui.update { it.copy(volume = target) }
+            if (activeId != null && (target != previous || pendingVolume?.target != target)) {
+                pendingVolume = PendingVolume(target, cc.state.value.rev, activeId, Platform.monoMs())
+            }
+            if (commit) {
+                // The UI already shows the dragged value, so `target != previous` is false after a live drag:
+                // remember whether the throttled send was still waiting, and always flush an unsent value.
+                val hadPendingDrag = dragRemoteVolume != null
+                dragRemoteVolume = null
+                remoteVolumeJob?.cancel()
+                remoteVolumeJob = null
+                val alreadySent = !hadPendingDrag && lastRemoteSentDevice == activeId && lastRemoteSentVolume == target
+                if (!alreadySent && (target != previous || hadPendingDrag || lastRemoteSentDevice != activeId ||
+                        lastRemoteSentVolume != target)) {
+                    sendRemoteVolume(cc, activeId, target, previous)
+                }
+            } else {
+                dragRemoteVolume = target
+                if (remoteVolumeJob?.isActive != true) {
+                    val deviceId = activeId
+                    remoteVolumeJob = scope.launch {
+                        delay(120)
+                        val pending = dragRemoteVolume
+                        dragRemoteVolume = null
+                        val cc2 = connect
+                        if (pending != null && cc2 != null && cc2.ui.value.remoteActive &&
+                            cc2.ui.value.activeDeviceId == deviceId) {
+                            val shown = cc2.state.value.volume.toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: pending
+                            sendRemoteVolume(cc2, deviceId, pending, shown)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        val previous = volume
+        val bridge = volumeBridge
+        if (bridge != null) {
+            val actual = runCatching { bridge.set(target) }.getOrDefault(target)
+                .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: target
+            engine.setVolume(1f)
+            volume = actual
+            lastLocalSetMono = Platform.monoMs()
+            _ui.update { it.copy(volume = actual) }
+            if (commit) {
+                if (actual != previous) {
+                    Telemetry.log(
+                        "volume_change",
+                        source = "PLAYER",
+                        choiceId = choiceTracker?.currentChoiceId(),
+                        payload = buildJsonObject {
+                            put("from", previous.toDouble())
+                            put("to", actual.toDouble())
+                            put("remote", false)
+                        },
+                    )
+                }
+                scheduleVolumePublish(immediate = true)
+            } else {
+                scheduleVolumePublish(immediate = false)
+            }
+            return
+        }
+        volume = target
+        engine.setVolume(target)
+        _ui.update { it.copy(volume = target) }
+        if (commit) {
+            onVolumeChanged?.invoke(target)
+            if (c != null && c.ui.value.ready && !c.ui.value.remoteActive) publishState()
+            if (target != previous) {
+                Telemetry.log(
+                    "volume_change",
+                    source = "PLAYER",
+                    choiceId = choiceTracker?.currentChoiceId(),
+                    payload = buildJsonObject {
+                        put("from", previous.toDouble())
+                        put("to", target.toDouble())
+                        put("remote", false)
+                    },
+                )
+            }
+        }
+    }
+
+    private fun sendRemoteVolume(c: ConnectClient, deviceId: String?, target: Float, from: Float) {
+        val args = buildJsonObject {
+            put("volume", target.toDouble())
+            if (deviceId != null) put("expected_device_id", deviceId)
+        }
+        c.sendCmd("set_volume", args)
+        lastRemoteSentDevice = deviceId
+        lastRemoteSentVolume = target
+        Telemetry.log(
+            "volume_change",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("from", from.toDouble())
+                put("to", target.toDouble())
+                put("remote", true)
+            },
+        )
+    }
+
+    /**
+     * One hardware/remote volume-key press: ±[delta] of the active playback's volume.
+     * In remote mode a compact indicator replaces the system panel that [MainActivity] swallows.
+     */
+    fun adjustVolume(delta: Float, hud: Boolean = true) {
+        val remote = isRemote()
+        val base = if (remote) _ui.value.volume else volume
+        setVolume(base + delta, commit = true)
+        if (remote && hud) {
+            val name = _ui.value.remoteDevice
+            if (name != null) {
+                val pct = ((_ui.value.volume * 100f + 0.5f).toInt()).coerceIn(0, 100)
+                volumeHudJob?.cancel()
+                _ui.update { it.copy(volumeHud = "$name · $pct%") }
+                volumeHudJob = scope.launch {
+                    delay(1500)
+                    _ui.update { it.copy(volumeHud = null) }
+                }
+            }
+        }
+    }
+
+    /** System STREAM_MUSIC changed (hardware keys local, other apps): mirror it and publish if we are active. */
+    fun onLocalVolumeChanged(value: Float) {
+        val clean = value.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: return
+        if (volumeBridge == null) return
+        if (Platform.monoMs() - lastLocalSetMono < 250L) return
+        if (kotlin.math.abs(clean - volume) < 0.005f) return
+        volume = clean
+        engine.setVolume(1f)
+        // While another device plays, the phone's own stream volume is only a local cache: never overwrite
+        // the remote slider / pending command with it, and never publish it to Connect.
+        if (connect?.ui?.value?.remoteActive == true) return
+        _ui.update { it.copy(volume = clean) }
+        scheduleVolumePublish(immediate = false)
+    }
+
+    /**
+     * Publishes this phone's local volume to Connect only when this device is already the active one:
+     * a state.put from an idle remote would steal the active role (server.py on_state_put).
+     */
+    private fun scheduleVolumePublish(immediate: Boolean) {
+        val c = connect ?: return
+        if (!c.ui.value.ready || c.ui.value.remoteActive) return
+        val me = c.ui.value.deviceId ?: return
+        if (c.state.value.activeDeviceId != me) return
+        if (immediate) {
+            volumePublishJob?.cancel()
+            volumePublishJob = null
+            publishState()
+            return
+        }
+        if (volumePublishJob?.isActive == true) return
+        volumePublishJob = scope.launch {
+            delay(120)
+            val cc = connect ?: return@launch
+            if (cc.ui.value.ready && !cc.ui.value.remoteActive && cc.state.value.activeDeviceId == cc.ui.value.deviceId) {
+                publishState()
+            }
+        }
+    }
+
+    private fun noteOfflineAction() {
+        val c = connect
+        if (c != null && c.ui.value.linked && !c.ui.value.ready) {
+            offlineActionTs = Platform.nowMs()
+        }
     }
 
     // ---- in-app update (U1): the point to come back to after the APK is replaced ----
@@ -563,6 +1316,19 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     fun restore(p: ResumePoint) {
         if (p.queue.isEmpty()) return
         val index = p.index.coerceIn(0, p.queue.lastIndex)
+        Telemetry.log(
+            "queue_restore",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("queueSize", p.queue.size)
+                put("index", index)
+                put("positionMs", p.positionMs)
+                put("playing", p.playing)
+                put("trackId", p.queue.getOrNull(index)?.videoId)
+                put("title", p.queue.getOrNull(index)?.title)
+            },
+        )
         scope.launch {
             if (!p.playing) {
                 // Paused: shown at its place, nothing downloaded or published until «play».
@@ -655,6 +1421,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         seekTarget = target * 48
         seekApplied = false
         xlog("seek -> $target ms (in RAM before: ${slot.track.info().bytesResident} of ${slot.stream.contentLength} bytes)")
+        choiceTracker?.onSeek()
         engine.seek(seekTarget)
         slot.loader.kick()
         showSeek(target)
@@ -664,7 +1431,17 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     private fun nextNow() {
         val u = _ui.value
-        if (u.index + 1 < u.queue.size) startAt(u.index + 1, 0)
+        val n = u.queue.size
+        if (n <= 0) return
+        choiceTracker?.onUserSkip()
+        if (shuffleOn && n > 1) {
+            val others = u.queue.indices.filter { it != u.index }
+            startAt(others.random(), 0)
+        } else if (u.index + 1 < n) {
+            startAt(u.index + 1, 0)
+        } else if (repeatMode == "all") {
+            startAt(0, 0)
+        }
     }
 
     private fun prevNow() {
@@ -681,6 +1458,20 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     private fun playNow() {
+        Telemetry.log(
+            "play",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("trackId", _ui.value.current?.videoId)
+                put("title", _ui.value.current?.title)
+                put("positionMs", _progress.value.positionMs)
+                put("durationMs", _progress.value.durationMs)
+                put("index", _ui.value.index)
+                put("queueSize", _ui.value.queue.size)
+                put("remote", false)
+            },
+        )
         _ui.update { it.copy(wantPlay = true) }
         val slot = cur
         if (slot != null) {
@@ -700,6 +1491,20 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     private fun pauseNow() {
+        Telemetry.log(
+            "pause",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("trackId", _ui.value.current?.videoId)
+                put("title", _ui.value.current?.title)
+                put("positionMs", _progress.value.positionMs)
+                put("durationMs", _progress.value.durationMs)
+                put("index", _ui.value.index)
+                put("queueSize", _ui.value.queue.size)
+                put("remote", false)
+            },
+        )
         _ui.update { it.copy(wantPlay = false) }
         engine.pause(120)
         publishState(playingOverride = false)
@@ -710,6 +1515,28 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         automatic: Boolean = false,
     ) {
         val song = _ui.value.queue.getOrNull(index) ?: return
+        Telemetry.log(
+            if (automatic) "autoplay_start" else "track_start",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("videoId", song.videoId)
+                put("title", song.title)
+                put("artists", song.artists.joinToString(", "))
+                put("album", song.album)
+                put("durationMs", song.durationMs)
+                put("index", index)
+                put("queueSize", _ui.value.queue.size)
+                put("positionMs", posMs)
+                put("autoplay", autoplay)
+                put("automatic", automatic)
+                put("repeat", repeatMode)
+                put("shuffle", shuffleOn)
+                if (Telemetry.isDetailed()) {
+                    put("queueIds", buildJsonArray { _ui.value.queue.forEach { add(JsonPrimitive(it.videoId)) } })
+                }
+            },
+        )
         opening?.cancel()
         openedAt = Platform.monoMs()
         seekTarget = -1
@@ -722,6 +1549,12 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (automatic && preloadDeniedSongId == song.videoId) {
             stopForYouTubeSignIn()
             return
+        }
+        if (automatic) {
+            choiceTracker?.onChoice(
+                song.videoId, song.title, song.durationMs,
+                ChoiceOrigin.PHONE_LOCAL, SelectionMeta(source = ChoiceSource.AUTOPLAY),
+            )
         }
         publishState(positionMs = posMs, playingOverride = autoplay)
         val pre = nxt?.takeIf { replacement == null && it.song.videoId == song.videoId && it.quality == quality }
@@ -742,6 +1575,19 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     return@launch
                 }
                 val msg = e.message ?: e.toString()
+                Telemetry.log(
+                    "track_error",
+                    source = "PLAYER",
+                    choiceId = choiceTracker?.currentChoiceId(),
+                    payload = buildJsonObject {
+                        put("videoId", song.videoId)
+                        put("title", song.title)
+                        put("index", index)
+                        put("positionMs", _progress.value.positionMs)
+                        put("errorType", e::class.simpleName)
+                        if (Telemetry.isDetailed()) put("message", msg.take(300))
+                    },
+                )
                 _ui.update { it.copy(load = Load.Error(msg)) }
                 _toasts.tryEmit(msg)
                 delay(2500)
@@ -753,6 +1599,18 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     private fun stopForYouTubeSignIn() {
         val old = cur
+        Telemetry.log(
+            "playback_stopped",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            label = "login_required",
+            payload = buildJsonObject {
+                put("trackId", old?.song?.videoId)
+                put("title", old?.song?.title)
+                put("positionMs", _progress.value.positionMs)
+                put("reason", "login_required")
+            },
+        )
         cur = null
         dropNext()
         engine.setTrack(null, 0)
@@ -781,11 +1639,18 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     private suspend fun open(song: Song, fetchLimitMs: Long, replacement: StreamInfo? = null): Slot {
         val requestedQuality = quality
-        val s = replacement ?: yt.stream(song.videoId, requestedQuality, audioNetwork.tier(requestedQuality))
-        val t = engine.createTrack(s.contentLength, s.indexEnd)
+        val local = if (replacement == null) downloads?.open(song.videoId) else null
+        val s = if (local != null) StreamInfo(song.videoId, 0, "", local.length, 0, song.durationMs,
+            0, "offline", "", 0, Long.MAX_VALUE, null)
+        else replacement ?: yt.stream(song.videoId, requestedQuality, audioNetwork.tier(requestedQuality))
+        val t = try { engine.createTrack(s.contentLength, s.indexEnd) } catch (e: Throwable) {
+            local?.close()
+            throw e
+        }
         if (fetchLimitMs > 0) t.setFetchLimitMs(fetchLimitMs)
         val loader = StreamLoader(
             http, yt, s, t, ioScope, requestedQuality, audioNetwork,
+            local = local,
             onFatal = { e ->
                 if (e is InnerTubeException && e.loginRequired) {
                     scope.launch {
@@ -860,8 +1725,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             val more = runCatching { yt.radio(videoId) }.getOrDefault(emptyList())
             scope.launch {
                 if (radioFor != videoId && _ui.value.queue.lastOrNull()?.videoId != videoId) return@launch
-                val have = _ui.value.queue.map { it.videoId }.toSet()
-                val add = more.filter { it.videoId !in have }
+                val add = more.dedupeSongs(existing = _ui.value.queue)
                 if (add.isNotEmpty()) {
                     // One atomic change: a radio appends forever, so the played tail is dropped in the same update.
                     _ui.update {
@@ -896,6 +1760,35 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     // ---- Connect: handler hooks (the active device executes remote commands) ----
 
+    private suspend fun handleConnectCmdEnvelope(env: ConnectClient.CmdEnvelope): Boolean {
+        val own = connect?.ui?.value?.deviceId
+        val fromOther = !env.from.isNullOrBlank() && env.from != own
+        Telemetry.log(
+            "remote_command",
+            source = "CONNECT",
+            label = env.action,
+            payload = buildJsonObject {
+                put("action", env.action)
+                put("fromOtherDevice", fromOther)
+                put("from", env.from)
+                put("hasSetQueue", env.args["queue"] is JsonObject)
+                if (Telemetry.isDetailed()) put("args", env.args)
+            },
+        )
+        if (fromOther && env.action == "set_queue") {
+            val items = parseItems(env.args["queue"] as? JsonObject)
+            val idx = (env.args.optInt("index") ?: 0).coerceIn(0, (items.size - 1).coerceAtLeast(0))
+            val song = items.getOrNull(idx)
+            if (song != null) {
+                choiceTracker?.onChoice(
+                    song.videoId, song.title, song.durationMs,
+                    ChoiceOrigin.PC_REMOTE, SelectionMeta(source = ChoiceSource.REMOTE_PC),
+                )
+            }
+        }
+        return handleConnectCmd(env.action, env.args)
+    }
+
     private suspend fun handleConnectCmd(action: String, args: JsonObject): Boolean = withContext(serial) {
         when (action) {
             "play" -> {
@@ -926,6 +1819,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 true
             }
             "jump" -> {
+                val qv = args.optInt("queue_ver")
+                if (qv != null && connect != null && qv != connect!!.queue.value.ver) return@withContext false
                 val i = args.optInt("index") ?: return@withContext false
                 // The sender counted inside the queue window we published, not in this full queue.
                 val full = i + publishedWindowStart
@@ -943,13 +1838,34 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             "enqueue" -> insertConnectItem(args["item"], asNext = false)
             "play_next" -> insertConnectItem(args["item"], asNext = true)
             "remove" -> {
+                val qv = args.optInt("queue_ver")
+                if (qv != null && connect != null && qv != connect!!.queue.value.ver) return@withContext false
                 // As with "jump": the index is relative to the published window.
-                removeNow((args.optInt("index") ?: return@withContext false) + publishedWindowStart)
-                true
+                val idx = args.optInt("index") ?: return@withContext false
+                removeNow(idx + publishedWindowStart)
             }
             "set_volume" -> {
                 val v = args.optDouble("volume") ?: return@withContext false
-                engine.setVolume(v.toFloat().coerceIn(0f, 1f))
+                if (!v.isFinite()) return@withContext false
+                val previous = volume
+                val target = v.toFloat().coerceIn(0f, 1f)
+                val bridge = volumeBridge
+                copyVolumeToUi(target, bridge)
+                _ui.update { it.copy(volume = volume) }
+                if (bridge == null) onVolumeChanged?.invoke(volume)
+                if (volume != previous) {
+                    Telemetry.log(
+                        "volume_change",
+                        source = "CONNECT",
+                        choiceId = choiceTracker?.currentChoiceId(),
+                        payload = buildJsonObject {
+                            put("from", previous.toDouble())
+                            put("to", volume.toDouble())
+                            put("remote", true)
+                        },
+                    )
+                }
+                publishState()
                 true
             }
             "set_quality" -> {
@@ -960,6 +1876,22 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     else -> return@withContext false
                 }
                 quality = q
+                onQualityChanged?.invoke(q)
+                publishState()
+                true
+            }
+            "set_repeat" -> {
+                val mode = args.optString("mode")
+                if (mode !in listOf("off", "all", "one")) return@withContext false
+                repeatMode = mode!!
+                _ui.update { it.copy(repeat = mode) }
+                publishState()
+                true
+            }
+            "set_shuffle" -> {
+                val on = args.optBool("on") ?: return@withContext false
+                shuffleOn = on
+                _ui.update { it.copy(shuffle = on) }
                 publishState()
                 true
             }
@@ -984,18 +1916,20 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val at = (if (asNext) u.index + 1 else q.size).coerceIn(0, q.size)
         q.add(at, song)
         _ui.update { it.copy(queue = q) }
+        if (asNext || at == u.index + 1) dropNext()
         publishState()
         return true
     }
 
-    private fun removeNow(i: Int) {
+    private fun removeNow(i: Int): Boolean {
         val u = _ui.value
-        if (i !in u.queue.indices || i == u.index) return
+        if (i !in u.queue.indices || i == u.index) return false
         val q = u.queue.toMutableList().also { it.removeAt(i) }
         val idx = if (i < u.index) u.index - 1 else u.index
         _ui.update { it.copy(queue = q, index = idx) }
         dropNext()
         publishState()
+        return true
     }
 
     /** Another device takes over: report exact position + track/queue at once and fade out without blocking yield (§6.6). */
@@ -1015,6 +1949,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val old = cur
         cur = null
         dropNext()
+        choiceTracker?.onTransfer(ChoiceOrigin.PHONE_TO_PC, remoteConfirmed = false)
         offload?.onTrackClosed()
         scope.launch {
             delay(160)
@@ -1037,12 +1972,12 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     /** We take over: the shared queue, the shared index and the position the broker froze (§6.6, step 6). */
-    private suspend fun handleConnectTake(state: RemoteState, queue: RemoteQueue, play: Boolean) = withContext(serial) {
+    private suspend fun handleConnectTake(state: RemoteState, queue: RemoteQueue, play: Boolean): Boolean = withContext(serial) {
         val shared = queue.items
         val current = _ui.value.queue
         val items = shared.takeIf { it.remoteTrackIndex(state) >= 0 } ?: current
         val idx = items.remoteTrackIndex(state)
-        if (idx < 0) return@withContext
+        if (idx < 0) return@withContext false
         val elapsed = if (state.isPlaying && !state.isBuffering && state.serverTs > 0) {
             ((connect?.serverNowMs() ?: Platform.nowMs()) - state.serverTs).coerceAtLeast(0)
         } else {
@@ -1052,11 +1987,29 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         remoteMirror = false
         localSnapshot = null
         publishedQueueIds = emptyList()
+        pendingRemoteDeviceId = null
+        resetRemoteVolumeState()
+        volumeHudJob?.cancel()
+        // Ear safety: each device keeps its own output volume; do not copy the previous device's level here.
+        val ownVolume = volumeBridge?.let { runCatching { it.get() }.getOrNull() } ?: volume
+        volume = ownVolume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
+        engine.setVolume(if (volumeBridge != null) 1f else volume)
+        if (volumeBridge == null) onVolumeChanged?.invoke(volume)
+        val rep = if (state.repeat in listOf("off", "all", "one")) state.repeat else "off"
+        repeatMode = rep
+        shuffleOn = state.shuffle
+        // A transfer continues the session's Focus; the play button's own take-over must not switch it on here.
+        val keepFocus = takeOverKeepsFocus
+        takeOverKeepsFocus = false
+        val focusOn = if (keepFocus) vocalOff else state.vocalOff
         _ui.update { it.copy(queue = items, index = idx, remoteDevice = null, badge = null, premium = false,
-            focusBadge = null, vocalOff = state.vocalOff, vocalReady = false) }
-        setVocalMode(state.vocalOff, publish = false)
+            focusBadge = null, vocalOff = focusOn, vocalReady = false, repeat = rep, shuffle = state.shuffle,
+            volume = volume) }
+        if (!keepFocus) setVocalMode(focusOn, publish = false)
         dropNext()
+        choiceTracker?.onTransfer(ChoiceOrigin.PHONE_LOCAL)
         startAt(idx, pos, play)
+        true
     }
 
     // ---- ticks ----
@@ -1083,6 +2036,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                         n.loader.kick()
                         old?.close()
                         offload?.onTrackChanged(n.track.id)
+                        choiceTracker?.onChoice(
+                            n.song.videoId, n.song.title, n.stream.durationMs,
+                            ChoiceOrigin.PHONE_LOCAL, SelectionMeta(source = ChoiceSource.AUTOPLAY),
+                        )
                         _ui.update { it.copy(index = it.index + 1, badge = n.stream.label, premium = n.stream.itag == 774) }
                         _progress.value = Progress(0, n.stream.durationMs, 0f)
                         publishState(positionMs = 0, playingOverride = true)
@@ -1090,12 +2047,38 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 }
                 is EngineEvent.TrackEnded -> {
                     val u = _ui.value
+                    if (cur?.track?.id == ev.trackId) {
+                        Telemetry.log(
+                            "track_ended",
+                            source = "PLAYER",
+                            choiceId = choiceTracker?.currentChoiceId(),
+                            payload = buildJsonObject {
+                                put("trackId", u.current?.videoId)
+                                put("title", u.current?.title)
+                                put("index", u.index)
+                                put("queueSize", u.queue.size)
+                                put("durationMs", _progress.value.durationMs)
+                                put("positionMs", _progress.value.positionMs)
+                                put("wantPlay", u.wantPlay)
+                                put("repeat", repeatMode)
+                                put("shuffle", shuffleOn)
+                            },
+                        )
+                    }
                     if (cur?.track?.id == ev.trackId && opening?.isActive != true && u.wantPlay) {
-                        if (u.index + 1 < u.queue.size) {
-                            startAt(u.index + 1, 0, automatic = true)
-                        } else {
-                            _ui.update { it.copy(wantPlay = false) }
-                            publishState(positionMs = maxOf(0L, engine.status().cursor / 48), playingOverride = false)
+                        val n = u.queue.size
+                        when {
+                            repeatMode == "one" && u.index in 0 until n -> startAt(u.index, 0, automatic = true)
+                            shuffleOn && n > 1 -> {
+                                val nextIdx = u.queue.indices.filter { it != u.index }.random()
+                                startAt(nextIdx, 0, automatic = true)
+                            }
+                            u.index + 1 < n -> startAt(u.index + 1, 0, automatic = true)
+                            repeatMode == "all" && n > 0 -> startAt(0, 0, automatic = true)
+                            else -> {
+                                _ui.update { it.copy(wantPlay = false) }
+                                publishState(positionMs = maxOf(0L, engine.status().cursor / 48), playingOverride = false)
+                            }
                         }
                     }
                 }
@@ -1113,6 +2096,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val info = slot.track.info()
         val now = Platform.monoMs()
         val audible = st.state == PlayState.PLAYING && !st.buffering
+        downloads?.let { library ->
+            if (listens.sample(slot.track.id, now, st.cursor / 48, slot.song.durationMs,
+                    audible && library.state.value.smart)) library.heard(slot.song)
+        }
         if (firstAudioPending && audible && st.framesPlayed > 0) {
             firstAudioPending = false
             xlog("first audio ${slot.song.videoId}: ${now - openedAt} ms after tap (loader: ${slot.loader.requests} requests)")
@@ -1137,6 +2124,15 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 "ram=${info.bytesResident}/${info.contentLength}B pcm=${info.pcmBytes}B decodedUntil=${info.decodedUntil / 48}ms")
         }
         val durMs = if (info.headerReady && info.durationSamples > 0) info.durationSamples / 48 else _progress.value.durationMs
+        choiceTracker?.onTick(
+            trackId = slot.song.videoId,
+            playing = st.state == PlayState.PLAYING,
+            buffering = st.buffering || !info.headerReady,
+            volume = volume,
+            cursorMs = (st.cursor / 48L).coerceAtLeast(0L),
+            durationMs = durMs,
+            nowMonoMs = now,
+        )
         val loaded = if (info.contentLength > 0) info.bytesResident.toFloat() / info.contentLength else 0f
         // 4 updates per second are enough for the bar and the clock; jumps (seek, new track) go out at once.
         val prev = _progress.value
@@ -1201,7 +2197,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             if (localSnapshot == null) localSnapshot = _ui.value to _progress.value
             opening?.cancel()
             engine.pause(120)
-            _ui.update { it.copy(playing = false, wantPlay = false) }
+            pendingRemoteDeviceId = null
+            resetRemoteVolumeState()
+            volumeHudJob?.cancel()
+            _ui.update { it.copy(playing = false, wantPlay = false, volumeHud = null) }
         } else {
             val presence = connect?.ui?.value
             val takingOver = presence?.activeDeviceId != null && presence.activeDeviceId == presence.deviceId
@@ -1209,8 +2208,15 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             val (local, progress) = if (takingOver) displayed
                 else localSnapshot?.takeIf { it.first.current != null } ?: displayed
             localSnapshot = null
+            val localVolume = volumeBridge?.let { runCatching { it.get() }.getOrNull() } ?: volume
+            volume = localVolume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
+            engine.setVolume(if (volumeBridge != null) 1f else volume)
+            pendingRemoteDeviceId = null
+            resetRemoteVolumeState()
+            volumeHudJob?.cancel()
             _ui.value = local.copy(
                 remoteDevice = null, vocalOff = vocalOff, playing = false, wantPlay = false, load = Load.Idle,
+                volume = volume, volumeHud = null,
             )
             _progress.value = progress
             publishedQueueIds = emptyList()
@@ -1222,6 +2228,13 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             // Our engine is not playing; its events are stale.
         }
         val st = c.state.value
+        val activeId = c.ui.value.activeDeviceId
+        if (activeId != pendingRemoteDeviceId) {
+            // A slider drag, throttled send or pending confirmation belongs to one active device only.
+            pendingRemoteDeviceId = activeId
+            resetRemoteVolumeState(activeId)
+            if (_ui.value.volumeHud != null) _ui.update { it.copy(volumeHud = null) }
+        }
         val shown = _ui.value
         val shared = c.queue.value.items
         val items = shared.takeIf { it.remoteTrackIndex(st) >= 0 } ?: shown.queue
@@ -1236,6 +2249,19 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             ?: _progress.value.durationMs.takeIf { shown.current?.videoId == song.videoId } ?: 0
         val stream = st.playbackMeta?.stream
         val focus = st.playbackMeta?.focus?.takeIf { st.vocalOff }
+        val incomingVolume = st.volume.toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: shown.volume
+        val shownVolume = pendingVolume?.let { pending ->
+            // Android rounds STREAM_MUSIC to its own step count (7/10/15 steps: up to ~±0.071 on 7 steps),
+            // so compare with one full step of the coarsest media stream instead of a fixed 0.03.
+            val confirmed = st.activeDeviceId == pending.deviceId && st.rev != pending.rev &&
+                kotlin.math.abs(incomingVolume - pending.target) <= 0.08f
+            val expired = Platform.monoMs() - pending.atMono > 1200L
+            val deviceChanged = activeId != pending.deviceId
+            if (confirmed || expired || deviceChanged) {
+                pendingVolume = null
+                incomingVolume
+            } else pending.target
+        } ?: incomingVolume
         val next = shown.copy(
             queue = items,
             index = idx,
@@ -1250,6 +2276,9 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             vocalDownloadPct = null,
             vocalPreparing = false,
             focusBadge = focus?.label,
+            repeat = st.repeat,
+            shuffle = st.shuffle,
+            volume = shownVolume,
         )
         if (next != _ui.value) _ui.value = next
         val pending = remoteSeek

@@ -117,13 +117,13 @@ class ConnectHostTest {
         // Offline: no device.update is possible; the next hello must carry the takeover.
         assertFalse(capsUpdateAllowed(ready = false, hostTakeover = true, pending))
         assertTrue(pending.inHello)
-        val hello = helloMessage(proto = 1, device = device, caps = caps, hostTakeover = pending.inHello)
+        val hello = helloMessage(proto = 2, device = device, caps = caps, hostTakeover = pending.inHello)
         assertEquals("true", hello["host_takeover"].toString())
 
         // A successful welcome clears it; a later reconnect is not a takeover any more.
         pending.welcomeApplied()
         assertFalse(pending.inHello)
-        assertFalse(helloMessage(1, device, caps, pending.inHello).containsKey("host_takeover"))
+        assertFalse(helloMessage(2, device, caps, pending.inHello).containsKey("host_takeover"))
 
         // Online: the caller sends device.update immediately instead.
         assertTrue(capsUpdateAllowed(ready = true, hostTakeover = true, pending))

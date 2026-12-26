@@ -155,11 +155,52 @@ class OffloadClientTest {
     }
 
     @Test
+    fun instPcmFrameValidationRejectsUnalignedOrNegativeOffset() {
+        assertTrue(OffloadClient.validInstPcmFrame(XaFrame(XaFrame.KIND_INST_PCM, 0, 1, 1, 0L, 0, ByteArray(4))))
+        assertFalse(OffloadClient.validInstPcmFrame(XaFrame(XaFrame.KIND_SRC_DATA, 0, 1, 1, 0L, 0, ByteArray(4))))
+        assertFalse(OffloadClient.validInstPcmFrame(XaFrame(XaFrame.KIND_INST_PCM, 0, 1, 1, -1L, 0, ByteArray(4))))
+        assertFalse(OffloadClient.validInstPcmFrame(XaFrame(XaFrame.KIND_INST_PCM, 0, 1, 1, 0L, 0, ByteArray(0))))
+        assertFalse(OffloadClient.validInstPcmFrame(XaFrame(XaFrame.KIND_INST_PCM, 0, 1, 1, 0L, 0, ByteArray(5))))
+    }
+
+    @Test
     fun failedAttemptsBackOff20sThen1minThen5min() {
         assertEquals(20_000L, OffloadClient.backoffMs(0))
         assertEquals(60_000L, OffloadClient.backoffMs(1))
         assertEquals(300_000L, OffloadClient.backoffMs(2))
         assertEquals(300_000L, OffloadClient.backoffMs(9))
+    }
+
+    @Test
+    fun applyInstPcmClampsToDurationAndChecksWriteResult() {
+        val written = mutableListOf<Triple<Long, Int, Boolean>>()
+        val fakeTrack = object : win.milmanart.xmusic.audio.AudioTrack {
+            override val id = 1L
+            var acceptWrite = true
+            override fun feed(offset: Long, data: ByteArray, off: Int, len: Int) = 0
+            override fun nextFetch(maxLen: Int): LongRange? = null
+            override fun setFetchLimitMs(ms: Long) = Unit
+            override fun info() = win.milmanart.xmusic.audio.TrackInfo(
+                headerReady = true, error = false, sampleRate = 48000, channels = 2, preSkip = 0,
+                clusters = 1, durationSamples = 100L, contentLength = 1000L,
+                bytesResident = 1000L, pcmBytes = 0L, decodedUntil = 100L,
+            )
+            override fun release() = Unit
+            override fun readBytes(offset: Long, dst: ByteArray, len: Int) = 0
+            override fun clusterAt(sample: Long): win.milmanart.xmusic.audio.ClusterInfo? = null
+            override fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int, host: Boolean): Boolean {
+                written += Triple(firstSample, frames, host)
+                return acceptWrite
+            }
+            override fun instReset(host: Boolean) = 1
+            override fun instReadyUntil(from: Long, host: Boolean) = 0L
+            override fun hostInstSelected() = false
+        }
+        assertFalse(OffloadClient.applyInstPcm(fakeTrack, XaFrame(XaFrame.KIND_INST_PCM, 0, 1, 1, 100L, 0, ByteArray(16))))
+        assertTrue(OffloadClient.applyInstPcm(fakeTrack, XaFrame(XaFrame.KIND_INST_PCM, 0, 1, 1, 95L, 1, ByteArray(40))))
+        assertEquals(listOf(Triple(95L, 5, true)), written)
+        fakeTrack.acceptWrite = false
+        assertFalse(OffloadClient.applyInstPcm(fakeTrack, XaFrame(XaFrame.KIND_INST_PCM, 0, 1, 1, 0L, 2, ByteArray(8))))
     }
 
     private fun json(text: String): JsonObject = Json.parseToJsonElement(text) as JsonObject

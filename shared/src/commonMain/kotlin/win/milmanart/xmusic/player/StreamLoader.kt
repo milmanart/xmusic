@@ -39,6 +39,7 @@ internal class StreamLoader(
     private val audioNetwork: AudioNetworkSpeed,
     private val onFatal: (Throwable) -> Unit,
     private val onReplacement: (StreamInfo) -> Unit,
+    private val local: OfflineFile? = null,
 ) {
     private class Refused(val code: Int) : Exception("googlevideo HTTP $code")
 
@@ -58,7 +59,32 @@ internal class StreamLoader(
     val adSecondsLeft: Int get() = ((stream.availableAtMs - Platform.nowMs() + 999) / 1000).toInt().coerceAtLeast(0)
 
     fun start() {
-        job = scope.launch(Dispatchers.IO) { run() }
+        job = scope.launch(Dispatchers.IO) {
+            if (local == null) run() else readLocal(local)
+        }.also { task -> task.invokeOnCompletion { local?.close() } }
+    }
+
+    private suspend fun readLocal(file: OfflineFile) {
+        val buffer = ByteArray(128 * 1024)
+        try {
+            while (currentCoroutineContext().isActive) {
+                val range = track.nextFetch(buffer.size)
+                if (range == null) {
+                    withTimeoutOrNull(IDLE_POLL_MS) { kick.receive() }
+                    continue
+                }
+                val count = (range.last - range.first + 1).toInt()
+                file.read(range.first, buffer, count)
+                if (!currentCoroutineContext().isActive) return
+                check(track.feed(range.first, buffer, 0, count) == 0)
+                bytes += count
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (currentCoroutineContext().isActive) onFatal(IllegalStateException(
+                win.milmanart.xmusic.tr("Не удалось прочитать загрузку", "Cannot read download"), e))
+        }
     }
 
     /** Wake up now (seek, fetch limit lifted). */
@@ -80,7 +106,17 @@ internal class StreamLoader(
         }
         var chunk = FIRST_CHUNK
         var failures = 0
+        var lastProgressAt = Platform.monoMs()
+        var fatalSent = false
         val refused = mutableSetOf<String>()
+
+        fun reportFatal(e: Throwable) {
+            if (!fatalSent) {
+                fatalSent = true
+                onFatal(e)
+            }
+        }
+
         while (currentCoroutineContext().isActive) {
             val r = track.nextFetch(chunk)
             if (r == null) {
@@ -92,6 +128,7 @@ internal class StreamLoader(
             val offsetBefore = bytes
             try {
                 fetch(r)
+                if (bytes > offsetBefore) lastProgressAt = Platform.monoMs()
                 audioNetwork.record(networkGeneration, bytes - offsetBefore, Platform.monoMs() - startedAt)
                 failures = 0
                 chunk = CHUNK
@@ -101,12 +138,12 @@ internal class StreamLoader(
             } catch (e: Refused) {
                 // URL expired or this client got refused: resolve again, preferring another client.
                 refused += stream.client
-                stream = try {
+                val nextStream = try {
                     yt.stream(stream.videoId, quality, audioNetwork.tier(quality), refused, sameFileAs = stream)
                 } catch (e2: Exception) {
                     if (e2 is CancellationException) throw e2
                     if (e2 is InnerTubeException && e2.loginRequired) {
-                        onFatal(e2)
+                        reportFatal(e2)
                         return
                     }
                     refused.clear()
@@ -117,7 +154,7 @@ internal class StreamLoader(
                         throw e3
                     } catch (e3: Exception) {
                         if (e3 is InnerTubeException && e3.loginRequired) {
-                            onFatal(e3)
+                            reportFatal(e3)
                             return
                         }
                         val replacement = try {
@@ -125,8 +162,14 @@ internal class StreamLoader(
                         } catch (e4: CancellationException) {
                             throw e4
                         } catch (e4: Exception) {
-                            onFatal(e4)
-                            if (e4 is InnerTubeException && e4.loginRequired) return
+                            if (e4 is InnerTubeException && e4.loginRequired) {
+                                reportFatal(e4)
+                                return
+                            }
+                            if (Platform.monoMs() - lastProgressAt >= NO_PROGRESS_DEADLINE_MS) {
+                                reportFatal(e4)
+                                return
+                            }
                             delay(5000)
                             continue
                         }
@@ -139,10 +182,16 @@ internal class StreamLoader(
                         replacement
                     }
                 }
+                stream = nextStream
+                val newAdWait = nextStream.availableAtMs - Platform.nowMs()
+                if (newAdWait > 0) delay(newAdWait)
             } catch (e: Exception) {
                 if (failures == 0) audioNetwork.stall(networkGeneration)
                 failures++
-                if (failures == 6) onFatal(e)
+                if (failures >= MAX_FAILURES || Platform.monoMs() - lastProgressAt >= NO_PROGRESS_DEADLINE_MS) {
+                    reportFatal(e)
+                    return
+                }
                 delay(minOf(10_000L, 300L shl minOf(failures, 5)))
             }
         }
@@ -157,14 +206,19 @@ internal class StreamLoader(
             val code = resp.status.value
             if (code == 403 || code == 410 || code == 401) throw Refused(code)
             if (code != 206 && code != 200) throw IllegalStateException("googlevideo HTTP $code")
+            val expectedEnd: Long
             if (code == 206) {
                 val range = resp.headers[HttpHeaders.ContentRange]?.let(CONTENT_RANGE::matchEntire)
-                if (range == null || range.groupValues[1].toLongOrNull() != r.first ||
-                    range.groupValues[3].toLongOrNull() != stream.contentLength) {
+                val start = range?.groupValues?.get(1)?.toLongOrNull()
+                val end = range?.groupValues?.get(2)?.toLongOrNull()
+                val total = range?.groupValues?.get(3)?.toLongOrNull()
+                if (start != r.first || end == null || end < r.first || end > r.last || total != stream.contentLength) {
                     throw IllegalStateException("googlevideo returned a different byte range")
                 }
-            } else if (r.first != 0L) {
-                throw IllegalStateException("googlevideo ignored the byte range")
+                expectedEnd = end + 1L
+            } else {
+                if (r.first != 0L) throw IllegalStateException("googlevideo ignored the byte range")
+                expectedEnd = stream.contentLength
             }
             var off = r.first
             val ch = resp.bodyAsChannel()
@@ -173,9 +227,16 @@ internal class StreamLoader(
                 val n = ch.readAvailable(buf, 0, buf.size)
                 if (n < 0) break
                 if (n == 0) continue
-                track.feed(off, buf, 0, n)
+                if (off + n > expectedEnd) {
+                    throw IllegalStateException("googlevideo sent more bytes than expected")
+                }
+                val rc = track.feed(off, buf, 0, n)
+                if (rc != 0) throw IllegalStateException("xcore feed failed ($rc)")
                 off += n
                 bytes += n
+            }
+            if (off == r.first || (code == 206 && off < expectedEnd)) {
+                throw IllegalStateException("googlevideo truncated response")
             }
         }
     }
@@ -185,5 +246,7 @@ internal class StreamLoader(
         const val FIRST_CHUNK = 256 * 1024   // header + Cues + the first seconds in one request
         const val CHUNK = 1024 * 1024
         const val IDLE_POLL_MS = 250L
+        const val MAX_FAILURES = 6
+        const val NO_PROGRESS_DEADLINE_MS = 60_000L
     }
 }

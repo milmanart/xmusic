@@ -18,9 +18,11 @@ private const val WEB_CLIENT_ID = "305808898597-vogmsg7b0vagcohsrtk1nk3kbepu4ugj
  * Signs in with Google via Android Credential Manager and returns an OpenID ID token targeting the xMusic Web OAuth
  * client (validated on the Connect broker via RS256). Never logs the token.
  */
-suspend fun signInWithGoogle(activity: ComponentActivity): Result<String> {
+suspend fun signInWithGoogle(activity: ComponentActivity, nonce: String? = null): Result<String> {
     val cm = CredentialManager.create(activity)
-    val opt = GetSignInWithGoogleOption.Builder(WEB_CLIENT_ID).build()
+    val builder = GetSignInWithGoogleOption.Builder(WEB_CLIENT_ID)
+    if (!nonce.isNullOrBlank()) builder.setNonce(nonce)
+    val opt = builder.build()
     val req = GetCredentialRequest.Builder().addCredentialOption(opt).build()
     return try {
         val resp = cm.getCredential(activity, req)

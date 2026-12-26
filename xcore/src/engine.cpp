@@ -36,7 +36,7 @@ constexpr int64_t kInstBackMs = 2000;        // return to the instrumental only 
 // Back to the PC's instrumental after it ran dry only at this much: the PC and the phone's NPU are two different
 // separations, and flipping between them every few seconds is audible (owner's "two tracks", 08.12.2026).
 constexpr int64_t kHostBackMs = 6000;
-constexpr float kVocalRampMs = 25.f;
+constexpr float kVocalRampMs = 1000.f;  // the vocal fades in and out over a second
 
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -87,6 +87,9 @@ int Engine::start() {
 }
 
 int Engine::start_locked() {
+    // A stream the system took away (alarm, call) leaves running_ set while nothing renders: the command ring then
+    // never drains and the app stays silent for good, so such a device has to be reopened.
+    if (running_.load() && dev_inited_ && !ma_device_is_started(&dev_)) stop_locked();
     if (running_.load()) return XC_OK;
     if (!dev_inited_) {
         ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
@@ -116,6 +119,9 @@ int Engine::start_locked() {
         running_.store(false);
         sh_->callback_idle.store(true);
         XLOG("ma_device_start failed: %d", r);
+        // A failed start leaves the device unusable: drop it so the next attempt opens a fresh one.
+        ma_device_uninit(&dev_);
+        dev_inited_ = false;
         return XC_ERR_DEVICE;
     }
     idle_since_ms_ = 0;
@@ -135,6 +141,8 @@ void Engine::stop_locked() {
         dev_inited_ = false;
     }
     running_.store(false);
+    cb_.xf_left = 0;
+    cb_.xf_track = nullptr;
     sh_->callback_idle.store(true);
     // The callback is gone: commands still queued are applied here.
     Command c;
@@ -143,19 +151,40 @@ void Engine::stop_locked() {
         apply(c);
         ++n;
     }
-    if (n) cmd_applied_.fetch_add(n);
     cb_.fade = cb_.state == XC_PLAYING ? cb_.fade : 0.f;
-    publish();
+    publish(n);
 }
 
-void Engine::send_locked(const Command& c) {
+int Engine::send_locked(const Command& c) {
     cmd_pushed_.fetch_add(1);
     if (running_.load()) {
-        while (!cmds_.push(c)) std::this_thread::yield();
+        const int64_t deadline = now_ms() + 250;
+        for (int spin = 0; !cmds_.push(c); ++spin) {
+            if (!ma_device_is_started(&dev_) || now_ms() >= deadline) {
+                XLOG("send_locked: command ring stalled, stopping output device");
+                stop_locked();
+                apply(c);
+                publish(1);
+                if (cb_.state == XC_PLAYING) {
+                    const int r = start_locked();
+                    if (r != XC_OK) {
+                        cb_.state = XC_PAUSED;
+                        cb_.fade = 0.f;
+                        publish();
+                        push_event(XC_EV_DEVICE_ERROR, r, pub_track_id_.load());
+                        return r;
+                    }
+                }
+                return XC_OK;
+            }
+            if (spin < 32) std::this_thread::yield();
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return XC_OK;
     } else {
         apply(c);
-        publish();
-        cmd_applied_.fetch_add(1);
+        publish(1);
+        return XC_OK;
     }
 }
 
@@ -167,9 +196,9 @@ int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
         t->playhead.store(std::max<int64_t>(0, start_sample));
     }
     Command c{Command::SetTrack, t.get(), start_sample};
-    send_locked(c);
+    const int r = send_locked(c);
     sh_->wake();
-    return XC_OK;
+    return r;
 }
 
 int Engine::set_next(const std::shared_ptr<Track>& t) {
@@ -182,25 +211,25 @@ int Engine::set_next(const std::shared_ptr<Track>& t) {
         }
     }
     Command c{Command::SetNext, t.get(), 0};
-    send_locked(c);
+    const int r = send_locked(c);
     sh_->wake();
-    return XC_OK;
+    return r;
 }
 
 int Engine::play(int32_t fade_ms) {
     std::lock_guard<std::mutex> lk(mu_);
     user_stopped_ = false;
     int r = start_locked();
+    if (r != XC_OK) r = start_locked();  // one more try on a freshly opened device
+    if (r != XC_OK) return r;
     Command c{Command::Play, nullptr, fade_ms};
-    send_locked(c);
-    return r;
+    return send_locked(c);
 }
 
 int Engine::pause(int32_t fade_ms) {
     std::lock_guard<std::mutex> lk(mu_);
     Command c{Command::Pause, nullptr, fade_ms};
-    send_locked(c);
-    return XC_OK;
+    return send_locked(c);
 }
 
 int Engine::seek(int64_t sample) {
@@ -210,9 +239,9 @@ int Engine::seek(int64_t sample) {
         if (t->role.load() == kRoleCurrent) t->playhead.store(std::max<int64_t>(0, sample));
     }
     Command c{Command::Seek, nullptr, sample};
-    send_locked(c);
+    const int r = send_locked(c);
     sh_->wake();
-    return XC_OK;
+    return r;
 }
 
 void Engine::set_vocal_off(bool on) {
@@ -234,8 +263,10 @@ void Engine::apply(const Command& c) {
             cb_.xf_len = xf_frames;
             cb_.xf_left = static_cast<int64_t>(xf_frames * cb_.fade);
             cb_.xf_gain = cb_.fade;
+            if (cb_.xf_left <= 0) cb_.xf_track = nullptr;
         } else {
             cb_.xf_left = 0;
+            cb_.xf_track = nullptr;
         }
         return audible;
     };
@@ -326,16 +357,20 @@ void Engine::apply(const Command& c) {
     }
 }
 
-void Engine::publish() {
+void Engine::publish(uint64_t applied_delta) {
+    pub_seq_.fetch_add(1, std::memory_order_acq_rel);  // odd: update in progress
     pub_state_.store(cb_.state, std::memory_order_relaxed);
     pub_buffering_.store(cb_.buffering ? 1 : 0, std::memory_order_relaxed);
     pub_cursor_.store(cb_.cursor, std::memory_order_relaxed);
     pub_track_id_.store(cb_.cur ? cb_.cur->id : 0, std::memory_order_relaxed);
     pub_cur_.store(cb_.cur, std::memory_order_release);
     pub_next_.store(cb_.next, std::memory_order_release);
+    pub_xf_.store(cb_.xf_left > 0 ? cb_.xf_track : nullptr, std::memory_order_release);
     pub_gmix_.store(static_cast<int>(cb_.g * 1000.f + 0.5f), std::memory_order_relaxed);
     pub_silent_.store(!(cb_.cur && (cb_.state == XC_PLAYING || cb_.fade > 0.f || cb_.xf_left > 0)),
                       std::memory_order_relaxed);
+    if (applied_delta > 0) cmd_applied_.fetch_add(applied_delta, std::memory_order_release);
+    pub_seq_.fetch_add(1, std::memory_order_release);  // even: snapshot consistent
 }
 
 void Engine::push_event(int type, int64_t arg, int64_t track_id) {
@@ -343,7 +378,9 @@ void Engine::push_event(int type, int64_t arg, int64_t track_id) {
     e.type = type;
     e.arg = arg;
     e.track_id = track_id;
-    cb_events_.push(e);  // dropped if the app stopped polling (status still has the truth)
+    if (!cb_events_.push(e)) {  // dropped if the app stopped polling (status still has the truth)
+        events_dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void Engine::tap_start(int64_t frames) {
@@ -369,7 +406,6 @@ void Engine::render(float* out, uint32_t frames) {
         apply(c);
         ++napplied;
     }
-    if (napplied) cmd_applied_.fetch_add(napplied);
 
     const int64_t SR = sample_rate_;
     auto ms = [SR](int64_t m) { return m * SR / 1000; };
@@ -422,6 +458,7 @@ void Engine::render(float* out, uint32_t frames) {
                 }
                 cb_.xf_from += n;
                 cb_.xf_left -= n;
+                if (cb_.xf_left <= 0) cb_.xf_track = nullptr;
                 pos += static_cast<uint32_t>(n);
                 continue;
             }
@@ -510,6 +547,7 @@ void Engine::render(float* out, uint32_t frames) {
             }
             cb_.fade = 0.f;
             cb_.xf_left = 0;
+            cb_.xf_track = nullptr;
             break;
         }
         t->orig.read(cb_.cursor, got, o16);
@@ -597,6 +635,7 @@ void Engine::render(float* out, uint32_t frames) {
         if (xf) {
             cb_.xf_from += got;
             cb_.xf_left -= got;
+            if (cb_.xf_left <= 0) cb_.xf_track = nullptr;
         }
         cb_.cursor += got;
         pos += static_cast<uint32_t>(got);
@@ -615,7 +654,7 @@ void Engine::render(float* out, uint32_t frames) {
     if (underrun) underruns_.fetch_add(1, std::memory_order_relaxed);
     if (pos > 0) frames_played_.fetch_add(pos, std::memory_order_relaxed);
     if (cb_.cur) cb_.cur->playhead.store(cb_.cursor, std::memory_order_relaxed);
-    publish();
+    publish(napplied);
     sh_->gen.fetch_add(1, std::memory_order_release);
 }
 
@@ -701,7 +740,16 @@ bool Engine::poll_event(xc_event* out) {
 }
 
 void Engine::housekeeping_locked() {
-    const bool settled = !running_.load() || cmd_applied_.load() == cmd_pushed_.load();
+    uint64_t seq1 = pub_seq_.load(std::memory_order_acquire);
+    if (seq1 & 1u) return;
+    Track* c = pub_cur_.load(std::memory_order_acquire);
+    Track* n = pub_next_.load(std::memory_order_acquire);
+    Track* x = pub_xf_.load(std::memory_order_acquire);
+    const uint64_t applied = cmd_applied_.load(std::memory_order_acquire);
+    const uint64_t pushed = cmd_pushed_.load(std::memory_order_acquire);
+    const uint64_t seq2 = pub_seq_.load(std::memory_order_acquire);
+    if (seq1 != seq2) return;
+    const bool settled = !running_.load() || applied == pushed;
     // Close the output stream after a while of silence (an open AAudio stream keeps the audio path awake).
     if (running_.load() && settled && pub_silent_.load()) {
         int64_t now = now_ms();
@@ -717,14 +765,27 @@ void Engine::housekeeping_locked() {
     if (running_.load() && dev_inited_ && !ma_device_is_started(&dev_) && !pub_silent_.load()) {
         XLOG("output stream lost: reopening");
         stop_locked();
-        start_locked();
+        const int r = start_locked();
+        if (r != XC_OK) {
+            cb_.state = XC_PAUSED;
+            cb_.fade = 0.f;
+            publish();
+            push_event(XC_EV_DEVICE_ERROR, r, pub_track_id_.load());
+            return;
+        }
     }
     if (!settled) return;
-    Track* c = pub_cur_.load(std::memory_order_acquire);
-    Track* n = pub_next_.load(std::memory_order_acquire);
+    // Re-read after settled (stop_locked above may have cleared xf/roles and updated pub_seq_).
+    seq1 = pub_seq_.load(std::memory_order_acquire);
+    if (seq1 & 1u) return;
+    c = pub_cur_.load(std::memory_order_acquire);
+    n = pub_next_.load(std::memory_order_acquire);
+    x = pub_xf_.load(std::memory_order_acquire);
+    if (cmd_applied_.load(std::memory_order_acquire) != cmd_pushed_.load(std::memory_order_acquire)) return;
+    if (pub_seq_.load(std::memory_order_acquire) != seq1) return;
     const uint64_t gen = sh_->gen.load(std::memory_order_acquire);
     for (auto it = held_.begin(); it != held_.end();) {
-        if (it->get() == c || it->get() == n) {
+        if (it->get() == c || it->get() == n || it->get() == x) {
             ++it;
             continue;
         }

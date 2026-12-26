@@ -19,6 +19,7 @@ import android.os.IBinder
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import androidx.media.VolumeProviderCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -74,6 +75,8 @@ class PlaybackService : Service() {
     private var art: Pair<String, Bitmap?>? = null
     private var duckedPause = false
     private var detachJob: Job? = null
+    private var volumeProvider: VolumeProviderCompat? = null
+    private var volumeModeRemote: Boolean? = null
 
     private val player get() = (application as XMusicApp).player
     /** False while another device of the account plays (Connect): this phone is only a remote then, so audio
@@ -82,7 +85,7 @@ class PlaybackService : Service() {
 
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (i.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && local) player.pause()
+            if (i.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && local) player.pauseLocal()
         }
     }
 
@@ -120,6 +123,20 @@ class PlaybackService : Service() {
                 .collectLatest { render(player.ui.value) }
         }
         scope.launch {
+            // The like mark lives outside PlayerUi (the UI keeps its own copy), so the notification and the widget
+            // follow it separately, and a track change reloads it.
+            player.liked.collect { render(player.ui.value) }
+        }
+        scope.launch {
+            player.ui
+                .map { (it.remoteDevice != null) to ((it.volume * 100f + 0.5f).toInt().coerceIn(0, 100)) }
+                .distinctUntilChanged()
+                .collect { (remote, pct) -> applyVolumeMode(remote, pct) }
+        }
+        scope.launch {
+            player.ui.map { it.current?.videoId }.distinctUntilChanged().collect { player.refreshLiked() }
+        }
+        scope.launch {
             player.ui.map { it.wantPlay to (it.remoteDevice == null) }.distinctUntilChanged().collect { (want, isLocal) ->
                 // A pause the user asked for drops the focus; a transient loss keeps it for the automatic resume.
                 if (!isLocal) abandonFocus() else if (want) requestFocus() else if (!duckedPause) abandonFocus()
@@ -132,6 +149,8 @@ class PlaybackService : Service() {
             ACTION_TOGGLE -> player.toggle()
             ACTION_NEXT -> player.next()
             ACTION_PREV -> player.prev()
+            ACTION_LIKE -> player.toggleLike()
+            ACTION_FOCUS -> player.toggleVocal()
         }
         render(player.ui.value)
         return START_NOT_STICKY
@@ -174,10 +193,13 @@ class PlaybackService : Service() {
             .setWillPauseWhenDucked(false)
             .setOnAudioFocusChangeListener { change ->
                 when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS -> if (local) player.pause()
+                    AudioManager.AUDIOFOCUS_LOSS -> {
+                        duckedPause = false
+                        if (local) player.pauseLocal()
+                    }
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (local && player.ui.value.wantPlay) {
                         duckedPause = true
-                        player.pause()
+                        player.pauseLocal()
                     }
                     AudioManager.AUDIOFOCUS_GAIN -> if (duckedPause && local) {
                         duckedPause = false
@@ -186,12 +208,15 @@ class PlaybackService : Service() {
                 }
             }
             .build().also { focus = it }
-        audio.requestAudioFocus(req)
+        if (audio.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_FAILED && local) {
+            player.pauseLocal()
+        }
     }
 
     private fun render(ui: PlayerUi) {
         val song = ui.current
         if (song == null) {
+            PlayerWidget.render(this, null)
             if (foreground) stopForegroundCompat()
             return
         }
@@ -213,6 +238,7 @@ class PlaybackService : Service() {
                 ).build(),
         )
         val bmp = artFor(song.thumb)
+        PlayerWidget.render(this, widgetCover(bmp))
         session.setMetadata(
             MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, song.title)
@@ -231,9 +257,14 @@ class PlaybackService : Service() {
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(keepAlive)
-            .addAction(R.drawable.ic_stat_note, tr("Назад", "Previous"), action(ACTION_PREV))
-            .addAction(R.drawable.ic_stat_note, if (playing) tr("Пауза", "Pause") else tr("Играть", "Play"), action(ACTION_TOGGLE))
-            .addAction(R.drawable.ic_stat_note, tr("Вперёд", "Next"), action(ACTION_NEXT))
+            .addAction(R.drawable.ic_w_prev, tr("Назад", "Previous"), action(ACTION_PREV))
+            .addAction(if (playing) R.drawable.ic_w_pause else R.drawable.ic_w_play,
+                if (playing) tr("Пауза", "Pause") else tr("Играть", "Play"), action(ACTION_TOGGLE))
+            .addAction(R.drawable.ic_w_next, tr("Вперёд", "Next"), action(ACTION_NEXT))
+            .addAction(if (player.liked.value) R.drawable.ic_w_heart else R.drawable.ic_w_heart_outline,
+                tr("Нравится", "Like"), action(ACTION_LIKE))
+            .addAction(if (ui.vocalOff) R.drawable.ic_w_focus_on else R.drawable.ic_w_focus,
+                tr("Фокус", "Focus"), action(ACTION_FOCUS))
             .setStyle(androidx.media.app.NotificationCompat.MediaStyle()
                 .setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
             .build()
@@ -270,11 +301,51 @@ class PlaybackService : Service() {
         }
     }
 
+    /**
+     * Local playback: volume keys adjust STREAM_MUSIC natively (shared by AndroidVolumeBridge).
+     * Remote playback: route volume keys and the system volume panel to the active device via Connect.
+     */
+    private fun applyVolumeMode(remote: Boolean, pct: Int) {
+        if (volumeModeRemote == remote) {
+            if (remote) volumeProvider?.setCurrentVolume(pct)
+            return
+        }
+        volumeModeRemote = remote
+        if (remote) {
+            val provider = object : VolumeProviderCompat(VOLUME_CONTROL_ABSOLUTE, 100, pct) {
+                override fun onSetVolumeTo(volume: Int) {
+                    player.setVolume(volume / 100f, commit = true)
+                }
+
+                override fun onAdjustVolume(direction: Int) {
+                    // The system draws its own volume panel for this path, so no in-app HUD (hud = false).
+                    // 10% per press works on 7/10/15-step media streams (0.05 can round back to the same step).
+                    when {
+                        direction > 0 -> player.adjustVolume(0.1f, hud = false)
+                        direction < 0 -> player.adjustVolume(-0.1f, hud = false)
+                    }
+                }
+            }
+            volumeProvider = provider
+            session.setPlaybackToRemote(provider)
+        } else {
+            volumeProvider = null
+            session.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+        }
+    }
+
     private fun stopForegroundCompat() {
         detachJob?.cancel()
         detachJob = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         foreground = false
+    }
+
+    /** The widget shows the cover at 44dp, so a 128 px copy is plenty and keeps the RemoteViews parcel small. */
+    private fun widgetCover(bmp: Bitmap?): Bitmap? {
+        if (bmp == null) return null
+        val k = 128f / maxOf(bmp.width, bmp.height, 1)
+        return Bitmap.createScaledBitmap(bmp, (bmp.width * k).toInt().coerceAtLeast(1), (bmp.height * k).toInt().coerceAtLeast(1), true)
     }
 
     /** Cover for the notification, fetched once per track into memory; bounded in size and type. */
@@ -341,9 +412,11 @@ class PlaybackService : Service() {
     companion object {
         private const val CHANNEL = "playback"
         private const val NOTIF_ID = 1
-        private const val ACTION_TOGGLE = "xmusic.toggle"
-        private const val ACTION_NEXT = "xmusic.next"
-        private const val ACTION_PREV = "xmusic.prev"
+        internal const val ACTION_TOGGLE = "xmusic.toggle"
+        internal const val ACTION_NEXT = "xmusic.next"
+        internal const val ACTION_PREV = "xmusic.prev"
+        internal const val ACTION_LIKE = "xmusic.like"
+        internal const val ACTION_FOCUS = "xmusic.focus"
 
         /** A foreground start Android refused; [MainActivity.onResume] asks again. */
         @Volatile var pendingStart = false

@@ -64,12 +64,15 @@ public:
     int64_t capacity() const { return capacity_; }
 
     // ---- writers ----
-    // Writes interleaved stereo frames starting at `start`; frames outside [0, capacity) are ignored.
-    void write(int64_t start, const int16_t* pcm, int64_t frames);
+    // Writes interleaved stereo frames into previously unwritten gaps in [start, start + frames);
+    // already-published frames remain immutable until eviction.
+    bool write(int64_t start, const int16_t* pcm, int64_t frames);
     // Exact end of the track once known: the last partial block becomes ready when written up to `end`.
     void set_end(int64_t end);
     void evict_outside(int64_t keep_from, int64_t keep_to, Retirer* r, uint64_t gen);
+    void evict_outside(int64_t keep_from, int64_t keep_to, Retirer* r, const std::atomic<uint64_t>* gen_src);
     void clear(Retirer* r, uint64_t gen);
+    void clear(Retirer* r, const std::atomic<uint64_t>* gen_src);
     // First frame in [from, to) that is not written (to if all are).
     int64_t first_missing(int64_t from, int64_t to);
     // Thread-safe read under wmu_: zero-fills out-of-bounds [<0 or >=end_) if all in-bounds frames are written.

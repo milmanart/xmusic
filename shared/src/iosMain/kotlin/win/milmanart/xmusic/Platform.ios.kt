@@ -24,3 +24,14 @@ actual object Platform {
 actual fun xlog(msg: String) {
     println("xmusic: $msg")
 }
+
+private val platformLock = platform.Foundation.NSRecursiveLock()
+
+actual fun <T> platformLocked(lock: Any, block: () -> T): T {
+    platformLock.lock()
+    return try {
+        block()
+    } finally {
+        platformLock.unlock()
+    }
+}

@@ -51,6 +51,12 @@ class HostTiming(
     val idleCloseMs: Long = 60_000L,
     /** How often the idle sweep runs. */
     val idleGcMs: Long = 5_000L,
+    /** An open job that makes no progress for this long times out so it cannot pin resources forever. */
+    val jobStallMs: Long = 90_000L,
+    /** Max time spent waiting on WebRTC send backpressure before closing a stalled session. */
+    val sendBackpressureMs: Long = 15_000L,
+    /** Upper bound on queued early frames per peer before `job.open`. */
+    val earlyMaxFramesPerPeer: Int = 512,
 )
 
 /**
@@ -217,6 +223,14 @@ class FocusHostCore(
     private fun sweepIdleLocked() {
         val now = clock()
         for (peer in peersBySid.values.toList()) {
+            pruneEarlyLocked(peer, now)
+            for (job in peer.jobs.values.toList()) {
+                if (now - job.lastProgressAt >= timing.jobStallMs) {
+                    log("focus host: job ${job.id} stalled on ${peer.peerId}")
+                    sendErrorLocked(peer, job.id, null, "timeout", "job stalled")
+                    job.closeLocked()
+                }
+            }
             if (peer.jobs.isNotEmpty()) continue
             if (now - peer.lastActivity >= timing.idleCloseMs) {
                 log("focus host: peer ${peer.peerId} idle")
@@ -253,8 +267,7 @@ class FocusHostCore(
         job.feedLocked(frame)
     }
 
-    private fun holdEarlyLocked(peer: HostPeer, frame: XaFrame) {
-        val now = clock()
+    private fun pruneEarlyLocked(peer: HostPeer, now: Long) {
         for (jid in peer.earlySince.keys.toList()) {
             val since = peer.earlySince[jid] ?: continue
             if (now - since >= timing.earlyHoldMs) {
@@ -262,7 +275,16 @@ class FocusHostCore(
                 peer.earlySince.remove(jid)
             }
         }
+    }
+
+    private fun holdEarlyLocked(peer: HostPeer, frame: XaFrame) {
+        val now = clock()
+        pruneEarlyLocked(peer, now)
+        val totalEarlyBytes = peersBySid.values.sumOf { it.earlyBytes }
+        val peerFrames = peer.early.values.sumOf { it.size }
+        if (peerFrames >= timing.earlyMaxFramesPerPeer) return
         if (peer.earlyBytes + frame.payload.size > timing.earlyMaxBytes) return
+        if (totalEarlyBytes + frame.payload.size > timing.earlyMaxBytes) return
         peer.early.getOrPut(frame.job) { mutableListOf() }.add(frame)
         peer.earlySince.getOrPut(frame.job) { now }
         peer.earlyBytes += frame.payload.size
@@ -442,6 +464,8 @@ class FocusHostCore(
         private var ackedEpoch = -1
         private var seq = 0
         private var lastSrcAt = clock()
+        var lastProgressAt = clock()
+            private set
         private var lastNeedM = -1L
         private var lastNeedAt = 0L
         private var failures = 0
@@ -458,8 +482,9 @@ class FocusHostCore(
 
         fun feedLocked(frame: XaFrame) {
             if (closed) return
-            if (frame.epoch < epoch) return  // stale bytes of a seek the client already abandoned
+            if (frame.epoch != epoch) return  // reject stale or mismatched future-epoch bytes
             lastSrcAt = clock()
+            lastProgressAt = lastSrcAt
             when (frame.kind) {
                 XaFrame.KIND_SRC_INIT, XaFrame.KIND_SRC_DATA -> {
                     if (frame.offset < 0) return
@@ -510,6 +535,7 @@ class FocusHostCore(
             }
             winFrom.value = from
             winUntil = until
+            lastProgressAt = clock()
             pokeNow()
         }
 
@@ -638,6 +664,7 @@ class FocusHostCore(
             // The separator returns STEP_48 frames of the instrumental starting at the segment itself.
             output.copyInto(data, 0, 0, frames * 2)
             stored[k] = data
+            lastProgressAt = clock()
         }
 
         /**
@@ -671,9 +698,17 @@ class FocusHostCore(
                 }
                 val frames = (segEnd - start).toInt()
                 var pos = 0
+                var sendWaitStart = 0L
                 while (pos < frames) {
                     if (closed || epoch != myEpoch) return
                     while (peer.link.xaBuffered > BUFFER_HIGH_WATER) {
+                        if (sendWaitStart == 0L) sendWaitStart = clock()
+                        if (clock() - sendWaitStart >= timing.sendBackpressureMs) {
+                            log("focus host: job $id send buffer stalled")
+                            sendErrorLocked(peer, id, myEpoch, "timeout", "send backpressure")
+                            closeLocked()
+                            return
+                        }
                         delay(timing.bufferPollMs)
                         if (closed || epoch != myEpoch) return
                     }
@@ -696,9 +731,18 @@ class FocusHostCore(
                         payload,
                     )
                     if (!peer.link.sendXa(frame)) {
+                        if (sendWaitStart == 0L) sendWaitStart = clock()
+                        if (clock() - sendWaitStart >= timing.sendBackpressureMs) {
+                            log("focus host: job $id sendXa stalled")
+                            sendErrorLocked(peer, id, myEpoch, "timeout", "send backpressure")
+                            closeLocked()
+                            return
+                        }
                         delay(timing.bufferPollMs)
                         continue
                     }
+                    sendWaitStart = 0L
+                    lastProgressAt = clock()
                     pos += n
                 }
                 stored.remove(k)

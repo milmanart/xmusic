@@ -43,6 +43,7 @@ data class RemoteState(
     val index: Int = 0,
     @SerialName("position_ms") val positionMs: Long = 0,
     @SerialName("server_ts") val serverTs: Long = 0,
+    @SerialName("last_action_ts") val lastActionTs: Long = 0,
     @SerialName("is_playing") val isPlaying: Boolean = false,
     @SerialName("is_buffering") val isBuffering: Boolean = false,
     val volume: Double = 1.0,
@@ -101,6 +102,22 @@ data class HostInfo(
     val online: Boolean = false,
 )
 
+data class PairConfirmRequest(
+    val reqId: String,
+    val deviceName: String,
+    val platform: String,
+    val ip: String,
+)
+
+data class HistoryEntry(
+    val trackId: String,
+    val title: String,
+    val deviceId: String?,
+    val startedTs: Long?,
+    val stoppedTs: Long?,
+    val positionMs: Long,
+)
+
 /** What the Connect settings card and the devices sheet show. One value, updated by [ConnectClient]. */
 data class ConnectUi(
     val linked: Boolean = false,
@@ -119,6 +136,7 @@ data class ConnectUi(
     val error: String? = null,
     val pairCode: String? = null,
     val pairExpiresTs: Long? = null,
+    val pendingPairConfirm: PairConfirmRequest? = null,
 )
 
 /** Caps of a device that neither plays nor offers a Focus host; the platform replaces them through [ConnectClient.capsProvider]. */

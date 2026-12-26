@@ -131,10 +131,13 @@ JNIEXPORT jlong JNICALL FN(trackId)(JNIEnv*, jobject, jlong t) {
 
 JNIEXPORT jint JNICALL FN(trackFeed)(JNIEnv* env, jobject, jlong t, jlong offset, jbyteArray data, jint off, jint len) {
     XC_GUARD_STATUS({
-        if (!data || off < 0 || len <= 0 || off + len > env->GetArrayLength(data)) return XC_ERR_ARG;
-        Critical p(env, data, JNI_ABORT);
-        if (!p.ptr) return XC_ERR_ARG;
-        return xc_track_feed(T(t), offset, static_cast<const uint8_t*>(p.ptr) + off, static_cast<size_t>(len));
+        if (!data || off < 0 || len <= 0) return XC_ERR_ARG;
+        const jsize arrLen = env->GetArrayLength(data);
+        if (off > arrLen || len > arrLen - off) return XC_ERR_ARG;
+        std::vector<uint8_t> buf(static_cast<size_t>(len));
+        env->GetByteArrayRegion(data, off, len, reinterpret_cast<jbyte*>(buf.data()));
+        if (env->ExceptionCheck()) return XC_ERR_ARG;
+        return xc_track_feed(T(t), offset, buf.data(), buf.size());
     })
 }
 
@@ -168,9 +171,10 @@ JNIEXPORT void JNICALL FN(trackInfo)(JNIEnv* env, jobject, jlong t, jlongArray o
 JNIEXPORT jint JNICALL FN(trackReadBytes)(JNIEnv* env, jobject, jlong t, jlong offset, jbyteArray dst, jint len) {
     XC_GUARD(0, {
         if (!dst || len <= 0 || len > env->GetArrayLength(dst)) return 0;
-        Critical p(env, dst, 0);
-        if (!p.ptr) return 0;
-        return static_cast<jint>(xc_track_read_bytes(T(t), offset, static_cast<uint8_t*>(p.ptr), static_cast<size_t>(len)));
+        std::vector<uint8_t> buf(static_cast<size_t>(len));
+        const size_t n = xc_track_read_bytes(T(t), offset, buf.data(), buf.size());
+        if (n > 0) env->SetByteArrayRegion(dst, 0, static_cast<jsize>(n), reinterpret_cast<const jbyte*>(buf.data()));
+        return static_cast<jint>(n);
     })
 }
 
@@ -191,11 +195,12 @@ JNIEXPORT jlong JNICALL FN(trackInitSize)(JNIEnv*, jobject, jlong t) {
 
 JNIEXPORT jint JNICALL FN(trackInstWrite)(JNIEnv* env, jobject, jlong t, jint epoch, jlong first, jshortArray pcm, jint frames, jboolean host) {
     XC_GUARD_STATUS({
-        if (!pcm || frames <= 0 || frames * 2 > env->GetArrayLength(pcm)) return XC_ERR_ARG;
-        Critical p(env, pcm, JNI_ABORT);
-        if (!p.ptr) return XC_ERR_ARG;
+        if (!pcm || frames <= 0 || frames > env->GetArrayLength(pcm) / 2) return XC_ERR_ARG;
+        std::vector<int16_t> buf(static_cast<size_t>(frames) * 2);
+        env->GetShortArrayRegion(pcm, 0, frames * 2, buf.data());
+        if (env->ExceptionCheck()) return XC_ERR_ARG;
         auto write = host ? xc_track_host_inst_write : xc_track_inst_write;
-        return write(T(t), static_cast<uint32_t>(epoch), first, static_cast<const int16_t*>(p.ptr), static_cast<size_t>(frames));
+        return write(T(t), static_cast<uint32_t>(epoch), first, buf.data(), static_cast<size_t>(frames));
     })
 }
 
@@ -213,10 +218,10 @@ JNIEXPORT jboolean JNICALL FN(trackHostInstSelected)(JNIEnv*, jobject, jlong t) 
 
 JNIEXPORT jint JNICALL FN(trackOrigRead)(JNIEnv* env, jobject, jlong t, jlong first, jshortArray dst, jint frames) {
     XC_GUARD(0, {
-        if (!dst || frames <= 0 || frames * 2 > env->GetArrayLength(dst)) return 0;
+        if (!dst || frames <= 0 || frames > env->GetArrayLength(dst) / 2) return 0;
         std::vector<int16_t> buf(static_cast<size_t>(frames) * 2);
         size_t n = xc_track_orig_read(T(t), first, buf.data(), static_cast<size_t>(frames));
-        if (n > 0) env->SetShortArrayRegion(dst, 0, frames * 2, buf.data());
+        if (n > 0) env->SetShortArrayRegion(dst, 0, static_cast<jsize>(n * 2), buf.data());
         return static_cast<jint>(n);
     })
 }
@@ -239,7 +244,7 @@ JNIEXPORT void JNICALL FN(hostTrackEvict)(JNIEnv*, jobject, jlong t, jlong keepF
 JNIEXPORT jboolean JNICALL FN(mdxForward)(JNIEnv* env, jobject, jshortArray pcm48, jint n48, jfloatArray specOut) {
     XC_GUARD(JNI_FALSE, {
         constexpr jint kSpecFloats = 4 * 2560 * 256;
-        if (!pcm48 || !specOut || n48 <= 0 || n48 * 2 > env->GetArrayLength(pcm48)
+        if (!pcm48 || !specOut || n48 <= 0 || n48 > env->GetArrayLength(pcm48) / 2
             || env->GetArrayLength(specOut) < kSpecFloats) return JNI_FALSE;
         std::vector<int16_t> in(static_cast<size_t>(n48) * 2);
         env->GetShortArrayRegion(pcm48, 0, n48 * 2, in.data());
@@ -254,7 +259,7 @@ JNIEXPORT jboolean JNICALL FN(mdxInverse)(JNIEnv* env, jobject, jfloatArray spec
     XC_GUARD(JNI_FALSE, {
         constexpr jint kSpecFloats = 4 * 2560 * 256;
         if (!specIn || !pcm48Out || n48Out <= 0 || env->GetArrayLength(specIn) < kSpecFloats
-            || n48Out * 2 > env->GetArrayLength(pcm48Out)) return JNI_FALSE;
+            || n48Out > env->GetArrayLength(pcm48Out) / 2) return JNI_FALSE;
         std::vector<float> spec(kSpecFloats);
         env->GetFloatArrayRegion(specIn, 0, kSpecFloats, spec.data());
         std::vector<int16_t> out(static_cast<size_t>(n48Out) * 2);
