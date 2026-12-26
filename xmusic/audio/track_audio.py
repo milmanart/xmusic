@@ -21,10 +21,57 @@ log = logging.getLogger(__name__)
 
 SR = 44100
 _I16 = 1.0 / 32768.0
-# The original lives in RAM for the whole listen, so a 10 h podcast/video would ask for ~6 GB (three tracks in the
-# cache). Tracks longer than this are cut here: the first MAX_TRACK_SECONDS play, the rest is never buffered.
-MAX_TRACK_SECONDS = 90 * 60
-MAX_TRACK_FRAMES = MAX_TRACK_SECONDS * SR
+PCM_PAGE_FRAMES = SR * 4  # 4 s (~705 KiB) int16 stereo per sparse page
+MAX_ORIG_PCM_BYTES = 160 * 1024 * 1024  # 160 MiB sliding window for original PCM pages
+
+
+def _remove_interval(ranges: list[list[int]], a: int, b: int) -> None:
+    """Remove half-open ``[a, b)`` from sorted disjoint ``ranges`` in place."""
+    if a >= b or not ranges:
+        return
+    out: list[list[int]] = []
+    for r0, r1 in ranges:
+        if r1 <= a or r0 >= b:
+            out.append([r0, r1])
+        else:
+            if r0 < a:
+                out.append([r0, a])
+            if r1 > b:
+                out.append([b, r1])
+    ranges[:] = out
+
+
+class _OrigView:
+    """Sliceable proxy over paged original PCM so legacy ``ta.orig[a:b]`` callers stay intact."""
+
+    def __init__(self, ta: "TrackAudio") -> None:
+        self._ta = ta
+
+    def __len__(self) -> int:
+        return self._ta.decoded
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self._ta.decoded, 2)
+
+    @property
+    def nbytes(self) -> int:
+        return self._ta.orig_bytes()
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            start, stop, step = item.indices(self._ta.decoded)
+            if step != 1:
+                return self._ta.read_orig(0, self._ta.decoded)[item]
+            return self._ta.read_orig(start, max(0, stop - start))
+        if isinstance(item, (int, np.integer)):
+            idx = int(item)
+            if idx < 0:
+                idx += self._ta.decoded
+            if idx < 0 or idx >= self._ta.decoded:
+                raise IndexError(idx)
+            return self._ta.read_orig(idx, 1)[0]
+        raise TypeError(f"unsupported index type: {type(item).__name__}")
 
 
 class RenderPlan:
@@ -169,10 +216,10 @@ class TrackAudio:
         self.track = track
         self.plan = plan
         self.lock = threading.RLock()
-        seconds = est_seconds or track.duration or 240.0
-        cap = min(int((max(seconds, 20.0) + 3.0) * SR), MAX_TRACK_FRAMES)
-        self.orig = np.zeros((cap, 2), dtype=np.int16)
-        self._capped = False  # the decoder ran past MAX_TRACK_SECONDS: the rest of the track is dropped
+        self._pages: dict[int, np.ndarray] = {}
+        self._orig_view = _OrigView(self)
+        self._playhead = 0
+        self._byte_store_ref = None
         self.inst: dict[int, np.ndarray] = {}  # segment -> int16 [step, 2], only around the playhead
         self.decoded = 0
         self._pcm_ranges: list[list[int]] = []
@@ -187,51 +234,97 @@ class TrackAudio:
         self.created = time.monotonic()
         self.listeners: list[Callable[[], None]] = []
 
+    @property
+    def orig(self) -> _OrigView:
+        return self._orig_view
+
+    def orig_bytes(self) -> int:
+        with self.lock:
+            return sum(p.nbytes for p in self._pages.values())
+
+    def note_playhead(self, frame: int) -> None:
+        with self.lock:
+            self._playhead = max(0, int(frame))
+
     # -- decode side ----------------------------------------------------------------------------------------------
-    def _grow(self, need: int) -> None:
-        cap = len(self.orig)
-        if need <= cap:
-            return
-        # Never grow past the cap: the caller stops feeding the track when it is reached (see ``_stop_at_cap``).
-        new_cap = min(max(need, cap + 30 * SR), MAX_TRACK_FRAMES)
-        if new_cap <= cap:
-            return
-        new = np.zeros((new_cap, 2), dtype=np.int16)
-        new[:cap] = self.orig
-        self.orig = new
+    def _write_pages_locked(self, start: int, pcm: np.ndarray) -> None:
+        pos = start
+        off = 0
+        rem = len(pcm)
+        while rem > 0:
+            pidx = pos // PCM_PAGE_FRAMES
+            poff = pos % PCM_PAGE_FRAMES
+            take = min(rem, PCM_PAGE_FRAMES - poff)
+            page = self._pages.get(pidx)
+            if page is None:
+                page = self._pages[pidx] = np.zeros((PCM_PAGE_FRAMES, 2), dtype=np.int16)
+            page[poff : poff + take] = pcm[off : off + take]
+            pos += take
+            off += take
+            rem -= take
+        self._enforce_pcm_budget_locked(keep_from=start, keep_to=start + len(pcm))
 
-    def _room(self, start: int) -> int:
-        """Frames that still fit into the capped buffer from ``start`` (0 once MAX_TRACK_SECONDS is reached)."""
-        return max(0, MAX_TRACK_FRAMES - int(start))
+    def _enforce_pcm_budget_locked(self, keep_from: int = 0, keep_to: int = 0) -> None:
+        max_bytes = max(PCM_PAGE_FRAMES * 4, int(MAX_ORIG_PCM_BYTES))
+        while len(self._pages) * PCM_PAGE_FRAMES * 4 > max_bytes:
+            candidates = [
+                pidx for pidx in self._pages
+                if not ((pidx + 1) * PCM_PAGE_FRAMES > keep_from and pidx * PCM_PAGE_FRAMES < keep_to)
+            ]
+            if not candidates:
+                break
+            play_page = max(0, self._playhead) // PCM_PAGE_FRAMES
+            behind_limit = max(0, self._playhead - 30 * SR) // PCM_PAGE_FRAMES
+            behind = [p for p in candidates if p < behind_limit]
+            victim = min(behind) if behind else max(candidates, key=lambda p: abs(p - play_page))
+            self._pages.pop(victim, None)
+            _remove_interval(self._pcm_ranges, victim * PCM_PAGE_FRAMES, (victim + 1) * PCM_PAGE_FRAMES)
 
-    def _stop_at_cap(self) -> None:
-        """Called with ``self.lock`` held: the track is longer than the cap, so it ends where the buffer ends."""
-        if not self._capped:
-            self._capped = True
-            log.warning("track %s is longer than %d min: playing the first %d min only",
-                        self.track.video_id, MAX_TRACK_SECONDS // 60, MAX_TRACK_SECONDS // 60)
-        self.complete = True
-        self.state = "ready"
-        self.plan.ensure(self.plan.segments_for(self.decoded))
+    def evict_before(self, playhead_frame: int, keep_behind_frames: int = 30 * SR) -> int:
+        """Drop already-played original PCM pages more than ``keep_behind_frames`` behind ``playhead_frame``."""
+        with self.lock:
+            cutoff = max(0, int(playhead_frame) - max(0, int(keep_behind_frames)))
+            evict_pids = [pidx for pidx in self._pages if (pidx + 1) * PCM_PAGE_FRAMES <= cutoff]
+            for pidx in evict_pids:
+                self._pages.pop(pidx, None)
+                _remove_interval(self._pcm_ranges, pidx * PCM_PAGE_FRAMES, (pidx + 1) * PCM_PAGE_FRAMES)
+            return len(evict_pids)
+
+    def _read_orig_locked(self, start: int, count: int) -> np.ndarray:
+        n = max(0, int(count))
+        out = np.zeros((n, 2), dtype=np.int16)
+        if n == 0 or self.decoded <= 0:
+            return out
+        s = int(start)
+        a = max(0, s)
+        b = min(s + n, self.decoded)
+        if a >= b:
+            return out
+        pos = a
+        while pos < b:
+            pidx = pos // PCM_PAGE_FRAMES
+            poff = pos % PCM_PAGE_FRAMES
+            take = min(b - pos, PCM_PAGE_FRAMES - poff)
+            page = self._pages.get(pidx)
+            if page is not None:
+                out[pos - s : pos - s + take] = page[poff : poff + take]
+            pos += take
+        return out
+
+    def read_orig(self, start: int, count: int) -> np.ndarray:
+        """Read ``[start, start + count)`` of decoded original PCM as int16 ``[count, 2]``."""
+        with self.lock:
+            return self._read_orig_locked(start, count)
 
     def append(self, pcm: np.ndarray) -> None:
         if not len(pcm):
             return
-        capped = False
         with self.lock:
             start = self.decoded
-            room = self._room(start)
-            if len(pcm) > room:
-                pcm = pcm[:room]
-                capped = True
-            if len(pcm):
-                end = start + len(pcm)
-                self._grow(end)
-                self.orig[start : end] = pcm
-                self.decoded = end
-                merge_interval(self._pcm_ranges, start, end)
-            if capped:
-                self._stop_at_cap()
+            end = start + len(pcm)
+            self.decoded = end
+            merge_interval(self._pcm_ranges, start, end)
+            self._write_pages_locked(start, pcm)
         self._notify()
 
     def write_pcm(self, start: int, pcm: np.ndarray) -> None:
@@ -239,17 +332,11 @@ class TrackAudio:
         if not len(pcm) or start < 0:
             return
         with self.lock:
-            room = self._room(start)
-            if room <= 0:
-                return  # a seek before the cap only: past it nothing is buffered
-            if len(pcm) > room:
-                pcm = pcm[:room]
             end = start + len(pcm)
-            self._grow(end)
-            self.orig[start : end] = pcm
             if end > self.decoded:
                 self.decoded = end
             merge_interval(self._pcm_ranges, start, end)
+            self._write_pages_locked(start, pcm)
         self._notify()
 
     def ready_ahead(self, pos: int) -> int:
@@ -321,7 +408,7 @@ class TrackAudio:
             a = max(start, 0)
             b = min(start + length, self.decoded)
             if b > a:
-                out[:, a - start : b - start] = self.orig[a:b].T
+                out[:, a - start : b - start] = self._read_orig_locked(a, b - a).T
         out *= _I16
         return out
 
@@ -401,4 +488,9 @@ class TrackAudio:
         return self.track.duration or self.decoded / SR
 
     def memory_bytes(self) -> int:
-        return self.orig.nbytes + sum(a.nbytes for a in list(self.inst.values()))
+        with self.lock:
+            pcm_b = sum(p.nbytes for p in self._pages.values())
+            inst_b = sum(a.nbytes for a in self.inst.values())
+            acc_b = sum(a.nbytes for a in self.plan._acc.values())
+        store_b = self._byte_store_ref.allocated_bytes if self._byte_store_ref is not None else 0
+        return pcm_b + inst_b + acc_b + store_b

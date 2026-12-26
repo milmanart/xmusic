@@ -49,12 +49,26 @@ def _(text: str, **kw) -> str:
 
 
 EN: dict[str, str] = {
+    "Вкл": "On",
+    "Скачать трек": "Download track", "Скачать плейлист": "Download playlist",
+    "Скачать альбом": "Download album", "Умные загрузки": "Smart downloads",
+    "Подключить папку": "Connect folder", "Сменить папку": "Change folder",
+    "Удалить загрузку": "Remove download", "Сохраняю…": "Saving…",
+    "Сохранено {n} из {total}": "Saved {n} of {total}",
+    "До 25 треков · 500 МБ · от двух прослушиваний за 30 дней": "Up to 25 tracks · 500 MB · at least two plays in 30 days",
+    "Вручную — только выбранные вами треки. Умное — автоматически сохраняет любимые треки (4+ прослушивания за 30 дней) и удаляет не прослушанные за 30 дней в пределах лимита.":
+        "Manual — only tracks you save yourself. Smart — automatically keeps favourite tracks (4+ plays in 30 days) and deletes tracks unplayed for 30 days within the limit.",
+    "Выбери папку со своей музыкой. Имена файлов — Исполнитель - Название или ID трека.": "Select your music folder. Name files Artist - Title or use the track ID.",
+    "Папка с музыкой": "Music folder", "Вручную": "Manual", "МБ": "MB",
+    "Пока нет загрузок": "No downloads yet", "Все загрузки": "All downloads",
+    "Не удалось сохранить": "Could not save", "Файл не найден или недоступен": "File not found or unavailable",
     # greetings and common
     "Доброй ночи": "Good night", "Доброе утро": "Good morning", "Добрый день": "Good afternoon",
     "Добрый вечер": "Good evening", "Не получилось": "Something went wrong",
     "Слушать следующим": "Play next", "Добавить в очередь": "Add to queue", "Убрать из очереди": "Remove from queue",
     "Убрать из понравившихся": "Remove from liked", "Нравится": "Like",
     "Поиск": "Search", "Песни, альбомы, исполнители": "Songs, albums, artists", "Песни": "Songs",
+    "Видео": "Videos", "Исполнители": "Artists", "Фильтры поиска": "Search filters",
     "Альбомы": "Albums", "Плейлисты": "Playlists", "Ничего не нашлось": "Nothing found",
     "Новинки": "New releases", "Чарты": "Charts", "Слушать всё": "Play all",
     "Скачанное": "Downloads", "Загруженное": "Uploads", "Песни": "Songs", "Профили": "Profiles", "Подкасты": "Podcasts",
@@ -128,6 +142,7 @@ EN: dict[str, str] = {
     "Рекомендации, лайки, плейлисты и синхронизация устройств":
         "Recommendations, likes, playlists and device sync",
     "Синхронизация устройств": "Device sync",
+    "Не удалось перевести воспроизведение": "Couldn't transfer playback",
     "Подтвердите Google-аккаунт, чтобы видеть ваши устройства":
         "Confirm your Google account to see your devices",
     "Включить": "Enable",
@@ -155,6 +170,7 @@ EN: dict[str, str] = {
     "Готовлю фокус: {x} · {ms} мс на окно": "Preparing Focus: {x} · {ms} ms per window",
     "Запускаю модель…": "Starting the model…", "Скачиваю модель (56 МБ): {p} %": "Downloading the model (56 MB): {p} %",
     "Ошибка: ": "Error: ", "Ошибка модели: ": "Model error: ",
+    "сеть: поток устарел": "network: stream expired",
     "Фокус": "Focus", "Скачиваю модель · {p} %": "Downloading the model · {p} %",
     "Режим фокуса включён": "Focus mode on", "Фокус включён — выключить": "Focus on — turn off",
     # keys
@@ -209,9 +225,23 @@ EN: dict[str, str] = {
         "ffmpeg not found: install it (winget install Gyan.FFmpeg) and start again",
     # updates
     "Обновить до {v}": "Update to {v}", "Обновляю…": "Updating…", "Версия {a} → {b}": "Version {a} → {b}",
+    "Проверить обновления": "Check for updates", "Проверяю…": "Checking…",
+    "Не удалось проверить обновления": "Couldn't check for updates",
+    "Доступна версия {v}": "Version {v} is available", "Установлена последняя версия": "You're on the latest version",
+    "Проверка обновлений доступна только в установленной версии":
+        "Update checks are available in the installed build only",
+    "Адрес сервера": "Server address", "встроенный": "built-in",
+    "Из файла настроек; при неверном адресе список устройств пуст":
+        "From the settings file; a wrong address leaves the device list empty",
     "не удалось проверить обновления": "couldn't check for updates", "Скачиваю…": "Downloading…",
     "Скачиваю… {p} %": "Downloading… {p} %",
     "архив обновления повреждён (размер или SHA-256 не совпали)": "the update archive is damaged (size or SHA-256 mismatch)",
+    "файл обновления превышает допустимый размер": "the update file exceeds the allowed size",
+    "ответ обновления превышает допустимый размер": "the update response exceeds the allowed size",
+    "недопустимая ссылка в архиве": "invalid symlink in the archive",
+    "недопустимый размер файла в архиве": "invalid entry size in the archive",
+    "архив обновления слишком велик после распаковки": "the unpacked update archive is too large",
+    "дублирующийся путь в архиве": "duplicate path in the archive",
     "Распаковываю…": "Unpacking…", "недопустимый путь в архиве": "invalid path in the archive",
     "в архиве нет приложения": "the archive has no app", "Ставлю зависимости…": "Installing dependencies…", "ошибка": "error",
     "Перезапускаю…": "Restarting…", "Обновление не установилось: {e}": "The update didn't install: {e}",
@@ -228,6 +258,8 @@ EN: dict[str, str] = {
     "Код из 6 цифр": "6-digit code",
     "Введите 6 цифр": "Enter 6 digits",
     "Устройство подключено": "Device linked",
+    "Повтор": "Repeat",
+    "Перемешать": "Shuffle",
     "Подключить": "Link",
     "Подключить устройство": "Link device",
     "Синхронизация очереди, пульт и перенос звука между ПК и телефоном": "Sync queue, remote control and handoff between PC and phone",
@@ -284,6 +316,14 @@ EN: dict[str, str] = {
     "Сначала войдите в YouTube Music на ПК": "Sign in to YouTube Music on PC first",
     "Синхронизация устройств не подключена": "Device sync is not connected",
     "Сессия YouTube Music передана на телефон": "YouTube Music session sent to phone",
+    "Сессия YouTube Music сохранена на телефоне": "YouTube Music session saved on phone",
+    "Телефон не смог сохранить сессию: {e}": "Phone could not save session: {e}",
+    "Отправлено на телефон, жду сохранения…": "Sent to phone, waiting for confirmation…",
+    "Новое устройство": "New device",
+    "Разрешить": "Allow",
+    "Отклонить": "Deny",
+    "Подключение устройства": "Link device",
+    "Подтвердите вход": "Approve sign-in",
     "Вход на телефоне по QR": "QR sign-in on phone",
     "Передайте сессию YouTube Music на Android без ввода пароля": "Transfer your YouTube Music session to Android without entering your password",
     "Показать QR": "Show QR",
@@ -295,6 +335,22 @@ EN: dict[str, str] = {
     "Код действует {t}": "Code valid for {t}",
     "Код истёк — нажмите «Обновить»": "Code expired — click Refresh",
     "Открыть YouTube Music": "Open YouTube Music", "Пока пусто": "Nothing here yet",
+    # recommended genres on Home and Settings -> Downloads
+    "Рекомендуемые жанры": "Recommended genres",
+    "Загрузки": "Downloads", "Сохранение песен": "Saved songs", "Режим": "Mode",
+    "Вручную": "Manual", "Умное": "Smart",
+    "Вручную — только выбранные вами треки. Умное — автоматически сохраняет любимые треки (2+ прослушивания за 30 дней) в пределах лимита.":
+        "Manual — only tracks you save yourself. Smart — automatically keeps favourite tracks (2+ plays in 30 days) within the limit.",
+    "Максимум памяти": "Storage limit",
+    "Занято {used} МБ из {limit} МБ · {n} треков": "{used} MB used of {limit} MB · {n} tracks",
+    "Папка с музыкой": "Music folder", "Подключена": "Connected", "Не подключена": "Not connected",
+    "Сменить папку": "Change folder", "Подключить папку": "Connect folder",
+    "Своя музыка в WebM Opus. Имя файла — Исполнитель - Название или ID трека. Ручные загрузки не удаляются автоматически.":
+        "Personal WebM Opus files. Name files Artist - Title or use the track ID. Manual downloads are never evicted automatically.",
+    "500 МБ": "500 MB", "1 ГБ": "1 GB", "2 ГБ": "2 GB", "5 ГБ": "5 GB",
+    "Настройки загрузок": "Download settings",
+    "Режим сохранения, лимит памяти и папка с музыкой — в Настройках → Загрузки":
+        "Saving mode, storage limit and music folder live in Settings → Downloads",
     # settings categories and hotkeys
     "Общие": "General", "Воспроизведение": "Playback", "Горячие клавиши": "Hotkeys", "Оформление": "Appearance",
     "Звук": "Sound", "Плей / пауза": "Play / pause", "Следующий трек": "Next track", "Предыдущий трек": "Previous track",
@@ -309,4 +365,40 @@ EN: dict[str, str] = {
     "Перезапустить сейчас": "Restart now",
     "Несколько треков подряд не загрузились, воспроизведение остановлено. Проверьте интернет":
         "Several tracks in a row failed to load, playback stopped. Check your connection", "Не удалось перезапустить: {e}": "Couldn't restart: {e}",
+    # action sheets and row scrolling
+    "Прокрутить влево": "Scroll left", "Прокрутить вправо": "Scroll right",
+    "Добавить в плейлист": "Add to playlist", "В конец очереди": "Add to queue",
+    "Копировать название": "Copy title", "Открыть исполнителя": "Open artist", "Открыть альбом": "Open album",
+    "Открыть": "Open", "Добавлено в плейлист: {t}": "Added to playlist: {t}",
+    # Discord Phoenix / PhoeCord filter
+    "Показывать в Discord только xMusic": "Show only xMusic in Discord",
+    "Скрывает в Discord все статусы и активности (игры, Spotify и прочее), кроме нашего приложения. Работает в Discord Phoenix через PhoeCord":
+        "Hides all Discord statuses and activities (games, Spotify and others) except our app. Works in Discord Phoenix via PhoeCord",
+    "Показывать Custom Status": "Show Custom Status",
+    "Если выключено — скрывает и ваш текстовый статус, оставляя в Discord только xMusic":
+        "When off, hides your custom text status too, leaving only xMusic visible in Discord",
+    "Повторить": "Retry",
+    "Применяю фильтр Discord…": "Applying Discord filter…",
+    "Фильтр «только xMusic» настроен в PhoeCord": "xMusic-only filter is configured in PhoeCord",
+    "Запущен классический Discord — закройте его полностью из трея и откройте Discord Phoenix через PhoeCord":
+        "Classic Discord is running — fully quit it from the tray and launch Discord Phoenix via PhoeCord",
+    "Фильтр установлен — перезапустите Discord Phoenix, чтобы он применился":
+        "Filter installed — restart Discord Phoenix to activate it",
+    "PhoeCord не найден — фильтр работает в Discord Phoenix через PhoeCord":
+        "PhoeCord not found — filtering requires PhoeCord with Discord Phoenix",
+    "Неподдерживаемая конфигурация PhoeCord — фильтр не изменён":
+        "Unsupported PhoeCord layout — filter was not modified",
+    "В PhoeCord уже стоит изменённая копия плагина — не перезаписываю":
+        "A modified copy of this plugin is already installed in PhoeCord — not overwriting",
+    "PhoeCord сейчас занят другим действием": "PhoeCord is busy with another operation",
+    "Ошибка фильтра Discord: {e}": "Discord filter error: {e}",
+    "Ошибка фильтра Discord": "Discord filter error",
+    # Personalization / 10-mood preferences
+    "Персонализация и предпочтения": "Personalization & preferences",
+    "Учитывать историю настроений": "Learn mood preferences",
+    "Запоминает ваши выборы по времени суток, дням недели и месяцам и синхронизирует их с аккаунтом Connect. На Android дополнительно учитываются датчики":
+        "Learns your mood choices by time of day, weekday and month and syncs them across your Connect account. Android also uses device sensors",
+    "Стереть историю предпочтений": "Erase preference history",
+    "История предпочтений очищена": "Preference history erased",
+    "Не удалось очистить историю": "Couldn't erase preference history",
 }

@@ -51,6 +51,12 @@ PREROLL_S = 0.08  # an Opus/AAC decoder needs this long to converge after starti
 AHEAD_S = 30.0  # decoders run at most this far past the client's window
 MAX_DECODERS = 3
 MAX_JOBS = 2  # the current track and the next one
+MAX_PEERS = 4
+MAX_XC_BYTES = 8 * 1024
+MAX_INIT_BYTES = 512 * 1024
+MAX_JOB_SOURCE_BYTES = 48 * 1024 * 1024
+MAX_SOURCE_OFFSET = 256 * 1024 * 1024
+JOB_STALE_S = 120.0
 MAX_JOB_DURATION_S = 3 * 3600  # a client-declared track length above this is a bug or an attack, not a song
 EARLY_HOLD_S = 10.0  # source frames that beat their job.open (different SCTP streams) wait this long
 EARLY_MAX_BYTES = 16 * 1024 * 1024
@@ -89,15 +95,22 @@ def unpack_frame(buf: bytes) -> Frame:
     return Frame(kind=kind, flags=flags, job=job, epoch=epoch, offset=offset, seq=seq, payload=payload)
 
 
-def _is_host_candidate(candidate_str: str, local_addrs: list[str] | None = None) -> bool:
-    """A candidate the host may use: ``typ host`` on a home-network address only.
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
-    Server-reflexive/relay candidates are dropped (Focus is served inside the home network only), and a plain
-    private address is not enough either: an offerer can put any address in a host candidate, so the host would
-    probe (and thereby scan) unrelated subnets. ``local_addrs`` is this PC's own IPv4 list; the caller passes it
-    for live signaling. Without it the subnet rule cannot be applied (SDP filtering happens before we look at our
-    interfaces) and only the typ/private test is done.
-    """
+
+def _is_lan_host_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Allow RFC1918 IPv4, link-local (169.254/16, fe80::/10), and IPv6 ULA (fc00::/7) only; reject loopback/CGNAT/public."""
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return False
+    if addr.version == 4:
+        return (addr.is_private or addr.is_link_local) and addr not in _CGNAT_NET
+    return addr.is_link_local or addr in ipaddress.ip_network("fc00::/7")
+
+
+def _is_host_candidate(candidate_str: str, local_addrs: list[str] | None = None) -> bool:
+    """A candidate the host may use: ``typ host`` on a home-network address only."""
     if not candidate_str:
         return True  # end-of-candidates signal
     parts = candidate_str.split()
@@ -108,48 +121,68 @@ def _is_host_candidate(candidate_str: str, local_addrs: list[str] | None = None)
         return False
     if typ != "host":
         return False
+    raw_host = parts[4].split("%", 1)[0] if len(parts) > 4 else ""
     try:
-        addr = ipaddress.ip_address(parts[4])
-    except (ValueError, IndexError):
-        # An mDNS ``*.local`` name resolves on the LAN only and was always accepted; anything else cannot be
-        # matched against our own subnets, so it is not worth a probe.
-        return len(parts) > 4 and parts[4].lower().endswith(".local")
-    if not (addr.is_private or addr.is_link_local):
+        addr = ipaddress.ip_address(raw_host)
+    except ValueError:
+        # An mDNS ``*.local`` name resolves on the LAN only.
+        return len(parts) > 4 and raw_host.lower().endswith(".local")
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if not _is_lan_host_ip(addr):
         return False
-    if addr.version == 4 and local_addrs is not None:
-        subnet = int(addr) & 0xFFFFFF00
-        for local in local_addrs:
-            try:
-                lip = ipaddress.ip_address(local)
-            except ValueError:
-                continue
-            if lip.version == 4 and int(lip) & 0xFFFFFF00 == subnet:
-                return True
-        return False
+    if local_addrs is not None:
+        if addr.version == 4:
+            subnet = int(addr) & 0xFFFFFF00
+            for local in local_addrs:
+                try:
+                    lip = ipaddress.ip_address(str(local).split("%", 1)[0])
+                except ValueError:
+                    continue
+                if lip.version == 4 and int(lip) & 0xFFFFFF00 == subnet:
+                    return True
+            return False
+        if not addr.is_link_local:
+            net64 = ipaddress.ip_network(f"{addr}/64", strict=False)
+            local_v6_ula: list[ipaddress.IPv6Address] = []
+            for local in local_addrs:
+                try:
+                    lip = ipaddress.ip_address(str(local).split("%", 1)[0])
+                except ValueError:
+                    continue
+                if lip.version == 6 and lip.ipv4_mapped is None and not lip.is_link_local and _is_lan_host_ip(lip):
+                    local_v6_ula.append(lip)
+            if local_v6_ula:
+                return any(ipaddress.ip_network(f"{lip}/64", strict=False) == net64 for lip in local_v6_ula)
     return True
 
 
 def _local_ipv4s() -> list[str]:
-    """Every IPv4 address of this PC (a VPN or Hyper-V adapter is a subnet the client may really be on)."""
+    """Every non-loopback local IPv4 and ULA IPv6 address of this PC."""
     found: list[str] = []
-    try:
-        for _fam, _typ, _proto, _canon, sockaddr in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = sockaddr[0]
-            if ip not in found:
-                found.append(ip)
-    except OSError:
-        pass
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        try:
+            for _f, _t, _p, _c, sockaddr in socket.getaddrinfo(socket.gethostname(), None, fam):
+                raw_ip = str(sockaddr[0]).split("%", 1)[0]
+                try:
+                    ip = ipaddress.ip_address(raw_ip)
+                except ValueError:
+                    continue
+                if _is_lan_host_ip(ip) and raw_ip not in found:
+                    found.append(raw_ip)
+        except OSError:
+            pass
     primary = _primary_ipv4()
     if primary and primary not in found:
         found.insert(0, primary)
     return found
 
 
-def _lan_only_sdp(sdp: str) -> str:
-    """The offer without server-reflexive/relay candidates: Focus is served inside the home network only."""
+def _lan_only_sdp(sdp: str, local_addrs: list[str] | None = None) -> str:
+    """The offer without non-host/non-LAN candidates: Focus is served inside the home network only."""
     keep = []
     for line in sdp.splitlines():
-        if line.startswith("a=candidate:") and not _is_host_candidate(line[2:]):
+        if line.startswith("a=candidate:") and not _is_host_candidate(line[2:], local_addrs):
             continue
         keep.append(line)
     return "\r\n".join(keep) + "\r\n"
@@ -505,6 +538,7 @@ class OffloadJob:
         self._last_need: tuple[int, float] = (-1, 0.0)
         self._poke_pending = False
         self._last_src = time.monotonic()  # source bytes may still be on their way right after job.open
+        self._last_activity = self._last_src
         self.closed = False
 
     # -- timeline -----------------------------------------------------------------------------------------------
@@ -522,9 +556,20 @@ class OffloadJob:
 
     # -- source bytes -------------------------------------------------------------------------------------------
     def feed_frame(self, fr: Frame) -> None:
-        if fr.epoch < self.epoch or self.closed:
+        if fr.epoch != self.epoch or self.closed:
             return
-        self._last_src = time.monotonic()
+        if fr.offset < 0 or fr.offset + len(fr.payload) > MAX_SOURCE_OFFSET:
+            return
+        if fr.kind in (KIND_SRC_INIT, KIND_SRC_DATA):
+            if self.store.bytes_loaded + len(fr.payload) > MAX_JOB_SOURCE_BYTES:
+                return
+            if self.store.will_exceed_pages(fr.offset, len(fr.payload), MAX_JOB_SOURCE_BYTES):
+                return
+        if fr.kind == KIND_SRC_INIT and len(self.init_bytes) + len(fr.payload) > MAX_INIT_BYTES:
+            return
+        now = time.monotonic()
+        self._last_src = now
+        self._last_activity = now
         if fr.kind == KIND_SRC_INIT:
             if fr.offset == len(self.init_bytes):
                 self.init_bytes += fr.payload
@@ -578,6 +623,7 @@ class OffloadJob:
 
     # -- window & seek ------------------------------------------------------------------------------------------
     def update_window(self, msg: dict, is_seek: bool) -> None:
+        self._last_activity = time.monotonic()
         ep = int(msg.get("epoch") or self.epoch)
         if ep < self.epoch:
             return
@@ -855,6 +901,12 @@ class _HostPeer:
         @self.pc.on("datachannel")
         def on_dc(ch):
             if ch.label == "xa":
+                if self.xa is not None:
+                    try:
+                        ch.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
                 self.xa = ch
                 ch.bufferedAmountLowThreshold = BUFFER_LOW_WATER
 
@@ -864,6 +916,12 @@ class _HostPeer:
                     self._on_xa_message(data)
 
             elif ch.label == "xc":
+                if self.xc is not None:
+                    try:
+                        ch.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
                 self.xc = ch
 
                 @ch.on("message")
@@ -903,7 +961,7 @@ class _HostPeer:
         self._early_bytes += len(fr.payload)
 
     def _on_xc_message(self, data: Any) -> None:
-        if not isinstance(data, str):
+        if not isinstance(data, str) or len(data.encode("utf-8")) > MAX_XC_BYTES:
             return
         try:
             msg = json.loads(data)
@@ -912,8 +970,11 @@ class _HostPeer:
         if not isinstance(msg, dict):
             return
         t = msg.get("t")
-        if t == "job.open":
+        try:
             jid = int(msg.get("job") or 0)
+        except (TypeError, ValueError):
+            return
+        if t == "job.open":
             old = self.jobs.pop(jid, None)
             if old:
                 old.close()
@@ -935,15 +996,15 @@ class _HostPeer:
                 job.feed_frame(f)
             job.schedule()
         elif t == "job.window":
-            job = self.jobs.get(int(msg.get("job") or 0))
+            job = self.jobs.get(jid)
             if job:
                 job.update_window(msg, is_seek=False)
         elif t == "job.seek":
-            job = self.jobs.get(int(msg.get("job") or 0))
+            job = self.jobs.get(jid)
             if job:
                 job.update_window(msg, is_seek=True)
         elif t == "job.close":
-            job = self.jobs.pop(int(msg.get("job") or 0), None)
+            job = self.jobs.pop(jid, None)
             if job:
                 job.close()
 
@@ -1053,6 +1114,12 @@ class GpuHost:
             await asyncio.sleep(5.0)
             now = time.monotonic()
             for sid, peer in list(self._peers.items()):
+                for jid, job in list(peer.jobs.items()):
+                    if (now - job._last_activity > JOB_STALE_S
+                            and (job._task is None or job._task.done())
+                            and not job._decoding()):
+                        peer.jobs.pop(jid, None)
+                        job.close()
                 if not peer.jobs and now - peer.last_activity >= IDLE_CLOSE_S:
                     self._peers.pop(sid, None)
                     await peer.close()
@@ -1114,21 +1181,29 @@ class GpuHost:
         peer: _HostPeer | None = None
         try:
             if t == "rtc.offer":
+                existing = self._peers.get(sid)
+                if existing is not None and existing.peer_id != from_id:
+                    log.warning("gpu host: ignoring offer for active sid %s from wrong peer %s", sid, from_id)
+                    return
                 if self.renderer is not None:
                     asyncio.ensure_future(asyncio.to_thread(self.renderer.warm_separator))
                 old = self._peers.pop(sid, None)
                 if old:
                     await old.close()
+                while len(self._peers) >= MAX_PEERS:
+                    oldest_sid = next(iter(self._peers))
+                    await self._peers.pop(oldest_sid).close()
                 peer = _HostPeer(self, from_id, sid)
                 self._peers[sid] = peer
                 await peer.pc.setRemoteDescription(
-                    RTCSessionDescription(sdp=_lan_only_sdp(str(msg["sdp"])), type="offer"))
+                    RTCSessionDescription(sdp=_lan_only_sdp(str(msg["sdp"]), self._local_addrs()), type="offer"))
                 ans = await peer.pc.createAnswer()
                 await peer.pc.setLocalDescription(ans)
-                self.connect.send_rtc("rtc.answer", from_id, sid, sdp=peer.pc.localDescription.sdp)
+                if self._peers.get(sid) is peer:
+                    self.connect.send_rtc("rtc.answer", from_id, sid, sdp=peer.pc.localDescription.sdp)
             elif t == "rtc.ice":
                 peer = self._peers.get(sid)
-                if peer is None:
+                if peer is None or peer.peer_id != from_id:
                     return
                 cand = str(msg.get("candidate") or "")
                 if not _is_host_candidate(cand, self._local_addrs()):
@@ -1142,12 +1217,14 @@ class GpuHost:
                     ice.sdpMLineIndex = int(msg.get("sdp_mline_index") or 0)
                     await peer.pc.addIceCandidate(ice)
             elif t == "rtc.close":
-                peer = self._peers.pop(sid, None)
-                if peer:
+                peer = self._peers.get(sid)
+                if peer and peer.peer_id == from_id:
+                    self._peers.pop(sid, None)
                     await peer.close()
         except Exception as e:  # noqa: BLE001 - a malformed offer must not leave a half-built peer behind
             log.warning("gpu host: bad %s from %s (%s): %s", t, from_id, sid, e)
-            self._peers.pop(sid, None)
+            if peer is not None and self._peers.get(sid) is peer:
+                self._peers.pop(sid, None)
             if peer is not None:
                 try:
                     await peer.close()

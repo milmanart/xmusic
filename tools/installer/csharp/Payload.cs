@@ -18,40 +18,116 @@ namespace XMusicSetup
     internal sealed class Payload
     {
         private const string Magic = "XMSETUP1";
+        public const string UninstallMagic = "XMUNIN01";
         public string ExePath;
+
+        private static bool ReadExact(Stream s, byte[] buf, int count)
+        {
+            int off = 0;
+            while (off < count)
+            {
+                int n = s.Read(buf, off, count - off);
+                if (n <= 0) return false;
+                off += n;
+            }
+            return true;
+        }
+
+        private static long UnsignedEnd(Stream fs)
+        {
+            if (fs.Length < 64) return fs.Length;
+            var dos = new byte[64];
+            fs.Seek(0, SeekOrigin.Begin);
+            if (!ReadExact(fs, dos, 64) || dos[0] != 'M' || dos[1] != 'Z') return fs.Length;
+            int pe = BitConverter.ToInt32(dos, 60);
+            if (pe <= 0 || pe + 24 > fs.Length) return fs.Length;
+            var coff = new byte[24];
+            fs.Seek(pe, SeekOrigin.Begin);
+            if (!ReadExact(fs, coff, 24) || coff[0] != 'P' || coff[1] != 'E' || coff[2] != 0 || coff[3] != 0)
+                return fs.Length;
+            ushort optSize = BitConverter.ToUInt16(coff, 20);
+            long optStart = pe + 24;
+            if (optSize < 136 || optStart + optSize > fs.Length) return fs.Length;
+            var optHdr = new byte[Math.Min((int)optSize, 256)];
+            fs.Seek(optStart, SeekOrigin.Begin);
+            if (!ReadExact(fs, optHdr, optHdr.Length)) return fs.Length;
+            ushort magic = BitConverter.ToUInt16(optHdr, 0);
+            int dirBase = magic == 0x10B ? 96 : magic == 0x20B ? 112 : -1;
+            if (dirBase < 0 || dirBase + 40 > optHdr.Length) return fs.Length;
+            uint rvaCount = BitConverter.ToUInt32(optHdr, dirBase - 4);
+            if (rvaCount <= 4) return fs.Length;
+            uint certOff = BitConverter.ToUInt32(optHdr, dirBase + 4 * 8);
+            uint certLen = BitConverter.ToUInt32(optHdr, dirBase + 4 * 8 + 4);
+            if (certOff > 0 && certLen > 0 && (long)certOff + certLen <= fs.Length && (long)certOff + certLen >= fs.Length - 16)
+                return certOff;
+            return fs.Length;
+        }
+
+        private static bool HasMarkerAt(FileStream fs, long end, string marker)
+        {
+            if (end < 8 || end > fs.Length) return false;
+            var tail = new byte[8];
+            fs.Seek(end - 8, SeekOrigin.Begin);
+            return ReadExact(fs, tail, 8) && Encoding.ASCII.GetString(tail) == marker;
+        }
+
+        public static bool HasUninstallMarker(string exe)
+        {
+            if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return false;
+            using (var fs = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                long unsignedEnd = UnsignedEnd(fs);
+                if (unsignedEnd < fs.Length && HasMarkerAt(fs, unsignedEnd, UninstallMagic)) return true;
+                return HasMarkerAt(fs, fs.Length, UninstallMagic);
+            }
+        }
         public long ImageLength;   // the program itself (what the uninstaller is made of)
         public long ZipOffset;
         public long ZipLength;
         public Manifest Manifest;
 
+        private static Payload TryOpenAt(FileStream fs, string exe, long end)
+        {
+            if (end < 24 || end > fs.Length) return null;
+            var tail = new byte[24];
+            fs.Seek(end - 24, SeekOrigin.Begin);
+            if (!ReadExact(fs, tail, 24)) return null;
+            if (Encoding.ASCII.GetString(tail, 16, 8) != Magic) return null;
+            var manLen = BitConverter.ToInt64(tail, 0);
+            var zipLen = BitConverter.ToInt64(tail, 8);
+            if (manLen <= 0 || manLen > 1024 * 1024 || zipLen <= 0) return null;
+            if (manLen > end - 24 || zipLen > end - 24 - manLen) return null;
+            var manOff = end - 24 - manLen;
+            var zipOff = manOff - zipLen;
+            if (zipOff <= 0) return null;
+            var buf = new byte[manLen];
+            fs.Seek(manOff, SeekOrigin.Begin);
+            if (!ReadExact(fs, buf, (int)manLen)) return null;
+            var d = (System.Collections.Generic.Dictionary<string, object>)
+                new JavaScriptSerializer().DeserializeObject(Encoding.UTF8.GetString(buf));
+            return new Payload
+            {
+                ExePath = exe, ImageLength = zipOff, ZipOffset = zipOff, ZipLength = zipLen,
+                Manifest = new Manifest
+                {
+                    Version = d["version"] as string,
+                    Sha256 = d["sha256"] as string,
+                    UnpackedMb = Convert.ToInt64(d["unpacked_mb"]),
+                },
+            };
+        }
+
         public static Payload Open(string exe)
         {
             using (var fs = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                if (fs.Length < 24) return null;
-                var tail = new byte[24];
-                fs.Seek(-24, SeekOrigin.End);
-                fs.Read(tail, 0, 24);
-                if (Encoding.ASCII.GetString(tail, 16, 8) != Magic) return null;
-                var manLen = BitConverter.ToInt64(tail, 0);
-                var zipLen = BitConverter.ToInt64(tail, 8);
-                var manOff = fs.Length - 24 - manLen;
-                var zipOff = manOff - zipLen;
-                var buf = new byte[manLen];
-                fs.Seek(manOff, SeekOrigin.Begin);
-                fs.Read(buf, 0, (int)manLen);
-                var d = (System.Collections.Generic.Dictionary<string, object>)
-                    new JavaScriptSerializer().DeserializeObject(Encoding.UTF8.GetString(buf));
-                return new Payload
+                long unsignedEnd = UnsignedEnd(fs);
+                if (unsignedEnd < fs.Length)
                 {
-                    ExePath = exe, ImageLength = zipOff, ZipOffset = zipOff, ZipLength = zipLen,
-                    Manifest = new Manifest
-                    {
-                        Version = d["version"] as string,
-                        Sha256 = d["sha256"] as string,
-                        UnpackedMb = Convert.ToInt64(d["unpacked_mb"]),
-                    },
-                };
+                    var signed = TryOpenAt(fs, exe, unsignedEnd);
+                    if (signed != null) return signed;
+                }
+                return TryOpenAt(fs, exe, fs.Length);
             }
         }
 

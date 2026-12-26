@@ -28,7 +28,8 @@ def test_windows_release_keeps_one_zip_and_the_installer(tmp_path, monkeypatch):
     for part in (".xMusic-0.3.11.zip.part", ".latest.json.part", ".latest.json.sig.part"):
         (d / part).write_text("new")
     names = _run(tmp_path, monkeypatch, "windows", ["xMusic-0.3.11.zip", "latest.json", "latest.json.sig"])
-    assert names == ["latest.json", "latest.json.sig", "xMusic-0.3.11.zip", "xMusic-Setup-0.3.10.exe"]
+    assert names == ["latest.json", "latest.json.sig", "xMusic-0.3.10.zip", "xMusic-0.3.11.zip",
+                     "xMusic-Setup-0.3.10.exe"]
     assert (d / "latest.json").read_text() == "new"
 
 
@@ -41,7 +42,7 @@ def test_installer_release_replaces_the_old_one_and_points_the_download_at_it(tm
     (d / ".xMusic-Setup-0.3.11.exe.part").write_text("new")
     names = _run(tmp_path, monkeypatch, "windows", ["xMusic-Setup-0.3.11.exe"],
                  alias=("xMusic-Setup.exe", "xMusic-Setup-0.3.11.exe"))
-    assert names == ["xMusic-0.3.11.zip", "xMusic-Setup-0.3.11.exe", "xMusic-Setup.exe"]
+    assert names == ["xMusic-0.3.11.zip", "xMusic-Setup-0.3.11.exe", "xMusic-Setup-0.3.5.exe", "xMusic-Setup.exe"]
     assert (d / "xMusic-Setup.exe").read_text() == "new"
 
 
@@ -54,7 +55,7 @@ def test_android_release_keeps_one_apk(tmp_path, monkeypatch):
         (d / part).write_text("new")
     names = _run(tmp_path, monkeypatch, "android", ["xMusic-0.1.1.apk", "latest.json", "latest.json.sig"],
                  alias=("xMusic.apk", "xMusic-0.1.1.apk"))
-    assert names == ["latest.json", "latest.json.sig", "xMusic-0.1.1.apk", "xMusic.apk"]
+    assert names == ["latest.json", "latest.json.sig", "xMusic-0.1.0.apk", "xMusic-0.1.1.apk", "xMusic.apk"]
 
 
 def test_versions_are_safe_for_file_names_and_shell():

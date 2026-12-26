@@ -43,6 +43,15 @@ class RateLimiter:
         q.append(now)
         return True
 
+    def blocked(self, key: str, limit: int, window: float) -> bool:
+        q = self._hits.get(key)
+        if not q:
+            return False
+        now = time.monotonic()
+        while q and now - q[0] > window:
+            q.popleft()
+        return len(q) >= limit
+
     def sweep(self, older_than: float = 3600.0) -> None:
         now = time.monotonic()
         for key in [k for k, q in self._hits.items() if not q or now - q[-1] > older_than]:

@@ -20,13 +20,18 @@ def _vkey(v: str) -> tuple:
     return tuple(int(p) if p.isdigit() else 0 for p in str(v).split("."))
 
 
+def _is_safe_version(ver: object) -> bool:
+    return (isinstance(ver, str) and bool(ver) and "/" not in ver and "\\" not in ver and ".." not in ver
+            and Path(ver).name == ver)
+
+
 def _read() -> dict | None:
     """A power cut can leave current.json empty or half-written; that is not fatal, see pick()."""
     try:
         cur = json.loads(CUR.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return cur if isinstance(cur, dict) and isinstance(cur.get("version"), str) else None
+    return cur if isinstance(cur, dict) and _is_safe_version(cur.get("version")) else None
 
 
 def _write(cur: dict) -> None:
@@ -56,7 +61,7 @@ def _newest_version() -> str | None:
 
 def pick() -> str:
     cur = _read()
-    if cur is None:
+    if cur is None or not (ROOT / "versions" / str(cur.get("version")) / "xmusic" / "__init__.py").is_file():
         newest = _newest_version()
         if newest is None:
             raise RuntimeError(f"xMusic is not installed: no usable version in {ROOT / 'versions'}")
@@ -77,7 +82,8 @@ def pick() -> str:
         # Only a start long after the previous attempt is a new failure; a quick relaunch is the same attempt.
         if now - last > ATTEMPT_GAP_S:
             tries = previous_tries + 1
-            if tries > 2 and prev and (ROOT / "versions" / str(prev) / "xmusic").is_dir():
+            if (tries > 2 and _is_safe_version(prev)
+                    and (ROOT / "versions" / str(prev) / "xmusic" / "__init__.py").is_file()):
                 cur = {"version": prev, "previous": None, "pending": False, "tries": 0, "started_at": now,
                        "rolledBackFrom": cur.get("version")}
             else:

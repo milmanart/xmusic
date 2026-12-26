@@ -15,8 +15,8 @@ import time
 
 from ..audio.decoder import StreamInfo
 from ..netspeed import NET
-from ..track import Track, big_thumb
-from ..i18n import LANG, _
+from ..track import Track, big_thumb, dedupe_tracks
+from ..i18n import _
 from .resolver import HIGH_AUDIO_ITAGS, StreamResolver
 
 log = logging.getLogger(__name__)
@@ -138,14 +138,17 @@ class YTMusicProvider:
                 "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                               "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
             } if cookies else None
+            # YouTube Music metadata is requested in English regardless of the UI language: xMusic translates its own
+            # interface, while YouTube's Russian localization renames artists (Ado → «Адо») and makes ytmusicapi parse
+            # the likes row in watch-playlist subtitles («Отметок "Нравится": 77 тыс.») as a second artist. English
+            # returns the original artist/track titles; filtering the likes row in Track.from_ytm remains a safety net.
+            # It also fixes filtered search: the Russian shelf names «Треки»/«Исполнители» don't match ytmusicapi's
+            # «песня»/«художник», so songs/artists filters came back empty.
             if self.public_api is None:
-                self.public_api = YTMusic(language=LANG)
-                self._lyrics_api = YTMusic(language=LANG)
-            self.api = YTMusic(language=LANG, auth=auth) if auth else self.public_api
-            # Filtered search keeps only the shelf whose title contains the translated filter name, and its Russian
-            # table says «песня»/«художник» while YouTube titles the shelves «Треки»/«Исполнители»: in Russian the
-            # songs and artists filters come back empty. The English names match, and the results are the same.
-            self.search_api = self.api if LANG == "en" else YTMusic(language="en", auth=auth)
+                self.public_api = YTMusic(language="en")
+                self._lyrics_api = YTMusic(language="en")
+            self.api = YTMusic(language="en", auth=auth) if auth else self.public_api
+            self.search_api = self.api
 
     def account_info(self) -> dict | None:
         if not self.signed_in:
@@ -166,17 +169,53 @@ class YTMusicProvider:
         return out
 
     def search(self, query: str) -> dict:
-        api = self.api
-        songs = self._tracks(self.search_api.search(query, filter="songs", limit=30))
-        albums, playlists = [], []
-        try:
-            for a in api.search(query, filter="albums", limit=12):
-                albums.append(_card(a, "album"))
-            for p in api.search(query, filter="playlists", limit=12):
-                playlists.append(_card(p, "playlist"))
-        except Exception as e:  # noqa: BLE001 - songs alone are still useful
-            log.warning("search extras: %s", e)
-        return {"songs": [t.to_dict() for t in songs], "albums": albums, "playlists": playlists}
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_songs():
+            return self._tracks(self.search_api.search(query, filter="songs", limit=30))
+
+        def _fetch_videos():
+            return self._tracks(self.search_api.search(query, filter="videos", limit=24))
+
+        def _fetch_artists():
+            return [_card(a, "artist") for a in (self.api.search(query, filter="artists", limit=12) or [])
+                    if isinstance(a, dict) and a.get("browseId")]
+
+        def _fetch_albums():
+            return [_card(a, "album") for a in (self.api.search(query, filter="albums", limit=12) or [])
+                    if isinstance(a, dict)]
+
+        def _fetch_playlists():
+            return [_card(p, "playlist") for p in (self.api.search(query, filter="playlists", limit=12) or [])
+                    if isinstance(p, dict)]
+
+        def _safe(label: str, fn):
+            try:
+                return fn()
+            except Exception as e:  # noqa: BLE001 - partial search results are still useful
+                log.warning("search %s: %s", label, e)
+                return []
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_songs = pool.submit(_fetch_songs)
+            f_videos = pool.submit(_safe, "videos", _fetch_videos)
+            f_artists = pool.submit(_safe, "artists", _fetch_artists)
+            f_albums = pool.submit(_safe, "albums", _fetch_albums)
+            f_playlists = pool.submit(_safe, "playlists", _fetch_playlists)
+            songs = f_songs.result()
+            seen = {t.video_id for t in songs}
+            videos = [t for t in f_videos.result() if t.video_id not in seen]
+            artists = [a for a in f_artists.result() if a.get("title") and a.get("id")]
+            albums = f_albums.result()
+            playlists = f_playlists.result()
+
+        return {
+            "songs": [t.to_dict() for t in songs],
+            "videos": [t.to_dict() for t in videos[:12]],
+            "artists": artists,
+            "albums": albums,
+            "playlists": playlists,
+        }
 
     def home(self, filter_params: str = "", continuation: str = "", guest: bool = False) -> dict:
         from ytmusicapi.continuations import get_continuation_string
@@ -269,8 +308,8 @@ class YTMusicProvider:
         if playlist_id.startswith("RD"):
             mix = self.api.get_watch_playlist(playlistId=playlist_id, limit=100)
             return {"id": playlist_id, "kind": "playlist", "title": "", "subtitle": "", "art": "",
-                    "tracks": [track.to_dict() for track in self._tracks(mix.get("tracks"))]}
-        data = self.api.get_playlist(playlist_id, limit=300)
+                    "tracks": [track.to_dict() for track in dedupe_tracks(self._tracks(mix.get("tracks")))]}
+        data = self.api.get_playlist(playlist_id, limit=None)
         return {
             "id": playlist_id,
             "kind": "playlist",
@@ -341,6 +380,15 @@ class YTMusicProvider:
         data["title"] = "Понравившиеся"
         return data
 
+    def track_info(self, video_id: str) -> dict:
+        """Fresh title/artists/album for a track (English metadata), e.g. to repair a queue saved by an older build."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            return {}
+        watch = self.api.get_watch_playlist(videoId=video_id, limit=1)
+        item = next((entry for entry in watch.get("tracks") or [] if entry.get("videoId") == video_id), None)
+        track = Track.from_ytm(item) if item else None
+        return track.to_dict() if track else {}
+
     def track_media(self, video_id: str) -> dict:
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
             return {}
@@ -395,7 +443,7 @@ class YTMusicProvider:
 
     def radio(self, video_id: str, limit: int = 25) -> list[Track]:
         data = self.api.get_watch_playlist(videoId=video_id, limit=limit, radio=True)
-        return [t for t in self._tracks(data.get("tracks")) if t.video_id != video_id]
+        return dedupe_tracks(self._tracks(data.get("tracks")), exclude_ids=(video_id,))
 
     def rate(self, video_id: str, like: bool) -> None:
         if not self.signed_in:
@@ -448,12 +496,12 @@ class YTMusicProvider:
             if gen == self._pool_gen and pool.qsize() < 3:
                 pool.put(ydl)
 
-    def _info(self, video_id: str, *, prefer_maximum: bool = False) -> dict:
+    def _info(self, video_id: str, *, prefer_maximum: bool = False, force: bool = False) -> dict:
         """Cache formats separately for the scan that checks every eligible profile for maximum quality."""
         key = (video_id, prefer_maximum)
         while True:
             with self._info_lock:
-                hit = self._infos.get(key)
+                hit = None if force else self._infos.get(key)
                 if hit and time.monotonic() < hit[0]:
                     return hit[1]
                 ev = self._inflight.get(key)
@@ -511,10 +559,10 @@ class YTMusicProvider:
 
         threading.Thread(target=work, name="warm", daemon=True).start()
 
-    def resolve(self, video_id: str, quality: str = "auto") -> StreamInfo:
+    def resolve(self, video_id: str, quality: str = "auto", *, force: bool = False) -> StreamInfo:
         t0 = time.perf_counter()
         tier = quality if quality in FORMATS else NET.pick()
-        info = self._info(video_id, prefer_maximum=tier == "high")
+        info = self._info(video_id, prefer_maximum=tier == "high", force=force)
         spec = FORMATS[tier]
         f = pick_format(info.get("formats"), spec)
         if f is None:
@@ -573,20 +621,30 @@ def _browse_rows(api, endpoint: str) -> list[dict]:
     return _catalog_page(api._send_request("browse", {"browseId": endpoint}))[0]
 
 
-def _mood_groups(rows: list[dict]) -> list[dict]:
+def _nav_topics(entries: list[dict]) -> list[dict]:
+    """Genre/mood chips (`musicNavigationButtonRenderer`) -> [{title, params}] for the moods category endpoint."""
     from ytmusicapi.navigation import nav
 
+    topics = []
+    seen = set()
+    for item in entries:
+        button = item.get("musicNavigationButtonRenderer") or {}
+        endpoint = nav(button, ["clickCommand", "browseEndpoint"], True) or {}
+        label = nav(button, ["buttonText", "runs", 0, "text"], True)
+        params = endpoint.get("params")
+        if (label and params and params not in seen
+                and endpoint.get("browseId") == "FEmusic_moods_and_genres_category"):
+            seen.add(params)
+            topics.append({"title": label, "params": params})
+    return topics
+
+
+def _mood_groups(rows: list[dict]) -> list[dict]:
     groups = []
     for row in rows:
         shelf = row.get("gridRenderer") or row.get("musicCarouselShelfRenderer") or {}
         title = _shelf_title(shelf)
-        topics = []
-        for item in shelf.get("items") or shelf.get("contents") or []:
-            button = item.get("musicNavigationButtonRenderer") or {}
-            endpoint = nav(button, ["clickCommand", "browseEndpoint"], True) or {}
-            label = nav(button, ["buttonText", "runs", 0, "text"], True)
-            if label and endpoint.get("params") and endpoint.get("browseId") == "FEmusic_moods_and_genres_category":
-                topics.append({"title": label, "params": endpoint["params"]})
+        topics = _nav_topics(shelf.get("items") or shelf.get("contents") or [])
         if topics:
             groups.append({"title": title, "topics": topics})
     return groups
@@ -613,6 +671,8 @@ def _home_sections(rows: list[dict]) -> list[dict]:
             sections.extend(_home_sections(shelf.get("contents") or []))
             continue
         entries = shelf.get("contents") or shelf.get("items") or []
+        # Home's "Рекомендуемые жанры" / "Recommended genres" shelf is a row of navigation buttons, not cards.
+        topics = _nav_topics(entries)
         items = []
         seen = set()
         for entry in entries:
@@ -651,9 +711,14 @@ def _home_sections(rows: list[dict]) -> list[dict]:
                 continue
             seen.add(key)
             items.append(card)
-        if items:
-            compact = all("musicResponsiveListItemRenderer" in entry for entry in entries if "continuationItemRenderer" not in entry)
-            sections.append({"title": _shelf_title(shelf), "items": items, "compact": compact})
+        if items or topics:
+            compact = bool(items) and all("musicResponsiveListItemRenderer" in entry for entry in entries
+                                          if "continuationItemRenderer" not in entry
+                                          and "musicNavigationButtonRenderer" not in entry)
+            section = {"title": _shelf_title(shelf), "items": items, "compact": compact}
+            if topics:
+                section["topics"] = topics
+            sections.append(section)
     return sections
 
 
@@ -699,7 +764,7 @@ def _card(item: dict, kind: str) -> dict:
         sub = author if isinstance(author, str) else (
             ", ".join(a.get("name", "") for a in author) if isinstance(author, list) else "")
         sub = sub or item.get("description") or ""
-    return {"kind": kind, "id": ident, "title": item.get("title") or "",
+    return {"kind": kind, "id": ident, "title": item.get("title") or item.get("artist") or "",
             "subtitle": sub, "art": big_thumb((thumbs[-1] if thumbs else {}).get("url"), 360)}
 
 

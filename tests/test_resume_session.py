@@ -38,6 +38,33 @@ def test_cold_start_continues_the_track_and_moment_paused_without_rewinding():
     assert kw["play"] is False and kw["_local"] is True
 
 
+def test_connect_item_drops_likes_row():
+    t = P.Player._track_from_connect({**_item(1), "artists": ["shi-sen", 'Отметок "Нравится": 5 тыс.'],
+                                      "artist_ids": ["UCs", ""]})
+    assert t.artists == ["shi-sen"] and t.artist_ids == ["UCs"]
+
+
+def test_metadata_refresh_repairs_legacy_localized_track():
+    track = Track("v1", "Shinka", ["Адо"], artist_ids=["UC5D"], duration=206.0, thumbnail="old")
+    calls = []
+
+    class Provider:
+        def track_info(self, vid):
+            return {"videoId": vid, "title": "シンカ - Shinka", "artists": ["Ado"], "artistIds": ["UC5D"],
+                    "album": None, "albumId": None, "duration": None, "thumb": None}
+
+    p = SimpleNamespace(provider=Provider(), queue=[track], _lock=threading.RLock(), current_track=lambda: track,
+                        _presence=lambda: calls.append("presence"),
+                        _publish_connect=lambda **kw: calls.append(("connect", kw.get("include_queue"))))
+    P.Player._refresh_metadata(p, track)
+    deadline = time.time() + 2
+    while not calls and time.time() < deadline:
+        time.sleep(0.01)
+    assert track.artists == ["Ado"] and track.artist_ids == ["UC5D"]
+    assert track.title == "シンカ - Shinka" and track.duration == 206.0 and track.thumbnail == "old"
+    assert calls == ["presence", ("connect", True)]
+
+
 def test_index_mismatch_falls_back_to_the_track_id():
     p, calls = _fake()
     P.Player._adopt_server_session(p, {"track_id": "vid00007", "index": 2, "position_ms": 1000},
@@ -150,7 +177,8 @@ def test_close_and_reopen_continues_from_the_broker_and_the_position_does_not_ru
     items = [_item(i) for i in range(10)]
     try:
         first = ConnectClient(s, device_name="Desktop", secret_path=tmp_path / "pc.bin")
-        assert first.login_google_token(make_id_token())["ok"]
+        ch = first.request_auth_challenge("sign_in")
+        assert first.login_google_token(make_id_token(nonce=ch), ch)["ok"]
         assert _wait_until(lambda: first.connected)
         first.publish_state({"track_id": "vid00004", "index": 4, "position_ms": 73_000, "is_playing": True},
                             queue={"context": "playlist:PLx", "items": items})

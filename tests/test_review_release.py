@@ -136,16 +136,29 @@ def test_red_tests_stop_every_target_before_upload(tmp_path, monkeypatch, capsys
 
 
 def test_the_suite_runs_in_the_repo_root_and_green_tests_let_the_installer_out(tmp_path, monkeypatch):
+    import struct
+
+    key = wire_key(tmp_path, monkeypatch)
     run = Run(tests=0, tail="140 passed in 41.00s")
     monkeypatch.setattr(release.subprocess, "run", run)
     seen = {}
-    monkeypatch.setattr(release, "upload",
-                        lambda platform, files, alias=None: seen.update(platform=platform, files=files, alias=alias))
+
+    def cap_upload(platform, files, alias=None):
+        seen.update(platform=platform, names=set(files), snaps={k: v for k, v in files.items()}, alias=alias)
+
+    monkeypatch.setattr(release, "upload", cap_upload)
     exe = tmp_path / "xMusic-Setup-0.3.11.exe"
-    exe.write_bytes(b"MZ")
+    payload = b"PK\x05\x06" + b"\x00" * 18
+    man = json.dumps({"version": "0.3.11", "sha256": "0" * 64, "unpacked_mb": 10}).encode("utf-8")
+    exe.write_bytes(b"MZstub" + payload + man + struct.pack("<qq", len(man), len(payload)) + b"XMSETUP1")
 
     assert release.main(["installer", "--exe", str(exe)]) == 0
-    assert seen["platform"] == "windows" and seen["files"] == {exe.name: exe}
+    assert seen["platform"] == "windows"
+    assert {"xMusic-Setup-0.3.11.exe", "setup.json", "setup.json.sig"} <= seen["names"]
+    assert ".release-" in str(seen["snaps"][exe.name].parent)
+    meta = seen["snaps"]["setup.json"]
+    sig_hex = seen["snaps"]["setup.json.sig"].decode("ascii")
+    key.public_key().verify(bytes.fromhex(sig_hex), b"xmusic-setup-v1\n" + meta)
     suite, kwargs = [(cmd, kw) for cmd, kw in run.calls if "pytest" in cmd][0]
     assert kwargs["cwd"] == str(release.SRC)
 
@@ -188,7 +201,7 @@ def test_a_fresh_apk_goes_out(tmp_path, monkeypatch):
 
     assert release.main(["android", "--apk", str(apk), "--notes", "тест"]) == 0
     assert seen["platform"] == "android"
-    assert seen["files"]["xMusic-0.1.2.apk"] == apk
+    assert seen["files"]["xMusic-0.1.2.apk"].name == apk.name and ".release-" in str(seen["files"]["xMusic-0.1.2.apk"].parent)
     assert "latest.json" in seen["files"] and "latest.json.sig" in seen["files"]
 
 
@@ -272,16 +285,21 @@ def test_the_staged_app_carries_the_lock_next_to_requirements():
 
 def test_the_installer_unpacks_before_it_removes_the_running_version():
     """The C# host needs Windows, WebView2 and real clicks, so the order of the steps is checked in the source:
-    versions/ and runtime/ are only renamed (never deleted) after the whole payload sits in <root>.xmusic-new."""
+    versions/ and runtime/ are only moved to a per-operation backup after the whole payload sits in
+    <root>.xmusic-new-<id>, and current.json is published last."""
     src = BRIDGE.read_text(encoding="utf-8")
     run_install = src[src.index("private void RunInstall"):src.index("/// <summary>Unpack the payload")]
-    assert ".xmusic-new" in run_install and "Unpack(fresh, job)" in run_install
-    assert run_install.index("Unpack(fresh, job)") < run_install.index("SwapIn(fresh, root)")
+    assert ".xmusic-new-" in run_install and "Unpack(fresh, job)" in run_install
+    assert run_install.index("Unpack(fresh, job)") < run_install.index("SwapIn(fresh, root, opId)")
     assert not re.search(r'Directory\.Delete\(Path\.Combine\(root, name\), true\)', run_install)
-    assert "Unpack(fresh, job);" in run_install.split("catch")[0]  # a failed unpack only drops .xmusic-new
+    assert "Unpack(fresh, job);" in run_install.split("catch")[0]  # a failed unpack only drops .xmusic-new-<id>
 
     swap = src[src.index("private static void SwapIn"):src.index("private static void CopyRest")]
-    assert 'Directory.Move(to, to + ".old")' in swap
-    assert 'Directory.Move(from, to)' in swap
-    assert 'TryDelete(Path.Combine(root, name + ".old"))' in swap  # the .old folders go last, best effort
+    assert ".xmusic-bak-" in swap
+    assert "movedDirs" in swap and "copiedFiles" in swap
+    assert "Directory.Move(to, Path.Combine(backup, name))" in swap
+    assert "Directory.Move(from, to)" in swap
+    assert "TryDelete(backup)" in swap
+    copy_rest = src[src.index("private static void CopyRest"):src.index("/// <summary>Best effort")]
+    assert '"current.json"' in copy_rest
     assert "bad path in package" in src  # the path-containment check stays

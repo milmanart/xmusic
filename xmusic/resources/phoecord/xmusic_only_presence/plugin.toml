@@ -1,0 +1,30 @@
+id = "xmusic_only_presence"
+name = "xMusic Only Presence"
+version = "0.1.0"
+description = "Shows only xMusic Listening activity (and Custom Status) in Discord, hiding games, Spotify and other activities."
+authors = ["xMusic"]
+layers = ["network"]
+api = 1
+
+# Only outgoing Gateway IDENTIFY (op 2) and PRESENCE_UPDATE (op 3) frames.
+events = ["send:2", "send:3"]
+# Reading settings and logging need no rights. The plugin edits existing frames in place.
+rights = []
+
+[[setting]]
+key = "allowed_app_ids"
+kind = "list"
+default = ["1576693200893120772"]
+label = "setting-allowed-app-ids"
+
+[[setting]]
+key = "keep_custom_status"
+kind = "bool"
+default = true
+label = "setting-keep-custom-status"
+
+[[setting]]
+key = "debug_log"
+kind = "bool"
+default = false
+label = "setting-debug-log"

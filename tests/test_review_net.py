@@ -77,10 +77,10 @@ class _FakeConn:
     def __init__(self) -> None:
         self.published: list[tuple[dict, dict | None]] = []
 
-    def publish_state_async(self, patch, queue=None):
+    def publish_state_async(self, patch, queue=None, **_kwargs):
         self.published.append((patch, queue))
 
-    def publish_state(self, patch, queue=None):
+    def publish_state(self, patch, queue=None, **_kwargs):
         self.published.append((patch, queue))
 
 

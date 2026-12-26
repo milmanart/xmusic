@@ -1,6 +1,6 @@
 <!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>xMusic — конфиденциальность</title><link rel="stylesheet" href="/style.css"></head><body><main>
-<h1>Конфиденциальность xMusic</h1><p class="lang">Privacy policy · обновлено / updated 30.11.2026</p>
+<h1>Конфиденциальность xMusic</h1><p class="lang">Privacy policy · обновлено / updated 12.12.2026</p>
 
 <h2>Что хранится на сервере синхронизации</h2>
 <p>Только если вы вошли в xMusic Connect через Google:</p>
@@ -8,23 +8,23 @@
 <li>из аккаунта Google: идентификатор аккаунта, имя, адрес почты и ссылка на фото профиля;</li>
 <li>список ваших устройств (имя, платформа, модель, версия приложения, время последнего подключения) и хеши их токенов;</li>
 <li>текущее состояние воспроизведения: трек, позиция, громкость, режимы, очередь;</li>
-<li>история последних 200 треков: какой трек, на каком устройстве, когда и на какой секунде остановлен.</li>
+<li>история последних 200 треков: какой трек, на каком устройстве, когда и на какой секунде остановлен;</li>
+<li>автоматические журналы действий и диагностики моделей рекомендаций (если в приложении включена история), которые Android-клиент загружает для разбора; кнопка «Стереть историю» удаляет и локальные, и загруженные журналы.</li>
 </ul>
-<p>Сервер находится в Европе (Франкфурт). Данные используются только для синхронизации ваших устройств и никому не передаются
+<p>Сервер находится в Европе (Франкфурт). Данные используются для синхронизации ваших устройств и диагностики приложения и никому не передаются
 и не продаются.</p>
 
 <h2>Что не попадает на сервер никогда</h2>
 <ul>
 <li>звук, минус и любые аудиоданные — они только в оперативной памяти ваших устройств;</li>
-<li>вход в YouTube (куки) — хранится зашифрованным только на вашем устройстве;</li>
-<li>пароли — приложение их не видит; вход идёт на странице Google.</li>
+<li>вход в YouTube (куки) — хранится зашифрованным только на вашем устройстве; при добровольном переносе по QR между вашими устройствами брокер пересылает лишь одноразово зашифрованный блоб (AES-GCM, ключ остаётся только в QR и на двух ваших устройствах) и подтверждение доставки, не имея доступа к самим кукам;</li>
+<li>пароли — приложение их не видит; вход идёт на странице Google (ID-токен с одноразовым серверным <code>challenge</code>).</li>
 </ul>
 <p>Минус для телефона считает ваш собственный ПК напрямую по защищённому соединению WebRTC (DTLS); сервер только помогает
 устройствам найти друг друга.</p>
 
 <h2>Удаление</h2>
-<p>Удалить аккаунт xMusic Connect и все его данные можно в приложении (Настройки → xMusic Connect). Отвязать отдельное
-устройство — там же. Резервные копии сервера хранятся не дольше 7 дней.</p>
+<p>Удалить аккаунт xMusic Connect и все его данные можно в приложении (Настройки → xMusic Connect, подтверждение свежим Google-входом). Аккаунт удаляется с диска немедленно с записью tombstone-журнала против повторного восстановления при сбоях; отвязать любое (включая офлайн) устройство можно там же. Резервные копии сервера хранятся не дольше 7 дней.</p>
 
 <h2>Контакт</h2>
 <p>milmanart@gmail.com</p>
@@ -33,12 +33,13 @@
 <h2>English</h2>
 <p><b>Stored on the sync server</b>, only if you sign in to xMusic Connect with Google: your Google account id, name, email
 and profile photo link; your devices (name, platform, model, app version, last seen) and hashes of their tokens; the current
-playback state and queue; the last 200 tracks played (which track, on which device, when, and where it stopped). The server
-is in Europe (Frankfurt). The data is used only to sync your devices; it is never shared or sold.</p>
-<p><b>Never sent to the server:</b> audio or the instrumental (they stay in your devices' memory), your YouTube sign-in
-(kept encrypted on your device), passwords (you sign in on Google's own page). The phone's instrumental is computed by your
-own PC over an encrypted WebRTC connection; the server only introduces the devices.</p>
-<p><b>Deletion:</b> delete the account and all its data in the app (Settings → xMusic Connect). Server backups are kept at
-most 7 days. <b>Contact:</b> milmanart@gmail.com</p>
+playback state and queue; the last 200 tracks played (which track, on which device, when, and where it stopped);
+automatic action and recommendation-model diagnostics logs (when history is enabled in the app), uploaded by the Android client for
+inspection (the “Erase history” button deletes both local and uploaded logs). The server
+is in Europe (Frankfurt). The data is used to sync your devices and diagnose the app; it is never shared or sold.</p>
+<p><b>Never sent to the server in plaintext:</b> audio or the instrumental (they stay in your devices' memory), your YouTube sign-in
+cookies (kept encrypted on your device; optional QR transfer between your own devices is end-to-end encrypted with an ephemeral QR key and challenge-bound AAD, so the broker relays ciphertext + ack only), or passwords (you sign in on Google's own page using a one-time challenge-bound ID token). The phone's instrumental is computed by your
+own PC over an encrypted WebRTC connection on your local network; the server only introduces the devices.</p>
+<p><b>Deletion:</b> delete the account and all its data in the app (Settings → xMusic Connect, confirmed via a fresh challenge-bound Google token). Deletion removes account files immediately with durable tombstones; any online or offline device can also be revoked there. Server backups are kept at most 7 days. <b>Contact:</b> milmanart@gmail.com</p>
 </div>
 </main></body></html>

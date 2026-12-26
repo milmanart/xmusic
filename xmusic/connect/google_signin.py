@@ -53,6 +53,18 @@ def client_id() -> str | None:
     return cid if isinstance(cid, str) and cid.endswith(".apps.googleusercontent.com") else None
 
 
+def preferred_flow() -> tuple[str, str | None]:
+    """Use Authorization Code + PKCE when a desktop client id is configured, otherwise public Web implicit flow."""
+    try:
+        data = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    dcid = data.get("desktop_client_id") if isinstance(data, dict) else None
+    if isinstance(dcid, str) and dcid.endswith(".apps.googleusercontent.com"):
+        return "code", dcid
+    return "implicit", client_id()
+
+
 def _ports() -> list[int]:
     try:
         ports = json.loads(CONFIG.read_text(encoding="utf-8")).get("ports")
@@ -78,9 +90,8 @@ def _code_challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def _exchange_code(code: str, verifier: str, redirect_uri: str, timeout: float = 15.0) -> dict:
+def _exchange_code(code: str, verifier: str, redirect_uri: str, cid: str, timeout: float = 15.0) -> dict:
     """Exchange an authorization code for tokens (RFC 8252, public client with PKCE, no secret)."""
-    cid = client_id()
     body = urllib.parse.urlencode({
         "grant_type": "authorization_code",
         "code": code,
@@ -111,20 +122,23 @@ font:500 18px/1.4 'Segoe UI',system-ui,sans-serif"><div>{}</div></body></html>""
 
 def sign_in(lang: str = "ru", timeout: float = 300.0, cancel: threading.Event | None = None,
             open_browser=webbrowser.open, prompt: str = "select_account",
-            login_hint: str | None = None, flow: str = "implicit") -> str:
+            login_hint: str | None = None, flow: str | None = None, nonce: str | None = None) -> str:
     """Run the browser sign-in; returns the Google ID token. Raises ``SignInError``.
 
-    ``flow="implicit"`` (default) uses ``response_type=id_token`` on ``127.0.0.1`` for public Web OAuth clients
-    without a client secret. ``flow="code"`` uses Authorization Code + PKCE (RFC 8252) when supported by the OAuth
-    client. ``prompt="none"`` tries a silent token for the account already signed into the browser (or the login
-    window); ``login_hint`` pins the Google account when it is known.
+    When ``flow`` is None, ``preferred_flow()`` selects ``"code"`` (+ PKCE) if ``desktop_client_id`` is configured,
+    or ``"implicit"`` with ``web_client_id`` otherwise. When ``nonce`` is given (broker auth challenge), it is pinned
+    into the OIDC request and verified on the returned ID token.
     """
+    pref_flow, pref_cid = preferred_flow()
+    if flow is None:
+        flow = pref_flow
     if flow not in ("code", "implicit"):
         raise SignInError("bad flow")
-    cid = client_id()
+    cid = pref_cid if flow == pref_flow else client_id()
     if not cid:
         raise SignInError("not_configured")
-    state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+    state = secrets.token_urlsafe(24)
+    nonce = str(nonce).strip() if nonce else secrets.token_urlsafe(24)
     verifier = _code_verifier() if flow == "code" else ""
     challenge = _code_challenge(verifier) if flow == "code" else ""
     result: dict = {}
@@ -227,7 +241,7 @@ def sign_in(lang: str = "ru", timeout: float = 300.0, cancel: threading.Event | 
     if flow == "code":
         if result.get("error") or not result.get("code"):
             raise SignInError(str(result.get("error") or "no_code"))
-        data = _exchange_code(str(result["code"]), verifier, redirect_uri)
+        data = _exchange_code(str(result["code"]), verifier, redirect_uri, cid)
         token = str(data["id_token"])
         claims = _claims(token)
         if claims.get("nonce") != nonce or claims.get("aud") != cid:

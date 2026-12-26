@@ -21,7 +21,7 @@ from xmusic.audio import track_audio
 from xmusic.audio.bytestore import ByteStore, ByteStoreFile, StallError
 from xmusic.audio.decoder import StreamDecoder, StreamInfo
 from xmusic.audio.engine import DualTrackAudioEngine
-from xmusic.audio.track_audio import MAX_TRACK_FRAMES, MAX_TRACK_SECONDS, SR, RenderPlan, TrackAudio
+from xmusic.audio.track_audio import MAX_ORIG_PCM_BYTES, PCM_PAGE_FRAMES, SR, RenderPlan, TrackAudio
 from xmusic.separation import worker
 from xmusic.settings import Settings
 from xmusic.track import Track
@@ -51,42 +51,41 @@ def _synth_encoded(fmt: str, codec: str, sr_in: int, seconds: float = 4.0) -> by
     return buf.getvalue()
 
 
-# -- 4: the original buffer is capped --------------------------------------------------------------------------------
-def test_a_ten_hour_track_is_capped_at_ninety_minutes():
-    """The whole track used to be mapped up front: a 10 h upload asked for ~6 GB in one array."""
-    assert MAX_TRACK_SECONDS == 90 * 60
+# -- 4: sparse paged PCM replaces the 90-min dense buffer -------------------------------------------------------------
+def test_a_ten_hour_track_allocates_sparse_pages_on_demand():
+    """Tracks of arbitrary length start at 0 PCM bytes and allocate only the pages actually decoded."""
     ta = TrackAudio(Track("long", "long", duration=10 * 3600), RenderPlan(1024 * 255, 5120, 2))
-    assert len(ta.orig) <= MAX_TRACK_FRAMES
-    assert ta.orig.nbytes <= 2 * MAX_TRACK_FRAMES * 2  # int16 stereo
-    assert ta.orig.shape == (MAX_TRACK_FRAMES, 2)
+    assert len(ta.orig) == 0
+    assert ta.orig_bytes() == 0
+    ta.write_pcm(95 * 60 * SR, np.ones((SR, 2), dtype=np.int16) * 1234)
+    assert ta.decoded == 95 * 60 * SR + SR
+    assert ta.orig_bytes() == PCM_PAGE_FRAMES * 4
+    assert int(ta.read_orig(95 * 60 * SR, 1)[0, 0]) == 1234
 
 
-def test_appending_past_the_cap_does_not_grow_and_ends_the_track(monkeypatch):
-    monkeypatch.setattr(track_audio, "MAX_TRACK_FRAMES", 10 * SR)  # 10 s instead of 90 min: same code path
+def test_paged_pcm_evicts_old_pages_when_budget_exceeded(monkeypatch):
+    monkeypatch.setattr(track_audio, "MAX_ORIG_PCM_BYTES", PCM_PAGE_FRAMES * 4 * 2)  # max 2 pages in RAM
     ta = TrackAudio(Track("cap", "cap", duration=3 * 3600), RenderPlan(1024 * 255, 5120, 2))
-    assert len(ta.orig) == 10 * SR  # the initial buffer is clamped too
-
-    ta.append(np.ones((6 * SR, 2), dtype=np.int16))
-    ta._grow(40 * SR)  # a direct grow is clamped as well
-    assert len(ta.orig) == 10 * SR
-
-    ta.append(np.ones((10 * SR, 2), dtype=np.int16))
-    assert ta.decoded == 10 * SR
-    assert len(ta.orig) == 10 * SR
-    assert ta.complete and ta.state == "ready" and ta.error is None  # the first 10 s play, the rest is dropped
-    assert ta.duration == pytest.approx(10.0)
-
-    ta.append(np.ones((5 * SR, 2), dtype=np.int16))  # the decoder keeps feeding: still no growth
-    assert ta.decoded == 10 * SR and len(ta.orig) == 10 * SR
+    one_page = np.ones((PCM_PAGE_FRAMES, 2), dtype=np.int16)
+    ta.append(one_page * 1)
+    ta.append(one_page * 2)
+    ta.note_playhead(2 * PCM_PAGE_FRAMES + 40 * SR)
+    ta.append(one_page * 3)  # triggers eviction of page 0 behind playhead
+    assert ta.orig_bytes() <= PCM_PAGE_FRAMES * 4 * 2
+    assert ta.decoded == 3 * PCM_PAGE_FRAMES
+    assert not ta.has_pcm(0, PCM_PAGE_FRAMES)
+    assert ta.has_pcm(2 * PCM_PAGE_FRAMES, 3 * PCM_PAGE_FRAMES)
 
 
-def test_seek_writes_past_the_cap_are_dropped(monkeypatch):
-    monkeypatch.setattr(track_audio, "MAX_TRACK_FRAMES", 10 * SR)
-    ta = TrackAudio(Track("cap", "cap", duration=3 * 3600), RenderPlan(1024 * 255, 5120, 2))
-    ta.write_pcm(9 * SR, np.ones((5 * SR, 2), dtype=np.int16))
-    assert ta.decoded == 10 * SR and len(ta.orig) == 10 * SR
-    ta.write_pcm(20 * SR, np.ones((SR, 2), dtype=np.int16))
-    assert ta.decoded == 10 * SR and len(ta.orig) == 10 * SR
+def test_evict_before_drops_played_pages_and_ranges():
+    ta = TrackAudio(Track("ev", "ev", duration=600.0), RenderPlan(1024 * 255, 5120, 2))
+    ta.append(np.ones((PCM_PAGE_FRAMES * 4, 2), dtype=np.int16))
+    assert ta.orig_bytes() == PCM_PAGE_FRAMES * 4 * 4
+    dropped = ta.evict_before(2 * PCM_PAGE_FRAMES + 30 * SR, keep_behind_frames=30 * SR)
+    assert dropped == 2
+    assert ta.orig_bytes() == PCM_PAGE_FRAMES * 4 * 2
+    assert not ta.has_pcm(0, PCM_PAGE_FRAMES)
+    assert ta.has_pcm(2 * PCM_PAGE_FRAMES, 4 * PCM_PAGE_FRAMES)
 
 
 # -- 5: a deadline is not end of file ----------------------------------------------------------------------------------

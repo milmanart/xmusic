@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import random
 import threading
 import time
 from collections import deque
@@ -13,7 +15,7 @@ from .audio.track_audio import SR, TrackAudio
 from .cache import RamTrackCache
 from .render import RenderScheduler
 from .settings import Settings
-from .track import Track
+from .track import Track, clean_artists, dedupe_tracks
 from .i18n import _
 
 log = logging.getLogger(__name__)
@@ -46,6 +48,7 @@ class Player:
         self.queue_ver = 0
         self.context: str | None = None
         self._radio_for: str | None = None
+        self._radio_gen = 0
         self._prefetch_for: str | None = None
         self._toasts: deque = deque(maxlen=20)
         self.inst_on = bool(settings.instrumental)
@@ -53,13 +56,27 @@ class Player:
         engine.volume = settings.volume
         renderer.set_enabled(self.inst_on)
         self.connect = None
+        # The Windows media flyout (xmusic.smtc), set by the app once the window exists.
+        self.smtc = None
         self._last_checkpoint = 0.0
+        self._next_insert_at: int | None = None
+        self._next_insert_track: str | None = None
         self._last_connect_buffering = False
         self._last_connect_metadata: dict | None = None
         self._remote_display: tuple[Track, float, float] | None = None
         self._queue_offset = 0  # absolute index of the first item of the queue window last published to Connect
         self._failed_in_row = 0  # tracks that ended with an error one after another (see _on_ended)
         self._server_session_checked = False  # the first welcome of this run may continue the account session
+        self.repeat = "off"  # off | all | one
+        self.shuffle = False
+        self._pending_offline_action_ts = 0
+        self._volume_lock = threading.Lock()
+        self._pending_remote_vol: tuple[float, int, str | None, float] | None = None
+        self._pending_remote_send: float | None = None
+        self._remote_vol_timer: threading.Timer | None = None
+        self._last_remote_vol_sent = 0.0
+        self._local_vol_timer: threading.Timer | None = None
+        self._focus_off_timer: threading.Timer | None = None
         threading.Thread(target=self._events, name="player-events", daemon=True).start()
         threading.Thread(target=self._checkpoint_loop, name="connect-checkpoint", daemon=True).start()
 
@@ -68,6 +85,29 @@ class Player:
             time.sleep(0.25)
             try:
                 conn = self.connect
+                if getattr(getattr(self, "cache", None), "downloads", None):
+                    self.cache.downloads.sample(self.engine.current(), self.engine.position() / SR,
+                                                self.engine.playing and not self.engine.buffering and not self._is_remote(),
+                                                (self._radio_gen, self.index))
+                tracker = getattr(self, "choice_tracker", None)
+                if tracker is not None:
+                    cur_ta = self.engine.current()
+                    cur_tr = self.current_track()
+                    if cur_ta is not None and cur_tr is not None and cur_ta.track.video_id == cur_tr.video_id:
+                        audible = (bool(self.engine.playing) and not bool(getattr(self.engine, "buffering", False))
+                                   and float(getattr(self.engine, "volume", 1.0)) > 0.001 and not self._is_remote())
+                        try:
+                            tracker.on_playback_tick(
+                                cur_tr.video_id,
+                                self.engine.position() / SR,
+                                cur_ta.duration or cur_tr.duration or 0,
+                                bool(self.engine.playing),
+                                focus_mode=bool(self.inst_on),
+                                audible=audible,
+                                wall_mono_s=time.monotonic(),
+                            )
+                        except Exception:  # noqa: BLE001
+                            log.debug("choice tracker tick failed", exc_info=True)
                 if conn is None or not conn.connected or self._is_remote():
                     continue
                 buffering = self.engine.playing and self.engine.buffering
@@ -81,6 +121,32 @@ class Player:
 
     def attach_connect(self, connect) -> None:
         self.connect = connect
+
+    def attach_choice_tracker(self, tracker) -> None:
+        self.choice_tracker = tracker
+
+    def _note_choice(self, track: Track | None, *, source: str = "unknown", origin: str = "pc_local",
+                     mood_category_id: str | None = None, prompted: bool = False) -> None:
+        tracker = getattr(self, "choice_tracker", None)
+        if tracker is None:
+            return
+        try:
+            if track is None:
+                clear = getattr(tracker, "clear_episode", None)
+                if clear is not None:
+                    clear()
+                return
+            tracker.on_play(
+                track.video_id,
+                duration_ms=int(round((track.duration or 0.0) * 1000.0)),
+                source=source,
+                origin=origin,
+                mood_category_id=mood_category_id,
+                prompted=prompted,
+                focus_mode=bool(self.inst_on),
+            )
+        except Exception:  # noqa: BLE001 - personalization must never break playback
+            log.debug("choice tracker on_play failed", exc_info=True)
 
     def _is_remote(self) -> bool:
         return bool(self.connect is not None and self.connect.is_remote_active)
@@ -101,11 +167,12 @@ class Player:
     @staticmethod
     def _track_from_connect(it: dict) -> Track:
         dur_ms = it.get("duration_ms")
+        artists, artist_ids = clean_artists(it.get("artists"), it.get("artist_ids"))
         return Track(
             video_id=str(it["video_id"]),
             title=str(it.get("title") or ""),
-            artists=[str(a) for a in (it.get("artists") or [])],
-            artist_ids=[str(a or "") for a in (it.get("artist_ids") or [])],
+            artists=artists,
+            artist_ids=artist_ids,
             album=it.get("album"),
             duration=float(dur_ms) / 1000.0 if dur_ms else None,
             thumbnail=it.get("thumb"),
@@ -162,9 +229,14 @@ class Player:
             metadata["focus"] = {"label": str(focus_device)[:64], "ready": self.engine.inst_active()}
         return metadata or None
 
-    def _publish_connect(self, include_queue: bool = False, sync: bool = False) -> None:
+    def _publish_connect(self, include_queue: bool = False, sync: bool = False,
+                         *, action_ts: int | None = None, force_last_action: bool = False) -> None:
         conn = self.connect
-        if conn is None or not conn.connected or self._is_remote():
+        if conn is None:
+            return
+        if not conn.connected:
+            return
+        if self._is_remote() and not force_last_action:
             return
         with self._lock:
             cur = self.current_track()
@@ -189,6 +261,8 @@ class Player:
             "volume": round(float(self.engine.volume), 4),
             "vocal_off": bool(self.inst_on),
             "quality": q_opt,
+            "repeat": getattr(self, "repeat", "off"),
+            "shuffle": bool(getattr(self, "shuffle", False)),
         }
         if conn.buffering_clock:
             self._last_connect_buffering = patch["is_playing"] and self.engine.buffering
@@ -198,9 +272,9 @@ class Player:
             patch["playback_meta"] = self._last_connect_metadata
         self._last_checkpoint = time.monotonic()
         if sync:
-            conn.publish_state(patch, q_payload)
+            conn.publish_state(patch, q_payload, action_ts=action_ts, force_last_action=force_last_action)
         else:
-            conn.publish_state_async(patch, q_payload)
+            conn.publish_state_async(patch, q_payload, action_ts=action_ts, force_last_action=force_last_action)
 
     # -- helpers --------------------------------------------------------------------------------------------------
     def toast(self, text: str, kind: str = "info") -> None:
@@ -228,7 +302,8 @@ class Player:
 
     # -- playback -------------------------------------------------------------------------------------------------
     def play_list(self, tracks: list[Track], start: int = 0, context: str | None = None,
-                  at_seconds: float = 0.0, play: bool = True, _local: bool = False) -> None:
+                  at_seconds: float = 0.0, play: bool = True, _local: bool = False,
+                  selection_meta: dict | None = None, _origin: str = "pc_local") -> None:
         if not tracks:
             return
         if not _local and self._is_remote():
@@ -247,14 +322,28 @@ class Player:
             self.index = max(0, min(start, len(tracks) - 1))
             self.context = context
             self._radio_for = None
+            self._radio_gen += 1
             self.queue_ver += 1
+            picked = self.queue[self.index]
+        meta = selection_meta if isinstance(selection_meta, dict) else {}
+        self._note_choice(
+            picked,
+            source=str(meta.get("source") or (context or "unknown")),
+            origin=_origin,
+            mood_category_id=meta.get("moodCategoryId"),
+            prompted=bool(meta.get("prompted", False)),
+        )
+        if (r := getattr(self, "renderer", None)) is not None:
+            r.set_local_active(True)
         self._go(self.index, at_seconds, play, include_queue=True)
 
-    def play_track(self, track: Track) -> None:
+    def play_track(self, track: Track, selection_meta: dict | None = None) -> None:
         """A single song: play it, then continue with its radio (like YouTube Music)."""
-        self.play_list([track], 0, context="radio")
+        self.play_list([track], 0, context="radio", selection_meta=selection_meta)
 
     def _go(self, i: int, at_seconds: float = 0.0, play: bool = True, include_queue: bool = False) -> None:
+        if (r := getattr(self, "renderer", None)) is not None:
+            r.set_local_active(True)
         with self._lock:
             if not 0 <= i < len(self.queue):
                 return
@@ -270,6 +359,56 @@ class Player:
             self.engine.load(ta, start_frame, play=play)
             self._prefetch_for = None
         self._after_change(include_queue=include_queue)
+        if self.context != "downloads":
+            self._refresh_metadata(track)
+
+    def _refresh_metadata(self, track: Track) -> None:
+        """Re-fetch one track's metadata in the background after it starts: saved/Connect queues from older builds
+        may still carry localized artist names or a YouTube count row in artists."""
+        info = getattr(self.provider, "track_info", None)
+        if info is None:
+            return
+
+        def work() -> None:
+            try:
+                fresh = info(track.video_id)
+            except Exception as e:  # noqa: BLE001 - metadata refresh must never break playback
+                log.debug("track info refresh failed for %s: %s", track.video_id, e)
+                return
+            if not isinstance(fresh, dict) or not fresh.get("videoId"):
+                return
+            artists, artist_ids = clean_artists(fresh.get("artists"), fresh.get("artistIds"))
+            updates = {
+                "title": fresh.get("title"),
+                "album": fresh.get("album"),
+                "album_id": fresh.get("albumId"),
+                "thumbnail": fresh.get("thumb"),
+                "duration": fresh.get("duration"),
+            }
+            changed = False
+            with self._lock:
+                if not any(t is track for t in self.queue):
+                    return
+                for attr, new in updates.items():
+                    if new in (None, "") or getattr(track, attr) == new:
+                        continue
+                    setattr(track, attr, new)
+                    changed = True
+                has_fresh_ids = any(artist_ids)
+                if artists and track.artists != artists:
+                    track.artists = artists
+                    track.artist_ids = artist_ids if artist_ids else [""] * len(artists)
+                    changed = True
+                elif artists and has_fresh_ids and track.artist_ids != artist_ids:
+                    track.artist_ids = artist_ids
+                    changed = True
+                current = self.current_track() is track
+            if changed and current:
+                log.info("refreshed metadata for %s: %s — %s", track.video_id, track.title, track.artist_line)
+                self._presence()
+                self._publish_connect(include_queue=True)
+
+        threading.Thread(target=work, name="metadata", daemon=True).start()
 
     def _after_change(self, include_queue: bool = False) -> None:
         self._schedule_prefetch()
@@ -301,11 +440,14 @@ class Player:
 
     def _maybe_extend_radio(self) -> None:
         with self._lock:
+            if getattr(self, "context", None) == "downloads":
+                return
             cur = self.current_track()
             if cur is None or len(self.queue) - self.index > 3 or self._radio_for == cur.video_id:
                 return
             self._radio_for = cur.video_id
             seed = cur.video_id
+            gen = self._radio_gen
 
         def work() -> None:
             try:
@@ -314,8 +456,9 @@ class Player:
                 log.warning("radio: %s", e)
                 return
             with self._lock:
-                have = {t.video_id for t in self.queue}
-                added = [t for t in more if t.video_id not in have]
+                if gen != self._radio_gen:
+                    return
+                added = dedupe_tracks(more, existing=self.queue)
                 if not added:
                     return
                 self.queue.extend(added)
@@ -352,6 +495,7 @@ class Player:
             self.queue_ver += 1
             self._prefetch_for = None
             self._sync_roles()
+        self._note_choice(ta.track, source="autoplay", origin="pc_local")
         self._after_change()
 
     def _on_ended(self, ta: TrackAudio | None) -> None:
@@ -371,18 +515,53 @@ class Player:
             self._publish_connect()
             return
         with self._lock:
-            has_next = self.index + 1 < len(self.queue)
-        if has_next:
-            self._go(self.index + 1)
+            n = len(self.queue)
+            cur_idx = self.index
+            rep = getattr(self, "repeat", "off")
+            shuf = getattr(self, "shuffle", False)
+        if n <= 0:
+            self._presence()
+            return
+        note = getattr(self, "_note_choice", None)
+        if rep == "one":
+            if note is not None:
+                note(self.current_track(), source="autoplay", origin="pc_local")
+            self._go(max(0, cur_idx))
+            return
+        if shuf and n > 1:
+            choices = [j for j in range(n) if j != cur_idx]
+            nxt = random.choice(choices)
+            if note is not None:
+                note(self.queue[nxt] if 0 <= nxt < len(self.queue) else None, source="autoplay", origin="pc_local")
+            self._go(nxt)
+            return
+        if cur_idx + 1 < n:
+            if note is not None:
+                note(self.queue[cur_idx + 1] if 0 <= cur_idx + 1 < len(self.queue) else None, source="autoplay", origin="pc_local")
+            self._go(cur_idx + 1)
+        elif rep == "all":
+            if note is not None:
+                note(self.queue[0] if self.queue else None, source="autoplay", origin="pc_local")
+            self._go(0)
         else:
             self._presence()
+
+    def _note_offline_action(self) -> None:
+        conn = self.connect
+        if conn is not None and conn.linked and not conn.connected:
+            self._pending_offline_action_ts = int(time.time() * 1000)
 
     # -- commands -------------------------------------------------------------------------------------------------
     def toggle_play(self, _local: bool = False) -> None:
         if not _local and self._is_remote():
             st, _q = self.connect.snapshot_remote()
-            self.connect.send_cmd_async("pause" if st.get("is_playing") else "play")
+            if st.get("is_playing"):
+                self.connect.send_cmd_async("pause")
+            else:
+                # Nothing plays on any device: the button pressed here plays here, not on the one that last played.
+                self._transfer_here()
             return
+        self._note_offline_action()
         if self.engine.cur is None:
             if self.queue:
                 self._go(max(0, self.index), include_queue=True)
@@ -394,28 +573,72 @@ class Player:
         self._presence()
         self._publish_connect()
 
+    def _transfer_here(self) -> None:
+        """Take the account's place on this device and start it; the broker asks the other device to yield first."""
+        connect = self.connect
+        device_id = connect.device_id if connect is not None else None
+        if not device_id:
+            return
+
+        def run() -> None:
+            try:
+                connect.transfer(device_id, play=True)
+            except Exception as e:  # noqa: BLE001 - a refused transfer must not break the button
+                log.warning("connect: taking playback here failed: %s", e)
+                self.toast(_("Не удалось перевести воспроизведение"), "error")
+
+        threading.Thread(target=run, name="connect-transfer", daemon=True).start()
+
     def next(self, _local: bool = False) -> None:
         if not _local and self._is_remote():
             self.connect.send_cmd_async("next")
             return
+        self._note_offline_action()
         with self._lock:
-            i = self.index + 1
-        if i < len(self.queue):
-            self._go(i)
+            n = len(self.queue)
+            cur_idx = self.index
+            rep = getattr(self, "repeat", "off")
+            shuf = getattr(self, "shuffle", False)
+        if n <= 0:
+            return
+        if shuf and n > 1:
+            target = random.choice([j for j in range(n) if j != cur_idx])
+        elif cur_idx + 1 < n:
+            target = cur_idx + 1
+        elif rep == "all":
+            target = 0
+        else:
+            return
+        with self._lock:
+            target_track = self.queue[target] if 0 <= target < len(self.queue) else None
+        if not _local:
+            self._note_choice(target_track, source="queue", origin="pc_local")
+        self._go(target)
 
     def prev(self, _local: bool = False) -> None:
         if not _local and self._is_remote():
             self.connect.send_cmd_async("prev")
             return
+        self._note_offline_action()
         if self.engine.position() > 3 * SR or self.index <= 0:
             self.seek(0, _local=True)
             return
-        self._go(self.index - 1)
+        target = self.index - 1
+        with self._lock:
+            target_track = self.queue[target] if 0 <= target < len(self.queue) else None
+        if not _local:
+            self._note_choice(target_track, source="queue", origin="pc_local")
+        self._go(target)
 
     def seek(self, seconds: float, _local: bool = False) -> None:
         if not _local and self._is_remote():
-            self.connect.send_cmd_async("seek", {"position_ms": max(0, int(seconds * 1000))})
+            args: dict = {"position_ms": max(0, int(seconds * 1000))}
+            rstate, _q = self.connect.snapshot_remote()
+            if tid := rstate.get("track_id"):
+                args["track_id"] = tid
+            self.connect.send_cmd_async("seek", args)
             return
+        self._note_offline_action()
         self.engine.seek(int(max(0.0, seconds) * SR))
         self.renderer.poke()
         self._presence()
@@ -423,17 +646,25 @@ class Player:
 
     def jump(self, i: int, _local: bool = False) -> None:
         if not _local and self._is_remote():
-            self.connect.send_cmd_async("jump", {"index": int(i)})
+            _st, rq = self.connect.snapshot_remote()
+            self.connect.send_cmd_async("jump", {"index": int(i), "queue_ver": int(rq.get("ver") or 0)})
             return
+        self._note_offline_action()
+        with self._lock:
+            target_track = self.queue[i] if 0 <= i < len(self.queue) else None
+        if not _local:
+            self._note_choice(target_track, source="queue", origin="pc_local")
         self._go(i)
 
-    def remove(self, i: int, _local: bool = False) -> None:
+    def remove(self, i: int, _local: bool = False) -> bool:
         if not _local and self._is_remote():
-            self.connect.send_cmd_async("remove", {"index": int(i)})
-            return
+            _st, rq = self.connect.snapshot_remote()
+            self.connect.send_cmd_async("remove", {"index": int(i), "queue_ver": int(rq.get("ver") or 0)})
+            return True
+        self._note_offline_action()
         with self._lock:
             if not 0 <= i < len(self.queue) or i == self.index:
-                return
+                return False
             self.queue.pop(i)
             if i < self.index:
                 self.index -= 1
@@ -442,6 +673,24 @@ class Player:
             self._sync_roles()
         self._schedule_prefetch()
         self._publish_connect(include_queue=True)
+        return True
+
+    def set_repeat(self, mode: str, _local: bool = False) -> None:
+        mode = mode if mode in ("off", "all", "one") else "off"
+        if not _local and self._is_remote():
+            self.connect.send_cmd_async("set_repeat", {"mode": mode})
+            return
+        self._note_offline_action()
+        self.repeat = mode
+        self._publish_connect()
+
+    def set_shuffle(self, on: bool, _local: bool = False) -> None:
+        if not _local and self._is_remote():
+            self.connect.send_cmd_async("set_shuffle", {"on": bool(on)})
+            return
+        self._note_offline_action()
+        self.shuffle = bool(on)
+        self._publish_connect()
 
     def play_next(self, track: Track, _local: bool = False) -> None:
         if not _local and self._is_remote():
@@ -455,7 +704,16 @@ class Player:
                 else:
                     self.play_track(track)
                 return
-            self.queue.insert(self.index + 1, track)
+            # «Играть следующим»: the first track goes right after the current one, every next one after those
+            # already added this way; the cursor is dropped when the track changes.
+            cur = self.queue[self.index].video_id if 0 <= self.index < len(self.queue) else None
+            at = self._next_insert_at
+            if at is None or self._next_insert_track != cur or not 0 <= at <= len(self.queue):
+                at = self.index + 1
+            at = max(0, min(at, len(self.queue)))
+            self.queue.insert(at, track)
+            self._next_insert_at = at + 1
+            self._next_insert_track = cur
             self.queue_ver += 1
             self._prefetch_for = None
             self._sync_roles()
@@ -481,13 +739,33 @@ class Player:
         self._publish_connect(include_queue=True)
         self.toast(_("В очереди: {t}", t=track.title))
 
+    def _finish_focus_off(self) -> None:
+        with self._lock:
+            self._focus_off_timer = None
+            if self.inst_on:
+                return
+        self.renderer.set_enabled(False)
+
     def set_instrumental(self, on: bool, _local: bool = False) -> None:
         if not _local and self._is_remote():
             self.connect.send_cmd_async("set_vocal_off", {"on": bool(on)})
             return
         self.inst_on = bool(on)
         self.engine.want_inst = self.inst_on
-        self.renderer.set_enabled(self.inst_on)
+        with self._lock:
+            if self._focus_off_timer is not None:
+                self._focus_off_timer.cancel()
+                self._focus_off_timer = None
+        if self.inst_on:
+            self.renderer.set_enabled(True)
+        else:
+            # Keep the renderer and its instrumental windows alive for one vocal fade (engine.INST_FADE_S):
+            # dropping them immediately made the 1 s fade blend the original with silence (audible dip).
+            timer = threading.Timer(1.25, self._finish_focus_off)
+            timer.daemon = True
+            with self._lock:
+                self._focus_off_timer = timer
+            timer.start()
         self.settings.update({"instrumental": self.inst_on})
         self._presence()
         self._publish_connect()
@@ -520,20 +798,129 @@ class Player:
     def volume_now(self) -> float:
         """The volume the user hears: the active device's while this one is a remote control."""
         if self._is_remote():
-            rv = self.connect.snapshot_remote()[0].get("volume")
+            st = self.connect.snapshot_remote()[0]
+            rv = st.get("volume")
+            pending = getattr(self, "_pending_remote_vol", None)
+            if pending is not None:
+                target, base_rev, dev, expires = pending
+                current_rev = int(st.get("rev") or 0)
+                active_now = str(st.get("active_device_id") or "")
+                device_changed = bool(dev) and active_now != str(dev)
+                # Android rounds STREAM_MUSIC to its own step count (7/10/15 steps: up to ~0.071 on 7 steps).
+                confirmed = (active_now == str(dev or "")
+                             and current_rev != base_rev and rv is not None
+                             and abs(float(rv) - target) <= 0.08)
+                expired = time.monotonic() >= expires
+                if confirmed or expired or device_changed:
+                    lock = getattr(self, "_volume_lock", None)
+                    if lock is not None:
+                        with lock:
+                            if self._pending_remote_vol is pending:
+                                self._pending_remote_vol = None
+                    if confirmed and rv is not None:
+                        return float(rv)
+                else:
+                    return float(target)
             if rv is not None:
                 return float(rv)
         return float(self.engine.volume)
 
+    def _flush_remote_volume(self) -> None:
+        with self._volume_lock:
+            self._remote_vol_timer = None
+            v = self._pending_remote_send
+            self._pending_remote_send = None
+            if v is None:
+                return
+            self._last_remote_vol_sent = time.monotonic()
+        conn = self.connect
+        if conn is not None and self._is_remote():
+            args = {"volume": round(v, 4)}
+            dev = conn.snapshot_remote()[0].get("active_device_id")
+            if dev:
+                args["expected_device_id"] = dev
+            conn.send_cmd_async("set_volume", args)
+
+    def _flush_local_volume(self) -> None:
+        with self._volume_lock:
+            self._local_vol_timer = None
+        conn = self.connect
+        if conn is not None and conn.connected and not self._is_remote():
+            try:
+                active = bool(conn.is_active_device)
+            except Exception:  # noqa: BLE001 - server-side flags must never break a slider
+                active = False
+            if active:
+                self._publish_connect()
+
     def set_volume(self, v: float, commit: bool = False, _local: bool = False) -> None:
-        if not _local and self._is_remote():
-            if commit:
-                self.connect.send_cmd_async("set_volume", {"volume": min(1.0, max(0.0, float(v)))})
+        if isinstance(v, bool):
             return
-        self.engine.volume = min(1.0, max(0.0, float(v)))
+        try:
+            value = float(v)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(value):
+            return
+        value = min(1.0, max(0.0, value))
+        if not _local and self._is_remote():
+            conn = self.connect
+            if conn is None:
+                return
+            st = conn.snapshot_remote()[0]
+            dev = st.get("active_device_id")
+            now = time.monotonic()
+            with self._volume_lock:
+                self._pending_remote_vol = (value, int(st.get("rev") or 0), dev, now + 1.2)
+                self._pending_remote_send = value
+                if commit:
+                    self._pending_remote_send = None
+                    if self._remote_vol_timer is not None:
+                        self._remote_vol_timer.cancel()
+                        self._remote_vol_timer = None
+                    self._last_remote_vol_sent = now
+                    send_now = value
+                else:
+                    elapsed = now - self._last_remote_vol_sent
+                    if elapsed >= 0.12:
+                        self._last_remote_vol_sent = now
+                        send_now = self._pending_remote_send
+                        self._pending_remote_send = None
+                    else:
+                        send_now = None
+                        if self._remote_vol_timer is None:
+                            timer = threading.Timer(0.12 - elapsed, self._flush_remote_volume)
+                            timer.daemon = True
+                            self._remote_vol_timer = timer
+                            timer.start()
+            if send_now is not None:
+                args = {"volume": round(send_now, 4)}
+                if dev:
+                    args["expected_device_id"] = dev
+                conn.send_cmd_async("set_volume", args)
+            return
+        self.engine.volume = value
         if commit:
+            with self._volume_lock:
+                if self._local_vol_timer is not None:
+                    self._local_vol_timer.cancel()
+                    self._local_vol_timer = None
             self.settings.update({"volume": self.engine.volume})
-            self._publish_connect()
+            conn = self.connect
+            if conn is not None and conn.connected and not self._is_remote():
+                try:
+                    active = bool(conn.is_active_device)
+                except Exception:  # noqa: BLE001
+                    active = False
+                if active:
+                    self._publish_connect()
+        else:
+            with self._volume_lock:
+                if self._local_vol_timer is None:
+                    timer = threading.Timer(0.12, self._flush_local_volume)
+                    timer.daemon = True
+                    self._local_vol_timer = timer
+                    timer.start()
 
     # -- Connect callbacks (remote cmd / yield / take) -------------------------------------------------------------
     def handle_connect_cmd(self, action: str, args: dict) -> tuple[bool, str | None]:
@@ -558,17 +945,31 @@ class Player:
             self.seek(float(args.get("position_ms") or 0) / 1000.0, _local=True)
             return True, None
         if action == "next":
+            self._note_choice(None, source="remote", origin="remote_phone")
             self.next(_local=True)
             return True, None
         if action == "prev":
+            self._note_choice(None, source="remote", origin="remote_phone")
             self.prev(_local=True)
             return True, None
         if action == "jump":
-            self.jump(self._remote_index(int(args.get("index") or 0)), _local=True)
+            if (qv := args.get("queue_ver")) is not None and self.connect is not None:
+                if int(qv) != int(self.connect.snapshot_remote()[1].get("ver") or 0):
+                    return False, "stale_queue"
+            idx = self._remote_index(int(args.get("index") or 0))
+            with self._lock:
+                if not 0 <= idx < len(self.queue):
+                    return False, "invalid_index"
+                target_track = self.queue[idx]
+            self._note_choice(target_track, source="remote", origin="remote_phone")
+            self.jump(idx, _local=True)
             return True, None
         if action == "remove":
-            self.remove(self._remote_index(int(args.get("index") or 0)), _local=True)
-            return True, None
+            if (qv := args.get("queue_ver")) is not None and self.connect is not None:
+                if int(qv) != int(self.connect.snapshot_remote()[1].get("ver") or 0):
+                    return False, "stale_queue"
+            idx = self._remote_index(int(args.get("index") or 0))
+            return (True, None) if self.remove(idx, _local=True) else (False, "invalid_index")
         if action == "enqueue":
             it = args.get("item")
             if isinstance(it, dict) and it.get("video_id"):
@@ -582,7 +983,16 @@ class Player:
                 return True, None
             return False, "bad item"
         if action == "set_volume":
-            self.set_volume(float(args.get("volume") or 0.0), commit=True, _local=True)
+            raw = args.get("volume")
+            if isinstance(raw, bool):
+                return False, "bad volume"
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                return False, "bad volume"
+            if not math.isfinite(value):
+                return False, "bad volume"
+            self.set_volume(value, commit=True, _local=True)
             return True, None
         if action == "set_vocal_off":
             self.set_instrumental(bool(args.get("on")), _local=True)
@@ -595,6 +1005,17 @@ class Player:
                 self._publish_connect()
                 return True, None
             return False, "bad quality"
+        if action == "set_repeat":
+            mode = str(args.get("mode") or "off")
+            if mode not in ("off", "all", "one"):
+                return False, "bad repeat"
+            self.set_repeat(mode, _local=True)
+            return True, None
+        if action == "set_shuffle":
+            if "on" not in args or not isinstance(args["on"], bool):
+                return False, "bad shuffle"
+            self.set_shuffle(bool(args["on"]), _local=True)
+            return True, None
         if action == "set_queue":
             qb = args.get("queue") or {}
             items = [self._track_from_connect(it) for it in (qb.get("items") or []) if isinstance(it, dict) and it.get("video_id")]
@@ -603,11 +1024,13 @@ class Player:
             idx = int(args.get("index") or 0)
             pos_s = float(args.get("position_ms") or 0) / 1000.0
             play = bool(args.get("play", True))
-            self.play_list(items, idx, qb.get("context"), at_seconds=pos_s, play=play, _local=True)
+            self.play_list(items, idx, qb.get("context"), at_seconds=pos_s, play=play, _local=True, _origin="remote_phone")
             return True, None
         return False, "unsupported action"
 
     def handle_connect_yield(self) -> dict:
+        if (r := getattr(self, "renderer", None)) is not None:
+            r.set_local_active(False)
         pos_ms = max(0, int(self.engine.transport_position() / SR * 1000))
         with self._lock:
             cur = self.current_track()
@@ -625,21 +1048,36 @@ class Player:
             out["queue"] = q_payload
         return out
 
-    def handle_connect_take(self, state: dict, queue: dict, play: bool) -> None:
+    def handle_connect_take(self, state: dict, queue: dict, play: bool) -> bool:
+        if (r := getattr(self, "renderer", None)) is not None:
+            r.set_local_active(True)
         if "vocal_off" in state:
             self.set_instrumental(bool(state["vocal_off"]), _local=True)
-        if "volume" in state and state["volume"] is not None:
-            self.set_volume(float(state["volume"]), commit=True, _local=True)
+        # Ear safety: do not copy the previous device's volume here; this PC keeps its own output level.
+        lock = getattr(self, "_volume_lock", None)
+        if lock is not None:
+            with lock:
+                self._pending_remote_vol = None
+                self._pending_remote_send = None
+                if getattr(self, "_remote_vol_timer", None) is not None:
+                    self._remote_vol_timer.cancel()
+                    self._remote_vol_timer = None
+        if state.get("repeat") in ("off", "all", "one"):
+            self.repeat = str(state["repeat"])
+        if "shuffle" in state:
+            self.shuffle = bool(state["shuffle"])
         items = [item for item in queue.get("items") or [] if isinstance(item, dict) and item.get("video_id")]
         pos_s = max(0.0, float(state.get("position_ms") or 0) / 1000.0)
         idx = _remote_track_index(items, state)
         if idx >= 0:
             self.play_list([self._track_from_connect(item) for item in items], idx, queue.get("context"), at_seconds=pos_s, play=play, _local=True)
-        elif state.get("track_id"):
+            return True
+        if state.get("track_id"):
             tr = Track(video_id=str(state["track_id"]), title=str(state.get("title") or state["track_id"]))
             self.play_list([tr], 0, queue.get("context"), at_seconds=pos_s, play=play, _local=True)
-        else:
-            self._publish_connect()
+            return True
+        self._publish_connect()
+        return False
 
     def like(self, video_id: str, on: bool) -> None:
         self.provider.rate(video_id, on)
@@ -651,11 +1089,15 @@ class Player:
 
     # -- presence -------------------------------------------------------------------------------------------------
     def _presence(self) -> None:
-        if self.presence is None:
-            return
         track = self.current_track()
         ta = self.engine.current()
         here = ta is not None and track is not None and ta.track.video_id == track.video_id
+        if self.smtc is not None:
+            shown = track if (ta is not None or self.engine.playing) else None
+            self.smtc.show(shown.title if shown else "", shown.artist_line if shown else "",
+                           (shown.album or "") if shown else "", self.engine.playing)
+        if self.presence is None:
+            return
         # Right after «next» the engine may still be fading out the old track: show the new one from 0:00.
         self.presence.show(
             track if (ta is not None or self.engine.playing) else None,
@@ -682,24 +1124,48 @@ class Player:
                  else ("on, no source reported" if rstate.get("vocal_off") else "off"))
 
     def handle_connect_remote_state(self, rstate: dict, rqueue: dict | None) -> None:
+        offline_ts = getattr(self, "_pending_offline_action_ts", 0)
+        if offline_ts > 0 and self.connect is not None and self.connect.connected:
+            self._pending_offline_action_ts = 0
+            remote_ts = int(rstate.get("last_action_ts") or 0)
+            if offline_ts > remote_ts and self.queue:
+                threading.Thread(
+                    target=self._publish_connect,
+                    kwargs={"include_queue": True, "action_ts": offline_ts, "force_last_action": True},
+                    name="connect-offline-win",
+                    daemon=True,
+                ).start()
+                return
         if rqueue is not None and not self._server_session_checked and self.connect is not None:
             # Only the first welcome of a run (a queue arrives with it); reconnects never re-adopt.
             self._server_session_checked = True
             threading.Thread(target=self._adopt_server_session, args=(dict(rstate), dict(rqueue)),
                              name="connect-resume", daemon=True).start()
+        remote = False
         with self._lock:
             conn = self.connect
             if conn is None:
                 return
-            if self._is_remote():
+            remote = self._is_remote()
+            if remote:
                 self._log_remote_playback(rstate)
-            if self._is_remote():
                 if self.engine.playing and rstate.get("is_playing"):
                     self.engine.pause()
                     self._presence()
                     dev = conn.remote_device()
                     if dev and dev.get("name"):
                         self.toast(_("Играет на {d}", d=dev["name"]))
+        if not remote:
+            lock = getattr(self, "_volume_lock", None)
+            if lock is not None:
+                with lock:
+                    self._pending_remote_vol = None
+                    self._pending_remote_send = None
+                    if getattr(self, "_remote_vol_timer", None) is not None:
+                        self._remote_vol_timer.cancel()
+                        self._remote_vol_timer = None
+        if (r := getattr(self, "renderer", None)) is not None:
+            r.set_local_active(not remote)
 
 
     def _adopt_server_session(self, state: dict, queue: dict) -> None:
@@ -726,7 +1192,7 @@ class Player:
                 pos = 0.0  # it had played to the end: start that track over rather than at its last second
             log.info("continuing the account session: %s at %.0f s, %d tracks, paused",
                      tracks[idx].video_id, pos, len(tracks))
-            self.play_list(tracks, idx, queue.get("context") or None, at_seconds=pos, play=False, _local=True)
+            self.play_list(tracks, idx, queue.get("context") or None, at_seconds=pos, play=False, _local=True, _origin="remote_phone")
         except Exception:  # noqa: BLE001 - a session that cannot be continued just starts empty
             log.exception("continue the account session")
 
@@ -786,6 +1252,8 @@ class Player:
                 "instRanges": [],
                 "loaded": dur,
                 "volume": float(rst.get("volume") if rst.get("volume") is not None else eng.volume),
+                "repeat": str(rst.get("repeat") or "off"),
+                "shuffle": bool(rst.get("shuffle")),
                 "queueVer": int(rq.get("ver") or 0),
                 "index": idx,
                 "render": dict(self.renderer.status),
@@ -810,6 +1278,8 @@ class Player:
             "instRanges": [],
             "loaded": 0.0,
             "volume": eng.volume,
+            "repeat": getattr(self, "repeat", "off"),
+            "shuffle": getattr(self, "shuffle", False),
             "queueVer": self.queue_ver,
             "index": self.index,
             "render": dict(self.renderer.status),

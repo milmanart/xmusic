@@ -29,10 +29,47 @@ from ..settings import Settings
 
 log = logging.getLogger(__name__)
 
-PROTO = 1
+PROTO = 2
 CLOCK_SYNC_INTERVAL_S = 600.0
 CHECKPOINT_INTERVAL_S = 30.0
 RECONNECT_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
+_ALLOWED_CONFIG_KEYS = ("innertube_web_version", "innertube_android_version", "innertube_ios_version")
+
+
+def _update_public_key_hex() -> str | None:
+    cfg = Path(__file__).resolve().parent.parent / "update_config.json"
+    try:
+        pub = json.loads(cfg.read_text(encoding="utf-8")).get("publicKey")
+    except (OSError, ValueError):
+        return None
+    return pub if isinstance(pub, str) and len(pub) == 64 else None
+
+
+def verify_signed_config(body: str, sig_hex: str, pub_hex: str | None = None, now_s: float | None = None) -> dict | None:
+    """Verify Ed25519 signature + bounds of a broker-served signed config and extract allowlisted string fields."""
+    if not isinstance(body, str) or not isinstance(sig_hex, str) or len(body.encode("utf-8")) > 65536:
+        return None
+    pub = pub_hex or _update_public_key_hex()
+    if not pub:
+        return None
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub))
+        key.verify(bytes.fromhex(sig_hex.strip()), b"xmusic-config-v1\n" + body.encode("utf-8"))
+        parsed = json.loads(body)
+    except (ValueError, InvalidSignature):
+        return None
+    if not isinstance(parsed, dict) or isinstance(parsed.get("ver"), bool) or not isinstance(parsed.get("ver"), int):
+        return None
+    if "expires_ts" in parsed:
+        exp = parsed.get("expires_ts")
+        cur_ms = int((time.time() if now_s is None else now_s) * 1000)
+        if isinstance(exp, bool) or not isinstance(exp, int) or exp < cur_ms:
+            return None
+    allow = {k: str(parsed[k])[:64] for k in _ALLOWED_CONFIG_KEYS if isinstance(parsed.get(k), str) and parsed[k]}
+    return {"ver": int(parsed["ver"]), "params": allow}
 
 
 def _local_ms() -> int:
@@ -123,6 +160,27 @@ class ConnectClient:
         self._clock_offset_ms: int = 0
         self._last_error: str | None = None
         self._pair_code: dict[str, Any] | None = None
+        self._pending_pair_confirm: dict[str, Any] | None = None
+        self._on_pair_confirm: Callable[[dict], None] | None = None
+        self._on_yt_sync_ack: Callable[[dict], None] | None = None
+        self._on_prefs_state: Callable[[dict], None] | None = None
+        self._on_prefs_cleared: Callable[[dict], None] | None = None
+        self._on_account_changed: Callable[[str | None], None] | None = None
+        self._prefs_push_lock = threading.Lock()
+        self._prefs_push_inflight = False
+        self._config_ver: int = 0
+        self._remote_config: dict[str, str] = {}
+
+    def set_prefs_handler(
+        self,
+        handler: Callable[[dict], None] | None,
+        *,
+        on_cleared: Callable[[dict], None] | None = None,
+        on_account_changed: Callable[[str | None], None] | None = None,
+    ) -> None:
+        self._on_prefs_state = handler
+        self._on_prefs_cleared = on_cleared
+        self._on_account_changed = on_account_changed
 
     # -- credentials -----------------------------------------------------------------------------------------------
     def _load_creds(self) -> dict[str, Any]:
@@ -154,6 +212,12 @@ class ConnectClient:
             self._rev = 0
             self._pair_code = None
         self._secret.delete()
+        cb = self._on_account_changed
+        if cb is not None:
+            try:
+                cb(None)
+            except Exception:  # noqa: BLE001
+                log.debug("account change handler failed", exc_info=True)
 
     @property
     def linked(self) -> bool:
@@ -250,6 +314,12 @@ class ConnectClient:
     def set_yt_sync_handler(self, fn: Callable[[dict], None] | None) -> None:
         self._on_yt_sync = fn
 
+    def set_yt_sync_ack_handler(self, fn: Callable[[dict], None] | None) -> None:
+        self._on_yt_sync_ack = fn
+
+    def set_pair_confirm_handler(self, fn: Callable[[dict], None] | None) -> None:
+        self._on_pair_confirm = fn
+
     def set_host_release_handler(self, fn: Callable[[dict | None], None] | None) -> None:
         """Called (on its own thread) when the broker switches this device's Focus host role off."""
         self._on_host_release = fn
@@ -295,6 +365,8 @@ class ConnectClient:
                 "host": dict(self._host) if self._host else None,
                 "clockOffsetMs": self._clock_offset_ms,
                 "pairCode": dict(self._pair_code) if self._pair_code else None,
+                "pairConfirm": dict(self._pending_pair_confirm) if self._pending_pair_confirm else None,
+                "configVer": self._config_ver,
                 "error": self._last_error,
             }
 
@@ -470,7 +542,7 @@ class ConnectClient:
                 if e.code in ("bad_token",):
                     self._clear_creds()
                     fatal_stop = True
-                log.warning("connect auth failed (%s): %s", e.code, e)
+                log.warning("connect auth failed (%s, %s): %s", e.code, url, e)
             except ConnectionClosed as e:
                 if e.code in (4001, 4002):
                     log.info("connect device removed/account deleted (%d)", e.code)
@@ -479,14 +551,14 @@ class ConnectClient:
                 elif not self._stopping:
                     with self._lock:
                         self._last_error = f"closed ({e.code})"
-                    log.info("connect disconnected: %s", e)
+                    log.info("connect disconnected (%s): %s", url, e)
             except asyncio.CancelledError:
                 break
             except Exception as e:  # noqa: BLE001
                 with self._lock:
                     self._last_error = str(e)
                 if not self._stopping:
-                    log.warning("connect error: %s", e)
+                    log.warning("connect error (%s): %s", url, e)
             finally:
                 self._ws = None
                 with self._lock:
@@ -572,6 +644,7 @@ class ConnectClient:
                 self._devices = list(msg["devices"])
             self._host = dict(msg["host"]) if isinstance(msg.get("host"), dict) else None
             self._ready = True
+            cfg_ver = int(msg.get("config_ver") or 0)
             if self._creds.get("device_token"):
                 self._creds["profile"] = dict(self._profile)
                 creds_to_save = dict(self._creds)
@@ -582,8 +655,45 @@ class ConnectClient:
                 self._secret.save(creds_to_save)
             except OSError as e:  # welcome must still apply even if the profile cannot be written
                 log.warning("could not save Connect credentials: %s", e)
+        if cfg_ver > self._config_ver and self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._refresh_signed_config(), self._loop)
+        if self._on_account_changed is not None:
+            try:
+                self._on_account_changed(self._account_id)
+            except Exception:  # noqa: BLE001
+                log.debug("account change handler failed", exc_info=True)
+        if self._on_prefs_state is not None and self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._pull_prefs_on_welcome(), self._loop)
         if self._on_remote_state:
             self._on_remote_state(dict(self._state), dict(self._queue))
+
+    async def _pull_prefs_on_welcome(self) -> None:
+        try:
+            res = await self._rpc({"t": "prefs.get"}, timeout=6.0)
+        except Exception as e:  # noqa: BLE001
+            log.debug("prefs.get failed: %s", e)
+            return
+        if res.get("t") == "prefs.state" and self._on_prefs_state is not None:
+            try:
+                self._on_prefs_state(res)
+            except Exception:  # noqa: BLE001
+                log.debug("prefs handler failed", exc_info=True)
+
+    async def _refresh_signed_config(self) -> None:
+        try:
+            res = await self._rpc({"t": "config.get"}, timeout=6.0)
+        except Exception as e:  # noqa: BLE001
+            log.debug("config.get failed: %s", e)
+            return
+        body, sig = res.get("body"), res.get("sig")
+        if not isinstance(body, str) or not isinstance(sig, str):
+            return
+        verified = verify_signed_config(body, sig)
+        if verified is None or verified["ver"] <= self._config_ver:
+            return
+        with self._lock:
+            self._config_ver = verified["ver"]
+            self._remote_config = dict(verified["params"])
 
     def _handle_push(self, t: str | None, msg: dict) -> None:
         if t == "devices":
@@ -596,8 +706,11 @@ class ConnectClient:
             st = msg.get("state")
             if isinstance(st, dict):
                 with self._lock:
+                    new_rev = int(st.get("rev") or 0)
+                    if new_rev < self._rev:
+                        return
                     self._state = dict(st)
-                    self._rev = int(st.get("rev") or self._rev)
+                    self._rev = max(self._rev, new_rev)
                 if self._on_remote_state:
                     self._on_remote_state(dict(st), None)
         elif t == "queue":
@@ -628,14 +741,53 @@ class ConnectClient:
                 self._rev = int(st.get("rev") or self._rev)
                 if q:
                     self._queue = q
-            if self._on_take:
-                threading.Thread(target=self._on_take, args=(st, q, play), name="connect-take", daemon=True).start()
+            threading.Thread(target=self._exec_take, args=(msg.get("xfer"), st, q, play),
+                             name="connect-take", daemon=True).start()
+        elif t == "pair.confirm":
+            req_id = msg.get("req_id")
+            if isinstance(req_id, str) and req_id:
+                with self._lock:
+                    self._pending_pair_confirm = {
+                        "req_id": req_id,
+                        "device": dict(msg.get("device") or {}),
+                        "ip": str(msg.get("ip") or ""),
+                    }
+                if self._on_pair_confirm:
+                    threading.Thread(target=self._on_pair_confirm, args=(dict(self._pending_pair_confirm),),
+                                     name="connect-pair-confirm", daemon=True).start()
         elif t in ("rtc.offer", "rtc.answer", "rtc.ice", "rtc.close"):
             if self._on_rtc:
                 self._on_rtc(msg)
         elif t == "yt.sync.req":
             if self._on_yt_sync:
                 threading.Thread(target=self._on_yt_sync, args=(msg,), name="connect-yt-sync", daemon=True).start()
+        elif t == "yt.sync.ack":
+            if self._on_yt_sync_ack:
+                threading.Thread(target=self._on_yt_sync_ack, args=(msg,),
+                                 name="connect-yt-sync-ack", daemon=True).start()
+        elif t == "prefs.state":
+            if self._on_prefs_state:
+                threading.Thread(target=self._on_prefs_state, args=(msg,),
+                                 name="connect-prefs-state", daemon=True).start()
+
+    def _exec_take(self, xfer: str | None, st: dict, q: dict, play: bool) -> None:
+        ok, err = True, None
+        if self._on_take:
+            try:
+                res = self._on_take(st, q, play)
+                if isinstance(res, tuple):
+                    ok, err = bool(res[0]), res[1]
+                elif isinstance(res, bool):
+                    ok = res
+            except Exception as e:  # noqa: BLE001
+                ok, err = False, str(e)[:200]
+        if xfer:
+            reply: dict[str, Any] = {"t": "take.ack", "xfer": xfer, "ok": ok}
+            if err and not ok:
+                reply["error"] = str(err)[:200]
+            loop = self._loop
+            if loop and not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(self._safe_send(reply), loop)
 
     def _exec_cmd(self, msg: dict) -> None:
         ok, err = False, "unsupported"
@@ -719,20 +871,61 @@ class ConnectClient:
             raise ConnectError("bad_code", "Code must be 6 to 8 digits")
         return self._authenticate({"t": "auth.pair", "code": clean})
 
-    def login_google_token(self, id_token: str) -> dict:
+    def request_auth_challenge(self, op: str = "sign_in") -> str:
+        """Obtain a one-time server challenge for Google sign-in or account.delete."""
+        if op == "delete" or (self.connected and self._ws is not None):
+            res = self._call_async(self._rpc({"t": "auth.challenge", "op": op}, timeout=8.0), timeout=10.0)
+            return str(res["challenge"])
+        url = (self.settings.connect_url or "").strip()
+        if not url:
+            raise ConnectError("offline", "connect_url empty")
+
+        async def _once() -> str:
+            async with websockets.connect(url, **_ws_connect_kwargs(url)) as ws:
+                await ws.send(json.dumps({"t": "auth.challenge", "id": 1, "op": op}, separators=(",", ":")))
+                raw = await asyncio.wait_for(ws.recv(), timeout=8.0)
+                msg = json.loads(raw)
+                if msg.get("t") == "error":
+                    raise ConnectError(str(msg.get("code") or "error"), str(msg.get("message") or ""))
+                return str(msg["challenge"])
+
+        return self._call_async(_once(), timeout=12.0)
+
+    def login_google_token(self, id_token: str, challenge: str) -> dict:
         tok = str(id_token or "").strip()
+        ch = str(challenge or "").strip()
         if not tok:
             raise ConnectError("bad_google_token", "Empty token")
-        return self._authenticate({"t": "auth.google", "id_token": tok})
+        if not ch:
+            raise ConnectError("bad_challenge", "Missing challenge")
+        return self._authenticate({"t": "auth.google", "id_token": tok, "challenge": ch})
 
-    def create_pair_code(self) -> dict:
+    def create_pair_code(self, require_confirm: bool = True) -> dict:
         if not self.connected:
             raise ConnectError("offline", "Not connected")
-        res = self._call_async(self._rpc({"t": "pair.create"}, timeout=8.0), timeout=10.0)
-        info = {"code": res["code"], "expiresTs": res["expires_ts"]}
+        res = self._call_async(
+            self._rpc({"t": "pair.create", "require_confirm": bool(require_confirm)}, timeout=8.0), timeout=10.0,
+        )
+        info = {"code": res["code"], "reqId": res.get("req_id"), "expiresTs": res["expires_ts"]}
         with self._lock:
             self._pair_code = info
         return info
+
+    def respond_pair_confirm(self, req_id: str, approve: bool) -> dict:
+        with self._lock:
+            if self._pending_pair_confirm and self._pending_pair_confirm.get("req_id") == req_id:
+                self._pending_pair_confirm = None
+        if not self.connected:
+            raise ConnectError("offline", "Not connected")
+        return self._call_async(
+            self._rpc({"t": "pair.approve", "req_id": str(req_id), "approve": bool(approve)}, timeout=6.0), timeout=8.0,
+        )
+
+    def get_history(self, limit: int = 50) -> list[dict]:
+        if not self.connected:
+            raise ConnectError("offline", "Not connected")
+        res = self._call_async(self._rpc({"t": "history.get", "limit": int(limit)}, timeout=6.0), timeout=8.0)
+        return list(res.get("items") or [])
 
     def revoke_device(self, device_id: str) -> dict:
         if not self.connected:
@@ -743,13 +936,16 @@ class ConnectClient:
             self._clear_creds()
         return res
 
-    def delete_account(self, id_token: str) -> dict:
+    def delete_account(self, id_token: str, challenge: str) -> dict:
         """Delete the Connect account and everything the broker keeps for it. The broker wants a Google sign-in from
-        the last 10 minutes of the same account (a device token alone cannot delete it)."""
+        the last 10 minutes of the same account tied to its server challenge."""
         if not self.connected:
             raise ConnectError("offline", "Not connected")
-        res = self._call_async(self._rpc({"t": "account.delete", "id_token": str(id_token or "")}, timeout=15.0),
-                               timeout=20.0)
+        res = self._call_async(
+            self._rpc({"t": "account.delete", "id_token": str(id_token or ""), "challenge": str(challenge or ""),
+                       "confirm": True}, timeout=15.0),
+            timeout=20.0,
+        )
         self._clear_creds()
         return res
 
@@ -786,32 +982,43 @@ class ConnectClient:
         except Exception as e:  # noqa: BLE001
             log.debug("device.update failed: %s", e)
 
-    def publish_state(self, patch: dict[str, Any], queue: dict[str, Any] | None = None) -> None:
+    def publish_state(self, patch: dict[str, Any], queue: dict[str, Any] | None = None,
+                      *, action_ts: int | None = None, force_last_action: bool = False) -> None:
         if not self.connected:
             return
         try:
-            self._call_async(self._publish_async(patch, queue), timeout=8.0)
+            self._call_async(self._publish_async(patch, queue, action_ts=action_ts, force_last_action=force_last_action),
+                             timeout=8.0)
         except Exception as e:  # noqa: BLE001
             log.debug("publish_state failed: %s", e)
 
-    def publish_state_async(self, patch: dict[str, Any], queue: dict[str, Any] | None = None) -> None:
+    def publish_state_async(self, patch: dict[str, Any], queue: dict[str, Any] | None = None,
+                            *, action_ts: int | None = None, force_last_action: bool = False) -> None:
         loop = self._loop
         if not self.connected or loop is None or loop.is_closed():
             return
-        asyncio.run_coroutine_threadsafe(self._safe_publish(patch, queue), loop)
+        asyncio.run_coroutine_threadsafe(
+            self._safe_publish(patch, queue, action_ts=action_ts, force_last_action=force_last_action), loop,
+        )
 
-    async def _safe_publish(self, patch: dict[str, Any], queue: dict[str, Any] | None = None) -> None:
+    async def _safe_publish(self, patch: dict[str, Any], queue: dict[str, Any] | None = None,
+                            *, action_ts: int | None = None, force_last_action: bool = False) -> None:
         try:
-            await self._publish_async(patch, queue)
+            await self._publish_async(patch, queue, action_ts=action_ts, force_last_action=force_last_action)
         except Exception as e:  # noqa: BLE001
             log.debug("publish_state_async failed: %s", e)
 
-    async def _publish_async(self, patch: dict[str, Any], queue: dict[str, Any] | None = None) -> None:
+    async def _publish_async(self, patch: dict[str, Any], queue: dict[str, Any] | None = None,
+                             *, action_ts: int | None = None, force_last_action: bool = False) -> None:
         async with self._publish_lock:
             for _attempt in range(2):
                 msg: dict[str, Any] = {"t": "state.put", "base_rev": self._rev, "patch": patch}
                 if queue is not None:
                     msg["queue"] = queue
+                if action_ts is not None:
+                    msg["action_ts"] = int(action_ts)
+                if force_last_action:
+                    msg["force_last_action"] = True
                 try:
                     res = await self._rpc(msg, timeout=6.0)
                     with self._lock:
@@ -823,16 +1030,25 @@ class ConnectClient:
                     return
                 except ConnectError as e:
                     if e.code == "stale_rev":
-                        continue
+                        with self._lock:
+                            active = self._state.get("active_device_id")
+                            is_playing = bool(self._state.get("is_playing"))
+                            claiming_play = patch.get("is_playing") is True
+                            may_retry = active is None or active == self._device_id or (not is_playing and claiming_play)
+                        if may_retry:
+                            continue
                     return
 
     def send_cmd(self, action: str, args: dict[str, Any] | None = None) -> dict:
         if not self.connected:
             raise ConnectError("offline", "Not connected")
-        return self._call_async(
+        res = self._call_async(
             self._rpc({"t": "cmd", "action": action, "args": args or {}}, timeout=7.0),
             timeout=9.0,
         )
+        if res.get("t") == "cmd.result" and res.get("ok") is False:
+            raise ConnectError("cmd_failed", str(res.get("error") or "command refused"))
+        return res
 
     def send_cmd_async(self, action: str, args: dict[str, Any] | None = None) -> None:
         loop = self._loop
@@ -857,7 +1073,12 @@ class ConnectClient:
                 if self._state.get("active_device_id") != target:
                     return
             try:
-                await self._rpc({"t": "cmd", "action": action, "args": args or {}}, timeout=7.0)
+                res = await self._rpc({"t": "cmd", "action": action, "args": args or {}}, timeout=7.0)
+                if res.get("t") == "cmd.result" and res.get("ok") is False:
+                    err = str(res.get("error") or "command refused")
+                    log.warning("connect cmd %s refused: %s", action, err)
+                    if self._on_toast:
+                        self._on_toast(err, "warn")
             except Exception as e:  # noqa: BLE001
                 if isinstance(e, ConnectError) and e.code in ("active_offline", "no_active_device"):
                     with self._lock:
@@ -888,3 +1109,51 @@ class ConnectClient:
             return
         msg = {"t": msg_type, "to": to, "sid": sid, **payload}
         asyncio.run_coroutine_threadsafe(self._safe_send(msg), loop)
+
+    def put_prefs_async(self, bucket: dict[str, Any]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self.connected:
+            return
+        with self._prefs_push_lock:
+            if self._prefs_push_inflight:
+                return
+            self._prefs_push_inflight = True
+
+        async def _run() -> None:
+            try:
+                res = await self._rpc({"t": "prefs.put", "bucket": bucket}, timeout=6.0)
+                if res.get("t") == "prefs.state" and self._on_prefs_state is not None:
+                    self._on_prefs_state(res)
+            except Exception as e:  # noqa: BLE001
+                log.debug("prefs.put failed: %s", e)
+            finally:
+                with self._prefs_push_lock:
+                    self._prefs_push_inflight = False
+
+        asyncio.run_coroutine_threadsafe(_run(), loop)
+
+    def clear_prefs_async(self, erase_epoch: int) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self.connected:
+            return
+
+        async def _run() -> None:
+            try:
+                res = await self._rpc({"t": "prefs.clear", "erase_epoch": int(erase_epoch)}, timeout=6.0)
+                if res.get("t") == "prefs.cleared":
+                    s_epoch = int(res.get("erase_epoch") or erase_epoch)
+                    s_rev = int(res.get("state_rev") or 0)
+                    if self._on_prefs_cleared is not None:
+                        self._on_prefs_cleared({"erase_epoch": s_epoch, "state_rev": s_rev})
+                    if self._on_prefs_state is not None:
+                        self._on_prefs_state({
+                            "t": "prefs.state",
+                            "schema_version": 1,
+                            "erase_epoch": s_epoch,
+                            "state_rev": s_rev,
+                            "devices": {},
+                        })
+            except Exception as e:  # noqa: BLE001
+                log.debug("prefs.clear failed: %s", e)
+
+        asyncio.run_coroutine_threadsafe(_run(), loop)

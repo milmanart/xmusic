@@ -1,0 +1,35 @@
+{
+  "version": "v1",
+  "dimension": 66,
+  "canonicalHashInput": "version + LF + features joined by LF (UTF-8, SHA-256 hex)",
+  "notes": [
+    "Only pre-decision context, point-in-time habits strictly before decision time, and static candidate features.",
+    "Selected track audio mood is strictly forbidden as an input feature (zero future leakage).",
+    "Month and season are stored in ContextSnapshot/training_examples for future slow seasonality after >=10-12 months."
+  ],
+  "features": [
+    "hour_sin", "hour_cos", "hour_sin2", "hour_cos2",
+    "dow_1", "dow_2", "dow_3", "dow_4", "dow_5", "dow_6", "dow_7",
+    "is_weekend",
+    "pose_face_up", "pose_upright", "pose_side_left", "pose_side_right",
+    "pose_overhead", "pose_face_down", "pose_unknown",
+    "pose_age_norm", "pose_quality",
+    "log_lux_norm", "light_missing",
+    "light_dark", "light_dim", "light_normal", "light_bright",
+    "light_age_norm",
+    "motion_still", "motion_moving", "motion_vigorous", "motion_unknown",
+    "motion_age_norm",
+    "charging_yes", "charging_no", "charging_unknown",
+    "route_speaker", "route_wired", "route_bt", "route_car", "route_usb", "route_unknown",
+    "dnd_normal", "dnd_restricted", "dnd_unknown",
+    "alarm_hours_norm", "alarm_missing",
+    "brightness_norm", "brightness_auto", "brightness_missing",
+    "habit_global_calm", "habit_global_energy", "habit_global_neutral",
+    "habit_cell_calm", "habit_cell_energy", "habit_cell_neutral",
+    "habit_cell_log_n",
+    "last_theme_calm", "last_theme_energy", "last_theme_neutral",
+    "last_choice_age_norm",
+    "cand_log_p0", "cand_is_own_playlist", "cand_recent_log_count",
+    "cand_static_arousal", "cand_static_coverage"
+  ]
+}

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .bytestore import ByteStore, ByteStoreFile, RangeFetcher, StallError, first_gap_in
+from .bytestore import ByteStore, ByteStoreFile, RangeFetcher, StallError, StreamChangedError, first_gap_in
 from .track_audio import SR, TrackAudio
 from ..i18n import _
 
@@ -69,11 +69,12 @@ class StreamDecoder:
     """Fetches compressed audio chunks into ``ByteStore`` and decodes via PyAV (with ffmpeg subprocess fallback)."""
 
     def __init__(self, ta: TrackAudio, stream: StreamInfo, ffmpeg: str | None = None,
-                 store: ByteStore | None = None) -> None:
+                 store: ByteStore | None = None, refresh_url=None) -> None:
         self.ta = ta
         self.stream = stream
         self.ffmpeg = ffmpeg
         self._store = store
+        self.refresh_url = refresh_url
         self._fetcher: RangeFetcher | None = None
         self._stop = threading.Event()
         self._proc: subprocess.Popen | None = None
@@ -132,25 +133,47 @@ class StreamDecoder:
         if not self._wait_ad():
             return
         if _av is not None:
-            try:
-                self._run_pyav()
-                return
-            except StallError as e:
-                # The download went quiet (lid closed, captive portal): fail the track instead of "finishing" it with
-                # silence where the audio stops, and do not re-download everything through the ffmpeg fallback.
-                log.warning("decode %s stalled: %s", self.ta.track.video_id, e)
-                if not self._stop.is_set() and not self.ta.error:
-                    self.ta.fail(_("сеть: {e}", e=e))
-                return
-            except Exception as e:  # noqa: BLE001 - fall back to ffmpeg subprocess on live stream failures
-                if self._stop.is_set() or self.ta.error or self.ta.decoded > 0 or not self.ffmpeg or self._store is None:
-                    if not self._stop.is_set() and not self.ta.error:
-                        self.ta.fail(f"decode: {e}")
+            reopens = 0
+            while not self._stop.is_set():
+                try:
+                    self._run_pyav()
                     return
-                log.warning("PyAV failed for %s (%s), falling back to ffmpeg", self.ta.track.video_id, e)
-                if self._fetcher is not None:
-                    self._fetcher.stop()
-                    self._fetcher = None
+                except StreamChangedError as sc:
+                    if self._stop.is_set() or reopens >= 2:
+                        if not self._stop.is_set() and not self.ta.error:
+                            self.ta.fail(_("сеть: поток устарел"))
+                        return
+                    reopens += 1
+                    log.info("stream changed for %s, reopening at frame %d", self.ta.track.video_id, self.ta.decoded)
+                    if self._fetcher is not None:
+                        self._fetcher.stop()
+                        self._fetcher = None
+                    if self._store is not None:
+                        self._store.close()
+                        self._store = None
+                    self.stream = sc.new_stream
+                    self.ta.stream = sc.new_stream
+                    if self.ta.decoded > 0:
+                        with self._seek_lock:
+                            self._pending_seek = self.ta.decoded
+                    continue
+                except StallError as e:
+                    # The download went quiet (lid closed, captive portal): fail the track instead of "finishing" it with
+                    # silence where the audio stops, and do not re-download everything through the ffmpeg fallback.
+                    log.warning("decode %s stalled: %s", self.ta.track.video_id, e)
+                    if not self._stop.is_set() and not self.ta.error:
+                        self.ta.fail(_("сеть: {e}", e=e))
+                    return
+                except Exception as e:  # noqa: BLE001 - fall back to ffmpeg subprocess on live stream failures
+                    if self._stop.is_set() or self.ta.error or self.ta.decoded > 0 or not self.ffmpeg or self._store is None:
+                        if not self._stop.is_set() and not self.ta.error:
+                            self.ta.fail(f"decode: {e}")
+                        return
+                    log.warning("PyAV failed for %s (%s), falling back to ffmpeg", self.ta.track.video_id, e)
+                    if self._fetcher is not None:
+                        self._fetcher.stop()
+                        self._fetcher = None
+                    break
         self._run_ffmpeg()
 
     def _run_pyav(self) -> None:
@@ -168,17 +191,23 @@ class StreamDecoder:
                 if total > 0:
                     ta.bytes_total = total
 
-            self._fetcher = RangeFetcher(store, self.stream.url, self.stream.headers, on_progress=on_prog)
+            self._fetcher = RangeFetcher(
+                store, self.stream.url, self.stream.headers, on_progress=on_prog,
+                refresh_url=self.refresh_url, format_id=self.stream.format_id,
+            )
             self._fetcher.start()
         else:
             ta.bytes_total = store.content_length
             ta.bytes_loaded = store.bytes_loaded
+        ta._byte_store_ref = store
 
         ta.on_seek = self.seek
         bio = ByteStoreFile(store)
         try:
             container = av.open(bio, mode="r")
         except Exception:
+            if store.stream_changed_to is not None:
+                raise StreamChangedError(store.stream_changed_to)
             if store.error:
                 ta.fail(store.error)
                 return
@@ -212,6 +241,8 @@ class StreamDecoder:
                 demux = iter(container.demux(stream))
 
             while not self._stop.is_set():
+                if store.stream_changed_to is not None:
+                    raise StreamChangedError(store.stream_changed_to)
                 if store.error:
                     ta.fail(store.error)
                     return
@@ -252,6 +283,8 @@ class StreamDecoder:
                             continue
                     break
 
+                if store.stream_changed_to is not None:
+                    raise StreamChangedError(store.stream_changed_to)
                 if store.error:
                     ta.fail(store.error)
                     return
@@ -296,6 +329,8 @@ class StreamDecoder:
 
         if self._stop.is_set() or ta.error:
             return
+        if store.stream_changed_to is not None:
+            raise StreamChangedError(store.stream_changed_to)
         if store.error:
             ta.fail(store.error)
             return
@@ -364,12 +399,14 @@ class StreamDecoder:
 
         offset = 0
         attempts = 0
-        t0 = time.monotonic()
+        refreshes = 0
+        active_s = 0.0
         try:
             while not self._stop.is_set():
                 headers = {"Accept-Encoding": "identity", **(self.stream.headers or {})}
                 headers["Range"] = f"bytes={offset}-"
                 req = urllib.request.Request(self.stream.url, headers=headers)
+                req_t0 = time.monotonic()
                 try:
                     with urllib.request.urlopen(req, timeout=20) as resp:
                         if not self.ta.bytes_total:
@@ -379,13 +416,35 @@ class StreamDecoder:
                         while not self._stop.is_set():
                             block = resp.read(1 << 16)
                             if not block:
-                                NET.record(offset, time.monotonic() - t0)
+                                active_s += max(0.0, time.monotonic() - req_t0)
+                                NET.record(offset, max(0.01, active_s))
                                 return
                             proc.stdin.write(block)
                             offset += len(block)
                             self.ta.bytes_loaded = offset
                             attempts = 0
+                        active_s += max(0.0, time.monotonic() - req_t0)
+                except urllib.error.HTTPError as e:
+                    active_s += max(0.0, time.monotonic() - req_t0)
+                    if self._stop.is_set():
+                        return
+                    if e.code in (401, 403, 410) and self.refresh_url is not None and refreshes < 2:
+                        refreshes += 1
+                        new_stream = self.refresh_url()
+                        if new_stream is not None and getattr(new_stream, "url", ""):
+                            self.stream = new_stream
+                            self.ta.stream = new_stream
+                            attempts = 0
+                            continue
+                    attempts += 1
+                    NET.stall()
+                    if attempts > 4:
+                        self.ta.fail(_("сеть: {e}", e=e))
+                        return
+                    log.warning("stream %s HTTP %s, retry %d from byte %d", self.ta.track.video_id, e.code, attempts, offset)
+                    time.sleep(min(4.0, 0.5 * 2 ** attempts))
                 except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+                    active_s += max(0.0, time.monotonic() - req_t0)
                     if isinstance(e, BrokenPipeError) or self._stop.is_set():
                         return
                     attempts += 1

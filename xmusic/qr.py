@@ -369,14 +369,16 @@ def yt_sync_uri(device_id: str, sid: str, key: bytes) -> str:
     return f"xmusic://yt-sync?d={device_id}&s={sid}&k={k}"
 
 
-def seal_yt_sync(key: bytes, sid: str, receiver_device_id: str, cookie_header: str) -> tuple[str, str]:
-    """AES-256-GCM encrypt YouTube Music session cookies for one receiver device and session ID."""
+def seal_yt_sync(
+    key: bytes, sid: str, sender_device_id: str, receiver_device_id: str, challenge: str, cookie_header: str,
+) -> tuple[str, str]:
+    """AES-256-GCM encrypt YouTube Music session cookies for one sender/receiver pair, session ID and challenge."""
     import base64
     import os
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     nonce = os.urandom(12)
-    aad = f"{sid}:{receiver_device_id}".encode("utf-8")
+    aad = f"{sid}:{sender_device_id}:{receiver_device_id}:{challenge}".encode("utf-8")
     ct = AESGCM(key).encrypt(nonce, cookie_header.encode("utf-8"), aad)
     return (
         base64.urlsafe_b64encode(nonce).decode("ascii").rstrip("="),

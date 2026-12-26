@@ -47,7 +47,7 @@ def _is_local_ui_url(url: str) -> bool:
         except (OSError, ValueError):
             return False
     if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
-        return Path(unquote(parsed.path or "/")).name == "index.html"
+        return unquote(parsed.path or "/") == "/index.html"
     return False
 
 
@@ -85,9 +85,12 @@ def sweep_stale_webview_profiles(temp_dir: str | None = None, min_age_s: float =
         try:
             if not d.is_dir() or [c.name for c in d.iterdir()] != ["EBWebView"]:
                 continue
+            eb = d / "EBWebView"
+            if not (eb / ".xmusic-webview").is_file():
+                continue
             if now - d.stat().st_mtime < min_age_s:
                 continue
-            lock = d / "EBWebView" / "lockfile"
+            lock = eb / "lockfile"
             if lock.exists():
                 lock.unlink()  # raises while a WebView2 process still holds it: then the profile is live
             size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
@@ -172,9 +175,20 @@ class App:
         self.engine = DualTrackAudioEngine(self.settings.output_device or None)
         self.engine.eq.set_gains(self.settings.eq_gains())
         self.renderer = RenderScheduler(self.settings, self.engine.position)
-        self.cache = RamTrackCache(lambda vid: self.provider.resolve(vid, self.settings.audio_quality), ffmpeg or "",
-                                   lambda: self.settings.preset["overlap"])
+        self.cache = RamTrackCache(
+            lambda vid, force=False: self.provider.resolve(vid, self.settings.audio_quality, force=force),
+            ffmpeg or "", lambda: self.settings.preset["overlap"],
+        )
+        from .downloads import Downloads
+        from .paths import data_dir
+        self.downloads = Downloads(data_dir() / "downloads")
+        self.cache.downloads = self.downloads
+        from .phoecord import PhoeCordPresenceManager
         self.presence = DiscordPresence(self.settings)
+        self.phoecord = PhoeCordPresenceManager(self.settings)
+        # The Windows media flyout (xmusic.smtc); started once the window exists.
+        self.smtc = None
+        self._last_media: tuple[str, float] = ("", 0.0)
         self.player = Player(self.settings, self.provider, self.engine, self.cache, self.renderer, self.presence)
         from .connect import ConnectClient, GpuHost
 
@@ -194,6 +208,22 @@ class App:
         self.connect.set_rtc_handler(self.gpu_host.handle_signal)
         self.connect.set_host_release_handler(self._on_host_release)
         self.connect.set_yt_sync_handler(self._on_yt_sync_req)
+        self.connect.set_yt_sync_ack_handler(self._on_yt_sync_ack)
+        from .personalization import DesktopChoiceTracker, DesktopPersonalizationStore
+
+        self.personalization = DesktopPersonalizationStore(device_id_fn=lambda: self.connect.device_id)
+        self.personalization.set_history_enabled(bool(self.settings.personalization_enabled))
+        self._prefs_push_timer: threading.Timer | None = None
+        self._prefs_push_lock = threading.Lock()
+        self.choice_tracker = DesktopChoiceTracker(
+            self.personalization, on_bucket_changed=self._schedule_prefs_push,
+        )
+        self.player.attach_choice_tracker(self.choice_tracker)
+        self.connect.set_prefs_handler(
+            self._on_prefs_state,
+            on_cleared=self._on_prefs_cleared,
+            on_account_changed=self._on_prefs_account_changed,
+        )
         self.player.attach_connect(self.connect)
         self.hotkeys = HotkeyManager()
         self.window = None
@@ -232,10 +262,7 @@ class App:
         )
         self.window.events.loaded += self._on_loaded
         self.updater.start()
-        # InPrivate as before (no cookies or site data kept), but in one fixed profile folder: without storage_path
-        # pywebview makes a new %TEMP%\tmpXXXX\EBWebView each run and fails to delete it at exit (WebView2 still
-        # holds its lockfile), which left ~20 MB behind per start.
-        threading.Thread(target=sweep_stale_webview_profiles, name="webview-sweep", daemon=True).start()
+        # InPrivate as before (no cookies or site data kept), in one fixed profile folder so %TEMP% never fills up.
         webview.start(debug=self.debug, private_mode=True, storage_path=str(data_dir() / "webview"),
                       icon=str(ui_dir() / "xmusic.ico"))
         self.shutdown()
@@ -251,9 +278,14 @@ class App:
         if not self._guard_window_url():
             return  # the reloaded local page fires 'loaded' again; startup work waits for it
         self._apply_window_theme()
+        self._start_smtc()
         from .updater import confirm_started
 
-        threading.Thread(target=confirm_started, daemon=True).start()
+        def _startup_housekeeping() -> None:
+            confirm_started()
+            self.phoecord.reconcile_startup()
+
+        threading.Thread(target=_startup_housekeeping, name="startup-housekeeping", daemon=True).start()
         from .integration import ensure_registered
 
         threading.Thread(target=ensure_registered, name="win-integration", daemon=True).start()
@@ -276,12 +308,18 @@ class App:
             return True
         try:
             url = str(win.get_current_url() or "")
-        except Exception:  # noqa: BLE001 - a backend without the call must not break startup
-            log.debug("window URL is unavailable", exc_info=True)
-            return True
+        except Exception:  # noqa: BLE001 - fail closed if the backend URL cannot be read
+            log.warning("window URL is unavailable; reloading local UI")
+            try:
+                win.load_url(str(ui_dir() / "index.html"))
+            except Exception:  # noqa: BLE001
+                log.warning("could not reload the local xMusic UI", exc_info=True)
+            return False
         if _is_local_ui_url(url):
             return True
-        log.warning("xMusic window shows a foreign page (%s); loading the local UI again", url)
+        parsed_bad = urlparse(url)
+        log.warning("xMusic window shows a foreign page (%s://%s); loading the local UI again",
+                    parsed_bad.scheme or "?", parsed_bad.hostname or "?")
         try:
             win.load_url(str(ui_dir() / "index.html"))
         except Exception:  # noqa: BLE001 - a failed reload must not kill the app
@@ -380,7 +418,8 @@ class App:
         # Sound first: the window is gone, and the steps below may hold the audio callback off for seconds, which
         # the engine's watchdog would take for a lost device and reopen the output on the way out.
         steps = (("audio", self.engine.close), ("hotkeys", self.hotkeys.stop), ("gpu host", self.gpu_host.close),
-                 ("connect", self.connect.stop), ("discord", self.presence.close), ("separator", self.renderer.stop),
+                 ("connect", self.connect.stop), ("discord", self.presence.close), ("smtc", self._close_smtc),
+                 ("separator", self.renderer.stop), ("personalization", self._close_personalization),
                  ("cache", self.cache.clear), ("youtube", self.provider.close))
         for name, step in steps:
             t = time.monotonic()
@@ -397,15 +436,15 @@ class App:
             return self.settings.theme == "dark"
         return system_dark()
 
+    def _window_handle(self) -> int:
+        w = self.window
+        hwnd = int(w.native.Handle.ToInt64()) if w is not None and getattr(w, "native", None) is not None else 0
+        return hwnd or ctypes.windll.user32.FindWindowW(None, "xMusic")
+
     def _apply_window_theme(self) -> None:
         """Sync native Windows titlebar dark/light mode (DWMWA_USE_IMMERSIVE_DARK_MODE) with active theme."""
-        w = self.window
-        if w is None:
-            return
         try:
-            hwnd = int(w.native.Handle.ToInt64()) if hasattr(w, "native") and w.native is not None else 0
-            if not hwnd:
-                hwnd = ctypes.windll.user32.FindWindowW(None, "xMusic")
+            hwnd = self._window_handle()
             if not hwnd:
                 return
             val = ctypes.c_int(1 if self._dark() else 0)
@@ -415,6 +454,49 @@ class App:
         except Exception:  # noqa: BLE001
             pass
 
+    def _start_smtc(self) -> None:
+        """The Windows media flyout for this window: what plays, and the buttons under it."""
+        if self.smtc is not None:
+            return
+        hwnd = self._window_handle()
+        if not hwnd:
+            log.info("smtc: no window handle yet")
+            return
+        from .smtc import Smtc
+
+        smtc = Smtc(hwnd, self._on_smtc_button)
+        if not smtc.start():
+            return
+        self.smtc = smtc
+        self.player.smtc = smtc
+        self.player._presence()  # what is playing right now
+
+    def _close_smtc(self) -> None:
+        if self.smtc is not None:
+            self.smtc.close()
+            self.smtc = None
+
+    def _media_action(self, name: str) -> None:
+        """One transport action from a media key or the Windows flyout; a key that reaches both acts once."""
+        now = time.monotonic()
+        if name == self._last_media[0] and now - self._last_media[1] < 0.15:
+            return
+        self._last_media = (name, now)
+        if name == "toggle":
+            self.player.toggle_play()
+        elif name == "next":
+            self.player.next()
+        elif name == "previous":
+            self.player.prev()
+
+    def _on_smtc_button(self, name: str) -> None:
+        if name == "play" and not self.player.engine.playing:
+            self._media_action("toggle")
+        elif name == "pause" and self.player.engine.playing:
+            self._media_action("toggle")
+        elif name in ("next", "previous"):
+            self._media_action(name)
+
     # -- settings -------------------------------------------------------------------------------------------------
     def _step_volume(self, delta: float) -> None:
         self.player.set_volume(min(1.0, max(0.0, self.player.volume_now() + delta)), commit=True)
@@ -423,9 +505,9 @@ class App:
         from .settings import HOTKEY_FIELDS
 
         actions = {
-            "hotkey_play_pause": self.player.toggle_play,
-            "hotkey_next": self.player.next,
-            "hotkey_prev": self.player.prev,
+            "hotkey_play_pause": lambda: self._media_action("toggle"),
+            "hotkey_next": lambda: self._media_action("next"),
+            "hotkey_prev": lambda: self._media_action("previous"),
             "hotkey_instrumental": self.player.toggle_instrumental,
             "hotkey_volume_up": lambda: self._step_volume(VOLUME_STEP),
             "hotkey_volume_down": lambda: self._step_volume(-VOLUME_STEP),
@@ -436,8 +518,9 @@ class App:
             if combo and combo not in bindings:
                 bindings[combo] = actions[name]
         if self.settings.media_keys:
-            bindings.update({"MediaPlayPause": self.player.toggle_play, "MediaNext": self.player.next,
-                             "MediaPrev": self.player.prev})
+            bindings.update({"MediaPlayPause": lambda: self._media_action("toggle"),
+                             "MediaNext": lambda: self._media_action("next"),
+                             "MediaPrev": lambda: self._media_action("previous")})
         taken = [c for c in self.hotkeys.apply(bindings) if not c.startswith("Media")]
         if taken:
             self.player.toast(_("Сочетание {k} занято другой программой", k=", ".join(taken)), "warn")
@@ -450,6 +533,10 @@ class App:
         if {"discord_enabled", "discord_client_id", "discord_show_instrumental"} & set(changed):
             self.presence.refresh()
             self.player._presence()
+        if {"discord_only_xmusic", "discord_keep_custom_status", "discord_client_id"} & set(changed):
+            self.phoecord.sync(explicit=True)
+        if "personalization_enabled" in changed:
+            self.personalization.set_history_enabled(bool(self.settings.personalization_enabled))
         if {"eq_preset", "eq_custom"} & set(changed):
             self.engine.eq.set_gains(self.settings.eq_gains())
         if "audio_quality" in changed:
@@ -472,6 +559,81 @@ class App:
                 name="connect-caps",
                 daemon=True,
             ).start()
+
+    def _close_personalization(self) -> None:
+        with self._prefs_push_lock:
+            timer = self._prefs_push_timer
+            self._prefs_push_timer = None
+        if timer is not None:
+            timer.cancel()
+        self.personalization.close()
+
+    def _schedule_prefs_push(self) -> None:
+        if not self.connect.connected or not self.personalization.history_enabled():
+            return
+        with self._prefs_push_lock:
+            old = self._prefs_push_timer
+            if old is not None:
+                old.cancel()
+            t = threading.Timer(2.0, self._push_prefs_now)
+            t.daemon = True
+            self._prefs_push_timer = t
+            t.start()
+
+    def _on_prefs_account_changed(self, account_id: str | None) -> None:
+        switched = self.personalization.set_account_id(account_id)
+        if switched:
+            self.choice_tracker.reset_for_erase()
+        pending = self.personalization.pending_clear_epoch()
+        if account_id and pending > 0 and self.connect.connected:
+            self.connect.clear_prefs_async(pending)
+
+    def _on_prefs_cleared(self, msg: dict) -> None:
+        self.personalization.confirm_clear(
+            int(msg.get("erase_epoch") or 0),
+            int(msg.get("state_rev") or 0),
+        )
+
+    def _push_prefs_now(self) -> None:
+        if not self.connect.connected or not self.personalization.history_enabled():
+            return
+        pending = self.personalization.pending_clear_epoch()
+        if pending > 0:
+            self.connect.clear_prefs_async(pending)
+            return
+        bucket = self.personalization.build_local_bucket()
+        if bucket["global"] or bucket["impressions"]:
+            self.connect.put_prefs_async(bucket)
+
+    def _on_prefs_state(self, msg: dict) -> None:
+        pending = self.personalization.pending_clear_epoch()
+        remote_epoch = int(msg.get("erase_epoch") or 0)
+        if pending > 0 and remote_epoch < pending:
+            if self.connect.connected:
+                self.connect.clear_prefs_async(pending)
+            return
+        wiped = self.personalization.apply_remote_state(msg)
+        if wiped:
+            self.choice_tracker.reset_for_erase()
+            return
+        if self.connect.connected and self.personalization.history_enabled():
+            did = self.connect.device_id
+            devices = msg.get("devices") if isinstance(msg.get("devices"), dict) else {}
+            remote_seq = int((devices.get(did) or {}).get("seq") or -1) if did else -1
+            if self.personalization.seq() > remote_seq:
+                self._schedule_prefs_push()
+
+    def erase_personalization(self) -> dict:
+        with self._prefs_push_lock:
+            old = self._prefs_push_timer
+            if old is not None:
+                old.cancel()
+                self._prefs_push_timer = None
+        new_epoch = self.personalization.erase_all()
+        self.choice_tracker.reset_for_erase()
+        if self.connect.connected:
+            self.connect.clear_prefs_async(new_epoch)
+        return {"ok": True, "eraseEpoch": new_epoch}
 
     def _on_host_release(self, host: dict | None) -> None:
         """The account's Focus host role went to another device (one host per account): switch hosting off here."""
@@ -562,13 +724,15 @@ class App:
                     log.warning("sign-in window left Google (%s): sent back", host)
                     w.load_url(LOGIN_URL)
                     continue
-                if not url.startswith("https://music.youtube.com"):
+                parsed_yt = urlparse(url)
+                if parsed_yt.scheme != "https" or (parsed_yt.hostname or "").lower() != "music.youtube.com":
                     continue
                 cookies = []
                 for sc in w.get_cookies() or []:
                     for name, m in sc.items():
                         domain = (m["domain"] or ".youtube.com").lower()
-                        if not domain.lstrip(".").endswith("youtube.com"):
+                        dom = domain.lstrip(".")
+                        if dom != "youtube.com" and not dom.endswith(".youtube.com"):
                             continue
                         cookies.append({"name": name, "value": m.value, "domain": domain,
                                         "path": m["path"] or "/", "secure": bool(m["secure"])})
@@ -628,7 +792,7 @@ class App:
             except Exception:  # noqa: BLE001 - the user may have closed the login window
                 return False
 
-        def attempt(prompt: str, timeout: float) -> str | None:
+        def attempt(prompt: str, timeout: float, nonce: str) -> str | None:
             nonlocal last_error
             attempt_cancel = threading.Event()
             done_evt = threading.Event()
@@ -653,7 +817,7 @@ class App:
             threading.Thread(target=watch_url, name="connect-autolink-watch", daemon=True).start()
             try:
                 return google_signin.sign_in(lang=LANG, timeout=timeout, cancel=attempt_cancel,
-                                             open_browser=open_in_window, prompt=prompt, flow="implicit")
+                                             open_browser=open_in_window, prompt=prompt, flow="implicit", nonce=nonce)
             except google_signin.SignInError as e:
                 last_error = "disallowed_useragent" if blocked.is_set() else str(e)
                 log.info("connect-autolink: prompt=%s outcome=%s", prompt, last_error or "cancelled")
@@ -662,10 +826,11 @@ class App:
                 done_evt.set()
 
         try:
-            token = attempt("none", 12)
+            challenge = self.connect.request_auth_challenge("sign_in")
+            token = attempt("none", 12, challenge)
             if token is None and last_error in ("interaction_required", "consent_required",
                                                 "login_required", "account_selection_required"):
-                token = attempt("consent", 180)
+                token = attempt("consent", 180, challenge)
             if token is None:
                 outcome = last_error or "cancelled"
                 self._google_login = {"state": "error" if last_error and last_error != "cancelled" else "idle",
@@ -681,11 +846,7 @@ class App:
             if self.connect.linked:
                 if stored and sub and stored != sub:
                     log.info("connect-autolink: outcome=relink (google identity changed)")
-                    try:
-                        self.connect.sign_out()
-                    except Exception:  # noqa: BLE001 - best effort revoke of the old device
-                        pass
-                    self.connect.login_google_token(token)
+                    self.connect.login_google_token(token, challenge)
                     self.connect.note_google_sub(sub)
                     outcome = "relinked"
                     self._google_login = {"state": "done", "error": "", "action": "auto"}
@@ -696,7 +857,7 @@ class App:
                 log.info("connect-autolink: outcome=already_linked")
                 self._google_login = {"state": "done", "error": "", "action": "auto"}
                 return True, ""
-            self.connect.login_google_token(token)
+            self.connect.login_google_token(token, challenge)
             if sub:
                 self.connect.note_google_sub(sub)
             outcome = "linked"
@@ -755,23 +916,19 @@ class App:
 
         def work() -> None:
             try:
-                token = google_signin.sign_in(lang=LANG, cancel=cancel, flow="implicit")
+                op = "delete" if action == "delete" else "sign_in"
+                challenge = self.connect.request_auth_challenge(op)
+                token = google_signin.sign_in(lang=LANG, cancel=cancel, nonce=challenge)
                 try:
                     sub = str(google_signin._claims(token).get("sub") or "")
                 except google_signin.SignInError:
                     sub = ""
                 if action == "delete":
-                    self.connect.delete_account(token)
+                    self.connect.delete_account(token, challenge)
                     self._google_login = {"state": "done", "error": "", "action": action}
                     self.player.toast(_("Данные синхронизации удалены"))
                     return
-                stored = self.connect.google_sub
-                if self.connect.linked and stored and sub and stored != sub:
-                    try:
-                        self.connect.sign_out()
-                    except Exception:  # noqa: BLE001 - best effort revoke of the old device
-                        pass
-                self.connect.login_google_token(token)
+                self.connect.login_google_token(token, challenge)
                 if sub:
                     self.connect.note_google_sub(sub)
                 self._google_login = {"state": "done", "error": "", "action": action}
@@ -812,17 +969,19 @@ class App:
         uri = yt_sync_uri(self.connect.device_id, sid, key)
         svg = qr_svg(uri)
         with self._yt_sync_lock:
-            self._yt_sync_offer = {"sid": sid, "key": key, "expires": time.monotonic() + ttl, "done": False}
+            self._yt_sync_offer = {"sid": sid, "key": key, "expires": time.monotonic() + ttl,
+                                   "sent": False, "done": False, "error": ""}
         return {"svg": svg, "expiresIn": ttl, "sid": sid}
 
     def yt_sync_qr_state(self) -> dict:
         with self._yt_sync_lock:
             offer = self._yt_sync_offer
             if offer is None:
-                return {"active": False, "done": False, "remaining": 0}
+                return {"active": False, "sent": False, "done": False, "remaining": 0, "error": ""}
             rem = max(0, int(offer["expires"] - time.monotonic()))
-            active = not offer["done"] and rem > 0
-            return {"active": active, "done": bool(offer["done"]), "remaining": rem}
+            active = not offer["done"] and not offer["error"] and rem > 0
+            return {"active": active, "sent": bool(offer["sent"]), "done": bool(offer["done"]),
+                    "remaining": rem, "error": str(offer["error"])}
 
     def cancel_yt_sync_qr(self) -> None:
         with self._yt_sync_lock:
@@ -836,13 +995,15 @@ class App:
         from_did = str(msg.get("from") or "")
         req_id = msg.get("id")
         sid = str(msg.get("sid") or "")
-        if not from_did:
+        challenge = str(msg.get("challenge") or "")
+        if not from_did or not challenge:
             return
         key: bytes | None = None
         with self._yt_sync_lock:
             offer = self._yt_sync_offer
             if (
                 offer is None
+                or offer["sent"]
                 or offer["done"]
                 or time.monotonic() >= offer["expires"]
                 or not hmac.compare_digest(str(offer["sid"]), sid)
@@ -850,7 +1011,7 @@ class App:
                 self.connect.send_yt_sync_res(from_did, req_id, sid, error="expired")
                 return
             key = offer["key"]
-            offer["done"] = True
+            offer["sent"] = True
             offer["key"] = b""
 
         cookies = self.auth.session.load()
@@ -858,9 +1019,29 @@ class App:
         if "__Secure-3PAPISID=" not in header and "SAPISID=" not in header:
             self.connect.send_yt_sync_res(from_did, req_id, sid, error="not_signed_in")
             return
-        nonce, ct = seal_yt_sync(key, sid, from_did, header)
+        nonce, ct = seal_yt_sync(key, sid, self.connect.device_id or "", from_did, challenge, header)
         self.connect.send_yt_sync_res(from_did, req_id, sid, nonce=nonce, ct=ct)
         self.player.toast(_("Сессия YouTube Music передана на телефон"))
+
+    def _on_yt_sync_ack(self, msg: dict) -> None:
+        import hmac
+
+        sid = str(msg.get("sid") or "")
+        ok = bool(msg.get("ok"))
+        err = str(msg.get("error") or "")
+        with self._yt_sync_lock:
+            offer = self._yt_sync_offer
+            if offer is None or not hmac.compare_digest(str(offer["sid"]), sid):
+                return
+            if ok:
+                offer["done"] = True
+                offer["error"] = ""
+            else:
+                offer["error"] = err or "save_failed"
+        if ok:
+            self.player.toast(_("Сессия YouTube Music сохранена на телефоне"))
+        else:
+            self.player.toast(_("Телефон не смог сохранить сессию: {e}", e=err or "save_failed"), "error")
 
     def sign_out(self) -> None:
         self.auth.session.delete()

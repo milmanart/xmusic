@@ -126,17 +126,22 @@ def test_qr_svg_has_white_quiet_zone():
 def test_seal_yt_sync_aes_gcm_roundtrip():
     key = os.urandom(32)
     sid = "sess-42"
+    sender_did = "d_pc1"
     did = "d_phone99"
+    challenge = "ch_qr_1"
     cookies = "SAPISID=abc; __Secure-3PAPISID=def"
-    nonce_b64, ct_b64 = seal_yt_sync(key, sid, did, cookies)
+    nonce_b64, ct_b64 = seal_yt_sync(key, sid, sender_did, did, challenge, cookies)
 
     def b64d(s: str) -> bytes:
         return base64.urlsafe_b64decode(s + "=" * ((4 - len(s) % 4) % 4))
 
-    pt = AESGCM(key).decrypt(b64d(nonce_b64), b64d(ct_b64), f"{sid}:{did}".encode("utf-8"))
+    aad = f"{sid}:{sender_did}:{did}:{challenge}".encode("utf-8")
+    pt = AESGCM(key).decrypt(b64d(nonce_b64), b64d(ct_b64), aad)
     assert pt.decode("utf-8") == cookies
 
     with pytest.raises(InvalidTag):
-        AESGCM(key).decrypt(b64d(nonce_b64), b64d(ct_b64), f"{sid}:d_wrong".encode("utf-8"))
+        AESGCM(key).decrypt(b64d(nonce_b64), b64d(ct_b64), f"{sid}:{sender_did}:d_wrong:{challenge}".encode("utf-8"))
     with pytest.raises(InvalidTag):
-        AESGCM(os.urandom(32)).decrypt(b64d(nonce_b64), b64d(ct_b64), f"{sid}:{did}".encode("utf-8"))
+        AESGCM(key).decrypt(b64d(nonce_b64), b64d(ct_b64), f"{sid}:{sender_did}:{did}:wrong".encode("utf-8"))
+    with pytest.raises(InvalidTag):
+        AESGCM(os.urandom(32)).decrypt(b64d(nonce_b64), b64d(ct_b64), aad)

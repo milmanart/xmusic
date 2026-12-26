@@ -27,10 +27,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import shutil
 import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -120,18 +122,50 @@ def signed_manifest(key: Ed25519PrivateKey, fields: dict) -> tuple[bytes, str]:
     return raw, key.sign(raw).hex()
 
 
-def publish_script(platform: str, keep: list[str], alias: tuple[str, str] | None) -> str:
-    """Shell run on the server after the uploads (as ``.part`` files): put them in place (file first, manifest last)
-    and remove every other version, so the folder always holds one version of each kind."""
+def signed_setup_manifest(key: Ed25519PrivateKey, fields: dict) -> tuple[bytes, str]:
+    """Domain-separated Ed25519 signature (`xmusic-setup-v1\\n`) for installer setup metadata."""
+    raw = json.dumps(fields, ensure_ascii=False, indent=2).encode("utf-8")
+    return raw, key.sign(b"xmusic-setup-v1\n" + raw).hex()
+
+
+def _snapshot_artifact(src: Path) -> tuple[tempfile.TemporaryDirectory, Path]:
+    """Copy an artifact into an immutable per-run ``.release-*`` directory before inspecting or uploading."""
+    stage = tempfile.TemporaryDirectory(prefix=".release-", dir=str(src.parent))
+    snap = Path(stage.name) / src.name
+    shutil.copy2(src, snap)
+    return stage, snap
+
+
+def _installer_manifest(exe: Path) -> dict | None:
+    import struct
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "installer"))
+    from build_installer import pe_unsigned_end
+
+    data = exe.read_bytes()
+    for end in (pe_unsigned_end(data), len(data)):
+        if end < 24 or data[end - 8 : end] != b"XMSETUP1":
+            continue
+        man_len, zip_len = struct.unpack_from("<qq", data, end - 24)
+        if man_len <= 0 or man_len > 1024 * 1024 or zip_len <= 0 or man_len + zip_len + 24 >= end:
+            continue
+        man_off = end - 24 - man_len
+        return json.loads(data[man_off : man_off + man_len].decode("utf-8"))
+    return None
+
+
+def publish_script(platform: str, keep: list[str], alias: tuple[str, str] | None, keep_previous: int = 1) -> str:
+    """Shell run on the server after uploads: publish atomically and retain ``keep_previous`` old versions."""
     d = f"{REMOTE}/{platform}"
     q = shlex.quote
     lines = ["set -eu", f"cd {q(d)}"]
     for name in keep:
-        if name not in ("latest.json", "latest.json.sig"):
+        if name not in ("latest.json", "latest.json.sig", "setup.json", "setup.json.sig"):
             lines.append(f"mv -f {q('.' + name + '.part')} {q(name)}")
-    if "latest.json" in keep:
-        lines.append(f"mv -f {q('.latest.json.sig.part')} latest.json.sig")
-        lines.append(f"mv -f {q('.latest.json.part')} latest.json")
+    for mf in ("latest.json", "setup.json"):
+        if mf in keep:
+            lines.append(f"mv -f {q('.' + mf + '.sig.part')} {q(mf + '.sig')}")
+            lines.append(f"mv -f {q('.' + mf + '.part')} {q(mf)}")
     if alias:
         lines.append(f"ln -sfn {q(alias[1])} {q(alias[0])}")
     kinds = {Path(n).suffix for n in keep if n.startswith("xMusic-")}
@@ -139,8 +173,12 @@ def publish_script(platform: str, keep: list[str], alias: tuple[str, str] | None
         current = [n for n in keep if n.endswith(suffix) and n.startswith("xMusic-")]
         alias_name = alias[0] if alias and alias[0].endswith(suffix) else ""
         keep_args = " ".join(q(n) for n in current + ([alias_name] if alias_name else []))
-        lines.append(f'for f in xMusic-*{suffix}; do [ -e "$f" ] || continue; '
-                     f'case " {keep_args} " in *" $f "*) ;; *) rm -f -- "$f"; echo "removed $f";; esac; done')
+        lines.append(
+            f'_kept_old=0; for f in $(ls -1t xMusic-*{suffix} 2>/dev/null || true); do [ -e "$f" ] || continue; '
+            f'case " {keep_args} " in *" $f "*) continue;; esac; '
+            f'_kept_old=$((_kept_old + 1)); '
+            f'if [ "$_kept_old" -gt {int(max(0, keep_previous))} ]; then rm -f -- "$f"; echo "removed $f"; fi; done'
+        )
     lines.append("rm -f .*.part")
     return "\n".join(lines) + "\n"
 
@@ -190,6 +228,13 @@ def release_windows(args, key: Ed25519PrivateKey) -> int:
         # the pins an installed client installs its next dependencies from, and the launcher it starts through
         z.write(SRC / "requirements.lock", "requirements.lock")
         z.write(SRC / "tools" / "launcher.pyw", "launcher.pyw")
+        # Include the standalone uninstaller so existing OTA installs migrate before using PhoeCord filtering.
+        sys.path.insert(0, str(SRC / "tools" / "installer"))
+        from build_installer import build_standalone_uninstaller
+
+        with tempfile.TemporaryDirectory(prefix="xmusic-unin-") as unin_dir:
+            unin_exe = build_standalone_uninstaller(Path(unin_dir) / "Uninstall xMusic.exe")
+            z.write(unin_exe, "Uninstall xMusic.exe")
     data = buf.getvalue()
     manifest, sig = signed_manifest(key, {"version": v, "file": name, "size": len(data),
                                           "sha256": hashlib.sha256(data).hexdigest(), "notes": args.notes,
@@ -211,7 +256,7 @@ def newest_installer() -> Path | None:
     return found[-1] if found else None
 
 
-def release_installer(args) -> int:
+def release_installer(args, key: Ed25519PrivateKey) -> int:
     exe = Path(args.exe) if args.exe else newest_installer()
     if exe is None or not exe.is_file():
         print("no dist/xMusic-Setup-<v>.exe: run tools/installer/build_installer.py first", file=sys.stderr)
@@ -220,10 +265,30 @@ def release_installer(args) -> int:
     if not m:
         print(f"unexpected installer name {exe.name}", file=sys.stderr)
         return 1
-    checked_version(m.group(1))
-    upload("windows", {exe.name: exe}, alias=(ALIASES["windows"], exe.name))
-    print("download: https://xmusic.milmanart.win/download/windows")
-    return 0
+    ver = checked_version(m.group(1))
+    stage, snap = _snapshot_artifact(exe)
+    try:
+        manifest_inner = _installer_manifest(snap)
+        if not manifest_inner or manifest_inner.get("version") != ver:
+            inner_v = manifest_inner.get("version") if manifest_inner else None
+            print(f"refusing to publish {exe.name}: embedded XMSETUP1 manifest version {inner_v!r} != {ver!r}",
+                  file=sys.stderr)
+            return 1
+        data = snap.read_bytes()
+        setup_meta, setup_sig = signed_setup_manifest(
+            key,
+            {"version": ver, "file": exe.name, "size": len(data),
+             "sha256": hashlib.sha256(data).hexdigest()},
+        )
+        upload(
+            "windows",
+            {exe.name: snap, "setup.json": setup_meta, "setup.json.sig": setup_sig.encode("ascii")},
+            alias=(ALIASES["windows"], exe.name),
+        )
+        print("download: https://xmusic.milmanart.win/download/windows")
+        return 0
+    finally:
+        stage.cleanup()
 
 
 PACKAGE = "win.milmanart.xmusic"
@@ -298,6 +363,8 @@ def inspect_apk(apk: Path) -> tuple[dict, list[str], bool, str | None]:
 def focus_pack_problems(archive: zipfile.ZipFile) -> list[str]:
     """The NPU payload is not in the APK (since 0.1.37): its assets/focus-pack.json must list the quantized model,
     and every file it lists must already be on the server (mobile/tools/publish_focus_pack.py) with that size."""
+    from urllib.parse import urlparse
+
     name = "assets/focus-pack.json"
     if name not in archive.namelist():
         return [f"missing {name}; build with -Pxmusic.release.qnnAssetsDir"]
@@ -307,6 +374,9 @@ def focus_pack_problems(archive: zipfile.ZipFile) -> list[str]:
         base = pack["base"]
     except (ValueError, KeyError, TypeError) as e:
         return [f"bad {name} ({e})"]
+    parsed_base = urlparse(str(base or ""))
+    if parsed_base.scheme != "https" or (parsed_base.hostname or "").lower() != "xmusic.milmanart.win":
+        return [f"{name} uses untrusted base URL: {base!r}"]
     problems = []
     if not any(f.get("kind") == "model" for f in files):
         problems.append(f"{name} lists no Focus model; build with -Pxmusic.release.qnnAssetsDir")
@@ -336,25 +406,34 @@ def release_android(args, key: Ed25519PrivateKey) -> int:
         for problem in stale:
             print(f"  - {problem}", file=sys.stderr)
         return 1
-    info, signers, verified, variant = inspect_apk(apk)
-    problems = apk_problems(info, signers, verified, variant)
-    with zipfile.ZipFile(apk) as archive:
-        problems += focus_pack_problems(archive)
-    if problems:
-        print(f"refusing to publish {apk.name}:", file=sys.stderr)
-        for problem in problems:
-            print(f"  - {problem}", file=sys.stderr)
-        return 1
-    name_v, code, min_sdk = checked_version(info["versionName"]), info["versionCode"], info["minSdk"]
-    data = apk.read_bytes()
-    file = f"xMusic-{name_v}.apk"
-    manifest, sig = signed_manifest(key, {"version": name_v, "versionCode": code, "file": file, "size": len(data),
-                                          "sha256": hashlib.sha256(data).hexdigest(), "notes": args.notes,
-                                          "notes_en": args.notes_en, "minSdk": min_sdk})
-    upload("android", {file: apk, "latest.json": manifest, "latest.json.sig": sig.encode()},
-           alias=(ALIASES["android"], file))
-    print(f"android {name_v} (versionCode {code}) published; download: https://xmusic.milmanart.win/download/android")
-    return 0
+    stage, snap = _snapshot_artifact(apk)
+    try:
+        info, signers, verified, variant = inspect_apk(snap)
+        problems = apk_problems(info, signers, verified, variant)
+        if problems:
+            print(f"refusing to publish {apk.name}:", file=sys.stderr)
+            for problem in problems:
+                print(f"  - {problem}", file=sys.stderr)
+            return 1
+        with zipfile.ZipFile(snap) as archive:
+            problems += focus_pack_problems(archive)
+        if problems:
+            print(f"refusing to publish {apk.name}:", file=sys.stderr)
+            for problem in problems:
+                print(f"  - {problem}", file=sys.stderr)
+            return 1
+        name_v, code, min_sdk = checked_version(info["versionName"]), info["versionCode"], info["minSdk"]
+        data = snap.read_bytes()
+        file = f"xMusic-{name_v}.apk"
+        manifest, sig = signed_manifest(key, {"version": name_v, "versionCode": code, "file": file, "size": len(data),
+                                              "sha256": hashlib.sha256(data).hexdigest(), "notes": args.notes,
+                                              "notes_en": args.notes_en, "minSdk": min_sdk})
+        upload("android", {file: snap, "latest.json": manifest, "latest.json.sig": sig.encode()},
+               alias=(ALIASES["android"], file))
+        print(f"android {name_v} (versionCode {code}) published; download: https://xmusic.milmanart.win/download/android")
+        return 0
+    finally:
+        stage.cleanup()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -369,11 +448,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.target == "android" and not args.apk:
         ap.error("android needs --apk")
+    if args.local_only and args.target != "windows":
+        ap.error("--local-only is only valid for windows")
     if not tests_gate():
         return 1
-    if args.target == "installer":
-        return release_installer(args)
     key = load_key()
+    if args.target == "installer":
+        return release_installer(args, key)
     if args.target == "android":
         return release_android(args, key)
     return release_windows(args, key)

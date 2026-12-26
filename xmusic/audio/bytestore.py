@@ -21,6 +21,14 @@ PAGE_BYTES = 256 * 1024
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)")
 
 
+class StreamChangedError(RuntimeError):
+    """A refreshed stream URL returned a different format or container size and needs a decoder reopen."""
+
+    def __init__(self, new_stream) -> None:
+        super().__init__("stream changed")
+        self.new_stream = new_stream
+
+
 # -- interval helpers (shared with TrackAudio PCM ranges) -------------------------------------------------------------
 def merge_interval(ranges: list[list[int]], a: int, b: int) -> None:
     """Merge half-open ``[a, b)`` into sorted disjoint ``ranges`` in place."""
@@ -90,11 +98,26 @@ class ByteStore:
         self._eof = False
         self._closed = False
         self.error: str | None = None
+        self.stream_changed_to = None
 
     @property
     def bytes_loaded(self) -> int:
         with self._cond:
             return sum(r1 - r0 for r0, r1 in self._ranges)
+
+    @property
+    def allocated_bytes(self) -> int:
+        with self._cond:
+            return len(self._pages) * PAGE_BYTES
+
+    def will_exceed_pages(self, offset: int, length: int, max_bytes: int) -> bool:
+        if offset < 0 or length <= 0:
+            return False
+        with self._cond:
+            p0 = offset // PAGE_BYTES
+            p1 = (offset + length - 1) // PAGE_BYTES
+            new_pages = sum(1 for pidx in range(p0, p1 + 1) if pidx not in self._pages)
+            return (len(self._pages) + new_pages) * PAGE_BYTES > max_bytes
 
     @property
     def ended(self) -> bool:
@@ -127,6 +150,12 @@ class ByteStore:
     def set_error(self, message: str) -> None:
         with self._cond:
             self.error = message
+            self._cond.notify_all()
+
+    def set_stream_changed(self, new_stream) -> None:
+        with self._cond:
+            self.stream_changed_to = new_stream
+            self.error = "stream_changed"
             self._cond.notify_all()
 
     def close(self) -> None:
@@ -310,12 +339,17 @@ class RangeFetcher:
         headers: dict[str, str] | None = None,
         on_progress: Callable[[int, int], None] | None = None,
         chunk_bytes: int = CHUNK_BYTES,
+        refresh_url: Callable[[], object] | None = None,
+        format_id: str = "",
     ) -> None:
         self.store = store
         self.url = url
         self.headers = dict(headers or {})
         self.on_progress = on_progress
         self.chunk_bytes = chunk_bytes
+        self.refresh_url = refresh_url
+        self.format_id = str(format_id or "")
+        self._exact_total: int | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="range-fetch", daemon=True)
 
@@ -346,31 +380,50 @@ class RangeFetcher:
         from ..netspeed import NET
 
         attempts = 0
-        t0 = time.monotonic()
+        refreshes = 0
+        active_s = 0.0
         total_xfer = 0
+        recorded = False
         try:
             while not self._stop.is_set() and not self.store.complete:
                 nxt = self._next_range()
                 if nxt is None:
                     self.store.mark_eof()
-                    NET.record(total_xfer, max(0.01, time.monotonic() - t0))
+                    if total_xfer > 0:
+                        NET.record(total_xfer, max(0.01, active_s))
+                    recorded = True
                     return
                 start, end_excl = nxt
                 headers = {"Accept-Encoding": "identity", **self.headers, "Range": f"bytes={start}-{end_excl - 1}"}
                 req = urllib.request.Request(self.url, headers=headers)
+                req_t0 = time.monotonic()
                 try:
                     with urllib.request.urlopen(req, timeout=20) as resp:
                         cr = resp.headers.get("Content-Range") or ""
                         m = _CONTENT_RANGE_RE.search(cr)
                         if m:
-                            write_off = int(m.group(1))
+                            cr_start = int(m.group(1))
+                            cr_end = int(m.group(2))
+                            if cr_end < cr_start or not (cr_start <= start <= cr_end):
+                                raise ValueError(f"bad Content-Range {cr!r} for byte {start}")
+                            write_off = cr_start
                             if m.group(3) != "*":
-                                self.store.set_content_length(int(m.group(3)))
+                                cr_total = int(m.group(3))
+                                if cr_total <= cr_end:
+                                    raise ValueError(f"bad Content-Range total {cr!r}")
+                                if self._exact_total is not None and cr_total != self._exact_total:
+                                    raise ValueError(f"Content-Range total changed {self._exact_total} -> {cr_total}")
+                                self._exact_total = cr_total
+                                self.store.set_content_length(cr_total)
                         elif resp.status == 200:
                             write_off = 0
                             cl = resp.headers.get("Content-Length")
                             if cl and cl.isdigit():
-                                self.store.set_content_length(int(cl))
+                                cl_val = int(cl)
+                                if self._exact_total is not None and cl_val != self._exact_total:
+                                    raise ValueError(f"Content-Length total changed {self._exact_total} -> {cl_val}")
+                                self._exact_total = cl_val
+                                self.store.set_content_length(cl_val)
                         else:
                             write_off = start
 
@@ -385,11 +438,42 @@ class RangeFetcher:
                             attempts = 0
                             if self.on_progress:
                                 self.on_progress(self.store.bytes_loaded, self.store.content_length)
+                        active_s += max(0.0, time.monotonic() - req_t0)
                         if resp.status == 200 or read_bytes == 0:
                             self.store.mark_eof(write_off + read_bytes)
-                            NET.record(total_xfer, max(0.01, time.monotonic() - t0))
+                            if total_xfer > 0:
+                                NET.record(total_xfer, max(0.01, active_s))
+                            recorded = True
                             return
-                except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+                except urllib.error.HTTPError as e:
+                    active_s += max(0.0, time.monotonic() - req_t0)
+                    if self._stop.is_set():
+                        return
+                    if e.code in (401, 403, 410) and self.refresh_url is not None and refreshes < 2:
+                        refreshes += 1
+                        new_stream = self.refresh_url()
+                        if new_stream is not None and getattr(new_stream, "url", ""):
+                            new_fmt = str(getattr(new_stream, "format_id", "") or "")
+                            new_size = getattr(new_stream, "size", None)
+                            same_fmt = not self.format_id or not new_fmt or new_fmt == self.format_id
+                            same_size = not self._exact_total or not new_size or int(new_size) == self._exact_total
+                            if same_fmt and same_size:
+                                self.url = new_stream.url
+                                self.headers = dict(getattr(new_stream, "headers", None) or {})
+                                attempts = 0
+                                continue
+                            self.store.set_stream_changed(new_stream)
+                            return
+                    attempts += 1
+                    NET.stall()
+                    if attempts > 4:
+                        self.store.set_error(f"сеть: {e}")
+                        return
+                    log.warning("range fetch %d-%d HTTP %s, retry %d", start, end_excl - 1, e.code, attempts)
+                    if self._stop.wait(min(4.0, 0.4 * 2 ** attempts)):
+                        return
+                except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as e:
+                    active_s += max(0.0, time.monotonic() - req_t0)
                     if self._stop.is_set():
                         return
                     attempts += 1
@@ -400,6 +484,8 @@ class RangeFetcher:
                     log.warning("range fetch %d-%d failed (%s), retry %d", start, end_excl - 1, e, attempts)
                     if self._stop.wait(min(4.0, 0.4 * 2 ** attempts)):
                         return
+            if not recorded and not self._stop.is_set() and self.store.complete and total_xfer > 0:
+                NET.record(total_xfer, max(0.01, active_s))
         except Exception as e:  # noqa: BLE001
             if not self._stop.is_set():
                 self.store.set_error(str(e))

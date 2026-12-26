@@ -166,12 +166,13 @@ window.addEventListener("resize", closePopover);
 document.addEventListener("scroll", e => { if (popover && !popover.el.contains(e.target)) closePopover(); }, true);
 
 /* right click on a song or artist name → «Копировать» */
-const COPYABLE = ".np-title, .np-artist, .trow .title, .trow .sub, .hero h1, .tile .t, .tile .s, .artist-link";
+const COPYABLE = ".np-title, .np-artist, .hero h1, .artist-hero h1, .artist-link";
 document.addEventListener("contextmenu", e => {
-  e.preventDefault();
+  if (e.defaultPrevented) return;
   const el = e.target.closest(COPYABLE);
   const text = el && el.textContent.trim();
   if (!text) { closePopover(); return; }
+  e.preventDefault();
   const menu = h("div", { class: "menu glass strong", role: "menu" },
     h("button", { class: "menu-item", role: "menuitem", onclick: async () => {
       closePopover();
@@ -181,6 +182,130 @@ document.addEventListener("contextmenu", e => {
   openPopover(menu, { x: e.clientX, y: e.clientY });
   menu.querySelector("button").focus({ preventScroll: true });
 });
+
+/* ---------- long-press / right-click actions (same flow as the Android action sheet) ---------- */
+function bindLongPress(el, onLongPress) {
+  let timer = 0, sx = 0, sy = 0, fired = false;
+  const cancel = () => { if (timer) { clearTimeout(timer); timer = 0; } };
+  el.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || e.isPrimary === false) return;
+    if (e.target.closest(".acts")) return;
+    fired = false; sx = e.clientX; sy = e.clientY;
+    cancel();
+    const pointerId = e.pointerId;
+    timer = setTimeout(() => {
+      timer = 0; fired = true;
+      try { el.setPointerCapture(pointerId); } catch { /* pointer already gone */ }
+      onLongPress(e.clientX, e.clientY);
+    }, 480);
+  });
+  el.addEventListener("pointermove", e => {
+    if (timer && (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8)) cancel();
+  });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(name => el.addEventListener(name, cancel));
+  el.addEventListener("click", e => {
+    if (!fired) return;
+    fired = false;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+}
+function artistLineOf(t) {
+  return t.artist || (t.artists || []).join(", ") || "";
+}
+function copyTrackText(t) {
+  const artist = artistLineOf(t);
+  return artist ? `${t.title} — ${artist}` : (t.title || "");
+}
+function openSongMenu(t, place) {
+  if (!t || !t.videoId) return;
+  const copy = async () => {
+    closePopover();
+    const text = copyTrackText(t);
+    const r = await api().copy_text(text);
+    toast(r && r.ok ? tr("Скопировано: {x}", { x: text.length > 60 ? text.slice(0, 57) + "…" : text }) : tr("Не удалось скопировать"), r && r.ok ? "info" : "error");
+  };
+  const items = [
+    h("button", { class: "menu-item", role: "menuitem", onclick: async () => {
+      closePopover();
+      const r = await api().play_next(t);
+      if (r && r.error) toast(r.error, "error");
+      else toast(tr("Добавлено в плейлист: {t}", { t: t.title }), "info");
+    } }, icon("next-up"), tr("Добавить в плейлист")),
+    h("button", { class: "menu-item", role: "menuitem", onclick: async () => {
+      closePopover();
+      const r = await api().enqueue(t);
+      if (r && r.error) toast(r.error, "error");
+    } }, icon("queue"), tr("В конец очереди")),
+    h("button", { class: "menu-item", role: "menuitem", onclick: () => { closePopover(); saveOffline([t]); } }, icon("download"), tr("Скачать трек")),
+    h("button", { class: "menu-item", role: "menuitem", onclick: copy }, icon("copy"), tr("Копировать название")),
+  ];
+  const artistName = (t.artists && t.artists[0]) || t.artist || "";
+  const artistId = (t.artistIds || []).find(id => id);
+  if (artistId || artistName) {
+    items.push(h("button", { class: "menu-item", role: "menuitem", onclick: () => { closePopover(); openArtist(artistId || "", artistName); } },
+      icon("user"), tr("Открыть исполнителя")));
+  }
+  if (t.albumId) {
+    items.push(h("button", { class: "menu-item", role: "menuitem", onclick: () => { closePopover(); go("collection", { kind: "album", id: t.albumId, from: railOf(route) }); } },
+      icon("library"), tr("Открыть альбом")));
+  }
+  const menu = h("div", { class: "menu glass strong", role: "menu" }, items);
+  openPopover(menu, place);
+  menu.querySelector("button")?.focus({ preventScroll: true });
+}
+function openTileMenu(item, openFn, place) {
+  const song = item.song || ((item.kind === "song" || (!item.kind && item.videoId)) && item.videoId ? item : null);
+  const items = [];
+  if (song) {
+    items.push(h("button", { class: "menu-item", role: "menuitem", onclick: () => { closePopover(); openFn(); } }, icon("play"), tr("Слушать")));
+    items.push(h("button", { class: "menu-item", role: "menuitem", onclick: async () => {
+      closePopover();
+      const r = await api().play_next(song);
+      if (r && r.error) toast(r.error, "error");
+      else toast(tr("Добавлено в плейлист: {t}", { t: song.title }), "info");
+    } }, icon("next-up"), tr("Добавить в плейлист")));
+    items.push(h("button", { class: "menu-item", role: "menuitem", onclick: async () => {
+      closePopover();
+      const r = await api().enqueue(song);
+      if (r && r.error) toast(r.error, "error");
+    } }, icon("queue"), tr("В конец очереди")));
+    items.push(h("button", { class: "menu-item", role: "menuitem", onclick: async () => {
+      closePopover();
+      const text = copyTrackText(song);
+      const r = await api().copy_text(text);
+      toast(r && r.ok ? tr("Скопировано: {x}", { x: text.length > 60 ? text.slice(0, 57) + "…" : text }) : tr("Не удалось скопировать"), r && r.ok ? "info" : "error");
+    } }, icon("copy"), tr("Копировать название")));
+  } else {
+    items.push(h("button", { class: "menu-item", role: "menuitem", onclick: () => { closePopover(); openFn(); } }, icon("library"), tr("Открыть")));
+    items.push(h("button", { class: "menu-item", role: "menuitem", onclick: async () => {
+      closePopover();
+      const r = await api().copy_text(item.title || "");
+      toast(r && r.ok ? tr("Скопировано: {x}", { x: (item.title || "").length > 60 ? item.title.slice(0, 57) + "…" : item.title }) : tr("Не удалось скопировать"), r && r.ok ? "info" : "error");
+    } }, icon("copy"), tr("Копировать название")));
+  }
+  const menu = h("div", { class: "menu glass strong", role: "menu" }, items);
+  openPopover(menu, place);
+  menu.querySelector("button")?.focus({ preventScroll: true });
+}
+function rowScroll(children, extraClass = "") {
+  const row = h("div", { class: "row-scroll" + (extraClass ? " " + extraClass : "") }, children);
+  const step = () => Math.max(240, row.clientWidth * .8);
+  const prev = h("button", { class: "row-nav prev", type: "button", title: tr("Прокрутить влево"), "aria-label": tr("Прокрутить влево"),
+    onclick: e => { e.stopPropagation(); row.scrollBy({ left: -step(), behavior: reduceMotion.matches ? "auto" : "smooth" }); } }, icon("back"));
+  const next = h("button", { class: "row-nav next", type: "button", title: tr("Прокрутить вправо"), "aria-label": tr("Прокрутить вправо"),
+    onclick: e => { e.stopPropagation(); row.scrollBy({ left: step(), behavior: reduceMotion.matches ? "auto" : "smooth" }); } }, icon("back"));
+  const wrap = h("div", { class: "row-wrap" }, prev, row, next);
+  const update = () => {
+    const max = row.scrollWidth - row.clientWidth;
+    wrap.classList.toggle("can-prev", max > 4 && row.scrollLeft > 4);
+    wrap.classList.toggle("can-next", max > 4 && row.scrollLeft < max - 4);
+  };
+  row.addEventListener("scroll", update, { passive: true });
+  if (window.ResizeObserver) new ResizeObserver(update).observe(row);
+  requestAnimationFrame(update);
+  return wrap;
+}
 
 /* artist names that open the artist's page */
 function openArtist(id, name) {
@@ -256,9 +381,9 @@ function trackRow(t, i, list, ctx, opts = {}) {
       ? h("button", { class: "icon-btn small", title: tr("Убрать из очереди"), onclick: e => { e.stopPropagation(); api().remove(opts.remove); } }, icon("close"))
       : signedIn ? likeButton(t) : null,
   );
-  return h("div", { class: "trow" + (opts.current ? " current" : ""), tabindex: 0, "data-vid": t.videoId,
-    onmouseenter: () => warmSoon(t.videoId), onmouseleave: warmCancel,
-    onclick: () => opts.onclick ? opts.onclick() : api().play(list, i, ctx),
+  const row = h("div", { class: "trow" + (opts.current ? " current" : ""), tabindex: 0, "data-vid": t.videoId,
+    onmouseenter: () => { if (ctx !== "downloads") warmSoon(t.videoId); }, onmouseleave: warmCancel,
+    onclick: () => opts.onclick ? opts.onclick() : api().play(list, i, ctx, opts.meta || null),
     onkeydown: e => { if (e.key === "Enter") e.currentTarget.click(); } },
     h("div", { class: "n", text: String(i + 1) }),
     h("div", { class: "thumb", style: art(t.thumb) }),
@@ -267,15 +392,25 @@ function trackRow(t, i, list, ctx, opts = {}) {
     h("div", { class: "dur", text: t.duration ? fmt(t.duration) : "" }),
     acts,
   );
+  bindLongPress(row, (x, y) => openSongMenu(t, { x, y }));
+  row.addEventListener("contextmenu", e => { e.preventDefault(); e.stopPropagation(); openSongMenu(t, { x: e.clientX, y: e.clientY }); });
+  return row;
+}
+function paintLikeIcon(btn, on) {
+  btn.classList.toggle("on", on);
+  btn.title = on ? tr("Убрать из понравившихся") : tr("Нравится");
+  btn.replaceChildren(icon(on ? "heart" : "heart-o"));
+}
+function syncLikeUI(videoId, like) {
+  document.querySelectorAll(".trow[data-vid]").forEach(row => {
+    if (row.dataset.vid !== videoId) return;
+    const btn = row.querySelector(".like-btn");
+    if (btn) paintLikeIcon(btn, like === "LIKE");
+  });
 }
 function likeButton(t) {
-  const btn = h("button", { class: "icon-btn small" });
-  const paint = () => {
-    const on = t.like === "LIKE";
-    btn.classList.toggle("on", on);
-    btn.title = on ? tr("Убрать из понравившихся") : tr("Нравится");
-    btn.replaceChildren(icon(on ? "heart" : "heart-o"));
-  };
+  const btn = h("button", { class: "icon-btn small like-btn" });
+  const paint = () => paintLikeIcon(btn, t.like === "LIKE");
   btn.onclick = async e => {
     e.stopPropagation();
     const on = t.like !== "LIKE";
@@ -283,13 +418,28 @@ function likeButton(t) {
     if (r && r.error) { toast(r.error, "error"); return; }
     t.like = on ? "LIKE" : "INDIFFERENT";
     paint();
+    if (state && state.track && state.track.videoId === t.videoId) {
+      state.track.like = t.like;
+      renderPlayer(state);
+    }
   };
   paint();
   return btn;
 }
-function trackList(tracks, ctx) {
+function currentHomePlayMeta(from) {
+  if (from === "home" && homeView.filterTitle) {
+    return { source: "home_chip", moodCategoryId: homeView.filterTitle, prompted: true };
+  }
+  if (from === "moods" && homeView.topicTitle) {
+    return { source: "home_chip", moodCategoryId: homeView.topicTitle, prompted: true };
+  }
+  return null;
+}
+
+function trackList(tracks, ctx, meta = null) {
   const cur = state && state.track ? state.track.videoId : null;
-  return h("div", { class: "tracks glass" }, tracks.map((t, i) => trackRow(t, i, tracks, ctx, { current: t.videoId === cur })));
+  return h("div", { class: "tracks glass" }, tracks.map((t, i) =>
+    trackRow(t, i, tracks, ctx, { current: t.videoId === cur, meta })));
 }
 function tile(item, from) {
   const external = item.kind === "profile" ? "https://music.youtube.com/channel/" + encodeURIComponent(item.id)
@@ -298,22 +448,85 @@ function tile(item, from) {
   const isSong = item.kind === "song" || (!item.kind && item.videoId);
   const artwork = h("div", { class: "art", style: art(item.art || item.thumb) });
   const title = h("div", { class: "t", text: item.title });
+  const bindTileActions = (el, openFn) => {
+    bindLongPress(el, (x, y) => openTileMenu(item, openFn, { x, y }));
+    el.addEventListener("contextmenu", e => { e.preventDefault(); e.stopPropagation(); openTileMenu(item, openFn, { x: e.clientX, y: e.clientY }); });
+    return el;
+  };
+  const playMeta = currentHomePlayMeta(from);
   if (isSong) {
     artwork.append(h("span", { class: "play-overlay", "aria-hidden": "true" }, icon("play")));
-    return h("div", { class: "tile glass lift" + (item.wide ? " video-tile" : "") },
-      h("button", { class: "tile-play", title: item.title, onclick: () => api().play([item]),
+    const open = () => api().play([item], 0, null, playMeta);
+    return bindTileActions(h("div", { class: "tile glass lift" + (item.wide ? " video-tile" : "") },
+      h("button", { class: "tile-play", title: item.title, onclick: open,
         onmouseenter: () => warmSoon(item.videoId), onmouseleave: warmCancel }, artwork, title),
-      h("div", { class: "s" }, artistLinks(item)));
+      h("div", { class: "s" }, artistLinks(item))), open);
   }
   const open = () => external ? api().open_link(external) : item.kind === "artist" ? go("artist", { id: item.id, name: item.title, from })
-    : go("collection", { kind: item.kind, id: item.id, title: item.title, subtitle: item.subtitle, art: item.art, from });
-  return h("button", { class: "tile glass lift" + (["artist", "profile"].includes(item.kind) ? " artist" : ""), title: item.title, onclick: open },
-    artwork, title, h("div", { class: "s", text: item.subtitle || "" }));
+    : go("collection", { kind: item.kind, id: item.id, title: item.title, subtitle: item.subtitle, art: item.art, from, meta: playMeta });
+  return bindTileActions(h("button", { class: "tile glass lift" + (["artist", "profile"].includes(item.kind) ? " artist" : ""), title: item.title, onclick: open },
+    artwork, title, h("div", { class: "s", text: item.subtitle || "" })), open);
 }
 
 /* ---------- pages ---------- */
-const homeView = { tab: "feed", explore: "", filter: "", topic: "", revision: 0 };
+const homeView = { tab: "feed", explore: "", filter: "", filterTitle: "", topic: "", topicTitle: "", revision: 0 };
 let homeObserver = null;
+let chipImpressionObserver = null;
+const chipImpressionTimers = new Map();
+const chipReportedSessions = new Set();
+
+function clearChipImpressionWatch() {
+  chipImpressionObserver?.disconnect();
+  chipImpressionObserver = null;
+  for (const t of chipImpressionTimers.values()) clearTimeout(t);
+  chipImpressionTimers.clear();
+}
+
+function watchVisibleMoodChips(container, sessionId, items) {
+  clearChipImpressionWatch();
+  if (!sessionId || !items.length || typeof IntersectionObserver === "undefined") return;
+  const buttons = Array.from(container.querySelectorAll(".home-chip[data-mood-key]"));
+  if (!buttons.length) return;
+  const pending = new Map();
+  let flushTimer = null;
+  const flush = () => {
+    flushTimer = null;
+    if (!pending.size) return;
+    const batch = Array.from(pending.values());
+    pending.clear();
+    api().home_chip_impressions(sessionId, batch).catch(() => {});
+  };
+  chipImpressionObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const btn = entry.target;
+      const key = btn.dataset.moodKey;
+      if (!key) continue;
+      const token = sessionId + "|" + key;
+      if (chipReportedSessions.has(token)) continue;
+      if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
+        if (!chipImpressionTimers.has(token)) {
+          const rank = Number(btn.dataset.moodRank || 0);
+          const tid = setTimeout(() => {
+            chipImpressionTimers.delete(token);
+            if (document.hidden || !btn.isConnected || chipReportedSessions.has(token)) return;
+            const cr = container.getBoundingClientRect();
+            const br = btn.getBoundingClientRect();
+            const visW = Math.min(br.right, cr.right) - Math.max(br.left, cr.left);
+            if (br.width <= 0 || visW / br.width < 0.5) return;
+            chipReportedSessions.add(token);
+            pending.set(key, { canonicalKey: key, rank });
+            if (!flushTimer) flushTimer = setTimeout(flush, 150);
+          }, 1000);
+          chipImpressionTimers.set(token, tid);
+        }
+      } else if (chipImpressionTimers.has(token)) {
+        clearTimeout(chipImpressionTimers.get(token));
+        chipImpressionTimers.delete(token);
+      }
+    }
+  }, { root: container, threshold: [0.5] });
+  for (const btn of buttons) chipImpressionObserver.observe(btn);
+}
 
 async function loadCatalog(active, request) {
   for (let delay = 800; active(); delay = Math.min(delay * 2, 8000)) {
@@ -326,29 +539,49 @@ async function loadCatalog(active, request) {
   return null;
 }
 
-function homeShelf(title, items, compact = false) {
+function homeShelf(title, items, compact = false, tileFrom = "home") {
   if (!items.length) return null;
   const songs = compact ? items.filter(item => item.kind === "song") : [];
   if (songs.length === items.length) {
+    const playMeta = tileFrom === "home" && homeView.filterTitle
+      ? { source: "home_chip", moodCategoryId: homeView.filterTitle, prompted: true }
+      : tileFrom === "moods" && homeView.topicTitle
+        ? { source: "home_chip", moodCategoryId: homeView.topicTitle, prompted: true }
+        : null;
     const groups = [];
     for (let i = 0; i < songs.length; i += 4) {
       groups.push(h("div", { class: "home-track-group" },
-        songs.slice(i, i + 4).map((song, index) => trackRow(song, i + index, songs, null))));
+        songs.slice(i, i + 4).map((song, index) => trackRow(song, i + index, songs, null, { meta: playMeta }))));
     }
     return h("section", { class: "section" },
       h("div", { class: "home-section-head" }, h("div", { class: "section-title", text: title }),
-        h("button", { class: "btn tonal", onclick: () => api().play(songs) }, icon("play"), tr("Слушать всё"))),
-      h("div", { class: "row-scroll home-track-scroll" }, groups));
+        h("button", { class: "btn tonal", onclick: () => api().play(songs, 0, null, playMeta) }, icon("play"), tr("Слушать всё"))),
+      rowScroll(groups, "home-track-scroll"));
   }
   return h("section", { class: "section" }, title && h("div", { class: "section-title", text: title }),
-    h("div", { class: "row-scroll" }, items.map(item => tile(item, "home"))));
+    rowScroll(items.map(item => tile(item, tileFrom))));
 }
 
 function homeChips(items, selected, title, pick, twoRows = false) {
   if (!items.length) return null;
+  let rank = 0;
   const group = h("div", { class: "home-chips" + (twoRows ? " two-rows" : ""), role: "group", "aria-label": title },
-    items.map(item => h("button", { class: "home-chip", "aria-pressed": String(item.params === selected),
-      text: item.title, onclick: () => pick(item.params) })));
+    items.map(item => {
+      const attrs = {
+        class: "home-chip" + (item.isPodcast ? " podcast" : (typeof item.gradient === "number" && item.gradient > 0 ? " ranked" : "")),
+        "aria-pressed": String(item.params === selected),
+        text: item.title,
+        onclick: () => pick(item.params, item),
+      };
+      if (typeof item.gradient === "number" && item.gradient > 0 && !item.isPodcast) {
+        attrs.style = { "--chip-grad": String(item.gradient) };
+      }
+      if (item.canonicalKey && !item.isPodcast && item.params !== "") {
+        attrs["data-mood-key"] = item.canonicalKey;
+        attrs["data-mood-rank"] = String(rank++);
+      }
+      return h("button", attrs);
+    }));
   requestAnimationFrame(() => {
     const picked = group.querySelector('[aria-pressed="true"]');
     if (!picked || !group.isConnected) return;
@@ -361,6 +594,7 @@ function homeChips(items, selected, title, pick, twoRows = false) {
 
 async function pageHome(root) {
   homeObserver?.disconnect();
+  clearChipImpressionWatch();
   const revision = ++homeView.revision;
   const active = () => isCurrent(root) && homeView.revision === revision;
   const cache = pageCache.home ||= { feeds: new Map(), topics: new Map(), explore: new Map() };
@@ -401,13 +635,14 @@ async function pageHome(root) {
     if (!active() || !result) return;
     cache.explore.set(view, result);
     const parts = result.sections.map(shelf => homeShelf(shelf.title || (view === "releases" ? tr("Новые альбомы и синглы") : ""),
-      shelf.items, shelf.compact)).filter(Boolean);
+      shelf.items, shelf.compact, "explore")).filter(Boolean);
     const topicBox = h("div");
     for (const group of result.groups) {
       parts.push(h("section", { class: "section" },
         group.title && h("div", { class: "section-title", text: group.title }),
-        homeChips(group.topics, topic, tr("Настроения и жанры"), params => {
+        homeChips(group.topics, topic, tr("Настроения и жанры"), (params, item) => {
           homeView.topic = params === topic ? "" : params;
+          homeView.topicTitle = params === topic ? "" : (item?.title || "");
           pageHome(root);
         }, true), group.topics.some(x => x.params === topic) ? topicBox : null));
     }
@@ -418,27 +653,55 @@ async function pageHome(root) {
       const shelves = cached || await loadCatalog(active, () => api().mood_playlists(topic));
       if (!active() || !shelves) return;
       cache.topics.set(topic, shelves);
-      topicBox.replaceChildren(...shelves.map(shelf => homeShelf(shelf.title, shelf.items, shelf.compact)).filter(Boolean));
+      topicBox.replaceChildren(...shelves.map(shelf => homeShelf(shelf.title, shelf.items, shelf.compact, "moods")).filter(Boolean));
     }
     return;
   }
 
   const data = await getFeed(filter, guest);
   if (!active() || !data) return;
-  const filters = data.filters.length ? data.filters : cache.feeds.get(keyFor("", guest))?.filters || [];
+  const baseMeta = cache.feeds.get(keyFor("", guest));
+  const filters = data.filters.length ? data.filters : baseMeta?.filters || [];
+  const rankSessionId = data.rankSessionId || baseMeta?.rankSessionId || "";
   const controls = homeChips([{ params: "", title: tr("Все") }, ...filters], filter,
-    tr("Фильтры рекомендаций"), params => {
+    tr("Фильтры рекомендаций"), (params, item) => {
       if (params !== filter) {
         homeView.filter = params;
+        homeView.filterTitle = params ? (item?.title || "") : "";
         reOpen();
       }
     });
   const list = h("div", { class: "home-shelves" });
   box.replaceChildren(...(filters.length ? [controls, list] : [list]));
+  if (controls && rankSessionId && filters.length) {
+    watchVisibleMoodChips(controls, rankSessionId, filters);
+  }
   const seen = new Set();
   const append = sections => {
     let count = 0;
     for (const section of sections) {
+      const topics = section.topics || [];
+      if (topics.length) {
+        const topicKey = "topics:" + section.title + ":" + JSON.stringify(topics.map(t => t.params));
+        if (!seen.has(topicKey)) {
+          seen.add(topicKey);
+          const chips = homeChips(topics, "", tr("Рекомендуемые жанры"), (params, item) => {
+            homeView.tab = "explore";
+            homeView.explore = "moods";
+            homeView.topic = params;
+            homeView.topicTitle = item?.title || "";
+            homeView.filter = "";
+            homeView.filterTitle = "";
+            reOpen();
+          }, true);
+          if (chips) {
+            list.append(h("section", { class: "section" },
+              section.title && h("div", { class: "section-title", text: tr(section.title) }), chips));
+            count++;
+          }
+        }
+      }
+      if (!(section.items || []).length) continue;
       const signature = JSON.stringify([section.title, section.items.map(item => [item.kind, item.id || item.videoId])]);
       if (seen.has(signature)) continue;
       seen.add(signature);
@@ -472,11 +735,35 @@ async function pageHome(root) {
   observeNext();
 }
 
-const searchState = { q: "", result: null };
+const searchState = { q: "", tab: "all", result: null };
 async function pageSearch(root) {
   root.append(h("div", { class: "page-title", text: tr("Поиск") }));
   const input = h("input", { class: "field", placeholder: tr("Песни, альбомы, исполнители"), value: searchState.q, autofocus: true });
+  const tabsBox = h("div", { class: "search-tabs" });
   const results = h("div");
+  const SEARCH_TABS = [
+    ["all", "Все"],
+    ["songs", "Песни"],
+    ["videos", "Видео"],
+    ["artists", "Исполнители"],
+    ["albums", "Альбомы"],
+    ["playlists", "Плейлисты"],
+  ];
+  const drawTabs = () => {
+    const chips = homeChips(
+      SEARCH_TABS.map(([params, label]) => ({ params, title: tr(label) })),
+      searchState.tab,
+      tr("Фильтры поиска"),
+      params => {
+        if (searchState.tab !== params) {
+          searchState.tab = params;
+          drawTabs();
+          if (searchState.result) showResults(searchState.result);
+        }
+      },
+    );
+    tabsBox.replaceChildren(...(chips ? [chips] : []));
+  };
   const run = async () => {
     const q = input.value.trim();
     if (!q) return;
@@ -488,39 +775,129 @@ async function pageSearch(root) {
     searchState.result = r;
     showResults(r);
   };
+  const emptyCard = () => h("div", { class: "empty glass card" }, h("div", { class: "big", text: tr("Ничего не нашлось") }));
   const showResults = r => {
+    const tab = searchState.tab || "all";
+    const songs = r.songs || [];
+    const videos = r.videos || [];
+    const artists = r.artists || [];
+    const albums = r.albums || [];
+    const playlists = r.playlists || [];
+    if (tab === "songs") {
+      results.replaceChildren(songs.length ? h("section", { class: "section" }, trackList(songs, "search")) : emptyCard());
+      return;
+    }
+    if (tab === "videos") {
+      results.replaceChildren(videos.length ? h("section", { class: "section" }, trackList(videos, "search")) : emptyCard());
+      return;
+    }
+    if (tab === "artists") {
+      results.replaceChildren(artists.length
+        ? h("section", { class: "section" }, h("div", { class: "grid-tiles" }, artists.map(a => tile(a, "search"))))
+        : emptyCard());
+      return;
+    }
+    if (tab === "albums") {
+      results.replaceChildren(albums.length
+        ? h("section", { class: "section" }, h("div", { class: "grid-tiles" }, albums.map(a => tile(a, "search"))))
+        : emptyCard());
+      return;
+    }
+    if (tab === "playlists") {
+      results.replaceChildren(playlists.length
+        ? h("section", { class: "section" }, h("div", { class: "grid-tiles" }, playlists.map(p => tile(p, "search"))))
+        : emptyCard());
+      return;
+    }
     const parts = [];
-    if (r.songs.length) parts.push(h("section", { class: "section" }, h("div", { class: "section-title", text: tr("Песни") }), trackList(r.songs, "search")));
-    if (r.albums.length) parts.push(h("section", { class: "section" }, h("div", { class: "section-title", text: tr("Альбомы") }), h("div", { class: "row-scroll" }, r.albums.map(a => tile(a, "search")))));
-    if (r.playlists.length) parts.push(h("section", { class: "section" }, h("div", { class: "section-title", text: tr("Плейлисты") }), h("div", { class: "row-scroll" }, r.playlists.map(p => tile(p, "search")))));
-    results.replaceChildren(...(parts.length ? parts : [h("div", { class: "empty glass card" }, h("div", { class: "big", text: tr("Ничего не нашлось") }))]));
+    const norm = value => String(value || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const firstVideo = videos[0];
+    const qNorm = norm(searchState.q), vNorm = norm(firstVideo && firstVideo.title);
+    const qTokens = qNorm.split(" ").filter(t => t.length > 2);
+    const topHit = firstVideo && qNorm && (vNorm.includes(qNorm) || qNorm.includes(vNorm) ||
+      (qTokens.length > 0 && qTokens.filter(t => vNorm.includes(t)).length >= Math.ceil(qTokens.length * .6)));
+    const videoSection = videos.length ? h("section", { class: "section" },
+      h("div", { class: "section-title", text: tr("Видео") }), trackList(videos, "search")) : null;
+    if (topHit) parts.push(videoSection);
+    if (songs.length) parts.push(h("section", { class: "section" }, h("div", { class: "section-title", text: tr("Песни") }), trackList(songs, "search")));
+    if (!topHit && videoSection) parts.push(videoSection);
+    if (artists.length) parts.push(h("section", { class: "section" }, h("div", { class: "section-title", text: tr("Исполнители") }), rowScroll(artists.map(a => tile(a, "search")))));
+    if (albums.length) parts.push(h("section", { class: "section" }, h("div", { class: "section-title", text: tr("Альбомы") }), rowScroll(albums.map(a => tile(a, "search")))));
+    if (playlists.length) parts.push(h("section", { class: "section" }, h("div", { class: "section-title", text: tr("Плейлисты") }), rowScroll(playlists.map(p => tile(p, "search")))));
+    results.replaceChildren(...(parts.length ? parts : [emptyCard()]));
   };
   input.addEventListener("keydown", e => { if (e.key === "Enter") run(); });
-  root.append(h("div", { class: "search-box" }, icon("search"), input), results);
+  drawTabs();
+  root.append(h("div", { class: "search-box" }, icon("search"), input), tabsBox, results);
   if (searchState.result) showResults(searchState.result);
   setTimeout(() => input.focus(), 30);
 }
 
 const libraryView = { tab: "", category: "", order: "", revision: 0 };
+async function saveOffline(tracks, group = "", title = "") {
+  try {
+    const data = await api().offline();
+    if (!data.folder) {
+      toast(tr("Выбери папку со своей музыкой. Имена файлов — Исполнитель - Название или ID трека."));
+      if (!await api().offline_folder()) return;
+    }
+    toast(tr("Сохраняю…"));
+    const r = await api().offline_save(tracks, group, title);
+    if (r.error) throw Error();
+    toast(r.saved ? tr("Сохранено {n} из {total}", { n: r.saved, total: r.total }) : tr("Файл не найден или недоступен"),
+      r.saved ? "info" : "warn");
+  } catch { toast(tr("Не удалось сохранить"), "error"); }
+}
+
+async function downloadsPage(root, active) {
+  const data = await api().offline();
+  if (!active()) return;
+  const redraw = () => { if (active()) pageLibrary(root); };
+  const total = data.saved.reduce((n, item) => n + item.size, 0);
+  const summary = h("div", { class: "glass card" },
+    h("div", { class: "home-actions" },
+      h("button", { class: "btn tonal", onclick: () => go("settings", { tab: "downloads" }) }, tr("Настройки загрузок")),
+      h("span", { class: "muted", text: tr("Режим сохранения, лимит памяти и папка с музыкой — в Настройках → Загрузки") })));
+  root.append(summary);
+  if (!data.saved.length) { root.append(h("div", { class: "empty", text: tr("Пока нет загрузок") })); return; }
+  const byId = new Map(data.saved.map(entry => [entry.track.videoId, entry]));
+  const box = h("section", { class: "section" });
+  const display = entries => {
+    const tracks = entries.map(e => e.track);
+    box.replaceChildren(h("div", { class: "tracks glass" }, tracks.map((track, i) => {
+      const row = trackRow(track, i, tracks, "downloads", { current: state?.track?.videoId === track.videoId });
+      row.querySelector(".album").textContent = tr(entries[i].manual ? "Вручную" : "Умные загрузки");
+      row.querySelector(".acts").replaceChildren(h("button", { class: "icon-btn small", title: tr("Удалить загрузку"),
+        onclick: async e => {
+          e.stopPropagation();
+          const r = await api().offline_remove(track.videoId);
+          if (r?.error) toast(r.error, "error"); else redraw();
+        } }, icon("close")));
+      return row;
+    })));
+  };
+  const choices = [[data.saved, tr("Все загрузки") + " · " + (total / 1048576).toFixed(1) + " " + tr("МБ")],
+    [data.saved.filter(e => !e.manual), tr("Умные загрузки")],
+    ...data.lists.map(list => [list.ids.map(id => byId.get(id)).filter(Boolean), list.title])];
+  root.append(h("div", { class: "home-actions" }, choices.filter(([items]) => items.length).map(([items, title]) =>
+    h("button", { class: "btn tonal", onclick: () => display(items) }, title))), box);
+  display(data.saved);
+}
+
 async function pageLibrary(root) {
   const revision = ++libraryView.revision;
   const active = () => isCurrent(root) && revision === libraryView.revision;
   root.replaceChildren(h("div", { class: "page-title", text: tr("Библиотека") }));
-  if (!signedIn) {
-    root.append(h("div", { class: "empty glass card" },
-      h("div", { class: "big", text: tr("Ваша музыка — после входа") }),
-      h("button", { class: "btn primary", onclick: beginLogin }, icon("user"), tr("Войти через Google"))));
-    return;
-  }
   const { tab, category, order } = libraryView;
   const show = patch => { Object.assign(libraryView, patch); pageLibrary(root); };
   root.append(h("div", { class: "home-actions" }, segment(
     [["", tr("Библиотека")], ["downloads", tr("Скачанное")], ["uploads", tr("Загруженное")]], tab,
     value => show({ tab: value }))));
-  if (tab === "downloads") {
+  if (tab === "downloads") return downloadsPage(root, active);
+  if (!signedIn) {
     root.append(h("div", { class: "empty glass card" },
-      h("div", { class: "big", text: tr("Скачанные треки YouTube Music хранятся на устройстве") }),
-      h("button", { class: "btn tonal", onclick: () => api().open_link("https://music.youtube.com/library") }, tr("Открыть YouTube Music"))));
+      h("div", { class: "big", text: tr("Ваша музыка — после входа") }),
+      h("button", { class: "btn primary", onclick: beginLogin }, icon("user"), tr("Войти через Google"))));
     return;
   }
   const choices = [["", "Все"], ["playlists", "Плейлисты"], ["songs", "Песни"], ["albums", "Альбомы"],
@@ -579,7 +956,8 @@ async function pageCollection(root, arg) {
   if (!isCurrent(root)) return;
   if (data.error) { box.replaceChildren(errorCard(data.error)); return; }
   const ctx = (arg.kind || "playlist") + ":" + (arg.id || "liked");
-  const shuffle = () => { const a = data.tracks.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } api().play(a, 0, ctx); };
+  const playMeta = arg.meta || null;
+  const shuffle = () => { const a = data.tracks.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } api().play(a, 0, ctx, playMeta); };
   box.replaceChildren(
     h("div", { class: "hero" },
       arg.kind === "liked" ? h("div", { class: "art liked-art" }, icon("heart")) : h("div", { class: "art", style: art(data.art || arg.art) }),
@@ -588,9 +966,11 @@ async function pageCollection(root, arg) {
         h("h1", { text: data.title || arg.title }),
         h("div", { class: "muted", text: [data.subtitle || arg.subtitle, tr("{n} треков", { n: data.tracks.length })].filter(Boolean).join(" · ") }),
         h("div", { class: "actions" },
-          h("button", { class: "btn primary", disabled: !data.tracks.length, onclick: () => api().play(data.tracks, 0, ctx) }, icon("play"), tr("Слушать")),
-          h("button", { class: "btn tonal", disabled: data.tracks.length < 2, onclick: shuffle }, icon("shuffle"), tr("Перемешать"))))),
-    data.tracks.length ? trackList(data.tracks, ctx) : h("div", { class: "empty glass card", text: tr("Здесь пока пусто") }));
+          h("button", { class: "btn primary", disabled: !data.tracks.length, onclick: () => api().play(data.tracks, 0, ctx, playMeta) }, icon("play"), tr("Слушать")),
+          h("button", { class: "btn tonal", disabled: data.tracks.length < 2, onclick: shuffle }, icon("shuffle"), tr("Перемешать")),
+          h("button", { class: "btn tonal", disabled: !data.tracks.length, onclick: () => saveOffline(data.tracks, ctx, data.title || arg.title) },
+            icon("download"), tr(arg.kind === "album" ? "Скачать альбом" : "Скачать плейлист"))))),
+    data.tracks.length ? trackList(data.tracks, ctx, playMeta) : h("div", { class: "empty glass card", text: tr("Здесь пока пусто") }));
 }
 
 async function pageArtist(root, arg) {
@@ -604,16 +984,16 @@ async function pageArtist(root, arg) {
   const shuffle = () => { const a = data.tracks.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } api().play(a, 0, ctx); };
   const from = railOf(route);
   const shelf = (title, items) => items && items.length
-    ? h("section", { class: "section" }, h("div", { class: "section-title", text: title }), h("div", { class: "row-scroll" }, items.map(it => tile(it, from))))
+    ? h("section", { class: "section" }, h("div", { class: "section-title", text: title }), rowScroll(items.map(it => tile(it, from))))
     : null;
   const about = data.description ? h("div", { class: "artist-about muted", title: data.description, text: data.description }) : null;
+  const heroArt = data.art || (data.tracks[0] && (data.tracks[0].art || data.tracks[0].thumb)) || "";
   box.replaceChildren(
-    h("div", { class: "hero" },
-      h("div", { class: "art round", style: art(data.art) }),
-      h("div", { style: { minWidth: 0 } },
+    h("section", { class: "artist-hero", style: art(heroArt) },
+      h("div", { class: "artist-hero-body" },
         h("div", { class: "kind", text: tr("Исполнитель") }),
         h("h1", { text: data.title }),
-        data.subtitle ? h("div", { class: "muted", text: data.subtitle }) : null,
+        data.subtitle ? h("div", { class: "artist-hero-sub", text: data.subtitle }) : null,
         h("div", { class: "actions" },
           h("button", { class: "btn primary", disabled: !data.tracks.length, onclick: () => api().play(data.tracks, 0, ctx) }, icon("play"), tr("Слушать")),
           h("button", { class: "btn tonal", disabled: data.tracks.length < 2, onclick: shuffle }, icon("shuffle"), tr("Перемешать"))))),
@@ -667,7 +1047,7 @@ async function renderQueue(box, active) {
 /* ---------- settings ---------- */
 async function pageSettings(root) {
   root.append(h("div", { class: "page-title", text: tr("Настройки") }));
-  const [s, acc] = await Promise.all([api().settings(), api().account()]);
+  const [s, acc, offline] = await Promise.all([api().settings(), api().account(), api().offline()]);
   if (!isCurrent(root)) return;
   settingsCache = s;
   const save = async values => { settingsCache = await api().save_settings(values); applyTheme(); return settingsCache; };
@@ -713,10 +1093,41 @@ async function pageSettings(root) {
   const cid = h("input", { class: "field", style: { maxWidth: "260px" }, placeholder: tr("встроенное"), value: s.discord_client_id || "", inputmode: "numeric" });
   cid.addEventListener("change", () => save({ discord_client_id: cid.value.replace(/\D/g, "") }));
   const discordStatus = h("div", { class: "status-line", id: "discordStatus" });
+  const customStatusSwitch = switchEl(s.discord_keep_custom_status !== false, v => save({ discord_keep_custom_status: v }));
+  const customStatusRow = row(
+    tr("Показывать Custom Status"),
+    tr("Если выключено — скрывает и ваш текстовый статус, оставляя в Discord только xMusic"),
+    customStatusSwitch,
+  );
+  const syncCustomStatusRow = on => {
+    const inp = customStatusSwitch.querySelector("input");
+    if (inp) inp.disabled = !on;
+    customStatusRow.style.opacity = on ? "" : "0.5";
+    customStatusRow.style.pointerEvents = on ? "" : "none";
+  };
+  syncCustomStatusRow(!!s.discord_only_xmusic);
+  const discordFilterRetry = h("button", {
+    class: "btn tonal",
+    text: tr("Повторить"),
+    hidden: true,
+    onclick: async () => { await api().retry_discord_filter(); },
+  });
+  const discordFilterText = h("span");
+  const discordFilterStatus = h("div", { class: "status-line has-action", id: "discordFilterStatus", hidden: true },
+    discordFilterText,
+    discordFilterRetry,
+  );
   const discord = h("div", { class: "card glass" }, h("h2", { text: tr("Статус в Discord") }),
     row(tr("Показывать, что я слушаю"), tr("«Слушает YouTube Music»: песня, исполнитель, обложка и полоса времени"), switchEl(s.discord_enabled, v => save({ discord_enabled: v }))),
     row(tr("Отмечать «Фокус»"), tr("Друзья увидят, что вы в режиме фокуса"), switchEl(s.discord_show_instrumental, v => save({ discord_show_instrumental: v }))),
+    row(
+      tr("Показывать в Discord только xMusic"),
+      tr("Скрывает в Discord все статусы и активности (игры, Spotify и прочее), кроме нашего приложения. Работает в Discord Phoenix через PhoeCord"),
+      switchEl(s.discord_only_xmusic, v => { syncCustomStatusRow(v); save({ discord_only_xmusic: v }); }),
+    ),
+    customStatusRow,
     discordStatus,
+    discordFilterStatus,
     h("details", { class: "more" }, h("summary", { text: tr("Своё приложение Discord (необязательно)") }),
       row("Application ID", tr("Пусто — встроенное приложение xMusic"), cid)));
 
@@ -735,6 +1146,27 @@ async function pageSettings(root) {
 
   const about = h("div", { class: "card glass" }, h("h2", { text: tr("О программе") }),
     h("div", { class: "muted", text: tr("xMusic {v} — открытый клиент YouTube Music для Windows с режимом фокуса (MDX-Net Inst HQ 4, ONNX). Шрифт Onest (OFL).", { v: s.version || "" }) }));
+  // The sidebar button only shows while a new version waits; this one checks on demand.
+  const updateNote = h("div", { class: "status-line", hidden: true });
+  const updateCheck = h("button", { class: "btn tonal", text: tr("Проверить обновления"), onclick: async () => {
+    updateCheck.disabled = true;
+    updateNote.hidden = false;
+    updateNote.textContent = tr("Проверяю…");
+    try {
+      const u = await api().update_check();
+      renderUpdate(u);
+      updateNote.textContent = !u || u.state === "error" ? ((u && u.error) || tr("Не удалось проверить обновления"))
+        : u.state === "available" ? tr("Доступна версия {v}", { v: u.version })
+        : u.state === "idle" ? tr("Установлена последняя версия")
+        : tr("Проверка обновлений доступна только в установленной версии",
+            "Update checks are available in the installed build only");
+    } catch {
+      updateNote.textContent = tr("Не удалось проверить обновления");
+    } finally {
+      updateCheck.disabled = false;
+    }
+  } });
+  about.append(updateCheck, updateNote);
 
   const devices = devicesCard(s, save, row);
 
@@ -761,10 +1193,77 @@ async function pageSettings(root) {
   });
   developer.append(developerToggle, diagnostics);
 
+  // Saved songs: mode (manual / smart), storage budget and music folder — the same card as Android Settings → Downloads.
+  const downloadsPanel = h("div", { class: "settings", "data-tab": "downloads" });
+  const drawDownloads = off => {
+    if (!off) return;
+    const limitOptions = [[500 * 1048576, tr("500 МБ")], [1073741824, tr("1 ГБ")],
+      [2147483648, tr("2 ГБ")], [5368709120, tr("5 ГБ")]];
+    const usedMb = Math.round(off.saved.reduce((n, item) => n + item.size, 0) / 1048576);
+    const limitMb = Math.round((off.maxBytes || 524288000) / 1048576);
+    const refresh = async () => drawDownloads(await api().offline());
+    const smart = segment([["off", tr("Вручную")], ["on", tr("Умное")]], off.smart ? "on" : "off", async value => {
+      const on = value === "on";
+      if (on && !off.folder && !await api().offline_folder()) { await refresh(); return; }
+      await api().offline_smart(on);
+      await refresh();
+    });
+    const limits = h("div", { class: "home-actions" }, limitOptions.map(([bytes, label]) =>
+      h("button", { class: "btn " + ((off.maxBytes || 524288000) === bytes ? "primary" : "tonal"), text: label,
+        onclick: async () => {
+          const next = await api().offline_limit(bytes);
+          drawDownloads(next || await api().offline());
+        } })));
+    const folder = h("button", { class: "btn tonal", text: tr(off.folder ? "Сменить папку" : "Подключить папку"),
+      onclick: async () => { if (await api().offline_folder()) await refresh(); } });
+    downloadsPanel.replaceChildren(h("div", { class: "card glass" }, h("h2", { text: tr("Сохранение песен") }),
+      row(tr("Режим"), tr("Вручную — только выбранные вами треки. Умное — автоматически сохраняет любимые треки (4+ прослушивания за 30 дней) и удаляет не прослушанные за 30 дней в пределах лимита."), smart),
+      h("div", { class: "section-title", text: tr("Максимум памяти") }),
+      h("p", { class: "muted", text: tr("Занято {used} МБ из {limit} МБ · {n} треков", { used: usedMb, limit: limitMb, n: off.saved.length }) }),
+      limits,
+      row(tr("Папка с музыкой"), tr(off.folder ? "Подключена" : "Не подключена") + (off.folder ? ": " + off.folder : ""), folder),
+      h("p", { class: "muted", text: tr("Своя музыка в WebM Opus. Имя файла — Исполнитель - Название или ID трека. Ручные загрузки не удаляются автоматически.") })));
+  };
+  drawDownloads(offline);
+
+  const prefsNote = h("div", { class: "status-line", hidden: true });
+  const erasePrefsBtn = h("button", {
+    class: "btn tonal",
+    text: tr("Стереть историю предпочтений"),
+    onclick: async () => {
+      erasePrefsBtn.disabled = true;
+      try {
+        await api().personalization_erase();
+        if (pageCache.home?.feeds) pageCache.home.feeds.clear();
+        chipReportedSessions.clear();
+        prefsNote.hidden = false;
+        prefsNote.className = "status-line ok";
+        prefsNote.textContent = tr("История предпочтений очищена");
+      } catch {
+        prefsNote.hidden = false;
+        prefsNote.className = "status-line err";
+        prefsNote.textContent = tr("Не удалось очистить историю");
+      } finally {
+        erasePrefsBtn.disabled = false;
+      }
+    },
+  });
+  const personalizationCard = h("div", { class: "card glass" },
+    h("h2", { text: tr("Персонализация и предпочтения") }),
+    row(
+      tr("Учитывать историю настроений"),
+      tr("Запоминает ваши выборы по времени суток, дням недели и месяцам и синхронизирует их с аккаунтом Connect. На Android дополнительно учитываются датчики"),
+      switchEl(s.personalization_enabled !== false, v => save({ personalization_enabled: v })),
+    ),
+    h("div", { class: "home-actions", style: { marginTop: "10px", marginBottom: "0" } }, erasePrefsBtn),
+    prefsNote,
+  );
+
   // Categories on top, like Главная's «Для вас / Навигатор»: every panel is built once, switching only shows it.
   const panels = {
-    general: h("div", { class: "settings", "data-tab": "general" }, account, devices, appearance, discord, about, developer),
+    general: h("div", { class: "settings", "data-tab": "general" }, account, devices, personalizationCard, appearance, discord, about, developer),
     playback: h("div", { class: "settings", "data-tab": "playback" }, quality, eqCard, inst),
+    downloads: downloadsPanel,
     keys: h("div", { class: "settings", "data-tab": "keys" }, keys),
   };
   const arg = route.arg || {};
@@ -785,7 +1284,7 @@ async function pageSettings(root) {
   updateSettingsStatus();
 }
 
-const SETTINGS_TABS = [["general", "Общие"], ["playback", "Воспроизведение"], ["keys", "Горячие клавиши"]];
+const SETTINGS_TABS = [["general", "Общие"], ["playback", "Звук"], ["downloads", "Загрузки"], ["keys", "Горячие клавиши"]];
 let settingsTab = "general";
 
 /* Global hotkeys (Win32 RegisterHotKey on the Python side): each action has one combo, a combo has one action. */
@@ -833,7 +1332,7 @@ function devicesCard(s, save, row) {
   const c = (state && state.connect) || {};
   const hostId = c.host ? c.host.device_id : null;
   if (c.linked) {
-    const devs = (c.devices || []).filter(d => d.online);
+    const devs = [...(c.devices || [])].sort((a, b) => Number(!!b.online) - Number(!!a.online));
     if (devs.length) {
       const list = h("div", { class: "dev-list" }, devs.map(d => {
         const sub = [d.platform, d.online ? tr("в сети") : tr("не в сети"), d.is_active ? tr("активно") : null,
@@ -858,6 +1357,9 @@ function devicesCard(s, save, row) {
   devName.addEventListener("change", () => save({ connect_device_name: devName.value.trim() }));
   card.append(
     row(tr("Имя устройства"), null, devName),
+    // A wrong address shows up as an empty device list, so the one in use is visible here (it lives in settings.json).
+    row(tr("Адрес сервера"), tr("Из файла настроек; при неверном адресе список устройств пуст"),
+      h("div", { class: "muted", text: s.connect_url || tr("встроенный") })),
     // one Focus host per account: switching it on here moves the role from the other device (docs §5)
     row(tr("Хост Фокуса"),
       hostId && hostId !== c.deviceId && c.host.name
@@ -1074,6 +1576,30 @@ function updateSettingsStatus() {
     ds.className = "status-line " + cls;
     ds.textContent = text;
   }
+  const dfs = $("#discordFilterStatus");
+  if (dfs && state.discordFilter) {
+    const f = state.discordFilter;
+    const st = f.status || "off";
+    const map = {
+      off: ["", ""],
+      applying: ["", tr("Применяю фильтр Discord…")],
+      configured: ["ok", tr("Фильтр «только xMusic» настроен в PhoeCord")],
+      classic_discord: ["warn", tr("Запущен классический Discord — закройте его полностью из трея и откройте Discord Phoenix через PhoeCord")],
+      restart_required: ["warn", tr("Фильтр установлен — перезапустите Discord Phoenix, чтобы он применился")],
+      missing: ["warn", tr("PhoeCord не найден — фильтр работает в Discord Phoenix через PhoeCord")],
+      unsupported: ["warn", tr("Неподдерживаемая конфигурация PhoeCord — фильтр не изменён")],
+      conflict: ["warn", tr("В PhoeCord уже стоит изменённая копия плагина — не перезаписываю")],
+      busy: ["warn", tr("PhoeCord сейчас занят другим действием")],
+      error: ["err", f.detail ? tr("Ошибка фильтра Discord: {e}", { e: f.detail }) : tr("Ошибка фильтра Discord")],
+    };
+    const [cls, text] = map[st] || ["", st];
+    dfs.hidden = !text;
+    dfs.className = "status-line has-action" + (cls ? " " + cls : "");
+    const textEl = dfs.querySelector("span");
+    const retryBtn = dfs.querySelector("button");
+    if (textEl) textEl.textContent = text;
+    if (retryBtn) retryBtn.hidden = !(st === "error" || st === "busy");
+  }
 }
 
 /* ---------- theme ---------- */
@@ -1089,7 +1615,7 @@ function applyTheme() {
 darkMQ.addEventListener("change", applyTheme);
 
 /* ---------- player bar ---------- */
-let state = null, signedIn = false, lastVid = null, lastRanges = "", lastQueueVer = -1, seekDrag = null, volDrag = false;
+let state = null, signedIn = false, lastVid = null, lastRanges = "", lastQueueVer = -1, seekDrag = null, volDrag = false, likeBusy = false;
 const glow = h("div", { class: "player-glow" });
 
 /* ---------- hover card over the now-playing: cover, transport, like on the right (owner, 2026-11-30) --------- */
@@ -1147,7 +1673,7 @@ function clipSurface(container, onError = () => {}) {
     if (!metadataReady || !st) return;
     const running = st.playing && !st.load?.waiting &&
       !["ad", "error", "resolving"].includes(st.load?.state) && !document.hidden;
-    const since = running && st.recvAt ? (performance.now() - st.recvAt) / 1000 : 0;
+    const since = running && st.recvAt ? Math.min(1.5, Math.max(0, (performance.now() - st.recvAt) / 1000)) : 0;
     const heard = Math.max(0, (+st.pos || 0) - (+st.outLatency || 0) + since);
     if (heard >= video.duration) {
       video.pause();
@@ -1157,6 +1683,8 @@ function clipSurface(container, onError = () => {}) {
     if (!video.seeking) {
       const ahead = video.currentTime - heard;
       if (!running) {
+        seekFrom = 0;
+        lead = 0.25;
         video.playbackRate = 1;
         if (Math.abs(ahead) > .05) video.currentTime = heard;
       } else if (Math.abs(ahead) > .6) {
@@ -1261,6 +1789,7 @@ function pageTrack(root, arg) {
     root.append(h("p", { class: "muted", text: tr("Ничего не играет") }));
     return;
   }
+  root.append(h("button", { class: "btn tonal", onclick: () => saveOffline([song]) }, icon("download"), tr("Скачать трек")));
   const cover = h("img", { class: "track-cover", src: song.art || song.thumb, alt: "",
     onerror: e => e.currentTarget.removeAttribute("src") });
   const canvas = h("div", { class: "track-media", style: art(song.art || song.thumb) }, cover);
@@ -1583,6 +2112,18 @@ function renderPlayer(st) {
     like.firstElementChild.firstElementChild.setAttribute("href", on ? "#i-heart" : "#i-heart-o");
   }
   $("#playBtn use").setAttribute("href", st.playing ? "#i-pause" : "#i-play");
+  const shuf = $("#shuffleBtn");
+  if (shuf) {
+    shuf.classList.toggle("on", !!st.shuffle);
+    shuf.setAttribute("aria-pressed", String(!!st.shuffle));
+  }
+  const rep = $("#repeatBtn");
+  if (rep) {
+    const mode = st.repeat || "off";
+    rep.classList.toggle("on", mode !== "off");
+    rep.setAttribute("aria-pressed", String(mode !== "off"));
+    rep.querySelector("use").setAttribute("href", mode === "one" ? "#i-repeat-one" : "#i-repeat");
+  }
 
   const dur = st.dur || (t && t.duration) || 0;
   const pos = seekDrag != null ? seekDrag * dur : st.pos;
@@ -1603,6 +2144,7 @@ function renderPlayer(st) {
   if (!volDrag) { const v = $("#vol"); v.value = st.volume; v.style.setProperty("--p", st.volume * 100 + "%"); }
 
   const cs = st.connect || {};
+  maybeShowPairConfirm(cs.pairConfirm);
   const devBtn = $("#devicesBtn");
   if (devBtn) devBtn.classList.toggle("on", !!cs.connected);
   const rbar = $("#remoteBar");
@@ -1617,6 +2159,29 @@ function renderPlayer(st) {
   updateNpHover(st);
   updateTrackView(st);
   updateSettingsStatus();
+}
+let activePairConfirmId = null;
+function maybeShowPairConfirm(pc) {
+  if (!pc || !pc.req_id || pc.req_id === activePairConfirmId) return;
+  activePairConfirmId = pc.req_id;
+  const devName = (pc.device && pc.device.name) || tr("Новое устройство");
+  const sub = [pc.device && pc.device.platform, pc.ip].filter(Boolean).join(" · ");
+  const allow = h("button", { class: "btn primary" }, tr("Разрешить"));
+  const deny = h("button", { class: "btn tonal" }, tr("Отклонить"));
+  const modal = h("div", { class: "qr-modal glass strong", role: "dialog", "aria-label": tr("Подключение устройства") },
+    h("h2", { text: tr("Подтвердите вход") }),
+    h("div", { text: devName }),
+    sub ? h("div", { class: "muted", style: { fontSize: "13px" }, text: sub }) : null,
+    h("div", { class: "qr-actions" }, allow, deny),
+  );
+  const backdrop = h("div", { class: "qr-modal-backdrop" }, modal);
+  const answer = async approve => {
+    backdrop.remove();
+    await api().connect_pair_confirm(pc.req_id, approve);
+  };
+  allow.onclick = () => answer(true);
+  deny.onclick = () => answer(false);
+  document.body.append(backdrop);
 }
 let dPop = null;
 function openDevicesPopover() {
@@ -1708,7 +2273,11 @@ function openQrSyncModal() {
         finish(false);
         break;
       }
-      if (st.active) {
+      if (st.error) {
+        timerLine.textContent = st.error;
+      } else if (st.sent) {
+        timerLine.textContent = tr("Отправлено на телефон, жду сохранения…");
+      } else if (st.active) {
         const m = Math.floor(st.remaining / 60);
         const s = String(st.remaining % 60).padStart(2, "0");
         timerLine.textContent = tr("Код действует {t}", { t: `${m}:${s}` });
@@ -1816,12 +2385,43 @@ function bindPlayer() {
   $("#playBtn").onclick = () => api().toggle_play();
   $("#nextBtn").onclick = () => api().next();
   $("#prevBtn").onclick = () => api().prev();
-  $("#likeBtn").onclick = async () => {
-    if (!state || !state.track) return;
-    const on = state.track.like !== "LIKE";
-    const r = await api().like(state.track.videoId, on);
-    if (r && r.error) toast(r.error, "error");
+  $("#shuffleBtn").onclick = () => {
+    const on = !(state && state.shuffle);
+    api().set_shuffle(on);
+    if (state) { state.shuffle = on; renderPlayer(state); }
   };
+  $("#repeatBtn").onclick = () => {
+    const cur = (state && state.repeat) || "off";
+    const nxt = cur === "off" ? "all" : cur === "all" ? "one" : "off";
+    api().set_repeat(nxt);
+    if (state) { state.repeat = nxt; renderPlayer(state); }
+  };
+  $("#likeBtn").onclick = async () => {
+    if (!state || !state.track || likeBusy) return;
+    const videoId = state.track.videoId;
+    const on = state.track.like !== "LIKE";
+    likeBusy = true;
+    let r;
+    try { r = await api().like(videoId, on); } finally { likeBusy = false; }
+    if (r && r.error) { toast(r.error, "error"); return; }
+    const like = on ? "LIKE" : "INDIFFERENT";
+    if (state.track.videoId === videoId) {
+      state.track.like = like;
+      renderPlayer(state);
+    }
+    syncLikeUI(videoId, like);
+  };
+  for (const sel of ["#npOpenTrack", "#npTitle"]) {
+    const el = $(sel);
+    if (!el) continue;
+    bindLongPress(el, (x, y) => { if (state && state.track) openSongMenu(state.track, { x, y }); });
+    el.addEventListener("contextmenu", e => {
+      if (!state || !state.track) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openSongMenu(state.track, { x: e.clientX, y: e.clientY });
+    });
+  }
   $("#micBtn").onclick = () => {
     const on = !(state ? state.inst : micOn);
     api().set_instrumental(on);
@@ -1830,6 +2430,8 @@ function bindPlayer() {
   const vol = $("#vol");
   vol.addEventListener("input", () => { volDrag = true; vol.style.setProperty("--p", vol.value * 100 + "%"); api().set_volume(+vol.value, false); });
   vol.addEventListener("change", () => { volDrag = false; api().set_volume(+vol.value, true); });
+  vol.addEventListener("pointercancel", () => { volDrag = false; });
+  vol.addEventListener("blur", () => { volDrag = false; });
 
   const seek = $("#seek");
   const fracAt = e => { const r = seek.getBoundingClientRect(); return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); };
@@ -1917,6 +2519,10 @@ async function loop() {
         if (accountChanged) {
           delete pageCache.home;
           homeView.filter = "";
+          homeView.filterTitle = "";
+          homeView.topic = "";
+          homeView.topicTitle = "";
+          chipReportedSessions.clear();
           if (["home", "library", "settings"].includes(route.page)) render();
         }
       }

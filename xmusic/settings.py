@@ -43,6 +43,9 @@ class Settings:
     discord_enabled: bool = True
     discord_client_id: str = ""
     discord_show_instrumental: bool = True
+    discord_only_xmusic: bool = False
+    discord_keep_custom_status: bool = True
+    personalization_enabled: bool = True
     theme: str = "system"  # system | light | dark
     language: str = "system"  # system | ru | en; read at start (xmusic.i18n), a change applies after a restart
     volume: float = 0.8

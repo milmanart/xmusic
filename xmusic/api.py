@@ -36,6 +36,7 @@ class Api:
 
         st = self._app.player.state()
         st["discord"] = self._app.presence.status
+        st["discordFilter"] = self._app.phoecord.snapshot()
         st["signedIn"] = self._app.provider.signed_in
         st["audioQuality"] = self._app.settings.audio_quality
         st["premium"] = self._app.provider.premium
@@ -50,6 +51,35 @@ class Api:
     def queue(self) -> dict:
         return self._app.player.queue_state()
 
+    def offline(self):
+        return self._app.downloads.snapshot()
+
+    def offline_folder(self):
+        import webview
+        picked = self._app.window.create_file_dialog(webview.FileDialog.FOLDER)
+        if picked:
+            self._app.downloads.configure(folder=picked[0])
+        return bool(picked)
+
+    def offline_smart(self, enabled):
+        self._app.downloads.configure(smart=enabled)
+
+    def offline_limit(self, max_bytes):
+        """Storage limit for smart downloads (manual saves are never evicted)."""
+        try:
+            value = int(max_bytes)
+        except (TypeError, ValueError):
+            return self._app.downloads.snapshot()
+        self._app.downloads.configure(max_bytes=value)
+        return self._app.downloads.snapshot()
+
+    def offline_save(self, rows, group="", title=""):
+        return self._call(self._app.downloads.save, [Track.from_dict(t) for t in rows], group, title,
+                          session_sensitive=False)
+
+    def offline_remove(self, vid):
+        return self._call(self._app.downloads.remove, vid, session_sensitive=False)
+
     # -- browsing -------------------------------------------------------------------------------------------------
     def _call(self, fn: Callable, *args, session_sensitive: bool = True):
         try:
@@ -63,8 +93,29 @@ class Api:
             return _err(e)
 
     def home(self, filter_params: str = "", continuation: str = "", guest: bool = False):
-        return self._call(self._app.provider.home, str(filter_params or "")[:2048], str(continuation or "")[:4096],
-                          bool(guest), session_sensitive=not guest)
+        res = self._call(self._app.provider.home, str(filter_params or "")[:2048], str(continuation or "")[:4096],
+                         bool(guest), session_sensitive=not guest)
+        if isinstance(res, dict) and not continuation and res.get("filters"):
+            try:
+                from .personalization import rank_home_filters
+                import uuid
+
+                probs = self._app.personalization.score_now(focus_mode=bool(self._app.player.inst_on))
+                res = dict(res)
+                res["filters"] = rank_home_filters(list(res["filters"]), probs)
+                res["rankSessionId"] = f"pc_home_{uuid.uuid4().hex[:12]}"
+            except Exception:  # noqa: BLE001 - ranking failure must never break Home
+                log.debug("home filter ranking failed", exc_info=True)
+        return res
+
+    def home_chip_impressions(self, session_id: str = "", items: list | None = None):
+        if not session_id or not isinstance(items, list):
+            return {"ok": False}
+        added = self._app.choice_tracker.record_visible_impressions(str(session_id)[:80], items[:40])
+        return {"ok": True, "added": added}
+
+    def personalization_erase(self):
+        return self._app.erase_personalization()
 
     def explore(self, view: str = ""):
         return self._call(self._app.provider.explore, view if view in ("releases", "charts", "moods") else "",
@@ -126,14 +177,15 @@ class Api:
         return {"ok": copy_text(str(text or "")[:2000])}
 
     # -- playback -------------------------------------------------------------------------------------------------
-    def play(self, tracks: list, index: int = 0, context: str | None = None):
+    def play(self, tracks: list, index: int = 0, context: str | None = None, meta: dict | None = None):
         items = [Track.from_dict(t) for t in (tracks or []) if isinstance(t, dict) and t.get("videoId")]
         if not items:
             return {"error": _("нет треков")}
-        if len(items) == 1:
-            self._app.player.play_track(items[0])
+        sel_meta = meta if isinstance(meta, dict) else None
+        if len(items) == 1 and context != "downloads":
+            self._app.player.play_track(items[0], selection_meta=sel_meta)
         else:
-            self._app.player.play_list(items, int(index or 0), context)
+            self._app.player.play_list(items, int(index or 0), context, selection_meta=sel_meta)
         return {"ok": True}
 
     def warm(self, video_id: str):
@@ -174,6 +226,14 @@ class Api:
     def set_instrumental(self, on: bool):
         self._app.player.set_instrumental(bool(on))
 
+    def set_repeat(self, mode: str):
+        self._app.player.set_repeat(str(mode or "off"))
+        return {"ok": True, "repeat": self._app.player.repeat}
+
+    def set_shuffle(self, on: bool):
+        self._app.player.set_shuffle(bool(on))
+        return {"ok": True, "shuffle": self._app.player.shuffle}
+
     def toggle_instrumental(self):
         self._app.player.toggle_instrumental()
         return self._app.player.inst_on
@@ -203,6 +263,9 @@ class Api:
         value = str(value or "")
         if value not in ("auto", "high", "low"):
             return {"error": "bad quality"}
+        if self._app.player._is_remote():
+            self._app.connect.send_cmd_async("set_quality", {"quality": value})
+            return {"ok": True, "audio_quality": value, "premium": self._app.provider.premium}
         if self._app.settings.audio_quality != value:
             self._app.settings.update({"audio_quality": value})
             self._app.player.requality(now=True)
@@ -212,6 +275,10 @@ class Api:
         changed = self._app.settings.update(values or {})
         self._app.on_settings_changed(changed)
         return self.settings()
+
+    def retry_discord_filter(self) -> dict:
+        self._app.phoecord.retry()
+        return self._app.phoecord.snapshot()
 
     def account(self):
         prov = self._app.provider
@@ -267,6 +334,12 @@ class Api:
 
     def connect_pair_create(self):
         return self._call(self._app.connect.create_pair_code)
+
+    def connect_pair_confirm(self, req_id: str, approve: bool):
+        return self._call(self._app.connect.respond_pair_confirm, str(req_id or ""), bool(approve))
+
+    def connect_history(self, limit: int = 50):
+        return self._call(self._app.connect.get_history, int(limit))
 
     def connect_transfer(self, device_id: str = "", play: bool = True):
         target = str(device_id or "") or (self._app.connect.device_id or "")

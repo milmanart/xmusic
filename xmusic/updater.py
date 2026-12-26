@@ -90,28 +90,46 @@ def _replace_installed_icon(root: Path, version_icon: Path) -> None:
         pass
 
 
+MAX_MANIFEST_BYTES = 256 * 1024
+MAX_SIG_BYTES = 4096
+MAX_ARCHIVE_BYTES = 350 * 1024 * 1024
+MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
+_CANONICAL_VER_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _read(src: str, name: str, timeout: float = 15, expected_size: int | None = None,
-          on_progress: Callable[[int], None] | None = None) -> bytes:
+          max_bytes: int | None = None, on_progress: Callable[[int], None] | None = None) -> bytes:
     if src.startswith(("https://", "http://")):
         url = src.rstrip("/") + "/" + name
         req = urllib.request.Request(url, headers={"User-Agent": f"xMusic/{__version__} (windows)"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             total = expected_size or int(r.headers.get("Content-Length") or 0)
-            if not on_progress or total <= 0:
-                return r.read()
             buf = io.BytesIO()
             last_pct = -1
             while True:
                 chunk = r.read(65536)
                 if not chunk:
                     break
+                new_len = buf.tell() + len(chunk)
+                if max_bytes is not None and new_len > max_bytes:
+                    raise RuntimeError(_("ответ обновления превышает допустимый размер"))
+                if expected_size is not None and new_len > expected_size:
+                    raise RuntimeError(_("архив обновления повреждён (размер или SHA-256 не совпали)"))
                 buf.write(chunk)
-                pct = min(100, int(buf.tell() * 100 / total))
-                if pct != last_pct:
-                    last_pct = pct
-                    on_progress(pct)
+                if on_progress and total > 0:
+                    pct = min(100, int(buf.tell() * 100 / total))
+                    if pct != last_pct:
+                        last_pct = pct
+                        on_progress(pct)
             return buf.getvalue()
-    return (Path(src) / name).read_bytes()
+    p = Path(src) / name
+    sz = p.stat().st_size
+    if max_bytes is not None and sz > max_bytes:
+        raise RuntimeError(_("файл обновления превышает допустимый размер"))
+    if expected_size is not None and sz > expected_size:
+        raise RuntimeError(_("архив обновления повреждён (размер или SHA-256 не совпали)"))
+    return p.read_bytes()
 
 
 def _write_json_atomic(path: Path, data: dict) -> None:
@@ -159,11 +177,27 @@ def verify_and_extract(data: bytes, man: dict, dest: Path) -> None:
     if len(data) != int(man["size"]) or hashlib.sha256(data).hexdigest() != man["sha256"]:
         raise RuntimeError(_("архив обновления повреждён (размер или SHA-256 не совпали)"))
     dest = dest.resolve()
+    seen_targets: set[str] = set()
+    total_unpacked = 0
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        for n in z.namelist():
+        for info in z.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise RuntimeError(_("недопустимая ссылка в архиве"))
+            if info.file_size < 0:
+                raise RuntimeError(_("недопустимый размер файла в архиве"))
+            total_unpacked += info.file_size
+            if total_unpacked > MAX_UNPACKED_BYTES:
+                raise RuntimeError(_("архив обновления слишком велик после распаковки"))
+            target = (dest / info.filename).resolve()
             # is_relative_to also rejects a sibling that merely shares our name prefix (".1.0.tmpX").
-            if not (dest / n).resolve().is_relative_to(dest):
+            if not target.is_relative_to(dest):
                 raise RuntimeError(_("недопустимый путь в архиве"))
+            if not info.is_dir():
+                key = str(target).lower()
+                if key in seen_targets:
+                    raise RuntimeError(_("дублирующийся путь в архиве"))
+                seen_targets.add(key)
         z.extractall(dest)
 
 
@@ -232,6 +266,25 @@ def _changed_pins(lock_text: str, installed: dict[str, str]) -> list[str]:
     return changed
 
 
+def validate_manifest(man: dict) -> dict:
+    if not isinstance(man, dict):
+        raise ValueError("manifest must be an object")
+    ver = man.get("version")
+    if not isinstance(ver, str) or not _CANONICAL_VER_RE.fullmatch(ver):
+        raise ValueError("invalid manifest version")
+    fname = man.get("file")
+    if (not isinstance(fname, str) or not fname or "/" in fname or "\\" in fname or ".." in fname
+            or Path(fname).name != fname or not fname.lower().endswith(".zip")):
+        raise ValueError("invalid manifest file")
+    size = man.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size > MAX_ARCHIVE_BYTES:
+        raise ValueError("invalid manifest size")
+    sha = man.get("sha256")
+    if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+        raise ValueError("invalid manifest sha256")
+    return man
+
+
 def verify_manifest(raw: bytes, sig_hex: str, public_key_hex: str) -> dict:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -249,6 +302,7 @@ class Updater:
         self.progress = ""
         self._last_check = 0.0
         self._lock = threading.Lock()
+        self._claim = threading.Lock()  # the one place a check result and an install claim meet
         self._on_change = on_change
         if self.root is None or not self.cfg:
             self.state = "dev"
@@ -302,23 +356,29 @@ class Updater:
             return self.public()
         with self._lock:
             self._last_check = time.monotonic()
+            latest, state, error = self.latest, self.state, self.error
             try:
-                raw = _read(self.cfg["feed"], "latest.json", timeout=15)
-                sig = _read(self.cfg["feed"], "latest.json.sig", timeout=15).decode()
-                man = verify_manifest(raw, sig, self.cfg["publicKey"])
+                raw = _read(self.cfg["feed"], "latest.json", timeout=15, max_bytes=MAX_MANIFEST_BYTES)
+                sig = _read(self.cfg["feed"], "latest.json.sig", timeout=15, max_bytes=MAX_SIG_BYTES).decode()
+                man = validate_manifest(verify_manifest(raw, sig, self.cfg["publicKey"]))
                 if vkey(man["version"]) > vkey(__version__):
-                    self.latest, self.state, self.error = man, "available", ""
+                    latest, state, error = man, "available", ""
                     log.info("update available: %s → %s", __version__, man["version"])
                 else:
-                    self.latest, self.state, self.error = None, "idle", ""
+                    latest, state, error = None, "idle", ""
             except FileNotFoundError:
-                self.state, self.error = "idle", ""
+                state, error = "idle", ""
             except urllib.error.URLError as e:
                 log.warning("update check offline/unreachable: %s", e)
-                self.state, self.error = "error", _("не удалось проверить обновления")
+                state, error = "error", _("не удалось проверить обновления")
             except Exception as e:  # noqa: BLE001 - a bad feed must never break the app
                 log.warning("update check failed: %s", e)
-                self.state, self.error = "error", _("не удалось проверить обновления")
+                state, error = "error", _("не удалось проверить обновления")
+            with self._claim:
+                # An install claimed the updater while the feed was being read: its state wins, a stale check must
+                # not flip «installing» back to «available» and let a second install start.
+                if self.state not in ("installing", "restarting"):
+                    self.latest, self.state, self.error = latest, state, error
         self._changed()
         return self.public()
 
@@ -332,11 +392,13 @@ class Updater:
     # -- installing -----------------------------------------------------------------------------------------------
     def install(self, quit_app) -> None:
         """Verify, unpack next to the current version, install new dependencies, then restart through the launcher."""
-        if self.state != "available" or not self.latest:
-            return
-        self.state, self.progress = "installing", _("Скачиваю…")
+        with self._claim:
+            if self.state != "available" or not self.latest:
+                return
+            man = dict(self.latest)
+            self.state, self.progress = "installing", _("Скачиваю…")
         self._changed()
-        threading.Thread(target=self._install, args=(dict(self.latest), quit_app), name="update-install",
+        threading.Thread(target=self._install, args=(man, quit_app), name="update-install",
                          daemon=True).start()
 
     def _install(self, man: dict, quit_app) -> None:
@@ -344,9 +406,9 @@ class Updater:
         ver = man["version"]
         try:
             try:
-                raw = _read(self.cfg["feed"], "latest.json", timeout=15)
-                sig = _read(self.cfg["feed"], "latest.json.sig", timeout=15).decode()
-                fresh = verify_manifest(raw, sig, self.cfg["publicKey"])
+                raw = _read(self.cfg["feed"], "latest.json", timeout=15, max_bytes=MAX_MANIFEST_BYTES)
+                sig = _read(self.cfg["feed"], "latest.json.sig", timeout=15, max_bytes=MAX_SIG_BYTES).decode()
+                fresh = validate_manifest(verify_manifest(raw, sig, self.cfg["publicKey"]))
                 if vkey(fresh["version"]) > vkey(__version__):
                     man = fresh
                     ver = man["version"]
@@ -360,7 +422,7 @@ class Updater:
                 self._changed()
 
             data = _read(self.cfg["feed"], man["file"], timeout=120,
-                         expected_size=int(man["size"]), on_progress=on_dl)
+                         expected_size=int(man["size"]), max_bytes=MAX_ARCHIVE_BYTES, on_progress=on_dl)
             if len(data) != int(man["size"]) or hashlib.sha256(data).hexdigest() != man["sha256"]:
                 raise RuntimeError(_("архив обновления повреждён (размер или SHA-256 не совпали)"))
             self.progress = _("Распаковываю…")
@@ -388,6 +450,7 @@ class Updater:
             if version_launcher.is_file():
                 # The fixed launcher must reach installs that only updated the app package.
                 _replace_file_atomic(version_launcher, root / "launcher.pyw")
+            _promote_uninstaller(root, final / "Uninstall xMusic.exe")
             cur = _read_current(root)
             _write_json_atomic(root / "current.json", {"version": ver, "previous": cur.get("version") or __version__,
                                                        "pending": True, "tries": 0})
@@ -460,6 +523,23 @@ class Updater:
                 raise RuntimeError("pip: " + (r.stderr.strip().splitlines() or [_("ошибка")])[-1][:200])
 
 
+def _promote_uninstaller(root: Path, src: Path) -> bool:
+    """Atomically upgrade ``<root>/Uninstall xMusic.exe`` shipped in an OTA archive without breaking startup."""
+    if not src.is_file():
+        return False
+    target = root / "Uninstall xMusic.exe"
+    try:
+        same = target.is_file() and target.read_bytes() == src.read_bytes()
+        if same:
+            return False
+        _replace_file_atomic(src, target)
+        log.info("uninstaller migrated to %s", __version__)
+        return True
+    except OSError as exc:
+        log.warning("could not migrate uninstaller: %s", exc)
+        return False
+
+
 def confirm_started() -> None:
     """Called once the new version's window is up: it is good, keep it (and drop versions older than previous)."""
     root = install_root()
@@ -495,6 +575,7 @@ def confirm_started() -> None:
                 same = False
             if not same:
                 _replace_file_atomic(running_launcher, target_launcher)
+        _promote_uninstaller(root, versions / __version__ / "Uninstall xMusic.exe")
     except (OSError, ValueError) as e:
         log.warning("confirm version: %s", e)
 

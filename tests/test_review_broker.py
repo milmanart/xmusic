@@ -148,7 +148,10 @@ def test_pair_attempts_per_account_are_limited(tmp_path, monkeypatch):
         for n in (1, 2):
             code = (await pc.req("pair.create"))["code"]
             c = await env.client()
-            ok = await c.req("auth.pair", code=code, device={**PHONE, "name": f"Phone {n}"})
+            pair_task = asyncio.create_task(c.req("auth.pair", code=code, device={**PHONE, "name": f"Phone {n}"}))
+            confirm = await pc.expect("pair.confirm")
+            await pc.req("pair.approve", req_id=confirm["req_id"], approve=True)
+            ok = await pair_task
             assert ok["t"] == "auth.ok", ok
         code = (await pc.req("pair.create"))["code"]
         c = await env.client()

@@ -140,8 +140,8 @@ def test_runtime_layout_and_integration_preserve_uninstaller(tmp_path, monkeypat
     integration.ensure_registered()
 
     assert not (root / "uninstall.cmd").exists()
-    assert reg_written["UninstallString"] == f'"{uninst}"'
-    assert reg_written["QuietUninstallString"] == f'"{uninst}" --quiet'
+    assert reg_written["UninstallString"] == f'"{uninst}" --uninstall'
+    assert reg_written["QuietUninstallString"] == f'"{uninst}" --uninstall --quiet'
     assert reg_written["InstallLocation"] == str(root)
     assert len(shortcuts) == 1 and shortcuts[0][1] == gui
 

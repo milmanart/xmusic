@@ -1,11 +1,14 @@
 """Build the portable xMusic payload and the single-file ``dist/xMusic-Setup-<v>.exe`` (C# host + appended payload)."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -18,6 +21,7 @@ DIST = ROOT / "dist"
 VENV_SITE = ROOT / ".venv" / "Lib" / "site-packages"
 LOCK = ROOT / "requirements.lock"
 EMBED_ZIP = BUILD / "python-embed.zip"
+EMBED_SHA256 = Path(__file__).resolve().parent / "python-embed.sha256"
 ICON = ROOT / "xmusic" / "ui" / "xmusic.ico"
 SETUP_UI = Path(__file__).resolve().parent / "setup_ui.html"
 
@@ -92,7 +96,42 @@ def verify_embed_signature(runtime_dir: Path) -> None:
         raise RuntimeError(r.stderr.strip() or "Authenticode signature check failed")
 
 
-def copy_site_packages(dst_site: Path) -> None:
+def verify_embed_sha256(zip_path: Path, expected: str | None = None) -> None:
+    """Verify ``python-embed.zip`` against an expected SHA-256 hex digest or ``python-embed.sha256``."""
+    want = (expected or "").strip().lower()
+    if not want and EMBED_SHA256.is_file():
+        want = EMBED_SHA256.read_text(encoding="utf-8").strip().split()[0].lower()
+    if not want:
+        return
+    if not re.fullmatch(r"[0-9a-f]{64}", want):
+        raise ValueError(f"Invalid python-embed SHA-256 digest: {want!r}")
+    got = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    if got != want:
+        raise RuntimeError(f"{zip_path} SHA-256 mismatch: got {got}, expected {want}")
+
+
+def install_wheelhouse(dst_site: Path, wheelhouse: Path) -> None:
+    """Hermetic offline install from local wheels with hash verification against ``requirements.lock``."""
+    if not wheelhouse.is_dir():
+        raise FileNotFoundError(f"Missing wheelhouse directory: {wheelhouse}")
+    dst_site.mkdir(parents=True, exist_ok=True)
+    py = ROOT / ".venv" / "Scripts" / "python.exe"
+    exe = str(py if py.is_file() else sys.executable)
+    cmd = [
+        exe, "-m", "pip", "install",
+        "--no-index", "--find-links", str(wheelhouse),
+        "--require-hashes", "-r", str(LOCK),
+        "--target", str(dst_site), "--no-compile",
+    ]
+    r = subprocess.run(cmd, cwd=str(ROOT), check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"Offline wheelhouse install failed (exit {r.returncode})")
+
+
+def copy_site_packages(dst_site: Path, wheelhouse: Path | None = None) -> None:
+    if wheelhouse is not None:
+        install_wheelhouse(dst_site, wheelhouse)
+        return
     dst_site.mkdir(parents=True, exist_ok=True)
     for item in VENV_SITE.iterdir():
         name = item.name
@@ -108,9 +147,10 @@ def copy_site_packages(dst_site: Path) -> None:
             shutil.copy2(item, dst)
 
 
-def stage_portable(ver: str) -> int:
+def stage_portable(ver: str, *, wheelhouse: Path | None = None, python_sha256: str | None = None) -> int:
     if not EMBED_ZIP.is_file():
         raise FileNotFoundError(f"Missing {EMBED_ZIP}")
+    verify_embed_sha256(EMBED_ZIP, python_sha256)
     if STAGE.exists():
         shutil.rmtree(STAGE)
     runtime = STAGE / "runtime"
@@ -124,7 +164,7 @@ def stage_portable(ver: str) -> int:
     pth.write_text("python312.zip\n.\nLib\\site-packages\nimport site\n", encoding="utf-8")
 
     shutil.copy2(runtime / "pythonw.exe", runtime / "xMusic.exe")
-    copy_site_packages(runtime / "Lib" / "site-packages")
+    copy_site_packages(runtime / "Lib" / "site-packages", wheelhouse=wheelhouse)
 
     app_dir = STAGE / "versions" / ver
     shutil.copytree(ROOT / "xmusic", app_dir / "xmusic",
@@ -214,10 +254,60 @@ def build_host() -> Path:
     return exe
 
 
+def pe_unsigned_end(data: bytes | bytearray | memoryview) -> int:
+    """Return file end excluding any trailing Authenticode PE Certificate Table (DataDirectory[4])."""
+    n = len(data)
+    if n < 64 or data[:2] != b"MZ":
+        return n
+    pe = struct.unpack_from("<I", data, 60)[0]
+    if pe <= 0 or pe + 24 > n or data[pe : pe + 4] != b"PE\x00\x00":
+        return n
+    opt_size = struct.unpack_from("<H", data, pe + 20)[0]
+    opt_start = pe + 24
+    if opt_size < 136 or opt_start + opt_size > n:
+        return n
+    magic = struct.unpack_from("<H", data, opt_start)[0]
+    dir_base = opt_start + (96 if magic == 0x10B else 112 if magic == 0x20B else -1)
+    if dir_base < opt_start or dir_base + 40 > opt_start + opt_size:
+        return n
+    rva_count = struct.unpack_from("<I", data, dir_base - 4)[0]
+    if rva_count <= 4:
+        return n
+    cert_off, cert_len = struct.unpack_from("<II", data, dir_base + 4 * 8)
+    if cert_off > 0 and cert_len > 0 and cert_off + cert_len <= n and cert_off + cert_len >= n - 16:
+        return cert_off
+    return n
+
+
+def verify_installer_trailer(exe: Path) -> dict:
+    """Verify the ``XMSETUP1`` trailer is readable (even after Authenticode signing)."""
+    data = exe.read_bytes()
+    for end in (pe_unsigned_end(data), len(data)):
+        if end < 24 or data[end - 8 : end] != MAGIC:
+            continue
+        man_len, zip_len = struct.unpack_from("<qq", data, end - 24)
+        if man_len <= 0 or man_len > 1024 * 1024 or zip_len <= 0:
+            continue
+        if man_len + zip_len + 24 >= end:
+            continue
+        man_off = end - 24 - man_len
+        return json.loads(data[man_off : man_off + man_len].decode("utf-8"))
+    raise RuntimeError(f"{exe}: XMSETUP1 trailer is missing or corrupt")
+
+
+UNINSTALL_MAGIC = b"XMUNIN01"
+
+
+def build_standalone_uninstaller(out: Path) -> Path:
+    """Build the standalone ``Uninstall xMusic.exe`` (host image + ``XMUNIN01`` trailer)."""
+    host = build_host()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(host.read_bytes() + UNINSTALL_MAGIC)
+    return out
+
+
 def append_payload(host: Path, out: Path) -> None:
     """[host exe][payload.zip][manifest.json][int64 manifest len][int64 payload len][XMSETUP1] — read in place."""
-    import struct
-
     payload = (BUILD / "payload.zip").read_bytes()
     manifest = (BUILD / "manifest.json").read_bytes()
     with open(out, "wb") as f:
@@ -229,7 +319,26 @@ def append_payload(host: Path, out: Path) -> None:
     print(f"Built {out} ({out.stat().st_size / 1e6:.1f} MB)")
 
 
-def main() -> int:
+def sign_artifact(exe: Path, sign_cmd: str) -> None:
+    """Invoke a configured signing hook (with ``{exe}`` placeholder or trailing path) and verify PE trailer."""
+    parts = shlex.split(sign_cmd, posix=False)
+    cmd = [str(exe) if p == "{exe}" else p for p in parts]
+    if "{exe}" not in parts:
+        cmd.append(str(exe))
+    r = subprocess.run(cmd, cwd=str(ROOT), check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"Signing command failed (exit {r.returncode}): {cmd}")
+    verify_installer_trailer(exe)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wheelhouse", default="", help="Optional offline wheelhouse dir (--no-index --find-links)")
+    ap.add_argument("--python-sha256", default="", help="Expected SHA-256 hex digest of build/python-embed.zip")
+    ap.add_argument("--sign-cmd", default=os.environ.get("XMUSIC_SIGN_CMD", ""),
+                    help="Optional signing command (e.g. 'signtool sign ... {exe}')")
+    args = ap.parse_args([] if argv is None else argv)
+
     # the payload is copied out of .venv: other versions there than the tested pins make an untested installer
     diffs = lock_differences(lock_pins(LOCK.read_text(encoding="utf-8")), installed_versions())
     if diffs:
@@ -240,7 +349,8 @@ def main() -> int:
               "--require-hashes) before building the installer", file=sys.stderr)
         return 1
     ver = read_version()
-    unpacked_mb = stage_portable(ver)
+    wheelhouse = Path(args.wheelhouse) if args.wheelhouse else None
+    unpacked_mb = stage_portable(ver, wheelhouse=wheelhouse, python_sha256=args.python_sha256 or None)
     smoke_test_portable(ver)
     pack_payload(ver, unpacked_mb)
     host = build_host()
@@ -249,9 +359,12 @@ def main() -> int:
         old.unlink()
     out = DIST / f"xMusic-Setup-{ver}.exe"
     append_payload(host, out)
+    verify_installer_trailer(out)
+    if args.sign_cmd.strip():
+        sign_artifact(out, args.sign_cmd.strip())
     print("DONE:", out)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

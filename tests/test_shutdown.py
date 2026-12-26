@@ -19,6 +19,7 @@ def test_shutdown_closes_everything_even_if_a_part_fails():
         gpu_host=SimpleNamespace(close=part("gpu", fail=True)), connect=SimpleNamespace(stop=part("connect")),
         presence=SimpleNamespace(close=part("discord")), renderer=SimpleNamespace(stop=part("separator")),
         cache=SimpleNamespace(clear=part("cache")), provider=SimpleNamespace(close=part("youtube")),
+        _close_smtc=part("smtc"), _close_personalization=part("personalization"),
     )
     App.shutdown(fake)
-    assert calls == ["audio", "hotkeys", "gpu", "connect", "discord", "separator", "cache", "youtube"]
+    assert calls == ["audio", "hotkeys", "gpu", "connect", "discord", "smtc", "separator", "personalization", "cache", "youtube"]

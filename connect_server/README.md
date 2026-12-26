@@ -24,6 +24,9 @@ Tests: `.venv\Scripts\python -m pytest tests/test_connect_server.py`
   `00-default-deny`) rejects the bare IP and unknown names. After editing a conf: `sudo nginx -t` before reload.
 - Folder `/opt/apps/xmusic-connect`: `connect_server/` (code + Dockerfile), `compose.yml`, `.env` (`XC_GOOGLE_CLIENT_IDS=...`), `data/` (JSON state,
   owned by uid 10001), `backups/` (daily tar, 7 kept).
+- Diagnostics upload: Android sends `{"t":"analytics","events":[...]}` (max 80 events / 180 KB per batch); the broker appends
+  them to `data/analytics/<account_id>_<device_id>.jsonl`. `analytics.clear` deletes the device's file (owner "erase history");
+  revoking a device or deleting the account removes its files too. Never put tokens/cookies/passwords into event payloads.
 - Update: copy `connect_server/` there, then `docker compose up -d --build`. State is flushed on stop (SIGTERM).
 
 Clients must send their own User-Agent (`xMusic/<version> (<platform>)`): Cloudflare answers 403 to `Python-urllib`.

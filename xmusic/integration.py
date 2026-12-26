@@ -23,14 +23,20 @@ UNINSTALL_CMD = r"""@echo off
 chcp 65001 >nul
 echo Удаляю xMusic...
 powershell -NoProfile -Command "Get-CimInstance Win32_Process | ? { $_.CommandLine -like '*%~dp0*' } | % { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
+if exist "%LOCALAPPDATA%\xMusic\phoecord-presence.json" (
+  if exist "%LOCALAPPDATA%\PhoeCord\phoecord.exe" "%LOCALAPPDATA%\PhoeCord\phoecord.exe" remove xmusic_only_presence >nul 2>&1
+  del /f /q "%LOCALAPPDATA%\xMusic\phoecord-presence.json" >nul 2>&1
+)
 del "%APPDATA%\Microsoft\Windows\Start Menu\Programs\xMusic.lnk" >nul 2>&1
 for /f "usebackq delims=" %%d in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"`) do del "%%d\xMusic.lnk" >nul 2>&1
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\xMusic" /f >nul 2>&1
 del "%APPDATA%\xMusic\session.bin" "%APPDATA%\xMusic\oauth-token.bin" "%APPDATA%\xMusic\oauth-client.bin" "%APPDATA%\xMusic\resume.json" >nul 2>&1
 del "%APPDATA%\xMusic\connect.bin" >nul 2>&1
 rmdir /s /q "%LOCALAPPDATA%\xMusic\webview" >nul 2>&1
+for %%d in (versions runtime deps models logs cache) do if exist "%~dp0%%d" rmdir /s /q "%~dp0%%d" >nul 2>&1
+for %%f in (current.json pending.json launcher.pyw xmusic.ico xMusic.exe xmusic.log install.log uninstall.log "Uninstall xMusic.exe") do if exist "%~dp0%%f" del /f /q "%~dp0%%f" >nul 2>&1
 cd /d "%TEMP%"
-(goto) 2>nul & rmdir /s /q "%~dp0"
+(goto) 2>nul & del /f /q "%~dp0uninstall.cmd" >nul 2>&1 & rmdir /q "%~dp0" >nul 2>&1
 """
 
 
@@ -193,11 +199,37 @@ def _refresh_app_shortcut(path: Path, icon: Path) -> None:
         log.warning("taskbar identity for %s: %s", path, e)
 
 
+def migrate_legacy_uninstaller(root: Path) -> bool:
+    """Replace any legacy recursive ``rmdir /s`` UninstallString in HKCU with the safe uninstaller."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+            try:
+                cur_cmd, _ = winreg.QueryValueEx(k, "UninstallString")
+            except OSError:
+                cur_cmd = ""
+            low = str(cur_cmd).lower()
+            if "rmdir /s" not in low and "rd /s" not in low:
+                return False
+            log.warning("migrating legacy recursive UninstallString in HKCU\\%s", UNINSTALL_KEY)
+            uninstaller_exe = root / "Uninstall xMusic.exe"
+            if uninstaller_exe.is_file():
+                new_cmd = f'"{uninstaller_exe}" --uninstall'
+            else:
+                uninstall = root / "uninstall.cmd"
+                uninstall.write_text(UNINSTALL_CMD, encoding="utf-8")
+                new_cmd = f'cmd.exe /c "{uninstall}"'
+            winreg.SetValueEx(k, "UninstallString", 0, winreg.REG_SZ, new_cmd)
+            return True
+    except OSError:
+        return False
+
+
 def ensure_registered() -> None:
     root = install_root()
     if root is None:
         return
     try:
+        migrate_legacy_uninstaller(root)
         icon = root / "xmusic.ico"
         version_icon = Path(__file__).parent / "ui" / "xmusic.ico"
         if not icon.is_file() or icon.read_bytes() != version_icon.read_bytes():
@@ -238,8 +270,8 @@ def ensure_registered() -> None:
             entries = {
                 "DisplayName": "xMusic", "DisplayVersion": __version__, "Publisher": "xMusic",
                 "DisplayIcon": str(icon), "InstallLocation": str(root),
-                "UninstallString": f'"{uninstaller_exe}"',
-                "QuietUninstallString": f'"{uninstaller_exe}" --quiet',
+                "UninstallString": f'"{uninstaller_exe}" --uninstall',
+                "QuietUninstallString": f'"{uninstaller_exe}" --uninstall --quiet',
             }
         else:
             uninstall = root / "uninstall.cmd"

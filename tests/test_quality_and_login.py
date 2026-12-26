@@ -74,6 +74,16 @@ def test_tracks_keep_artist_ids():
 
     t = Track.from_ytm({"videoId": "v1", "title": "Value", "artists": [{"name": "Ado", "id": "UC5D"}, {"name": "X"}]})
     assert t.artists == ["Ado", "X"] and t.artist_ids == ["UC5D", ""]
+    # Russian YouTube subtitle in a watch playlist: ytmusicapi turns the likes row into a second artist.
+    ru = Track.from_ytm({"videoId": "v1", "title": "Fly Me To The Moon - Claire", "artists": [
+        {"name": "pixel Y (Y Pixel)", "id": "UCpix"}, {"name": 'Отметок "Нравится": 58 тыс.', "id": None}]})
+    assert ru.artists == ["pixel Y (Y Pixel)"] and ru.artist_ids == ["UCpix"]
+    # A queue saved earlier (resume.json / Connect) can still hold the count row in plain artist names.
+    old = Track.from_dict({"videoId": "v2", "title": "Shinka", "artists": ["Адо", 'Отметок "Нравится": 77 тыс.'],
+                           "artistIds": ["UC5D", ""]})
+    assert old.artists == ["Адо"] and old.artist_ids == ["UC5D"]
+    legacy = Track.from_dict({"videoId": "v3", "title": "Cover", "artists": ["shi-sen", 'Отметок "Нравится": 5 тыс.']})
+    assert legacy.artists == ["shi-sen"] and legacy.artist_ids == []
     d = t.to_dict()
     assert d["artistIds"] == ["UC5D", ""] and Track.from_dict(d).artist_ids == ["UC5D", ""]
     assert Track.from_dict({"videoId": "v2", "artists": ["Old"]}).artist_ids == []  # queued by an older build

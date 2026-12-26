@@ -22,8 +22,8 @@ from .track_audio import SR, TrackAudio
 log = logging.getLogger(__name__)
 
 _I16 = np.float32(1.0 / 32768.0)
-INST_FADE_S = 0.020
-MASTER_FADE_S = 0.008
+INST_FADE_S = 1.0  # the vocal fades in and out over a second
+MASTER_FADE_S = 0.015
 BUFFER_FADE_S = 0.030
 START_BUFFER_S = 1.5
 UNDERRUN_LOW_S = 0.5
@@ -31,6 +31,58 @@ UNDERRUN_RESUME_S = 3.0
 INST_ENGAGE_S = 1.0
 INST_DROP_S = 0.3
 INST_REENGAGE_S = 2.0
+RING_FRAMES = 4096
+MIX_BLOCK = 512
+RING_LOW_WATERMARK = 2048
+
+
+class _AudioRing:
+    """Single-producer single-consumer lock-free-friendly stereo float32 ring buffer."""
+
+    def __init__(self, frames: int = RING_FRAMES) -> None:
+        self.capacity = int(frames)
+        self._buf = np.zeros((self.capacity, 2), dtype=np.float32)
+        self._w = 0
+        self._r = 0
+        self._drop_until = 0
+
+    def available(self) -> int:
+        r = max(self._r, self._drop_until)
+        return max(0, self._w - r)
+
+    def free_space(self) -> int:
+        return max(0, self.capacity - self.available())
+
+    def clear(self) -> None:
+        self._drop_until = self._w
+
+    def write(self, data: np.ndarray) -> int:
+        n = min(len(data), self.free_space())
+        if n <= 0:
+            return 0
+        pos = self._w % self.capacity
+        first = min(n, self.capacity - pos)
+        self._buf[pos : pos + first] = data[:first]
+        if n > first:
+            self._buf[0 : n - first] = data[first:n]
+        self._w += n
+        return n
+
+    def read_into(self, out: np.ndarray, frames: int) -> int:
+        r = self._r
+        drop = self._drop_until
+        if drop > r:
+            r = drop
+        avail = max(0, self._w - r)
+        take = min(int(frames), avail)
+        if take > 0:
+            pos = r % self.capacity
+            first = min(take, self.capacity - pos)
+            out[:first] = self._buf[pos : pos + first]
+            if take > first:
+                out[first:take] = self._buf[0 : take - first]
+        self._r = r + take
+        return take
 
 
 class DualTrackAudioEngine:
@@ -65,6 +117,9 @@ class DualTrackAudioEngine:
         # never leave a second (invisible, still running) stream behind.
         self._open_lock = threading.Lock()
         self._watchdog = threading.Thread(target=self._watch, name="audio-watchdog", daemon=True)
+        self._ring = _AudioRing(RING_FRAMES)
+        self._mix_event = threading.Event()
+        self._mix_thread: threading.Thread | None = None
         from .eq import Equalizer
 
         self.eq = Equalizer(SR)
@@ -104,6 +159,10 @@ class DualTrackAudioEngine:
                 self._stream = sd.OutputStream(**kwargs)
             self._stream.start()
             self._last_cb = time.monotonic()
+            if not self._closed and (self._mix_thread is None or not self._mix_thread.is_alive()):
+                self._mix_thread = threading.Thread(target=self._mix_loop, name="audio-mixer", daemon=True)
+                self._mix_thread.start()
+            self._mix_event.set()
             log.info("audio out: %s", self._stream.device)
 
     def set_device(self, name: str | None) -> None:
@@ -114,8 +173,12 @@ class DualTrackAudioEngine:
         # The same lock as _open(), so a stream that is being created right now is closed instead of staying open.
         with self._open_lock:
             self._closed = True
+            self._mix_event.set()
             if self._stream is not None:
                 self._stream.close(ignore_errors=True)
+            t = self._mix_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
 
     def _watch(self) -> None:
         """Reopen the stream if the device vanished (headphones unplugged, driver reset)."""
@@ -152,11 +215,14 @@ class DualTrackAudioEngine:
                 self._pending = None
                 self._reset_track_state(ta, start_frame)
                 self._master_target = 1.0 if play else 0.0
+                self._ring.clear()
+                self.eq.reset()
             else:
                 # fade the old track out first; _apply_pending fades the new one in
                 self._pending = ("switch", ta, start_frame)
                 self._m_step = 1.0 / (MASTER_FADE_S * SR)
                 self._master_target = 0.0
+        self._mix_event.set()
 
     def set_next(self, ta: TrackAudio | None) -> None:
         with self._lock:
@@ -168,12 +234,14 @@ class DualTrackAudioEngine:
                 self.playing = True
                 self._m_step = 1.0 / (MASTER_FADE_S * SR)
                 self._master_target = 1.0
+        self._mix_event.set()
 
     def pause(self) -> None:
         with self._lock:
             self.playing = False
             self._m_step = 1.0 / (MASTER_FADE_S * SR)
             self._master_target = 0.0
+        self._mix_event.set()
 
     def seek(self, frame: int) -> None:
         with self._lock:
@@ -192,10 +260,13 @@ class DualTrackAudioEngine:
                 self.pos = frame
                 self._reset_track_state(track, frame)
                 self._master_target = 1.0 if self.playing else 0.0
+                self._ring.clear()
+                self.eq.reset()
             else:
                 self._pending = ("seek", frame)
                 self._m_step = 1.0 / (MASTER_FADE_S * SR)
                 self._master_target = 0.0
+        self._mix_event.set()
 
     def stop(self) -> None:
         with self._lock:
@@ -209,6 +280,9 @@ class DualTrackAudioEngine:
             self._inst_dropped = False
             self._g = 0.0
             self._master = self._master_target = 0.0
+            self._ring.clear()
+            self.eq.reset()
+        self._mix_event.set()
 
     def position(self) -> int:
         return self.pos
@@ -216,9 +290,16 @@ class DualTrackAudioEngine:
     def output_latency(self) -> float:
         """Seconds between a frame leaving the engine (`pos`) and the speakers: what a video must lag `pos` by."""
         try:
-            return max(0.0, float(self._stream.latency)) if self._stream is not None else 0.0
+            if self._stream is None:
+                return 0.0
+            base = max(0.0, float(self._stream.latency))
         except Exception:  # noqa: BLE001
             return 0.0
+        eq = getattr(self, "eq", None)
+        ring = getattr(self, "_ring", None)
+        eq_lat = eq.latency_seconds() if eq is not None else 0.0
+        ring_lat = (ring.available() / SR) if ring is not None else 0.0
+        return base + eq_lat + ring_lat
 
     def transport_position(self) -> int:
         with self._lock:
@@ -232,7 +313,25 @@ class DualTrackAudioEngine:
     def inst_active(self) -> bool:
         return self._g > 0.5
 
-    # -- audio thread ---------------------------------------------------------------------------------------------
+    # -- audio & mixer threads ------------------------------------------------------------------------------------
+    def _mix_loop(self) -> None:
+        mix_buf = np.zeros((MIX_BLOCK, 2), dtype=np.float32)
+        while not self._closed:
+            if self._ring.free_space() < MIX_BLOCK:
+                self._mix_event.wait(0.01)
+                self._mix_event.clear()
+                continue
+            try:
+                drop_epoch = self._ring._drop_until
+                with self._lock:
+                    self._fill(mix_buf, MIX_BLOCK)
+                filtered = self.eq.process(mix_buf)
+                if self._ring._drop_until == drop_epoch and not self._closed:
+                    self._ring.write(filtered)
+            except Exception:  # noqa: BLE001 - never let the mixer thread die silently
+                log.exception("audio mixer")
+                self._ring.write(np.zeros((MIX_BLOCK, 2), dtype=np.float32))
+
     def _callback(self, out, frames, _time, status) -> None:  # noqa: ANN001
         now = time.monotonic()
         gap = now - self._last_cb
@@ -240,13 +339,11 @@ class DualTrackAudioEngine:
         if status.output_underflow:
             self.underflows += 1
             self.underflow_log.append((time.time(), round(gap * 1000)))
-        try:
-            with self._lock:
-                self._fill(out, frames)
-            out[:] = self.eq.process(out)
-        except Exception:  # noqa: BLE001 - never let the audio thread die
-            log.exception("audio callback")
-            out.fill(0)
+        got = self._ring.read_into(out, frames)
+        if got < frames:
+            out[got:].fill(0.0)
+        if self._ring.available() < RING_LOW_WATERMARK:
+            self._mix_event.set()
 
     def _fill(self, out: np.ndarray, frames: int) -> None:
         filled = 0
@@ -399,17 +496,19 @@ class DualTrackAudioEngine:
                     self._inst_dropped = False
 
         with cur.lock:
-            orig = cur.orig[pos : pos + n].astype(np.float32)
+            orig = cur.read_orig(pos, n).astype(np.float32)
+            cur._playhead = pos
             # Pieces split at segment boundaries, each with its own target gain.
             pieces = []
             i = 0
             while i < n:
                 seg_end = ((pos + i) // step + 1) * step
                 m = min(n - i, seg_end - (pos + i))
-                target = 1.0 if (self._inst_engaged and plan.is_ready(pos + i)) else 0.0
-                pieces.append((i, m, target))
+                ready = plan.is_ready(pos + i)
+                target = 1.0 if (self._inst_engaged and ready) else 0.0
+                pieces.append((i, m, target, ready))
                 i += m
-            need_inst = self._g > 0.0 or any(t > 0.0 for _, _, t in pieces)
+            need_inst = self._g > 0.0 or any(t > 0.0 for _, _, t, _ in pieces)
             inst = cur.inst_block(pos, n).astype(np.float32) if need_inst else None
         orig *= _I16
         if inst is None:
@@ -418,9 +517,15 @@ class DualTrackAudioEngine:
             inst *= _I16
             gains = np.empty(n, dtype=np.float32)
             g = self._g
-            for start, m, target in pieces:
+            for start, m, target, ready in pieces:
                 if g == target:
                     gains[start : start + m] = g
+                    continue
+                if not ready:
+                    # No instrumental for this segment: never blend the original with silence during
+                    # Focus exit/underrun, otherwise the volume dips instead of just fading the vocal back.
+                    g = 0.0
+                    gains[start : start + m] = 0.0
                     continue
                 direction = 1.0 if target > g else -1.0
                 ramp = g + direction * self._g_step * np.arange(1, m + 1, dtype=np.float32)

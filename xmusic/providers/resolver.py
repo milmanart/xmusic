@@ -172,6 +172,9 @@ class ClientHealth:
 class WarmJsSolver:
     """Persistent Deno child process running ``yt_dlp_ejs`` with in-V8 preprocessed-player cache."""
 
+    MAX_SOLVER_REQ_BYTES = 16 * 1024 * 1024
+    MAX_SOLVER_RES_BYTES = 1 * 1024 * 1024
+
     def __init__(self, deno_path: str | None = None) -> None:
         self._deno_override = deno_path
         self._lock = threading.Lock()
@@ -180,7 +183,7 @@ class WarmJsSolver:
         self._cached_keys: set[str] = set()
         # One queue per child process: a reader thread pumps stdout into it, so ``_rpc`` can wait with a deadline
         # (select() does not work on Windows pipes, and reading stdout directly can block forever).
-        self._out_q: queue.Queue[str | None] = queue.Queue()
+        self._out_q: queue.Queue[str | None] = queue.Queue(maxsize=16)
 
     def _script_paths(self) -> tuple[str, Path, Path]:
         deno = self._deno_override or find_deno()
@@ -208,7 +211,7 @@ class WarmJsSolver:
             f"--allow-read={allow_read}", str(_EJS_WORKER), str(lib_path), str(core_path),
         ]
         self._cached_keys.clear()
-        out_q: queue.Queue[str | None] = queue.Queue()
+        out_q: queue.Queue[str | None] = queue.Queue(maxsize=16)
         self._out_q = out_q
         self._proc = subprocess.Popen(
             cmd,
@@ -227,12 +230,18 @@ class WarmJsSolver:
             try:
                 assert proc.stdout is not None
                 for line in proc.stdout:
+                    if len(line.encode("utf-8")) > self.MAX_SOLVER_RES_BYTES:
+                        log.warning("deno solver response exceeded %d bytes; killing worker", self.MAX_SOLVER_RES_BYTES)
+                        break
                     out_q.put(line)
             except Exception:  # noqa: BLE001 - a broken pipe means the child is gone
                 pass
             finally:
                 # EOF marker: a response that never comes fails fast instead of waiting out the timeout.
-                out_q.put(None)
+                try:
+                    out_q.put_nowait(None)
+                except queue.Full:
+                    pass
 
         threading.Thread(target=pump, name="deno-solver-stdout", daemon=True).start()
         return proc
@@ -272,13 +281,25 @@ class WarmJsSolver:
                 pass
 
     def _rpc(self, payload: dict) -> dict:
+        raw = json.dumps(payload, separators=(",", ":"))
+        if len(raw.encode("utf-8")) > self.MAX_SOLVER_REQ_BYTES:
+            raise ValueError("deno solver payload exceeds limit")
         for attempt in range(2):
             self._ensure_proc()
             deadline = time.monotonic() + SOLVER_TIMEOUT_S
+            timed_out = threading.Event()
+
+            def _on_timeout() -> None:
+                timed_out.set()
+                self._drop_proc()
+
+            watchdog = threading.Timer(SOLVER_TIMEOUT_S, _on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
             try:
                 proc = self._proc
                 assert proc is not None and proc.stdin
-                proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+                proc.stdin.write(raw + "\n")
                 proc.stdin.flush()
                 line = self._read_line(deadline)
                 out = json.loads(line)
@@ -292,11 +313,15 @@ class WarmJsSolver:
                 self._cached_keys.discard(payload.get("player_key", ""))
                 self._drop_proc()
                 raise
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 self._cached_keys.discard(payload.get("player_key", ""))
                 self._drop_proc()
+                if timed_out.is_set():
+                    raise TimeoutError(f"deno solver did not answer within {SOLVER_TIMEOUT_S:.0f} s") from exc
                 if attempt == 1:
                     raise
+            finally:
+                watchdog.cancel()
         raise RuntimeError("solver failed")
 
     def solve(self, player_key: str, get_player_js, requests: list[dict]) -> list[dict]:

@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import threading
 import time
@@ -43,6 +44,14 @@ def rsa_sha256_verify(n: int, e: int, message: bytes, signature: bytes) -> bool:
     return hmac.compare_digest(em, expected)
 
 
+_MAX_JWKS_BYTES = 256 * 1024
+_JWKS_ERR_COOLDOWN_S = 15.0
+
+
+def _finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 class GoogleKeys:
     """Google's signing keys, cached for as long as Google says (Cache-Control max-age)."""
 
@@ -51,13 +60,17 @@ class GoogleKeys:
         self._keys: dict[str, tuple[int, int]] = {}
         self._until = 0.0
         self._last_try = 0.0
+        self._last_fail = 0.0
         self._lock = threading.Lock()
 
     @staticmethod
     def _http() -> tuple[dict, float]:
         req = urllib.request.Request(JWKS_URL, headers={"User-Agent": "xMusic-Connect/1"})
         with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read())
+            raw = r.read(_MAX_JWKS_BYTES + 1)
+            if len(raw) > _MAX_JWKS_BYTES:
+                raise TokenError("JWKS response too large")
+            data = json.loads(raw)
             m = re.search(r"max-age=(\d+)", r.headers.get("Cache-Control", ""))
         return data, float(m.group(1)) if m else 3600.0
 
@@ -65,9 +78,15 @@ class GoogleKeys:
         with self._lock:
             now = time.monotonic()
             stale = now >= self._until
-            if (stale or kid not in self._keys) and (stale or now - self._last_try > 60):
+            if stale and kid not in self._keys and now - self._last_fail < _JWKS_ERR_COOLDOWN_S:
+                raise TokenError("jwks unavailable")
+            if (stale or kid not in self._keys) and (stale or now - self._last_try > 60) and now - self._last_fail >= _JWKS_ERR_COOLDOWN_S:
                 self._last_try = now
-                data, max_age = self._fetch()
+                try:
+                    data, max_age = self._fetch()
+                except Exception as exc:
+                    self._last_fail = now
+                    raise TokenError("jwks unavailable") from exc
                 keys = {}
                 for k in data.get("keys", []):
                     if k.get("kty") == "RSA" and k.get("kid"):
@@ -80,7 +99,13 @@ class GoogleKeys:
         return key
 
 
-def verify_id_token(token: str, audiences: set[str], keys: GoogleKeys, now: float | None = None) -> dict:
+def verify_id_token(
+    token: str,
+    audiences: set[str],
+    keys: GoogleKeys,
+    now: float | None = None,
+    expected_nonce: str | None = None,
+) -> dict:
     """The token's claims if it is a valid Google ID token for one of ``audiences``; ``TokenError`` otherwise."""
     if not isinstance(token, str) or len(token) > 8192 or token.count(".") != 2:
         raise TokenError("not a JWT")
@@ -101,12 +126,16 @@ def verify_id_token(token: str, audiences: set[str], keys: GoogleKeys, now: floa
     aud = claims.get("aud")
     if not (aud in audiences if isinstance(aud, str) else False):
         raise TokenError("wrong audience")
-    if not isinstance(claims.get("exp"), (int, float)) or claims["exp"] < now - LEEWAY_S:
+    if not _finite_num(claims.get("exp")) or claims["exp"] < now - LEEWAY_S:
         raise TokenError("expired")
-    if isinstance(claims.get("iat"), (int, float)) and claims["iat"] > now + 300:
-        raise TokenError("issued in the future")
+    if not _finite_num(claims.get("iat")) or claims["iat"] > now + 300:
+        raise TokenError("bad iat")
     if not isinstance(claims.get("sub"), str) or not claims["sub"]:
         raise TokenError("no subject")
+    if expected_nonce is not None:
+        tok_nonce = claims.get("nonce")
+        if not isinstance(tok_nonce, str) or not hmac.compare_digest(tok_nonce, expected_nonce):
+            raise TokenError("bad nonce")
     if claims.get("email") and claims.get("email_verified") is not True:
         raise TokenError("email not verified")
     return claims

@@ -59,7 +59,30 @@ class Equalizer:
         self._next: np.ndarray | None | str = "same"
         self._engaged = False
         self._tail = np.zeros((taps - 1, 2), dtype=np.float32)
+        self._work = np.zeros((taps - 1 + 4096, 2), dtype=np.float32)
+        self._fades: dict[int, np.ndarray] = {}
         self._spec: dict[tuple[int, int], np.ndarray] = {}
+
+    def latency_seconds(self) -> float:
+        """FIR group delay in seconds when EQ (or delay-aligned transition) is engaged."""
+        with self._lock:
+            return ((self.taps - 1) / (2.0 * self.sr)) if self._engaged else 0.0
+
+    def reset(self) -> None:
+        """Clear filter tail on stream flush / track discontinuity."""
+        with self._lock:
+            self._tail.fill(0.0)
+            self._work.fill(0.0)
+            if self._h is None:
+                self._engaged = False
+
+    def _fade(self, n: int) -> np.ndarray:
+        f = self._fades.get(n)
+        if f is None:
+            if len(self._fades) > 8:
+                self._fades.clear()
+            f = self._fades[n] = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
+        return f
 
     def set_gains(self, gains_db) -> None:
         flat = not any(abs(float(x)) > 0.05 for x in gains_db)
@@ -81,7 +104,7 @@ class Equalizer:
     def _delayed(self, buf: np.ndarray, n: int) -> np.ndarray:
         """What a flat filter outputs: the input delayed by taps/2, so bypass ↔ EQ crossfades line up."""
         d = self.taps // 2
-        return buf[self.taps - 1 - d : self.taps - 1 - d + n]
+        return buf[self.taps - 1 - d : self.taps - 1 - d + n].copy()
 
     def process(self, x: np.ndarray) -> np.ndarray:
         """``x``: float32 [n, 2]. Returns the filtered block (same shape).
@@ -91,25 +114,31 @@ class Equalizer:
         """
         with self._lock:
             nxt, self._next = self._next, "same"
-        changed = not isinstance(nxt, str)
-        n = len(x)
-        buf = np.concatenate([self._tail, x], axis=0)  # history is kept even in bypass, for a clean start
-        self._tail = buf[-(self.taps - 1):].copy()
-        if not self._engaged:
-            if not changed or nxt is None:
-                return x
-            self._engaged = True  # first curve: crossfade from the raw signal
-            self._h = nxt
-            new = self._filter(nxt, buf, n)
-            fade = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
-            return x * (1 - fade) + new * fade
-        h_old = self._h
-        old = self._filter(h_old, buf, n) if h_old is not None else self._delayed(buf, n)
-        if changed:
-            new = self._filter(nxt, buf, n) if nxt is not None else self._delayed(buf, n)
-            self._h = nxt
-            fade = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
-            return old * (1 - fade) + new * fade
-        if h_old is None and not self._tail.any():
-            self._engaged = False  # flat and silent: back to zero-cost bypass
-        return old
+            tail_len = self.taps - 1
+            n = len(x)
+            total = tail_len + n
+            if len(self._work) < total:
+                self._work = np.zeros((total, 2), dtype=np.float32)
+            buf = self._work[:total]
+            buf[:tail_len] = self._tail
+            buf[tail_len:] = x
+            self._tail[:] = buf[-tail_len:]
+            changed = not isinstance(nxt, str)
+            if not self._engaged:
+                if not changed or nxt is None:
+                    return x
+                self._engaged = True  # first curve: crossfade from the raw signal
+                self._h = nxt
+                new = self._filter(nxt, buf, n)
+                fade = self._fade(n)
+                return x * (1.0 - fade) + new * fade
+            h_old = self._h
+            old = self._filter(h_old, buf, n) if h_old is not None else self._delayed(buf, n)
+            if changed:
+                new = self._filter(nxt, buf, n) if nxt is not None else self._delayed(buf, n)
+                self._h = nxt
+                fade = self._fade(n)
+                return old * (1.0 - fade) + new * fade
+            if h_old is None and not self._tail.any():
+                self._engaged = False  # flat and silent: back to zero-cost bypass
+            return old

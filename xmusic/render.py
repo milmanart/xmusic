@@ -39,6 +39,8 @@ class RenderScheduler:
         self._cur: TrackAudio | None = None
         self._next: TrackAudio | None = None
         self._enabled = False
+        self._local_active = True
+        self._role_gen = 0
         self._stopping = False
         self._sep: SeparatorProcess | None = None
         self._sep_key: tuple | None = None
@@ -70,11 +72,14 @@ class RenderScheduler:
             for ta in (cur, nxt):
                 if ta is not None and self.wake not in ta.listeners:
                     ta.listeners.append(self.wake)
-            old = self._cur
+            old_cur, old_next = self._cur, self._next
             self._cur, self._next = cur, nxt
+            self._role_gen += 1
             self._cond.notify_all()
-        if old is not None and old is not cur:
-            old.drop_inst()  # the instrumental of a track that stopped playing is never kept
+        if old_cur is not None and old_cur is not cur and old_cur is not nxt:
+            old_cur.drop_inst()  # the instrumental of a track that stopped playing is never kept
+        if old_next is not None and old_next is not cur and old_next is not nxt:
+            old_next.drop_inst()
         self._kick.set()
 
     def set_enabled(self, on: bool) -> None:
@@ -83,10 +88,26 @@ class RenderScheduler:
                 self._enabled = on
                 if not on:
                     self._off_since = time.monotonic()
-            cur = self._cur
+            cur, nxt = self._cur, self._next
+            self._role_gen += 1
             self._cond.notify_all()
-        if not on and cur is not None:
-            cur.drop_inst()  # vocals back on: nothing of the instrumental stays
+        if not on:
+            if cur is not None:
+                cur.drop_inst()  # vocals back on: nothing of the instrumental stays
+            if nxt is not None:
+                nxt.drop_inst()
+        self._kick.set()
+
+    def set_local_active(self, active: bool) -> None:
+        """Disable local rendering when this PC acts only as a remote controller."""
+        active = bool(active)
+        with self._cond:
+            if active != self._local_active:
+                self._local_active = active
+                self._role_gen += 1
+                if not active:
+                    self._off_since = time.monotonic()
+            self._cond.notify_all()
         self._kick.set()
 
     def poke(self) -> None:
@@ -228,10 +249,12 @@ class RenderScheduler:
                 while True:
                     if self._stopping:
                         return
-                    job = self._pick() if self._enabled else None
+                    active = self._enabled and self._local_active
+                    job = self._pick() if active else None
                     if job is not None:
+                        gen = self._role_gen
                         break
-                    if not self._enabled:
+                    if not active:
                         if self._sep is not None and self._external_busy == 0 and time.monotonic() - self._off_since > UNLOAD_AFTER_S:
                             self._unload()
                         elif self._sep is None:
@@ -244,8 +267,11 @@ class RenderScheduler:
             ta, k, urgent = job
             try:
                 with self._sep_lock:
-                    if self._stopping:
-                        return
+                    with self._cond:
+                        if self._stopping:
+                            return
+                        if self._role_gen != gen:
+                            continue
                     sep = self._separator()
                     if sep is None:
                         self._kick.wait(10.0)
@@ -260,16 +286,20 @@ class RenderScheduler:
                         if (0 <= seg < ta.n_segments and not ta.plan.is_ready(pos)
                                 and (ta.complete or ta.has_pcm(max(0, a_fast), a_fast + ta.plan.chunk))):
                             y_fast = sep.separate(ta.window_input_at(a_fast), denoise=False)
-                            ta.commit_fast_segment(seg, y_fast[:, trim : trim + ta.plan.step])
-                            if not self._enabled or ta is not self._cur:
-                                ta.drop_inst()
+                            # Check the role generation and commit together: a role change between the
+                            # check and the commit must never publish a stale prerender.
+                            with self._cond:
+                                if not self._stopping and self._role_gen == gen:
+                                    ta.commit_fast_segment(seg, y_fast[:, trim : trim + ta.plan.step])
                             self.status["ms"] = sep.last_ms
                             self._failures = 0
                             continue
                     y = sep.separate(ta.window_input(k))
-                ta.commit(k, y)
-                if not self._enabled or ta is not self._cur:
-                    ta.drop_inst()  # switched off (or the track changed) while this window ran
+                # Check the role generation and commit together: a role change between the
+                # check and the commit must never publish a stale prerender.
+                with self._cond:
+                    if not self._stopping and self._role_gen == gen:
+                        ta.commit(k, y)
                 self.status["ms"] = sep.last_ms
                 self._failures = 0
             except Exception as e:  # noqa: BLE001 - e.g. the GPU was reset; fall back after two failures

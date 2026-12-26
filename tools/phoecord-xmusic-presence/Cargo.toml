@@ -1,0 +1,26 @@
+# PhoeCord WASM plugin for Discord Phoenix: keep only xMusic Listening activity (+ Custom Status).
+# Its own workspace, not a member of any other workspace.
+[package]
+name = "xmusic-only-presence"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The SDK must be named `phoecord`: `#[phoecord::plugin]` expands to paths under that name.
+phoecord = { package = "phoecord-plugin-sdk", git = "https://github.com/Nanda070/phoecord", tag = "v1.5.7" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

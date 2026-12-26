@@ -5,7 +5,8 @@ import logging
 import threading
 from typing import Callable
 
-from .audio.decoder import StreamDecoder
+from .audio.decoder import StreamDecoder, StreamInfo
+from .audio.bytestore import ByteStore
 from .audio.track_audio import RenderPlan, TrackAudio
 from .separation.models import DEFAULT_MODEL, MODELS
 from .track import Track
@@ -18,6 +19,7 @@ class RamTrackCache:
 
     def __init__(self, resolve: Callable, ffmpeg: str, overlap: Callable[[], int]) -> None:
         self._resolve = resolve
+        self.downloads = None
         self._ffmpeg = ffmpeg
         self._overlap = overlap
         self._lock = threading.Lock()
@@ -41,9 +43,26 @@ class RamTrackCache:
         threading.Thread(target=self._load, args=(ta,), name=f"load-{track.video_id}", daemon=True).start()
         return ta
 
+    def _call_resolve(self, video_id: str, *, force: bool = False):
+        if force:
+            try:
+                return self._resolve(video_id, force=True)
+            except TypeError:
+                pass
+        return self._resolve(video_id)
+
     def _load(self, ta: TrackAudio) -> None:
         try:
-            stream = self._resolve(ta.track.video_id)
+            store = None
+            path = self.downloads.path(ta.track.video_id) if self.downloads else None
+            if path:
+                data = path.read_bytes()
+                store = ByteStore(len(data))
+                store.write(0, data)
+                store.mark_eof()
+                stream = StreamInfo(path.as_uri(), duration=ta.track.duration, size=len(data), codec="Offline")
+            else:
+                stream = self._call_resolve(ta.track.video_id)
         except Exception as e:  # noqa: BLE001 - shown to the user, the player skips on
             log.warning("resolve %s failed: %s", ta.track.video_id, e)
             ta.fail(_short(e))
@@ -51,10 +70,18 @@ class RamTrackCache:
         ta.stream = stream
         if stream.duration and not ta.track.duration:
             ta.track.duration = float(stream.duration)
+
+        def refresh_url():
+            try:
+                return self._call_resolve(ta.track.video_id, force=True)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("refresh resolve %s failed: %s", ta.track.video_id, exc)
+                return None
+
         with self._lock:
             if self._items.get(ta.track.video_id) is not ta:
                 return  # evicted while resolving
-            dec = StreamDecoder(ta, stream, self._ffmpeg)
+            dec = StreamDecoder(ta, stream, self._ffmpeg, store=store, refresh_url=None if store else refresh_url)
             self._decoders[ta.track.video_id] = dec
         dec.start()
 

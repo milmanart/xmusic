@@ -31,8 +31,9 @@ def test_every_action_is_bound_and_media_keys_stay_separate():
     settings = SimpleNamespace(hotkey_play_pause="Ctrl+Alt+P", hotkey_next="Ctrl+Alt+N", hotkey_prev="Ctrl+Alt+B",
                                hotkey_instrumental="Ctrl+Alt+V", hotkey_volume_up="Ctrl+Alt+Up",
                                hotkey_volume_down="Ctrl+Alt+Down", media_keys=True)
-    fake = SimpleNamespace(player=player, hotkeys=hotkeys, settings=settings)
+    fake = SimpleNamespace(player=player, hotkeys=hotkeys, settings=settings, _last_media=("", 0.0))
     fake._step_volume = lambda d: App._step_volume(fake, d)
+    fake._media_action = lambda name: App._media_action(fake, name)
     App._apply_hotkeys(fake)
     toast = calls.pop(0)  # a combo Windows refused is reported once, when the keys are registered
     assert toast[0] == "toast" and "Ctrl+Alt+N" in toast[1]

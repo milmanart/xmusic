@@ -99,10 +99,12 @@ def test_two_clients_sync_commands_handoff_and_revoke(tmp_path):
     b = ConnectClient(s_b, on_take=on_take_b, device_name="Desktop-B",
                       secret_path=tmp_path / "b.bin")
     try:
-        res_a = a.login_google_token(make_id_token())
+        ch_a = a.request_auth_challenge("sign_in")
+        res_a = a.login_google_token(make_id_token(nonce=ch_a), ch_a)
         assert res_a["ok"]
         assert _wait_until(lambda: a.connected)
 
+        a.set_pair_confirm_handler(lambda req: a.respond_pair_confirm(req["req_id"], True))
         pair = a.create_pair_code()
         assert 6 <= len(pair["code"]) <= 8  # the broker moved from 6 to 8 digits (review item 23)
 
@@ -185,9 +187,11 @@ def test_focus_host_role_moves_and_the_old_host_switches_off(tmp_path):
     a.set_host_release_handler(lambda host: (released.append(host), App._on_host_release(fake_app, host)))
     b = ConnectClient(s_b, device_name="Desktop-B", secret_path=tmp_path / "b.bin")
     try:
-        assert a.login_google_token(make_id_token())["ok"]
+        ch_a = a.request_auth_challenge("sign_in")
+        assert a.login_google_token(make_id_token(nonce=ch_a), ch_a)["ok"]
         assert _wait_until(lambda: a.connected and (a.status()["host"] or {}).get("device_id") == a.device_id)
         assert "p2p_allowed" not in a.current_caps()
+        a.set_pair_confirm_handler(lambda req: a.respond_pair_confirm(req["req_id"], True))
         assert b.pair_with_code(a.create_pair_code()["code"])["ok"]
         assert _wait_until(lambda: b.connected and (b.status()["host"] or {}).get("device_id") == a.device_id)
 
@@ -213,11 +217,14 @@ def test_delete_account_needs_a_fresh_google_sign_in(tmp_path):
     a = ConnectClient(Settings(connect_url=url, connect_device_name="Desktop-A"), device_name="Desktop-A",
                       secret_path=tmp_path / "a.bin")
     try:
-        assert a.login_google_token(make_id_token())["ok"]
+        ch_a = a.request_auth_challenge("sign_in")
+        assert a.login_google_token(make_id_token(nonce=ch_a), ch_a)["ok"]
         assert _wait_until(lambda: a.connected)
+        ch_del1 = a.request_auth_challenge("delete")
         with pytest.raises(ConnectError):  # an old sign-in is not enough to delete the account
-            a.delete_account(make_id_token(iat=time.time() - 3600))
-        assert a.delete_account(make_id_token())["t"] == "ok"
+            a.delete_account(make_id_token(iat=time.time() - 3600, nonce=ch_del1), ch_del1)
+        ch_del2 = a.request_auth_challenge("delete")
+        assert a.delete_account(make_id_token(nonce=ch_del2), ch_del2)["t"] == "ok"
         assert not (tmp_path / "a.bin").exists() or a.device_id is None
         assert _wait_until(lambda: not a.connected)
         accounts = list((tmp_path / "broker_data" / "accounts").glob("*.json"))

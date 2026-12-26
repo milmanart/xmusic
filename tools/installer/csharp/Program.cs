@@ -53,30 +53,49 @@ namespace XMusicSetup
             var self = Assembly.GetExecutingAssembly().Location;
             if (args.Length >= 3 && args[0] == "--prepare") return Bridge.Prepare(args[1], args[2]); // the elevated step
             var payload = Payload.Open(self);
-            var uninstall = payload == null;
+            var quiet = Array.IndexOf(args, "--quiet") >= 0;
+            var explicitUninstall = Array.IndexOf(args, "--uninstall") >= 0 || Payload.HasUninstallMarker(self);
+            var uninstall = payload == null && explicitUninstall;
+            if (payload == null && !uninstall)
+            {
+                Log($"refusing start exe={self}: no payload and no uninstall marker");
+                if (!quiet)
+                {
+                    MessageBox.Show(
+                        Lang() == "ru"
+                            ? "Повреждённый или неподдерживаемый файл установщика xMusic."
+                            : "Corrupt or unsupported xMusic setup binary.",
+                        "xMusic", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                return 1;
+            }
             Log($"start exe={self} args=[{string.Join(" ", args)}] mode={(uninstall ? "uninstall" : "install")} " +
                 $"ver={payload?.Manifest.Version}");
+
+            var mutex = new Mutex(true, @"Local\xMusic.SetupOrUninstall", out var first);
+            if (!first)
+            {
+                if (!quiet)
+                {
+                    var h = NativeMethods.FindWindow(null, SetupForm.WindowTitle(uninstall ? "uninstall" : "install"));
+                    if (h != IntPtr.Zero) { NativeMethods.ShowWindow(h, 9); NativeMethods.SetForegroundWindow(h); }
+                }
+                return quiet ? 1 : 0;
+            }
 
             string root = null;
             if (uninstall)
             {
                 var i = Array.IndexOf(args, "--dir");
                 root = i >= 0 && i + 1 < args.Length ? args[i + 1] : Path.GetDirectoryName(self);
-                if (Array.IndexOf(args, "--quiet") >= 0)
+                if (quiet)
                 {
-                    var b = new Bridge("uninstall", root, null, null);
+                    var b = new Bridge("uninstall", root, null, self);
                     var ok = b.RunUninstall(false);
-                    Bridge.SelfDeleteLater(self, root);
+                    GC.KeepAlive(mutex);
+                    if (ok) Bridge.SelfDeleteLater(self, root);
                     return ok ? 0 : 1;
                 }
-            }
-
-            var mutex = new Mutex(true, uninstall ? @"Local\xMusic.Uninstall" : @"Local\xMusic.Setup", out var first);
-            if (!first)
-            {
-                var h = NativeMethods.FindWindow(null, SetupForm.WindowTitle(uninstall ? "uninstall" : "install"));
-                if (h != IntPtr.Zero) { NativeMethods.ShowWindow(h, 9); NativeMethods.SetForegroundWindow(h); }
-                return 0;
             }
 
             WorkDir = Path.Combine(Path.GetTempPath(), "xMusicSetup-" + Process.GetCurrentProcess().Id);
@@ -164,6 +183,12 @@ namespace XMusicSetup
                     core.Settings.AreBrowserAcceleratorKeysEnabled = false;
                     core.SetVirtualHostNameToFolderMapping("setup.xmusic", Path.Combine(Program.WorkDir, "ui"),
                         Microsoft.Web.WebView2.Core.CoreWebView2HostResourceAccessKind.Allow);
+                    core.NavigationStarting += (s2, e2) =>
+                    {
+                        if (!e2.Uri.StartsWith("https://setup.xmusic/", StringComparison.OrdinalIgnoreCase))
+                            e2.Cancel = true;
+                    };
+                    core.NewWindowRequested += (s2, e2) => { e2.Handled = true; };
                     core.AddHostObjectToScript("xm", Bridge);
                     await core.AddScriptToExecuteOnDocumentCreatedAsync(Shim);
                     core.Navigate("https://setup.xmusic/setup_ui.html");

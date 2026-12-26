@@ -9,6 +9,11 @@ import asyncio
 import ipaddress
 import json
 import logging
+import math
+import os
+import re
+import secrets
+import threading
 import time
 from http import HTTPStatus
 from pathlib import Path
@@ -18,19 +23,36 @@ from websockets.exceptions import ConnectionClosed
 
 from . import auth as A
 from .google import GoogleKeys, TokenError, verify_id_token
-from .store import Store, empty_state, now_ms
+from .store import Store, _write_text, empty_state, now_ms
 
 log = logging.getLogger("connect")
 
-PROTO = 1
+PROTO = 2
 MAX_MSG = 256 * 1024
 PREAUTH_MSG = 16 * 1024  # nothing a connection says before sign-in is allowed to be bigger than this
 MAX_CONNS_PER_IP = 32
 MAX_CONNS_TOTAL = 2000
+MAX_PREAUTH_CONNS = 256
+MAX_CONFIG_BYTES = 64 * 1024
+MAX_CONFIG_SIG_BYTES = 4096
+MAX_ANALYTICS_EVENTS = 80
+MAX_ANALYTICS_BYTES = 180_000
+MAX_PREFS_BYTES = 32_768
+MAX_PREFS_CATEGORIES = 32
+MAX_PREFS_HOURS = 48
+MAX_PREFS_MONTHS = 12
+PREFS_KEY_RE = re.compile(r"^[a-z0-9_]{1,32}$")
+PREFS_HOUR_RE = re.compile(r"^(wd|we):([0-9]|1[0-9]|2[0-3])$")
+PREFS_MONTH_RE = re.compile(r"^(1[0-2]|[1-9])$")
+PREFS_DEVICE_KINDS = {"mobile", "desktop"}
 AUTH_TIMEOUT_S = 15.0
+CHALLENGE_TTL_S = 300.0
+MAX_AUTH_CHALLENGES = 1024
 YIELD_TIMEOUT_S = 1.5
+TAKE_ACK_TIMEOUT_S = 5.0
 CMD_TIMEOUT_S = 5.0
 PAIR_TTL_S = 300.0
+PAIR_CONFIRM_TIMEOUT_S = 30.0
 PAIR_MISSES = 5  # a code is deleted after this many wrong attempts on it
 PAIR_ATTEMPTS_PER_ACCOUNT = 20  # ... and an account may only consume that many pairing attempts per TTL window
 FLUSH_EVERY_S = 2.0
@@ -38,6 +60,11 @@ RATE_MSGS, RATE_WINDOW_S = 100, 10.0
 FANOUT_MSGS, FANOUT_WINDOW_S = 300, 10.0  # per account, all its devices together
 FANOUT_LATE_S = 0.5  # a throttled account still gets the latest state, just not every intermediate one
 FRESH_TOKEN_S = 600  # account.delete wants a Google sign-in from the last 10 minutes
+RTC_SESSION_TTL_S = 600.0
+MAX_RTC_SESSIONS = 32
+YT_SYNC_TTL_S = 180.0
+MAX_YT_SYNCS = 16
+MAX_PENDING_TRANSFERS = 2
 
 ACTIONS = {"play", "pause", "seek", "next", "prev", "jump", "set_queue", "enqueue", "play_next", "remove",
            "set_volume", "set_vocal_off", "set_quality", "set_shuffle", "set_repeat"}
@@ -77,11 +104,12 @@ def _bool(v) -> bool:
     return v
 
 
-def same_lan(a: str | None, b: str | None) -> bool:
+def same_lan(a: str | None, b: str | None, *, allow_loopback: bool = False) -> bool:
     """One network as the broker sees it: the same public IPv4, or the same IPv6 /64.
 
     A Focus host is reached only inside the home network (no STUN, only host candidates), so the broker relays an
-    offer only between devices that pass this. Mixed IPv4/IPv6 cannot be compared and counts as different.
+    offer only between devices that pass this. Unspecified and missing addresses are never matched; loopback is matched
+    only when ``allow_loopback`` is True (direct localhost testing without a proxy).
     """
     try:
         x, y = ipaddress.ip_address(a or ""), ipaddress.ip_address(b or "")
@@ -89,6 +117,10 @@ def same_lan(a: str | None, b: str | None) -> bool:
         return False
     x = (x.ipv4_mapped or x) if x.version == 6 else x
     y = (y.ipv4_mapped or y) if y.version == 6 else y
+    if x.is_unspecified or y.is_unspecified:
+        return False
+    if (x.is_loopback or y.is_loopback) and not allow_loopback:
+        return False
     if x.version != y.version:
         return False
     if x.version == 4:
@@ -207,13 +239,14 @@ def queue_body(v) -> dict:
 
 # -- runtime ----------------------------------------------------------------------------------------------------------
 class Conn:
-    __slots__ = ("ws", "ip", "aid", "did", "ready", "_hits")
+    __slots__ = ("ws", "ip", "aid", "did", "ready", "preauth", "_hits")
 
     def __init__(self, ws: ServerConnection, ip: str) -> None:
         self.ws, self.ip = ws, ip
         self.aid: str | None = None
         self.did: str | None = None
         self.ready = False
+        self.preauth = False
         self._hits: list[float] = []
 
     def rate_ok(self) -> bool:
@@ -226,17 +259,22 @@ class Conn:
 class Live:
     """An account with at least one connected device."""
 
-    __slots__ = ("acc", "conns", "xfers", "cmds", "xfer_lock", "fanout", "late", "late_queue")
+    __slots__ = ("acc", "conns", "xfers", "take_acks", "cmds", "xfer_lock", "xfer_waiting", "fanout", "late",
+                 "late_queue", "rtc_sessions", "yt_syncs")
 
     def __init__(self, acc: dict) -> None:
         self.acc = acc
         self.conns: dict[str, Conn] = {}
         self.xfers: dict[str, tuple[Conn, asyncio.Future]] = {}
+        self.take_acks: dict[str, tuple[Conn, asyncio.Future]] = {}
         self.cmds: dict[tuple, asyncio.TimerHandle] = {}
         self.xfer_lock = asyncio.Lock()
+        self.xfer_waiting = 0
         self.fanout: list[float] = []
         self.late: asyncio.TimerHandle | None = None
         self.late_queue = False
+        self.rtc_sessions: dict[str, tuple[str, str, float]] = {}  # sid -> (offerer_did, host_did, created_mono)
+        self.yt_syncs: dict[str, dict] = {}
 
 
 class Broker:
@@ -248,12 +286,18 @@ class Broker:
         self.google_keys = google_keys or GoogleKeys()
         self.rl = A.RateLimiter()
         self.live: dict[str, Live] = {}
-        self.pair_codes: dict[str, tuple[str, float]] = {}
+        self.auth_challenges: dict[str, tuple[str, str | None, str | None, float]] = {}
+        self.pair_codes: dict[str, dict] = {}
+        self.pair_pending: dict[str, tuple[str, str, asyncio.Future]] = {}
         self.pair_misses: dict[str, int] = {}  # wrong attempts per submitted code, see _pair_miss
         self.conns_per_ip: dict[str, int] = {}
         self.conns_total = 0
+        self._preauth_conns = 0
         self.msgs = 0
         self.config_path = Path(data_dir) / "config.json"
+        self._config_cache: tuple[tuple[int, int], dict] | None = None
+        self._flush_lock = asyncio.Lock()
+        self._prefs_lock = threading.Lock()
 
     # -- plumbing ---------------------------------------------------------------------------------------------------
     def client_ip(self, ws: ServerConnection) -> str:
@@ -261,7 +305,15 @@ class Broker:
         if self.trust_proxy and peer in ("127.0.0.1", "::1"):
             real = ws.request.headers.get("X-Real-IP") if ws.request else None
             if real:
-                return real.strip()[:64]
+                cand = real.strip()[:64]
+                try:
+                    ip = ipaddress.ip_address(cand)
+                    if ip.is_loopback or ip.is_unspecified:
+                        return ""
+                    return cand
+                except ValueError:
+                    return ""
+            return ""
         return str(peer)
 
     @staticmethod
@@ -287,12 +339,13 @@ class Broker:
         out = []
         for did, dev in live.acc["devices"].items():
             conn = live.conns.get(did)
-            if conn is None:
-                continue
+            online = conn is not None
             out.append({"device_id": did, "name": dev.get("name"), "platform": dev.get("platform"),
-                        "model": dev.get("model", ""), "online": True,
+                        "model": dev.get("model", ""), "online": online,
                         "is_active": did == st.get("active_device_id"), "caps": dev.get("caps") or {},
-                        "same_lan_hint": same_lan(conn.ip, for_ip), "last_seen": dev.get("last_seen")})
+                        "same_lan_hint": same_lan(conn.ip, for_ip, allow_loopback=not self.trust_proxy)
+                        if conn is not None else False,
+                        "last_seen": dev.get("last_seen")})
         return out
 
     def devices_msg(self, live: Live, for_ip: str | None) -> dict:
@@ -335,7 +388,47 @@ class Broker:
         dev["caps"] = {**(dev.get("caps") or {}), "gpu_host": False, "host_available": False}
         return did
 
+    async def _flush_store(self) -> bool:
+        async with self._flush_lock:
+            batch = self.store.prepare_flush()
+            if not batch:
+                return True
+            await asyncio.to_thread(self.store.write_prepared, batch)
+            return self.store.last_write_ok
+
+    def _teardown_live(self, aid: str, live: Live) -> None:
+        try:
+            for _, fut in list(live.xfers.values()):
+                if not fut.done():
+                    fut.cancel()
+            live.xfers.clear()
+            for _, fut in list(live.take_acks.values()):
+                if not fut.done():
+                    fut.cancel()
+            live.take_acks.clear()
+            for h in list(live.cmds.values()):
+                h.cancel()
+            live.cmds.clear()
+            live.rtc_sessions.clear()
+            live.yt_syncs.clear()
+            for req_id, (p_aid, _, fut) in list(self.pair_pending.items()):
+                if p_aid == aid:
+                    self.pair_pending.pop(req_id, None)
+                    if not fut.done():
+                        fut.set_result(False)
+            self._cancel_late(live)
+        finally:
+            if self.live.get(aid) is live:
+                del self.live[aid]
+
+    def _prune_rtc_device(self, live: Live, did: str) -> None:
+        for sid, (a, b, _) in list(live.rtc_sessions.items()):
+            if a == did or b == did:
+                del live.rtc_sessions[sid]
+
     async def _tell_released(self, live: Live, did: str | None) -> None:
+        if did:
+            self._prune_rtc_device(live, did)
         c = live.conns.get(did) if did else None
         if c is not None:
             await self.send(c, {"t": "host.release", "host": self.host_info(live)})
@@ -359,6 +452,24 @@ class Broker:
         live = self.live.get(acc["id"])
         gone = self._prune_offline_devices(acc, live.conns if live else {}, info["platform"], info["name"])
         did, token = self.store.add_device(acc, info, gone)  # the cap evicts the longest unseen device
+        if gone:
+            aid = acc["id"]
+            latest_doc = None
+            for evicted_did in gone:
+                await asyncio.to_thread(self._delete_analytics_device, aid, evicted_did)
+                removed_doc = await asyncio.to_thread(self._remove_prefs_device, aid, evicted_did)
+                if removed_doc is not None:
+                    latest_doc = removed_doc
+            if latest_doc is not None and live is not None and live.conns:
+                payload = {
+                    "t": "prefs.state", "schema_version": 1,
+                    "erase_epoch": latest_doc["erase_epoch"],
+                    "state_rev": latest_doc["state_rev"],
+                    "devices": latest_doc["devices"],
+                }
+                for other in list(live.conns.values()):
+                    if other.ready:
+                        await self.send(other, payload)
         if live is not None and gone:
             await self._close_evicted(live, gone)
         return did, token
@@ -389,11 +500,18 @@ class Broker:
     # -- connection lifecycle ---------------------------------------------------------------------------------------
     def _admit(self, ip: str) -> bool:
         """Count a socket before a single byte is read: an unauthenticated socket still holds queue memory."""
-        if self.conns_total >= MAX_CONNS_TOTAL or self.conns_per_ip.get(ip, 0) >= MAX_CONNS_PER_IP:
+        if (self.conns_total >= MAX_CONNS_TOTAL or self.conns_per_ip.get(ip, 0) >= MAX_CONNS_PER_IP
+                or self._preauth_conns >= MAX_PREAUTH_CONNS):
             return False
         self.conns_total += 1
+        self._preauth_conns += 1
         self.conns_per_ip[ip] = self.conns_per_ip.get(ip, 0) + 1
         return True
+
+    def _mark_authed(self, conn: Conn) -> None:
+        if conn.preauth:
+            conn.preauth = False
+            self._preauth_conns = max(0, self._preauth_conns - 1)
 
     def _release(self, ip: str) -> None:
         self.conns_total = max(0, self.conns_total - 1)
@@ -408,6 +526,7 @@ class Broker:
         if not self._admit(conn.ip):
             await ws.close(1013, "try again later")
             return
+        conn.preauth = True
         guard = asyncio.get_running_loop().call_later(AUTH_TIMEOUT_S, self._auth_deadline, conn)
         try:
             header = ws.request.headers.get("Authorization", "") if ws.request else ""
@@ -415,7 +534,8 @@ class Broker:
                 await self.on_auth_token(conn, None, header[7:].strip())
             async for raw in ws:
                 self.msgs += 1
-                if conn.did is None and len(raw) > PREAUTH_MSG:
+                raw_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+                if conn.did is None and raw_bytes > PREAUTH_MSG:
                     # before sign-in the only legal messages are tiny; a big one is just queue memory
                     await ws.close(1009, "message too big")
                     break
@@ -445,6 +565,7 @@ class Broker:
             pass
         finally:
             guard.cancel()
+            self._mark_authed(conn)
             self._release(conn.ip)
             await self.on_disconnect(conn)
 
@@ -462,6 +583,13 @@ class Broker:
         if live.conns.get(conn.did) is not conn:
             return
         del live.conns[conn.did]
+        self._prune_rtc_device(live, conn.did)
+        for xfer, (t_conn, fut) in list(live.take_acks.items()):
+            if t_conn is conn and not fut.done():
+                fut.set_result((False, "device_offline"))
+        for req_id, (p_aid, creator_did, fut) in list(self.pair_pending.items()):
+            if p_aid == conn.aid and creator_did == conn.did and not fut.done():
+                fut.set_result(False)
         dev = live.acc["devices"].get(conn.did)
         if dev is not None:
             dev["last_seen"] = now_ms()
@@ -472,13 +600,7 @@ class Broker:
                 await self._publish(live, False)
             await self.push_devices(live)
         else:
-            for fut in live.xfers.values():
-                if not fut.done():
-                    fut.cancel()
-            for h in live.cmds.values():
-                h.cancel()
-            self._cancel_late(live)
-            del self.live[conn.aid]
+            self._teardown_live(conn.aid, live)
             self.store.unload(conn.aid)
 
     # -- dispatch ---------------------------------------------------------------------------------------------------
@@ -493,6 +615,9 @@ class Broker:
             c0 = msg.get("c0")
             await self.send(conn, {"t": "time", "re": mid, "c0": c0 if isinstance(c0, (int, float)) else None,
                                    "s1": s1, "s2": now_ms()})
+            return
+        if t == "auth.challenge":
+            await self.on_auth_challenge(conn, mid, msg)
             return
         if conn.did is None:
             handler = {"auth.google": self.on_google, "auth.pair": self.on_pair,
@@ -510,17 +635,23 @@ class Broker:
             return
         live = self.live[conn.aid]
         if t == "transfer":
+            if live.xfer_waiting >= MAX_PENDING_TRANSFERS:
+                await self.error(conn, mid, "transfer_busy")
+                return
+            live.xfer_waiting += 1
             # Run off the WS reader loop so an active initiator can send `yielded` without self-deadlock.
             asyncio.create_task(self._run_transfer(conn, live, mid, msg))
             return
         handler = {
             "device.update": self.on_device_update, "pair.create": self.on_pair_create,
-            "device.revoke": self.on_revoke, "account.delete": self.on_delete,
+            "pair.approve": self.on_pair_approve, "device.revoke": self.on_revoke, "account.delete": self.on_delete,
             "state.put": self.on_state_put, "queue.put": self.on_queue_put, "cmd": self.on_cmd,
-            "cmd.result": self.on_cmd_result, "yielded": self.on_yielded,
+            "cmd.result": self.on_cmd_result, "yielded": self.on_yielded, "take.ack": self.on_take_ack,
             "history.get": self.on_history, "config.get": self.on_config,
             "rtc.offer": self.on_rtc, "rtc.answer": self.on_rtc, "rtc.ice": self.on_rtc, "rtc.close": self.on_rtc,
-            "yt.sync.req": self.on_yt_sync, "yt.sync.res": self.on_yt_sync,
+            "yt.sync.req": self.on_yt_sync, "yt.sync.res": self.on_yt_sync, "yt.sync.ack": self.on_yt_sync_ack,
+            "analytics": self.on_analytics, "analytics.clear": self.on_analytics_clear,
+            "prefs.get": self.on_prefs_get, "prefs.put": self.on_prefs_put, "prefs.clear": self.on_prefs_clear,
         }.get(t)
         if handler is None:
             await self.error(conn, mid, "unknown_type", t[:40])
@@ -533,15 +664,50 @@ class Broker:
 
     async def _signed_in(self, conn: Conn, mid, aid: str, did: str, token: str | None) -> None:
         conn.aid, conn.did = aid, did
+        self._mark_authed(conn)
         out = {"t": "auth.ok", "re": mid, "account_id": aid, "device_id": did}
         if token:
             out["device_token"] = token
         await self.send(conn, out)
 
-    async def _google_claims(self, token) -> dict:
+    async def _google_claims(self, token, expected_nonce: str | None = None) -> dict:
         if not self.audiences:
             raise TokenError("Google sign-in is not configured on this broker")
-        return await asyncio.to_thread(verify_id_token, token, self.audiences, self.google_keys)
+        return await asyncio.to_thread(verify_id_token, token, self.audiences, self.google_keys, None, expected_nonce)
+
+    async def on_auth_challenge(self, conn: Conn, mid, msg: dict) -> None:
+        if self._limited(conn):
+            await self.error(conn, mid, "rate_limited")
+            return
+        op = msg.get("op", "sign_in")
+        if op not in ("sign_in", "delete"):
+            raise BadMessage("bad challenge op")
+        if op == "delete" and (conn.aid is None or conn.did is None):
+            await self.error(conn, mid, "auth_required")
+            return
+        now = time.monotonic()
+        for k, (_, _, _, exp) in list(self.auth_challenges.items()):
+            if exp < now:
+                del self.auth_challenges[k]
+        while len(self.auth_challenges) >= MAX_AUTH_CHALLENGES:
+            oldest = min(self.auth_challenges, key=lambda k: self.auth_challenges[k][3])
+            del self.auth_challenges[oldest]
+        ch = secrets.token_urlsafe(24)
+        self.auth_challenges[ch] = (op, conn.aid if op == "delete" else None, conn.did if op == "delete" else None,
+                                    now + CHALLENGE_TTL_S)
+        await self.send(conn, {"t": "auth.challenge", "re": mid, "challenge": ch,
+                               "expires_ts": now_ms() + int(CHALLENGE_TTL_S * 1000)})
+
+    def _consume_challenge(self, ch: str, op: str, aid: str | None = None, did: str | None = None) -> bool:
+        entry = self.auth_challenges.pop(ch, None)
+        if entry is None:
+            return False
+        e_op, e_aid, e_did, exp = entry
+        if exp < time.monotonic() or e_op != op:
+            return False
+        if op == "delete" and (e_aid != aid or e_did != did):
+            return False
+        return True
 
     @staticmethod
     def _profile(claims: dict) -> dict:
@@ -556,8 +722,12 @@ class Broker:
             await self.error(conn, mid, "rate_limited")
             return
         info = device_info(msg.get("device"))
+        challenge = _str(msg.get("challenge"), 128)
+        if not self._consume_challenge(challenge, "sign_in"):
+            await self.error(conn, mid, "bad_challenge")
+            return
         try:
-            claims = await self._google_claims(msg.get("id_token"))
+            claims = await self._google_claims(msg.get("id_token"), expected_nonce=challenge)
         except TokenError as e:
             await self.error(conn, mid, "bad_google_token", str(e))
             return
@@ -574,8 +744,11 @@ class Broker:
         did, token = await self._link_device(acc, info)
         await self._signed_in(conn, mid, acc["id"], did, token)
 
-    def _pair_miss(self, code: str) -> None:
-        """Charge a wrong guess to the code itself: after PAIR_MISSES the code is deleted, not just slowed down."""
+    def _pair_miss(self, code: str, ip: str = "") -> None:
+        """Charge a wrong guess to the code itself, the source IP, and a global miss cap."""
+        if ip:
+            self.rl.allow("pair_miss_ip:" + ip, PAIR_MISSES, PAIR_TTL_S)
+        self.rl.allow("pair_miss_global", 40, 60.0)
         if not code:
             return
         misses = self.pair_misses.get(code, 0) + 1
@@ -593,35 +766,60 @@ class Broker:
         return self.rl.allow("pair_acc:" + aid, PAIR_ATTEMPTS_PER_ACCOUNT, PAIR_TTL_S)
 
     def _burn_pair_codes(self, aid: str) -> None:
-        for code, (a, _) in list(self.pair_codes.items()):
-            if a == aid:
+        for code, entry in list(self.pair_codes.items()):
+            if entry["aid"] == aid:
                 del self.pair_codes[code]
 
     async def on_pair(self, conn: Conn, mid, msg: dict) -> None:
-        if self._limited(conn):
+        if (self._limited(conn)
+                or self.rl.blocked("pair_miss_ip:" + conn.ip, PAIR_MISSES, PAIR_TTL_S)
+                or self.rl.blocked("pair_miss_global", 40, 60.0)):
             await self.error(conn, mid, "rate_limited")
             return
         raw = msg.get("code")
         code = raw if isinstance(raw, str) and 0 < len(raw) <= 32 else ""
         info = device_info(msg.get("device"))
         hit = self.pair_codes.get(code) if code else None
-        if hit is not None and hit[1] < time.monotonic():
+        if hit is not None and hit["expires"] < time.monotonic():
             self.pair_codes.pop(code, None)  # expired, forget it now instead of at the next housekeeping tick
             hit = None
         if hit is None:
-            self._pair_miss(code)
+            self._pair_miss(code, conn.ip)
             await self.error(conn, mid, "bad_code")
             return
-        if not self._pair_budget_ok(hit[0]):  # the account that owns the code is being hammered: its codes die
-            self._burn_pair_codes(hit[0])
+        aid = hit["aid"]
+        if not self._pair_budget_ok(aid):  # the account that owns the code is being hammered: its codes die
+            self._burn_pair_codes(aid)
             await self.error(conn, mid, "bad_code")
             return
         del self.pair_codes[code]  # single use
-        acc = self.store.load(hit[0])
+        acc = self.store.load(aid)
         if acc is None:
-            self._pair_miss(code)
+            self._pair_miss(code, conn.ip)
             await self.error(conn, mid, "bad_code")
             return
+        creator_did = hit["creator_did"]
+        live = self.live.get(aid)
+        creator = live.conns.get(creator_did) if (hit["confirm"] and live is not None) else None
+        if creator is not None:
+            req_id = hit["req_id"]
+            fut = asyncio.get_running_loop().create_future()
+            self.pair_pending[req_id] = (aid, creator_did, fut)
+            try:
+                await self.send(creator, {"t": "pair.confirm", "req_id": req_id, "device": info, "ip": conn.ip})
+                approved = await asyncio.wait_for(fut, PAIR_CONFIRM_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                await self.error(conn, mid, "pair_timeout")
+                return
+            finally:
+                self.pair_pending.pop(req_id, None)
+            if not approved:
+                await self.error(conn, mid, "pair_declined")
+                return
+            acc = self.store.load(aid)
+            if acc is None:
+                await self.error(conn, mid, "bad_code")
+                return
         did, token = await self._link_device(acc, info)
         await self._signed_in(conn, mid, acc["id"], did, token)
 
@@ -691,15 +889,31 @@ class Broker:
 
     async def on_pair_create(self, conn: Conn, live: Live, mid, msg: dict) -> None:
         aid = live.acc["id"]
+        confirm = _bool(msg["require_confirm"]) if "require_confirm" in msg else True
         now = time.monotonic()
-        for code, (a, exp) in list(self.pair_codes.items()):
-            if a == aid or exp < now:
+        for code, entry in list(self.pair_codes.items()):
+            if entry["aid"] == aid or entry["expires"] < now:
                 del self.pair_codes[code]
         code = A.new_pair_code()
         while code in self.pair_codes:
             code = A.new_pair_code()
-        self.pair_codes[code] = (aid, now + PAIR_TTL_S)
-        await self.send(conn, {"t": "pair.code", "re": mid, "code": code, "expires_ts": now_ms() + int(PAIR_TTL_S * 1000)})
+        req_id = A.new_id("pr")
+        self.pair_codes[code] = {"aid": aid, "req_id": req_id, "creator_did": conn.did,
+                                 "expires": now + PAIR_TTL_S, "confirm": confirm}
+        await self.send(conn, {"t": "pair.code", "re": mid, "code": code, "req_id": req_id,
+                               "expires_ts": now_ms() + int(PAIR_TTL_S * 1000)})
+
+    async def on_pair_approve(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        req_id = _str(msg.get("req_id"), 64)
+        approved = _bool(msg.get("approve"))
+        pending = self.pair_pending.get(req_id)
+        if pending is None or pending[0] != live.acc["id"] or pending[1] != conn.did:
+            await self.error(conn, mid, "unknown_pair")
+            return
+        if not pending[2].done():
+            pending[2].set_result(approved)
+        if mid is not None:
+            await self.send(conn, {"t": "ok", "re": mid})
 
     async def _drop_device(self, live: Live, did: str, code: int, reason: str) -> None:
         self.store.remove_device(live.acc, did)
@@ -712,20 +926,56 @@ class Broker:
         if did not in live.acc["devices"]:
             await self.error(conn, mid, "unknown_device")
             return
+        st = live.acc["state"]
+        was_active = st.get("active_device_id") == did
+        freeze_pos = self._position_now(st) if was_active else None
+        self.store.remove_device(live.acc, did)
+        if was_active:
+            st["position_ms"] = freeze_pos
+            st["is_playing"] = False
+            st["active_device_id"] = None
+            st["server_ts"] = now_ms()
+            st["rev"] = int(st.get("rev") or 0) + 1
+        self._prune_rtc_device(live, did)
+        self.touch(live)
+        flushed = await self._flush_store()
+        if not flushed:
+            await self.error(conn, mid, "storage_error")
+            return
         await self.send(conn, {"t": "ok", "re": mid})
-        await self._drop_device(live, did, 4001, "device removed")
+        await asyncio.to_thread(self._delete_analytics_device, live.acc["id"], did)
+        updated_prefs = await asyncio.to_thread(self._remove_prefs_device, live.acc["id"], did)
+        c = live.conns.pop(did, None)
+        if c is not None:
+            await c.ws.close(4001, "device removed")
         if live.conns:
             await self.push_devices(live)
             await self.broadcast(live, {"t": "state", "state": live.acc["state"]})
+            if updated_prefs is not None:
+                payload = {
+                    "t": "prefs.state", "schema_version": 1,
+                    "erase_epoch": updated_prefs["erase_epoch"],
+                    "state_rev": updated_prefs["state_rev"],
+                    "devices": updated_prefs["devices"],
+                }
+                for other in list(live.conns.values()):
+                    if other.ready:
+                        await self.send(other, payload)
         else:
-            self._cancel_late(live)
-            del self.live[live.acc["id"]]
+            self._teardown_live(live.acc["id"], live)
             self.store.unload(live.acc["id"])
 
     async def on_delete(self, conn: Conn, live: Live, mid, msg: dict) -> None:
         """Deleting the account needs a fresh Google sign-in of the same account (not just a device token)."""
+        if msg.get("confirm") is not True:
+            raise BadMessage("confirm required")
+        challenge = _str(msg.get("challenge"), 128)
+        aid = live.acc["id"]
+        if not self._consume_challenge(challenge, "delete", aid=aid, did=conn.did):
+            await self.error(conn, mid, "bad_challenge")
+            return
         try:
-            claims = await self._google_claims(msg.get("id_token"))
+            claims = await self._google_claims(msg.get("id_token"), expected_nonce=challenge)
         except TokenError as e:
             await self.error(conn, mid, "bad_google_token", str(e))
             return
@@ -733,18 +983,34 @@ class Broker:
         if claims["sub"] != live.acc.get("google_sub") or not fresh:
             await self.error(conn, mid, "reauth_required")
             return
-        await self.send(conn, {"t": "ok", "re": mid})
-        aid = live.acc["id"]
+        if self.live.get(aid) is not live or live.conns.get(conn.did) is not conn:
+            await self.error(conn, mid, "not_signed_in")
+            return
         conns = list(live.conns.values())
-        self._cancel_late(live)
-        del self.live[aid]
-        self.store.delete_account(live.acc)
-        for code, (a, _) in list(self.pair_codes.items()):
-            if a == aid:
-                del self.pair_codes[code]
-        log.info("account %s deleted", aid)
-        for c in conns:
-            await c.ws.close(4002, "account deleted")
+        try:
+            self._teardown_live(aid, live)
+            for code, entry in list(self.pair_codes.items()):
+                if entry["aid"] == aid:
+                    del self.pair_codes[code]
+            try:
+                self.store.delete_account(live.acc)
+                flushed = await self._flush_store()
+            except OSError as e:
+                log.error("account %s delete failed: %s", aid, e)
+                flushed = False
+            if flushed:
+                await asyncio.to_thread(self._delete_analytics_account, aid)
+                await asyncio.to_thread(self._delete_prefs_account, aid)
+                log.info("account %s deleted", aid)
+                await self.send(conn, {"t": "ok", "re": mid})
+            else:
+                await self.error(conn, mid, "storage_error")
+        finally:
+            for c in conns:
+                try:
+                    await c.ws.close(4002, "account deleted")
+                except Exception:  # noqa: BLE001
+                    pass
 
     # -- state ------------------------------------------------------------------------------------------------------
     def _position_now(self, st: dict) -> int:
@@ -759,10 +1025,12 @@ class Broker:
                 return it.get("title") or ""
         return ""
 
-    def _apply(self, live: Live, patch: dict, queue: dict | None, active: str | None = None) -> None:
+    def _apply(self, live: Live, patch: dict, queue: dict | None, active: str | None = None,
+               action_ts: int | None = None) -> None:
         acc = live.acc
         st = acc["state"]
         old_track, old_pos, old_dev = st.get("track_id"), self._position_now(st), st.get("active_device_id")
+        old_title = self._title_of(acc, old_track) if old_track else ""
         if queue is not None:
             acc["queue"] = {"ver": int(acc["queue"].get("ver") or 0) + 1, **queue}
             st["queue_ver"] = acc["queue"]["ver"]
@@ -775,10 +1043,13 @@ class Broker:
         if patch.get("track_id", old_track) != old_track or patch.get("active_device_id", active or old_dev) != old_dev:
             st.pop("playback_meta", None)
         st.update(patch)
-        st["server_ts"] = now_ms()
+        now = now_ms()
+        st["server_ts"] = now
+        eff_ts = min(max(0, action_ts), now + 5000) if action_ts is not None else now
+        st["last_action_ts"] = max(int(st.get("last_action_ts") or 0), eff_ts, now)
         st["rev"] = int(st.get("rev") or 0) + 1
         if "track_id" in patch and patch["track_id"] != old_track and old_track:
-            self.store.append_history(acc, {"track_id": old_track, "title": self._title_of(acc, old_track),
+            self.store.append_history(acc, {"track_id": old_track, "title": old_title,
                                             "device_id": old_dev, "started_ts": acc.get("track_started_ts"),
                                             "stopped_ts": now_ms(), "position_ms": old_pos})
         if "track_id" in patch and patch["track_id"] != old_track:
@@ -844,15 +1115,19 @@ class Broker:
     async def on_state_put(self, conn: Conn, live: Live, mid, msg: dict) -> None:
         st = live.acc["state"]
         patch = state_patch(msg.get("patch") or {})
+        action_ts = _int(msg["action_ts"], 0, 10**15) if msg.get("action_ts") is not None else None
+        force_last = _bool(msg["force_last_action"]) if "force_last_action" in msg else False
         if not self._may_write(live, conn.did, claiming_play=patch.get("is_playing") is True):
-            await self.error(conn, mid, "not_active", state=st)
-            return
+            if not (force_last and action_ts is not None and action_ts > int(st.get("last_action_ts") or 0)):
+                await self.error(conn, mid, "not_active", state=st)
+                return
         if msg.get("base_rev") != st.get("rev"):
-            await self.error(conn, mid, "stale_rev", state=st)
-            return
+            if not (force_last and action_ts is not None and action_ts > int(st.get("last_action_ts") or 0)):
+                await self.error(conn, mid, "stale_rev", state=st)
+                return
         queue = queue_body(msg["queue"]) if msg.get("queue") is not None else None
         became_active = st.get("active_device_id") != conn.did
-        self._apply(live, patch, queue, active=conn.did)
+        self._apply(live, patch, queue, active=conn.did, action_ts=action_ts)
         if mid is not None:
             await self.send(conn, {"t": "ok", "re": mid, "rev": st["rev"]})
         await self._publish(live, queue is not None)
@@ -877,18 +1152,316 @@ class Broker:
         await self.send(conn, {"t": "history", "re": mid, "items": items})
 
     def _config(self) -> dict | None:
+        sig_path = self.config_path.with_suffix(".json.sig")
+        try:
+            cst = self.config_path.stat()
+            sst = sig_path.stat()
+        except FileNotFoundError:
+            self._config_cache = None
+            return None
+        except OSError:
+            return self._config_cache[1] if self._config_cache else None
+        key = (cst.st_mtime_ns, sst.st_mtime_ns)
+        if self._config_cache and self._config_cache[0] == key:
+            return self._config_cache[1]
+        if cst.st_size > MAX_CONFIG_BYTES or sst.st_size > MAX_CONFIG_SIG_BYTES:
+            return self._config_cache[1] if self._config_cache else None
         try:
             body = self.config_path.read_text(encoding="utf-8")
-            sig = self.config_path.with_suffix(".json.sig").read_text(encoding="utf-8").strip()
-            return {"ver": int(json.loads(body).get("ver") or 0), "body": body, "sig": sig}
+            sig = sig_path.read_text(encoding="utf-8").strip()
+            parsed = json.loads(body)
+            if not isinstance(parsed, dict) or isinstance(parsed.get("ver"), bool) or not isinstance(parsed.get("ver"), int):
+                return self._config_cache[1] if self._config_cache else None
+            if "expires_ts" in parsed:
+                exp = parsed.get("expires_ts")
+                if isinstance(exp, bool) or not isinstance(exp, int) or exp <= 0:
+                    return self._config_cache[1] if self._config_cache else None
+            cfg = {"ver": int(parsed.get("ver") or 0), "body": body, "sig": sig}
+            self._config_cache = (key, cfg)
+            return cfg
         except (OSError, ValueError):
-            return None
+            return self._config_cache[1] if self._config_cache else None
 
     async def on_config(self, conn: Conn, live: Live, mid, msg: dict) -> None:
         cfg = self._config()
         await self.send(conn, {"t": "config", "re": mid, **(cfg or {"ver": 0})})
 
     # -- remote commands --------------------------------------------------------------------------------------------
+    def _analytics_path(self, conn: Conn) -> Path:
+        if not conn.aid or not conn.did or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in conn.aid + conn.did):
+            raise BadMessage("bad analytics identity")
+        return self.store.root / "analytics" / f"{conn.aid}_{conn.did}.jsonl"
+
+    @staticmethod
+    def _append_analytics(path: Path, body: str) -> bool:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
+            return True
+        except OSError:
+            log.exception("save analytics")
+            return False
+
+    def _delete_analytics_device(self, aid: str, did: str) -> None:
+        try:
+            (self.store.root / "analytics" / f"{aid}_{did}.jsonl").unlink(missing_ok=True)
+        except OSError:
+            log.exception("remove analytics for %s_%s", aid, did)
+
+    def _delete_analytics_account(self, aid: str) -> None:
+        try:
+            for path in (self.store.root / "analytics").glob(f"{aid}_*.jsonl"):
+                path.unlink(missing_ok=True)
+        except OSError:
+            log.exception("remove analytics for %s", aid)
+
+    async def on_analytics(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        """Store a client's local analytics event batch as NDJSON under data/analytics (per account+device)."""
+        events = msg.get("events")
+        if not isinstance(events, list) or not events or len(events) > MAX_ANALYTICS_EVENTS:
+            raise BadMessage("bad analytics batch")
+        lines: list[str] = []
+        total = 0
+        for event in events:
+            if not isinstance(event, dict):
+                raise BadMessage("bad analytics event")
+            event_id = event.get("eventId")
+            event_type = event.get("type")
+            if not isinstance(event_id, str) or not event_id or len(event_id) > 80:
+                raise BadMessage("bad event id")
+            if not isinstance(event_type, str) or not event_type or len(event_type) > 80:
+                raise BadMessage("bad event type")
+            line = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+            total += len(line.encode("utf-8")) + 1
+            if total > MAX_ANALYTICS_BYTES:
+                raise BadMessage("analytics batch too big")
+            lines.append(line)
+        path = self._analytics_path(conn)
+        body = "\n".join(lines) + "\n"
+        if not await asyncio.to_thread(self._append_analytics, path, body):
+            await self.error(conn, mid, "analytics_io")
+            return
+        await self.send(conn, {"t": "analytics.ack", "re": mid, "count": len(lines)})
+
+    async def on_analytics_clear(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        """Owner erase: remove this device's uploaded analytics file."""
+        path = self._analytics_path(conn)
+
+        def remove() -> None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                log.exception("clear analytics")
+
+        await asyncio.to_thread(remove)
+        await self.send(conn, {"t": "analytics.cleared", "re": mid})
+
+    # -- account preference buckets (CRDT per-device LWW, no server decay) -----------------------------------------
+    def _prefs_path(self, aid: str) -> Path:
+        if not aid or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in aid):
+            raise BadMessage("bad prefs identity")
+        return self.store.root / "prefs" / f"{aid}.json"
+
+    def _load_prefs_locked(self, aid: str) -> dict:
+        path = self._prefs_path(aid)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"schema_version": 1, "erase_epoch": 0, "state_rev": 0, "devices": {}}
+        except (OSError, ValueError):
+            log.warning("corrupt prefs file for %s, resetting", aid)
+            return {"schema_version": 1, "erase_epoch": 0, "state_rev": 0, "devices": {}}
+        if not isinstance(raw, dict):
+            return {"schema_version": 1, "erase_epoch": 0, "state_rev": 0, "devices": {}}
+        devices = raw.get("devices")
+        epoch = raw.get("erase_epoch")
+        rev = raw.get("state_rev")
+        return {
+            "schema_version": 1,
+            "erase_epoch": epoch if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch >= 0 else 0,
+            "state_rev": rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0 else 0,
+            "devices": devices if isinstance(devices, dict) else {},
+        }
+
+    def _save_prefs_locked(self, aid: str, doc: dict) -> None:
+        path = self._prefs_path(aid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_text(path, json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+
+    def _remove_prefs_device(self, aid: str, did: str) -> dict | None:
+        try:
+            with self._prefs_lock:
+                path = self._prefs_path(aid)
+                if not path.is_file():
+                    return None
+                doc = self._load_prefs_locked(aid)
+                if did in doc["devices"]:
+                    del doc["devices"][did]
+                    doc["state_rev"] = int(doc.get("state_rev") or 0) + 1
+                    self._save_prefs_locked(aid, doc)
+                    return doc
+                return None
+        except (OSError, BadMessage):
+            log.exception("remove prefs for %s_%s", aid, did)
+            return None
+
+    def _delete_prefs_account(self, aid: str) -> None:
+        try:
+            with self._prefs_lock:
+                self._prefs_path(aid).unlink(missing_ok=True)
+        except (OSError, BadMessage):
+            log.exception("remove prefs for %s", aid)
+
+    @staticmethod
+    def _validate_weight_map(raw, max_keys: int = MAX_PREFS_CATEGORIES) -> dict[str, float]:
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict) or len(raw) > max_keys:
+            raise BadMessage("bad prefs map")
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not PREFS_KEY_RE.match(k):
+                raise BadMessage("bad prefs key")
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise BadMessage("bad prefs weight")
+            fv = float(v)
+            if not math.isfinite(fv) or fv < 0.0 or fv > 1e7:
+                raise BadMessage("bad prefs weight")
+            if fv > 0.0:
+                out[k] = round(fv, 6)
+        return out
+
+    @classmethod
+    def _validate_nested_map(cls, raw, key_re: re.Pattern, max_outer: int) -> dict[str, dict[str, float]]:
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict) or len(raw) > max_outer:
+            raise BadMessage("bad prefs nested map")
+        out: dict[str, dict[str, float]] = {}
+        for ok, sub in raw.items():
+            if not isinstance(ok, str) or not key_re.match(ok):
+                raise BadMessage("bad prefs bucket key")
+            cleaned = cls._validate_weight_map(sub)
+            if cleaned:
+                out[ok] = cleaned
+        return out
+
+    @classmethod
+    def _validate_prefs_bucket(cls, raw) -> dict:
+        if not isinstance(raw, dict):
+            raise BadMessage("bad prefs bucket")
+        if raw.get("schema_version") != 1:
+            raise BadMessage("bad prefs schema")
+        seq = _int(raw.get("seq"), 0, 10**12)
+        erase_epoch = _int(raw.get("erase_epoch"), 0, 10**9)
+        kind = raw.get("device_kind")
+        if kind not in PREFS_DEVICE_KINDS:
+            raise BadMessage("bad device kind")
+        ref_utc_ms = _int(raw.get("ref_utc_ms"), 1, 10**14)
+        bucket = {
+            "schema_version": 1,
+            "seq": seq,
+            "erase_epoch": erase_epoch,
+            "device_kind": kind,
+            "ref_utc_ms": ref_utc_ms,
+            "global": cls._validate_weight_map(raw.get("global")),
+            "hours": cls._validate_nested_map(raw.get("hours"), PREFS_HOUR_RE, MAX_PREFS_HOURS),
+            "months": cls._validate_nested_map(raw.get("months"), PREFS_MONTH_RE, MAX_PREFS_MONTHS),
+            "impressions": cls._validate_weight_map(raw.get("impressions")),
+        }
+        try:
+            encoded = json.dumps(bucket, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise BadMessage("bad prefs encoding") from exc
+        if len(encoded) > MAX_PREFS_BYTES:
+            raise BadMessage("prefs bucket too big")
+        return bucket
+
+    async def on_prefs_get(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        aid = conn.aid
+        doc = await asyncio.to_thread(self._read_prefs, aid)
+        await self.send(conn, {
+            "t": "prefs.state", "re": mid, "schema_version": 1,
+            "erase_epoch": doc["erase_epoch"], "state_rev": doc["state_rev"],
+            "devices": doc["devices"],
+        })
+
+    def _read_prefs(self, aid: str) -> dict:
+        with self._prefs_lock:
+            return self._load_prefs_locked(aid)
+
+    def _put_prefs(self, aid: str, did: str, bucket: dict) -> tuple[str, dict]:
+        with self._prefs_lock:
+            doc = self._load_prefs_locked(aid)
+            if bucket["erase_epoch"] < doc["erase_epoch"]:
+                return "stale_epoch", doc
+            if bucket["erase_epoch"] > doc["erase_epoch"]:
+                return "future_epoch", doc
+            prev = doc["devices"].get(did)
+            if isinstance(prev, dict):
+                prev_epoch = int(prev.get("erase_epoch") or 0)
+                prev_seq = int(prev.get("seq") or 0)
+                if bucket["erase_epoch"] == prev_epoch and bucket["seq"] <= prev_seq:
+                    return "unchanged", doc
+            doc["devices"][did] = bucket
+            doc["state_rev"] = int(doc.get("state_rev") or 0) + 1
+            self._save_prefs_locked(aid, doc)
+            return "updated", doc
+
+    def _clear_prefs(self, aid: str, requested_epoch: int) -> dict:
+        with self._prefs_lock:
+            doc = self._load_prefs_locked(aid)
+            new_epoch = max(doc["erase_epoch"] + 1, requested_epoch)
+            new_rev = int(doc.get("state_rev") or 0) + 1
+            doc = {"schema_version": 1, "erase_epoch": new_epoch, "state_rev": new_rev, "devices": {}}
+            self._save_prefs_locked(aid, doc)
+            return doc
+
+    async def on_prefs_put(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        bucket = self._validate_prefs_bucket(msg.get("bucket"))
+        status, doc = await asyncio.to_thread(self._put_prefs, conn.aid, conn.did, bucket)
+        if status in ("stale_epoch", "future_epoch"):
+            await self.send(conn, {
+                "t": "prefs.state", "re": mid, "schema_version": 1,
+                "erase_epoch": doc["erase_epoch"], "state_rev": doc["state_rev"],
+                "devices": doc["devices"],
+            })
+            return
+        stored = doc["devices"].get(conn.did) or bucket
+        await self.send(conn, {
+            "t": "prefs.ack", "re": mid, "erase_epoch": doc["erase_epoch"],
+            "state_rev": doc["state_rev"], "seq": stored["seq"],
+        })
+        if status == "updated":
+            payload = {
+                "t": "prefs.state", "schema_version": 1,
+                "erase_epoch": doc["erase_epoch"], "state_rev": doc["state_rev"],
+                "devices": doc["devices"],
+            }
+            for other_did, other in list(live.conns.items()):
+                if other_did != conn.did and other.ready:
+                    await self.send(other, payload)
+
+    async def on_prefs_clear(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        req_epoch = msg.get("erase_epoch")
+        epoch_int = 0 if req_epoch is None else _int(req_epoch, 0, 10**9)
+        doc = await asyncio.to_thread(self._clear_prefs, conn.aid, epoch_int)
+        await self.send(conn, {
+            "t": "prefs.cleared", "re": mid,
+            "erase_epoch": doc["erase_epoch"], "state_rev": doc["state_rev"],
+        })
+        payload = {
+            "t": "prefs.state", "schema_version": 1,
+            "erase_epoch": doc["erase_epoch"], "state_rev": doc["state_rev"],
+            "devices": {},
+        }
+        for other_did, other in list(live.conns.items()):
+            if other_did != conn.did and other.ready:
+                await self.send(other, payload)
+
     async def on_cmd(self, conn: Conn, live: Live, mid, msg: dict) -> None:
         action = msg.get("action")
         if action not in ACTIONS:
@@ -896,9 +1469,17 @@ class Broker:
         if mid is None:
             raise BadMessage("cmd needs an id")
         args = msg.get("args") or {}
-        if not isinstance(args, dict) or len(json.dumps(args)) > 200_000:
+        if not isinstance(args, dict) or len(json.dumps(args, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 200_000:
             raise BadMessage("bad args")
         active = live.acc["state"].get("active_device_id")
+        if action == "set_volume":
+            expected = args.get("expected_device_id")
+            if expected is not None:
+                if not isinstance(expected, str) or len(expected) > 64:
+                    raise BadMessage("bad expected_device_id")
+                if expected != active:
+                    await self.error(conn, mid, "wrong_active_device")
+                    return
         if not active:
             await self.error(conn, mid, "no_active_device")
             return
@@ -924,13 +1505,16 @@ class Broker:
     async def on_cmd_result(self, conn: Conn, live: Live, mid, msg: dict) -> None:
         re = _msg_id(msg.get("re"))
         to = _str(msg.get("to"), 64)
+        ok_val = msg.get("ok")
+        if not isinstance(ok_val, bool):
+            raise BadMessage("bad ok")
         h = live.cmds.pop((conn.did, to, re), None)
         if h is None:
             return  # timed out already, or not ours
         h.cancel()
         author = live.conns.get(to)
         if author is not None:
-            out = {"t": "cmd.result", "re": re, "ok": bool(msg.get("ok"))}
+            out = {"t": "cmd.result", "re": re, "ok": ok_val}
             if msg.get("error"):
                 out["error"] = _str(str(msg["error"]), 200)
             await self.send(author, out)
@@ -966,12 +1550,33 @@ class Broker:
             if self.live.get(live.acc["id"]) is not live or live.conns.get(to) is not target:
                 await self.error(conn, mid, "device_offline")
                 return
-            # freeze the position at this moment; the target resumes from it
+            # freeze the position at this moment; the target confirms actual start via take.ack
             self._apply(live, {"position_ms": self._position_now(st), "is_playing": False}, None, active=to)
             await self._publish(live, live.acc["queue"].get("ver") != queue_ver)
             await self.push_devices(live)
-            await self.send(target, {"t": "take", "xfer": xfer, "state": st, "queue": live.acc["queue"], "play": play})
-            await self.send(conn, {"t": "transfer.done", "re": mid, "to": to})
+            ack_fut = asyncio.get_running_loop().create_future()
+            live.take_acks[xfer] = (target, ack_fut)
+            try:
+                await self.send(target, {"t": "take", "xfer": xfer, "state": st, "queue": live.acc["queue"], "play": play})
+                ok_started, err_msg = await asyncio.wait_for(ack_fut, TAKE_ACK_TIMEOUT_S)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                await self.error(conn, mid, "take_timeout")
+                return
+            finally:
+                live.take_acks.pop(xfer, None)
+            if not ok_started:
+                await self.error(conn, mid, "take_failed", err_msg or "take failed")
+                return
+            await self.send(conn, {"t": "transfer.done", "re": mid, "to": to, "started": True})
+
+    async def on_take_ack(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        xfer = msg.get("xfer")
+        ok = _bool(msg.get("ok", True))
+        err = _str(msg.get("error"), 200, none=True, empty=True)
+        pending = live.take_acks.get(xfer) if isinstance(xfer, str) else None
+        if pending is None or pending[0] is not conn or pending[1].done():
+            return
+        pending[1].set_result((ok, err))
 
     async def _run_transfer(self, conn: Conn, live: Live, mid, msg: dict) -> None:
         try:
@@ -981,6 +1586,8 @@ class Broker:
         except Exception:  # noqa: BLE001 - one bad message never kills the broker
             log.exception("handling transfer")
             await self.error(conn, mid, "internal")
+        finally:
+            live.xfer_waiting = max(0, live.xfer_waiting - 1)
 
     async def on_yielded(self, conn: Conn, live: Live, mid, msg: dict) -> None:
         xfer = msg.get("xfer")
@@ -1006,19 +1613,41 @@ class Broker:
         t = msg["t"]
         to = _str(msg.get("to"), 64)
         target = live.conns.get(to)
-        sid = msg.get("sid") if isinstance(msg.get("sid"), str) else None
+        sid_raw = msg.get("sid") if isinstance(msg.get("sid"), str) else None
         if target is None or to == conn.did:
-            await self.error(conn, mid, "device_offline", sid=sid)
+            await self.error(conn, mid, "device_offline", sid=sid_raw)
             return
+        sid = _str(msg.get("sid"), 64)
+        now = time.monotonic()
+        for k, (_, _, ts) in list(live.rtc_sessions.items()):
+            if now - ts > RTC_SESSION_TTL_S:
+                del live.rtc_sessions[k]
         if t == "rtc.offer":
             # Focus is served only by the account's one host, and only inside the home network.
             if to != live.acc.get("host_device_id"):
                 await self.error(conn, mid, "not_host", sid=sid)
                 return
-            if not same_lan(conn.ip, target.ip):
+            if not same_lan(conn.ip, target.ip, allow_loopback=not self.trust_proxy):
                 await self.error(conn, mid, "not_same_lan", sid=sid)
                 return
-        out = {"t": t, "from": conn.did, "sid": _str(msg.get("sid"), 64)}
+            if sid not in live.rtc_sessions:
+                while len(live.rtc_sessions) >= MAX_RTC_SESSIONS:
+                    oldest = min(live.rtc_sessions, key=lambda k: live.rtc_sessions[k][2])
+                    del live.rtc_sessions[oldest]
+            live.rtc_sessions[sid] = (conn.did, to, now)
+        elif t == "rtc.answer":
+            sess = live.rtc_sessions.get(sid)
+            if sess is None or sess[0] != to or sess[1] != conn.did or conn.did != live.acc.get("host_device_id"):
+                await self.error(conn, mid, "bad_session", sid=sid)
+                return
+        else:
+            sess = live.rtc_sessions.get(sid)
+            if sess is None or {conn.did, to} != {sess[0], sess[1]}:
+                await self.error(conn, mid, "bad_session", sid=sid)
+                return
+            if t == "rtc.close":
+                live.rtc_sessions.pop(sid, None)
+        out = {"t": t, "from": conn.did, "sid": sid}
         if t in ("rtc.offer", "rtc.answer"):
             out["sdp"] = _str(msg.get("sdp"), 64_000)
         elif t == "rtc.ice":
@@ -1039,17 +1668,51 @@ class Broker:
             await self.error(conn, mid, "device_offline")
             return
         sid = _str(msg.get("sid"), 64)
+        now = time.monotonic()
+        for k, entry in list(live.yt_syncs.items()):
+            if now - entry["ts"] > YT_SYNC_TTL_S:
+                del live.yt_syncs[k]
         if msg["t"] == "yt.sync.req":
             if mid is None:
                 raise BadMessage("yt.sync.req needs an id")
-            await self.send(target, {"t": "yt.sync.req", "id": mid, "from": conn.did, "sid": sid})
+            challenge = _str(msg.get("challenge"), 128)
+            if sid not in live.yt_syncs and len(live.yt_syncs) >= MAX_YT_SYNCS:
+                oldest = min(live.yt_syncs, key=lambda k: live.yt_syncs[k]["ts"])
+                del live.yt_syncs[oldest]
+            live.yt_syncs[sid] = {"from": conn.did, "to": to, "req_id": mid, "challenge": challenge, "ts": now}
+            await self.send(target, {"t": "yt.sync.req", "id": mid, "from": conn.did, "sid": sid,
+                                     "challenge": challenge})
             return
-        out: dict[str, Any] = {"t": "yt.sync.res", "re": _msg_id(msg.get("re")), "from": conn.did, "sid": sid}
+        re_id = _msg_id(msg.get("re"))
+        entry = live.yt_syncs.get(sid)
+        if entry is None or entry["to"] != conn.did or entry["from"] != to or entry["req_id"] != re_id:
+            await self.error(conn, mid, "bad_session")
+            return
+        out: dict[str, Any] = {"t": "yt.sync.res", "re": re_id, "from": conn.did, "sid": sid}
         if msg.get("error"):
+            live.yt_syncs.pop(sid, None)
             out["error"] = _str(str(msg["error"]), 64)
         else:
             out["nonce"] = _str(msg.get("nonce"), 64)
             out["ct"] = _str(msg.get("ct"), 64_000)
+        await self.send(target, out)
+
+    async def on_yt_sync_ack(self, conn: Conn, live: Live, mid, msg: dict) -> None:
+        to = _str(msg.get("to"), 64)
+        target = live.conns.get(to)
+        sid = _str(msg.get("sid"), 64)
+        ok = _bool(msg.get("ok"))
+        entry = live.yt_syncs.get(sid)
+        if entry is None or entry["from"] != conn.did or entry["to"] != to:
+            await self.error(conn, mid, "bad_session")
+            return
+        live.yt_syncs.pop(sid, None)
+        if target is None or to == conn.did:
+            await self.error(conn, mid, "device_offline")
+            return
+        out: dict[str, Any] = {"t": "yt.sync.ack", "from": conn.did, "sid": sid, "ok": ok}
+        if msg.get("error"):
+            out["error"] = _str(str(msg["error"]), 120)
         await self.send(target, out)
 
     # -- housekeeping -----------------------------------------------------------------------------------------------
@@ -1059,15 +1722,15 @@ class Broker:
             await asyncio.sleep(FLUSH_EVERY_S)
             tick += 1
             try:
-                batch = self.store.prepare_flush()
-                if batch:
-                    await asyncio.to_thread(self.store.write_prepared, batch)
+                await self._flush_store()
             except Exception:  # noqa: BLE001
                 log.exception("flush")
             if tick % 30 == 0:  # every minute
                 now = time.monotonic()
-                for code in [c for c, (_, exp) in self.pair_codes.items() if exp < now]:
+                for code in [c for c, entry in self.pair_codes.items() if entry["expires"] < now]:
                     del self.pair_codes[code]
+                for ch in [k for k, (_, _, _, exp) in self.auth_challenges.items() if exp < now]:
+                    del self.auth_challenges[ch]
                 self.rl.sweep()
                 conns = sum(len(l.conns) for l in self.live.values())
                 log.info("stats: %d connections, %d accounts live, %d loaded, %.1f msg/s, rss %s MB",
@@ -1110,5 +1773,9 @@ async def run(host: str, port: int, data_dir: Path, trust_proxy: bool, ready: as
             await stop.wait()
         finally:
             hk.cancel()
-            broker.store.flush()
+            try:
+                await hk
+            except asyncio.CancelledError:
+                pass
+            await broker._flush_store()
             log.info("stopped, state saved")

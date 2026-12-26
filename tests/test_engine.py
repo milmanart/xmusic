@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from xmusic.audio.engine import DualTrackAudioEngine
+from xmusic.audio.engine import DualTrackAudioEngine, MASTER_FADE_S
 from xmusic.audio.track_audio import SR, RenderPlan, TrackAudio
 from xmusic.track import Track
 
@@ -45,26 +45,26 @@ def test_plays_original_sample_exact():
     eng = engine_with(ta)
     out = run(eng, 8000)
     expected = ta._ramp[:8000].astype(np.float32) / 32768
-    # first 8 ms are the master fade-in; afterwards the output is the original exactly
-    fade = int(0.008 * SR) + 1
+    fade = int(MASTER_FADE_S * SR) + 1
     assert np.allclose(out[fade:, 0], expected[fade:], atol=1e-6)
     assert eng.pos == 8000
 
 
-def test_instrumental_crossfade_is_20ms_and_keeps_position():
+def test_instrumental_crossfade_is_one_second_and_keeps_position():
     ta = make_track()
     eng = engine_with(ta)
     run(eng, 4410)
     eng.want_inst = True
     start = eng.pos
-    out = run(eng, 4410)
-    o = ta._ramp[start : start + 4410].astype(np.float32) / 32768
+    n = SR + 512
+    out = run(eng, n)
+    o = ta._ramp[start : start + n].astype(np.float32) / 32768
     i = np.float32(-1000 / 32768)
     g = (out[:, 0] - o) / (i - o)
-    ramp_len = int(0.020 * SR)
+    ramp_len = SR
     assert np.all(np.diff(g[: ramp_len - 2]) > 0)  # monotonic fade
-    assert abs(g[ramp_len + 5] - 1.0) < 1e-4  # fully instrumental after 20 ms
-    assert eng.pos == start + 4410  # no restart, no shift
+    assert abs(g[ramp_len + 5] - 1.0) < 1e-4  # fully instrumental after one second
+    assert eng.pos == start + n  # no restart, no shift
 
 
 def test_falls_back_to_original_where_not_rendered_then_fades_in():
@@ -76,7 +76,7 @@ def test_falls_back_to_original_where_not_rendered_then_fades_in():
     expected = ta._ramp[eng.pos - 4000 : eng.pos].astype(np.float32) / 32768
     assert np.allclose(out[1000:, 0], expected[1000:], atol=1e-6)
     ta.plan.ready[:] = True
-    out = run(eng, 2000)
+    out = run(eng, SR + 512)  # the vocal fades over a second
     assert abs(out[-1, 0] - (-1000 / 32768)) < 1e-5
 
 
@@ -87,12 +87,12 @@ def test_pause_resume_neither_skips_nor_repeats():
     eng.pause()
     run(eng, 3000)  # fade-out, then silence
     paused_at = eng.pos
-    assert 5000 < paused_at < 5000 + int(0.008 * SR) + 2
+    assert 5000 < paused_at < 5000 + int(MASTER_FADE_S * SR) + 2
     run(eng, 2000)
     assert eng.pos == paused_at  # frozen while paused
     eng.play()
     out = run(eng, 2000)
-    after = int(0.008 * SR) + 1
+    after = int(MASTER_FADE_S * SR) + 1
     expected = ta._ramp[paused_at + after : paused_at + 2000].astype(np.float32) / 32768
     assert np.allclose(out[after:, 0], expected, atol=1e-6)
 
@@ -130,7 +130,7 @@ def test_seek_fades_and_lands_exactly():
     run(eng, 3000)
     eng.seek(SR * 5)
     assert eng.transport_position() == SR * 5
-    run(eng, 1024)
+    run(eng, int(MASTER_FADE_S * SR * 2) + 200)
     assert eng.pos > SR * 5
     out = run(eng, 2000)
     start = eng.pos - 2000

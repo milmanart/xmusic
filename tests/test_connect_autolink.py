@@ -14,7 +14,10 @@ class FakeConnect:
         self.google_sub = None
         self.signed_out = 0
 
-    def login_google_token(self, token):
+    def request_auth_challenge(self, op: str = "sign_in"):
+        return {"challenge": f"ch-{op}"}
+
+    def login_google_token(self, token, challenge=None):
         self.tokens.append(token)
         self.linked = True
 
@@ -150,7 +153,7 @@ def test_google_account_change_relinks(app, monkeypatch):
     monkeypatch.setattr(google_signin, "_claims", lambda tok: {"sub": "new-sub"})
     monkeypatch.setattr(google_signin, "sign_in", lambda **kw: "new-token")
     assert app._connect_auto_link(FakeWindow(), threading.Event()) == (True, "")
-    assert app.connect.signed_out == 1
+    assert app.connect.signed_out == 0
     assert app.connect.tokens == ["new-token"]
     assert app.connect.google_sub == "new-sub"
 
