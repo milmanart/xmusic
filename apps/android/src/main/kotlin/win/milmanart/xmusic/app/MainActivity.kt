@@ -36,6 +36,7 @@ import kotlinx.serialization.json.put
 import win.milmanart.xmusic.BuildConfig
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.app.personalization.AnalyticsBackupCrypto
+import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.app.update.Resume
 import win.milmanart.xmusic.diagnostics.DiagCode
 import win.milmanart.xmusic.diagnostics.DiagSeverity
@@ -47,6 +48,7 @@ import win.milmanart.xmusic.personalization.TrackCuratedLabel
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.App
 import win.milmanart.xmusic.ui.BackupPasswordDialog
+import win.milmanart.xmusic.ui.canToggleFocusHost
 import win.milmanart.xmusic.ui.ModelsDevCard
 import win.milmanart.xmusic.ui.PersonalizationSettingsCard
 import win.milmanart.xmusic.xlog
@@ -189,14 +191,48 @@ class MainActivity : ComponentActivity() {
             val homeRec by app.homeSession.ui.collectAsState()
             val shadowMetrics by app.homeSession.metrics.collectAsState()
             val lastSnapshot by app.homeSession.lastSnapshot.collectAsState()
-            var historyEnabled by remember { mutableStateOf(app.personalizationStore.historyEnabled()) }
+            val historyEnabled by app.historyEnabledFlow.collectAsState()
             var dataGen by remember { mutableStateOf(app.personalizationStore.dataGeneration()) }
             var passwordDialogMode by remember { mutableStateOf<String?>(null) }
             // The module question is asked once, at the first launch; «Да» starts the background probe that pins
             // this phone's Focus model.
-            var focusModule by remember { mutableStateOf(app.prefs.get("focus.module")) }
+            val focusModuleChoice by app.localFocus.moduleChoice.collectAsState()
             // The host lives in a foreground service; its «Выключить» notification needs the permission too.
             LaunchedEffect(focusHostUi.enabled) { if (focusHostUi.enabled) askNotificationsOnce() }
+            val onFocusHostToggle: (Boolean) -> Unit = toggle@{ on ->
+                if (on) {
+                    val hostUi = app.focusHost.ui.value
+                    val connectUi = app.connect.ui.value
+                    val state = app.capabilities.snapshot.value[FeatureKey.FOCUS_HOST]
+                    val devMode = app.prefs.get("ui.developer_mode") == "1"
+                    val allowed = canToggleFocusHost(
+                        state = state,
+                        host = hostUi.copy(enabled = false),
+                        developerMode = devMode,
+                        wired = true,
+                        moduleOn = focusModuleChoice == "1",
+                        connected = connectUi.linked && connectUi.ready,
+                    )
+                    if (!allowed) {
+                        when {
+                            focusModuleChoice != "1" -> app.player.showToast(
+                                tr("Сначала включите модуль шумоподавления", "Turn on the noise-cancelling module first"),
+                            )
+                            !(connectUi.linked && connectUi.ready) -> app.player.showToast(
+                                tr("Привяжите устройство к Connect", "Pair this device with Connect"),
+                            )
+                        }
+                        return@toggle
+                    }
+                }
+                Telemetry.log(
+                    "focus_host_toggle",
+                    source = "CONNECT",
+                    label = if (on) "on" else "off",
+                    payload = buildJsonObject { put("enabled", on) },
+                )
+                if (on) app.focusHost.enable(byUser = true) else app.focusHost.disable(byUser = true)
+            }
             passwordDialogMode?.let { mode ->
                 BackupPasswordDialog(
                     isExport = mode == "export",
@@ -217,15 +253,7 @@ class MainActivity : ComponentActivity() {
                 updates = app.updates,
                 connect = app.connect,
                 focusHost = focusHostUi,
-                onFocusHostToggle = { on ->
-                    Telemetry.log(
-                        "focus_host_toggle",
-                        source = "CONNECT",
-                        label = if (on) "on" else "off",
-                        payload = buildJsonObject { put("enabled", on) },
-                    )
-                    if (on) app.focusHost.enable(byUser = true) else app.focusHost.disable(byUser = true)
-                },
+                onFocusHostToggle = onFocusHostToggle,
                 focusModelOffer = (focusState as? LocalFocusState.NeedsConsent)?.offer,
                 onFocusModelAnswer = { yes ->
                     Telemetry.log("focus_model_answer", source = "FOCUS", label = if (yes) "yes" else "no")
@@ -235,17 +263,13 @@ class MainActivity : ComponentActivity() {
                     Telemetry.log("focus_model_recheck", source = "SETTINGS")
                     app.localFocus.recheckModel()
                 },
-                focusModuleUndecided = focusModule == null,
+                focusModuleUndecided = focusModuleChoice == null,
                 onFocusModuleAnswer = { yes ->
                     Telemetry.log("focus_module_answer", source = "FOCUS", label = if (yes) "yes" else "no")
-                    focusModule = if (yes) "1" else "0"
                     app.localFocus.setModuleEnabled(yes)
                 },
-                focusModuleOn = focusModule == "1",
-                onFocusModuleToggle = { on ->
-                    focusModule = if (on) "1" else "0"
-                    app.localFocus.setModuleEnabled(on)
-                },
+                focusModuleOn = focusModuleChoice == "1",
+                onFocusModuleToggle = { on -> app.localFocus.setModuleEnabled(on) },
                 onGoogleSignIn = { nonce -> signInWithGoogle(this@MainActivity, nonce) },
                 onYouTubeSignIn = {
                     Telemetry.log("youtube_sign_in_open", source = "CONNECT")
@@ -342,14 +366,15 @@ class MainActivity : ComponentActivity() {
                                     Telemetry.log("setting_history_enabled", source = "SETTINGS", label = "on", payload = buildJsonObject {
                                         put("enabled", true)
                                     })
+                                    app.refreshHistoryEnabled()
                                 } else {
                                     Telemetry.log("setting_history_enabled", source = "SETTINGS", label = "off", payload = buildJsonObject {
                                         put("enabled", false)
                                     })
                                     app.flushTelemetry()
                                     app.personalizationStore.setHistoryEnabled(false)
+                                    app.refreshHistoryEnabled()
                                 }
-                                historyEnabled = on
                             },
                             onEraseHistory = {
                                 lifecycleScope.launch(app.personalizationDispatcher) {
@@ -477,6 +502,7 @@ class MainActivity : ComponentActivity() {
         // Same for the playback service: Android may have refused the background start while music was queued.
         PlaybackService.retryPending(this)
         app.localFocus.setPrewarmForeground(true)
+        app.localFocus.refreshRuntime()
         focusPrewarm?.cancel()
         focusPrewarm = lifecycleScope.launch {
             // Render the first screen before opening a native model. A linked account gets a

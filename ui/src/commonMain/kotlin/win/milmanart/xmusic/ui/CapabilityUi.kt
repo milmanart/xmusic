@@ -75,6 +75,47 @@ fun capabilityAllowsFocusHostToggle(state: FeatureState): Boolean =
         (state is FeatureState.Unavailable && state.reasonCode == ReasonCode.DISABLED_BY_USER)
 
 /**
+ * Whether the Focus setup/module switch can be offered: wired targets can always configure setup
+ * (null/Unknown/Probing/interactive or a recoverable failure), while unwired, unsupported and
+ * runtime-missing targets stay status-only.
+ */
+fun canConfigureFocus(state: FeatureState?, wired: Boolean): Boolean {
+    if (!wired) return false
+    return when (state) {
+        null, FeatureState.Unknown, FeatureState.Probing -> true
+        is FeatureState.Ready, is FeatureState.Degraded, is FeatureState.NeedsConsent -> true
+        is FeatureState.Unavailable -> when (state.reasonCode) {
+            ReasonCode.DISABLED_BY_USER,
+            ReasonCode.MODEL_MISSING,
+            ReasonCode.PROBE_FAILED,
+            ReasonCode.ARTIFACT_CORRUPT,
+            ReasonCode.BENCHMARK_PENDING,
+            -> true
+            else -> false
+        }
+    }
+}
+
+/**
+ * Whether the Focus-host switch is operable. A wired host that is already enabled may always be
+ * turned off; enabling is gated on module, Connect link readiness, support/developer mode and the
+ * capability state. A null state keeps the legacy enable support.
+ */
+fun canToggleFocusHost(
+    state: FeatureState?,
+    host: FocusHostUi,
+    developerMode: Boolean,
+    wired: Boolean,
+    moduleOn: Boolean,
+    connected: Boolean,
+): Boolean = wired && (
+    host.enabled || (
+        moduleOn && connected && (host.supported || developerMode) &&
+            (state == null || capabilityAllowsFocusHostToggle(state))
+    )
+)
+
+/**
  * Decides between an interactive control, a read-only status row and hiding the row.
  *
  * With a snapshot, an unavailable/probing/unknown feature is STATUS_ONLY even when it used to be shown; a

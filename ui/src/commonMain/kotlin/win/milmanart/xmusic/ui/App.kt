@@ -273,6 +273,8 @@ fun App(
         val offlineAllowed = capabilityIsUsable(capSnapshot, FeatureKey.OFFLINE_DOWNLOADS)
         val updatesAllowed = capabilityIsUsable(capSnapshot, FeatureKey.UPDATES)
         val focusLocalAllowed = capabilityCanInteract(capSnapshot, FeatureKey.FOCUS_LOCAL)
+        // Turning an active effect off is always reachable, even when inference is not interactive.
+        val focusSurfaceAllowed = focusLocalAllowed || ui.vocalOff
         // Gated UI callbacks: identical references when the capability is available (or when no snapshot is given).
         val gatedYouTubeSignIn: (() -> Unit)? = if (signInAllowed) onYouTubeSignIn else null
         val gatedGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? =
@@ -573,7 +575,7 @@ fun App(
                             (showQrSyncSheet && gatedQrYouTubeSync != null) ||
                             (showYtSyncQr && gatedShowYtSyncQr != null)
                         val dialogOpen = focusModuleUndecided ||
-                            (focusModelOffer != null && focusLocalAllowed) ||
+                            (focusModelOffer != null && (capSnapshot == null || focusModuleOn)) ||
                             (connectAllowed && connectUi.pendingPairConfirm != null)
                         val modalOpen = sheetOpen || dialogOpen
                         val fullPlayerOpen = expanded && ui.current != null && !expandedLayout
@@ -697,7 +699,7 @@ fun App(
                                             onOpenArtist = openArtistFromPage,
                                             onOpenQueue = { showQueue = true },
                                             onOpenDevices = devicesAction,
-                                            focusAvailable = focusLocalAllowed,
+                                            focusAvailable = focusSurfaceAllowed,
                                             onSongContextMenu = { songActions = it },
                                         )
                                     }
@@ -715,7 +717,7 @@ fun App(
                                             signedIn = ytSignedIn,
                                             onSignIn = gatedYouTubeSignIn,
                                             onLikeChanged = { cache.library = null },
-                                            focusAvailable = focusLocalAllowed,
+                                            focusAvailable = focusSurfaceAllowed,
                                             downloadsAvailable = offlineAllowed,
                                             compactArtwork = compactArtwork,
                                             capabilities = capSnapshot,
@@ -833,11 +835,13 @@ fun App(
                                     },
                                     onCopyFocusDiagnostics = onCopyFocusDiagnostics,
                                     focusModuleOn = focusModuleOn,
-                                    onFocusModuleToggle = { on ->
-                                        Telemetry.log("setting_focus_module", source = "SETTINGS", label = if (on) "on" else "off", payload = buildJsonObject {
-                                            put("enabled", on)
-                                        })
-                                        onFocusModuleToggle?.invoke(on)
+                                    onFocusModuleToggle = onFocusModuleToggle?.let { toggle ->
+                                        { on ->
+                                            Telemetry.log("setting_focus_module", source = "SETTINGS", label = if (on) "on" else "off", payload = buildJsonObject {
+                                                put("enabled", on)
+                                            })
+                                            toggle(on)
+                                        }
                                     },
                                     onRecheckFocusModel = onRecheckFocusModel?.let { recheck ->
                                         {
@@ -851,6 +855,12 @@ fun App(
                                             } else if (ui.vocalOff) {
                                                 pushToast(
                                                     tr("Сначала выключите Focus", "Turn Focus off first"),
+                                                    ToastKind.INFO,
+                                                )
+                                            } else if (focusHost.enabled) {
+                                                pushToast(
+                                                    tr("Сначала выключите хост Фокуса",
+                                                        "Turn off Focus hosting first"),
                                                     ToastKind.INFO,
                                                 )
                                             } else recheck()
@@ -994,7 +1004,7 @@ fun App(
                             onOpenQueue = { showQueue = true },
                             connectUi = connectUi,
                             onOpenDevices = devicesAction,
-                            focusAvailable = focusLocalAllowed,
+                            focusAvailable = focusSurfaceAllowed,
                             downloadsAvailable = offlineAllowed,
                             capabilities = capSnapshot,
                             onSongContextMenu = { songActions = it },
@@ -1021,7 +1031,7 @@ fun App(
                             onOpenQueue = { showQueue = true },
                             connectUi = connectUi,
                             onOpenDevices = devicesAction,
-                            focusAvailable = focusLocalAllowed,
+                            focusAvailable = focusSurfaceAllowed,
                             downloadsAvailable = offlineAllowed,
                             capabilities = capSnapshot,
                             onSongContextMenu = { songActions = it },
@@ -1116,7 +1126,7 @@ fun App(
                     }
                     // A missing Focus model: the whole app asks once, at the root, before anything is downloaded.
                     if (focusModuleUndecided) FocusModuleDialog(onFocusModuleAnswer)
-                    if (focusModelOffer != null && focusLocalAllowed) {
+                    if (focusModelOffer != null && (capSnapshot == null || focusModuleOn)) {
                         FocusModelDialog(focusModelOffer, onFocusModelAnswer)
                     }
                     if (connectAllowed) connectUi.pendingPairConfirm?.let { req ->

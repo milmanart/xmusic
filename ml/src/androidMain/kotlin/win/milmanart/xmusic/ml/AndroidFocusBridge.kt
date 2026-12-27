@@ -4,6 +4,7 @@ import win.milmanart.xmusic.capability.CapabilityRegistry
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.tr
 
 /**
  * Normalized, platform-independent snapshot of the existing Android `LocalFocusEngine`.
@@ -21,13 +22,13 @@ data class AndroidFocusSnapshot(
     val activeBackendLabel: String? = null,
     /** LocalFocusState.Active.npu flag as reported by the engine. */
     val activeNpu: Boolean = false,
-    /** Backend / hint text from LocalFocusState.Unavailable. */
+    /** Stable backend/hint reason from LocalFocusState.Unavailable (never translated prose). */
     val unavailableReason: String = "",
     val unavailableHint: String = "",
     /** Bytes of the pending Focus pack offer when [state] is NeedsConsent. */
     val consentDownloadBytes: Long = 0L,
     val consentChip: String = "",
-    /** True when the Focus pack model + required plugins are installed and verified on disk. */
+    /** True when the checked cached pinned-backend artifacts are complete. */
     val modelInstalled: Boolean = false,
     /** QNN HTP probe result: null = pending/not run, true = available, false = unavailable. */
     val npuProbe: Boolean? = null,
@@ -40,12 +41,21 @@ data class AndroidFocusSnapshot(
     val rtcReady: Boolean = false,
     /** True when Focus host sharing is switched on by the user. */
     val hostEnabled: Boolean = false,
-    /** LocalFocusEngine.hostModelReady. */
+    /** LocalFocusEngine.hostModelReady (real loaded non-benchmark session). */
     val hostModelReady: Boolean = false,
-    /** LocalFocusEngine.hostDevice label, e.g. "NPU (QNN)" / "CPU (XNNPACK)". */
+    /** LocalFocusEngine host device label, e.g. "NPU (QNN)" / "CPU (XNNPACK)". */
     val hostDevice: String? = null,
     /** Name of the other account host when connected (FocusHostUi.otherHostName). */
     val otherHostName: String? = null,
+    /** Module preference: null = undecided/setup, false = off, true = on. */
+    val moduleEnabled: Boolean? = true,
+    /** True once the cached pinned-artifact check has completed. */
+    val artifactsChecked: Boolean = true,
+    val benchmarking: Boolean = false,
+    val hostFailed: Boolean = false,
+    val hostServiceReady: Boolean = true,
+    val hostConnected: Boolean = true,
+    val hostBusy: Boolean = false,
 ) {
     val isActive: Boolean get() = state == AndroidFocusEngineState.ACTIVE
 }
@@ -132,36 +142,38 @@ class AndroidFocusBridge(
     private fun focusLocalState(
         s: AndroidFocusSnapshot,
         label: String?,
-    ): FeatureState = when (s.state) {
-        AndroidFocusEngineState.DOWNLOADING -> FeatureState.Probing
-        AndroidFocusEngineState.LOADING -> FeatureState.Probing
-        AndroidFocusEngineState.COMPILING -> FeatureState.Probing
-        AndroidFocusEngineState.NEEDS_CONSENT -> FeatureState.NeedsConsent(
-            summary = if (s.consentDownloadBytes > 0L) {
-                "Download ${formatByteCount(s.consentDownloadBytes)} Focus pack" + if (s.consentChip.isNotBlank()) " (${s.consentChip})" else ""
-            } else {
-                "Focus model download requires consent" + if (s.consentChip.isNotBlank()) " (${s.consentChip})" else ""
-            },
-        )
-        AndroidFocusEngineState.UNAVAILABLE -> {
-            val text = s.unavailableHint.ifBlank { s.unavailableReason }
-            val code = when {
-                text.contains("declin", ignoreCase = true) || text.contains("consent", ignoreCase = true) -> ReasonCode.DISABLED_BY_USER
-                text.contains("model", ignoreCase = true) && !s.modelInstalled -> ReasonCode.MODEL_MISSING
+    ): FeatureState {
+        when (s.moduleEnabled) {
+            null -> return FeatureState.Unknown
+            false -> return FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER)
+            true -> Unit
+        }
+        if (s.state == AndroidFocusEngineState.NEEDS_CONSENT) return FeatureState.NeedsConsent(summary = "")
+        if (s.state == AndroidFocusEngineState.ACTIVE) return FeatureState.Ready(label ?: "")
+        if (s.benchmarking || s.state == AndroidFocusEngineState.DOWNLOADING ||
+            s.state == AndroidFocusEngineState.LOADING || s.state == AndroidFocusEngineState.COMPILING
+        ) {
+            return FeatureState.Probing
+        }
+        if (s.state == AndroidFocusEngineState.UNAVAILABLE) {
+            val code = when (s.unavailableReason) {
+                "module off" -> ReasonCode.DISABLED_BY_USER
+                "module not configured" -> ReasonCode.MODEL_MISSING
+                "model download declined" -> ReasonCode.DISABLED_BY_USER
+                "no working model" -> ReasonCode.MODEL_MISSING
+                "pinned backend failed" -> ReasonCode.PROBE_FAILED
                 else -> ReasonCode.PROBE_FAILED
             }
-            FeatureState.Unavailable(code, text)
+            val message = if (s.unavailableReason == "model download declined") {
+                tr("Пользователь отказался", "Download declined")
+            } else {
+                ""
+            }
+            return FeatureState.Unavailable(code, message)
         }
-        AndroidFocusEngineState.ACTIVE -> FeatureState.Ready(label ?: "active")
-        AndroidFocusEngineState.IDLE -> when {
-            label != null -> FeatureState.Ready(label)
-            s.modelInstalled -> FeatureState.Ready("idle")
-            s.npuProbe == null && s.gpuProbe == null -> FeatureState.Unknown
-            else -> FeatureState.Unavailable(
-                ReasonCode.MODEL_MISSING,
-                "Focus model is not installed; setup requires consent",
-            )
-        }
+        if (!s.artifactsChecked) return FeatureState.Probing
+        if (s.modelInstalled) return FeatureState.Ready()
+        return FeatureState.Unavailable(ReasonCode.MODEL_MISSING)
     }
 
     private fun focusNpuState(
@@ -169,30 +181,31 @@ class AndroidFocusBridge(
         placement: PlacementReport?,
         label: String?,
     ): FeatureState {
+        when (s.moduleEnabled) {
+            null -> return FeatureState.Unknown
+            false -> return FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER)
+            true -> Unit
+        }
         val npuPlacementOk = placement?.requested?.accelerator == Accelerator.NPU &&
             placement.status == PlacementStatus.Verified &&
             placement.recomputedStatus() == PlacementStatus.Verified
         return when (s.npuProbe) {
             null -> FeatureState.Probing
-            false -> FeatureState.Unavailable(
-                ReasonCode.HARDWARE_MISSING,
-                "QNN HTP (Hexagon NPU) is not available on this device",
-            )
+            false -> FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING)
             true -> when {
-                s.state == AndroidFocusEngineState.ACTIVE && s.activeNpu && npuPlacementOk -> FeatureState.Ready(label ?: "NPU (QNN)")
-                s.state == AndroidFocusEngineState.ACTIVE && s.activeNpu -> FeatureState.Degraded(
-                    reasonCode = ReasonCode.PLACEMENT_UNVERIFIED,
-                    message = "NPU is selected by the provider, but actual placement is not verified",
-                    fallbackDetail = label ?: "NPU (QNN)",
-                )
+                s.state == AndroidFocusEngineState.ACTIVE && s.activeNpu && npuPlacementOk ->
+                    FeatureState.Ready(label ?: "NPU (QNN)")
+                s.state == AndroidFocusEngineState.ACTIVE && s.activeNpu ->
+                    FeatureState.Degraded(
+                        reasonCode = ReasonCode.PLACEMENT_UNVERIFIED,
+                        fallbackDetail = label ?: "NPU (QNN)",
+                    )
                 s.state == AndroidFocusEngineState.ACTIVE -> FeatureState.Degraded(
                     reasonCode = ReasonCode.FALLBACK_ACTIVE,
-                    message = "Focus is active without the NPU",
-                    fallbackDetail = label ?: "fallback backend",
+                    fallbackDetail = label ?: "CPU",
                 )
                 else -> FeatureState.Degraded(
                     reasonCode = ReasonCode.PLACEMENT_UNVERIFIED,
-                    message = "QNN HTP is available, but NPU placement has not been verified by a benchmark/profile run",
                     fallbackDetail = "QNN HTP",
                 )
             }
@@ -204,6 +217,11 @@ class AndroidFocusBridge(
         placement: PlacementReport?,
         label: String?,
     ): FeatureState {
+        when (s.moduleEnabled) {
+            null -> return FeatureState.Unknown
+            false -> return FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER)
+            true -> Unit
+        }
         val gpuActive = s.state == AndroidFocusEngineState.ACTIVE && label != null &&
             (label.contains("gpu", ignoreCase = true))
         val gpuPlacement = placement?.requested?.accelerator == Accelerator.GPU
@@ -214,34 +232,28 @@ class AndroidFocusBridge(
         return when (s.gpuProbe) {
             null -> if (gpuActive) FeatureState.Degraded(
                 ReasonCode.PLACEMENT_UNVERIFIED,
-                "GPU backend reported active without a probe/placement report",
-                label,
+                fallbackDetail = label,
             ) else FeatureState.Unknown
             false -> if (gpuActive) {
                 FeatureState.Degraded(
                     ReasonCode.PLACEMENT_UNVERIFIED,
-                    "GPU backend reported active but the accelerator probe reported unavailable",
-                    label,
+                    fallbackDetail = label,
                 )
             } else {
-                FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, "LiteRT GPU accelerator is not available")
+                FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING)
             }
             true -> when {
-                gpuActive && gpuPlacement && gpuVerified ->
-                    FeatureState.Ready(label)
+                gpuActive && gpuPlacement && gpuVerified -> FeatureState.Ready(label)
                 gpuActive && gpuPlacement && gpuMixed -> FeatureState.Degraded(
                     ReasonCode.PLACEMENT_UNVERIFIED,
-                    "GPU is active but part of the graph runs on CPU",
-                    label,
+                    fallbackDetail = label,
                 )
                 gpuActive -> FeatureState.Degraded(
                     ReasonCode.PLACEMENT_UNVERIFIED,
-                    "GPU is active, but actual placement is not verified",
-                    label,
+                    fallbackDetail = label,
                 )
                 else -> FeatureState.Degraded(
                     ReasonCode.PLACEMENT_UNVERIFIED,
-                    "LiteRT GPU accelerator is available; placement is verified only during a benchmark/active run",
                     fallbackDetail = "LiteRT GPU",
                 )
             }
@@ -249,13 +261,17 @@ class AndroidFocusBridge(
     }
 
     private fun focusHostState(s: AndroidFocusSnapshot): FeatureState = when {
-        !s.rtcReady -> FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING, "RTC link is not available on this build")
-        !s.hostEnabled -> FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER, "Focus host sharing is turned off")
-        !s.hostModelReady -> FeatureState.Unavailable(ReasonCode.MODEL_MISSING, "Focus model is not ready for host mode")
-        s.hostDevice != null -> FeatureState.Ready(
+        !s.rtcReady -> FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING)
+        !s.hostEnabled -> FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER)
+        !s.hostConnected || !s.hostServiceReady || s.hostBusy ->
+            FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE)
+        s.moduleEnabled != true || s.hostFailed ||
+            (!s.benchmarking && s.artifactsChecked && !s.modelInstalled && !s.hostModelReady) ->
+            FeatureState.Unavailable(ReasonCode.MODEL_MISSING)
+        !s.hostModelReady || s.benchmarking || s.hostDevice.isNullOrBlank() -> FeatureState.Probing
+        else -> FeatureState.Ready(
             s.hostDevice + if (!s.otherHostName.isNullOrBlank()) " -> ${s.otherHostName}" else ""
         )
-        else -> FeatureState.Probing
     }
 
     /**
@@ -272,7 +288,8 @@ class AndroidFocusBridge(
         }
         val backend = when {
             snapshot.activeNpu || snapshot.npuProbe == true -> Backend.ORT_QNN_HTP
-            snapshot.activeBackendLabel?.contains("gpu", ignoreCase = true) == true || snapshot.gpuProbe == true -> Backend.LITERT_GPU
+            snapshot.activeBackendLabel?.contains("gpu", ignoreCase = true) == true ||
+                snapshot.gpuProbe == true -> Backend.LITERT_GPU
             else -> Backend.ORT_XNNPACK
         }
         return SeparatorDeviceDescriptor(

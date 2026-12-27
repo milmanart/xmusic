@@ -106,6 +106,7 @@ import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.Collection
@@ -1535,6 +1536,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         onPlayHistory = onPlayHistory,
                                         onOpenYtSyncQr = onOpenYtSyncQr,
                                         capabilities = capabilities,
+                                        focusModuleOn = focusModuleOn,
                                     )
                                 } else {
                                     Card(tr("Аккаунт", "Account")) {
@@ -1546,11 +1548,35 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                             capabilities[FeatureKey.CONNECT_SYNC],
                                             testTag = "capability-CONNECT_SYNC",
                                         )
+                                        if (focusHost.enabled) {
+                                            FocusHostControl(
+                                                host = focusHost,
+                                                state = capabilities[FeatureKey.FOCUS_HOST],
+                                                onFocusHostToggle = onFocusHostToggle,
+                                                moduleOn = focusModuleOn,
+                                                developerMode = developerMode,
+                                                connected = connectUi.linked && connectUi.ready,
+                                                langRu = langRu,
+                                                legacy = false,
+                                            )
+                                        }
                                     }
                                 }
                             } else if (capabilities != null && !capabilityCanInteract(capabilities, FeatureKey.YOUTUBE_SIGN_IN)) {
                                 Card(tr("Аккаунт", "Account")) {
                                     StatusLine(guestModeStatusText(capabilities[FeatureKey.YOUTUBE_SIGN_IN], langRu))
+                                    if (focusHost.enabled) {
+                                        FocusHostControl(
+                                            host = focusHost,
+                                            state = capabilities[FeatureKey.FOCUS_HOST],
+                                            onFocusHostToggle = onFocusHostToggle,
+                                            moduleOn = focusModuleOn,
+                                            developerMode = developerMode,
+                                            connected = connectUi.linked && connectUi.ready,
+                                            langRu = langRu,
+                                            legacy = false,
+                                        )
+                                    }
                                 }
                             }
                             desktopSettingsCard?.invoke()
@@ -1605,7 +1631,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                     Btn(label, null, primary = false, onClick = onCopyPlaybackDiagnostics)
                                 }
                                 if (developerMode && onRecheckFocusModel != null &&
-                                    capabilityCanInteract(capabilities, FeatureKey.FOCUS_LOCAL)) {
+                                    canConfigureFocus(capabilities?.get(FeatureKey.FOCUS_LOCAL), wired = true)) {
                                     Spacer(Modifier.height(10.dp))
                                     Btn(tr("Перепроверить модель Фокуса", "Re-check the Focus model"), null,
                                         primary = false, onClick = onRecheckFocusModel)
@@ -1634,8 +1660,21 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                 StatusLine(QUALITY_INFO.getValue(quality))
                             }
                             val focusState = capabilities?.get(FeatureKey.FOCUS_LOCAL)
+                            val focusRecoverable = focusState == FeatureState.Unknown ||
+                                (focusState is FeatureState.Unavailable && when (focusState.reasonCode) {
+                                    ReasonCode.DISABLED_BY_USER,
+                                    ReasonCode.MODEL_MISSING,
+                                    ReasonCode.PROBE_FAILED,
+                                    ReasonCode.ARTIFACT_CORRUPT,
+                                    ReasonCode.BENCHMARK_PENDING,
+                                    -> true
+                                    else -> false
+                                })
                             val showNoiseCancellingToggle = onFocusModuleToggle != null &&
-                                (focusState == null || capabilityIsInteractive(focusState))
+                                canConfigureFocus(focusState, wired = true)
+                            val showFocusRecovery = focusModuleOn && onRecheckFocusModel != null &&
+                                focusRecoverable && focusState !is FeatureState.NeedsConsent &&
+                                focusState != FeatureState.Probing && !focusHost.enabled
                             if (showNoiseCancellingToggle) {
                                 Card(tr("Шумоподавление", "Noise cancelling")) {
                                     SetRow(
@@ -1649,7 +1688,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         },
                                     ) {
                                         Segment(listOf(false to tr("Выкл", "Off"), true to tr("Вкл", "On")),
-                                            focusModuleOn) { on -> onFocusModuleToggle?.invoke(on) }
+                                            focusModuleOn) { on -> onFocusModuleToggle.invoke(on) }
                                     }
                                     if (focusState != null && focusState !is FeatureState.Ready) {
                                         StatusLine(capabilityStatusText(focusState, langRu))
@@ -1671,6 +1710,11 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                             capabilities[key],
                                             testTag = "capability-${key.name}",
                                         )
+                                    }
+                                    if (showFocusRecovery) {
+                                        Spacer(Modifier.height(10.dp))
+                                        Btn(tr("Перепроверить модель Фокуса", "Re-check the Focus model"), null,
+                                            primary = false, onClick = onRecheckFocusModel)
                                     }
                                 }
                                 val eqState = capabilities[FeatureKey.EQUALIZER]

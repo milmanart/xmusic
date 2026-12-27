@@ -11,6 +11,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
@@ -50,6 +52,13 @@ internal object FocusHostCaps {
         enabled && (modelReady || mock) && load < 0.9
 }
 
+/** Live host readiness facts published to the capability mapping (service foreground, RTC wiring, saturation). */
+internal data class HostReadiness(
+    val serviceReady: Boolean = false,
+    val rtcReady: Boolean = false,
+    val busy: Boolean = false,
+)
+
 /**
  * The phone as the account's one Focus host (spec B4): owns the host core, the answering sessions, the broker caps
  * and the role transitions. One per app; [start] is idempotent and is called when the activity first appears.
@@ -84,6 +93,10 @@ class FocusHostController(
     /** What the settings card shows. */
     val ui: StateFlow<FocusHostUi> = _ui.asStateFlow()
 
+    // Android always wires createRtcAnswerer(); a real creation failure flips this off until an explicit enable.
+    private val _readiness = MutableStateFlow(HostReadiness(serviceReady = false, rtcReady = true, busy = false))
+    internal val readiness: StateFlow<HostReadiness> = _readiness.asStateFlow()
+
     private val answerers = LinkedHashMap<String, Peer>()
     /** Remote candidates that arrive while their offer is still being answered (applied right after). */
     private val pendingIce = HashMap<String, MutableList<PendingIce>>()
@@ -102,6 +115,7 @@ class FocusHostController(
 
     @Volatile private var servicePending = false
     @Volatile private var lastCapsSignature = ""
+    @Volatile private var lastPlaybackOk: Boolean? = null
 
     private class Peer(
         val sid: String,
@@ -121,7 +135,29 @@ class FocusHostController(
         c?.onHostRelease = { host -> lane.launch { onHostRelease(host) } }
         c?.onRtcHost = { msg -> lane.launch { onRtcHost(msg) } }
         if (c != null) lane.launch { c.ui.collect { refreshUi() } }
-        lane.launch { localFocus.npuAvailableFlow.collect { refreshUi() } }
+        lane.launch { localFocus.npuAvailableFlow.collect { refreshUi(); updateAvailabilityAndCaps() } }
+        lane.launch {
+            localFocus.runtime.collect {
+                refreshUi()
+                updateBusy()
+                updateAvailabilityAndCaps()
+            }
+        }
+        lane.launch { localFocus.moduleChoice.collect { refreshUi(); updateAvailabilityAndCaps() } }
+        playerProvider()?.let { p ->
+            lane.launch {
+                p.ui.map { it.audioDeviceError }.distinctUntilChanged().collect { error ->
+                    val ok = error == null
+                    val prev = lastPlaybackOk
+                    lastPlaybackOk = ok
+                    if ((prev == null && !ok) || (prev != null && prev != ok)) {
+                        val connect = connectProvider() ?: return@collect
+                        lastCapsSignature = capsJson().toString()
+                        connect.updateCaps(hostTakeover = false)
+                    }
+                }
+            }
+        }
         capsJob = lane.launch {
             while (isActive) {
                 delay(CAPS_REFRESH_MS)
@@ -129,6 +165,7 @@ class FocusHostController(
             }
         }
         refreshUi()
+        updateBusy()
         if (prefs.get(PREF) == "1") {
             // A stale setting must not steal the role: gpu_host=true without host_takeover (the broker releases us).
             applyEnable(byUser = false)
@@ -141,10 +178,14 @@ class FocusHostController(
     private fun applyEnable(byUser: Boolean) {
         prefs.put(PREF, "1")
         _enabled.value = true
+        if (byUser) updateReadiness { it.copy(rtcReady = true) }
+        servicePending = false
+        updateReadiness { it.copy(serviceReady = false, busy = core.load() >= BUSY_LOAD) }
         localFocus.setHostEnabled(true)
-        core.setAvailable(FocusHostCaps.available(true, localFocus.hostModelReady, localFocus.focusHostMock, core.load()))
+        updateAvailability()
         startService()
         connectProvider()?.updateCaps(hostTakeover = byUser)
+        lastCapsSignature = capsJson().toString()
         refreshUi()
         xlog("focusHost: enabled (${if (byUser) "takeover" else "start"})")
     }
@@ -157,11 +198,17 @@ class FocusHostController(
         controllerGen++
         prefs.put(PREF, null)
         _enabled.value = false
+        servicePending = false
+        updateReadiness { it.copy(serviceReady = false) }
         localFocus.setHostEnabled(false)
         core.closeAll()
         closeAnswerers()
         stopService()
-        if (wasEnabled || byUser) connectProvider()?.updateCaps(hostTakeover = false)
+        updateAvailability()
+        if (wasEnabled || byUser) {
+            connectProvider()?.updateCaps(hostTakeover = false)
+            lastCapsSignature = capsJson().toString()
+        }
         refreshUi()
         xlog("focusHost: disabled")
     }
@@ -171,7 +218,60 @@ class FocusHostController(
 
     /** MainActivity.onResume: a foreground start refused in the background gets its second chance here. */
     fun onForeground() {
-        if (_enabled.value && servicePending) startService()
+        if (_enabled.value && servicePending) {
+            servicePending = false
+            updateReadiness { it.copy(serviceReady = false) }
+            startService()
+            lane.launch { updateAvailabilityAndCaps() }
+        }
+    }
+
+    /** Called by [FocusHostService] on successful startForeground and on destruction. */
+    internal fun markForeground(active: Boolean) {
+        if (active) servicePending = false
+        updateReadiness { it.copy(serviceReady = active) }
+        lane.launch {
+            updateAvailabilityAndCaps()
+            refreshUi()
+        }
+    }
+
+    private fun updateReadiness(transform: (HostReadiness) -> HostReadiness) {
+        val prev = _readiness.value
+        val next = transform(prev)
+        if (next != prev) _readiness.value = next
+    }
+
+    private fun updateBusy(load: Double = core.load()) {
+        val busy = load >= BUSY_LOAD
+        updateReadiness { it.copy(busy = busy) }
+    }
+
+    private fun hostAvailable(): Boolean {
+        val r = _readiness.value
+        val mock = localFocus.focusHostMock
+        val moduleUsable = localFocus.moduleEnabledForHost || mock
+        return FocusHostCaps.available(
+            enabled = _enabled.value && r.serviceReady && r.rtcReady && moduleUsable,
+            modelReady = localFocus.hostModelReady,
+            mock = mock,
+            load = core.load(),
+        )
+    }
+
+    private fun updateAvailability() {
+        core.setAvailable(hostAvailable())
+    }
+
+    private fun updateAvailabilityAndCaps() {
+        updateAvailability()
+        if (!_enabled.value) return
+        val connect = connectProvider() ?: return
+        val signature = capsJson().toString()
+        if (signature != lastCapsSignature) {
+            lastCapsSignature = signature
+            connect.updateCaps(hostTakeover = false)
+        }
     }
 
     /** Called by [FocusHostService] when the notification's «Выключить» action is tapped. */
@@ -193,12 +293,9 @@ class FocusHostController(
         val enabled = _enabled.value
         val load = core.load()
         return buildJsonObject {
-            put("playback", true)
+            put("playback", playerProvider()?.ui?.value?.audioDeviceError == null)
             put("gpu_host", enabled)
-            put(
-                "host_available",
-                FocusHostCaps.available(enabled, localFocus.hostModelReady, localFocus.focusHostMock, load),
-            )
+            put("host_available", hostAvailable())
             put("host_load", FocusHostCaps.roundLoad(load))
             put("npu", localFocus.npuAvailable)
         }
@@ -206,9 +303,13 @@ class FocusHostController(
 
     /** Every 5 s while enabled: a fresh `device.update` only when something the broker sees actually changed. */
     private fun refreshCaps() {
-        if (!_enabled.value) return
+        updateBusy()
+        if (!_enabled.value) {
+            updateAvailability()
+            return
+        }
+        updateAvailability()
         val c = connectProvider() ?: return
-        core.setAvailable(FocusHostCaps.available(true, localFocus.hostModelReady, localFocus.focusHostMock, core.load()))
         val signature = capsJson().toString()
         if (signature != lastCapsSignature) {
             lastCapsSignature = signature
@@ -308,6 +409,8 @@ class FocusHostController(
             pendingFrom.remove(sid)
             pendingIce.remove(sid)
             offerGens.remove(sid)
+            updateReadiness { it.copy(rtcReady = false) }
+            lane.launch { updateAvailabilityAndCaps() }
             xlog("focusHost: answerer unavailable (${t::class.simpleName})")
             return
         }
@@ -410,12 +513,14 @@ class FocusHostController(
     // ---- the foreground service -----------------------------------------------------------------------------------
 
     private fun startService() {
+        updateReadiness { it.copy(serviceReady = false) }
         try {
             FocusHostService.start(context)
             servicePending = false
         } catch (t: Exception) {
             // Android 12+ may refuse a background start (ForegroundServiceStartNotAllowedException); onResume retries.
             servicePending = true
+            updateReadiness { it.copy(serviceReady = false) }
             xlog("focusHost: foreground start deferred (${t::class.simpleName})")
         }
     }
@@ -423,10 +528,13 @@ class FocusHostController(
     /** The service was started but Android refused startForeground inside it: onResume tries again. */
     fun markServicePending() {
         servicePending = true
+        updateReadiness { it.copy(serviceReady = false) }
+        lane.launch { updateAvailabilityAndCaps() }
     }
 
     private fun stopService() {
         servicePending = false
+        updateReadiness { it.copy(serviceReady = false) }
         runCatching { context.stopService(Intent(context, FocusHostService::class.java)) }
     }
 
@@ -439,6 +547,7 @@ class FocusHostController(
         const val CAPS_REFRESH_MS = 5_000L
         const val MAX_PEERS = 4
         const val MAX_PENDING_ICE = 32
+        const val BUSY_LOAD = 0.9
     }
 }
 

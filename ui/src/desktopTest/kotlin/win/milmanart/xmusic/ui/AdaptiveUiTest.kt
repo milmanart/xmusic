@@ -40,6 +40,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -653,6 +654,179 @@ class AdaptiveUiTest {
             } finally {
                 Lang.set(prev)
             }
+        }
+
+    @Test
+    fun declinedModuleCanBeEnabledAndRetriedFromPlayback() =
+        runDesktopComposeUiTest(width = 900, height = 1800) {
+            var moduleOn by mutableStateOf(false)
+            var focusState by mutableStateOf<FeatureState>(
+                FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER, "Пользователь отказался"),
+            )
+            var hostEnabled by mutableStateOf(false)
+            val toggles = mutableListOf<Boolean>()
+            var rechecks = 0
+            var tab by mutableStateOf(SettingsTab.PLAYBACK)
+            setContent {
+                TestTheme {
+                    val snapshot = CapabilitySnapshot(mapOf(
+                        FeatureKey.FOCUS_LOCAL to focusState,
+                        FeatureKey.FOCUS_NPU to FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING),
+                        FeatureKey.FOCUS_GPU to FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING),
+                        FeatureKey.FOCUS_HOST to FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER),
+                    ))
+                    SettingsPage(
+                        theme = "dark",
+                        onTheme = {},
+                        quality = Quality.AUTO,
+                        onQuality = {},
+                        version = "0.3.30-test",
+                        onCheckUpdate = {},
+                        onAutoCheckUpdate = {},
+                        developerMode = false,
+                        onDeveloperMode = {},
+                        focusHost = FocusHostUi(enabled = hostEnabled),
+                        focusModuleOn = moduleOn,
+                        onFocusModuleToggle = { on ->
+                            toggles.add(on)
+                            moduleOn = on
+                            focusState = if (on) {
+                                FeatureState.Unavailable(ReasonCode.MODEL_MISSING)
+                            } else {
+                                FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER, "Пользователь отказался")
+                            }
+                        },
+                        onRecheckFocusModel = { rechecks++ },
+                        tab = tab,
+                        onTab = { tab = it },
+                        capabilities = snapshot,
+                    )
+                }
+            }
+            waitForIdle()
+
+            // Declined module: the switch is reachable from Playback and enables setup/consent again.
+            onNodeWithText("Вкл").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(listOf(true), toggles)
+            assertTrue(moduleOn)
+
+            // A recoverable failure shows one recovery action without developer mode.
+            onAllNodesWithText("Перепроверить модель Фокуса").assertCountEquals(1)
+            onNodeWithText("Перепроверить модель Фокуса").performClick()
+            waitForIdle()
+            assertEquals(1, rechecks)
+
+            // Suppressed during probing.
+            runOnUiThread { focusState = FeatureState.Probing }
+            waitForIdle()
+            onAllNodesWithText("Перепроверить модель Фокуса").assertCountEquals(0)
+
+            // Suppressed while Focus hosting is enabled.
+            runOnUiThread {
+                focusState = FeatureState.Unavailable(ReasonCode.MODEL_MISSING)
+                hostEnabled = true
+            }
+            waitForIdle()
+            onAllNodesWithText("Перепроверить модель Фокуса").assertCountEquals(0)
+        }
+
+    @Test
+    fun enabledHostCanBeStoppedWhileWarmingFailedOrDisconnected() =
+        runDesktopComposeUiTest(width = 900, height = 1800) {
+            var hostState by mutableStateOf<FeatureState>(
+                FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE),
+            )
+            var hostEnabled by mutableStateOf(true)
+            val changes = mutableListOf<Boolean>()
+            var tab by mutableStateOf(SettingsTab.GENERAL)
+            setContent {
+                TestTheme {
+                    val snapshot = CapabilitySnapshot(mapOf(
+                        FeatureKey.YOUTUBE_SIGN_IN to FeatureState.Unavailable(ReasonCode.ADAPTER_NOT_WIRED, "guest"),
+                        FeatureKey.CONNECT_SYNC to FeatureState.Unavailable(ReasonCode.SIGN_IN_REQUIRED),
+                        FeatureKey.FOCUS_HOST to hostState,
+                    ))
+                    SettingsPage(
+                        theme = "dark",
+                        onTheme = {},
+                        quality = Quality.AUTO,
+                        onQuality = {},
+                        version = "0.3.30-test",
+                        onCheckUpdate = {},
+                        onAutoCheckUpdate = {},
+                        developerMode = false,
+                        onDeveloperMode = {},
+                        focusHost = FocusHostUi(supported = false, enabled = hostEnabled),
+                        onFocusHostToggle = { on ->
+                            changes.add(on)
+                            if (!on) hostEnabled = false
+                        },
+                        tab = tab,
+                        onTab = { tab = it },
+                        capabilities = snapshot,
+                    )
+                }
+            }
+            waitForIdle()
+
+            // Enabled + wired host is shown checked and operable even unsupported, module off and not ready.
+            onNodeWithTag("focus-host-switch").assertIsDisplayed().assertIsOn()
+            onNodeWithText(capabilityStatusText(hostState, langRu = true), substring = true).assertIsDisplayed()
+
+            runOnUiThread { hostState = FeatureState.Unavailable(ReasonCode.MODEL_MISSING) }
+            waitForIdle()
+            onNodeWithTag("focus-host-switch").assertIsDisplayed().assertIsOn()
+            onNodeWithText(capabilityStatusText(hostState, langRu = true), substring = true).assertIsDisplayed()
+
+            runOnUiThread { hostState = FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE) }
+            waitForIdle()
+            onNodeWithTag("focus-host-switch").assertIsDisplayed().assertIsOn().performClick()
+            waitForIdle()
+            assertEquals(listOf(false), changes)
+            assertFalse(hostEnabled)
+        }
+
+    @Test
+    fun nullModuleToggleCallbackDoesNotFabricateDesktopControl() =
+        runDesktopComposeUiTest(width = 900, height = 1800) {
+            var capabilities by mutableStateOf<CapabilitySnapshot?>(null)
+            var tab by mutableStateOf(SettingsTab.PLAYBACK)
+            setContent {
+                TestTheme {
+                    SettingsPage(
+                        theme = "dark",
+                        onTheme = {},
+                        quality = Quality.AUTO,
+                        onQuality = {},
+                        version = "0.3.30-test",
+                        onCheckUpdate = {},
+                        onAutoCheckUpdate = {},
+                        developerMode = false,
+                        onDeveloperMode = {},
+                        onFocusModuleToggle = null,
+                        tab = tab,
+                        onTab = { tab = it },
+                        capabilities = capabilities,
+                    )
+                }
+            }
+            waitForIdle()
+            onAllNodesWithText("Вкл").assertCountEquals(0)
+            onAllNodesWithText("Выкл").assertCountEquals(0)
+
+            runOnUiThread {
+                capabilities = CapabilitySnapshot(mapOf(
+                    FeatureKey.FOCUS_LOCAL to FeatureState.Ready("CPU"),
+                    FeatureKey.FOCUS_NPU to FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING),
+                    FeatureKey.FOCUS_GPU to FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING),
+                    FeatureKey.FOCUS_HOST to FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER),
+                ))
+            }
+            waitForIdle()
+            onAllNodesWithText("Вкл").assertCountEquals(0)
+            onAllNodesWithText("Выкл").assertCountEquals(0)
+            onNodeWithTag("capability-FOCUS_LOCAL").assertIsDisplayed()
         }
 }
 
