@@ -12,7 +12,7 @@
 | 3 | **Neon xhigh** (Antigravity, fallback: OpenAI usage limit у Astra) — ревью `961b1d0` | **REQUEST CHANGES** | 1 High (Connect `runSession`/`rpc` finally вне `NonCancellable`), 4 Medium (EDT-запись resize-prefs; внешний manifest `$cur`; displaced pendingAuth + `clearCreds` sessionGen++; BackHandler expanded поверх QR), Low-заметки; исправлено в `5fd6529` |
 | 4 | **Neon xhigh** (Antigravity) — ревью `5fd6529` | **APPROVE** | High #1 и Medium #2–5 подтверждены FIXED; **0 новых Critical/High/Medium**; только non-blocking Low-заметки |
 | 5 | **Neon xhigh** (Antigravity, fallback: OpenAI usage limit у Astra) — ревью `7efeecf..8428382` (Android host + desktop P1–P4 + settings/docs) | **REQUEST CHANGES** | 0 Critical, **2 High** (H1: битые русские строки `\uFFFD` в `DesktopConnect.kt`; H2: поле адреса брокера в `DesktopSettingsCard` без `trackTextInputFocus` — шорткаты перехватывают ввод), **8 Medium** (M1: гонка deferred-delete + повторная загрузка; M2: глобальный `connect.signout.pending` и мёртвый listener в `init`; M3: гонки/утечка/JNA ABI в `WindowsGlobalHotkeys`; M4: гонки `AwtTrayController`/`WindowsSleepInhibitor`; M5: утечка `Player`/`DesktopIntegration` при ошибке `DesktopGraph.create`; M6: формулировка «этот компьютер» на Android; M7: порт/encoded-path/IPv6-loopback в `validateUrl`; M8: двойной счёт JNI smoke и устаревший `06`), Low L1–L7; исправлено в коммите после `8428382` |
-| 6 | **Neon xhigh** (Antigravity) — повторная проверка исправлений раунда 5 | **см. §6.3** | Ожидается подтверждение H1–H2 и M1–M8 |
+| 6 | **Neon xhigh** (Antigravity) — проверка исправлений раунда 5 (`4537893`) | **APPROVE** | H1–H2 и M1–M8 подтверждены FIXED, L1–L7 закрыты; **0 Critical/High/Medium**, 4 non-blocking Low-заметки (R6-L1…R6-L4), закрыты служебным коммитом `74a3970` |
 
 Рабочий канал ревью — OpenAI-субагент Astra 6.3 xhigh (Opus недоступен по квоте; Neon xhigh/Antigravity упирался в квоту; Codex-flow не видел локальных файлов без явных прав).
 
@@ -124,9 +124,15 @@ powershell -ExecutionPolicy Bypass -File .\tools\sync-mobile.ps1 -Mode Check
 - **Low L1–L7:** состояние хоткеев из capability snapshot, монохромные Switch, prefs/регистрация хоткеев в `Dispatchers.IO` (включая `Main`); `DpapiSecretStore` parent `NOFOLLOW_LINKS`, обнуление plain-буфера, канонизация URL с fragment/query; `DesktopDownloads` чистит `index.json.*.tmp`, игнорирует операции при `FAILED`, сохраняет индекс после каждого трека; shutdown сбрасывает runtime-capability в `Unknown`, обновлены KDoc/README; `Player.toggleVocal` без offload — no-op; таймер приглашения инициализируется текущим временем, ошибка удаления без сырого текста; `signOut()` не вызывает `clearCreds()` дважды онлайн; комментарий `apps/android/build.gradle.kts` исправлен.
 - **Открытый вопрос `expires_ts`:** эталонный брокер (`old/xmusic-desktop/connect_server/server.py:904`) отдаёт миллисекунды (`now_ms() + PAIR_TTL_S * 1000`), что соответствует `ConnectClient.serverNowMs()` и UI-таймеру.
 
-### 6.3. Раунд 6 (Neon xhigh) — проверка исправлений
+### 6.3. Раунд 6 (Neon xhigh) — **APPROVE**
 
-Статус: запрошен после коммита исправлений; итог фиксируется здесь после ответа (см. также `docs/unified/brain/2026-12-27-neon-xhigh-review-round6.md`).
+Ревью `4537893` (транскрипт: `docs/unified/brain/2026-12-27-neon-xhigh-review-round6.md`): **APPROVE** — 0 Critical, 0 High, 0 Medium; H1–H2 и M1–M8 подтверждены FIXED, L1–L7 закрыты; 4 non-blocking Low-заметки:
+- **R6-L1** (гонка бюджета/валидности при resurrect pending-delete файла): исправлено в `74a3970` — файл воскрешается только если `size <= budget` и заголовок валиден; иначе возврат 0 без перезаписи открытого файла.
+- **R6-L2** (`active/threadId` worker-хоткеев при таймауте): исправлено в `74a3970` — запись `threadId` и `active = true` только под `stateLock` при совпадении generation и отсутствии cancel.
+- **R6-L3** (`runBlocking` в `catch` при прерывании потока): исправлено в `74a3970` — обёрнуто в `runCatching`, остальная очистка выполняется всегда.
+- **R6-L4** (KDoc/комментарии/README): обновлены два property-KDoc `DesktopGraph`, убран дублирующий guard в `Player.toggleVocal`, удалена неиспользуемая константа `KEY_SIGNOUT_PENDING`, README приведён к `connect.signout.pending.<endpointId>=1`.
+
+После `74a3970` прогнаны профильные тесты (`:apps:desktop:desktopTest`, `:connect:desktopTest`, `:connect:testAndroidHostTest`, `:player:desktopTest`, `:player:testAndroidHostTest`) — BUILD SUCCESSFUL, 0 падений.
 
 ### 6.4. Текущие ограничения / блокеры (после милстоуна)
 
