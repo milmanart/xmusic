@@ -159,7 +159,10 @@ class TrackRowLikeSyncTest {
             onAllNodesWithText("Shared Track", useUnmergedTree = true).assertCountEquals(5)
             onNodeWithTag("side-pane-like").assertIsDisplayed()
             // Both panels show the unknown/not-liked outline state, not a stale fallback.
-            onAllNodesWithTag("track-like").fetchSemanticsNodes().isNotEmpty()
+            assertTrue(
+                onAllNodesWithTag("track-like").fetchSemanticsNodes().isNotEmpty(),
+                "panels must expose the track-like heart even before the liked state is known",
+            )
 
             // Hovering the first row reveals its heart next to trailing; click it.
             onNodeWithTag("row-1").performMouseInput { moveTo(center) }

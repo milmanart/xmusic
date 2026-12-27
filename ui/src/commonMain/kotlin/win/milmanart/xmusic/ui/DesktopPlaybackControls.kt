@@ -39,6 +39,7 @@ import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.audio.AudioOutputDevice
 import win.milmanart.xmusic.audio.dsp.EqBands
 import win.milmanart.xmusic.audio.dsp.EqPresets
+import win.milmanart.xmusic.audio.dsp.EqProfile
 import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
@@ -53,8 +54,13 @@ import kotlin.math.roundToInt
 @Composable
 internal fun DesktopPlaybackControls(audio: DesktopAudioUi, capabilities: CapabilitySnapshot?) {
     val engineAvailable = capabilities == null || capabilityIsUsable(capabilities, FeatureKey.AUDIO_ENGINE)
-    LaunchedEffect(Unit) {
-        if (engineAvailable) audio.onRefreshDevices?.invoke()
+    var refreshedOnce by remember { mutableStateOf(false) }
+    // On a cold start AUDIO_ENGINE may still be Probing when the tab opens; refresh once it becomes usable.
+    LaunchedEffect(engineAvailable) {
+        if (engineAvailable && !refreshedOnce) {
+            refreshedOnce = true
+            audio.onRefreshDevices?.invoke()
+        }
     }
     if (!engineAvailable) {
         Card(tr("Аудиодвижок", "Audio engine")) {
@@ -67,7 +73,6 @@ internal fun DesktopPlaybackControls(audio: DesktopAudioUi, capabilities: Capabi
         return
     }
     DesktopOutputDeviceCard(audio)
-    Spacer(Modifier.height(16.dp))
     DesktopEqualizerCard(audio, capabilities)
 }
 
@@ -198,8 +203,29 @@ private fun DesktopEqualizerCard(audio: DesktopAudioUi, capabilities: Capability
             }
             return@Card
         }
-        // Draft profile is keyed by the host value: slider moves show immediately, the host coalesces/persists.
-        var draft by remember(audio.eqProfile) { mutableStateOf(audio.eqProfile) }
+        // Draft profile shows slider moves immediately; the host coalesces/persists (up to 120 ms) and may emit
+        // an older profile while the drag is still in progress. Ignore external updates during the drag and
+        // while waiting for the host to echo back our own last local value, otherwise the thumb jumps back.
+        var draft by remember { mutableStateOf(audio.eqProfile) }
+        var dragging by remember { mutableStateOf(false) }
+        var awaitingHost by remember { mutableStateOf<EqProfile?>(null) }
+        LaunchedEffect(audio.eqProfile, dragging) {
+            val expected = awaitingHost
+            when {
+                dragging -> Unit
+                expected != null && audio.eqProfile == expected -> {
+                    awaitingHost = null
+                    draft = audio.eqProfile
+                }
+                expected != null -> Unit
+                else -> draft = audio.eqProfile
+            }
+        }
+        fun applyLocal(next: EqProfile) {
+            draft = next
+            awaitingHost = next
+            audio.onEqProfileChange?.invoke(next)
+        }
         val sliderColors = SliderDefaults.colors(
             thumbColor = x.primary,
             activeTrackColor = x.primary,
@@ -219,22 +245,14 @@ private fun DesktopEqualizerCard(audio: DesktopAudioUi, capabilities: Capability
                     icon = null,
                     primary = selected,
                     modifier = Modifier.testTag("eq-preset-${preset.id}"),
-                ) {
-                    val next = draft.withPreset(preset.id)
-                    draft = next
-                    audio.onEqProfileChange?.invoke(next)
-                }
+                ) { applyLocal(draft.withPreset(preset.id)) }
             }
             Btn(
                 text = tr("Свой", "Custom"),
                 icon = null,
                 primary = draft.isCustom,
                 modifier = Modifier.testTag("eq-preset-${EqPresets.CUSTOM}"),
-            ) {
-                val next = draft.withPreset(EqPresets.CUSTOM)
-                draft = next
-                audio.onEqProfileChange?.invoke(next)
-            }
+            ) { applyLocal(draft.withPreset(EqPresets.CUSTOM)) }
         }
         Spacer(Modifier.height(8.dp))
         Btn(
@@ -244,9 +262,7 @@ private fun DesktopEqualizerCard(audio: DesktopAudioUi, capabilities: Capability
             modifier = Modifier.testTag("eq-reset"),
         ) {
             // Flat bypasses the sound but keeps the remembered Custom curve in the same profile value.
-            val next = draft.withPreset(EqPresets.FLAT)
-            draft = next
-            audio.onEqProfileChange?.invoke(next)
+            applyLocal(draft.withPreset(EqPresets.FLAT))
         }
         Spacer(Modifier.height(8.dp))
         EqBands.bands.forEach { band ->
@@ -268,10 +284,15 @@ private fun DesktopEqualizerCard(audio: DesktopAudioUi, capabilities: Capability
                         onValueChange = { raw ->
                             val stepped = ((raw * 10f).roundToInt() / 10f).toDouble()
                                 .coerceIn(-EqBands.MAX_DB, EqBands.MAX_DB)
-                            val next = draft.withBandGain(index, stepped)
-                            draft = next
-                            audio.onEqProfileChange?.invoke(next)
+                            if (!dragging) dragging = true
+                            val current = draft.gainsDb.getOrElse(index) { 0.0 }
+                                .coerceIn(-EqBands.MAX_DB, EqBands.MAX_DB)
+                            // No-op contact at the current stepped value must not turn a preset into Custom.
+                            if (stepped != current) {
+                                applyLocal(draft.withBandGain(index, stepped))
+                            }
                         },
+                        onValueChangeFinished = { dragging = false },
                         valueRange = (-EqBands.MAX_DB.toFloat())..EqBands.MAX_DB.toFloat(),
                         colors = sliderColors,
                         modifier = Modifier.weight(1f).testTag("eq-band-$index"),

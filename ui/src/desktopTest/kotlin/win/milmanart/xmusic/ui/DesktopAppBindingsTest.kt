@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
@@ -29,7 +30,9 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -48,6 +51,7 @@ import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.EngineEvent
 import win.milmanart.xmusic.audio.EngineStatus
 import win.milmanart.xmusic.audio.PlayState
+import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
@@ -170,7 +174,7 @@ class DesktopAppBindingsTest {
             assertTrue(dispatch(down(Key.CtrlLeft, ctrl = true)))
             assertTrue(dispatch(up(Key.CtrlLeft, ctrl = true)))
             assertEquals(1, bound.size, "modifier alone must not bind")
-            onAllNodesWithText("Недопустимое сочетание").fetchSemanticsNodes().isEmpty()
+            onAllNodesWithText("Недопустимое сочетание").assertCountEquals(0)
             assertTrue(dispatch(down(Key.Escape)))
             dispatch(up(Key.Escape))
             waitForIdle()
@@ -470,17 +474,17 @@ class DesktopAppBindingsTest {
             onNodeWithText("Общие").assertIsDisplayed()
             onNodeWithText("Звук").assertIsDisplayed()
             onNodeWithText("Загрузки").assertIsDisplayed()
-            onAllNodesWithText("Горячие клавиши").fetchSemanticsNodes().isEmpty()
+            onAllNodesWithText("Горячие клавиши").assertCountEquals(0)
             onNodeWithTag("legacy-settings-card").assertIsDisplayed()
             onNodeWithTag("legacy-personalization").assertIsDisplayed()
-            onAllNodesWithText("YouTube Music").fetchSemanticsNodes().isEmpty()
-            onAllNodesWithText("Устройство вывода").fetchSemanticsNodes().isEmpty()
+            onAllNodesWithText("YouTube Music").assertCountEquals(0)
+            onAllNodesWithText("Устройство вывода").assertCountEquals(0)
 
             // Legacy stream copy and no desktop device/EQ cards on Playback.
             onNodeWithText("Звук").performClick()
             waitForIdle()
             onNodeWithText("Новое качество включится со следующего трека").assertIsDisplayed()
-            onAllNodesWithText("Устройство вывода").fetchSemanticsNodes().isEmpty()
+            onAllNodesWithText("Устройство вывода").assertCountEquals(0)
             onNodeWithText("Эквалайзер").assertDoesNotExist()
             onNodeWithTag("desktop-device").assertDoesNotExist()
             onNodeWithTag("eq-band-0").assertDoesNotExist()
@@ -569,6 +573,128 @@ class DesktopAppBindingsTest {
         } finally {
             runBlocking { player.shutdown() }
             http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun hotkeyRecorderReleaseRecoveryAndManualEnter() = runDesktopComposeUiTest(width = 900, height = 2000) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            val recorder = HotkeyRecorderState()
+            val bound = mutableListOf<Pair<KeyActionUi, String>>()
+            var bindings by mutableStateOf(mapOf(KeyActionUi.NEXT to "Ctrl+Alt+Right"))
+            var busy by mutableStateOf(false)
+            fun makeKeys(): DesktopKeysUi = DesktopKeysUi(
+                enabled = true,
+                mediaKeys = false,
+                bindings = bindings,
+                busy = busy,
+                failedCombos = emptyList(),
+                keyName = { event ->
+                    when (event.key) {
+                        Key.Spacebar -> "Ctrl+Alt+Space"
+                        Key.V -> "Ctrl+Alt+V"
+                        else -> null
+                    }
+                },
+                onEnabled = {},
+                onMediaKeys = {},
+                onBind = { action, combo ->
+                    bound.add(action to combo)
+                    bindings = if (combo.isEmpty()) bindings - action else bindings + (action to combo)
+                },
+                onReset = {},
+            )
+            setContent {
+                AppBindingsTestTheme {
+                    CompositionLocalProvider(
+                        LocalHotkeyRecorder provides recorder,
+                        LocalShortcutState provides ShortcutState(),
+                    ) {
+                        DesktopHotkeyControls(makeKeys(), FeatureState.Ready("hotkeys"))
+                    }
+                }
+            }
+            waitForIdle()
+            fun down(key: Key, ctrl: Boolean = false, alt: Boolean = false, shift: Boolean = false) =
+                KeyEvent(
+                    key = key,
+                    type = KeyEventType.KeyDown,
+                    isCtrlPressed = ctrl,
+                    isAltPressed = alt,
+                    isShiftPressed = shift,
+                    nativeEvent = null,
+                )
+            fun up(key: Key, ctrl: Boolean = false, alt: Boolean = false) =
+                KeyEvent(key = key, type = KeyEventType.KeyUp, isCtrlPressed = ctrl, isAltPressed = alt, nativeEvent = null)
+            fun handle(event: KeyEvent): Boolean? = runOnUiThread { recorder.handleKeyEvent(event, makeKeys()) }
+
+            // Submitted combo whose KeyUp never arrives: another non-modifier KeyDown ends capture instead of
+            // swallowing every following key in the window.
+            onNodeWithTag("hotkey-record-NEXT").performClick()
+            waitForIdle()
+            assertEquals(true, handle(down(Key.V, ctrl = true, alt = true)))
+            assertEquals(listOf(KeyActionUi.NEXT to "Ctrl+Alt+V"), bound)
+            runOnUiThread { assertTrue(recorder.target == KeyActionUi.NEXT && recorder.awaitingRelease) }
+            assertEquals(true, handle(down(Key.Spacebar)))
+            runOnUiThread {
+                assertTrue(recorder.target == null && !recorder.awaitingRelease, "missing KeyUp must not stick")
+            }
+            waitForIdle()
+            assertEquals(null, handle(down(Key.Spacebar)), "capture is over; keys are no longer swallowed")
+            assertEquals(null, handle(up(Key.Spacebar)))
+            waitForIdle()
+
+            // Any non-repeat KeyUp finishes the wait (e.g. Shift released before the character key).
+            onNodeWithTag("hotkey-record-PREV").performClick()
+            waitForIdle()
+            assertEquals(true, handle(down(Key.V, ctrl = true, alt = true)))
+            runOnUiThread { assertTrue(recorder.target == KeyActionUi.PREV && recorder.awaitingRelease) }
+            assertEquals(true, handle(up(Key.ShiftLeft)))
+            runOnUiThread {
+                assertTrue(recorder.target == null && !recorder.awaitingRelease)
+            }
+            waitForIdle()
+
+            // Timeout safety net also releases a stuck capture and closes the submitted record.
+            onNodeWithTag("hotkey-record-VOLUME_UP").performClick()
+            waitForIdle()
+            assertEquals(true, handle(down(Key.V, ctrl = true, alt = true)))
+            runOnUiThread {
+                assertTrue(recorder.awaitingRelease)
+                recorder.timeoutRelease()
+                assertTrue(recorder.target == null && !recorder.awaitingRelease)
+            }
+            waitForIdle()
+
+            // Manual input: blank Enter/NumPadEnter is ignored, busy blocks Enter, valid NumPadEnter binds once.
+            bound.clear()
+            onNodeWithTag("hotkey-manual-INSTRUMENTAL").performClick()
+            waitForIdle()
+            onNodeWithTag("hotkey-input-INSTRUMENTAL").performClick()
+            onNodeWithTag("hotkey-input-INSTRUMENTAL").performKeyInput { pressKey(Key.Enter) }
+            onNodeWithTag("hotkey-input-INSTRUMENTAL").performKeyInput { pressKey(Key.NumPadEnter) }
+            waitForIdle()
+            assertTrue(bound.isEmpty(), "blank manual text must not call onBind")
+            onNodeWithTag("hotkey-input-INSTRUMENTAL").assertExists()
+
+            onNodeWithTag("hotkey-input-INSTRUMENTAL").performTextInput("Ctrl+Alt+I")
+            waitForIdle()
+            runOnUiThread { busy = true }
+            waitForIdle()
+            onNodeWithTag("hotkey-input-INSTRUMENTAL").performKeyInput { pressKey(Key.Enter) }
+            waitForIdle()
+            assertTrue(bound.isEmpty(), "busy must block manual Enter")
+
+            runOnUiThread { busy = false }
+            waitForIdle()
+            onNodeWithTag("hotkey-input-INSTRUMENTAL").performKeyInput { pressKey(Key.NumPadEnter) }
+            waitForIdle()
+            assertEquals(listOf(KeyActionUi.INSTRUMENTAL to "Ctrl+Alt+I"), bound)
+            onNodeWithTag("hotkey-input-INSTRUMENTAL").assertDoesNotExist()
+        } finally {
             Lang.set(previous)
         }
     }
