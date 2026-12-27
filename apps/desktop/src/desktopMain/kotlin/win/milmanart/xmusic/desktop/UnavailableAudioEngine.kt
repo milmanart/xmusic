@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.desktop
 
 import win.milmanart.xmusic.audio.AudioEngine
+import win.milmanart.xmusic.audio.AudioOutputDevice
 import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.EngineEvent
 import win.milmanart.xmusic.audio.EngineStatus
@@ -54,6 +55,10 @@ class UnavailableAudioEngine(
     )
 
     override fun pollEvent(): EngineEvent? = null
+
+    override fun listOutputDevices(): List<AudioOutputDevice> = emptyList()
+    override fun setOutputDevice(deviceId: String?): Boolean = false
+    override fun setEqTaps(taps: FloatArray?): Boolean = false
 
     override fun close() {
         closed = true

@@ -4,9 +4,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "../src/bytestore.h"
+#include "../src/eq_fir.h"
 #include "../src/intervals.h"
 #include "../src/pcmstore.h"
 #include "../src/track.h"
@@ -681,6 +683,315 @@ static void test_host_track() {
     sh->retirer.collect(~0ull, true);
 }
 
+// ---- P8 FIR EQ + R2 silent watchdog ---------------------------------------------------------------------------
+
+static const double kPi = 3.14159265358979323846;
+static const int kEqBandHz[10] = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
+
+// Port of EqFirDesigner's forward radix-2 FFT (double precision, size = taps) used only to build test taps.
+static void test_fft_forward_double(std::vector<double>& re, std::vector<double>& im) {
+    const int n = static_cast<int>(re.size());
+    const int half = n >> 1;
+    std::vector<double> cos_t(static_cast<size_t>(half)), sin_t(static_cast<size_t>(half));
+    const double step = -2.0 * kPi / n;
+    for (int k = 0; k < half; ++k) {
+        cos_t[static_cast<size_t>(k)] = std::cos(step * k);
+        sin_t[static_cast<size_t>(k)] = std::sin(step * k);
+    }
+    int j = 0;
+    for (int i = 1; i < n; ++i) {
+        int bit = n >> 1;
+        while (j & bit) {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[static_cast<size_t>(i)], re[static_cast<size_t>(j)]);
+            std::swap(im[static_cast<size_t>(i)], im[static_cast<size_t>(j)]);
+        }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        const int half_len = len >> 1;
+        const int tw_step = n / len;
+        for (int start = 0; start < n; start += len) {
+            int k = 0;
+            for (int m = 0; m < half_len; ++m, k += tw_step) {
+                const double wr = cos_t[static_cast<size_t>(k)];
+                const double wi = sin_t[static_cast<size_t>(k)];
+                const int i0 = start + m, i1 = i0 + half_len;
+                const double tr = re[static_cast<size_t>(i1)] * wr - im[static_cast<size_t>(i1)] * wi;
+                const double ti = re[static_cast<size_t>(i1)] * wi + im[static_cast<size_t>(i1)] * wr;
+                re[static_cast<size_t>(i1)] = re[static_cast<size_t>(i0)] - tr;
+                im[static_cast<size_t>(i1)] = im[static_cast<size_t>(i0)] - ti;
+                re[static_cast<size_t>(i0)] += tr;
+                im[static_cast<size_t>(i0)] += ti;
+            }
+        }
+    }
+}
+
+static double eq_interp_db(double logf, const std::vector<double>& gains) {
+    double log_bands[10];
+    for (int i = 0; i < 10; ++i) log_bands[i] = std::log10(static_cast<double>(kEqBandHz[i]));
+    if (logf <= log_bands[0]) return gains[0];
+    if (logf >= log_bands[9]) return gains[9];
+    for (int i = 0; i < 9; ++i) {
+        if (logf <= log_bands[i + 1]) {
+            const double slope = (gains[static_cast<size_t>(i + 1)] - gains[static_cast<size_t>(i)]) /
+                                 (log_bands[i + 1] - log_bands[i]);
+            return slope * (logf - log_bands[i]) + gains[static_cast<size_t>(i)];
+        }
+    }
+    return gains[9];
+}
+
+static double eq_preamp_db(const std::vector<double>& gains) {
+    double mx = 0.0;
+    for (double g : gains) {
+        if (g > mx) mx = g;
+    }
+    return mx == 0.0 ? 0.0 : -mx;
+}
+
+static double eq_ideal_response_db(const std::vector<double>& gains, double frequency_hz) {
+    const double f = frequency_hz > 1.0 ? frequency_hz : 1.0;
+    return eq_interp_db(std::log10(f), gains) + eq_preamp_db(gains);
+}
+
+// Port of EqFirDesigner.design: log-interpolated real even magnitude spectrum -> IFFT -> roll by taps/2 ->
+// symmetric Hann window.
+static std::vector<float> eq_design_fir(const std::vector<double>& gains, int sample_rate, int taps) {
+    const int half = taps / 2;
+    std::vector<double> re(static_cast<size_t>(taps), 0.0), im(static_cast<size_t>(taps), 0.0);
+    const double preamp = eq_preamp_db(gains);
+    for (int k = 0; k <= half; ++k) {
+        const double frequency = static_cast<double>(k) * sample_rate / taps;
+        const double logf = std::log10(frequency > 1.0 ? frequency : 1.0);
+        const double db = eq_interp_db(logf, gains) + preamp;
+        const double magnitude = std::pow(10.0, db / 20.0);
+        re[static_cast<size_t>(k)] = magnitude;
+        if (k >= 1 && k < half) re[static_cast<size_t>(taps - k)] = magnitude;
+    }
+    test_fft_forward_double(re, im);
+    std::vector<float> out(static_cast<size_t>(taps), 0.f);
+    const double window_den = static_cast<double>(taps - 1);
+    for (int i = 0; i < taps; ++i) {
+        const int source = (i + half) & (taps - 1);
+        const double window = 0.5 - 0.5 * std::cos(2.0 * kPi * i / window_den);
+        out[static_cast<size_t>(i)] = static_cast<float>(re[static_cast<size_t>(source)] / taps * window);
+    }
+    return out;
+}
+
+static void fill_sine_block(std::vector<float>& interleaved, int64_t start_frame, double freq, double amp,
+                            int sample_rate) {
+    const double w = 2.0 * kPi * freq / sample_rate;
+    const int frames = static_cast<int>(interleaved.size() / 2);
+    for (int n = 0; n < frames; ++n) {
+        const float v = static_cast<float>(amp * std::sin(w * static_cast<double>(start_frame + n)));
+        interleaved[static_cast<size_t>(2 * n)] = v;
+        interleaved[static_cast<size_t>(2 * n + 1)] = v;
+    }
+}
+
+// Measures the steady-state amplitude response in dB of a FIR to a stereo sine at `freq`.
+static double measure_fir_gain_db(xc::EqFir& fir, double freq, int sample_rate) {
+    const int block = static_cast<int>(xc::EqFir::kBlock);
+    std::vector<float> in(static_cast<size_t>(2 * block)), out(static_cast<size_t>(2 * block));
+    double sum_out = 0.0, sum_in = 0.0;
+    for (int b = 0; b < 12; ++b) {
+        fill_sine_block(in, static_cast<int64_t>(b) * block, freq, 0.5, sample_rate);
+        fir.process_block(in.data(), out.data());
+        if (b >= 4) {
+            for (int n = 0; n < block; ++n) {
+                const double o = out[static_cast<size_t>(2 * n)];
+                const double i = in[static_cast<size_t>(2 * n)];
+                sum_out += o * o;
+                sum_in += i * i;
+            }
+        }
+    }
+    return 10.0 * std::log10(sum_out / sum_in);
+}
+
+static void test_eq_fir_flat_and_gain_accuracy() {
+    const int sr = 48000;
+    const std::vector<double> bass = {6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<float> taps = eq_design_fir(bass, sr, xc::EqFir::kMaxTaps);
+    CHECK(taps.size() == 4096);
+
+    for (double freq : {62.0, 1000.0, 8000.0}) {
+        xc::EqFir fir;
+        CHECK(!fir.active());
+        CHECK(fir.group_delay_frames() == 0);
+        CHECK(fir.set_ir(taps.data(), 4096, sr));
+        CHECK(fir.active());
+        CHECK(fir.group_delay_frames() == (4096 - 1) / 2);
+        const double gain_db = measure_fir_gain_db(fir, freq, sr);
+        const double ideal_db = eq_ideal_response_db(bass, freq);
+        if (std::fabs(gain_db - ideal_db) > 0.5) {
+            std::printf("  eq_fir %g Hz: %.3f dB, ideal %.3f dB\n", freq, gain_db, ideal_db);
+        }
+        CHECK(std::fabs(gain_db - ideal_db) <= 0.5);
+    }
+
+    // Disabling crossfades out over 50 ms and then reports inactive; the bypass path is bit-exact.
+    xc::EqFir fir;
+    CHECK(fir.set_ir(taps.data(), 4096, sr));
+    std::vector<float> in(static_cast<size_t>(2 * xc::EqFir::kBlock)), out(in.size());
+    fill_sine_block(in, 0, 1000.0, 0.5, sr);
+    fir.process_block(in.data(), out.data());
+    CHECK(fir.set_ir(nullptr, 0, sr));
+    CHECK(fir.set_ir(taps.data(), 0, sr));  // count == 0 disables as well
+    CHECK(fir.active());                     // still fading out to bypass
+    // 2400 frame ramp at 48 kHz: two 2048-frame blocks finish it.
+    for (int b = 0; b < 2; ++b) {
+        fill_sine_block(in, static_cast<int64_t>(b + 1) * xc::EqFir::kBlock, 1000.0, 0.5, sr);
+        fir.process_block(in.data(), out.data());
+    }
+    CHECK(!fir.active());
+    CHECK(fir.group_delay_frames() == 0);
+    fill_sine_block(in, 3 * xc::EqFir::kBlock, 1000.0, 0.5, sr);
+    fir.process_block(in.data(), out.data());
+    CHECK(std::memcmp(in.data(), out.data(), in.size() * sizeof(float)) == 0);
+}
+
+static void test_eq_fir_crossfade_no_click() {
+    const int sr = 48000;
+    const std::vector<double> bass = {6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> clarity = {0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 1.5, 3.0, 4.0, 4.5};
+    const std::vector<float> h_bass = eq_design_fir(bass, sr, 4096);
+    const std::vector<float> h_clarity = eq_design_fir(clarity, sr, 4096);
+    xc::EqFir fir;
+    CHECK(fir.set_ir(h_bass.data(), 4096, sr));
+    const double freq = 440.0;
+    std::vector<float> in(static_cast<size_t>(2 * xc::EqFir::kBlock)), out(in.size());
+    int64_t frame = 0;
+    auto run_block = [&](double* max_jump, double* last_l, double* last_r, bool* have_last) {
+        fill_sine_block(in, frame, freq, 0.5, sr);
+        frame += xc::EqFir::kBlock;
+        fir.process_block(in.data(), out.data());
+        for (int n = 0; n < xc::EqFir::kBlock; ++n) {
+            const double l = out[static_cast<size_t>(2 * n)];
+            const double r = out[static_cast<size_t>(2 * n + 1)];
+            if (*have_last) {
+                const double jump = std::max(std::fabs(l - *last_l), std::fabs(r - *last_r));
+                if (jump > *max_jump) *max_jump = jump;
+            }
+            *last_l = l;
+            *last_r = r;
+            *have_last = true;
+        }
+    };
+    double max_jump = 0.0, last_l = 0.0, last_r = 0.0;
+    bool have_last = false;
+    for (int b = 0; b < 6; ++b) run_block(&max_jump, &last_l, &last_r, &have_last);  // settle
+    max_jump = 0.0;
+    CHECK(fir.set_ir(h_clarity.data(), 4096, sr));
+    for (int b = 0; b < 6; ++b) run_block(&max_jump, &last_l, &last_r, &have_last);
+    if (max_jump >= 0.15) std::printf("  eq_fir crossfade max sample jump: %.4f\n", max_jump);
+    CHECK(max_jump < 0.15);
+}
+
+static void test_eq_fir_rejects_invalid_taps() {
+    const int sr = 48000;
+    const std::vector<double> bass = {6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<float> taps = eq_design_fir(bass, sr, 4096);
+    xc::EqFir fir;
+    CHECK(fir.set_ir(taps.data(), 4096, sr));
+    CHECK(fir.active());
+
+    std::vector<float> not_pow2(3000, 0.0f);
+    std::vector<float> nan_taps = taps;
+    nan_taps[17] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> inf_taps = taps;
+    inf_taps[0] = std::numeric_limits<float>::infinity();
+    std::vector<float> ninf_taps = taps;
+    ninf_taps[4095] = -std::numeric_limits<float>::infinity();
+    std::vector<float> too_small(32, 0.0f);
+    std::vector<float> too_big(8192, 0.0f);
+
+    CHECK(!fir.set_ir(not_pow2.data(), 3000, sr));
+    CHECK(!fir.set_ir(nan_taps.data(), 4096, sr));
+    CHECK(!fir.set_ir(inf_taps.data(), 4096, sr));
+    CHECK(!fir.set_ir(ninf_taps.data(), 4096, sr));
+    CHECK(!fir.set_ir(too_small.data(), 32, sr));
+    CHECK(!fir.set_ir(too_big.data(), 8192, sr));
+    CHECK(!fir.set_ir(nullptr, 4096, sr));
+    CHECK(!fir.set_ir(taps.data(), -1, sr));
+    // The previous filter is untouched and still has the bass response.
+    CHECK(fir.active());
+    CHECK(fir.group_delay_frames() == (4096 - 1) / 2);
+    const double gain_db = measure_fir_gain_db(fir, 1000.0, sr);
+    CHECK(std::fabs(gain_db - eq_ideal_response_db(bass, 1000.0)) <= 0.5);
+
+    // C ABI validation: invalid taps return XC_ERR_ARG and leave the installed filter intact.
+    xc_engine* e = xc_engine_create(sr, 0);
+    CHECK(e != nullptr);
+    if (e) {
+        CHECK(xc_engine_set_eq_ir(e, taps.data(), 4096) == XC_OK);
+        CHECK(xc_engine_set_eq_ir(e, not_pow2.data(), 3000) == XC_ERR_ARG);
+        CHECK(xc_engine_set_eq_ir(e, nan_taps.data(), 4096) == XC_ERR_ARG);
+        CHECK(xc_engine_set_eq_ir(e, inf_taps.data(), 4096) == XC_ERR_ARG);
+        CHECK(xc_engine_set_eq_ir(e, nullptr, 4096) == XC_ERR_ARG);
+        CHECK(xc_engine_set_eq_ir(e, nullptr, 0) == XC_OK);
+        CHECK(xc_engine_set_eq_ir(nullptr, taps.data(), 4096) == XC_ERR_ARG);
+        xc_engine_destroy(e);
+    }
+    CHECK(xc_engine_list_output_devices(nullptr, nullptr, 0) == XC_ERR_ARG);
+    CHECK(xc_engine_set_output_device(nullptr, nullptr) == XC_ERR_ARG);
+}
+
+static void test_silent_watchdog_reopens_and_caps() {
+    xc::Engine e(48000, 0);
+    e.test_set_fake_device(true);
+    e.test_set_pub_playing(false);  // playing, not silent
+    e.test_run_housekeeping_at(10000);  // baseline: frozen generation
+    CHECK(e.test_start_calls() == 0);
+
+    e.test_run_housekeeping_at(12999);  // 2999 ms frozen: below the 3 s threshold
+    CHECK(e.test_start_calls() == 0);
+
+    e.test_run_housekeeping_at(13001);  // attempt 1
+    CHECK(e.test_start_calls() == 1);
+
+    e.test_run_housekeeping_at(13999);  // 1000 ms backoff not elapsed
+    CHECK(e.test_start_calls() == 1);
+    e.test_run_housekeeping_at(14001);  // attempt 2 (backoff 1000)
+    CHECK(e.test_start_calls() == 2);
+
+    e.test_run_housekeeping_at(15999);  // 2000 ms backoff not elapsed
+    CHECK(e.test_start_calls() == 2);
+    e.test_run_housekeeping_at(16001);  // attempt 3 (backoff 2000)
+    CHECK(e.test_start_calls() == 3);
+
+    xc_event ev{};
+    CHECK(!e.poll_event(&ev));
+    e.test_run_housekeeping_at(20000);  // 4000 ms backoff not elapsed yet
+    CHECK(e.test_start_calls() == 3);
+    CHECK(!e.poll_event(&ev));
+
+    e.test_run_housekeeping_at(20001);  // cap reached: no fourth attempt, pause + DEVICE_ERROR
+    CHECK(e.test_start_calls() == 3);
+    CHECK(e.poll_event(&ev) && ev.type == XC_EV_DEVICE_ERROR && ev.arg == XC_ERR_DEVICE);
+    xc_engine_status st;
+    e.status(&st);
+    CHECK(st.state == XC_PAUSED);
+
+    // Callback progress resets the reopen budget.
+    xc::Engine p(48000, 0);
+    p.test_set_fake_device(true);
+    p.test_set_pub_playing(false);
+    p.test_run_housekeeping_at(5000);
+    p.test_run_housekeeping_at(8001);
+    CHECK(p.test_start_calls() == 1);
+    p.test_bump_gen();                  // render() advanced sh_->gen
+    p.test_run_housekeeping_at(9000);   // progress observed -> counters reset
+    p.test_run_housekeeping_at(12001);  // a fresh attempt is allowed
+    CHECK(p.test_start_calls() == 2);
+}
+
 int main() {
     // Keep test renders deterministic: Engine::play() must not open a real output device whose callback would race
     // the manual render() calls in test_xf_track_lifetime / test_mixer_rules / test_host_handoff.
@@ -704,6 +1015,10 @@ int main() {
     test_tap_concurrent_restart();
     test_device_notification_suppresses_deliberate_stop();
     test_host_handoff();
+    test_eq_fir_flat_and_gain_accuracy();
+    test_eq_fir_crossfade_no_click();
+    test_eq_fir_rejects_invalid_taps();
+    test_silent_watchdog_reopens_and_caps();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }

@@ -137,6 +137,39 @@ private class XCoreEngine : AudioEngine {
         }
     }
 
+    override fun listOutputDevices(): List<AudioOutputDevice> = synchronized(lock) {
+        val h = ptr
+        if (h == 0L) {
+            emptyList()
+        } else {
+            val flat = XCoreNative.engineListOutputDevices(h)
+            val out = ArrayList<AudioOutputDevice>(flat.size / 3)
+            var i = 0
+            while (i + 2 < flat.size) {
+                val id = flat[i]
+                val name = flat[i + 1]
+                val isDefault = flat[i + 2] == "1"
+                if (id.isNotEmpty()) out.add(AudioOutputDevice(id, name.ifEmpty { id }, isDefault))
+                i += 3
+            }
+            out
+        }
+    }
+
+    override fun setOutputDevice(deviceId: String?): Boolean = synchronized(lock) {
+        val h = ptr
+        if (h == 0L) {
+            false
+        } else {
+            XCoreNative.engineSetOutputDevice(h, deviceId?.takeIf { it.isNotEmpty() }) == 0
+        }
+    }
+
+    override fun setEqTaps(taps: FloatArray?): Boolean = synchronized(lock) {
+        val h = ptr
+        if (h == 0L) false else XCoreNative.engineSetEqIr(h, taps) == 0
+    }
+
     /** Idempotently stops and destroys the native engine; later calls on this instance become no-ops. */
     override fun close() {
         synchronized(lock) {

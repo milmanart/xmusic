@@ -22,6 +22,10 @@ object XCoreNative {
     external fun engineTapRead(e: Long, dst: FloatArray): Long
     external fun engineStatus(e: Long, out: LongArray)
     external fun enginePollEvent(e: Long, out: LongArray): Boolean
+    /** Flat triples [id, name, "1"|"0", ...] for every playback device. */
+    external fun engineListOutputDevices(e: Long): Array<String>
+    external fun engineSetOutputDevice(e: Long, deviceId: String?): Int
+    external fun engineSetEqIr(e: Long, taps: FloatArray?): Int
 
     external fun trackCreate(e: Long, contentLength: Long, indexEnd: Long): Long
     external fun trackRelease(t: Long)

@@ -4,6 +4,16 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <audioclient.h>
+#endif
 #if defined(__ANDROID__) || defined(__linux__)
 #include <pthread.h>
 #endif
@@ -29,6 +39,7 @@ namespace {
 constexpr int64_t kLookahead = 60 * 48000;   // decode the original this far ahead of the playhead (§4.5)
 constexpr int64_t kNextHead = 10 * 48000;    // gapless: first seconds of the next track
 constexpr int kChunk = 512;                  // mixer works in sub-blocks of this many frames
+constexpr int kEqBlock = EqFir::kBlock;      // FIR overlap-add block size (2048 stereo frames)
 constexpr int64_t kIdleStopMs = 10000;       // close the output stream after this much silence
 // The decode window reaches 60 s ahead, so an idle decoder can sleep long; feed/seek/track changes wake it at once.
 constexpr int kIdleWaitMs = 250;
@@ -44,10 +55,69 @@ constexpr int64_t kInstBackMs = 2000;        // return to the instrumental only 
 // separations, and flipping between them every few seconds is audible (owner's "two tracks", 08.12.2026).
 constexpr int64_t kHostBackMs = 6000;
 constexpr float kVocalRampMs = 1000.f;  // the vocal fades in and out over a second
+constexpr int64_t kSilentWatchdogMs = 3000;  // frozen output callback while playing -> reopen device (R2)
+constexpr int kMaxWatchdogReopens = 3;       // bounded reopen attempts before pausing with DEVICE_ERROR
 
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+bool test_no_device_enabled() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    static const bool enabled = [] {
+        const char* v = std::getenv("XCORE_TEST_NO_DEVICE");
+        return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+void copy_cstr(char* dst, size_t cap, const char* src) {
+    if (cap == 0) return;
+    const size_t n = src ? std::strlen(src) : 0;
+    const size_t c = std::min(n, cap - 1);
+    if (c > 0) std::memcpy(dst, src, c);
+    dst[c] = '\0';
+}
+
+// Stable textual id for an enumerated miniaudio device id (P6.3).
+std::string encode_device_id(ma_backend backend, const ma_device_id& id) {
+    switch (backend) {
+#ifdef _WIN32
+        case ma_backend_wasapi: {
+            char buf[512] = {0};
+            const int n = WideCharToMultiByte(CP_UTF8, 0, id.wasapi, -1, buf, static_cast<int>(sizeof(buf)), nullptr,
+                                              nullptr);
+            if (n > 0) return std::string(buf, static_cast<size_t>(n - 1));
+            return std::string();
+        }
+#endif
+        case ma_backend_coreaudio: {
+            char buf[257] = {0};
+            std::memcpy(buf, id.coreaudio, 256);
+            return std::string(buf);
+        }
+        default: {
+            static const char kHex[] = "0123456789abcdef";
+            const unsigned char* bytes = reinterpret_cast<const unsigned char*>(&id);
+            std::string s;
+            s.reserve(sizeof(ma_device_id) * 2);
+            for (size_t i = 0; i < sizeof(ma_device_id); ++i) {
+                s.push_back(kHex[bytes[i] >> 4]);
+                s.push_back(kHex[bytes[i] & 0x0F]);
+            }
+            return s;
+        }
+    }
+}
+
+std::string device_id_for(const ma_device_id& id, ma_backend backend) {
+    std::string s = encode_device_id(backend, id);
+    if (s.size() > XC_DEVICE_ID_MAX - 1) s.resize(XC_DEVICE_ID_MAX - 1);
+    return s;
 }
 
 void data_cb(ma_device* d, void* out, const void*, ma_uint32 n) {
@@ -61,6 +131,9 @@ void notif_cb(const ma_device_notification* n) {
 
 Engine::Engine(int32_t sample_rate, int32_t period_ms)
     : sh_(std::make_shared<Shared>()), sample_rate_(sample_rate > 0 ? sample_rate : 48000), period_ms_(period_ms) {
+    eq_in_ring_ = std::make_unique<EqFrameRing>();
+    eq_out_ring_ = std::make_unique<EqFrameRing>();
+    static_assert(sizeof(render_tmp_) >= static_cast<size_t>(kChunk) * 2 * sizeof(float), "render scratch too small");
     sh_->set_wake([this] {
         {
             std::lock_guard<std::mutex> lk(dec_mu_);
@@ -69,23 +142,44 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
         dec_cv_.notify_one();
     });
     dec_thread_ = std::thread(&Engine::decoder_main, this);
+    eq_thread_ = std::thread(&Engine::eq_main, this);
 }
 
 Engine::~Engine() {
     sh_->set_wake(nullptr);
-    quit_.store(true);
+    quit_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(dec_mu_);
         dec_wake_ = true;
     }
     dec_cv_.notify_one();
+    {
+        std::lock_guard<std::mutex> lk(eq_wait_mu_);
+    }
+    eq_cv_.notify_all();
     if (dec_thread_.joinable()) dec_thread_.join();
+    if (eq_thread_.joinable()) eq_thread_.join();
     std::lock_guard<std::mutex> lk(mu_);
     stop_locked();
     tap_active_.store(nullptr, std::memory_order_release);
     held_.clear();
     sh_->callback_idle.store(true);
     sh_->retirer.collect(~0ull, true);
+    if (ctx_inited_) {
+        ma_context_uninit(&ctx_);
+        ctx_inited_ = false;
+    }
+}
+
+bool Engine::ensure_context_locked() {
+    if (ctx_inited_) return true;
+    const ma_result r = ma_context_init(nullptr, 0, nullptr, &ctx_);
+    if (r != MA_SUCCESS) {
+        XLOG("ma_context_init failed: %d", r);
+        return false;
+    }
+    ctx_inited_ = true;
+    return true;
 }
 
 int Engine::start() {
@@ -96,19 +190,25 @@ int Engine::start() {
 
 int Engine::start_locked() {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
-    // Test-only hook: unit tests set XCORE_TEST_NO_DEVICE so play() keeps commands on the control path and
-    // render() is driven deterministically by hand instead of racing a real output-device callback.
-    static const bool test_no_device = [] {
-        const char* v = std::getenv("XCORE_TEST_NO_DEVICE");
-        return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
-    }();
-    if (test_no_device) return XC_OK;
+    // Test-only hooks: unit tests set XCORE_TEST_NO_DEVICE so play() keeps commands on the control path and
+    // render() is driven deterministically by hand instead of racing a real output-device callback. The watchdog
+    // tests additionally install a fake running device that survives stop/start without touching miniaudio.
+    if (test_fake_device_) {
+        running_.store(true, std::memory_order_release);
+        dev_inited_ = true;
+        sh_->callback_idle.store(false);
+        idle_since_ms_ = 0;
+        ++test_start_calls_;
+        return XC_OK;
+    }
+    if (test_no_device_enabled()) return XC_OK;
 #endif
     // A stream the system took away (alarm, call) leaves running_ set while nothing renders: the command ring then
     // never drains and the app stays silent for good, so such a device has to be reopened.
     if (running_.load() && dev_inited_ && !ma_device_is_started(&dev_)) stop_locked();
     if (running_.load()) return XC_OK;
     if (!dev_inited_) {
+        if (!ensure_context_locked()) return XC_ERR_DEVICE;
         ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
         cfg.playback.format = ma_format_f32;
         cfg.playback.channels = 2;
@@ -120,7 +220,26 @@ int Engine::start_locked() {
         cfg.performanceProfile = ma_performance_profile_conservative;
         cfg.aaudio.usage = ma_aaudio_usage_media;
         cfg.aaudio.contentType = ma_aaudio_content_type_music;
-        ma_result r = ma_device_init(nullptr, &cfg, &dev_);
+        ma_device_id chosen_id{};
+        const ma_device_id* chosen = nullptr;
+        if (!selected_device_id_.empty()) {
+            ma_device_info* playback = nullptr;
+            ma_uint32 count = 0;
+            if (ma_context_get_devices(&ctx_, &playback, &count, nullptr, nullptr) == MA_SUCCESS) {
+                for (ma_uint32 i = 0; i < count; ++i) {
+                    if (device_id_for(playback[i].id, ctx_.backend) == selected_device_id_) {
+                        chosen_id = playback[i].id;
+                        chosen = &chosen_id;
+                        break;
+                    }
+                }
+            }
+            if (!chosen) {
+                XLOG("selected output device not found, falling back to the system default");
+            }
+        }
+        cfg.playback.pDeviceID = chosen;
+        ma_result r = ma_device_init(&ctx_, &cfg, &dev_);
         if (r != MA_SUCCESS) {
             XLOG("ma_device_init failed: %d", r);
             return XC_ERR_DEVICE;
@@ -156,6 +275,17 @@ void Engine::stop_locked() {
     // miniaudio may deliver the stopped notification during ma_device_uninit(); remember that this stop was
     // deliberate so on_notification does not report a hardware failure for a normal pause/idle shutdown.
     stopping_.store(true, std::memory_order_release);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (test_fake_device_) {
+        // Fake device (watchdog tests): toggle the flags without touching miniaudio and keep the published
+        // playing state intact so the watchdog can observe all reopen attempts.
+        running_.store(false, std::memory_order_release);
+        dev_inited_ = false;
+        stopping_.store(false, std::memory_order_release);
+        sh_->callback_idle.store(true);
+        return;
+    }
+#endif
     if (dev_inited_) {
         ma_device_uninit(&dev_);  // stops the device and waits for the callback to return
         dev_inited_ = false;
@@ -297,6 +427,7 @@ void Engine::apply(const Command& c) {
     };
     switch (c.kind) {
         case Command::SetTrack: {
+            eq_reset_req_.fetch_add(1, std::memory_order_release);
             tail_out(cb_.cur);
             if (cb_.cur && cb_.cur != c.track && cb_.cur != cb_.next) cb_.cur->role.store(kRoleNone);
             if (cb_.next == c.track) cb_.next = nullptr;
@@ -348,6 +479,7 @@ void Engine::apply(const Command& c) {
             break;
         case Command::Seek: {
             if (!cb_.cur) break;
+            eq_reset_req_.fetch_add(1, std::memory_order_release);
             const int64_t end = cb_.cur->end_samples.load(std::memory_order_acquire);
             int64_t target = std::max<int64_t>(0, c.value);
             if (end > 0 && target > end) target = end;
@@ -431,7 +563,192 @@ int64_t Engine::tap_read(float* dst, int64_t max_frames) {
     return m;
 }
 
+int32_t Engine::list_output_devices(xc_output_device* out, int32_t cap) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!ensure_context_locked()) return 0;
+    ma_device_info* playback = nullptr;
+    ma_uint32 count = 0;
+    if (ma_context_get_devices(&ctx_, &playback, &count, nullptr, nullptr) != MA_SUCCESS) return 0;
+    if (out != nullptr && cap > 0) {
+        const ma_uint32 n = std::min<ma_uint32>(count, static_cast<ma_uint32>(cap));
+        for (ma_uint32 i = 0; i < n; ++i) {
+            xc_output_device& d = out[i];
+            std::memset(&d, 0, sizeof(d));
+            const std::string id = encode_device_id(ctx_.backend, playback[i].id);
+            copy_cstr(d.id, sizeof(d.id), id.c_str());
+            copy_cstr(d.name, sizeof(d.name), playback[i].name);
+            d.is_default = playback[i].isDefault ? 1 : 0;
+        }
+    }
+    return static_cast<int32_t>(count);
+}
+
+int Engine::set_output_device(const char* device_id) {
+    const std::string wanted = device_id != nullptr ? std::string(device_id) : std::string();
+    std::lock_guard<std::mutex> lk(mu_);
+    if (wanted == selected_device_id_) return XC_OK;
+    selected_device_id_ = wanted;
+    if (running_.load()) {
+        // Reopen with the new selection; the playhead and playback state stay in cb_.
+        stop_locked();
+        const int r = start_locked();
+        if (r != XC_OK) {
+            XLOG("set_output_device: reopen failed: %d", r);
+            return r;
+        }
+    }
+    return XC_OK;
+}
+
+int Engine::set_eq_ir(const float* taps, int32_t count) {
+    if (count < 0) return XC_ERR_ARG;
+    if (count > 0 && !EqFir::valid_ir(taps, count)) return XC_ERR_ARG;
+    if (count == 0 && !eq_enabled_.load(std::memory_order_acquire) && eq_bypass_ready_.load(std::memory_order_acquire)) {
+        return XC_OK;
+    }
+    {
+        std::lock_guard<std::mutex> lk(eq_cfg_mu_);
+        eq_pending_taps_.clear();
+        if (count > 0) eq_pending_taps_.assign(taps, taps + count);
+        eq_pending_sr_ = sample_rate_;
+        eq_pending_dirty_ = true;
+    }
+    if (count > 0) {
+        // Make the audio callback route through the lock-free rings before the EQ thread starts working.
+        eq_bypass_ready_.store(false, std::memory_order_release);
+        eq_enabled_.store(true, std::memory_order_release);
+    } else {
+        // Keep routing until the EQ thread finishes the 50 ms fade to bypass (eq_bypass_ready_ stays false).
+        eq_enabled_.store(false, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lk(eq_wait_mu_);
+    }
+    eq_cv_.notify_all();
+    return XC_OK;
+}
+
+void Engine::eq_main() {
+#if defined(__ANDROID__) || defined(__linux__)
+    pthread_setname_np(pthread_self(), "xcore-eq");
+#endif
+    float in_block[kEqBlock * 2];
+    float out_block[kEqBlock * 2];
+    uint64_t reset_seen = eq_reset_req_.load(std::memory_order_acquire);
+    while (!quit_.load(std::memory_order_acquire)) {
+        // Fully bypassed: sleep until an IR is installed.
+        if (!eq_enabled_.load(std::memory_order_acquire) && eq_bypass_ready_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lk(eq_wait_mu_);
+            eq_cv_.wait_for(lk, std::chrono::milliseconds(5), [this] {
+                return quit_.load(std::memory_order_acquire) || eq_enabled_.load(std::memory_order_acquire) ||
+                       !eq_bypass_ready_.load(std::memory_order_acquire);
+            });
+            lk.unlock();
+            if (quit_.load(std::memory_order_acquire)) break;
+            if (!eq_enabled_.load(std::memory_order_acquire) && eq_bypass_ready_.load(std::memory_order_acquire)) {
+                continue;  // timeout / spurious wake: still bypassed
+            }
+            // Leaving bypass: drop any leftover input and never reuse stale pre-bypass history as FIR tail.
+            eq_in_ring_->discard();
+            eq_fir_.reset();
+        }
+        if (quit_.load(std::memory_order_acquire)) break;
+
+        // 1. Apply a pending impulse response (copied out under eq_cfg_mu_; never touched by the callback).
+        bool have_cfg = false;
+        std::vector<float> taps;
+        int32_t cfg_sr = sample_rate_;
+        {
+            std::lock_guard<std::mutex> lk(eq_cfg_mu_);
+            if (eq_pending_dirty_) {
+                have_cfg = true;
+                taps = eq_pending_taps_;
+                cfg_sr = eq_pending_sr_;
+                eq_pending_dirty_ = false;
+            }
+        }
+        if (have_cfg) {
+            if (taps.empty()) {
+                eq_fir_.set_ir(nullptr, 0, cfg_sr);
+            } else {
+                eq_fir_.set_ir(taps.data(), static_cast<int32_t>(taps.size()), cfg_sr);
+            }
+        }
+
+        // 2. Track switch / seek: drop stale buffered audio and reset the FIR tails.
+        const uint64_t req = eq_reset_req_.load(std::memory_order_acquire);
+        if (req != reset_seen) {
+            reset_seen = req;
+            eq_in_ring_->discard();
+            eq_fir_.reset();
+        }
+
+        // 3. Process every complete block currently available.
+        bool processed = false;
+        while (eq_in_ring_->readable() >= static_cast<size_t>(kEqBlock)) {
+            if (quit_.load(std::memory_order_acquire)) break;
+            eq_in_ring_->pop(in_block, static_cast<size_t>(kEqBlock));
+            eq_fir_.process_block(in_block, out_block);
+            eq_out_ring_->push(out_block, static_cast<size_t>(kEqBlock));
+            processed = true;
+            const int64_t avail = static_cast<int64_t>(eq_in_ring_->readable() + eq_out_ring_->readable());
+            const int64_t lat = (avail + eq_fir_.group_delay_frames()) * 1000 / sample_rate_;
+            eq_latency_ms_.store(static_cast<int32_t>(std::clamp<int64_t>(lat, 0, 2000)), std::memory_order_relaxed);
+            if (eq_reset_req_.load(std::memory_order_acquire) != reset_seen) break;
+            if (!eq_enabled_.load(std::memory_order_acquire) && !eq_fir_.active()) break;
+        }
+
+        // 4. Flat bypass after the crossfade finished: hand control back to the callback's direct path.
+        if (!eq_fir_.active()) {
+            eq_in_ring_->discard();
+            eq_latency_ms_.store(0, std::memory_order_relaxed);
+            eq_bypass_ready_.store(true, std::memory_order_release);
+            continue;
+        }
+        if (!processed) {
+            // No complete block yet (or waiting for the new IR to be applied): wait briefly for the callback.
+            std::unique_lock<std::mutex> lk(eq_wait_mu_);
+            eq_cv_.wait_for(lk, std::chrono::milliseconds(1));
+        }
+    }
+}
+
+// Audio callback entry point (P8): when the EQ is fully bypassed render_mixer writes straight to `out`
+// (zero extra latency); otherwise audio flows through the lock-free rings and the xcore-eq thread.
 void Engine::render(float* out, uint32_t frames) {
+    if (!eq_enabled_.load(std::memory_order_acquire) && eq_bypass_ready_.load(std::memory_order_acquire)) {
+        eq_routed_ = false;
+        render_mixer(out, frames);
+        return;
+    }
+    if (!eq_routed_) {
+        eq_routed_ = true;
+        // Do not replay frames left over from an earlier routed period.
+        eq_out_ring_->discard();
+    }
+    const uint64_t req = eq_reset_req_.load(std::memory_order_acquire);
+    if (req != eq_reset_seen_) {
+        eq_reset_seen_ = req;
+        eq_out_ring_->discard();
+    }
+    uint32_t pos = 0;
+    while (pos < frames) {
+        const uint32_t n = std::min<uint32_t>(kChunk, frames - pos);
+        render_mixer(render_tmp_, n);
+        eq_in_ring_->push(render_tmp_, n);
+        pos += n;
+    }
+    const size_t got = eq_out_ring_->pop(out, frames);
+    if (got < frames) {
+        std::memset(out + got * 2, 0, static_cast<size_t>(frames - got) * 2 * sizeof(float));
+        if (pub_state_.load(std::memory_order_relaxed) == XC_PLAYING &&
+            !pub_buffering_.load(std::memory_order_relaxed)) {
+            underruns_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void Engine::render_mixer(float* out, uint32_t frames) {
     Command c;
     uint64_t napplied = 0;
     while (cmds_.pop(&c)) {
@@ -756,6 +1073,34 @@ int32_t Engine::output_latency_ms() {
             if (lat >= 0) ms = static_cast<int32_t>(std::min<int64_t>(lat * 1000 / sr, 2000));
         }
     }
+    if (ms >= 0) {
+        const int64_t total = static_cast<int64_t>(ms) + eq_latency_ms_.load(std::memory_order_relaxed);
+        ms = static_cast<int32_t>(std::clamp<int64_t>(total, 0, 2000));
+    }
+    latency_ms_.store(ms, std::memory_order_relaxed);
+    return ms;
+#elif defined(_WIN32)
+    // WASAPI: GetStreamLatency plus one internal period, plus the current EQ pipeline + group delay.
+    std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return latency_ms_.load(std::memory_order_relaxed);
+    int32_t ms = -1;
+    if (dev_inited_ && running_.load() && dev_.pContext && dev_.pContext->backend == ma_backend_wasapi) {
+        int64_t base_ms = 0;
+        IAudioClient* client = reinterpret_cast<IAudioClient*>(dev_.wasapi.pAudioClientPlayback);
+        if (client != nullptr) {
+            REFERENCE_TIME hns = 0;
+            const HRESULT hr = client->GetStreamLatency(&hns);
+            if (SUCCEEDED(hr) && hns > 0) base_ms = static_cast<int64_t>(hns / 10000);
+        }
+        const int64_t sr = dev_.playback.internalSampleRate ? dev_.playback.internalSampleRate : sample_rate_;
+        const int64_t period_ms =
+            sr > 0 ? (static_cast<int64_t>(dev_.playback.internalPeriodSizeInFrames) * 1000LL) / sr : 0;
+        if (base_ms == 0) {
+            base_ms = period_ms * static_cast<int64_t>(std::max<uint32_t>(1u, dev_.playback.internalPeriods));
+        }
+        const int64_t total = base_ms + static_cast<int64_t>(eq_latency_ms_.load(std::memory_order_relaxed));
+        ms = static_cast<int32_t>(std::clamp<int64_t>(total, 0, 2000));
+    }
     latency_ms_.store(ms, std::memory_order_relaxed);
     return ms;
 #else
@@ -773,7 +1118,9 @@ bool Engine::poll_event(xc_event* out) {
     return true;
 }
 
-void Engine::housekeeping_locked() {
+void Engine::housekeeping_locked() { housekeeping_locked_at(now_ms()); }
+
+void Engine::housekeeping_locked_at(int64_t now) {
     uint64_t seq1 = pub_seq_.load(std::memory_order_acquire);
     if (seq1 & 1u) return;
     Track* c = pub_cur_.load(std::memory_order_acquire);
@@ -784,9 +1131,12 @@ void Engine::housekeeping_locked() {
     const uint64_t seq2 = pub_seq_.load(std::memory_order_acquire);
     if (seq1 != seq2) return;
     const bool settled = !running_.load() || applied == pushed;
+    bool fake_device = false;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    fake_device = test_fake_device_;
+#endif
     // Close the output stream after a while of silence (an open AAudio stream keeps the audio path awake).
     if (running_.load() && settled && pub_silent_.load()) {
-        int64_t now = now_ms();
         if (idle_since_ms_ == 0) idle_since_ms_ = now;
         else if (now - idle_since_ms_ > kIdleStopMs) {
             XLOG("idle: closing output stream");
@@ -796,7 +1146,7 @@ void Engine::housekeeping_locked() {
         idle_since_ms_ = 0;
     }
     // Restart a stream that died under us while playing.
-    if (running_.load() && dev_inited_ && !ma_device_is_started(&dev_) && !pub_silent_.load()) {
+    if (running_.load() && dev_inited_ && !fake_device && !ma_device_is_started(&dev_) && !pub_silent_.load()) {
         XLOG("output stream lost: reopening");
         stop_locked();
         const int r = start_locked();
@@ -806,6 +1156,52 @@ void Engine::housekeeping_locked() {
             publish();
             push_event(XC_EV_DEVICE_ERROR, r, pub_track_id_.load());
             return;
+        }
+        wd_last_gen_ = sh_->gen.load(std::memory_order_acquire);
+        wd_last_progress_ms_ = now;
+        wd_next_try_ms_ = 0;
+    }
+    // Silent-callback watchdog (R2): the device is running and playing, but render() stopped advancing sh_->gen
+    // for >= 3 s (frozen WASAPI callback after sleep / BT / USB glitch). Reopen with exponential backoff and
+    // give up with XC_EV_DEVICE_ERROR + XC_PAUSED after kMaxWatchdogReopens attempts.
+    {
+        const bool playing = pub_state_.load(std::memory_order_relaxed) == XC_PLAYING &&
+                             !pub_silent_.load(std::memory_order_relaxed);
+        const bool no_dev_env = test_no_device_enabled();
+        const bool watch = playing && (fake_device || (!no_dev_env && running_.load() && dev_inited_) ||
+                                       (!no_dev_env && wd_reopens_ > 0));
+        const uint64_t gen = sh_->gen.load(std::memory_order_acquire);
+        if (!watch) {
+            wd_last_gen_ = gen;
+            wd_last_progress_ms_ = 0;
+            wd_reopens_ = 0;
+            wd_next_try_ms_ = 0;
+        } else if (gen != wd_last_gen_ || wd_last_progress_ms_ == 0) {
+            // Progress: the callback is alive again.
+            wd_last_gen_ = gen;
+            wd_last_progress_ms_ = now;
+            wd_reopens_ = 0;
+            wd_next_try_ms_ = 0;
+        } else if (now - wd_last_progress_ms_ >= kSilentWatchdogMs && now >= wd_next_try_ms_) {
+            if (wd_reopens_ >= kMaxWatchdogReopens) {
+                XLOG("silent callback watchdog: giving up after %d reopens", wd_reopens_);
+                wd_reopens_ = 0;
+                wd_next_try_ms_ = 0;
+                wd_last_progress_ms_ = now;
+                cb_.state = XC_PAUSED;
+                cb_.fade = 0.f;
+                publish();
+                push_event(XC_EV_DEVICE_ERROR, XC_ERR_DEVICE, pub_track_id_.load());
+                return;
+            }
+            XLOG("silent callback watchdog: reopening output device (%d/%d)", wd_reopens_ + 1, kMaxWatchdogReopens);
+            stop_locked();
+            const int r = start_locked();
+            ++wd_reopens_;
+            wd_next_try_ms_ = now + (1000LL << (wd_reopens_ - 1));
+            if (r != XC_OK) {
+                XLOG("silent callback watchdog: reopen failed: %d", r);
+            }
         }
     }
     if (!settled) return;
@@ -866,5 +1262,30 @@ void Engine::decoder_main() {
         }
     }
 }
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void Engine::test_set_fake_device(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    test_fake_device_ = on;
+    test_start_calls_ = 0;
+    if (on) {
+        running_.store(true, std::memory_order_release);
+        dev_inited_ = true;
+    } else {
+        running_.store(false, std::memory_order_release);
+        dev_inited_ = false;
+    }
+}
+
+void Engine::test_set_pub_playing(bool silent) {
+    pub_state_.store(XC_PLAYING, std::memory_order_relaxed);
+    pub_silent_.store(silent, std::memory_order_relaxed);
+}
+
+void Engine::test_run_housekeeping_at(int64_t fake_now_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    housekeeping_locked_at(fake_now_ms);
+}
+#endif
 
 }  // namespace xc

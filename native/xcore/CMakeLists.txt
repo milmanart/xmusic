@@ -25,6 +25,7 @@ set(XCORE_SOURCES
     src/pcmstore.cpp
     src/mdx_stft.cpp
     src/track.cpp
+    src/eq_fir.cpp
     src/engine.cpp
     src/miniaudio_impl.c
 )

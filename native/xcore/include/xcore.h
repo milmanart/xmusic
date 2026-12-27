@@ -80,6 +80,16 @@ typedef struct xc_track_info {
     int64_t decoded_until;    /* first sample at/after the playhead that is not decoded yet */
 } xc_track_info;
 
+#define XC_DEVICE_ID_MAX 256
+#define XC_DEVICE_NAME_MAX 256
+
+/* A playback (output) device as enumerated by the platform backend. */
+typedef struct xc_output_device {
+    char id[XC_DEVICE_ID_MAX];     /* stable device id to pass to xc_engine_set_output_device */
+    char name[XC_DEVICE_NAME_MAX]; /* human-readable device name */
+    int32_t is_default;            /* 1 = system default device */
+} xc_output_device;
+
 /* ---- engine ---- */
 
 /* sample_rate: device rate (48000 recommended); period_ms: 0 = backend default. */
@@ -104,6 +114,17 @@ int64_t xc_engine_tap_read(xc_engine* e, float* dst, int64_t max_frames);
 int xc_engine_status_get(xc_engine* e, xc_engine_status* out);
 /* Returns 1 and fills `out` if an event was pending, 0 otherwise. */
 int xc_engine_poll_event(xc_engine* e, xc_event* out);
+
+/* Lists playback devices: fills up to `cap` entries (out may be NULL) and returns the total device count,
+ * or a negative XC_ERR_* code for a bad handle. */
+int32_t xc_engine_list_output_devices(xc_engine* e, xc_output_device* out, int32_t cap);
+/* Selects the playback device by its stable id (NULL or "" = system default). The running device is
+ * reopened with the new selection; a missing saved device falls back to the system default. */
+int xc_engine_set_output_device(xc_engine* e, const char* device_id);
+/* Installs the FIR equalizer impulse response (taps == NULL or count == 0 disables it). The curve change
+ * crossfades over 50 ms; invalid taps (not a power of two in [64, 4096], non-finite) return XC_ERR_ARG
+ * and keep the current filter. */
+int xc_engine_set_eq_ir(xc_engine* e, const float* taps, int32_t count);
 
 /* ---- tracks ---- */
 
