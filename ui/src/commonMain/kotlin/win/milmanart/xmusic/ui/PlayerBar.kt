@@ -281,7 +281,7 @@ private fun SharedTransitionScope.CompactPlayerBar(
             if (focusAvailable) VocalBtn(ui.vocalOff, size = 48.dp, iconSize = 26.dp) { player.toggleVocal() }
             PlayBtn(ui.wantPlay, size = 52.dp) { player.toggle() }
             IconBtn(XIcons.Next, tr("Дальше", "Next"), size = 52.dp, iconSize = 30.dp,
-                enabled = ui.index + 1 < ui.queue.size) { player.next() }
+                enabled = canGoNext(ui)) { player.next() }
         }
         // The played part of the track, along the card's bottom inside.
         Box(
@@ -571,7 +571,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
                             IconBtn(XIcons.Prev, tr("Предыдущий трек", "Previous track"), size = 48.dp, iconSize = 29.dp) { player.prev() }
                             PlayBtn(ui.wantPlay, size = 62.dp) { player.toggle() }
                             IconBtn(XIcons.Next, tr("Следующий трек", "Next track"), size = 48.dp, iconSize = 29.dp,
-                                enabled = ui.index + 1 < ui.queue.size) { player.next() }
+                                enabled = canGoNext(ui)) { player.next() }
                             if (focusAvailable) VocalBtn(ui.vocalOff, size = 44.dp, iconSize = 25.dp) { player.toggleVocal() }
                         }
                         if (showVolumeControl) {
@@ -964,6 +964,14 @@ internal fun AudioDeviceErrorLine(ui: PlayerUi, onRetry: () -> Unit, modifier: M
     }
 }
 
+/** Whether the Next button can move to another track: repeat-all/one and shuffle keep it alive on the last track. */
+internal fun canGoNext(ui: PlayerUi): Boolean {
+    if (ui.queue.isEmpty()) return false
+    if (ui.repeat == "all" || ui.repeat == "one") return true
+    if (ui.shuffle && ui.queue.size > 1) return true
+    return ui.index + 1 < ui.queue.size
+}
+
 internal fun statusLine(ui: PlayerUi, song: Song?): String {
     if (song == null) return ""
     return when (val l = ui.load) {
@@ -1327,7 +1335,7 @@ fun MiniPlayerBar(
                     IconBtn(XIcons.Prev, tr("Предыдущий трек", "Previous track"), size = 44.dp, iconSize = 26.dp) { player.prev() }
                     PlayBtn(ui.wantPlay, size = 48.dp) { player.toggle() }
                     IconBtn(XIcons.Next, tr("Следующий трек", "Next track"), size = 44.dp, iconSize = 26.dp,
-                        enabled = ui.index + 1 < ui.queue.size) { player.next() }
+                        enabled = canGoNext(ui)) { player.next() }
                     if (showVolumeControl) {
                         Box {
                             val muted = ui.volume <= 0.02f
