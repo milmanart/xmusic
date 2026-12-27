@@ -1,23 +1,40 @@
 package win.milmanart.xmusic.desktop
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import win.milmanart.xmusic.personalization.AudioRoute
 import win.milmanart.xmusic.personalization.ChargingState
+import win.milmanart.xmusic.personalization.DevicePreferenceBucket
 import win.milmanart.xmusic.personalization.DndState
 import win.milmanart.xmusic.personalization.HomeRecommendationUi
 import win.milmanart.xmusic.personalization.InMemoryPersonalizationStore
 import win.milmanart.xmusic.personalization.LightBucket
 import win.milmanart.xmusic.personalization.MoodPriorV2
 import win.milmanart.xmusic.personalization.MotionClass
+import win.milmanart.xmusic.personalization.PersonalizationStore
 import win.milmanart.xmusic.personalization.localCalendarOf
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class DesktopMoodScorerTest {
+    private class RecordingStore(
+        private val buckets: (String) -> Map<String, DevicePreferenceBucket>,
+        private val failure: Throwable? = null,
+    ) : PersonalizationStore by InMemoryPersonalizationStore() {
+        var lastOwnDeviceId: String? = null
+
+        override fun mergedPreferenceBuckets(nowUtcMs: Long, ownDeviceId: String): Map<String, DevicePreferenceBucket> {
+            lastOwnDeviceId = ownDeviceId
+            failure?.let { throw it }
+            return buckets(ownDeviceId)
+        }
+    }
+
     private fun localToUtcMs(year: Int, month: Int, day: Int, hour: Int, minute: Int, tzOffsetMin: Int): Long =
         LocalDateTime.of(year, month, day, hour, minute).toInstant(ZoneOffset.UTC).toEpochMilli() -
             tzOffsetMin.toLong() * 60_000L
@@ -74,6 +91,100 @@ class DesktopMoodScorerTest {
             "focusMode must raise the focus probability: normal=${normal["focus"]} focused=${focused["focus"]}",
         )
         assertTrue(abs(focused.values.sum() - 1.0) < 1e-9)
+    }
+
+    @Test
+    fun nullOwnDeviceIdFallsBackToLocalDesktopAndWeightsBucketAsOwn() {
+        val bucket = DevicePreferenceBucket(
+            refUtcMs = mondayMorningUtc,
+            hours = mapOf("wd:9" to mapOf("party" to 25.0, "focus" to 1.0)),
+        )
+        val store = RecordingStore({ mapOf("local-desktop" to bucket) })
+        val unbound = runBlocking {
+            DesktopMoodScorer.scoreMoodProbs(
+                store = store,
+                ownDeviceId = null,
+                focusMode = false,
+                nowUtcMs = mondayMorningUtc,
+                tzOffsetMin = 0,
+            )
+        }
+        assertEquals("local-desktop", store.lastOwnDeviceId, "null device id must use the desktop local bucket id")
+
+        val explicit = runBlocking {
+            DesktopMoodScorer.scoreMoodProbs(
+                store = store,
+                ownDeviceId = "local-desktop",
+                focusMode = false,
+                nowUtcMs = mondayMorningUtc,
+                tzOffsetMin = 0,
+            )
+        }
+        assertEquals(explicit, unbound, "null ownDeviceId must score identically to explicit local-desktop")
+
+        val crossDeviceDiscounted = MoodPriorV2.scoreBase(
+            localHour = 9,
+            dayOfWeek = 1,
+            isWeekend = false,
+            month = 12,
+            deviceKind = "desktop",
+            focusMode = false,
+            cHours = mapOf("wd:9" to mapOf("party" to 25.0 * 0.6, "focus" to 1.0 * 0.6)),
+        )
+        assertTrue(
+            unbound.getValue("party") > crossDeviceDiscounted.getValue("party") + 0.01,
+            "local-desktop bucket must not get the 0.6 cross-device hours discount: own=${unbound["party"]} remote=${crossDeviceDiscounted["party"]}",
+        )
+        assertTrue(abs(unbound.values.sum() - 1.0) < 1e-9)
+    }
+
+    @Test
+    fun cancellationFromStorePropagates() {
+        val store = RecordingStore(
+            buckets = { emptyMap() },
+            failure = CancellationException("cancelled"),
+        )
+        val error = assertFailsWith<CancellationException> {
+            runBlocking {
+                DesktopMoodScorer.scoreMoodProbs(
+                    store = store,
+                    ownDeviceId = "pc-1",
+                    focusMode = false,
+                    nowUtcMs = mondayMorningUtc,
+                    tzOffsetMin = 0,
+                )
+            }
+        }
+        assertEquals("cancelled", error.message)
+        assertEquals("pc-1", store.lastOwnDeviceId)
+    }
+
+    @Test
+    fun nonCancellationStoreFailureFallsBackToEmptyBuckets() {
+        val store = RecordingStore(
+            buckets = { emptyMap() },
+            failure = IllegalStateException("disk unavailable"),
+        )
+        val probs = runBlocking {
+            DesktopMoodScorer.scoreMoodProbs(
+                store = store,
+                ownDeviceId = "pc-1",
+                focusMode = false,
+                nowUtcMs = mondayMorningUtc,
+                tzOffsetMin = 0,
+            )
+        }
+        assertEquals(
+            MoodPriorV2.scoreBase(
+                localHour = 9,
+                dayOfWeek = 1,
+                isWeekend = false,
+                month = 12,
+                deviceKind = "desktop",
+                focusMode = false,
+            ),
+            probs,
+        )
     }
 
     @Test

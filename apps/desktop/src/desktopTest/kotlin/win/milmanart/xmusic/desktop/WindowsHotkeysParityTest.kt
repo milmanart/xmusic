@@ -198,6 +198,84 @@ class WindowsHotkeysParityTest {
     }
 
     @Test
+    fun hotkeyPolicyDeduplicatesByParsedSpecAcrossModifierOrderAliasesAndCase() {
+        val modifierOrders = mapOf(
+            DesktopHotkeyAction.PLAY_PAUSE to "Ctrl+Alt+V",
+            DesktopHotkeyAction.NEXT to "Alt+Ctrl+V",
+            DesktopHotkeyAction.PREV to "Control+Alt+V",
+        )
+        val lastWins = DesktopHotkeyPolicy.normalizeAndDedupe(modifierOrders)
+        assertEquals("", lastWins[DesktopHotkeyAction.PLAY_PAUSE])
+        assertEquals("", lastWins[DesktopHotkeyAction.NEXT])
+        assertEquals("Control+Alt+V", lastWins[DesktopHotkeyAction.PREV])
+
+        val preferred = DesktopHotkeyPolicy.normalizeAndDedupe(modifierOrders, DesktopHotkeyAction.PLAY_PAUSE)
+        assertEquals("Ctrl+Alt+V", preferred[DesktopHotkeyAction.PLAY_PAUSE])
+        assertEquals("", preferred[DesktopHotkeyAction.NEXT])
+        assertEquals("", preferred[DesktopHotkeyAction.PREV])
+
+        val escAliases = DesktopHotkeyPolicy.normalizeAndDedupe(
+            mapOf(
+                DesktopHotkeyAction.PLAY_PAUSE to "Ctrl+Esc",
+                DesktopHotkeyAction.NEXT to "ctrl+escape",
+            ),
+            DesktopHotkeyAction.PLAY_PAUSE,
+        )
+        assertEquals("Ctrl+Esc", escAliases[DesktopHotkeyAction.PLAY_PAUSE])
+        assertEquals("", escAliases[DesktopHotkeyAction.NEXT])
+
+        val bareMediaSpellings = DesktopHotkeyPolicy.normalizeAndDedupe(
+            mapOf(
+                DesktopHotkeyAction.PLAY_PAUSE to "MediaPlayPause",
+                DesktopHotkeyAction.NEXT to "mediaplaypause",
+            ),
+        )
+        assertEquals("", bareMediaSpellings[DesktopHotkeyAction.PLAY_PAUSE])
+        assertEquals("mediaplaypause", bareMediaSpellings[DesktopHotkeyAction.NEXT])
+
+        val modifiedMediaSpellings = DesktopHotkeyPolicy.normalizeAndDedupe(
+            mapOf(
+                DesktopHotkeyAction.INSTRUMENTAL to "Ctrl+Alt+MediaPlayPause",
+                DesktopHotkeyAction.VOLUME_UP to "alt+ctrl+mediaplaypause",
+            ),
+        )
+        assertEquals("", modifiedMediaSpellings[DesktopHotkeyAction.INSTRUMENTAL])
+        assertEquals("alt+ctrl+mediaplaypause", modifiedMediaSpellings[DesktopHotkeyAction.VOLUME_UP])
+
+        var nextCount = 0
+        var volumeDownCount = 0
+        val registration = DesktopHotkeyPolicy.buildRegistrationMap(
+            DesktopHotkeyConfig(
+                enabled = true,
+                mediaKeys = true,
+                bindings = mapOf(
+                    DesktopHotkeyAction.PLAY_PAUSE to "Ctrl+Alt+V",
+                    DesktopHotkeyAction.NEXT to "Alt+Ctrl+V",
+                    DesktopHotkeyAction.INSTRUMENTAL to "Ctrl+Esc",
+                    DesktopHotkeyAction.VOLUME_UP to "Ctrl+Escape",
+                    DesktopHotkeyAction.VOLUME_DOWN to "mediaplaypause",
+                ),
+            ),
+            onToggle = {},
+            onNext = { nextCount++ },
+            onPrev = {},
+            onInstrumental = {},
+            onVolumeUp = {},
+            onVolumeDown = { volumeDownCount++ },
+        )
+        assertEquals(
+            setOf("Alt+Ctrl+V", "Ctrl+Escape", "mediaplaypause", "MediaNext", "MediaPrev"),
+            registration.keys,
+            "modifier order, aliases and media-key casing must not produce duplicate registrations",
+        )
+        assertFalse("MediaPlayPause" in registration, "explicit bare media binding already occupies the auto media key")
+        registration.getValue("Alt+Ctrl+V").invoke()
+        registration.getValue("mediaplaypause").invoke()
+        assertEquals(1, nextCount)
+        assertEquals(1, volumeDownCount)
+    }
+
+    @Test
     fun mediaActionDeduplicatorDropsDuplicateWithin150MsAndAllowsDifferentActions() {
         var now = 1_000L
         val dedup = MediaActionDeduplicator(150L) { now }
