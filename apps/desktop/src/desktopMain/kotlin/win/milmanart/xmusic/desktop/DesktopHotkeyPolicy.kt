@@ -40,34 +40,40 @@ object DesktopHotkeyPolicy {
     }
 
     /**
-     * Drops unparseable combos (stored as empty), then removes case-insensitive duplicates: [preferredAction]
-     * wins over any other action; without a preference the last edited action in iteration order wins. Losing
-     * or invalid actions are cleared to `""`.
+     * Drops unparseable combos (stored as empty), then removes duplicates by parsed [HotkeySpec] (modifiers/vk
+     * pair), so modifier order, aliases (`Ctrl`/`Control`, `Esc`/`Escape`) and case variants are treated as the
+     * same shortcut: [preferredAction] wins over any other action; without a preference the last edited action in
+     * iteration order wins. Losing or invalid actions are cleared to `""`.
      */
     fun normalizeAndDedupe(
         bindings: Map<DesktopHotkeyAction, String>,
         preferredAction: DesktopHotkeyAction? = null,
     ): Map<DesktopHotkeyAction, String> {
         val valid = LinkedHashMap<DesktopHotkeyAction, String>()
+        val specs = HashMap<DesktopHotkeyAction, HotkeySpec>()
         val result = LinkedHashMap<DesktopHotkeyAction, String>()
         for ((action, raw) in bindings) {
             result[action] = ""
             val combo = raw.trim()
-            if (combo.isNotEmpty() && parseHotkey(combo) != null) valid[action] = combo
+            val spec = if (combo.isNotEmpty()) parseHotkey(combo) else null
+            if (spec != null) {
+                valid[action] = combo
+                specs[action] = spec
+            }
         }
-        val winners = HashMap<String, DesktopHotkeyAction>()
-        for ((action, combo) in valid) {
-            val key = combo.lowercase()
-            val previous = winners[key]
+        val winners = HashMap<HotkeySpec, DesktopHotkeyAction>()
+        for ((action, _) in valid) {
+            val spec = specs.getValue(action)
+            val previous = winners[spec]
             when {
-                previous == null -> winners[key] = action
-                preferredAction == action -> winners[key] = action
+                previous == null -> winners[spec] = action
+                preferredAction == action -> winners[spec] = action
                 preferredAction == previous -> Unit // the preferred action keeps the combo
-                else -> winners[key] = action // last edited action wins
+                else -> winners[spec] = action // last edited action wins
             }
         }
         for ((action, combo) in valid) {
-            if (winners[combo.lowercase()] == action) result[action] = combo
+            if (winners[specs.getValue(action)] == action) result[action] = combo
         }
         return result
     }
@@ -88,12 +94,12 @@ object DesktopHotkeyPolicy {
     ): Map<String, () -> Unit> {
         val bindings = normalizeAndDedupe(config.bindings)
         val out = LinkedHashMap<String, () -> Unit>()
-        val occupied = HashSet<String>()
+        val occupied = HashSet<HotkeySpec>()
         for (action in DesktopHotkeyAction.entries) {
             val combo = bindings[action].orEmpty().trim()
             if (combo.isEmpty()) continue
-            val key = combo.lowercase()
-            if (!occupied.add(key)) continue
+            val spec = parseHotkey(combo) ?: continue
+            if (!occupied.add(spec)) continue
             val callback = when (action) {
                 DesktopHotkeyAction.PLAY_PAUSE -> onToggle
                 DesktopHotkeyAction.NEXT -> onNext
@@ -105,9 +111,14 @@ object DesktopHotkeyPolicy {
             out[combo] = callback
         }
         if (config.mediaKeys) {
-            if ("mediaplaypause" !in occupied) out["MediaPlayPause"] = onToggle
-            if ("medianext" !in occupied) out["MediaNext"] = onNext
-            if ("mediaprev" !in occupied) out["MediaPrev"] = onPrev
+            for ((combo, callback) in listOf(
+                "MediaPlayPause" to onToggle,
+                "MediaNext" to onNext,
+                "MediaPrev" to onPrev,
+            )) {
+                val spec = parseHotkey(combo) ?: continue
+                if (spec !in occupied) out[combo] = callback
+            }
         }
         return out
     }

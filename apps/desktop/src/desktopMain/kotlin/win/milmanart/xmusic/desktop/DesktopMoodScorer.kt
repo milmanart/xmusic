@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.desktop
 
+import kotlinx.coroutines.CancellationException
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.personalization.HomeRecommendationUi
 import win.milmanart.xmusic.personalization.MoodPriorV2
@@ -25,8 +26,14 @@ object DesktopMoodScorer {
         nowUtcMs: Long = Platform.nowMs(),
         tzOffsetMin: Int = Platform.tzOffsetMinutes(),
     ): Map<String, Double> {
-        val ownId = ownDeviceId?.takeIf { it.isNotBlank() } ?: "local-mobile"
-        val buckets = runCatching { store.mergedPreferenceBuckets(nowUtcMs, ownId) }.getOrDefault(emptyMap())
+        val ownId = ownDeviceId?.takeIf { it.isNotBlank() } ?: "local-desktop"
+        val buckets = try {
+            store.mergedPreferenceBuckets(nowUtcMs, ownId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyMap()
+        }
         val merged = MoodPriorV2.mergeAccountBuckets(buckets, ownId, nowUtcMs)
         val cal = localCalendarOf(nowUtcMs, tzOffsetMin)
         return MoodPriorV2.scoreBase(
