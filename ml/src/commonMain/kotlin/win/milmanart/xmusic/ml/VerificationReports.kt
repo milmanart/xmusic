@@ -63,6 +63,23 @@ data class ProviderAssignment(
             "nodeFraction must be a finite value in 0..1, got $nodeFraction"
         }
     }
+
+    /** Both fields were reported but disagree about whether this provider executed any nodes. */
+    val isContradictory: Boolean
+        get() = nodeCount != null && nodeFraction != null &&
+            ((nodeCount > 0) != (nodeFraction > 0.0))
+
+    /**
+     * True when the assignment says nodes actually ran. An explicitly zero count or fraction means
+     * no nodes; a contradictory report is treated as active (never silently ignored).
+     */
+    val isActive: Boolean
+        get() = when {
+            isContradictory -> true
+            nodeCount == 0 && (nodeFraction == null || nodeFraction <= 0.0) -> false
+            nodeFraction == 0.0 && (nodeCount == null || nodeCount <= 0) -> false
+            else -> true
+        }
 }
 
 /** What the caller asked for. Kept strictly separate from [ActualPlacement]. */
@@ -80,15 +97,14 @@ data class ActualPlacement(
     val assignments: List<ProviderAssignment> = emptyList(),
 ) {
     /**
-     * Assignments that actually executed nodes. Zero-node assignments and assignments reporting a zero
-     * node fraction are ignored even when the node count is omitted by the profiler.
+     * Assignments that actually executed nodes. Explicitly zero counts/fractions are ignored; a report
+     * whose count and fraction contradict each other stays active and flags [contradictory].
      */
     val activeAssignments: List<ProviderAssignment>
-        get() = assignments.filter { a ->
-            val countActive = a.nodeCount == null || a.nodeCount > 0
-            val fractionActive = a.nodeFraction == null || a.nodeFraction > 0.0
-            countActive && fractionActive
-        }
+        get() = assignments.filter { it.isActive }
+
+    /** True when any assignment reports contradictory node count/fraction evidence. */
+    val contradictory: Boolean get() = assignments.any { it.isContradictory }
 
     val reported: Boolean get() = activeAssignments.isNotEmpty()
     val accelerators: Set<Accelerator> get() = activeAssignments.map { it.accelerator }.toSet()
@@ -119,15 +135,19 @@ object PlacementReasons {
  * with no contradicting CPU assignment. Anything weaker is [PlacementStatus.Unknown], or [Mixed]/
  * [Failed] when assignments show fallback.
  */
-@ConsistentCopyVisibility
-data class PlacementReport private constructor(
-    val requested: RequestedPlacement,
-    val actual: ActualPlacement = ActualPlacement(),
+class PlacementReport private constructor(
+    requested: RequestedPlacement,
+    actual: ActualPlacement = ActualPlacement(),
     val status: PlacementStatus,
-    val evidence: List<PlacementEvidence> = emptyList(),
+    evidence: List<PlacementEvidence> = emptyList(),
     val reasonCode: String = "",
     val message: String = "",
 ) {
+    /** Defensive snapshots: mutating a caller-owned list after assess() cannot change this report. */
+    val requested: RequestedPlacement = requested
+    val actual: ActualPlacement = ActualPlacement(actual.assignments.toList())
+    val evidence: List<PlacementEvidence> = evidence.toList()
+
     init {
         // The invariant is enforced at construction, not just by convention: a report cannot claim
         // Verified without valid strong evidence and matching active assignments.
@@ -137,6 +157,7 @@ data class PlacementReport private constructor(
     }
 
     private fun verifiedEvidenceValid(): Boolean {
+        if (actual.contradictory) return false
         val active = actual.activeAssignments
         val profiler = evidence.any { it.kind == PlacementEvidenceKind.PROFILER_NODE_ASSIGNMENT }
         val strictEvidence = requested.strict &&
@@ -161,6 +182,27 @@ data class PlacementReport private constructor(
         return hasRequested && !hasCpu && !hasOther
     }
 
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PlacementReport) return false
+        return requested == other.requested && actual == other.actual && status == other.status &&
+            evidence == other.evidence && reasonCode == other.reasonCode && message == other.message
+    }
+
+    override fun hashCode(): Int {
+        var result = requested.hashCode()
+        result = 31 * result + actual.hashCode()
+        result = 31 * result + status.hashCode()
+        result = 31 * result + evidence.hashCode()
+        result = 31 * result + reasonCode.hashCode()
+        result = 31 * result + message.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "PlacementReport(requested=$requested, actual=$actual, status=$status, evidence=$evidence, " +
+            "reasonCode=$reasonCode, message=$message)"
+
     val isVerified: Boolean get() = status == PlacementStatus.Verified
     val hasStrongEvidence: Boolean
         get() = evidence.any { it.kind == PlacementEvidenceKind.PROFILER_NODE_ASSIGNMENT } ||
@@ -180,6 +222,7 @@ data class PlacementReport private constructor(
             evidence: List<PlacementEvidence> = emptyList(),
         ): PlacementReport {
             val active = actual.activeAssignments
+            val contradictory = actual.contradictory
             val profiler = evidence.any { it.kind == PlacementEvidenceKind.PROFILER_NODE_ASSIGNMENT }
             val strictEvidence = requested.strict &&
                 evidence.any { it.kind == PlacementEvidenceKind.STRICT_NO_CPU_FALLBACK }
@@ -196,6 +239,11 @@ data class PlacementReport private constructor(
                         it.kind == PlacementEvidenceKind.STRICT_NO_CPU_FALLBACK
                 }
                 return when {
+                    contradictory -> PlacementReport(
+                        requested, actual, PlacementStatus.Unknown, evidence,
+                        PlacementReasons.UNKNOWN_NOT_PROVEN,
+                        "placement assignments contain contradictory node count/fraction evidence",
+                    )
                     nonCpu || !cpuAssignmentOk -> PlacementReport(
                         requested, actual, PlacementStatus.Mixed, evidence,
                         PlacementReasons.MIXED_PARTIAL_FALLBACK,
@@ -222,6 +270,15 @@ data class PlacementReport private constructor(
                     requested, actual, PlacementStatus.Failed, evidence,
                     PlacementReasons.FAILED_STRICT_VIOLATION,
                     "strict $accelLabel requested but CPU assignment was reported",
+                )
+            }
+
+            // Contradictory node count/fraction evidence is never trusted as verified or mixed.
+            if (contradictory) {
+                return PlacementReport(
+                    requested, actual, PlacementStatus.Unknown, evidence,
+                    PlacementReasons.UNKNOWN_NOT_PROVEN,
+                    "placement assignments contain contradictory node count/fraction evidence",
                 )
             }
 
@@ -298,6 +355,13 @@ data class PlacementReport private constructor(
                     requested, actual, PlacementStatus.Unknown, evidence,
                     PlacementReasons.UNKNOWN_NOT_PROVEN,
                     "no assignment for requested $accelLabel in profiler report",
+                )
+            }
+            if (contradictory) {
+                return PlacementReport(
+                    requested, actual, PlacementStatus.Unknown, evidence,
+                    PlacementReasons.UNKNOWN_NOT_PROVEN,
+                    "placement assignments contain contradictory node count/fraction evidence",
                 )
             }
             return PlacementReport(

@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.connect
 
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.websocket.WebSockets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -10,6 +11,7 @@ import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.innertube.Prefs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ConnectLifecycleTest {
@@ -29,11 +31,12 @@ class ConnectLifecycleTest {
     }
 
     private fun client(): ConnectClient = ConnectClient(
-        http = HttpClient(),
+        http = HttpClient { install(WebSockets) },
         secrets = MemorySecrets(),
         prefs = MemoryPrefs(),
         device = { DeviceInfo(name = "test", platform = "desktop", model = "test", appVersion = "test") },
-        urlProvider = { "ws://127.0.0.1:9/" },
+        // TEST-NET-1 blackhole: the TCP/WebSocket handshake does not complete, so pair() really waits on auth.
+        urlProvider = { "ws://192.0.2.1:81/" },
         userAgent = "xMusic/test",
     )
 
@@ -55,7 +58,8 @@ class ConnectLifecycleTest {
         val c = client()
         // A broker URL that is syntactically valid but unreachable keeps pair() waiting on auth.
         val auth = async(Dispatchers.Default) { c.pair("123456") }
-        delay(80)
+        delay(150)
+        assertFalse(auth.isCompleted, "pair() should still be waiting on the broker before close")
         val started = Platform.monoMs()
         c.close()
         val res = withTimeout(2_000) { auth.await() }

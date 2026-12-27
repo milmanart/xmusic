@@ -569,6 +569,19 @@ class FallbackPolicyTest {
     }
 
     @Test
+    fun inconsistentDeviceBackendAcceleratorIsRejected() {
+        val mismatch = testDevice(id = "bad-device", accelerator = Accelerator.NPU, backend = Backend.ORT_DML)
+        val compat = MlCompatibility.check(testDescriptor(), mismatch)
+        assertFalse(compat.compatible)
+        assertTrue(compat.issues.any { it.failure == ArtifactFailure.INVALID_DEVICE }, compat.summary())
+        val decision = FallbackPolicy(FallbackPolicyConfig(allowUnbenchmarkedCandidates = true)).select(
+            listOf(candidate(mismatch, rtf = 0.5)),
+        )
+        val unavailable = assertIs<FallbackDecision.Unavailable>(decision)
+        assertEquals(RejectionReasons.INCOMPATIBLE, unavailable.reasonCode)
+    }
+
+    @Test
     fun zeroFractionNpuAssignmentIsNeverVerifiedAndMismatchedPlacementIsRejected() {
         val npu = npuDevice()
         val hybrid = RequestedPlacement(npu.id, Accelerator.NPU, Backend.ORT_QNN_HTP, Backend.ORT_QNN_HTP.provider, strict = false)

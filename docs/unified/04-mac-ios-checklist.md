@@ -20,7 +20,7 @@
 
 - [ ] `chmod +x gradlew` (из корня репозитория) (если нужно), проверить `./gradlew --version` и `./gradlew projects` (11 проектов).
 - [ ] Сборка компиляцией: `JAVA_HOME=$(/usr/libexec/java_home -v 21) ./gradlew compileKotlinDesktop :apps:desktop:classes --stacktrace` (имена задач сверить с `./gradlew :apps:desktop:tasks --all`).
-- [ ] Запуск окна: `JAVA_HOME=$(/usr/libexec/java_home -v 21) ./gradlew :apps:desktop:run -PxcoreDir=build/xcore-macos` после сборки dylib (п. 1.2); при отсутствии/ошибке dylib — проверить экран диагностики/`UnavailableAudioEngine`, а не падение.
+- [ ] Запуск окна: `JAVA_HOME=$(/usr/libexec/java_home -v 21) ./gradlew :apps:desktop:run -PxcoreDir=native/xcore/build/xcore-macos` после сборки dylib (п. 1.2); при отсутствии/ошибке dylib — проверить экран диагностики/`UnavailableAudioEngine`, а не падение.
 - [ ] Проверить, что приложение не открывает профиль Python (`~/Library/Application Support/xMusic`) и не пишет в него; `FilePrefs` создаёт только `~/Library/Application Support/xMusic-Unified/prefs.json` (атомарная запись, битый JSON восстанавливается).
 - [ ] Проверить runtime-ветку `DesktopOs.MACOS` (пути, `⌘`-шорткаты); `DesktopOs.WINDOWS` не активна.
 - [ ] Чистый выход: закрыть окно → процесс `java` завершается (нет висящих потоков OkHttp/корутин); повторить с `--smoke-exit-ms=<N>`; проверить `pgrep -fl java` через 2 с.
@@ -30,17 +30,16 @@
 
 - [ ] Собрать CMake с desktop JNI (CMake уже выбирает `include/darwin` JNI-заголовки):
   ```bash
-  cd native/xcore
-  cmake -S . -B build/xcore-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DXCORE_DESKTOP_JNI=ON -DXCORE_ANDROID_JNI=OFF -DXCORE_BUILD_TESTS=ON \
-    -DJAVA_HOME="$(/usr/libexec/java_home -v 21)"
-  cmake --build build/xcore-macos --target xcore xcore_tests --parallel
+  cmake -S native/xcore -B native/xcore/build/xcore-macos -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DXCORE_DESKTOP_JNI=ON -DXCORE_ANDROID_JNI=OFF \
+    -DXCORE_BUILD_TESTS=ON -DJAVA_HOME="$(/usr/libexec/java_home -v 21)"
+  cmake --build native/xcore/build/xcore-macos --target xcore xcore_tests --parallel
   ```
 - [ ] **Проверить линковку Apple-framework'ов:** в текущем `CMakeLists.txt` нет явной линковки CoreAudio/AudioToolbox/CoreFoundation (для Windows `miniaudio_impl.c` включает WASAPI/DSound/WinMM; для Apple путь CoreAudio в `miniaudio_impl.c` уже есть, но miniaudio на Apple обычно требует `-framework CoreAudio -framework AudioToolbox -framework CoreFoundation`, если не dlopen). Если линковка падает — добавить Apple-фреймворки в CMake-ветку (`if(APPLE)`) и повторить; зафиксировать правку.
-- [ ] Проверить символы: `nm -gU build/xcore-macos/libxcore.dylib | grep XCoreNative | wc -l` → ожидается **36** имён `Java_win_milmanart_xmusic_audio_XCoreNative_*`; `otool -L build/xcore-macos/libxcore.dylib` — системные фреймворки и libc++/libSystem, без неожиданных зависимостей.
-- [ ] Запустить `./build/xcore-macos/xcore_tests` — ожидается та же картина, что на Windows: 11/12 групп; `test_host_handoff` — 4 наследуемых падения (1.0-с рампа, ADR-008); `test_xf_track_lifetime` — проверить флак на CoreAudio-устройстве Mac (несколько прогонов).
+- [ ] Проверить символы: `nm -gU native/xcore/build/xcore-macos/libxcore.dylib | grep XCoreNative | wc -l` → ожидается **36** имён `Java_win_milmanart_xmusic_audio_XCoreNative_*`; `otool -L native/xcore/build/xcore-macos/libxcore.dylib` — системные фреймворки и libc++/libSystem, без неожиданных зависимостей.
+- [ ] Запустить `./native/xcore/build/xcore-macos/xcore_tests` — ожидается `OK (0 failures)`: тестовое ядро собирается с `XCORE_ENABLE_TEST_NO_DEVICE`, `test_host_handoff` уже учитывает 1.0-с ramp, `test_tap_capture` и остальные группы должны пройти; дополнительно прогнать 3 раза на CoreAudio-устройстве Mac (флак `test_xf_track_lifetime`).
 - [ ] `XCoreLoader` на macOS: проверить приоритеты загрузки — `-Dxmusic.xcore.path=<...>/libxcore.dylib`, `-Dxmusic.xcore.dir=<dir>`, env `XMUSIC_XCORE_DIR`, каталог приложения, fallback `System.loadLibrary("xcore")`; убедиться, что ищется именно `libxcore.dylib` и что ошибка без dylib контролируемая (не `UnsatisfiedLinkError` в UI-потоке).
-- [ ] `./gradlew :audio:jniSmoke -PxcoreDir=build/xcore-macos` с `-Xcheck:jni` (если задача перенесена в основной проект): загрузка, `version()`, lifecycle, стресс `status()`/`close()`, `mdxForward`/`mdxInverse`.
+- [ ] `./gradlew :audio:jniSmoke -PxcoreDir=native/xcore/build/xcore-macos` (из корня репозитория) с `-Xcheck:jni`: загрузка `libxcore.dylib`, `version()`, lifecycle, стресс `status()`/`close()`, `mdxForward`/`mdxInverse`; сейчас `XCoreJniSmokeTest` жёстко ищет `xcore.dll` — на macOS поправить выбор имени библиотеки на `libxcore.dylib`/`libxcore.jnilib`.
 - [ ] Живой звук: CoreAudio-вывод (miniaudio), 48 кГц Opus/WebM; проверить паузу/seek/gapless/переключение устройства вывода (наушники ↔ динамики), поведение при отсутствии устройства (не падать).
 
 ### 1.3. Skiko Metal и рендеринг

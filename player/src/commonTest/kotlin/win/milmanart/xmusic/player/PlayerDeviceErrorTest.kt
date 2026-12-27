@@ -4,6 +4,7 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.platformLocked
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.EngineEvent
@@ -57,7 +58,7 @@ class PlayerDeviceErrorTest {
         val player = Player(InnerTube(HttpClient()), HttpClient(), engine)
         val seen = mutableListOf<Int?>()
         val lock = Any()
-        player.onAudioDeviceError = { code -> synchronized(lock) { seen.add(code) } }
+        player.onAudioDeviceError = { code -> platformLocked(lock) { seen.add(code) } }
         try {
             engine.pendingErrors = 1
             val deadline = Platform.monoMs() + 3_000
@@ -68,7 +69,7 @@ class PlayerDeviceErrorTest {
             val deadline2 = Platform.monoMs() + 3_000
             while (player.ui.value.audioDeviceError != null && Platform.monoMs() < deadline2) delay(25)
             assertEquals(null, player.ui.value.audioDeviceError)
-            val snapshot = synchronized(lock) { seen.toList() }
+            val snapshot = platformLocked(lock) { seen.toList() }
             assertTrue(snapshot.contains(-3), "callback must receive the error code: $snapshot")
             assertEquals(null, snapshot.last(), "callback must report recovery: $snapshot")
         } finally {

@@ -262,15 +262,18 @@ class FallbackPolicy(val config: FallbackPolicyConfig = FallbackPolicyConfig()) 
         }
 
         val placement = effectivePlacement(candidate)
-        val expectedRequested = LoadOptions(
-            backend = candidate.device.backend,
-            executionMode = candidate.mode,
-        ).requestedPlacement(candidate.device)
+        val expectedRequested = expectedRequestedPlacement(candidate)
         if (placement.requested != expectedRequested) {
             return CandidateEvaluation.Rejected(
                 RejectionReasons.PLACEMENT_FAILED,
                 "placement report does not match candidate device/backend/mode " +
                     "(report=${placement.requested.deviceId}/${placement.requested.accelerator}/${placement.requested.backend} strict=${placement.requested.strict})",
+            )
+        }
+        if (placement.actual.contradictory) {
+            return CandidateEvaluation.Rejected(
+                RejectionReasons.PLACEMENT_NOT_VERIFIED,
+                "placement report contains contradictory node count/fraction evidence",
             )
         }
         val strict = candidate.mode == ExecutionMode.STRICT_ACCELERATOR
@@ -358,10 +361,24 @@ class FallbackPolicy(val config: FallbackPolicyConfig = FallbackPolicyConfig()) 
         )
     }
 
+    /** Requested placement derived explicitly from the candidate device/accelerator and its execution mode. */
+    private fun expectedRequestedPlacement(candidate: ModelCandidate): RequestedPlacement {
+        val accelerator = if (candidate.mode == ExecutionMode.CPU_ONLY) {
+            Accelerator.CPU
+        } else {
+            candidate.device.accelerator
+        }
+        val strict = candidate.mode == ExecutionMode.STRICT_ACCELERATOR && accelerator != Accelerator.CPU
+        return candidate.device.requestedPlacement(
+            backend = candidate.device.backend,
+            strict = strict,
+            acceleratorOverride = accelerator,
+        )
+    }
+
     private fun effectivePlacement(candidate: ModelCandidate): PlacementReport {
         candidate.placement?.let { return it }
-        val requested = LoadOptions(backend = candidate.device.backend, executionMode = candidate.mode)
-            .requestedPlacement(candidate.device)
+        val requested = expectedRequestedPlacement(candidate)
         val evidence = if (candidate.benchmark != null) {
             listOf(PlacementEvidence(PlacementEvidenceKind.LOAD_SUCCEEDED, "candidate was benchmarked"))
         } else {

@@ -79,6 +79,11 @@ public:
     void tap_start(int64_t frames);
     int64_t tap_read(float* dst, int64_t max_frames);
     void on_notification(const ma_device_notification* n);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    // Test-only hooks for exercising notification suppression without opening a physical device.
+    void test_set_running(bool v) { running_.store(v, std::memory_order_release); }
+    void test_set_stopping(bool v) { stopping_.store(v, std::memory_order_release); }
+#endif
 
 private:
     struct CbState {
@@ -123,6 +128,7 @@ private:
     ma_device dev_{};
     bool dev_inited_ = false;
     std::atomic<bool> running_{false};
+    std::atomic<bool> stopping_{false};  // deliberate stop_locked: suppress "stopped" device notifications
     bool user_stopped_ = false;
     std::vector<std::shared_ptr<Track>> held_;
     int64_t idle_since_ms_ = 0;
@@ -131,10 +137,19 @@ private:
     std::atomic<uint64_t> cmd_pushed_{0};
     std::atomic<uint64_t> cmd_applied_{0};
     CbState cb_;
-    std::mutex tap_mu_;                // control-side capture API; never taken by the audio callback
-    std::vector<float> tap_;           // owned by control; replaced only after two callback generations with cap=0
-    std::atomic<int64_t> tap_cap_{0};
-    std::atomic<int64_t> tap_len_{0};
+    // Debug capture: immutable captures published by tap_start on the control side and read lock-free by the
+    // audio callback through tap_active_. Captures are retained until Engine destruction, so the callback
+    // never dereferences a freed/reallocated buffer and never takes a lock.
+    struct TapCapture {
+        const int64_t cap;
+        std::atomic<int64_t> len{0};
+        std::vector<float> samples;
+        explicit TapCapture(int64_t frames)
+            : cap(frames), samples(static_cast<size_t>(frames) * 6, 0.f) {}
+    };
+    std::mutex tap_mu_;                // control-side capture API only; never taken by the audio callback
+    std::atomic<TapCapture*> tap_active_{nullptr};
+    std::vector<std::unique_ptr<TapCapture>> tap_captures_;
     std::atomic<float> volume_{1.f};
 
     SpscRing<xc_event, 128> cb_events_;

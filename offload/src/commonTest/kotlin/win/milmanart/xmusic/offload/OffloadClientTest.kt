@@ -8,7 +8,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.Device
+import win.milmanart.xmusic.platformLocked
 import win.milmanart.xmusic.connect.HostInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -211,10 +213,11 @@ class OffloadClientTest {
     fun closeSerializesCleanupAndDeactivatesLocalFocus() = runBlocking {
         val states = mutableListOf<Boolean>()
         val stateLock = Any()
+        fun lastState(): Boolean? = platformLocked(stateLock) { states.lastOrNull() }
         val focus = object : LocalFocus {
             override val state: StateFlow<LocalFocusState> = MutableStateFlow(LocalFocusState.Idle)
             override fun setActive(active: Boolean, now: () -> OffloadNow?) {
-                synchronized(stateLock) { states.add(active) }
+                platformLocked(stateLock) { states.add(active) }
             }
             override fun onSeek() {}
             override fun onTrackChanged() {}
@@ -240,12 +243,12 @@ class OffloadClientTest {
         val client = OffloadClient(connect = { null }, localFocus = focus)
         client.now = { OffloadNow(track, "t1", "251", 48000L, 0L, playing = true) }
         client.setEnabled(true)
-        val deadline = System.nanoTime() + 3_000_000_000L
-        while (System.nanoTime() < deadline && synchronized(stateLock) { states.lastOrNull() } != true) delay(20)
-        assertTrue(synchronized(stateLock) { states.lastOrNull() } == true, "local focus should be active before close: $states")
+        val deadline = Platform.monoMs() + 3_000_000L
+        while (Platform.monoMs() < deadline && lastState() != true) delay(20)
+        assertTrue(lastState() == true, "local focus should be active before close: $states")
         client.close()
         client.close()  // idempotent, concurrent-safe
-        assertTrue(synchronized(stateLock) { states.lastOrNull() } == false, "close must deactivate local focus: $states")
+        assertTrue(lastState() == false, "close must deactivate local focus: $states")
         assertEquals(OffloadStatus.IDLE, client.status.value)
     }
 

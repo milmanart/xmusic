@@ -3,6 +3,7 @@ package win.milmanart.xmusic.ml
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.platformLocked
 import kotlin.test.Test
@@ -559,52 +560,139 @@ class ArtifactAndRegistryTest {
     }
 
     @Test
-    fun receiptCoverageRejectsMixedOrPartialArchitectureGroups() = runSuspend {
+    fun receiptCoverageHandlesArchitectureDimensionsAndRejectsAmbiguity() = runSuspend {
         val modelBytes = byteArrayOf(1, 2, 3, 4)
         val x86Plugin = byteArrayOf(5, 5)
         val armPlugin = byteArrayOf(6, 6)
         val x86 = ModelFile("plugin-x86.so", ArtifactRole.RUNTIME_PLUGIN, x86Plugin.size.toLong(), Sha256.hex(x86Plugin), arch = "x86_64")
         val arm = ModelFile("plugin-arm.so", ArtifactRole.RUNTIME_PLUGIN, armPlugin.size.toLong(), Sha256.hex(armPlugin), arch = "arm64-v8a")
         val descriptor = testDescriptor(bytes = modelBytes, extraFiles = listOf(x86, arm))
+        val x86Device = testDevice()
         val store = InMemoryArtifactStore()
         val registry = registryWith(descriptor, store = store)
         assertIs<InstallResult.Installed>(
             registry.install(
-                descriptor.id, descriptor.version, testDevice(), true,
+                descriptor.id, descriptor.version, x86Device, true,
                 CountingSource(mapOf("model.onnx" to modelBytes, x86.name to x86Plugin)),
             )
         )
         // Fresh registry sees the durable receipt: model + the complete x86_64 group is valid.
         val fresh = registryWith(descriptor, store = store)
         assertIs<VerificationResult.Valid>(fresh.verifyInstalled(descriptor.id, descriptor.version))
+        assertIs<VerificationResult.Valid>(fresh.verifyInstalled(descriptor.id, descriptor.version, x86Device))
 
-        // A receipt mixing x86_64 and arm64 files (both actually present) is ambiguous and rejected.
+        // Verifying the x86 receipt against an arm64 device is rejected (required arm plugin missing).
+        val armDevice = testDevice(id = "arm", arch = "arm64-v8a", os = "android-15")
+        val wrongDevice = assertIs<VerificationResult.Invalid>(
+            fresh.verifyInstalled(descriptor.id, descriptor.version, armDevice),
+        )
+        assertEquals(ArtifactFailure.MISSING_FILE, wrongDevice.failure)
+
+        // A legitimate Android device can match both its CPU ABI and its NPU architecture tags.
+        val dspPlugin = byteArrayOf(7, 7)
+        val armPluginFile = ModelFile("plugin-arm64.so", ArtifactRole.RUNTIME_PLUGIN, armPlugin.size.toLong(), Sha256.hex(armPlugin), arch = "arm64-v8a")
+        val htpPluginFile = ModelFile("plugin-htp73.so", ArtifactRole.RUNTIME_PLUGIN, dspPlugin.size.toLong(), Sha256.hex(dspPlugin), arch = "73")
+        val multiTag = testDescriptor(id = "multi-tag", bytes = modelBytes, extraFiles = listOf(armPluginFile, htpPluginFile))
+        val androidDevice = testDevice(id = "and", arch = "arm64-v8a", os = "android-15", npuArch = "73")
+        val androidStore = InMemoryArtifactStore()
+        val androidRegistry = registryWith(multiTag, store = androidStore)
+        assertIs<InstallResult.Installed>(
+            androidRegistry.install(
+                multiTag.id, multiTag.version, androidDevice, true,
+                CountingSource(mapOf("model.onnx" to modelBytes, armPluginFile.name to armPlugin, htpPluginFile.name to dspPlugin)),
+            )
+        )
+        val androidFresh = registryWith(multiTag, store = androidStore)
+        assertIs<VerificationResult.Valid>(androidFresh.verifyInstalled(multiTag.id, multiTag.version))
+        assertIs<VerificationResult.Valid>(androidFresh.verifyInstalled(multiTag.id, multiTag.version, androidDevice))
+
+        // Receiptless install with both complete architecture groups is ambiguous and rejected.
         val mixedStore = InMemoryArtifactStore()
         mixedStore.writeStaged(descriptor.id, descriptor.version, "m", "model.onnx", modelBytes)
         mixedStore.writeStaged(descriptor.id, descriptor.version, "m", x86.name, x86Plugin)
         mixedStore.writeStaged(descriptor.id, descriptor.version, "m", arm.name, armPlugin)
         mixedStore.commitStaged(descriptor.id, descriptor.version, "m")
-        mixedStore.writeReceipt(
-            descriptor.id, descriptor.version,
-            "xmusic-ml-receipt-v1\nmodel.onnx\nplugin-x86.so\nplugin-arm.so\n",
-        )
         val mixedRegistry = registryWith(descriptor, store = mixedStore)
         val mixed = assertIs<VerificationResult.Invalid>(
             mixedRegistry.verifyInstalled(descriptor.id, descriptor.version),
         )
         assertEquals(ArtifactFailure.MISSING_FILE, mixed.failure)
-        assertTrue(mixed.message.contains("mixes architectures"), mixed.message)
+        assertTrue(mixed.message.contains("mix architectures"), mixed.message)
 
-        // A receipt with only the arch-neutral model selects no complete architecture group.
+        // A receipt with only the arch-neutral model selects no architecture group.
         val noneStore = InMemoryArtifactStore()
         noneStore.writeStaged(descriptor.id, descriptor.version, "m", "model.onnx", modelBytes)
         noneStore.commitStaged(descriptor.id, descriptor.version, "m")
-        noneStore.writeReceipt(descriptor.id, descriptor.version, "xmusic-ml-receipt-v1\nmodel.onnx\n")
         val noneRegistry = registryWith(descriptor, store = noneStore)
         val none = assertIs<VerificationResult.Invalid>(
             noneRegistry.verifyInstalled(descriptor.id, descriptor.version),
         )
         assertEquals(ArtifactFailure.MISSING_FILE, none.failure)
-        assertTrue(none.message.contains("no complete architecture group"), none.message)
+        assertTrue(none.message.contains("architecture-specific"), none.message)
+
+        // Malformed receipt with duplicate archive dimension lines is rejected.
+        val malformedStore = InMemoryArtifactStore()
+        malformedStore.writeStaged(descriptor.id, descriptor.version, "m", "model.onnx", modelBytes)
+        malformedStore.commitStaged(descriptor.id, descriptor.version, "m")
+        malformedStore.writeReceipt(
+            descriptor.id, descriptor.version,
+            "xmusic-ml-receipt-v2\narch=x86_64\narch=arm64-v8a\nnpu=\nsoc=\nfile=model.onnx\n",
+        )
+        assertIs<VerificationResult.Invalid>(
+            registryWith(descriptor, store = malformedStore).verifyInstalled(descriptor.id, descriptor.version),
+        )
+    }
+
+    private class GatedCommitStore : ArtifactStore {
+        val memory = InMemoryArtifactStore()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var aborts = 0
+        override suspend fun writeStaged(modelId: String, version: String, stagingId: String, name: String, bytes: ByteArray) =
+            memory.writeStaged(modelId, version, stagingId, name, bytes)
+        override suspend fun commitStaged(modelId: String, version: String, stagingId: String) =
+            memory.commitStaged(modelId, version, stagingId)
+        override suspend fun abortStaged(modelId: String, version: String, stagingId: String) {
+            aborts++
+            memory.abortStaged(modelId, version, stagingId)
+        }
+        override suspend fun listInstalled(modelId: String, version: String) = memory.listInstalled(modelId, version)
+        override suspend fun readInstalled(modelId: String, version: String, name: String) = memory.readInstalled(modelId, version, name)
+        override suspend fun deleteInstalled(modelId: String, version: String) = memory.deleteInstalled(modelId, version)
+        override suspend fun writeReceipt(modelId: String, version: String, receipt: String) = memory.writeReceipt(modelId, version, receipt)
+        override suspend fun readReceipt(modelId: String, version: String) = memory.readReceipt(modelId, version)
+        override suspend fun commitStagedWithReceipt(modelId: String, version: String, stagingId: String, receipt: String) {
+            if (!entered.isCompleted) {
+                entered.complete(Unit)
+                release.await()
+            }
+            memory.commitStagedWithReceipt(modelId, version, stagingId, receipt)
+        }
+    }
+
+    @Test
+    fun cancelledInstallWaitingForLifecycleMutexAbortsStagingWithoutTouchingCommittedInstall() = runSuspend {
+        val bytes = byteArrayOf(1, 2, 3, 4)
+        val descriptor = testDescriptor(bytes = bytes)
+        val device = testDevice()
+        val store = GatedCommitStore()
+        val registry = registryWith(descriptor, store = store)
+        val first = launch {
+            registry.install(descriptor.id, descriptor.version, device, true, CountingSource(mapOf("model.onnx" to bytes)))
+        }
+        store.entered.await()
+        val second = launch {
+            registry.install(descriptor.id, descriptor.version, device, true, CountingSource(mapOf("model.onnx" to bytes)))
+        }
+        // Give the second install time to stage its files and block on lifecycleMutex.
+        kotlinx.coroutines.delay(80)
+        second.cancelAndJoin()
+        assertTrue(second.isCancelled)
+        assertTrue(store.aborts >= 1, "cancelled waiting install must abort its staging")
+        store.release.complete(Unit)
+        first.join()
+        assertEquals(0, store.memory.stagedFileCount(), "no staging namespaces may remain after both installs")
+        val fresh = registryWith(descriptor, store = store.memory)
+        assertIs<VerificationResult.Valid>(fresh.verifyInstalled(descriptor.id, descriptor.version, device))
     }
 }

@@ -372,6 +372,14 @@ object MlCompatibility {
         }
         if (device.backend == Backend.UNKNOWN) {
             issues.add(CompatibilityIssue(ArtifactFailure.UNSUPPORTED_BACKEND, "device '${device.id}' has UNKNOWN backend"))
+        } else if (device.backend.accelerator != device.accelerator) {
+            issues.add(
+                CompatibilityIssue(
+                    ArtifactFailure.INVALID_DEVICE,
+                    "device '${device.id}' declares accelerator ${device.accelerator}, but backend " +
+                        "${device.backend.displayName} targets ${device.backend.accelerator}",
+                )
+            )
         }
         if (descriptor.format !in device.supportedFormats) {
             issues.add(

@@ -2,6 +2,8 @@ package win.milmanart.xmusic.ml
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.platformLocked
@@ -34,18 +36,15 @@ interface ArtifactStore {
     suspend fun readReceipt(modelId: String, version: String): String?
 
     /**
-     * Commits the staged files and their install receipt as one unit. Stores should override this to
-     * publish both atomically; the default keeps older stores source-compatible.
+     * Commits the staged files and their install receipt as one atomic unit. Mandatory: a store must
+     * not expose files without their receipt or a receipt without the committed files.
      */
     suspend fun commitStagedWithReceipt(
         modelId: String,
         version: String,
         stagingId: String,
         receipt: String,
-    ) {
-        commitStaged(modelId, version, stagingId)
-        writeReceipt(modelId, version, receipt)
-    }
+    )
 }
 
 /**
@@ -90,6 +89,7 @@ class InMemoryArtifactStore : ArtifactStore {
         }
     }
 
+    /** Legacy separate commit/write helpers remain for tests/fakes; production installs use the atomic pair. */
     override suspend fun writeReceipt(modelId: String, version: String, receipt: String) {
         platformLocked(lock) { receipts[modelId to version] = receipt }
     }
@@ -285,8 +285,8 @@ class MlModelRegistry(
     private val invalidEntries: Map<Pair<String, String>, ArtifactViolation>
     private val activeVersions = LinkedHashMap<String, String>()
     private val previousVersions = LinkedHashMap<String, String>()
-    /** Set of files installed for each version by this registry instance (receipt for re-verification). */
-    private val installedFiles = LinkedHashMap<Pair<String, String>, Set<String>>()
+    /** Receipts written by this registry instance (fallback when a store returns null on readReceipt). */
+    private val installedReceipts = LinkedHashMap<Pair<String, String>, String>()
     private var stagingCounter = 0L
 
     init {
@@ -431,7 +431,6 @@ class MlModelRegistry(
             for ((file, bytes) in verified) {
                 store.writeStaged(modelId, version, stagingId, file.name, bytes)
             }
-            store.commitStagedWithReceipt(modelId, version, stagingId, encodeReceipt(files.map { it.name }))
         } catch (e: CancellationException) {
             withContext(NonCancellable) { abortQuietly(modelId, version, stagingId) }
             throw e
@@ -443,6 +442,7 @@ class MlModelRegistry(
             )
         }
 
+        // Snapshot the exact verified package now; later verification/activation never rereads a different one.
         val artifacts = verified.map { (file, _) ->
             VerifiedArtifact(
                 name = file.name,
@@ -453,14 +453,39 @@ class MlModelRegistry(
             )
         }
         val model = VerifiedModel(descriptor, artifacts)
-        lifecycleMutex.lock()
         try {
-            platformLocked(lock) { installedFiles[modelId to version] = files.map { it.name }.toSet() }
-            activateLocked(modelId, version)
+            lifecycleMutex.lock()
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) { abortQuietly(modelId, version, stagingId) }
+            throw e
+        }
+        try {
+            if (!currentCoroutineContext().isActive) {
+                withContext(NonCancellable) { abortQuietly(modelId, version, stagingId) }
+                throw CancellationException("install cancelled before commit")
+            }
+            val receipt = encodeReceipt(files, device)
+            try {
+                // Commit + receipt + activation bookkeeping are one non-cancellable per-registry transaction.
+                withContext(NonCancellable) {
+                    store.commitStagedWithReceipt(modelId, version, stagingId, receipt)
+                    platformLocked(lock) { installedReceipts[modelId to version] = receipt }
+                    activateLocked(modelId, version)
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) { abortQuietly(modelId, version, stagingId) }
+                throw e
+            } catch (t: Throwable) {
+                abortQuietly(modelId, version, stagingId)
+                return InstallResult.Rejected(
+                    ArtifactFailure.IO_ERROR,
+                    "install of $modelId@$version failed: ${t.message ?: t::class.simpleName}",
+                )
+            }
+            return InstallResult.Installed(model)
         } finally {
             lifecycleMutex.unlock()
         }
-        return InstallResult.Installed(model)
     }
 
     /**
@@ -473,141 +498,216 @@ class MlModelRegistry(
         version: String,
         device: ComputeDevice? = null,
     ): VerificationResult {
+        lifecycleMutex.lock()
+        try {
+            return verifyLocked(modelId, version, device).result
+        } finally {
+            lifecycleMutex.unlock()
+        }
+    }
+
+    private data class VerificationOutcome(
+        val result: VerificationResult,
+        val model: VerifiedModel?,
+    )
+
+    private suspend fun verifyLocked(
+        modelId: String,
+        version: String,
+        device: ComputeDevice?,
+    ): VerificationOutcome {
+        fun invalid(failure: ArtifactFailure, message: String, file: String? = null): VerificationOutcome =
+            VerificationOutcome(VerificationResult.Invalid(modelId, version, failure, message, file), null)
+
         val descriptor = descriptor(modelId, version)
-            ?: return VerificationResult.Invalid(
-                modelId, version, ArtifactFailure.UNTRUSTED_DESCRIPTOR,
-                "model $modelId@$version is not in the trusted manifest",
-            )
+            ?: return invalid(ArtifactFailure.UNTRUSTED_DESCRIPTOR, "model $modelId@$version is not in the trusted manifest")
         val violations = verifier.validateDescriptor(descriptor)
         if (violations.isNotEmpty()) {
             val v = violations.first()
-            return VerificationResult.Invalid(modelId, version, v.failure, v.message, v.file)
+            return invalid(v.failure, v.message, v.file)
         }
         if (device != null) {
             val compat = MlCompatibility.check(descriptor, device, limits)
             if (!compat.compatible) {
                 val issue = compat.issues.first()
-                return VerificationResult.Invalid(modelId, version, issue.failure, issue.message, issue.file)
+                return invalid(issue.failure, issue.message, issue.file)
             }
         }
         val installed = try {
             store.listInstalled(modelId, version)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            return VerificationResult.Invalid(
-                modelId, version, ArtifactFailure.IO_ERROR,
+            return invalid(
+                ArtifactFailure.IO_ERROR,
                 "cannot list installed files of $modelId@$version: ${t.message ?: t::class.simpleName}",
             )
         }
         if (installed.isEmpty()) {
-            return VerificationResult.Invalid(
-                modelId, version, ArtifactFailure.MISSING_FILE,
-                "model $modelId@$version is not installed",
-            )
+            return invalid(ArtifactFailure.MISSING_FILE, "model $modelId@$version is not installed")
         }
         val installedSet = installed.toSet()
         val expected = descriptor.effectiveFiles().filter { it.role != ArtifactRole.DERIVED_CACHE && !it.optional }
         val expectedNames = expected.map { it.name }.toSet()
-        val receiptRaw = try {
+        val storedRaw = try {
             store.readReceipt(modelId, version)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            return VerificationResult.Invalid(
-                modelId, version, ArtifactFailure.IO_ERROR,
+            return invalid(
+                ArtifactFailure.IO_ERROR,
                 "cannot read install receipt of $modelId@$version: ${t.message ?: t::class.simpleName}",
             )
         }
-        val storedReceipt = if (receiptRaw == null) null else decodeReceipt(receiptRaw)
-        if (receiptRaw != null && storedReceipt == null) {
-            return VerificationResult.Invalid(
-                modelId, version, ArtifactFailure.MISSING_FILE,
-                "install receipt of $modelId@$version is malformed",
-            )
+        val memoryRaw = platformLocked(lock) { installedReceipts[modelId to version] }
+        val receiptRaw = storedRaw ?: memoryRaw
+        val receipt = if (receiptRaw == null) null else decodeReceipt(receiptRaw)
+        if (receiptRaw != null && receipt == null) {
+            return invalid(ArtifactFailure.MISSING_FILE, "install receipt of $modelId@$version is malformed")
         }
-        val memoryReceipt = platformLocked(lock) { installedFiles[modelId to version] }
-        val receipt = storedReceipt ?: memoryReceipt
         val primary = descriptor.primaryModelFile()
         if (primary == null || primary.name !in installedSet) {
-            return VerificationResult.Invalid(
-                modelId, version, ArtifactFailure.MISSING_FILE,
+            return invalid(
+                ArtifactFailure.MISSING_FILE,
                 "primary model file '${primary?.name ?: "?"}' is missing from installed $modelId@$version",
                 primary?.name,
             )
         }
+        val filesToVerify: List<ModelFile>
         if (receipt != null) {
-            for (name in receipt) {
+            for (name in receipt.names) {
                 if (name !in installedSet) {
-                    return VerificationResult.Invalid(
-                        modelId, version, ArtifactFailure.MISSING_FILE,
-                        "installed file '$name' is missing from $modelId@$version",
-                        name,
-                    )
+                    return invalid(ArtifactFailure.MISSING_FILE, "installed file '$name' is missing from $modelId@$version", name)
                 }
                 if (name !in expectedNames) {
-                    return VerificationResult.Invalid(
-                        modelId, version, ArtifactFailure.MISSING_FILE,
+                    return invalid(
+                        ArtifactFailure.MISSING_FILE,
                         "install receipt lists unknown or optional file '$name' for $modelId@$version",
                         name,
                     )
                 }
             }
             val coverageError = receiptCoverageError(descriptor, expected, receipt)
-            if (coverageError != null) {
-                return VerificationResult.Invalid(modelId, version, ArtifactFailure.MISSING_FILE, coverageError)
+            if (coverageError != null) return invalid(ArtifactFailure.MISSING_FILE, coverageError)
+            if (primary.name !in receipt.names) {
+                return invalid(
+                    ArtifactFailure.MISSING_FILE,
+                    "primary model file '${primary.name}' is missing from the install receipt of $modelId@$version",
+                    primary.name,
+                )
             }
+            if (device != null) {
+                val requiredNames = verifier.requiredFiles(descriptor, device).map { it.name }.toSet()
+                for (name in requiredNames) {
+                    if (name !in installedSet || name !in receipt.names) {
+                        return invalid(
+                            ArtifactFailure.MISSING_FILE,
+                            "required file '$name' is missing for device ${device.id}",
+                            name,
+                        )
+                    }
+                }
+                for (name in receipt.names) {
+                    if (name !in requiredNames) {
+                        return invalid(
+                            ArtifactFailure.INVALID_DEVICE,
+                            "install receipt lists file '$name' that is not applicable to device ${device.id}",
+                            name,
+                        )
+                    }
+                }
+            }
+            filesToVerify = expected.filter { it.name in receipt.names }
         } else {
-            // No durable or in-memory receipt (e.g. a fresh registry instance): be conservative and
-            // require every mandatory non-optional file of the descriptor to be present. Ambiguous
-            // arch-specific subsets are rejected instead of silently treated as a complete install.
-            for (file in expected) {
+            val neutral = expected.filter { it.arch == null }
+            for (file in neutral) {
                 if (file.name !in installedSet) {
-                    return VerificationResult.Invalid(
-                        modelId, version, ArtifactFailure.MISSING_FILE,
+                    return invalid(
+                        ArtifactFailure.MISSING_FILE,
                         "required file '${file.name}' is missing from $modelId@$version (no install receipt)",
                         file.name,
                     )
                 }
             }
-        }
-        if (device != null) {
-            for (file in verifier.requiredFiles(descriptor, device)) {
-                if (file.name !in installedSet || (receipt != null && file.name !in receipt)) {
-                    return VerificationResult.Invalid(
-                        modelId, version, ArtifactFailure.MISSING_FILE,
-                        "required file '${file.name}' is missing for device ${device.id}",
-                        file.name,
+            val archSpecific = expected.filter { it.arch != null }
+            if (archSpecific.isNotEmpty()) {
+                val groups = archSpecific.groupBy { it.arch!!.lowercase() }
+                val touched = groups.filterValues { group -> group.any { it.name in installedSet } }
+                if (touched.isEmpty()) {
+                    return invalid(
+                        ArtifactFailure.MISSING_FILE,
+                        "no required architecture-specific files are installed for $modelId@$version (no install receipt)",
+                        archSpecific.first().name,
+                    )
+                }
+                for ((arch, group) in touched) {
+                    for (file in group) {
+                        if (file.name !in installedSet) {
+                            return invalid(
+                                ArtifactFailure.MISSING_FILE,
+                                "required file '${file.name}' for architecture $arch is missing from $modelId@$version (no install receipt)",
+                                file.name,
+                            )
+                        }
+                    }
+                }
+                if (touched.size > 1) {
+                    return invalid(
+                        ArtifactFailure.MISSING_FILE,
+                        "installed files of $modelId@$version mix architectures " +
+                            touched.keys.sorted().joinToString(", ") + " without an install receipt",
                     )
                 }
             }
+            if (device != null) {
+                for (file in verifier.requiredFiles(descriptor, device)) {
+                    if (file.name !in installedSet) {
+                        return invalid(
+                            ArtifactFailure.MISSING_FILE,
+                            "required file '${file.name}' is missing for device ${device.id}",
+                            file.name,
+                        )
+                    }
+                }
+            }
+            filesToVerify = expected.filter { it.name in installedSet }
         }
-        val filesToVerify = if (receipt != null) {
-            expected.filter { it.name in receipt }
-        } else {
-            expected
-        }
-        var verifiedFiles = 0
+        val verifiedFiles = ArrayList<ModelFile>(filesToVerify.size)
         var totalBytes = 0L
         for (file in filesToVerify) {
-            if (file.name !in installedSet) continue
             val bytes = try {
                 store.readInstalled(modelId, version, file.name)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                return VerificationResult.Invalid(
-                    modelId, version, ArtifactFailure.IO_ERROR,
+                return invalid(
+                    ArtifactFailure.IO_ERROR,
                     "cannot read installed file '${file.name}': ${t.message ?: t::class.simpleName}",
                     file.name,
                 )
             }
             when (val check = verifier.verifyInstalledBytes(file, bytes)) {
-                is FileCheck.Failed -> return VerificationResult.Invalid(modelId, version, check.failure, check.message, file.name)
+                is FileCheck.Failed -> return invalid(check.failure, check.message, file.name)
                 FileCheck.Ok -> {
-                    verifiedFiles++
+                    verifiedFiles.add(file)
                     totalBytes += file.sizeBytes
                 }
             }
         }
-        return VerificationResult.Valid(modelId, version, verifiedFiles, totalBytes)
+        if (verifiedFiles.none { it.role == ArtifactRole.MODEL }) {
+            return invalid(ArtifactFailure.NO_APPLICABLE_MODEL_FILE, "no verified model file of $modelId@$version")
+        }
+        val artifacts = verifiedFiles.map { file ->
+            VerifiedArtifact(
+                name = file.name,
+                role = file.role,
+                sizeBytes = file.sizeBytes,
+                sha256 = file.sha256,
+                locator = artifactLocator(descriptor.id, version, file.name),
+            )
+        }
+        val model = VerifiedModel(descriptor, artifacts)
+        return VerificationOutcome(
+            VerificationResult.Valid(modelId, version, verifiedFiles.size, totalBytes),
+            model,
+        )
     }
 
     /**
@@ -632,9 +732,10 @@ class MlModelRegistry(
                     return ActivationResult.Rejected(issue.failure, issue.message)
                 }
             }
-            val check = verifyInstalled(modelId, version, device)
+            val outcome = verifyLocked(modelId, version, device)
+            val check = outcome.result
             if (check is VerificationResult.Invalid) return ActivationResult.Rejected(check.failure, check.message)
-            val model = buildVerified(modelId, version)
+            val model = outcome.model
                 ?: return ActivationResult.Rejected(
                     ArtifactFailure.NOT_INSTALLED,
                     "installed files of $modelId@$version cannot be resolved",
@@ -660,14 +761,15 @@ class MlModelRegistry(
                     "model $modelId has no previous version to roll back to",
                 )
             }
-            val check = verifyInstalled(modelId, target)
+            val outcome = verifyLocked(modelId, target, null)
+            val check = outcome.result
             if (check is VerificationResult.Invalid) {
                 return ActivationResult.Rejected(
                     check.failure,
                     "previous version $target is not usable: ${check.message}",
                 )
             }
-            val model = buildVerified(modelId, target)
+            val model = outcome.model
                 ?: return ActivationResult.Rejected(
                     ArtifactFailure.NOT_INSTALLED,
                     "installed files of $modelId@$target cannot be resolved",
@@ -704,18 +806,19 @@ class MlModelRegistry(
         try {
             val (active, previous) = platformLocked(lock) { activeVersions[modelId] to previousVersions[modelId] }
             if (active == null) return ResolveResult.NotInstalled(modelId)
-            val activeCheck = verifyInstalled(modelId, active)
+            val activeOutcome = verifyLocked(modelId, active, null)
+            val activeCheck = activeOutcome.result
             if (activeCheck is VerificationResult.Valid) {
-                val model = buildVerified(modelId, active)
-                if (model != null) return ResolveResult.Ready(model)
+                activeOutcome.model?.let { model -> return ResolveResult.Ready(model) }
             }
             val invalid = activeCheck as? VerificationResult.Invalid
             val failure = invalid?.failure ?: ArtifactFailure.IO_ERROR
             val message = invalid?.message ?: "installed files of $modelId@$active cannot be resolved"
             if (previous != null && previous != active) {
-                val previousCheck = verifyInstalled(modelId, previous)
+                val previousOutcome = verifyLocked(modelId, previous, null)
+                val previousCheck = previousOutcome.result
                 if (previousCheck is VerificationResult.Valid) {
-                    val previousModel = buildVerified(modelId, previous)
+                    val previousModel = previousOutcome.model
                     if (previousModel != null) {
                         val swapped = platformLocked(lock) {
                             if (activeVersions[modelId] == active) {
@@ -776,101 +879,131 @@ class MlModelRegistry(
         }
     }
 
-    private suspend fun buildVerified(modelId: String, version: String): VerifiedModel? {
-        val descriptor = descriptor(modelId, version) ?: return null
-        val installed = try {
-            store.listInstalled(modelId, version).toSet()
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            return null
-        }
-        val storedRaw = try {
-            store.readReceipt(modelId, version)
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            null
-        }
-        val receipt = if (storedRaw != null) {
-            decodeReceipt(storedRaw) ?: return null
-        } else {
-            platformLocked(lock) { installedFiles[modelId to version] }
-        }
-        val expected = descriptor.effectiveFiles().filter { it.role != ArtifactRole.DERIVED_CACHE && !it.optional }
-        if (receipt == null && expected.any { it.name !in installed }) return null
-        if (receipt != null && receiptCoverageError(descriptor, expected, receipt) != null) return null
-        val files = expected
-            .filter { it.name in installed }
-            .filter { receipt == null || it.name in receipt }
-        if (files.none { it.role == ArtifactRole.MODEL }) return null
-        val artifacts = files.map { file ->
-            VerifiedArtifact(
-                name = file.name,
-                role = file.role,
-                sizeBytes = file.sizeBytes,
-                sha256 = file.sha256,
-                locator = artifactLocator(descriptor.id, version, file.name),
-            )
-        }
-        return VerifiedModel(descriptor, artifacts)
-    }
-
     /**
-     * A durable receipt records the exact required files installed for one device. For device-less
-     * verification it must cover every mandatory arch-neutral file and exactly one complete
-     * architecture group (when the descriptor has arch-specific mandatory files); a partial or
-     * ambiguous arch subset is rejected.
+     * A v2 receipt records the exact device applicability dimensions (arch, npu arch, soc model) and
+     * installed required files. Legacy v1 receipts are only accepted for fully arch-neutral bundles,
+     * because they cannot prove which architecture group was applicable.
      */
     private fun receiptCoverageError(
         descriptor: ModelDescriptor,
         expected: List<ModelFile>,
-        receipt: Set<String>,
+        receipt: Receipt,
     ): String? {
-        val byArch = LinkedHashMap<String, MutableList<ModelFile>>()
-        for (file in expected) {
-            if (file.arch == null) {
-                if (file.name !in receipt) {
+        val expectedNames = expected.map { it.name }.toSet()
+        for (name in receipt.names) {
+            if (name !in expectedNames) {
+                return "install receipt lists unknown or optional file '$name' for ${descriptor.id}@${descriptor.version}"
+            }
+        }
+        if (!receipt.isV2) {
+            if (expected.any { it.arch != null }) {
+                return "legacy install receipt of ${descriptor.id}@${descriptor.version} cannot prove architecture applicability"
+            }
+            for (file in expected) {
+                if (file.name !in receipt.names) {
                     return "required file '${file.name}' is missing from the install receipt of " +
                         "${descriptor.id}@${descriptor.version}"
                 }
-            } else {
-                byArch.getOrPut(file.arch.lowercase()) { ArrayList() }.add(file)
+            }
+            return null
+        }
+        val tokens = receipt.archTokens
+        val applicable = expected.filter { it.arch == null || it.arch.lowercase() in tokens }
+        if (expected.any { it.arch != null } && applicable.none { it.arch != null }) {
+            return "install receipt of ${descriptor.id}@${descriptor.version} does not identify any required " +
+                "architecture-specific file for its recorded device profile"
+        }
+        for (file in applicable) {
+            if (file.name !in receipt.names) {
+                return "required file '${file.name}' is missing from the install receipt of " +
+                    "${descriptor.id}@${descriptor.version}"
             }
         }
-        if (byArch.isEmpty()) return null
-        val touched = byArch.filterValues { group -> group.any { it.name in receipt } }
-        if (touched.isEmpty()) {
-            return "install receipt of ${descriptor.id}@${descriptor.version} has no complete architecture group"
-        }
-        if (touched.size > 1) {
-            return "install receipt of ${descriptor.id}@${descriptor.version} mixes architectures " +
-                touched.keys.sorted().joinToString(", ")
-        }
-        val (arch, group) = touched.entries.single()
-        for (file in group) {
-            if (file.name !in receipt) {
-                return "required file '${file.name}' for architecture $arch is missing from the install " +
-                    "receipt of ${descriptor.id}@${descriptor.version}"
+        val applicableNames = applicable.map { it.name }.toSet()
+        for (name in receipt.names) {
+            if (name !in applicableNames) {
+                return "install receipt of ${descriptor.id}@${descriptor.version} lists file '$name' that is not " +
+                    "applicable to its recorded device profile"
             }
         }
         return null
     }
 
-    private fun encodeReceipt(names: Collection<String>): String =
-        RECEIPT_HEADER + "\n" + names.sorted().joinToString("\n")
+    private data class Receipt(
+        val names: Set<String>,
+        val isV2: Boolean,
+        val arch: String?,
+        val npuArch: String?,
+        val socModel: String?,
+    ) {
+        val archTokens: Set<String>
+            get() = listOfNotNull(arch, npuArch, socModel).filter { it.isNotEmpty() }.toSet()
+    }
 
-    /** Returns the listed names, or null when the receipt is malformed. Caller treats null raw as absent. */
-    private fun decodeReceipt(raw: String): Set<String>? {
-        val lines = raw.split('\n')
-        if (lines.isEmpty() || lines[0] != RECEIPT_HEADER) return null
-        val names = lines.drop(1).map { it.trimEnd('\r') }.filter { it.isNotEmpty() }
-        if (names.isEmpty()) return null
-        return names.toSet()
+    private fun encodeReceipt(files: List<ModelFile>, device: ComputeDevice): String {
+        fun normalized(value: String?): String = value?.trim()?.lowercase().orEmpty()
+        val lines = ArrayList<String>()
+        lines.add(RECEIPT_HEADER_V2)
+        lines.add("arch=" + normalized(device.arch))
+        lines.add("npu=" + normalized(device.extra[ComputeDevice.NPU_ARCH_KEY]))
+        lines.add("soc=" + normalized(device.socModel))
+        files.map { it.name }.sorted().forEach { lines.add("file=$it") }
+        return lines.joinToString("\n")
+    }
+
+    /** Returns the parsed receipt, or null when malformed. Caller treats null raw as absent. */
+    private fun decodeReceipt(raw: String): Receipt? {
+        val lines = raw.split('\n').map { it.trimEnd('\r') }
+        if (lines.isEmpty()) return null
+        if (lines[0] == RECEIPT_HEADER_V1) {
+            val names = lines.drop(1).filter { it.isNotEmpty() }
+            if (names.isEmpty() || names.size != names.toSet().size) return null
+            return Receipt(names.toSet(), isV2 = false, arch = null, npuArch = null, socModel = null)
+        }
+        if (lines[0] != RECEIPT_HEADER_V2) return null
+        var arch: String? = null
+        var npu: String? = null
+        var soc: String? = null
+        var seenArch = false
+        var seenNpu = false
+        var seenSoc = false
+        val names = ArrayList<String>()
+        for (line in lines.drop(1)) {
+            if (line.isEmpty()) continue
+            when {
+                line.startsWith("arch=") -> {
+                    if (seenArch) return null
+                    seenArch = true
+                    arch = line.substring(5).trim().lowercase().ifEmpty { null }
+                }
+                line.startsWith("npu=") -> {
+                    if (seenNpu) return null
+                    seenNpu = true
+                    npu = line.substring(4).trim().lowercase().ifEmpty { null }
+                }
+                line.startsWith("soc=") -> {
+                    if (seenSoc) return null
+                    seenSoc = true
+                    soc = line.substring(4).trim().lowercase().ifEmpty { null }
+                }
+                line.startsWith("file=") -> {
+                    val name = line.substring(5)
+                    if (name.isEmpty()) return null
+                    names.add(name)
+                }
+                else -> return null
+            }
+        }
+        if (!seenArch || !seenNpu || !seenSoc || names.isEmpty()) return null
+        if (names.size != names.toSet().size) return null
+        return Receipt(names.toSet(), isV2 = true, arch = arch, npuArch = npu, socModel = soc)
     }
 
     private fun newStagingId(): String = platformLocked(lock) { "staging-${++stagingCounter}" }
 
     private companion object {
-        const val RECEIPT_HEADER = "xmusic-ml-receipt-v1"
+        const val RECEIPT_HEADER_V1 = "xmusic-ml-receipt-v1"
+        const val RECEIPT_HEADER_V2 = "xmusic-ml-receipt-v2"
     }
 
     private suspend fun abortQuietly(modelId: String, version: String, stagingId: String) {

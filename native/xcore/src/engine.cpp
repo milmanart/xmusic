@@ -82,6 +82,7 @@ Engine::~Engine() {
     if (dec_thread_.joinable()) dec_thread_.join();
     std::lock_guard<std::mutex> lk(mu_);
     stop_locked();
+    tap_active_.store(nullptr, std::memory_order_release);
     held_.clear();
     sh_->callback_idle.store(true);
     sh_->retirer.collect(~0ull, true);
@@ -152,11 +153,15 @@ int Engine::stop() {
 }
 
 void Engine::stop_locked() {
+    // miniaudio may deliver the stopped notification during ma_device_uninit(); remember that this stop was
+    // deliberate so on_notification does not report a hardware failure for a normal pause/idle shutdown.
+    stopping_.store(true, std::memory_order_release);
     if (dev_inited_) {
         ma_device_uninit(&dev_);  // stops the device and waits for the callback to return
         dev_inited_ = false;
     }
-    running_.store(false);
+    running_.store(false, std::memory_order_release);
+    stopping_.store(false, std::memory_order_release);
     cb_.xf_left = 0;
     cb_.xf_track = nullptr;
     sh_->callback_idle.store(true);
@@ -405,35 +410,24 @@ void Engine::push_event(int type, int64_t arg, int64_t track_id) {
 
 void Engine::tap_start(int64_t frames) {
     std::lock_guard<std::mutex> tl(tap_mu_);
-    // Publish cap=0 first so no new callback touches tap_, then wait for the audio thread to finish
-    // any callback that may already have loaded the previous capacity before reallocating the buffer.
-    tap_cap_.store(0, std::memory_order_release);
-    tap_len_.store(0, std::memory_order_release);
+    // Detach the old capture first. It stays alive in tap_captures_ (released only when the engine is
+    // destroyed after the device is stopped), while the callback may still finish writing to it.
+    tap_active_.store(nullptr, std::memory_order_release);
     if (frames <= 0 || frames > (1LL << 26)) return;
-    if (running_.load(std::memory_order_acquire)) {
-        const uint64_t g0 = sh_->gen.load(std::memory_order_acquire);
-        bool drained = false;
-        for (int i = 0; i < 200 && running_.load(std::memory_order_acquire); ++i) {
-            if (sh_->gen.load(std::memory_order_acquire) >= g0 + 2) {
-                drained = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        if (!drained) return;  // audio stalled: leave capture off rather than risk reallocating under it
-    }
-    tap_.assign(static_cast<size_t>(frames) * 6, 0.f);
-    tap_len_.store(0, std::memory_order_release);
-    tap_cap_.store(frames, std::memory_order_release);
+    auto capture = std::make_unique<TapCapture>(frames);
+    TapCapture* raw = capture.get();
+    tap_captures_.push_back(std::move(capture));
+    tap_active_.store(raw, std::memory_order_release);
 }
 
 int64_t Engine::tap_read(float* dst, int64_t max_frames) {
     std::lock_guard<std::mutex> tl(tap_mu_);
-    const int64_t cap = tap_cap_.load(std::memory_order_acquire);
-    const int64_t n = tap_len_.load(std::memory_order_acquire);
-    if (cap == 0 || n < cap) return -n;  // still filling: minus the frames so far
+    TapCapture* capture = tap_active_.load(std::memory_order_acquire);
+    if (capture == nullptr) return 0;
+    const int64_t n = capture->len.load(std::memory_order_acquire);
+    if (n < capture->cap) return -n;  // still filling: minus the frames so far
     const int64_t m = std::min(n, max_frames);
-    std::copy(tap_.begin(), tap_.begin() + m * 6, dst);
+    std::copy(capture->samples.begin(), capture->samples.begin() + m * 6, dst);
     return m;
 }
 
@@ -444,6 +438,8 @@ void Engine::render(float* out, uint32_t frames) {
         apply(c);
         ++napplied;
     }
+    // One acquire load per callback; the capture stays alive for the engine lifetime, so no lock or wait.
+    TapCapture* tap = tap_active_.load(std::memory_order_acquire);
 
     const int64_t SR = sample_rate_;
     auto ms = [SR](int64_t m) { return m * SR / 1000; };
@@ -658,15 +654,14 @@ void Engine::render(float* out, uint32_t frames) {
             const float k = a * cb_.vol * (1.f / 32768.f);
             o[2 * i] = l * k;
             o[2 * i + 1] = r * k;
-            {
-                const int64_t cap = tap_cap_.load(std::memory_order_acquire);
-                const int64_t n = tap_len_.load(std::memory_order_relaxed);
-                if (n < cap) {
-                    float* p = tap_.data() + n * 6;
+            if (tap != nullptr) {
+                const int64_t n = tap->len.load(std::memory_order_relaxed);
+                if (n < tap->cap) {
+                    float* p = tap->samples.data() + n * 6;
                     p[0] = o[2 * i]; p[1] = o[2 * i + 1];
                     p[2] = o16[2 * i] * (1.f / 32768.f); p[3] = o16[2 * i + 1] * (1.f / 32768.f);
                     p[4] = g; p[5] = cb_.host_mix;
-                    tap_len_.store(n + 1, std::memory_order_release);
+                    tap->len.store(n + 1, std::memory_order_release);
                 }
             }
         }
@@ -697,7 +692,8 @@ void Engine::render(float* out, uint32_t frames) {
 }
 
 void Engine::on_notification(const ma_device_notification* n) {
-    if (n->type == ma_device_notification_type_stopped && running_.load()) {
+    if (n->type == ma_device_notification_type_stopped && running_.load(std::memory_order_acquire) &&
+        !stopping_.load(std::memory_order_acquire)) {
         // Not requested by us (stream lost); the decoder thread restarts it.
         xc_event e{XC_EV_DEVICE_ERROR, 0, 0};
         std::lock_guard<std::mutex> lk(ev_mu_);

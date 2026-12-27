@@ -129,10 +129,12 @@ fun main(args: Array<String>) {
 
             fun requestClose() {
                 if (!closing.compareAndSet(false, true)) return
-                // Persist the window size before tearing the graph down; shutdown runs off the EDT.
-                saveWindowSizeFromDp(graph.prefs, windowState.size)
+                // Window-size persistence and bounded shutdown both run off the EDT.
                 scope.launch {
-                    withContext(Dispatchers.IO) { graph.shutdownBlocking() }
+                    withContext(Dispatchers.IO) {
+                        saveWindowSizeFromDp(graph.prefs, windowState.size)
+                        graph.shutdownBlocking()
+                    }
                     exitApplication()
                 }
             }

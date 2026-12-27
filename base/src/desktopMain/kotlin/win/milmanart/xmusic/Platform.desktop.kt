@@ -11,6 +11,7 @@ private class DesktopHttpHolder(val client: HttpClient, val okHttp: OkHttpClient
 
 private val desktopHttpLock = Any()
 @Volatile private var desktopHttpHolder: DesktopHttpHolder? = null
+private var desktopHttpUsers = 0
 
 private fun newOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
     // No OkHttp disk cache is configured: responses (audio included) live only in memory.
@@ -53,15 +54,19 @@ actual object Platform {
 }
 
 /**
- * Releases the process-wide HTTP client and its OkHttp dispatcher/connection pool. Thread-safe and idempotent;
- * a later [Platform.httpClient] call would lazily create a fresh client (not expected after app shutdown).
+ * Acquires a reference to the process-wide HTTP client. Each owner must pair it with [releaseHttpClient];
+ * the underlying OkHttp dispatcher/pool is closed only when the last owner releases it, so a successor graph
+ * created while an older graph's bounded cleanup is still unwinding keeps a live client.
  */
-fun closeHttpClient() {
-    val holder = synchronized(desktopHttpLock) {
-        val h = desktopHttpHolder
-        desktopHttpHolder = null
-        h
-    } ?: return
+fun acquireHttpClient(): HttpClient {
+    synchronized(desktopHttpLock) {
+        val client = Platform.httpClient()
+        desktopHttpUsers++
+        return client
+    }
+}
+
+private fun closeDesktopHttpHolder(holder: DesktopHttpHolder) {
     runCatching { holder.okHttp.dispatcher.cancelAll() }
     runCatching { holder.client.close() }
     runCatching { holder.okHttp.connectionPool.evictAll() }
@@ -70,6 +75,35 @@ fun closeHttpClient() {
         executor.shutdown()
         executor.awaitTermination(1, TimeUnit.SECONDS)
     }
+}
+
+/** Releases one owner reference; closes the shared HTTP client only when no owners remain. */
+fun releaseHttpClient() {
+    val holder: DesktopHttpHolder? = synchronized(desktopHttpLock) {
+        if (desktopHttpUsers > 0) desktopHttpUsers--
+        if (desktopHttpUsers == 0) {
+            val h = desktopHttpHolder
+            desktopHttpHolder = null
+            h
+        } else {
+            null
+        }
+    }
+    if (holder != null) closeDesktopHttpHolder(holder)
+}
+
+/**
+ * Force-closes the shared HTTP client regardless of owner references. Kept for legacy callers/tests; graphs
+ * use [acquireHttpClient]/[releaseHttpClient] so a successor graph is never closed by timed-out cleanup.
+ */
+fun closeHttpClient() {
+    val holder = synchronized(desktopHttpLock) {
+        desktopHttpUsers = 0
+        val h = desktopHttpHolder
+        desktopHttpHolder = null
+        h
+    } ?: return
+    closeDesktopHttpHolder(holder)
 }
 
 actual fun xlog(msg: String) {

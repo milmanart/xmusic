@@ -4,43 +4,55 @@
 
 | Раунд | Ревьюер | Вердикт | Детали |
 |---|---|---|---|
-| 1 | **Astra 6.3 xhigh** (OpenAI-субагент, `openai/gpt-6.3-astra#xhigh`) | **REQUEST CHANGES** | 0 Critical, **4 High, 10 Medium, 3 Low**; подтверждены перенос 642 файлов без потерь, 543 теста, OTA-архив и подписи |
-| 2 | Astra 6.3 xhigh (повторно после исправлений) | *ожидает запуска/фиксации* | Запускается после коммита исправлений; итог будет дополнен |
+| 1 | **Astra 6.3 xhigh** (OpenAI-субагент, `openai/gpt-6.3-astra#xhigh`) | **REQUEST CHANGES** | 0 Critical, 4 High (H1–H4), 10 Medium (M1–M10), 3 Low (L1–L3); подтверждены перенос 642 файлов, 543 теста, OTA-архив и подписи |
+| 2 | **Astra 6.3 xhigh** (ревью `e9f8a61`) | **REQUEST CHANGES** | 0 Critical, **5 High (N1–N5), 5 Medium (N6–N10), Low**; 7 FIXED (M2, M3, M4, M7, M9, L1, L2), 10 PARTIAL |
+| 3 | Astra 6.3 xhigh (после исправлений раунда 2) | *ожидает запуска* | Запускается после коммита; итог дополняется |
 
-Предыдущие попытки: Opus 5.5 недоступен по квоте; Neon xhigh (Antigravity) прерывался квотой (`Individual quota reached`, сброс ~02:00 27.12.2026); Codex-flow не видел локальных файлов без явных прав. Рабочий канал ревью — OpenAI-субагент Astra 6.3 xhigh.
+Рабочий канал ревью — OpenAI-субагент Astra 6.3 xhigh (Opus недоступен по квоте; Neon xhigh/Antigravity упирался в квоту; Codex-flow не видел локальных файлов без явных прав).
 
-## 2. Замечания раунда 1 и исправления
+## 2. Исправления
 
-Все 17 замечаний (H1–H4, M1–M10, L1–L3) исправлены в рабочем дереве перед повторным ревью; подробная таблица — в `05-session-report.md` §2. Кратко:
+### Раунд 1 (17 замечаний)
 
-- **H1 / M10 (sync-mobile):** allowlist `<module>/src/<sourceSet>/...`, защита `old/`/`.git`/traversal/reparse points, валидация всех назначений до первой записи; канонический SHA-256 для текста (LF), бинарники byte-exact; flat-layout self-tests; манифест 114 записей (75 copy, 39 adapt), 139 assertions PASS.
-- **H2 / M6 (xcore):** `tap_start` синхронизирован с аудиоколбэком через `tap_mu_` + две генерации `sh->gen`; `Engine::play` публикует `XC_EV_DEVICE_ERROR`; `DeviceError` несёт код; `Player`/`DesktopGraph`/UI показывают причину, меняют capability `AUDIO_ENGINE` на `Unavailable(HARDWARE_MISSING)` и возвращают `Ready` после восстановления; кнопка «Повторить».
-- **H3 (ML placement):** приватный конструктор `PlacementReport` + `@ConsistentCopyVisibility`, проверка доказательств, валидация `ProviderAssignment` (`nodeCount >= 0`, `nodeFraction` конечная в `0..1`), `activeAssignments` исключает нулевые доли/узлы, `FallbackPolicy` сверяет `requested` с кандидатом (device/backend/mode), `MlCapabilities`/`AndroidFocusBridge` пересчитывают статус.
-- **H4 / M5 (ML registry):** durable receipt в `ArtifactStore`, атомарный `commitStagedWithReceipt`, при `device=null` проверяется покрытие обязательных arch-neutral файлов и ровно одной полной arch-группы; смешанные/неполные наборы отклоняются; `lifecycleMutex` сериализует activate/install-активацию/rollback/resolve, CAS защищает от ложного `FellBack`.
-- **M1 (ConnectClient):** close/stop завершают ожидающий auth сразу (`Result.failure`), `authenticate()` после close не ждёт 25 с, циклы сериализованы (`loopGeneration`, ожидание предыдущего job), CancellationException не теряет pending auth.
-- **M2 (OffloadClient):** `close()` стал `suspend`: очистка на serial dispatcher в `NonCancellable`, ожидание всеми вызывающими, проверки `closed`/`link` после приостановок, `localFocus.setActive(false)`.
-- **M3 (shutdown):** `Player.shutdown` очищает в `NonCancellable` с лимитом ~2 с; `DesktopGraph.shutdown` запускает очистку отдельной `NonCancellable`-задачей на IO и ждёт её не дольше `timeoutMs`; отмена вызывающего не отменяет очистку.
-- **M4:** Android `createAudioEngine()` возвращает новый `XCoreEngine()`.
-- **M7:** `NowPlayingPane` вернул `TrackVideo` + переключатель Обложка/Видео + `onOpenVideo`.
-- **M8:** `CONNECT_SYNC` гейтит Connect-карточку, авто-Google, QR-синхронизацию, Devices-действия/шит/пару; `dialogOpen`/`sheetOpen` совпадают с фактической отрисовкой (скрытый `FocusModelOffer` не блокирует шорткаты).
-- **M9:** stage перегенерирован, Gradle inputs/outputs объявлены; `build_windows.cmd` очищает stale CMakeCache; README обновлён (сначала native xcore, затем Gradle JNI smoke).
-- **L1 / L2 / L3:** Ctrl+F закрывает fullscreen overlay; Like в гостевом режиме без входа disabled без ложного предложения входа; документы и шапка `sync-mobile.ps1` обновлены (пути, корректные `releases/RELEASES.md`).
+Закрыты в `e9f8a61`; краткий перечень:
+- **H1/M10:** allowlist target-путей, защита `old/`/`.git`/traversal/junction, валидация всех назначений до записи; канонический текстовый SHA-256 (LF), бинарники byte-exact; 114 записей (75 copy, 39 adapt).
+- **H2/M6:** tap-захват переработан; `Engine::play` публикует `XC_EV_DEVICE_ERROR`; `Player`/`DesktopGraph`/UI показывают причину и меняют `AUDIO_ENGINE`; кнопка «Повторить».
+- **H3/H4/M5:** закрытый `PlacementReport`, валидация `ProviderAssignment`, сверка placement с кандидатом; durable receipt, проверка arch-покрытия, `lifecycleMutex`/CAS, отсутствие ложного `FellBack`.
+- **M1/M2/M3/M4:** Connect auth/close/stop; Offload close на dispatcher; shutdown с NonCancellable/bounded; Android factory.
+- **M7/M8:** видео в `NowPlayingPane`; `CONNECT_SYNC` гейтит авто-Google/Connect/Devices/QR; согласованные предикаты `dialogOpen`/`sheetOpen`.
+- **M9/M10/L1/L2/L3:** stage inputs/outputs и чистый stage, stale CMakeCache, порядок сборки в README; Ctrl+F закрывает overlay; Like без ложного sign-in; документация и заголовок sync обновлены.
 
-## 3. Фактические проверки после исправлений (27.12.2026)
+### Раунд 2 (N1–N10 + Low)
 
-- **Gradle:** `.\gradlew.bat compileKotlinDesktop compileAndroidMain desktopTest testAndroidHostTest --rerun-tasks --continue --console=plain` → **BUILD SUCCESSFUL** (166 actionable tasks, 1m39s). Desktop **320** (base 15, net 17, connect 9, audio 39, personalization 34, audiomood 2, offload 40, player 23, ui 41, ml 72, apps/desktop 28), Android host **243** (base 15, net 17, connect 9, audio 35, personalization 29, audiomood 2, offload 40, player 23, ui 5, ml 68). **Итого 563 теста, 0 failures / 0 errors / 0 skipped.**
-- **xcore:** `native\xcore\scripts\build_windows.cmd` → `xcore.dll` + `xcore_tests.exe`; `xcore_tests.exe` → **OK (0 failures)** (включая новый `test_tap_capture`). CMakeCache указывает на новый путь `C:/Users/milma/RiderProjects/xMusic/native/xcore`.
+Закрыты в текущем рабочем дереве (коммит после проверок):
+
+- **N1 (High, Kotlin/Native portability):** убраны `synchronized`/`System.nanoTime` из commonMain/commonTest. `ConnectClient` использует `platformLocked` с возвратом значений (без non-local return), тесты Offload/Player — `platformLocked`/`Platform.monoMs`. Grep по commonMain/commonTest не находит JVM-only API.
+- **N2 (High, Connect lifecycle):** один `loopMutex` на цикл подключения: новый цикл не стартует сессию, пока предыдущий не завершил NonCancellable-закрытие и teardown. `teardown(sessionGen)` очищает только RPC своего поколения; состояние сбрасывается только если сессия принадлежит этому циклу/закрытию/остановке; `stop()` захватывает pendingAuth и session под `lifecycleLock`. Добавлен реальный loopback WebSocket-брокер (`connect/src/desktopTest/.../ConnectLifecycleDesktopTest.kt`) и тесты connect → stop → start → ready, а также pair() по реальному WebSocket. Common-тест pending auth использует `HttpClient { install(WebSockets) }` и проверяет, что pair() действительно ждёт до close.
+- **N3 (High, ML snapshot/transaction):** `verifyLocked` возвращает `VerificationOutcome(result, model)` — модель строится из того же проверенного снимка файлов, store повторно не читается. `activate/rollback/resolve` работают под `lifecycleMutex`; `install` после staging берёт `lifecycleMutex`, проверяет отмену, затем в `NonCancellable` выполняет atomic commit+receipt+bookkeeping. Отмена на ожидании mutex/до commit абортит staging (gated-commit тест).
+- **N4 (High, placement evidence):** `ProviderAssignment` помечает противоречивые `nodeCount`/`nodeFraction`, считает их активными; `PlacementReport` — immutable snapshots (обычный class, defensive copy evidence/assignments), противоречия не дают `Verified`/`Mixed` (strict CPU → `Failed`). `MlCompatibility` отклоняет inconsistent `backend.accelerator != device.accelerator` (`INVALID_DEVICE`); `FallbackPolicy` строит expected requested из device/accelerator/mode; `AndroidFocusBridge` пересчитывает GPU Verified/Mixed.
+- **N5 (High, receipt semantics):** receipt v2 (`arch=`, `npu=`, `soc=`, `file=`) фиксирует измерения применимости; один критерий applicable для install/verify; Android `arm64-v8a` + `73` принимается. Receiptless с двумя arch-группами/неполной группой отклоняется; legacy v1 принимается только для arch-neutral. `commitStagedWithReceipt` обязателен (abstract) и атомарен в `InMemoryArtifactStore`; добавлен `FileArtifactStore` (desktop) с atomically published directory+`.receipt` и тестом durability/перезапуска.
+- **N6 (Med, CRLF Apply):** `Get-Sha256Hex -ModePath Destination` в `Copy-FileAtomic`; тесты реального CRLF Apply/restore и binary copy.
+- **N7 (Med, idle shutdown):** `stopping_` подавляет miniaudio stopped-notification при штатной остановке; native-тест на intentional/unexpected notification.
+- **N8 (Med, retry):** `retryAudioDevice()` ставится в serial dispatcher (`scope.launch { retryAudioDeviceNow() }`); ошибка не очищается до подтверждённого `PLAYING` (убрано раннее очищение из playNow/retry).
+- **N9 (Med, process-wide cleanup):** `DesktopGraph` больше не вызывает `shutdownAudioEngine()`; HTTP client через `acquireHttpClient()/releaseHttpClient()` refcount; `Main.kt` сохраняет размер окна в `Dispatchers.IO`; тест successor-графа после timeout-очистки.
+- **N10 (Med, Android CMake):** `log`/`dl`/`m` линкуются к `xcore_tests_core`/`xcore_tests` в Android-конфигурации; тестовый define добавлен и `xcore_tests`.
+- **Low:** sync-тесты усилены (реальный junction, manifest path protection, invalid file/dir combos, binary mode/hash asserts, mixed-manifest с реально необходимой записью); QR-флаги сбрасываются при отзыве capability, BackHandler'ы используют точные предикаты; `OffloadClient.close()` джойнит scope job; `04-mac-ios-checklist.md` обновлён (пути от корня, `OK (0 failures)`, dylib smoke).
+
+## 3. Фактические проверки (27.12.2026, после раунда 2)
+
+- **Gradle:** `.\gradlew.bat compileKotlinDesktop compileAndroidMain desktopTest testAndroidHostTest --rerun-tasks --continue --console=plain` → **BUILD SUCCESSFUL** (166 tasks, 1m29s). Desktop **327** (base 15, net 17, connect 11 [вкл. 2 real-WS desktop], audio 39, personalization 34, audiomood 2, offload 40, player 23, ui 41, ml 76 [вкл. FileArtifactStoreTest], apps/desktop 29), Android host **246** (base 15, net 17, connect 9, audio 35, personalization 29, audiomood 2, offload 40, player 23, ui 5, ml 71). **Итого 573 теста, 0 failures / 0 errors / 0 skipped.**
+- **xcore:** `native\xcore\scripts\build_windows.cmd` → `xcore.dll` + `xcore_tests.exe`; `xcore_tests.exe` → **OK (0 failures)** (`test_tap_capture`, `test_tap_concurrent_restart`, `test_device_notification_suppresses_deliberate_stop`, `test_host_handoff`). CMakeCache указывает на новый путь.
 - **JNI smoke:** 4 теста в `:audio:desktopTest` на реальной `xcore.dll` — PASS.
-- **Desktop stage/smoke:** `:apps:desktop:stageDesktopRuntime` → 88 jar, `jvmArgs.txt` без старых путей `unified/`; `apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000` → **exit 0**, elapsed ~6.3 с, `firstFrameMs=2625`, `uptimeMs=5685`, `heapUsedMiB=35.7`, `xcoreVersion="xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)"`, `audioEngine="Ready"`.
-- **Sync:** `test-sync-mobile.ps1` → **PASS (139 assertions, 0 failed)**; `sync-mobile.ps1 -Mode Check` → **PASS** (114 ok, 0 errors, 0 warnings, 0 unlisted); манифест 75 copy / 39 adapt.
-- **Root pytest (`old/xmusic-desktop`):** не перезапускался после правок (старый код/тесты не менялись); ранее 313 passed, 3 skipped, 2 failed по среде (Discord.exe 1.0.9275; флейк GPU-таймера, одиночно проходит).
+- **Desktop stage/smoke:** `:apps:desktop:stageDesktopRuntime` → 88 jar; `apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000` → **exit 0**, elapsed ~7.3 с, `firstFrameMs=3312`, `uptimeMs=6380`, `heapUsedMiB=36.2`, `xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)`, `audioEngine="Ready"`.
+- **Sync:** `test-sync-mobile.ps1` → **PASS (159 assertions, 0 failed)**; `sync-mobile.ps1 -Mode Check` → **PASS** (114 ok, 0 errors/warnings/unlisted; 75 copy / 39 adapt).
+- **Root pytest (`old/xmusic-desktop`):** не перезапускался (старый код/тесты не менялись); ранее 313 passed, 3 skipped, 2 failed по среде (Discord.exe 1.0.9275; флейк GPU-таймера).
 
 ## 4. Известные ограничения / блокеры
 
-- Нет Mac/Xcode: iOS/macOS сборка и реальные проверки не выполнялись.
-- Нет Android-устройств (`adb devices` пуст): Android host-приложение остаётся в `old/xmusic-mobile/androidApp`, в основном репозитории только `compileAndroidMain` и JVM host-тесты; реальные QNN/LiteRT/energy/soak не проверялись.
+- Нет Mac/Xcode: iOS/macOS сборка и реальные проверки не выполнялись (commonTest очищен от JVM-only API; `04-mac-ios-checklist.md` обновлён).
+- Нет Android-устройств (`adb devices` пуст): Android host-приложение остаётся в `old/xmusic-mobile/androidApp`, в основном репозитории только `compileAndroidMain` и host-тесты; реальные QNN/LiteRT/energy/soak не проверялись.
 - Desktop: реальные ML-адаптеры (ORT/DirectML), C++ FIR DSP, Connect/Focus/RTC, downloads/OTA/tray/SMTC/sleep inhibit не подключены и честно отражены как `Unavailable`.
-- Полный root pytest упирается в окружение (установленный Discord.exe).
+- Root pytest упирается в окружение (установленный Discord.exe).
 
 ## 5. Как воспроизвести проверки
 

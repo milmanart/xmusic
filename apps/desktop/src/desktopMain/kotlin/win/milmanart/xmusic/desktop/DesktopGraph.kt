@@ -14,14 +14,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import win.milmanart.xmusic.AppLanguage
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.acquireHttpClient
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.createAudioEngine
-import win.milmanart.xmusic.audio.shutdownAudioEngine
 import win.milmanart.xmusic.capability.CapabilityRegistry
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
-import win.milmanart.xmusic.closeHttpClient
+import win.milmanart.xmusic.releaseHttpClient
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.personalization.ChoiceTracker
@@ -65,7 +65,7 @@ class DesktopGraph private constructor(
     val engine: AudioEngine,
     /** Non-null when native engine creation failed (diagnostics; also attached to [UnavailableAudioEngine.cause]). */
     val engineFailure: Throwable?,
-    /** Process HTTP client from `Platform.httpClient()` (closed by [closeHttpClient] on shutdown). */
+    /** Process HTTP client acquired via [acquireHttpClient] (released on shutdown). */
     val http: HttpClient,
     /** Guest-only InnerTube (`jsSolver = null`, never signed in). */
     val yt: InnerTube,
@@ -195,9 +195,6 @@ class DesktopGraph private constructor(
             runCatching { engine.close() }
                 .onFailure { xlog("desktop: audio engine close failed (${it::class.simpleName})") }
         }
-        // Safety net for any other engine created through createAudioEngine() in this process.
-        runCatching { shutdownAudioEngine() }
-            .onFailure { xlog("desktop: shutdownAudioEngine failed (${it::class.simpleName})") }
 
         // Session-only secret: drop it when the app stops (nothing is persisted to the profile).
         runCatching { secrets.clear() }
@@ -205,9 +202,9 @@ class DesktopGraph private constructor(
         // The engine is closed: do not keep claiming AUDIO_ENGINE is ready.
         runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, FeatureState.Unknown) }
 
-        // Releases OkHttp dispatcher/connection pool so no non-daemon threads keep the JVM alive.
-        runCatching { closeHttpClient() }
-            .onFailure { xlog("desktop: closeHttpClient failed (${it::class.simpleName})") }
+        // Releases this graph's HTTP client reference; a successor graph keeps the shared client alive.
+        runCatching { releaseHttpClient() }
+            .onFailure { xlog("desktop: releaseHttpClient failed (${it::class.simpleName})") }
 
         runCatching { prefs.flush() }
             .onFailure { xlog("desktop: prefs flush failed (${it::class.simpleName})") }
@@ -275,8 +272,8 @@ class DesktopGraph private constructor(
             val secrets = DesktopSecretStore()
             val capabilities = CapabilityRegistry()
 
-            // Platform.httpClient(): OkHttp, no disk cache; shared process-wide and closed on shutdown.
-            val http = Platform.httpClient()
+            // Shared OkHttp client (no disk cache) with owner reference counting; released on shutdown.
+            val http = acquireHttpClient()
             // Guest-only: no JS challenge solver, no cookies, never signed in.
             val yt = InnerTube(http, prefs, jsSolver = null)
 

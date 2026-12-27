@@ -158,6 +158,38 @@ class PlacementAndBenchmarkTest {
     }
 
     @Test
+    fun contradictoryAssignmentsAndMutableInputsCannotForgeVerified() {
+        val hybrid = requested(Accelerator.NPU, Backend.ORT_QNN_HTP, strict = false)
+        val strict = requested(Accelerator.NPU, Backend.ORT_QNN_HTP, strict = true)
+        // nodeCount=1 and nodeFraction=0 are contradictory: never silently ignore the CPU report.
+        val contradictory = ActualPlacement(
+            listOf(
+                ProviderAssignment("QNNExecutionProvider", Accelerator.NPU, nodeCount = 42, nodeFraction = 1.0),
+                ProviderAssignment("CPUExecutionProvider", Accelerator.CPU, nodeCount = 1, nodeFraction = 0.0),
+            )
+        )
+        val contradictoryReport = PlacementReport.assess(hybrid, contradictory, profilerEvidence())
+        assertEquals(PlacementStatus.Unknown, contradictoryReport.status)
+        assertFalse(contradictoryReport.isVerified)
+        val strictReport = PlacementReport.assess(strict, contradictory, profilerEvidence())
+        assertEquals(PlacementStatus.Failed, strictReport.status)
+        assertFalse(strictReport.isVerified)
+
+        // A report snapshots caller-owned lists; mutating them afterwards cannot change facts.
+        val evidenceList = mutableListOf(PlacementEvidence(PlacementEvidenceKind.PROFILER_NODE_ASSIGNMENT, "profiler"))
+        val assignmentList = mutableListOf(
+            ProviderAssignment("QNNExecutionProvider", Accelerator.NPU, nodeCount = 42, nodeFraction = 1.0)
+        )
+        val report = PlacementReport.assess(hybrid, ActualPlacement(assignmentList), evidenceList)
+        assertTrue(report.isVerified)
+        evidenceList.clear()
+        assignmentList.clear()
+        assertTrue(report.evidence.isNotEmpty(), "evidence must be snapshotted")
+        assertEquals(1, report.actual.assignments.size, "assignments must be snapshotted")
+        assertEquals(PlacementStatus.Verified, report.recomputedStatus())
+    }
+
+    @Test
     fun benchmarkPercentilesRealtimeFactorAndGuidelineThreshold() {
         val result = BenchmarkResult(
             modelId = "focus-mdx",

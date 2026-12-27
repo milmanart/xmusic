@@ -207,6 +207,10 @@ class AndroidFocusBridge(
         val gpuActive = s.state == AndroidFocusEngineState.ACTIVE && label != null &&
             (label.contains("gpu", ignoreCase = true))
         val gpuPlacement = placement?.requested?.accelerator == Accelerator.GPU
+        val gpuVerified = gpuPlacement && placement?.status == PlacementStatus.Verified &&
+            placement?.recomputedStatus() == PlacementStatus.Verified
+        val gpuMixed = gpuPlacement && placement?.status == PlacementStatus.Mixed &&
+            placement?.recomputedStatus() == PlacementStatus.Mixed
         return when (s.gpuProbe) {
             null -> if (gpuActive) FeatureState.Degraded(
                 ReasonCode.PLACEMENT_UNVERIFIED,
@@ -223,9 +227,9 @@ class AndroidFocusBridge(
                 FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, "LiteRT GPU accelerator is not available")
             }
             true -> when {
-                gpuActive && gpuPlacement && placement.status == PlacementStatus.Verified ->
+                gpuActive && gpuPlacement && gpuVerified ->
                     FeatureState.Ready(label)
-                gpuActive && gpuPlacement && placement.status == PlacementStatus.Mixed -> FeatureState.Degraded(
+                gpuActive && gpuPlacement && gpuMixed -> FeatureState.Degraded(
                     ReasonCode.PLACEMENT_UNVERIFIED,
                     "GPU is active but part of the graph runs on CPU",
                     label,

@@ -231,6 +231,8 @@ class OffloadClient(
                         scope.cancel()
                     }
                 }
+                // Completion means every child coroutine (tick loop, link watchers, signalling) has terminated.
+                scope.coroutineContext[Job]?.join()
             }
         } finally {
             closeDone.complete(Unit)

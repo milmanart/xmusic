@@ -275,6 +275,8 @@ fun App(
         val gatedQrYouTubeSync: (suspend () -> Result<Unit>)? =
             if (signInAllowed && connectAllowed) onQrYouTubeSync else null
         val gatedShowYtSyncQr: (() -> Unit)? = if (signInAllowed && connectAllowed) onShowYtSyncQr else null
+        val qrSyncAllowed = gatedQrYouTubeSync != null
+        val showYtQrAllowed = gatedShowYtSyncQr != null
         PlatformSystemBars(dark = x.dark)
         // A new language: YouTube texts must be fetched again (hl), so the page cache starts over.
         val cache = remember(Lang.current) { PageCache() }
@@ -408,10 +410,13 @@ fun App(
             showYtSyncQr = false
             onCloseYtSyncQr?.invoke()
         }
-        PlatformBackHandler(enabled = showQrSyncSheet) { showQrSyncSheet = false }
-        PlatformBackHandler(enabled = !showQrSyncSheet && showDevices && connectAllowed) { showDevices = false }
-        PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && showYtSyncQr && gatedShowYtSyncQr != null) { closeYtSyncQr() }
-        PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && !showYtSyncQr && route.page == Page.COLLECTION && !expanded) { leaveCollection() }
+        PlatformBackHandler(enabled = showQrSyncSheet && qrSyncAllowed) { showQrSyncSheet = false }
+        PlatformBackHandler(enabled = !(showQrSyncSheet && qrSyncAllowed) && showDevices && connectAllowed) { showDevices = false }
+        PlatformBackHandler(enabled = !(showQrSyncSheet && qrSyncAllowed) && !(showDevices && connectAllowed) && showYtSyncQr && showYtQrAllowed) { closeYtSyncQr() }
+        PlatformBackHandler(
+            enabled = !(showQrSyncSheet && qrSyncAllowed) && !(showDevices && connectAllowed) &&
+                !(showYtSyncQr && showYtQrAllowed) && route.page == Page.COLLECTION && !expanded,
+        ) { leaveCollection() }
 
         val toasts = remember { mutableStateListOf<ToastMsg>() }
         var nextToastId by remember { mutableLongStateOf(1L) }
@@ -468,8 +473,13 @@ fun App(
                 runQuickGoogleQrSignIn()
             }
         }
-        LaunchedEffect(connectAllowed) {
+        LaunchedEffect(connectAllowed, qrSyncAllowed, showYtQrAllowed) {
             if (!connectAllowed) showDevices = false
+            if (!qrSyncAllowed && showQrSyncSheet) {
+                showQrSyncSheet = false
+                qrAutoLaunch = false
+            }
+            if (!showYtQrAllowed && showYtSyncQr) closeYtSyncQr()
         }
         LaunchedEffect(Unit) {
             player.toasts.collect { msg -> pushToast(msg) }

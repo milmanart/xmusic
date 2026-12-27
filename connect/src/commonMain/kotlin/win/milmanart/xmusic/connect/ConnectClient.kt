@@ -152,6 +152,7 @@ class ConnectClient(
     private var loopJob: Job? = null
     @Volatile
     private var loopGeneration = 0L
+    private val loopMutex = Mutex()
     @Volatile
     private var lastRxMs = 0L
     @Volatile
@@ -215,44 +216,54 @@ class ConnectClient(
 
     /** Opens the link (idempotent). Does nothing but idle until there is a device token or a [pair]/[signInGoogle]. */
     fun start() {
-        val previous: Job?
-        val gen: Long
-        synchronized(lifecycleLock) {
-            if (closed || started.value) return
-            started.value = true
-            previous = loopJob
-            gen = ++loopGeneration
-            loopJob = scope.launch {
-                // A previous loop may still be unwinding a NonCancellable socket close; never overlap loops.
-                if (previous != null) runCatching { previous.join() }
-                if (!started.value || closed || loopGeneration != gen) return@launch
-                runLoop(gen)
+        val gen: Long? = platformLocked(lifecycleLock) {
+            if (closed || started.value) {
+                null
+            } else {
+                started.value = true
+                ++loopGeneration
             }
         }
+        if (gen == null) return
+        // LAZY: assign loopJob under the lock before the body can inspect lifecycle state.
+        val job = scope.launch(start = CoroutineStart.LAZY) { runLoop(gen) }
+        val accepted = platformLocked(lifecycleLock) {
+            if (closed || !started.value || loopGeneration != gen) {
+                false
+            } else {
+                loopJob = job
+                true
+            }
+        }
+        if (accepted) job.start() else job.cancel()
     }
 
     /** Closes the socket and stops reconnecting. The token stays, so a later [start] links again. */
     fun stop() {
-        val job: Job?
-        synchronized(lifecycleLock) {
-            if (!started.value) return
-            started.value = false
-            loopGeneration++
-            job = loopJob
-            loopJob = null
+        val snapshot: Triple<Job?, PendingAuth?, DefaultClientWebSocketSession?>? = platformLocked(lifecycleLock) {
+            if (!started.value) {
+                null
+            } else {
+                started.value = false
+                loopGeneration++
+                val job = loopJob
+                loopJob = null
+                val pending = platformLocked(closeLock) {
+                    val auth = pendingAuth.value
+                    pendingAuth.value = null
+                    auth
+                }
+                Triple(job, pending, session.value)
+            }
         }
+        if (snapshot == null) return
+        val (job, pending, s) = snapshot
         job?.cancel()
-        val pending = platformLocked(closeLock) {
-            val p = pendingAuth.value
-            pendingAuth.value = null
-            p
-        }
         pending?.let { auth ->
             if (!auth.result.isCompleted) {
                 auth.result.complete(Result.failure(ConnectException("disconnected", "Connection stopped")))
             }
         }
-        val s = session.value
         if (s != null) {
             scope.launch {
                 runCatching { withTimeoutOrNull(500) { s.close(CloseReason(CloseReason.Codes.NORMAL, "client closing")) } }
@@ -264,7 +275,9 @@ class ConnectClient(
     /** Final shutdown: stops reconnecting, closes the socket, cancels background scopes and completes waiting auth. Idempotent. */
     fun close() {
         val (first, pendingToFail) = platformLocked(closeLock) {
-            if (closed) false to null else {
+            if (closed) {
+                false to null
+            } else {
                 closed = true
                 val p = pendingAuth.value
                 pendingAuth.value = null
@@ -272,12 +285,12 @@ class ConnectClient(
             }
         }
         if (!first) return
-        val job: Job?
-        synchronized(lifecycleLock) {
+        val job: Job? = platformLocked(lifecycleLock) {
             started.value = false
             loopGeneration++
-            job = loopJob
+            val j = loopJob
             loopJob = null
+            j
         }
         job?.cancel()
         capsUpdateJob?.cancel()
@@ -828,6 +841,15 @@ class ConnectClient(
     // ---- connection loop -----------------------------------------------------------------------------------------
 
     private suspend fun runLoop(gen: Long) {
+        // One connection loop at a time: a successor waits until the previous session's non-cancellable
+        // socket shutdown and teardown have completely finished, including while it was suspended.
+        loopMutex.withLock {
+            if (!started.value || closed || loopGeneration != gen) return@withLock
+            runLoopLocked(gen)
+        }
+    }
+
+    private suspend fun runLoopLocked(gen: Long) {
         var attempt = 0
         while (currentCoroutineContext().isActive && started.value && loopGeneration == gen) {
             val auth = platformLocked(closeLock) {
@@ -890,8 +912,6 @@ class ConnectClient(
                 }
                 setError(e)
                 failAuth(auth, e)
-            } finally {
-                withContext(NonCancellable) { teardown() }
             }
 
             if (!started.value || loopGeneration != gen) break
@@ -972,8 +992,11 @@ class ConnectClient(
                 }
             }
         } finally {
-            session.compareAndSet(s, null)
-            mutate { connected = false; ready = false; devices = emptyList() }
+            val owned = session.compareAndSet(s, null)
+            if (owned || closed || !started.value) {
+                mutate { connected = false; ready = false; devices = emptyList() }
+            }
+            teardown(gen)
             // The socket must not stay open when auth or hello threw; nothing has to wait for it, either.
             withContext(NonCancellable) {
                 runCatching { withTimeoutOrNull(1_000) { s.close() } }
@@ -1376,13 +1399,12 @@ class ConnectClient(
         s.send(Frame.Text(obj.toString()))
     }
 
-    private suspend fun teardown() {
-        session.value = null
-        mutate { connected = false; ready = false; devices = emptyList() }
+    private suspend fun teardown(sessionGen: Long) {
         val lost = ConnectException("disconnected", "connection lost")
         val waiting = rpcLock.withLock {
-            val all = pendingRpc.values.toList()
-            pendingRpc.clear()
+            val all = pendingRpc.filterValues { it.sessionGen == sessionGen }.values.toList()
+            val staleKeys = pendingRpc.filterValues { it.sessionGen == sessionGen }.keys.toList()
+            staleKeys.forEach { pendingRpc.remove(it) }
             all
         }
         waiting.forEach { if (!it.deferred.isCompleted) it.deferred.completeExceptionally(lost) }

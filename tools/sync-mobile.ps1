@@ -152,11 +152,12 @@ function Test-TextHashPath {
 # Canonical text hash: CRLF/CR and LF are equivalent for text files so a fresh checkout with
 # different core.autocrlf settings keeps the manifest valid. Binary files are hashed byte-for-byte.
 function Get-Sha256Hex {
-    param([string]$Path)
+    param([string]$Path, [string]$ModePath = '')
+    if ([string]::IsNullOrWhiteSpace($ModePath)) { $ModePath = $Path }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $raw = [System.IO.File]::ReadAllBytes($Path)
-        if (Test-TextHashPath -Path $Path) {
+        if (Test-TextHashPath -Path $ModePath) {
             $out = New-Object System.Collections.Generic.List[byte]($raw.Length)
             $i = 0
             while ($i -lt $raw.Length) {
@@ -187,22 +188,77 @@ function Assert-SafeTargetPath {
     if ($allowedModules -notcontains $parts[0]) { throw "target module '$($parts[0])' is not allowed: $TargetRel" }
     if ($parts[1] -ne 'src') { throw "target path must start with <module>/src/: $TargetRel" }
     if ($allowedSets -notcontains $parts[2]) { throw "target source set '$($parts[2])' is not allowed: $TargetRel" }
+    foreach ($segment in $parts) {
+        if ($segment -ieq '.git') { throw "target path contains protected .git segment: $TargetRel" }
+    }
     $full = Resolve-UnderRoot -Root $UnifiedDir -RelativePath $TargetRel
     if (Test-PathInside -Path $full -Root $MobileDir) {
         throw "target resolves inside the read-only upstream repository: $TargetRel"
     }
-    # Reject existing junction/symlink segments so writes cannot escape the target root through a reparse point.
+    # Reject existing junction/symlink segments and invalid file/directory combinations so writes cannot
+    # escape through a reparse point or fail after an earlier entry was already copied.
     $cur = [System.IO.Path]::GetFullPath($UnifiedDir).TrimEnd([char[]]@('\', '/'))
-    foreach ($seg in $parts) {
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $seg = $parts[$i]
         $cur = Join-Path $cur $seg
         if (Test-Path -LiteralPath $cur) {
             $attr = [System.IO.File]::GetAttributes($cur)
             if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                 throw "target path traverses a reparse point/junction: $TargetRel"
             }
+            $isLast = ($i -eq ($parts.Count - 1))
+            if (-not $isLast) {
+                if (($attr -band [System.IO.FileAttributes]::Directory) -eq 0) {
+                    throw "target path parent segment is not a directory: $TargetRel"
+                }
+            } elseif (($attr -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                throw "target path is an existing directory, not a file: $TargetRel"
+            }
         }
     }
     return $full
+}
+
+function Assert-SafeManifestPath {
+    param([string]$ManifestPath, [string]$RepoRoot, [string]$MobileDir)
+    $full = [System.IO.Path]::GetFullPath($ManifestPath)
+    if (Test-PathInside -Path $full -Root $MobileDir) {
+        throw "refusing to use a manifest inside mobile/ (upstream is read-only): $full"
+    }
+    $repoFull = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd([char[]]@('\', '/'))
+    $insideRepo = Test-PathInside -Path $full -Root $repoFull
+    $segments = @()
+    $cur = $repoFull
+    if ($insideRepo) {
+        $rel = $full.Substring($repoFull.Length + 1)
+        $segments = $rel.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
+        if ($segments.Count -gt 0 -and ($segments[0] -ieq 'old' -or $segments[0] -ieq '.git')) {
+            throw "refusing to write a manifest inside protected repository path: $full"
+        }
+    } else {
+        # Explicit manifests outside the repository are allowed (tests/tools), but never under .git.
+        $rootPath = [System.IO.Path]::GetPathRoot($full)
+        $segments = $full.Substring($rootPath.Length).Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
+    }
+    for ($i = 0; $i -lt $segments.Count; $i++) {
+        $seg = $segments[$i]
+        if ($seg -ieq '.git') { throw "refusing to use a manifest inside .git: $full" }
+        $cur = $cur + [System.IO.Path]::DirectorySeparatorChar + $seg
+        $isLast = ($i -eq ($segments.Count - 1))
+        if (Test-Path -LiteralPath $cur) {
+            $attr = [System.IO.File]::GetAttributes($cur)
+            if ($insideRepo -and (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "manifest path traverses a reparse point/junction: $full"
+            }
+            if (-not $isLast) {
+                if (($attr -band [System.IO.FileAttributes]::Directory) -eq 0) {
+                    throw "manifest path parent segment is not a directory: $full"
+                }
+            } elseif (($attr -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                throw "manifest path is an existing directory, not a file: $full"
+            }
+        }
+    }
 }
 
 function ConvertTo-NormalizedRelativePath {
@@ -276,7 +332,9 @@ function Copy-FileAtomic {
     $tmp = Join-Path $dir ('.' + $leaf + '.sync-tmp-' + [System.Guid]::NewGuid().ToString('N').Substring(0, 10))
     try {
         [System.IO.File]::Copy($Source, $tmp, $true)
-        $tmpHash = Get-Sha256Hex -Path $tmp
+        # Hash the temp copy with the destination's extension: the temp name is extension-less and
+        # would otherwise be treated as binary, breaking canonical CRLF/LF text verification.
+        $tmpHash = Get-Sha256Hex -Path $tmp -ModePath $Destination
         if ($tmpHash -ne $ExpectedHash) {
             throw "post-copy verification failed (temp hash $tmpHash != upstream $ExpectedHash)"
         }
@@ -1024,9 +1082,7 @@ try {
     $mobileDir = [System.IO.Path]::GetFullPath((Join-Path $resolvedRepoRoot $mobileRelative))
     $unifiedDir = [System.IO.Path]::GetFullPath((Join-Path $resolvedRepoRoot $unifiedRelative))
 
-    if (Test-PathInside -Path $resolvedManifest -Root $mobileDir) {
-        throw "refusing to use a manifest inside mobile/ (upstream is read-only): $resolvedManifest"
-    }
+    Assert-SafeManifestPath -ManifestPath $resolvedManifest -RepoRoot $resolvedRepoRoot -MobileDir $mobileDir
 
     $isDryRun = $false
     if ($WhatIf) { $isDryRun = $true }

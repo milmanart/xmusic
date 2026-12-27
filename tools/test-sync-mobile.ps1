@@ -642,16 +642,54 @@ try {
     $crlfDoc = Read-TestManifest -Path (Join-Path $crlfTools 'upstream-manifest.json')
     $crlfEntry = Get-TestEntry $crlfDoc 'ui/src/commonMain/kotlin/win/milmanart/xmusic/qr/Qr.kt'
     Assert-True ($gCode -eq 0 -and (Get-Mode $crlfEntry) -eq 'copy') 'CRLF upstream vs LF target regenerates as copy (canonical text)' $gOut
-    Write-BytesFile -Path $binTgt -Bytes ([byte[]]@(0x0D, 0x0A, 0x00, 0xFF))
+    $binEntry = Get-TestEntry $crlfDoc 'ui/src/commonMain/composeResources/drawable/raw.bin'
+    Assert-True ($null -ne $binEntry -and (Get-Mode $binEntry) -eq 'adapt') 'differing binary resource is recorded as adapt' ($crlfDoc | ConvertTo-Json -Compress)
+    Assert-True ($binEntry.upstreamSha256 -eq (Get-TestSha -Path $binUp)) 'binary upstream hash is byte-exact raw SHA-256' "entry=$($binEntry.upstreamSha256) raw=$(Get-TestSha -Path $binUp)"
+
+    # Real Apply/restore of a CRLF source into a missing target must pass post-copy canonical verification.
+    Remove-Item -LiteralPath $crlfTgt -Force
     $ErrorActionPreference = 'Continue'
     try {
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Apply 2>&1
+        $aCode = $LASTEXITCODE
+        $aOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
         $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Check 2>&1
         $cCode = $LASTEXITCODE
         $cOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
     } finally {
         $ErrorActionPreference = $prev
     }
-    Assert-True ($cCode -eq 0) 'binary resource differing from upstream is unlisted and does not break text Check' $cOut
+    Assert-True ($aCode -eq 0) 'CRLF Apply restores a missing text target' $aOut
+    Assert-True ((Test-Path -LiteralPath $crlfTgt -PathType Leaf) -and ((Get-TestSha -Path $crlfTgt) -eq (Get-TestSha -Path $crlfUp))) 'CRLF Apply copies exact upstream bytes' $aOut
+    Assert-True ($cCode -eq 0) 'Check passes after CRLF Apply restore' $cOut
+
+    # Restore missing binary target too; Copy-FileAtomic must still verify binary bytes byte-exactly.
+    Remove-Item -LiteralPath $binTgt -Force
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Apply 2>&1
+        $aCode = $LASTEXITCODE
+        $aOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    Assert-True ($aCode -eq 0 -or $aOut -match 'adapt') 'Apply leaves adapt binary target untouched' $aOut
+    Write-BytesFile -Path $binTgt -Bytes ([byte[]]@(0x0D, 0x0A, 0x00, 0xFF))
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Generate 2>&1
+        $gCode = $LASTEXITCODE
+        $gOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Check 2>&1
+        $cCode = $LASTEXITCODE
+        $cOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $crlfDoc = Read-TestManifest -Path (Join-Path $crlfTools 'upstream-manifest.json')
+    $binEntry = Get-TestEntry $crlfDoc 'ui/src/commonMain/composeResources/drawable/raw.bin'
+    Assert-True ($gCode -eq 0 -and (Get-Mode $binEntry) -eq 'copy') 'byte-identical binary target regenerates as copy' $gOut
+    Assert-True ($cCode -eq 0) 'Check passes for byte-exact binary copy' $cOut
 
     # --- Scenario 11: Flat layout (main repo) target allowlist + upstream immutability ------------
     Set-Scenario '11. Flat layout: only <module>/src/<sourceSet>/ targets are writable; old/ is protected'
@@ -688,11 +726,19 @@ try {
     $flatDoc = Read-TestManifest -Path $flatManifest
     $flatEntry = Get-TestEntry $flatDoc 'ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt'
     $flatSha = $flatEntry.upstreamSha256
+    # Invalid file/directory combinations: a parent segment that is a file, and a final target that is a directory.
+    $blocker = Join-Path $flatRepo 'ui\src\commonMain\kotlin\win\milmanart\xmusic\blocker'
+    Write-AsciiFile -Path $blocker -Text 'not a directory'
+    $dirTarget = Join-Path $flatRepo 'ui\src\commonMain\kotlin\win\milmanart\xmusic\DirTarget.kt'
+    [void](New-Item -ItemType Directory -Path $dirTarget -Force)
     $badTargets = @(
         'old/xmusic-mobile/shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/Evil.kt',
         '.git/config',
         'ui/src/commonMain/../../old/xmusic-mobile/shared/src/Evil.kt',
-        'apps/desktop/src/desktopMain/Evil.kt'
+        'apps/desktop/src/desktopMain/Evil.kt',
+        'ui/src/commonMain/kotlin/win/.git/Evil.kt',
+        'ui/src/commonMain/kotlin/win/milmanart/xmusic/blocker/Evil.kt',
+        'ui/src/commonMain/kotlin/win/milmanart/xmusic/DirTarget.kt'
     )
     foreach ($badT in $badTargets) {
         $bad = [ordered]@{
@@ -712,10 +758,65 @@ try {
             $ErrorActionPreference = $prev
         }
         Assert-True ($aCode -ne 0) "Apply rejects unsafe target '$badT'" $aOut
-        Assert-True ($aOut -match 'not allowed|invalid path|escapes|reparse|src|must start') "Apply explains rejection for '$badT'" $aOut
+        Assert-True ($aOut -match 'not allowed|invalid path|escapes|reparse|src|must start|not a directory|existing directory|protected \.git') "Apply explains rejection for '$badT'" $aOut
     }
     Assert-True ((Get-TestSha -Path $flatUp) -eq $flatUpHash) 'upstream file in old/ is unchanged after rejected Apply attempts'
 
+    # Junction inside target tree must be rejected (no traversal through reparse points).
+    $juncBase = Join-Path $flatRepo 'ui\src\commonMain\kotlin\win\milmanart\xmusic'
+    $juncPath = Join-Path $juncBase 'junc'
+    if (-not (Test-Path -LiteralPath $juncBase)) { [void](New-Item -ItemType Directory -Path $juncBase -Force) }
+    $outsideDir = Join-Path $tempRoot 'outside-junction'
+    [void](New-Item -ItemType Directory -Path $outsideDir -Force)
+    $junctionOk = $false
+    try {
+        [void](New-Item -ItemType Junction -Path $juncPath -Target $outsideDir -ErrorAction Stop)
+        $junctionOk = $true
+    } catch { $junctionOk = $false }
+    if ($junctionOk) {
+        $jManifest = [ordered]@{
+            schemaVersion = 1
+            entries = @(
+                [ordered]@{ upstream = 'shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt'; target = 'ui/src/commonMain/kotlin/win/milmanart/xmusic/junc/Evil.kt'; mode = 'copy'; upstreamSha256 = $flatSha; note = 'junction' }
+            )
+        }
+        $jm = Join-Path $flatTools 'junction.json'
+        Write-AsciiFile -Path $jm -Text (ConvertTo-Json -InputObject $jManifest -Depth 5)
+        $ErrorActionPreference = 'Continue'
+        try {
+            $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $flatScript -Mode Apply -ManifestPath $jm 2>&1
+            $jCode = $LASTEXITCODE
+            $jOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        Assert-True ($jCode -ne 0) 'Apply rejects target traversing a junction' $jOut
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outsideDir 'Evil.kt'))) 'rejected junction write does not create outside file' $jOut
+        cmd /c rmdir "$juncPath" | Out-Null
+    } else {
+        Assert-True $false 'could not create junction fixture for safety test'
+    }
+
+    # Manifest destination must be protected from mobile/, .git/ and old/.
+    $gitDir = Join-Path $flatRepo '.git'
+    [void](New-Item -ItemType Directory -Path $gitDir -Force)
+    $oldOther = Join-Path $flatRepo 'old\other'
+    [void](New-Item -ItemType Directory -Path $oldOther -Force)
+    foreach ($protectedManifest in @((Join-Path $gitDir 'manifest.json'), (Join-Path $oldOther 'manifest.json'))) {
+        $ErrorActionPreference = 'Continue'
+        try {
+            $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $flatScript -Mode Generate -ManifestPath $protectedManifest 2>&1
+            $pCode = $LASTEXITCODE
+            $pOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        Assert-True ($pCode -ne 0 -and $pOut -match 'refusing') "Generate refuses manifest inside protected path '$protectedManifest'" $pOut
+        Assert-True (-not (Test-Path -LiteralPath $protectedManifest)) "protected manifest path was not created: $protectedManifest"
+    }
+
+    # A valid first entry that actually needs a copy must still stay untouched when another entry is unsafe.
+    Write-AsciiFile -Path $flatUp -Text "package win.milmanart.xmusic.ui`n`nclass AppV2`n"
     $mixed = [ordered]@{
         schemaVersion = 1
         entries = @(
@@ -726,6 +827,7 @@ try {
     $mm = Join-Path $flatTools 'mixed.json'
     Write-AsciiFile -Path $mm -Text (ConvertTo-Json -InputObject $mixed -Depth 5)
     $flatTgtBefore = Get-TestSha -Path $flatTgt
+    $mmBefore = Get-TestSha -Path $mm
     $ErrorActionPreference = 'Continue'
     try {
         $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $flatScript -Mode Apply -ManifestPath $mm 2>&1
@@ -735,7 +837,8 @@ try {
         $ErrorActionPreference = $prev
     }
     Assert-True ($mCode -ne 0) 'Apply with one unsafe entry aborts before any write' $mOut
-    Assert-True ((Get-TestSha -Path $flatTgt) -eq $flatTgtBefore) 'valid entry is not copied when another entry is unsafe (validate-all-first)' $mOut
+    Assert-True ((Get-TestSha -Path $flatTgt) -eq $flatTgtBefore) 'valid entry needing copy is not copied when another entry is unsafe (validate-all-first)' $mOut
+    Assert-True ((Get-TestSha -Path $mm) -eq $mmBefore) 'manifest is not refreshed when Apply aborts validation' $mOut
 
     $exitCode = 0
 } catch {

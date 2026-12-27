@@ -96,9 +96,13 @@ those system DLLs with `LoadLibrary`/`GetProcAddress` at run time.
   are unchanged.
 - `src/engine.cpp`: `<pthread.h>` included only for Android/Linux (where `pthread_setname_np`
   is used); non-Android `XLOG` now writes to `stderr` with a `xcore: ` prefix instead of
-  being a no-op; `tap_start` drains the audio callback generation before reallocating the debug
-  tap buffer; `play()` publishes `XC_EV_DEVICE_ERROR` when opening/starting the output device fails.
-- `src/engine.h`: mutex/owning state for the debug tap buffer (`tap_mu_`).
+  being a no-op; debug tap captures are immutable control-published buffers (`tap_active_` atomic
+  pointer, buffers retained until engine destruction) so the realtime callback never takes a lock
+  or waits while `tap_start` allocates a new capture; `play()` publishes `XC_EV_DEVICE_ERROR` when
+  opening/starting the output device fails; deliberate stops (`stopping_`) suppress miniaudio's
+  synchronous stopped notification so pause/idle shutdown is not reported as a hardware failure.
+- `src/engine.h`: atomic capture pointer/retained capture list (`tap_mu_`, `tap_captures_`) and
+  `stopping_` flag.
 - `tests/xcore_tests.cpp`: compile-only fixes for MSVC: added `<algorithm>`, forward
   declaration of `tone_webm()`, `__builtin_sin` -> `std::sin`, and `uint64_t(0)` to
   disambiguate `PcmStore::evict_outside`/`clear` overloads; `test_host_handoff` updated for the
@@ -107,7 +111,8 @@ those system DLLs with `LoadLibrary`/`GetProcAddress` at run time.
 ## Headless unit tests
 
 `xcore_tests.exe` builds its own deterministic test core (no WASAPI device) and currently passes
-all test groups (`OK (0 failures)`), including the mixer/crossfade/tap coverage and the 1.0 s
+all test groups (`OK (0 failures)`), including the mixer/crossfade coverage, concurrent debug tap
+restart (`test_tap_concurrent_restart`), deliberate-stop notification suppression and the 1.0 s
 vocal ramp handoff. The real output device path is additionally exercised by the desktop
 application smoke run and the Gradle JNI smoke (`:audio:desktopTest`).
 

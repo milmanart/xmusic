@@ -228,13 +228,20 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         runCatching { onAudioDeviceError?.invoke(code) }
     }
 
-    /** Re-tries opening the audio output after a device error (capability + UI surface the reason). */
+    /**
+     * Re-tries opening the audio output after a device error. Runs on the serial player dispatcher
+     * (blocking device init must not run on the UI thread); the error clears only after playback is confirmed.
+     */
     fun retryAudioDevice() {
+        if (closed) return
+        scope.launch { retryAudioDeviceNow() }
+    }
+
+    private fun retryAudioDeviceNow() {
         if (closed) return
         val slot = cur ?: return
         val status = engine.status()
         if (status.trackId != slot.track.id) engine.setTrack(slot.track, status.cursor.coerceAtLeast(0L))
-        setAudioDeviceError(null)
         _ui.update { it.copy(wantPlay = true) }
         engine.play(15)
         publishState(playingOverride = true)
@@ -1599,7 +1606,6 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             if (u.index >= 0) startAt(u.index, _progress.value.positionMs)
             return
         }
-        setAudioDeviceError(null)
         engine.play(15)
         publishState(playingOverride = true)
     }

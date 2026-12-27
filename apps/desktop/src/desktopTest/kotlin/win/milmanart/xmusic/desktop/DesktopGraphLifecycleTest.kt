@@ -86,6 +86,7 @@ class DesktopGraphLifecycleTest {
         val statusCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
         val setTrackCalls = AtomicInteger()
+        @Volatile var closed = false
 
         override val version: String = versionName
         override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = error("fake engine has no tracks")
@@ -106,6 +107,7 @@ class DesktopGraphLifecycleTest {
         override fun stopDevice() = Unit
         override fun close() {
             closeCalls.incrementAndGet()
+            closed = true
         }
     }
 
@@ -212,6 +214,36 @@ class DesktopGraphLifecycleTest {
             assertEquals(1, engine.closeCalls.get(), "engine.close called exactly once")
         } finally {
             deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun timedOutCleanupDoesNotCloseSuccessorGraphResources(): Unit = runBlocking {
+        val dir1 = tempDir()
+        val dir2 = tempDir()
+        try {
+            val firstEngine = HangingCloseEngine()
+            val first = DesktopGraph.create(profileDir = dir1, audioEngineFactory = { firstEngine })
+            delay(50)
+            first.shutdown(timeoutMs = 150)  // owner budget expires while engine.close is still blocked
+            val secondEngine = FakeEngine()
+            val second = DesktopGraph.create(profileDir = dir2, audioEngineFactory = { secondEngine })
+            try {
+                assertTrue(awaitTrue { second.capabilities.get(FeatureKey.AUDIO_ENGINE) is FeatureState.Ready })
+                firstEngine.release.complete(Unit)
+                // Old cleanup finished; it must not have closed the successor graph's engine or HTTP client.
+                assertTrue(first.shutdownBlocking(2_000), "first graph cleanup should complete")
+                assertFalse(secondEngine.closed, "old cleanup must not close the successor engine")
+                assertTrue(second.audioEngineAvailable)
+                assertIs<FeatureState.Ready>(second.capabilities.get(FeatureKey.AUDIO_ENGINE))
+                assertEquals(0, secondEngine.closeCalls.get())
+            } finally {
+                second.shutdown()
+            }
+            assertEquals(1, secondEngine.closeCalls.get())
+        } finally {
+            deleteRecursively(dir1)
+            deleteRecursively(dir2)
         }
     }
 
