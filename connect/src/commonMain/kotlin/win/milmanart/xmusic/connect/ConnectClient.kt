@@ -1655,7 +1655,6 @@ class ConnectClient(
         const val KEY_PROFILE_NAME = "connect.profile.name"
         const val KEY_PROFILE_EMAIL = "connect.profile.email"
         const val KEY_MANUAL_UNLINK = "connect.manual.unlink"
-        const val KEY_SIGNOUT_PENDING = CONNECT_SIGNOUT_PENDING_KEY_PREFIX
         const val KEY_CONFIG_VER = "connect.config.ver"
         const val CAPS_MIN_INTERVAL_MS = 300L
         val ALLOWED_CONFIG_KEYS = listOf("innertube_web_version", "innertube_android_version", "innertube_ios_version")

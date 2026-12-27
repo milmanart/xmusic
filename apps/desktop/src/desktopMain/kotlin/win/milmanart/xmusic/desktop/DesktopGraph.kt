@@ -88,9 +88,9 @@ class DesktopGraph private constructor(
     val personalization: InMemoryPersonalizationStore,
     /** Choice tracker writing into [personalization]; attached to [player]. */
     val choiceTracker: ChoiceTracker,
-    /** The one player of the process (guest-only: no offload, no downloads). */
+    /** The one player of the process (guest catalog, downloads attached, opt-in Connect, no offload). */
     val player: Player,
-    /** OS integration bridges; all no-ops in this slice. */
+    /** OS integration bridges (real Windows adapters in production, no-op in tests/smoke/other OSes). */
     val integration: DesktopIntegration,
     /** Durable offline downloads store (also assigned to [player].downloads). */
     val downloads: DesktopDownloads,
@@ -541,8 +541,11 @@ class DesktopGraph private constructor(
             } catch (t: Throwable) {
                 // Stop the player ticker before closing its engine, then release downloads, Connect, native
                 // integration threads (sleep inhibitor worker) and the shared HTTP client reference.
-                runBlocking {
-                    withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) { runCatching { createdPlayer?.shutdown() } }
+                // runCatching: an interrupted caller must not skip the remaining cleanup below.
+                runCatching {
+                    runBlocking {
+                        withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) { runCatching { createdPlayer?.shutdown() } }
+                    }
                 }
                 runCatching { createdSession?.close() }
                 runCatching { createdDownloads?.close() }

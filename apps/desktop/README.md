@@ -110,8 +110,9 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
   the player before `start()`, and stores its token in the endpoint-scoped DPAPI file. Pairing UI supports a
   6-digit code entry (`pair`), inviting another device (`createPairCode` + code/QR/expiry panel), pair-confirm
   dialogs, device rename/transfer/revoke, history and sign-out. Broker error text never reaches `ConnectUi.error`
-  or logs (protocol code/class only). Failed durable sign-out keeps `connect.signout.pending=1`, suppresses
-  auto-restore and retries the deletion, surfacing `signOutPending` in the UI.
+  or logs (protocol code/class only). Failed durable sign-out keeps
+  `connect.signout.pending.<endpointId>=1` (scoped to the broker endpoint), suppresses auto-restore and retries
+  the deletion, surfacing `signOutPending` in the UI.
 - **Offline downloads** (`DesktopDownloads`): single-lane IO worker; manual saves are pinned; smart mode keeps
   tracks heard 4+ times in 30 days (1 play keeps existing smart tracks) and prunes expired ones/manual pins are
   never evicted; 1 GB budget steps with 256 MiB headroom and 128 MiB per-track ceiling; temp file + fsync +

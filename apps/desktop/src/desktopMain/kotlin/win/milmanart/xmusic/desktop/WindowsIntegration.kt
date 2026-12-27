@@ -331,7 +331,8 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
                     // Force creation of this thread's Win32 message queue so PostThreadMessage(WM_QUIT) always works.
                     val msg = WinUser.MSG()
                     User32.INSTANCE.PeekMessage(msg, null, 0, 0, 0)
-                    threadId = Kernel32.INSTANCE.GetCurrentThreadId()
+                    val tid = Kernel32.INSTANCE.GetCurrentThreadId()
+                    synchronized(stateLock) { if (generation == gen) threadId = tid }
                     if (cancel.get()) {
                         ready.countDown()
                         return@Thread
@@ -355,7 +356,17 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
                         ready.countDown()
                         return@Thread
                     }
-                    active = true
+                    val published = synchronized(stateLock) {
+                        if (generation == gen && !cancel.get()) {
+                            active = true
+                            true
+                        } else false
+                    }
+                    if (!published) {
+                        for (id in registered.keys) runCatching { User32.INSTANCE.UnregisterHotKey(null, id) }
+                        ready.countDown()
+                        return@Thread
+                    }
                     succeeded.set(true)
                     ready.countDown()
                     while (!cancel.get()) {

@@ -396,18 +396,22 @@ class DesktopDownloads(
         // Re-downloading a track whose file is still open by a removed reader: instead of overwriting a file that
         // Windows may keep locked (and later deleting the new file when the old reader closes), resurrect the intact
         // pending-delete file and cancel the deferred deletion. The old reader keeps reading valid bytes.
+        var pendingOpen = false
         val resurrectedBytes = synchronized(handleLock) {
             if (pendingDelete.contains(id) && (activeHandles[id] ?: 0) > 0) {
+                pendingOpen = true
                 val size = runCatching { Files.size(dest) }.getOrNull()
-                if (size != null && size > 0L && looksLikeOpusWebm(dest)) {
+                if (size != null && size > 0L && size <= budget && looksLikeOpusWebm(dest)) {
                     pendingDelete.remove(id)
                     size
                 } else null
             } else null
         }
-        if (resurrectedBytes != null) {
+        if (pendingOpen) {
+            // Never overwrite a file that an old reader still holds open; only a valid, affordable file is resurrected.
+            if (resurrectedBytes == null) return 0L
             db.saved[id] = Download(song, resurrectedBytes, manual)
-            return if (resurrectedBytes <= budget) resurrectedBytes else 0L
+            return resurrectedBytes
         }
         val existing = db.saved[id]
         if (existing != null) {

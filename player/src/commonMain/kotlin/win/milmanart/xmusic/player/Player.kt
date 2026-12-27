@@ -582,8 +582,6 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (offload == null) return
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
-            // Without an offload/Focus path (desktop slice) Focus is unavailable locally and on remote hosts.
-            if (offload == null) return
             c.sendCmd("set_vocal_off", buildJsonObject { put("on", !c.state.value.vocalOff) })
             return
         }
