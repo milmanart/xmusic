@@ -18,6 +18,7 @@ import win.milmanart.xmusic.platformLocked
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 private suspend fun awaitGapless(timeoutMs: Long = 6_000, cond: () -> Boolean) {
     val deadline = Platform.monoMs() + timeoutMs
@@ -217,6 +218,174 @@ class PlayerRepeatShuffleGaplessTest {
             player.setShuffle(true)
             awaitGapless { player.ui.value.shuffle && engine.nullNextSets > nullBefore2 }
             assertNull(engine.nextTrack, "setShuffle must drop the preloaded next track")
+        } finally {
+            player.shutdown()
+            http.close()
+        }
+    }
+
+    @Test
+    fun radioTrimShiftsPreloadedIndexForGaplessTrackChanged() = runBlocking {
+        val http = HttpClient()
+        val engine = GaplessEngine()
+        val downloads = GaplessDownloads()
+        val player = Player(InnerTube(http), http, engine)
+        player.downloads = downloads
+        player.radioProvider = { emptyList() }
+        try {
+            val songs = (0 until 130).map { i ->
+                Song("s" + i.toString().padStart(10, '0'), "Song $i", durationMs = 180_000)
+            }
+            engine.cursorMs = 170_000
+            player.playQueue(songs, 120)
+            awaitGapless { engine.nextTrack != null }
+            val opened = downloads.openedIds()
+            assertEquals(songs[120].videoId, opened[0])
+            assertEquals(songs[121].videoId, opened[1], "preload must target the next queue item")
+
+            val appended = Song("zzzzzzzzzzz", "Appended", durationMs = 180_000)
+            player.applyRadioResult(songs.last().videoId, player.radioGenerationNow(), listOf(appended))
+            assertEquals(111, player.ui.value.queue.size, "trimPlayed keeps 100 played tracks plus current and tail")
+            assertEquals(100, player.ui.value.index)
+            assertEquals(songs[120].videoId, player.ui.value.current?.videoId)
+
+            val firstTrack = engine.createdIds().first()
+            engine.fireTrackChanged()
+            awaitGapless { engine.wasReleased(firstTrack) }
+            awaitGapless { player.ui.value.index == 101 }
+            assertEquals(
+                songs[121].videoId,
+                player.ui.value.current?.videoId,
+                "gapless landing must follow the shifted preloaded index",
+            )
+            engine.cursorMs = 4_000
+            awaitGapless { player.progress.value.positionMs == 4_000L }
+        } finally {
+            player.shutdown()
+            http.close()
+        }
+    }
+
+    @Test
+    fun playNextDuringShuffleShiftsPreloadedIndex() = runBlocking {
+        val http = HttpClient()
+        val engine = GaplessEngine()
+        val downloads = GaplessDownloads()
+        val player = Player(InnerTube(http), http, engine)
+        player.downloads = downloads
+        player.radioProvider = { emptyList() }
+        try {
+            player.setShuffle(true)
+            awaitGapless { player.ui.value.shuffle }
+            engine.cursorMs = 100_000
+            val a = Song("aaaaaaaaaaa", "A", durationMs = 180_000)
+            val b = Song("bbbbbbbbbbb", "B", durationMs = 180_000)
+            val c = Song("ccccccccccc", "C", durationMs = 180_000)
+            val d = Song("ddddddddddd", "D", durationMs = 180_000)
+            val e = Song("eeeeeeeeeee", "E", durationMs = 180_000)
+            val f = Song("fffffffffff", "F", durationMs = 180_000)
+            player.playQueue(listOf(a, b, c, d), 0)
+            awaitGapless { player.ui.value.current?.videoId == a.videoId && player.ui.value.load == Load.Idle }
+
+            player.playNext(e)
+            awaitGapless {
+                player.ui.value.queue.map { it.videoId } == listOf(a.videoId, e.videoId, b.videoId, c.videoId, d.videoId)
+            }
+            // Deterministic shuffle pick: nextIndexFor(size=5, index=0, shuffle=true, randomInt={2}) = 3 -> C.
+            player.shufflePick = { 2 }
+            engine.cursorMs = 170_000
+            awaitGapless { engine.nextTrack != null }
+            assertEquals(1, downloads.openedIds().count { it == c.videoId }, "shuffle preload must open the planned pick C")
+
+            player.playNext(f)
+            awaitGapless {
+                player.ui.value.queue.map { it.videoId } ==
+                    listOf(a.videoId, e.videoId, f.videoId, b.videoId, c.videoId, d.videoId)
+            }
+            val firstTrack = engine.createdIds().first()
+            engine.fireTrackChanged()
+            awaitGapless { engine.wasReleased(firstTrack) }
+            awaitGapless { player.ui.value.index == 4 }
+            assertEquals(
+                c.videoId,
+                player.ui.value.current?.videoId,
+                "play-next before the preloaded shuffle pick must shift its index",
+            )
+            engine.cursorMs = 3_000
+            awaitGapless { player.progress.value.positionMs == 3_000L }
+        } finally {
+            player.shutdown()
+            http.close()
+        }
+    }
+
+    @Test
+    fun playNextOnRepeatAllReanchorsPreloadedWrap() = runBlocking {
+        val http = HttpClient()
+        val engine = GaplessEngine()
+        val downloads = GaplessDownloads()
+        val player = Player(InnerTube(http), http, engine)
+        player.downloads = downloads
+        player.radioProvider = { emptyList() }
+        try {
+            player.setRepeat("all")
+            awaitGapless { player.ui.value.repeat == "all" }
+            engine.cursorMs = 170_000
+            val a = Song("aaaaaaaaaaa", "A", durationMs = 180_000)
+            val b = Song("bbbbbbbbbbb", "B", durationMs = 180_000)
+            val e = Song("eeeeeeeeeee", "E", durationMs = 180_000)
+            player.playQueue(listOf(a, b), 1)
+            awaitGapless { engine.nextTrack != null }
+            assertEquals(1, downloads.openedIds().count { it == a.videoId }, "repeat-all wrap preloads index 0")
+            val preloaded = engine.createdIds()[1]
+
+            player.playNext(e)
+            awaitGapless {
+                player.ui.value.queue.map { it.videoId } == listOf(a.videoId, b.videoId, e.videoId)
+            }
+            awaitGapless { engine.wasReleased(preloaded) }
+            awaitGapless { engine.nextTrack != null }
+            val firstTrack = engine.createdIds().first()
+            engine.fireTrackChanged()
+            awaitGapless { engine.wasReleased(firstTrack) }
+            awaitGapless { player.ui.value.index == 2 }
+            assertEquals(e.videoId, player.ui.value.current?.videoId)
+        } finally {
+            player.shutdown()
+            http.close()
+        }
+    }
+
+    @Test
+    fun nextUsesPlannedShuffleNextWithoutReopening() = runBlocking {
+        val http = HttpClient()
+        val engine = GaplessEngine()
+        val downloads = GaplessDownloads()
+        val player = Player(InnerTube(http), http, engine)
+        player.downloads = downloads
+        player.radioProvider = { emptyList() }
+        try {
+            player.setShuffle(true)
+            awaitGapless { player.ui.value.shuffle }
+            player.shufflePick = { 2 }
+            engine.cursorMs = 170_000
+            val a = Song("aaaaaaaaaaa", "A", durationMs = 180_000)
+            val b = Song("bbbbbbbbbbb", "B", durationMs = 180_000)
+            val c = Song("ccccccccccc", "C", durationMs = 180_000)
+            val d = Song("ddddddddddd", "D", durationMs = 180_000)
+            player.playQueue(listOf(a, b, c, d), 0)
+            awaitGapless { engine.nextTrack != null }
+            // nextIndexFor(size=4, index=0, shuffle=true, randomInt={2}) = 3 -> D.
+            assertEquals(1, downloads.openedIds().count { it == d.videoId })
+            val created = engine.createdIds().size
+            val preloadedId = engine.createdIds()[1]
+
+            player.next()
+            awaitGapless { player.ui.value.index == 3 && player.ui.value.current?.videoId == d.videoId }
+            awaitGapless { engine.active?.id == preloadedId }
+            assertEquals(created, engine.createdIds().size, "Next in shuffle must reuse the preloaded planned track")
+            assertEquals(1, downloads.openedIds().count { it == d.videoId })
+            assertTrue(player.ui.value.playing)
         } finally {
             player.shutdown()
             http.close()

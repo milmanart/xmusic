@@ -25,6 +25,7 @@ import win.milmanart.xmusic.personalization.SelectionMeta
 import win.milmanart.xmusic.platformLocked
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 private suspend fun awaitOrigin(timeoutMs: Long = 5_000, cond: () -> Boolean) {
     val deadline = Platform.monoMs() + timeoutMs
@@ -196,6 +197,45 @@ class PlayerDesktopOriginTest {
             val second = store.recentChoices().first { it.trackId == s2.videoId }
             assertEquals(ChoiceOrigin.PC_LOCAL, second.origin)
             assertEquals(ChoiceSource.AUTOPLAY, second.source)
+        } finally {
+            player.shutdown()
+            http.close()
+        }
+    }
+
+    @Test
+    fun nextNoOpOnSingleTrackRepeatOneDoesNotRecordSkip() = runBlocking {
+        val http = HttpClient()
+        val engine = OriginEngine()
+        val player = Player(InnerTube(http), http, engine)
+        player.downloads = OfflineDownloads()
+        player.radioProvider = { emptyList() }
+        val store = InMemoryPersonalizationStore()
+        val now = 1_000_000L
+        val tracker = ChoiceTracker(store, { snapshot(now) }, { now })
+        player.attachChoiceTracker(tracker)
+        try {
+            player.setRepeat("one")
+            awaitOrigin { player.ui.value.repeat == "one" }
+            val song = Song("aaaaaaaaaaa", "Only", durationMs = 180_000)
+            player.playQueue(listOf(song), 0, SelectionMeta(source = ChoiceSource.PLAYLIST))
+            awaitOrigin { store.recentChoices().any { it.trackId == song.videoId } }
+            val choice = store.recentChoices().first { it.trackId == song.videoId }
+            assertEquals(QualificationStatus.PENDING, choice.qualificationStatus)
+
+            player.next()
+            delay(300)
+            assertEquals(
+                QualificationStatus.PENDING,
+                store.getChoice(choice.choiceId)?.qualificationStatus,
+                "no-op Next must not finalize the choice as a skip",
+            )
+            assertTrue(
+                store.eventsForChoice(choice.choiceId).none { it.type == "skip" },
+                "no-op Next must not emit a skip event",
+            )
+            assertEquals(0, player.ui.value.index)
+            assertEquals(song.videoId, player.ui.value.current?.videoId)
         } finally {
             player.shutdown()
             http.close()

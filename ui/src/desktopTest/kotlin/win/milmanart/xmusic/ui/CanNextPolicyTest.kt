@@ -18,11 +18,13 @@ class CanNextPolicyTest {
         // repeat all keeps Next enabled on the last track (wrap to zero)
         assertTrue(canGoNext(PlayerUi(queue = two, index = 1, repeat = "all")))
         assertTrue(canGoNext(PlayerUi(queue = one, index = 0, repeat = "all")))
-        // repeat one keeps Next enabled as well
-        assertTrue(canGoNext(PlayerUi(queue = two, index = 1, repeat = "one")))
-        assertTrue(canGoNext(PlayerUi(queue = one, index = 0, repeat = "one")))
-        // shuffle needs another track to pick
+        // repeat one does not wrap or restart: Next only advances while a later track exists
+        assertTrue(canGoNext(PlayerUi(queue = two, index = 0, repeat = "one")))
+        assertFalse(canGoNext(PlayerUi(queue = two, index = 1, repeat = "one")))
+        assertFalse(canGoNext(PlayerUi(queue = one, index = 0, repeat = "one")))
+        // shuffle needs another track to pick (also with repeat one)
         assertTrue(canGoNext(PlayerUi(queue = two, index = 1, shuffle = true)))
+        assertTrue(canGoNext(PlayerUi(queue = two, index = 1, repeat = "one", shuffle = true)))
         assertFalse(canGoNext(PlayerUi(queue = one, index = 0, shuffle = true)))
         // an empty queue disables Next even with repeat all / shuffle
         assertFalse(canGoNext(PlayerUi(queue = emptyList(), index = -1, repeat = "all", shuffle = true)))

@@ -30,6 +30,7 @@ import win.milmanart.xmusic.personalization.SelectionMeta
 import win.milmanart.xmusic.platformLocked
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -241,6 +242,102 @@ class PlayerRadioAndTakeTest {
             val yielded2 = onYield()
             val queue2 = yielded2["queue"] as JsonObject
             assertNull((queue2["context"] as? JsonPrimitive)?.contentOrNull)
+        } finally {
+            player.shutdown()
+            connect.close()
+            http.close()
+        }
+    }
+
+    @Test
+    fun restoreClearsRadioContextAndBumpsGeneration() = runBlocking {
+        val http = HttpClient()
+        val engine = RadioEngine()
+        val player = Player(InnerTube(http), http, engine)
+        player.downloads = RadioDownloads()
+        player.radioProvider = { emptyList() }
+        try {
+            val a = Song("aaaaaaaaaaa", "A", durationMs = 180_000)
+            val b = Song("bbbbbbbbbbb", "B", durationMs = 180_000)
+            val stale = Song("ccccccccccc", "C", durationMs = 180_000)
+            player.playSong(a, SelectionMeta(source = ChoiceSource.SEARCH))
+            awaitRadio { player.ui.value.current?.videoId == a.videoId && player.remoteQueueContext() == "radio" }
+            val oldGen = player.radioGenerationNow()
+
+            player.restore(ResumePoint(listOf(b), 0, 0L, playing = false))
+            awaitRadio {
+                player.ui.value.current?.videoId == b.videoId &&
+                    player.radioGenerationNow() > oldGen &&
+                    player.remoteQueueContext() == null
+            }
+            assertNull(player.remoteQueueContext(), "restore must drop the previous radio context")
+
+            player.applyRadioResult(a.videoId, oldGen, listOf(stale))
+            delay(150)
+            assertEquals(
+                listOf(b.videoId),
+                player.ui.value.queue.map { it.videoId },
+                "radio response from before restore must be ignored",
+            )
+        } finally {
+            player.shutdown()
+            http.close()
+        }
+    }
+
+    @Test
+    fun takeOverSyncsRadioContextAndGeneration() = runBlocking {
+        val http = HttpClient()
+        val prefs = MemoryPrefs()
+        val engine = RadioEngine()
+        val player = Player(InnerTube(http, prefs), http, engine)
+        val connect = newConnectClient(http, prefs)
+        val lock = Any()
+        val requested = ArrayList<String>()
+        player.downloads = RadioDownloads()
+        player.radioProvider = { id ->
+            platformLocked(lock) { requested.add(id) }
+            emptyList()
+        }
+        try {
+            player.attachConnect(connect)
+            val onTake = requireNotNull(connect.onTake)
+            val a = Song("aaaaaaaaaaa", "A", durationMs = 180_000)
+            player.playSong(a, SelectionMeta(source = ChoiceSource.SEARCH))
+            awaitRadio { player.ui.value.current?.videoId == a.videoId && player.remoteQueueContext() == "radio" }
+            delay(150)
+            platformLocked(lock) { requested.clear() }
+            val genBefore = player.radioGenerationNow()
+
+            val x = Song("xxxxxxxxxxx", "X", durationMs = 180_000)
+            val y = Song("yyyyyyyyyyy", "Y", durationMs = 180_000)
+            val z = Song("zzzzzzzzzzz", "Z", durationMs = 180_000)
+            val w = Song("wwwwwwwwwww", "W", durationMs = 180_000)
+            val radioQueue = listOf(x, y, z, w)
+            val state = RemoteState(rev = 2, activeDeviceId = "other", trackId = w.videoId, index = 3)
+            val took = onTake(state, RemoteQueue(ver = 2, context = "radio", items = radioQueue), false)
+            assertTrue(took, "take-over of a radio queue must succeed")
+            assertTrue(player.radioGenerationNow() > genBefore, "take-over must invalidate old radio responses")
+            assertEquals("radio", player.remoteQueueContext(), "take-over must preserve the radio queue context")
+            // radioFor is the first item (X), so the tick continues radio from the last item W.
+            awaitRadio { platformLocked(lock) { requested.contains(w.videoId) } }
+            assertEquals(3, player.ui.value.index)
+
+            val b = Song("bbbbbbbbbbb", "B", durationMs = 180_000)
+            val genAfterRadio = player.radioGenerationNow()
+            val tookPlain = onTake(
+                RemoteState(rev = 3, activeDeviceId = "other", trackId = b.videoId, index = 0),
+                RemoteQueue(ver = 3, context = null, items = listOf(b)),
+                false,
+            )
+            assertTrue(tookPlain)
+            awaitRadio { player.ui.value.current?.videoId == b.videoId && player.radioGenerationNow() > genAfterRadio }
+            assertNull(player.remoteQueueContext(), "non-radio take-over must clear radio context")
+            delay(300)
+            assertFalse(
+                platformLocked(lock) { requested.contains(b.videoId) },
+                "non-radio take-over must not continue radio",
+            )
         } finally {
             player.shutdown()
             connect.close()

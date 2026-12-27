@@ -186,8 +186,14 @@ class Player(
             volumeHudJob = null
             volumePublishJob?.cancel()
             volumePublishJob = null
-            warmJob?.cancel()
-            warmJob = null
+            val oldWarm = platformLocked(warmLock) {
+                val j = warmJob
+                warmJob = null
+                warmVideoId = null
+                warmAtMs = 0L
+                j
+            }
+            oldWarm?.cancel()
             val scopeJob = scope.coroutineContext[Job]
             val ioJob = ioScope.coroutineContext[Job]
             scopeJob?.cancel()
@@ -224,6 +230,7 @@ class Player(
 
     /** Optional resolver cache warmer (wired to InnerTube.warm in the host): best-effort, cancelled/replaced per track. */
     var streamWarmer: (suspend (videoId: String, quality: Quality, tier: AudioTier) -> Unit)? = null
+    private val warmLock = Any()
     private var warmJob: Job? = null
     private var warmVideoId: String? = null
     private var warmAtMs = 0L
@@ -235,13 +242,16 @@ class Player(
         if (id.isEmpty()) return
         val warmer = streamWarmer ?: return
         val now = Platform.monoMs()
-        if (id == warmVideoId && now - warmAtMs < 30_000L) return
-        warmJob?.cancel()
-        warmVideoId = id
-        warmAtMs = now
         val q = quality
-        warmJob = ioScope.launch {
-            runCatching { warmer(id, q, audioNetwork.tier(q)) }
+        platformLocked(warmLock) {
+            if (closed) return@platformLocked
+            if (id == warmVideoId && now - warmAtMs < 30_000L) return@platformLocked
+            warmJob?.cancel()
+            warmVideoId = id
+            warmAtMs = now
+            warmJob = ioScope.launch {
+                runCatching { warmer(id, q, audioNetwork.tier(q)) }
+            }
         }
     }
 
@@ -447,7 +457,7 @@ class Player(
         val loader: StreamLoader,
         val quality: Quality,
         /** Target index in the queue when this slot was created (gapless switch lands here, not at old index + 1). */
-        val queueIndex: Int,
+        var queueIndex: Int,
     ) {
         fun close() {
             loader.cancel()
@@ -461,15 +471,24 @@ class Player(
     private var preloading: Job? = null
     private var preloadDeniedSongId: String? = null
     private var opening: Job? = null
-    private var radioFor: String? = null
+    @Volatile private var radioFor: String? = null
+    private val radioGenerationLock = Any()
     private var radioGeneration = 0L
+    private fun radioGenNow(): Long = platformLocked(radioGenerationLock) { radioGeneration }
+    private fun bumpRadioGeneration(): Long = platformLocked(radioGenerationLock) { ++radioGeneration }
     /** Shuffle index chosen ahead for a gapless preload; cleared whenever the queue/next slot changes. */
     private var plannedShuffleNext: Int? = null
+    /** Test seam for shuffle picks; when null the default Random is used. */
+    internal var shufflePick: ((Int) -> Int)? = null
+    private fun pickNextIndex(size: Int, index: Int, repeatMode: String, shuffleOn: Boolean): Int? =
+        nextIndexFor(size, index, repeatMode, shuffleOn, shufflePick ?: { Random.nextInt(it) })
     @Volatile private var failedInRow = 0
     private var stallsInTrack = 0
     private var lastStallCountedMs = 0L
     /** Test seam for radio results; when null the real InnerTube.radio is used. */
     internal var radioProvider: (suspend (videoId: String) -> List<Song>)? = null
+    /** Test seam for stream resolution; when null (and no offline file/replacement) the real InnerTube.stream is used. */
+    internal var streamResolver: (suspend (videoId: String, quality: Quality, tier: AudioTier) -> StreamInfo)? = null
 
     // Connect (phase M2): the link itself is in ConnectClient; here only the player side of it.
     private val connectJson = Json { encodeDefaults = true; explicitNulls = false }
@@ -502,10 +521,12 @@ class Player(
 
     /**
      * Changes the audio quality. With [applyNow] the current local track is reopened at the current position so the new
-     * quality takes effect immediately; a remote active device gets a `set_quality` command instead.
+     * quality takes effect immediately; a remote active device gets a `set_quality` command instead. Re-selecting the
+     * same quality is a no-op unless [force] is set; offline files are never reopened because their quality is fixed.
      */
-    fun setQuality(q: Quality, applyNow: Boolean = false) {
+    fun setQuality(q: Quality, applyNow: Boolean = false, force: Boolean = false) {
         if (closed) return
+        if (!force && q == quality) return
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
             c.sendCmd("set_quality", buildJsonObject { put("quality", q.name.lowercase()) })
@@ -515,14 +536,16 @@ class Player(
         }
         quality = q
         onQualityChanged?.invoke(q)
-        if (applyNow && cur != null && !remoteMirror && _ui.value.current != null) {
+        if (!applyNow) return
+        scope.launch {
+            if (closed || quality != q) return@launch
+            val u = _ui.value
+            val slot = cur
+            if (slot == null || remoteMirror || u.current == null) return@launch
+            if (slot.stream.client == "offline") return@launch
+            if (!force && slot.quality == q) return@launch
             val pos = currentPositionMs()
-            scope.launch {
-                if (closed) return@launch
-                val u = _ui.value
-                if (cur == null || remoteMirror || u.current == null) return@launch
-                startAt(u.index, pos, autoplay = u.wantPlay)
-            }
+            startAt(u.index, pos, autoplay = u.wantPlay)
         }
     }
 
@@ -786,7 +809,7 @@ class Player(
     internal fun remoteQueueContext(): String? = if (radioFor != null) "radio" else null
 
     /** Current radio request generation (bumped by playSong/playQueue/setQueue); stale responses are dropped. */
-    internal fun radioGenerationNow(): Long = radioGeneration
+    internal fun radioGenerationNow(): Long = radioGenNow()
 
     private fun qualityName(): String = when (quality) {
         Quality.HIGH -> "high"
@@ -861,7 +884,7 @@ class Player(
     /** Plays [song] and continues with YouTube Music's radio for it. */
     fun playSong(song: Song, selection: SelectionMeta = SelectionMeta(source = ChoiceSource.SEARCH)) {
         if (closed) return
-        radioGeneration++
+        bumpRadioGeneration()
         failedInRow = 0
         val remoteActive = connect?.ui?.value?.remoteActive == true
         Telemetry.log(
@@ -898,7 +921,7 @@ class Player(
                     failedInRow = 0
                     setQueue(listOf(song), 0)
                     radioFor = song.videoId
-                    launchRadio(song.videoId, radioGeneration)
+                    launchRadio(song.videoId, radioGenNow())
                 }
             }
         }
@@ -919,7 +942,7 @@ class Player(
         selection: SelectionMeta = SelectionMeta(source = ChoiceSource.PLAYLIST),
     ) {
         if (closed) return
-        radioGeneration++
+        bumpRadioGeneration()
         failedInRow = 0
         val chosen = songs.getOrNull(index)
         Telemetry.log(
@@ -1234,10 +1257,17 @@ class Player(
         val at = nextInsertAt?.takeIf { nextInsertTrackId == trackId && it in 0..u.queue.size }
             ?: (u.index + 1).coerceIn(0, u.queue.size)
         val q = u.queue.toMutableList().apply { add(at, song) }
-        _ui.update { it.copy(queue = q) }
+        val newIndex = if (at <= u.index) u.index + 1 else u.index
+        _ui.update { it.copy(queue = q, index = newIndex) }
         nextInsertAt = at + 1
         nextInsertTrackId = trackId
-        if (at == u.index + 1) dropNext()
+        if (at == u.index + 1) {
+            dropNext()
+        } else {
+            // Inserting before/at the preloaded or planned next shifts its queue index by one.
+            nxt?.let { slot -> if (at <= slot.queueIndex) slot.queueIndex += 1 }
+            plannedShuffleNext = plannedShuffleNext?.let { if (at <= it) it + 1 else it }
+        }
         publishState()
     }
 
@@ -1592,13 +1622,14 @@ class Player(
                 put("title", p.queue.getOrNull(index)?.title)
             },
         )
+        bumpRadioGeneration()
         scope.launch {
+            radioFor = null
             if (!p.playing) {
                 // Paused: shown at its place, nothing downloaded or published until «play».
                 park(p.queue, index, p.positionMs.coerceAtLeast(0))
                 return@launch
             }
-            radioFor = null
             setQueue(p.queue, index, p.positionMs.coerceAtLeast(0), p.playing)
         }
     }
@@ -1636,6 +1667,7 @@ class Player(
             old.close()
             offload?.onTrackClosed()
         }
+        bumpRadioGeneration()
         radioFor = null
         val i = index.coerceIn(0, songs.lastIndex)
         _ui.update {
@@ -1651,7 +1683,7 @@ class Player(
     // ---- internals (serial dispatcher) ----
 
     private fun setQueue(songs: List<Song>, index: Int, posMs: Long = 0, autoplay: Boolean = true) {
-        radioGeneration++
+        bumpRadioGeneration()
         _ui.update { it.copy(queue = songs, index = index) }
         dropNext()
         startAt(index, posMs, autoplay)
@@ -1697,16 +1729,22 @@ class Player(
         failedInRow = 0
         val u = _ui.value
         val n = u.queue.size
-        if (n <= 0) return
-        choiceTracker?.onUserSkip()
-        if (shuffleOn && n > 1) {
-            val others = u.queue.indices.filter { it != u.index }
-            startAt(others.random(), 0)
-        } else if (u.index + 1 < n) {
-            startAt(u.index + 1, 0)
-        } else if (repeatMode == "all") {
-            startAt(0, 0)
+        if (n <= 0 || u.index !in u.queue.indices) return
+        val shuffled = if (shuffleOn && n > 1) {
+            plannedShuffleNext?.takeIf { it in u.queue.indices && it != u.index }
+                ?: pickNextIndex(n, u.index, repeatMode, true)
+        } else {
+            null
         }
+        val nextIdx = when {
+            shuffled != null -> shuffled
+            u.index + 1 < n -> u.index + 1
+            repeatMode == "all" -> 0
+            else -> null
+        } ?: return
+        plannedShuffleNext = null
+        choiceTracker?.onUserSkip()
+        startAt(nextIdx, 0)
     }
 
     private fun prevNow() {
@@ -1832,6 +1870,7 @@ class Player(
         val pre = nxt?.takeIf { replacement == null && it.song.videoId == song.videoId && it.quality == quality }
         if (pre != null) {
             nxt = null
+            pre.queueIndex = index
             install(pre, posMs)
             return
         }
@@ -1864,30 +1903,48 @@ class Player(
                 failedInRow++
                 _ui.update { it.copy(load = Load.Error(msg)) }
                 _toasts.tryEmit(msg)
+                val auto = _ui.value.wantPlay
                 val nextIdx = failureNextIndex(index)
-                if (failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
+                if (auto && failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
                     delay(2500)
                     if (!closed && _ui.value.index == index) {
-                        startAt(nextIdx, 0, autoplay = true, automatic = true)
+                        if (_ui.value.wantPlay) startAt(nextIdx, 0, autoplay = true, automatic = true)
+                        else stopAfterTrackFailure(msg)
                     }
                 } else {
-                    engine.pause(60)
-                    _ui.update { it.copy(wantPlay = false, load = Load.Error(msg)) }
-                    _toasts.tryEmit(tr(
-                        "Воспроизведение остановлено после нескольких ошибок подряд",
-                        "Playback stopped after consecutive track errors",
-                    ))
-                    publishState(playingOverride = false)
+                    stopAfterTrackFailure(msg)
                 }
             }
         }
+    }
+
+    /**
+     * Stops playback after a track failure: releases the current/preloaded slots and the engine's tracks so a later
+     * «play» reopens through [startAt], keeps pause intent, and shows the brake toast only at [MAX_FAILED_IN_ROW].
+     */
+    private fun stopAfterTrackFailure(msg: String) {
+        engine.pause(60)
+        dropNext()
+        val old = cur
+        cur = null
+        engine.setTrack(null, 0)
+        old?.close()
+        offload?.onTrackClosed()
+        _ui.update { it.copy(wantPlay = false, load = Load.Error(msg)) }
+        if (failedInRow >= MAX_FAILED_IN_ROW) {
+            _toasts.tryEmit(tr(
+                "Воспроизведение остановлено после нескольких ошибок подряд",
+                "Playback stopped after consecutive track errors",
+            ))
+        }
+        publishState(playingOverride = false)
     }
 
     /** Next queue index to skip to after a resolve/stream failure; repeat-one and the end of the queue stop instead. */
     private fun failureNextIndex(index: Int): Int? {
         val size = _ui.value.queue.size
         if (size <= 0 || repeatMode == "one") return null
-        return nextIndexFor(size, index, repeatMode, shuffleOn)
+        return pickNextIndex(size, index, repeatMode, shuffleOn)
     }
 
     private fun stopForYouTubeSignIn() {
@@ -1945,7 +2002,8 @@ class Player(
         val local = if (replacement == null) downloads?.open(song.videoId) else null
         val s = if (local != null) StreamInfo(song.videoId, 0, "", local.length, 0, song.durationMs,
             0, "offline", "", 0, Long.MAX_VALUE, null)
-        else replacement ?: yt.stream(song.videoId, requestedQuality, audioNetwork.tier(requestedQuality))
+        else replacement ?: streamResolver?.invoke(song.videoId, requestedQuality, audioNetwork.tier(requestedQuality))
+            ?: yt.stream(song.videoId, requestedQuality, audioNetwork.tier(requestedQuality))
         val t = try { engine.createTrack(s.contentLength, s.indexEnd) } catch (e: Throwable) {
             local?.close()
             throw e
@@ -1974,17 +2032,12 @@ class Player(
                             _ui.update { it.copy(load = Load.Error(msg)) }
                             _toasts.tryEmit(msg)
                             failedInRow++
+                            val auto = _ui.value.wantPlay
                             val nextIdx = failureNextIndex(_ui.value.index)
-                            if (failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
+                            if (auto && failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
                                 startAt(nextIdx, 0, autoplay = true, automatic = true)
                             } else {
-                                engine.pause(60)
-                                _ui.update { it.copy(wantPlay = false) }
-                                _toasts.tryEmit(tr(
-                                    "Воспроизведение остановлено после нескольких ошибок подряд",
-                                    "Playback stopped after consecutive track errors",
-                                ))
-                                publishState(playingOverride = false)
+                                stopAfterTrackFailure(msg)
                             }
                         }
                     }
@@ -2031,7 +2084,7 @@ class Player(
         val nextIdx: Int = when {
             repeatMode == "one" -> u.index.takeIf { it in u.queue.indices }
             shuffleOn -> plannedShuffleNext?.takeIf { it in u.queue.indices && it != u.index }
-                ?: nextIndexFor(u.queue.size, u.index, repeatMode, true)?.also { plannedShuffleNext = it }
+                ?: pickNextIndex(u.queue.size, u.index, repeatMode, true)?.also { plannedShuffleNext = it }
             u.index + 1 < u.queue.size -> u.index + 1
             repeatMode == "all" -> 0
             else -> null
@@ -2056,7 +2109,7 @@ class Player(
         }
     }
 
-    private fun launchRadio(videoId: String, gen: Long = radioGeneration) {
+    private fun launchRadio(videoId: String, gen: Long = radioGenNow()) {
         if (closed) return
         val provider = radioProvider
         ioScope.launch {
@@ -2070,17 +2123,33 @@ class Player(
     /** Appends a radio result only while it belongs to the current playback generation and radio. */
     internal suspend fun applyRadioResult(videoId: String, gen: Long, more: List<Song>) = withContext(serial) {
         if (closed) return@withContext
-        if (gen != radioGeneration) return@withContext
+        if (gen != radioGenNow()) return@withContext
         if (radioFor != videoId && _ui.value.queue.lastOrNull()?.videoId != videoId) return@withContext
         val add = more.dedupeSongs(existing = _ui.value.queue)
         if (add.isNotEmpty()) {
             // One atomic change: a radio appends forever, so the played tail is dropped in the same update.
-            _ui.update {
-                val (queue, index) = trimPlayed(it.queue + add, it.index, RADIO_KEEP_PLAYED)
-                it.copy(queue = queue, index = index)
-            }
+            val old = _ui.value
+            val (queue, index) = trimPlayed(old.queue + add, old.index, RADIO_KEEP_PLAYED)
+            val drop = old.index - index
+            if (drop > 0) shiftPreloadForTrim(drop)
+            _ui.update { it.copy(queue = queue, index = index) }
             if (_ui.value.current != null) publishState()
         }
+    }
+
+    /**
+     * Keeps a preloaded / planned next slot pointing at the same songs after [trimPlayed] removed [drop] queue items
+     * from the front. A preloaded slot whose track was inside the dropped tail is released and re-preloaded later.
+     */
+    private fun shiftPreloadForTrim(drop: Int) {
+        if (drop <= 0) return
+        val slot = nxt
+        if (slot != null && slot.queueIndex < drop) {
+            dropNext()
+            return
+        }
+        slot?.queueIndex = slot.queueIndex - drop
+        plannedShuffleNext = plannedShuffleNext?.let { if (it >= drop) it - drop else null }
     }
 
     // ---- Connect queue window (AC34) ----
@@ -2392,6 +2461,8 @@ class Player(
             volume = volume) }
         if (!keepFocus) setVocalMode(focusOn, publish = false)
         dropNext()
+        bumpRadioGeneration()
+        radioFor = if (queue.context == "radio") items.firstOrNull()?.videoId else null
         choiceTracker?.onTransfer(localOrigin())
         startAt(idx, pos, play)
         true
@@ -2429,8 +2500,7 @@ class Player(
                         failedInRow = 0
                         stallsInTrack = 0
                         _ui.update { state ->
-                            val landing = if (state.queue.isEmpty()) state.index
-                            else n.queueIndex.coerceIn(0, state.queue.lastIndex)
+                            val landing = landingIndexFor(state.queue, n.queueIndex, n.song.videoId, state.index)
                             state.copy(index = landing, badge = n.stream.label, premium = n.stream.itag == 774)
                         }
                         _progress.value = Progress(0, n.stream.durationMs, 0f)
@@ -2463,7 +2533,7 @@ class Player(
                             repeatMode == "one" && u.index in 0 until n -> startAt(u.index, 0, automatic = true)
                             shuffleOn && n > 1 -> {
                                 val nextIdx = plannedShuffleNext?.takeIf { it in u.queue.indices && it != u.index }
-                                    ?: nextIndexFor(n, u.index, repeatMode, true)
+                                    ?: pickNextIndex(n, u.index, repeatMode, true)
                                     ?: u.queue.indices.first { it != u.index }
                                 plannedShuffleNext = null
                                 startAt(nextIdx, 0, automatic = true)
@@ -2599,9 +2669,31 @@ class Player(
         if (radioFor != null && u.index >= u.queue.size - 3) {
             u.queue.lastOrNull()?.videoId?.takeIf { it != radioFor }?.let {
                 radioFor = it
-                launchRadio(it, radioGeneration)
+                launchRadio(it, radioGenNow())
             }
         }
+    }
+
+    /**
+     * Index of [videoId] in [queue] for a gapless [EngineEvent.TrackChanged]: prefer the preloaded slot's queue index
+     * when it still points at that song, otherwise fall back to the nearest matching videoId, then to [fallback].
+     */
+    private fun landingIndexFor(queue: List<Song>, candidate: Int, videoId: String, fallback: Int): Int {
+        if (queue.isEmpty()) return fallback
+        val clamped = candidate.coerceIn(0, queue.lastIndex)
+        if (queue[clamped].videoId == videoId) return clamped
+        var best = -1
+        var bestDistance = Int.MAX_VALUE
+        for (i in queue.indices) {
+            if (queue[i].videoId == videoId) {
+                val d = kotlin.math.abs(i - clamped)
+                if (d < bestDistance) {
+                    best = i
+                    bestDistance = d
+                }
+            }
+        }
+        return if (best >= 0) best else clamped
     }
 
     /** Another device started playing: stop ours and show its queue, track and position. */
