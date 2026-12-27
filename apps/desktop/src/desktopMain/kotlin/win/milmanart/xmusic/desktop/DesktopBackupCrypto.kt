@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import win.milmanart.xmusic.personalization.AnalyticsSnapshot
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.zip.GZIPInputStream
@@ -13,6 +14,9 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
+
+/** Thrown when a backup exceeds the uncompressed or compressed size limit (subclass of [IllegalArgumentException]). */
+class BackupTooLargeException(message: String) : IllegalArgumentException(message)
 
 /**
  * Portable password-based AEAD backup for analytics snapshots, byte-compatible with the Android host's
@@ -25,19 +29,38 @@ object DesktopBackupCrypto {
     private const val SALT_BYTES = 16
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
+    private const val TAG_BYTES = TAG_BITS / 8
     private const val ITERATIONS = 200_000
     private const val KEY_BITS = 256
-    private const val MAX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+    internal const val HEADER_BYTES = 5 + 4 + SALT_BYTES + IV_BYTES // magic + iterations + salt + iv = 37
+    internal const val MAX_UNCOMPRESSED_BYTES = 33_554_432 // 32 MiB
+    internal const val MAX_BLOB_BYTES = 33_555_456 // 32 MiB + 1024
+    internal const val MAX_COMPRESSED_BYTES = MAX_BLOB_BYTES - HEADER_BYTES - TAG_BYTES // 33_555_403
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
 
     fun encrypt(snapshot: AnalyticsSnapshot, password: CharArray): ByteArray {
         require(password.size >= 4) { "password too short" }
-        val plain = json.encodeToString(AnalyticsSnapshot.serializer(), snapshot).encodeToByteArray()
-        require(plain.size <= MAX_UNCOMPRESSED_BYTES) { "snapshot exceeds size limit" }
-        val gz = ByteArrayOutputStream().use { out ->
-            GZIPOutputStream(out).use { it.write(plain) }
-            out.toByteArray()
+        return encryptStream(password) { out ->
+            val plain = json.encodeToString(AnalyticsSnapshot.serializer(), snapshot).toByteArray(Charsets.UTF_8)
+            out.write(plain)
         }
+    }
+
+    /**
+     * Streams plain bytes into gzip with both limits enforced before sealing:
+     * - at most [MAX_UNCOMPRESSED_BYTES] UTF-8 plain bytes (counted before compression);
+     * - at most [MAX_BLOB_BYTES] - 37-byte header - 16-byte tag gzip bytes.
+     * Throws [BackupTooLargeException] on overflow. Gzip is closed before the AEAD seal; XMBK1 parameters are unchanged.
+     */
+    fun encryptStream(password: CharArray, writePlain: (OutputStream) -> Unit): ByteArray {
+        require(password.size >= 4) { "password too short" }
+        val compressed = BoundedByteArrayOutputStream(MAX_COMPRESSED_BYTES)
+        GZIPOutputStream(compressed).use { gzip ->
+            val limited = PlainLimitOutputStream(gzip, MAX_UNCOMPRESSED_BYTES)
+            writePlain(limited)
+        }
+        val gz = compressed.toByteArray()
+        if (gz.size > MAX_COMPRESSED_BYTES) throw BackupTooLargeException("backup exceeds size limit")
         val rng = SecureRandom()
         val salt = ByteArray(SALT_BYTES).also { rng.nextBytes(it) }
         val iv = ByteArray(IV_BYTES).also { rng.nextBytes(it) }
@@ -46,7 +69,7 @@ object DesktopBackupCrypto {
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
         cipher.updateAAD(headerBytes(salt, iv, ITERATIONS))
         val ct = cipher.doFinal(gz)
-        val buf = ByteBuffer.allocate(MAGIC.size + 4 + SALT_BYTES + IV_BYTES + ct.size)
+        val buf = ByteBuffer.allocate(HEADER_BYTES + ct.size)
         buf.put(MAGIC)
         buf.putInt(ITERATIONS)
         buf.put(salt)
@@ -93,7 +116,7 @@ object DesktopBackupCrypto {
     }
 
     private fun headerBytes(salt: ByteArray, iv: ByteArray, iters: Int): ByteArray =
-        ByteBuffer.allocate(MAGIC.size + 4 + salt.size + iv.size)
+        ByteBuffer.allocate(HEADER_BYTES)
             .put(MAGIC).putInt(iters).put(salt).put(iv).array()
 
     private fun deriveKey(password: CharArray, salt: ByteArray, iters: Int): SecretKeySpec {
@@ -103,6 +126,45 @@ object DesktopBackupCrypto {
             SecretKeySpec(raw, "AES")
         } finally {
             spec.clearPassword()
+        }
+    }
+
+    /** Counts UTF-8 bytes passed by the producer before they reach the gzip stream and aborts on overflow. */
+    private class PlainLimitOutputStream(
+        private val out: OutputStream,
+        private val limit: Int,
+    ) : OutputStream() {
+        private var total = 0L
+
+        override fun write(b: Int) {
+            if (total + 1L > limit) throw BackupTooLargeException("snapshot exceeds size limit")
+            out.write(b)
+            total++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (off < 0 || len < 0 || off + len > b.size || off + len < 0) throw IndexOutOfBoundsException()
+            if (total + len.toLong() > limit) throw BackupTooLargeException("snapshot exceeds size limit")
+            out.write(b, off, len)
+            total += len
+        }
+
+        override fun flush() {
+            out.flush()
+        }
+    }
+
+    /** Fixed-capacity gzip sink; rejects the write that would exceed [limit] with [BackupTooLargeException]. */
+    private class BoundedByteArrayOutputStream(private val limit: Int) : ByteArrayOutputStream() {
+        override fun write(b: Int) {
+            if (count.toLong() + 1L > limit) throw BackupTooLargeException("backup exceeds size limit")
+            super.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (off < 0 || len < 0 || off + len > b.size || off + len < 0) throw IndexOutOfBoundsException()
+            if (count.toLong() + len.toLong() > limit) throw BackupTooLargeException("backup exceeds size limit")
+            super.write(b, off, len)
         }
     }
 }
