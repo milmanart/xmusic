@@ -3,10 +3,12 @@ package win.milmanart.xmusic.ml
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.platformLocked
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.UUID
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
@@ -41,7 +43,7 @@ class FileArtifactStore(root: Path) : ArtifactStore {
             val dir = stagingDir(modelId, version, stagingId)
             Files.createDirectories(dir)
             val target = safeChild(dir, name)
-            Files.write(target, bytes)
+            writeDurably(target, bytes)
             Unit
         }
     }
@@ -65,7 +67,7 @@ class FileArtifactStore(root: Path) : ArtifactStore {
         platformLocked(lock) {
             val dir = stagingDir(modelId, version, stagingId)
             if (!dir.isDirectory()) throw MlArtifactException("nothing staged for $modelId@$version staging=$stagingId")
-            Files.write(dir.resolve(RECEIPT_FILE), receipt.toByteArray(Charsets.UTF_8))
+            writeDurably(dir.resolve(RECEIPT_FILE), receipt.toByteArray(Charsets.UTF_8))
             publish(dir, installedDir(modelId, version))
             Unit
         }
@@ -116,7 +118,7 @@ class FileArtifactStore(root: Path) : ArtifactStore {
             platformLocked(lock) {
                 val dir = installedDir(modelId, version)
                 if (!dir.isDirectory()) throw MlArtifactException("model $modelId@$version is not installed")
-                Files.write(dir.resolve(RECEIPT_FILE), receipt.toByteArray(Charsets.UTF_8))
+                writeDurably(dir.resolve(RECEIPT_FILE), receipt.toByteArray(Charsets.UTF_8))
                 Unit
             }
         }
@@ -130,6 +132,16 @@ class FileArtifactStore(root: Path) : ArtifactStore {
                 if (file.isRegularFile()) String(Files.readAllBytes(file), Charsets.UTF_8) else null
             }
         }
+
+    private fun writeDurably(path: Path, bytes: ByteArray) {
+        FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { channel ->
+            var offset = 0
+            while (offset < bytes.size) {
+                offset += channel.write(java.nio.ByteBuffer.wrap(bytes, offset, bytes.size - offset))
+            }
+            channel.force(true)
+        }
+    }
 
     private fun stagingDir(modelId: String, version: String, stagingId: String): Path {
         requireSegment(stagingId, "stagingId")

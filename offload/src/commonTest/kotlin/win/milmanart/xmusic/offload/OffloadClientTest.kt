@@ -243,7 +243,7 @@ class OffloadClientTest {
         val client = OffloadClient(connect = { null }, localFocus = focus)
         client.now = { OffloadNow(track, "t1", "251", 48000L, 0L, playing = true) }
         client.setEnabled(true)
-        val deadline = Platform.monoMs() + 3_000_000L
+        val deadline = Platform.monoMs() + 3_000L
         while (Platform.monoMs() < deadline && lastState() != true) delay(20)
         assertTrue(lastState() == true, "local focus should be active before close: $states")
         client.close()

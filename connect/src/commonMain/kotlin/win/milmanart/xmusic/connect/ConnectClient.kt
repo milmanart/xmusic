@@ -808,13 +808,19 @@ class ConnectClient(
         start()
         val id = withLock { ++authSeq }
         val pending = PendingAuth(id, msg, CompletableDeferred())
-        val accepted = platformLocked(closeLock) {
-            if (closed) false else {
+        val (accepted, replaced) = platformLocked(closeLock) {
+            if (closed) {
+                false to null
+            } else {
+                val prev = pendingAuth.value
                 pendingAuth.value = pending
-                true
+                true to prev
             }
         }
         if (!accepted) return Result.failure(ConnectException("disconnected", "Connection closed"))
+        if (replaced != null && replaced !== pending && !replaced.result.isCompleted) {
+            replaced.result.complete(Result.failure(ConnectException("superseded", "Superseded by newer auth")))
+        }
         if (!started.value) {
             platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
             return Result.failure(ConnectException("disconnected", "Connection closed"))
@@ -992,13 +998,15 @@ class ConnectClient(
                 }
             }
         } finally {
-            val owned = session.compareAndSet(s, null)
-            if (owned || closed || !started.value) {
-                mutate { connected = false; ready = false; devices = emptyList() }
-            }
-            teardown(gen)
-            // The socket must not stay open when auth or hello threw; nothing has to wait for it, either.
+            // The coroutine is often already cancelled here (stop/close); the whole teardown must still
+            // run, including mutex-protected state/RPC cleanup and closing the socket.
             withContext(NonCancellable) {
+                val owned = session.compareAndSet(s, null)
+                if (owned || closed || !started.value) {
+                    mutate { connected = false; ready = false; devices = emptyList() }
+                }
+                teardown(gen)
+                // The socket must not stay open when auth or hello threw; nothing has to wait for it, either.
                 runCatching { withTimeoutOrNull(1_000) { s.close() } }
                 runCatching { s.cancel() }
             }
@@ -1338,7 +1346,9 @@ class ConnectClient(
         } catch (e: TimeoutCancellationException) {
             throw ConnectException("timeout", "request timed out")
         } finally {
-            rpcLock.withLock { pendingRpc.remove(id) }
+            withContext(NonCancellable) {
+                rpcLock.withLock { pendingRpc.remove(id) }
+            }
         }
     }
 
@@ -1442,7 +1452,7 @@ class ConnectClient(
         prefs.put(KEY_PROFILE_NAME, null)
         prefs.put(KEY_PROFILE_EMAIL, null)
         mutate {
-            sessionGen++
+            // Do not bump sessionGen mid-session: runSession/teardown own that generation for pending RPC cleanup.
             accountId = null
             deviceId = null
             deviceToken = null

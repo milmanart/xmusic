@@ -164,7 +164,7 @@ fun main(args: Array<String>) {
                         .drop(1)
                         .collectLatest { size ->
                             delay(600)
-                            saveWindowSizeFromDp(graph.prefs, size)
+                            withContext(Dispatchers.IO) { saveWindowSizeFromDp(graph.prefs, size) }
                         }
                 }
                 // First rendered frame: measures startup and drives the smoke-exit metrics line.

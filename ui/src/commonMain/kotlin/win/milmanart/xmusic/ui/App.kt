@@ -488,7 +488,10 @@ fun App(
         // The page is the haze source: the floating cards blur whatever scrolls under them.
         val haze = rememberHazeState()
         val chrome = remember { ChromeState() }
-        PlatformBackHandler(enabled = !showDevices && expanded) { expanded = false }
+        PlatformBackHandler(
+            enabled = !(showQrSyncSheet && qrSyncAllowed) && !(showDevices && connectAllowed) &&
+                !(showYtSyncQr && showYtQrAllowed) && expanded,
+        ) { expanded = false }
         LaunchedEffect(ui.current) {
             if (ui.current == null) {
                 chrome.playerHeightPx = 0

@@ -238,6 +238,7 @@ function Assert-SafeManifestPath {
     } else {
         # Explicit manifests outside the repository are allowed (tests/tools), but never under .git.
         $rootPath = [System.IO.Path]::GetPathRoot($full)
+        $cur = $rootPath.TrimEnd([char[]]@('\', '/'))
         $segments = $full.Substring($rootPath.Length).Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
     }
     for ($i = 0; $i -lt $segments.Count; $i++) {

@@ -134,9 +134,9 @@ class DesktopGraph private constructor(
 
     /**
      * Deterministic shutdown: stops the player (`player.shutdown()`, bounded by [PLAYER_SHUTDOWN_TIMEOUT_MS]),
-     * closes the OS integration bridges, closes the audio engine exactly once (plus the process-wide
-     * `shutdownAudioEngine()` safety net), clears the session secret store, marks `AUDIO_ENGINE` as `Unknown`,
-     * closes the shared HTTP client/OkHttp dispatcher/pool and flushes prefs.
+     * closes the OS integration bridges, closes this graph's audio engine exactly once, clears the session
+     * secret store, marks `AUDIO_ENGINE` as `Unknown`, releases this graph's reference to the shared HTTP
+     * client/OkHttp dispatcher/pool and flushes prefs.
      *
      * The cleanup itself runs in a [NonCancellable] background job from the first caller only, so cancelling a
      * caller or hitting [timeoutMs] never leaves the engine or OkHttp threads behind and never blocks the caller
@@ -274,70 +274,78 @@ class DesktopGraph private constructor(
 
             // Shared OkHttp client (no disk cache) with owner reference counting; released on shutdown.
             val http = acquireHttpClient()
-            // Guest-only: no JS challenge solver, no cookies, never signed in.
-            val yt = InnerTube(http, prefs, jsSolver = null)
+            var createdEngine: AudioEngine? = null
+            try {
+                // Guest-only: no JS challenge solver, no cookies, never signed in.
+                val yt = InnerTube(http, prefs, jsSolver = null)
 
-            val engineAttempt = runCatching { audioEngineFactory() }
-            val engineFailure = engineAttempt.exceptionOrNull()
-            val engine: AudioEngine
-            val engineState: FeatureState
-            if (engineFailure == null) {
-                engine = engineAttempt.getOrThrow()
-                engineState = FeatureState.Ready(engine.version)
-            } else {
-                val reason = describeEngineFailure(engineFailure)
-                xlog("desktop: xcore audio engine unavailable: $reason")
-                engine = UnavailableAudioEngine(reason, engineFailure)
-                engineState = FeatureState.Unavailable(
-                    ReasonCode.RUNTIME_MISSING,
-                    audioEngineUnavailableMessage(reason),
+                val engineAttempt = runCatching { audioEngineFactory() }
+                val engineFailure = engineAttempt.exceptionOrNull()
+                val engine: AudioEngine
+                val engineState: FeatureState
+                if (engineFailure == null) {
+                    engine = engineAttempt.getOrThrow()
+                    engineState = FeatureState.Ready(engine.version)
+                } else {
+                    val reason = describeEngineFailure(engineFailure)
+                    xlog("desktop: xcore audio engine unavailable: $reason")
+                    engine = UnavailableAudioEngine(reason, engineFailure)
+                    engineState = FeatureState.Unavailable(
+                        ReasonCode.RUNTIME_MISSING,
+                        audioEngineUnavailableMessage(reason),
+                    )
+                }
+
+                createdEngine = engine
+                val store = InMemoryPersonalizationStore()
+                val tracker = ChoiceTracker(
+                    store = store,
+                    snapshotProvider = { desktopContextSnapshot() },
+                    nowUtcMs = { Platform.nowMs() },
                 )
+
+                val player = Player(yt, http, engine).also { p ->
+                    // Guest-only desktop slice: downloads/offload/Connect deliberately stay unwired.
+                    p.downloads = null
+                    p.quality = prefs.get(PREF_AUDIO_QUALITY)
+                        ?.trim()
+                        ?.let { runCatching { Quality.valueOf(it) }.getOrNull() }
+                        ?: Quality.AUTO
+                    val restoredVolume = prefs.get(PREF_AUDIO_VOLUME)
+                        ?.trim()
+                        ?.toFloatOrNull()
+                        ?.takeIf { it.isFinite() }
+                        ?.coerceIn(0f, 1f)
+                        ?: DEFAULT_VOLUME
+                    p.restoreVolume(restoredVolume)
+                    // Persist later user changes through the same atomic prefs file.
+                    p.onVolumeChanged = { v -> prefs.put(PREF_AUDIO_VOLUME, v.toString()) }
+                    p.onQualityChanged = { q -> prefs.put(PREF_AUDIO_QUALITY, q.name) }
+                    p.attachChoiceTracker(tracker)
+                }
+
+                val integration = DesktopIntegration.noop()
+                capabilities.setAll(desktopCapabilities(engineState, integration))
+
+                return DesktopGraph(
+                    profileDir = dir,
+                    prefs = prefs,
+                    secrets = secrets,
+                    capabilities = capabilities,
+                    engine = engine,
+                    engineFailure = engineFailure,
+                    http = http,
+                    yt = yt,
+                    personalization = store,
+                    choiceTracker = tracker,
+                    player = player,
+                    integration = integration,
+                )
+            } catch (t: Throwable) {
+                runCatching { createdEngine?.close() }
+                runCatching { releaseHttpClient() }
+                throw t
             }
-
-            val store = InMemoryPersonalizationStore()
-            val tracker = ChoiceTracker(
-                store = store,
-                snapshotProvider = { desktopContextSnapshot() },
-                nowUtcMs = { Platform.nowMs() },
-            )
-
-            val player = Player(yt, http, engine).also { p ->
-                // Guest-only desktop slice: downloads/offload/Connect deliberately stay unwired.
-                p.downloads = null
-                p.quality = prefs.get(PREF_AUDIO_QUALITY)
-                    ?.trim()
-                    ?.let { runCatching { Quality.valueOf(it) }.getOrNull() }
-                    ?: Quality.AUTO
-                val restoredVolume = prefs.get(PREF_AUDIO_VOLUME)
-                    ?.trim()
-                    ?.toFloatOrNull()
-                    ?.takeIf { it.isFinite() }
-                    ?.coerceIn(0f, 1f)
-                    ?: DEFAULT_VOLUME
-                p.restoreVolume(restoredVolume)
-                // Persist later user changes through the same atomic prefs file.
-                p.onVolumeChanged = { v -> prefs.put(PREF_AUDIO_VOLUME, v.toString()) }
-                p.onQualityChanged = { q -> prefs.put(PREF_AUDIO_QUALITY, q.name) }
-                p.attachChoiceTracker(tracker)
-            }
-
-            val integration = DesktopIntegration.noop()
-            capabilities.setAll(desktopCapabilities(engineState, integration))
-
-            return DesktopGraph(
-                profileDir = dir,
-                prefs = prefs,
-                secrets = secrets,
-                capabilities = capabilities,
-                engine = engine,
-                engineFailure = engineFailure,
-                http = http,
-                yt = yt,
-                personalization = store,
-                choiceTracker = tracker,
-                player = player,
-                integration = integration,
-            )
         }
 
         /** Honest capability states of the first desktop slice: everything except a working audio engine is unavailable. */

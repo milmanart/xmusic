@@ -191,7 +191,7 @@
 
 **macOS:**
 1. `:apps:desktop` собирается и запускается на Mac (JDK 21, Skiko Metal), `installDist` стартует и чисто завершается (0 висящих `java`), состояние/тема/язык/размер окна сохраняются в `~/Library/Application Support/xMusic-Unified`.
-2. `libxcore.dylib` собран CMake/CoreAudio, 36 JNI-экспортов подтверждены, `xcore_tests` имеет ту же оговорку по `test_host_handoff`/флаку, `jniSmoke` зелёный; живой звук 48 кГц Opus/WebM, seek/gapless/переключение устройств.
+2. `libxcore.dylib` собран CMake/CoreAudio, 36 JNI-экспортов подтверждены, `xcore_tests` — `OK (0 failures)` (`test_tap_capture`, `test_tap_concurrent_restart`, `test_device_notification_suppresses_deliberate_stop`, `test_host_handoff`); `jniSmoke` зелёный после исправления имени `libxcore.dylib` в smoke-тесте; живой звук 48 кГц Opus/WebM, seek/gapless/переключение устройств.
 3. Работают (или честно `Unavailable` в реестре и отчёте): Keychain-хранилище (после ADR по DPAPI/Keychain), tray/меню-бар, Now Playing/MPRemoteCommandCenter, глобальные хоткеи, sleep inhibit только при активном звуке; TLS к InnerTube/`googlevideo`; шорткаты не перехватывают ввод.
 4. Метрики первого macOS-baseline зафиксированы (time-to-first-frame, idle RSS, время до первого звука, underruns/soft_pauses, энергия); 60-мин soak без вылетов.
 5. Подпись/нотаризация/обновления либо выполнены, либо явно вынесены за этап с записью в отчёте; секретов в git нет.

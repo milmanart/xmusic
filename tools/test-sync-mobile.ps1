@@ -814,6 +814,26 @@ try {
         Assert-True ($pCode -ne 0 -and $pOut -match 'refusing') "Generate refuses manifest inside protected path '$protectedManifest'" $pOut
         Assert-True (-not (Test-Path -LiteralPath $protectedManifest)) "protected manifest path was not created: $protectedManifest"
     }
+    # External explicit manifests: existing directory or file-as-parent must be rejected too.
+    $externalDir = Join-Path $tempRoot 'external-manifest-dir'
+    [void](New-Item -ItemType Directory -Path $externalDir -Force)
+    $externalFile = Join-Path $tempRoot 'external-manifest-parent'
+    Write-AsciiFile -Path $externalFile -Text 'not a directory'
+    foreach ($case in @(
+        @{ Path = $externalDir; Pattern = 'existing directory' },
+        @{ Path = (Join-Path $externalFile 'manifest.json'); Pattern = 'not a directory' }
+    )) {
+        $ErrorActionPreference = 'Continue'
+        try {
+            $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $flatScript -Mode Generate -ManifestPath $case.Path 2>&1
+            $eCode = $LASTEXITCODE
+            $eOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        Assert-True ($eCode -ne 0 -and $eOut -match $case.Pattern) "external manifest target rejected: $($case.Path)" $eOut
+    }
+    Assert-True ((Test-Path -LiteralPath $externalDir -PathType Container) -and -not (Test-Path -LiteralPath (Join-Path $externalDir 'xmanifest.json'))) 'external directory manifest target was not written'
 
     # A valid first entry that actually needs a copy must still stay untouched when another entry is unsafe.
     Write-AsciiFile -Path $flatUp -Text "package win.milmanart.xmusic.ui`n`nclass AppV2`n"

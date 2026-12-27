@@ -65,6 +65,11 @@ class PlayerDeviceErrorTest {
             while (player.ui.value.audioDeviceError == null && Platform.monoMs() < deadline) delay(25)
             assertEquals(-3, player.ui.value.audioDeviceError)
 
+            // Retry must go through the serial player dispatcher and must not clear the error before recovery.
+            player.retryAudioDevice()
+            delay(120)
+            assertEquals(-3, player.ui.value.audioDeviceError, "retry must not clear the error prematurely")
+
             engine.playing = true
             val deadline2 = Platform.monoMs() + 3_000
             while (player.ui.value.audioDeviceError != null && Platform.monoMs() < deadline2) delay(25)

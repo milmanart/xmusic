@@ -285,8 +285,6 @@ class MlModelRegistry(
     private val invalidEntries: Map<Pair<String, String>, ArtifactViolation>
     private val activeVersions = LinkedHashMap<String, String>()
     private val previousVersions = LinkedHashMap<String, String>()
-    /** Receipts written by this registry instance (fallback when a store returns null on readReceipt). */
-    private val installedReceipts = LinkedHashMap<Pair<String, String>, String>()
     private var stagingCounter = 0L
 
     init {
@@ -469,7 +467,6 @@ class MlModelRegistry(
                 // Commit + receipt + activation bookkeeping are one non-cancellable per-registry transaction.
                 withContext(NonCancellable) {
                     store.commitStagedWithReceipt(modelId, version, stagingId, receipt)
-                    platformLocked(lock) { installedReceipts[modelId to version] = receipt }
                     activateLocked(modelId, version)
                 }
             } catch (e: CancellationException) {
@@ -557,8 +554,7 @@ class MlModelRegistry(
                 "cannot read install receipt of $modelId@$version: ${t.message ?: t::class.simpleName}",
             )
         }
-        val memoryRaw = platformLocked(lock) { installedReceipts[modelId to version] }
-        val receiptRaw = storedRaw ?: memoryRaw
+        val receiptRaw = storedRaw
         val receipt = if (receiptRaw == null) null else decodeReceipt(receiptRaw)
         if (receiptRaw != null && receipt == null) {
             return invalid(ArtifactFailure.MISSING_FILE, "install receipt of $modelId@$version is malformed")
