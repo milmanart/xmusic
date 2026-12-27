@@ -120,8 +120,10 @@ class DesktopGraph private constructor(
     private var connectObserver: Job? = null
     private var downloadsObserver: Job? = null
     private var sleepObserver: Job? = null
+    private var mediaSessionObserver: Job? = null
     private var resumeSaveJob: Job? = null
     private val sleepHeld = AtomicBoolean(false)
+    private val powerEventsStarted = AtomicBoolean(false)
 
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
@@ -185,7 +187,70 @@ class DesktopGraph private constructor(
                 }
             }
         }
+        // OS media session (SMTC / Now Playing / MPRIS): media buttons drive the player; the current track + timeline
+        // are pushed to the OS and the session is cleared when nothing is loaded.
+        if (integration.mediaSession.isSupported) {
+            val bound = runCatching {
+                integration.mediaSession.bindButtons(
+                    onPlay = { runCatching { player.play() } },
+                    onPause = { runCatching { player.pause() } },
+                    onNext = { runCatching { player.next() } },
+                    onPrev = { runCatching { player.prev() } },
+                    onSeek = { ms -> runCatching { player.seekTo(ms.coerceAtLeast(0L)) } },
+                )
+            }.getOrDefault(false)
+            if (!bound) xlog("desktop: media session button binding did not start")
+            mediaSessionObserver = backgroundScope.launch {
+                combine(player.ui, player.progress) { ui, pr -> mediaSessionState(ui, pr) }
+                    .distinctUntilChanged()
+                    .collect { state ->
+                        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return@collect
+                        runCatching {
+                            if (state == null) integration.mediaSession.clear() else integration.mediaSession.update(state)
+                        }.onFailure { xlog("desktop: media session update failed (${it::class.simpleName})") }
+                    }
+            }
+        }
+        // Suspend/resume: pause local playback and drop sleep inhibition on suspend; refresh network/Connect and retry
+        // a failed audio output on resume. Never forces paused playback to start.
+        if (integration.powerEvents.isSupported) {
+            val started = runCatching {
+                integration.powerEvents.start(
+                    onSuspend = { runCatching { onPowerSuspend() } },
+                    onResume = { runCatching { onPowerResume() } },
+                )
+            }.getOrDefault(false)
+            if (started) {
+                powerEventsStarted.set(true)
+            } else {
+                xlog("desktop: power event monitor did not start")
+            }
+        }
     }
+
+    /** Suspend handler: pauses only local playback (never sends a remote pause) and releases the sleep inhibitor. */
+    private fun onPowerSuspend() {
+        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return
+        runCatching { player.pauseLocal() }
+            .onFailure { xlog("desktop: pause on suspend failed (${it::class.simpleName})") }
+        if (sleepHeld.compareAndSet(true, false)) {
+            runCatching { integration.sleepInhibitor.release() }
+                .onFailure { xlog("desktop: sleep release on suspend failed (${it::class.simpleName})") }
+        }
+    }
+
+    /** Resume handler: foreground refresh (network/Connect) plus an output retry when the device had failed. */
+    private fun onPowerResume() {
+        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return
+        onForeground()
+        if (player.ui.value.audioDeviceError != null) {
+            runCatching { player.retryAudioDevice() }
+                .onFailure { xlog("desktop: audio device retry on resume failed (${it::class.simpleName})") }
+        }
+    }
+
+    /** True while the OS power-event monitor was started by this graph (diagnostics/tests). */
+    internal val powerEventsActive: Boolean get() = powerEventsStarted.get() && !isShutdownComplete()
 
     private fun onAudioDeviceError(code: Int?) {
         if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return
@@ -340,7 +405,10 @@ class DesktopGraph private constructor(
         // Release any held sleep inhibition before closing the native bridge (which also joins its thread).
         sleepObserver?.cancel()
         sleepObserver = null
+        mediaSessionObserver?.cancel()
+        mediaSessionObserver = null
         if (sleepHeld.getAndSet(false)) runCatching { integration.sleepInhibitor.release() }
+        powerEventsStarted.set(false)
 
         runCatching { integration.close() }
             .onFailure { xlog("desktop: integration close failed (${it::class.simpleName})") }

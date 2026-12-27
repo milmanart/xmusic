@@ -12,6 +12,7 @@ import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
+import win.milmanart.xmusic.player.Progress
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicInteger
@@ -388,5 +389,207 @@ class DesktopIntegrationOsTest {
             integration.close()
         }
         assertFalse(tray.isInstalled)
+    }
+
+    @Test
+    fun mediaSessionStateMapsTrackAndQuantisesPosition() {
+        assertEquals(null, mediaSessionState(PlayerUi(), Progress()), "nothing loaded -> clear")
+        val song = Song(
+            videoId = "vid-1",
+            title = "Track",
+            artists = listOf("Artist A", "Artist B"),
+            durationMs = 200_000L,
+            thumb = "https://example.test/thumb.jpg",
+        )
+        val ui = PlayerUi(
+            queue = listOf(song),
+            index = 0,
+            playing = true,
+            wantPlay = true,
+            load = Load.Idle,
+        )
+        val state = assertNotNull(mediaSessionState(ui, Progress(positionMs = 61_900L, durationMs = 0L)))
+        assertEquals("Track", state.title)
+        assertEquals("Artist A, Artist B", state.artist)
+        assertTrue(state.playing)
+        assertEquals(61_000L, state.positionMs, "position is quantised to whole seconds")
+        assertEquals(200_000L, state.durationMs, "falls back to the song duration while the stream metadata is empty")
+        assertEquals("vid-1", state.videoId)
+        assertEquals("https://example.test/thumb.jpg", state.artworkUrl)
+
+        // Position is clamped to the duration; a paused track reports paused even if the engine flag is stale.
+        val clamped = assertNotNull(
+            mediaSessionState(ui.copy(playing = false), Progress(positionMs = 999_000L, durationMs = 120_000L)),
+        )
+        assertEquals(120_000L, clamped.positionMs)
+        assertEquals(120_000L, clamped.durationMs)
+        assertFalse(clamped.playing, "paused track must not report playing")
+        val wantPlayOff = assertNotNull(mediaSessionState(ui.copy(wantPlay = false), Progress(positionMs = 1_000L, durationMs = 10_000L)))
+        assertFalse(wantPlayOff.playing)
+
+        // Identical player state maps to the same payload (distinctUntilChanged in the graph relies on it).
+        val pr = Progress(positionMs = 61_100L, durationMs = 200_000L)
+        assertEquals(mediaSessionState(ui, pr), mediaSessionState(ui, pr.copy(atMs = 12345L)))
+    }
+
+    @Test
+    fun graphStartsPowerMonitorAndPushesMediaSessionClears() {
+        val dir = Files.createTempDirectory("xmusic-power-graph-test-")
+        val media = object : MediaSessionBridge {
+            override val isSupported: Boolean = true
+            val clears = AtomicInteger()
+            val updates = AtomicInteger()
+            override fun update(state: MediaSessionState) { updates.incrementAndGet() }
+            override fun clear() { clears.incrementAndGet() }
+        }
+        val power = object : PowerEventMonitor {
+            override val isSupported: Boolean = true
+            var started = false
+            var stopped = 0
+            var onSuspend: (() -> Unit)? = null
+            var onResume: (() -> Unit)? = null
+            override fun start(onSuspend: () -> Unit, onResume: () -> Unit): Boolean {
+                this.onSuspend = onSuspend
+                this.onResume = onResume
+                started = true
+                return true
+            }
+            override fun stop() { stopped++ }
+        }
+        val graph = DesktopGraph.create(
+            profileDir = dir,
+            audioEngineFactory = { FakeEngine() },
+            integrationFactory = { DesktopIntegration(mediaSession = media, powerEvents = power) },
+        )
+        try {
+            assertTrue(power.started, "power monitor must be started by the graph")
+            assertTrue(graph.powerEventsActive)
+            assertNotNull(power.onSuspend)
+            assertNotNull(power.onResume)
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (media.clears.get() == 0 && System.nanoTime() < deadline) Thread.sleep(10)
+            assertTrue(media.clears.get() >= 1, "empty player must clear the OS media session")
+            // Suspend and resume callbacks must be safe with idle playback and no Connect session.
+            power.onSuspend?.invoke()
+            power.onResume?.invoke()
+        } finally {
+            graph.shutdownBlocking()
+        }
+        assertFalse(graph.powerEventsActive)
+        assertTrue(power.stopped >= 1, "graph shutdown must stop the power monitor")
+        assertTrue(media.clears.get() >= 2, "integration.close() clears the media session")
+        Files.walk(dir).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } }
+    }
+
+    @Test
+    fun windowsPowerEventsReceivesSynthesizedSuspendAndResumeBroadcasts() {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        val monitor = WindowsPowerEvents()
+        val suspends = AtomicInteger()
+        val resumes = AtomicInteger()
+        try {
+            assertFalse(monitor.isSupported, "not supported before the hidden window exists")
+            assertTrue(monitor.start({ suspends.incrementAndGet() }, { resumes.incrementAndGet() }))
+            assertTrue(monitor.isSupported)
+            assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMSUSPEND))
+            val d1 = System.nanoTime() + 2_000_000_000L
+            while (suspends.get() == 0 && System.nanoTime() < d1) Thread.sleep(10)
+            assertEquals(1, suspends.get(), "PBT_APMSUSPEND must reach the window proc callback")
+
+            // A duplicate suspend inside the debounce window is collapsed.
+            assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMSUSPEND))
+            Thread.sleep(150)
+            assertEquals(1, suspends.get(), "duplicate suspend in the debounce window is ignored")
+
+            assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMRESUMEAUTOMATIC))
+            assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMRESUMESUSPEND))
+            val d2 = System.nanoTime() + 2_000_000_000L
+            while (resumes.get() == 0 && System.nanoTime() < d2) Thread.sleep(10)
+            assertEquals(1, resumes.get(), "RESUME_AUTOMATIC + RESUME_SUSPEND burst yields one resume callback")
+
+            // After the debounce window another suspend is delivered again.
+            Thread.sleep(WindowsPowerEvents.DEBOUNCE_MS + 100)
+            assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMSUSPEND))
+            val d3 = System.nanoTime() + 2_000_000_000L
+            while (suspends.get() < 2 && System.nanoTime() < d3) Thread.sleep(10)
+            assertEquals(2, suspends.get(), "a later suspend after the debounce window is delivered")
+        } finally {
+            monitor.stop()
+        }
+        assertFalse(monitor.isSupported, "stopped monitor no longer claims support")
+        assertFalse(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMSUSPEND))
+        monitor.stop() // idempotent
+
+        // Restarting after stop must create a fresh window/class and work again.
+        assertTrue(monitor.start({}, {}))
+        assertTrue(monitor.isSupported)
+        monitor.close()
+        assertFalse(monitor.isSupported)
+    }
+
+    @Test
+    fun windowsSmtcBridgeCreatesRealSessionUpdatesClearsAndDispatchesButtons() {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        val bridge = WindowsSmtcBridge()
+        try {
+            if (!bridge.isSupported) {
+                // Honest degradation when win_smtc.dll was not built in this checkout: no crash, no fake Ready.
+                val integration = DesktopIntegration(mediaSession = bridge)
+                val state = assertIs<FeatureState.Unavailable>(integration.capabilityStates()[FeatureKey.MEDIA_SESSION])
+                assertEquals(ReasonCode.ADAPTER_NOT_WIRED, state.reasonCode)
+                assertFalse(bridge.bindButtons({}, {}, {}, {}, {}))
+                bridge.update(MediaSessionState(title = "x", artist = "y"))
+                bridge.clear()
+                return
+            }
+            assertEquals("SMTC", bridge.label)
+            val events = java.util.concurrent.CopyOnWriteArrayList<String>()
+            assertTrue(
+                bridge.bindButtons(
+                    onPlay = { events += "play" },
+                    onPause = { events += "pause" },
+                    onNext = { events += "next" },
+                    onPrev = { events += "prev" },
+                    onSeek = { ms -> events += "seek:$ms" },
+                ),
+            )
+            bridge.simulateButtonForTest(0)
+            bridge.simulateButtonForTest(1)
+            bridge.simulateButtonForTest(2)
+            bridge.simulateButtonForTest(3)
+            bridge.simulateButtonForTest(4)
+            bridge.simulateButtonForTest(5, 61_000L)
+            bridge.simulateButtonForTest(5, -5L) // negative seek ignored
+            bridge.simulateButtonForTest(99) // unknown code ignored
+            assertEquals(listOf("play", "pause", "pause", "next", "prev", "seek:61000"), events)
+
+            // Real WinRT Update/Clear calls on the STA thread; must stay alive and not throw.
+            bridge.update(
+                MediaSessionState(
+                    title = "Track",
+                    artist = "Artist",
+                    playing = true,
+                    positionMs = 61_000L,
+                    durationMs = 200_000L,
+                    artworkUrl = "https://example.test/thumb.jpg",
+                ),
+            )
+            bridge.update(MediaSessionState(title = "Track", artist = "Artist", playing = false, positionMs = 62_000L, durationMs = 200_000L))
+            bridge.update(MediaSessionState()) // empty metadata clears the session
+            bridge.clear()
+            Thread.sleep(300)
+            assertTrue(bridge.isSupported, "session must stay alive across updates")
+
+            val integration = DesktopIntegration(mediaSession = bridge)
+            val state = assertIs<FeatureState.Ready>(integration.capabilityStates()[FeatureKey.MEDIA_SESSION])
+            assertEquals("SMTC", state.detail)
+            integration.close()
+        } finally {
+            bridge.close()
+        }
+        assertFalse(bridge.isSupported, "closed bridge no longer claims support")
+        bridge.update(MediaSessionState(title = "x", artist = "y"))
+        bridge.clear()
+        bridge.close() // idempotent
     }
 }

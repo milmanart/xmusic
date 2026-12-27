@@ -18,10 +18,20 @@ val xcoreDir: String? = run {
     }
 }
 
+// Native SMTC bridge directory passed to every desktopTest JVM as `xmusic.smtc.dir`:
+// -PsmtcDir=<path relative to the repository root or absolute>, or `native/win_smtc/build/windows-x64` when it exists.
+val smtcDir: String? = run {
+    val prop = providers.gradleProperty("smtcDir").orNull
+    when {
+        prop != null -> rootProject.file(prop).absolutePath
+        rootProject.file("native/win_smtc/build/windows-x64").isDirectory -> rootProject.file("native/win_smtc/build/windows-x64").absolutePath
+        else -> null
+    }
+}
+
 subprojects {
-    if (xcoreDir != null) {
-        tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-            systemProperty("xmusic.xcore.dir", xcoreDir)
-        }
+    tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+        if (xcoreDir != null) systemProperty("xmusic.xcore.dir", xcoreDir)
+        if (smtcDir != null) systemProperty("xmusic.smtc.dir", smtcDir)
     }
 }

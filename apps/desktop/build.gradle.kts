@@ -58,6 +58,16 @@ val xcoreDir: String? = run {
     }
 }
 
+// -PsmtcDir=<path relative to the repository root or absolute>, or native/win_smtc/build/windows-x64 when present.
+val smtcDir: String? = run {
+    val prop = providers.gradleProperty("smtcDir").orNull
+    when {
+        prop != null -> rootProject.file(prop).absolutePath
+        rootProject.file("native/win_smtc/build/windows-x64").isDirectory -> rootProject.file("native/win_smtc/build/windows-x64").absolutePath
+        else -> null
+    }
+}
+
 val isWindowsHost: Boolean = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
 
 compose.desktop {
@@ -65,6 +75,9 @@ compose.desktop {
         mainClass = "win.milmanart.xmusic.desktop.MainKt"
         if (xcoreDir != null) {
             jvmArgs.add("-Dxmusic.xcore.dir=$xcoreDir")
+        }
+        if (smtcDir != null) {
+            jvmArgs.add("-Dxmusic.smtc.dir=$smtcDir")
         }
         // Windows: use the OS root certificate store (Norton/enterprise TLS interception on this PC);
         // tls is also set first thing in Main.kt before any HTTP client exists.
@@ -95,6 +108,7 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
     // The generated launcher files carry absolute paths and must be regenerated when the project or xcore path
     // changes (e.g. after moving the repository); declare them as outputs and path/flag inputs explicitly.
     inputs.property("xcoreDir", xcoreDir ?: "")
+    inputs.property("smtcDir", smtcDir ?: "")
     inputs.property("stageRoot", stageDir.get().asFile.absolutePath)
     inputs.property("isWindowsHost", isWindowsHost)
     inputs.property("launcherJavaHome", System.getProperty("java.home") ?: "")
@@ -111,6 +125,7 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
         val classpath = jars.joinToString(File.pathSeparator) { File(libDir, it.name).absolutePath.replace('\\', '/') }
         val args = mutableListOf<String>()
         if (xcoreDir != null) args += "-Dxmusic.xcore.dir=" + xcoreDir.replace('\\', '/')
+        if (smtcDir != null) args += "-Dxmusic.smtc.dir=" + smtcDir.replace('\\', '/')
         if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
         args += "-Dfile.encoding=UTF-8"
         args += "-cp"

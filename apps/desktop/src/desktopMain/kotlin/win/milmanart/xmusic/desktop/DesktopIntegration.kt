@@ -6,6 +6,7 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
+import win.milmanart.xmusic.player.Progress
 
 /**
  * Data pushed to an OS media-session bridge (Windows SMTC, macOS Now Playing, Linux MPRIS).
@@ -17,6 +18,8 @@ data class MediaSessionState(
     val playing: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val videoId: String = "",
+    val artworkUrl: String? = null,
 )
 
 /**
@@ -60,6 +63,22 @@ interface GlobalHotkeyManager {
 /** OS media-session contract (SMTC / Now Playing / MPRIS). */
 interface MediaSessionBridge {
     val isSupported: Boolean
+
+    /** Short adapter name shown in the capability row (e.g. `SMTC`). */
+    val label: String get() = "media-session"
+
+    /**
+     * Binds the OS media buttons (play/pause/next/previous/seek) to player callbacks. Returns true when the binding
+     * is active; bridges without buttons (tests, no-op) keep the default.
+     */
+    fun bindButtons(
+        onPlay: () -> Unit,
+        onPause: () -> Unit,
+        onNext: () -> Unit,
+        onPrev: () -> Unit,
+        onSeek: (Long) -> Unit,
+    ): Boolean = true
+
     fun update(state: MediaSessionState)
     fun clear()
 }
@@ -125,9 +144,9 @@ object NoopPowerEventMonitor : PowerEventMonitor {
  *
  * Bridges are independent seams: a platform adapter is activated only when it really works (tray installed,
  * hotkeys registered, native sleep call verified); everything else stays a no-op and is reported as
- * `Unavailable` with a stable [ReasonCode]. On Windows [forCurrentOs] uses real AWT tray, JNA `RegisterHotKey`
- * and JNA `SetThreadExecutionState` adapters; SMTC and power broadcasts still have no production adapter and
- * stay honest no-ops.
+ * `Unavailable` with a stable [ReasonCode]. On Windows [forCurrentOs] uses real AWT tray, JNA `RegisterHotKey`,
+ * JNA `SetThreadExecutionState`, JNA `WM_POWERBROADCAST` and the native `win_smtc.dll` SMTC adapter (the latter
+ * falls back to an honest no-op when the DLL is absent or the WinRT session could not be created).
  */
 class DesktopIntegration(
     val tray: TrayController = NoopTrayController,
@@ -156,6 +175,7 @@ class DesktopIntegration(
         runCatching { hotkeys.unregisterAll() }
         runCatching { (hotkeys as? AutoCloseable)?.close() }
         runCatching { mediaSession.clear() }
+        runCatching { (mediaSession as? AutoCloseable)?.close() }
         runCatching { sleepInhibitor.release() }
         runCatching { (sleepInhibitor as? AutoCloseable)?.close() }
         runCatching { powerEvents.stop() }
@@ -211,7 +231,7 @@ class DesktopIntegration(
             )
         }
         val mediaState: FeatureState = if (mediaSession.isSupported) {
-            FeatureState.Ready("media-session")
+            FeatureState.Ready(mediaSession.label)
         } else {
             FeatureState.Unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
@@ -245,22 +265,47 @@ class DesktopIntegration(
         fun noop(): DesktopIntegration = DesktopIntegration()
 
         /**
-         * Real OS adapters for the current platform. Windows gets the AWT tray, JNA RegisterHotKey and JNA
-         * SetThreadExecutionState; SMTC and WM_POWERBROADCAST stay no-ops until a verified adapter exists.
+         * Real OS adapters for the current platform. Windows gets the AWT tray, JNA RegisterHotKey, JNA
+         * SetThreadExecutionState, the JNA WM_POWERBROADCAST monitor and the native win_smtc.dll media session.
          */
         fun forCurrentOs(os: DesktopOs = DesktopOs.current()): DesktopIntegration =
             if (os == DesktopOs.WINDOWS) {
                 DesktopIntegration(
                     tray = AwtTrayController(),
                     hotkeys = WindowsGlobalHotkeys(),
-                    mediaSession = NoopMediaSessionBridge,
+                    mediaSession = WindowsSmtcBridge(),
                     sleepInhibitor = WindowsSleepInhibitor(),
-                    powerEvents = NoopPowerEventMonitor,
+                    powerEvents = WindowsPowerEvents(),
                 )
             } else {
                 noop()
             }
     }
+}
+
+/**
+ * Maps player state to the OS media-session payload pushed to SMTC / Now Playing / MPRIS. Returns null when no
+ * track is loaded (the bridge is cleared). The position is quantised to whole seconds so the system timeline updates
+ * at most once per second instead of on every player tick. [PlayerUi.playing] alone is not enough: a paused or
+ * not-yet-started track must report paused.
+ */
+fun mediaSessionState(ui: PlayerUi, progress: Progress): MediaSessionState? {
+    val song = ui.current ?: return null
+    val duration = when {
+        progress.durationMs > 0L -> progress.durationMs
+        song.durationMs > 0L -> song.durationMs
+        else -> 0L
+    }
+    val position = progress.positionMs.coerceAtLeast(0L).let { if (duration > 0L) it.coerceAtMost(duration) else it }
+    return MediaSessionState(
+        title = song.title,
+        artist = song.artistLine,
+        playing = ui.playing && ui.wantPlay,
+        positionMs = position / 1000L * 1000L,
+        durationMs = duration,
+        videoId = song.videoId,
+        artworkUrl = song.thumb,
+    )
 }
 
 /**
