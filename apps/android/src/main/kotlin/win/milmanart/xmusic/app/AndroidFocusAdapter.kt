@@ -24,6 +24,13 @@ internal fun localFocusSnapshot(
     hostModelReady: Boolean,
     hostDevice: String?,
     otherHostName: String?,
+    moduleEnabled: Boolean? = true,
+    artifactsChecked: Boolean = true,
+    benchmarking: Boolean = false,
+    hostFailed: Boolean = false,
+    hostServiceReady: Boolean = true,
+    hostConnected: Boolean = true,
+    hostBusy: Boolean = false,
 ): AndroidFocusSnapshot {
     val engineState = when (state) {
         LocalFocusState.Idle -> AndroidFocusEngineState.IDLE
@@ -56,6 +63,13 @@ internal fun localFocusSnapshot(
         hostModelReady = hostModelReady,
         hostDevice = hostDevice,
         otherHostName = otherHostName,
+        moduleEnabled = moduleEnabled,
+        artifactsChecked = artifactsChecked,
+        benchmarking = benchmarking,
+        hostFailed = hostFailed,
+        hostServiceReady = hostServiceReady,
+        hostConnected = hostConnected,
+        hostBusy = hostBusy,
     )
 }
 
@@ -63,18 +77,37 @@ internal fun localFocusSnapshot(
 class LocalFocusEngineAdapter(
     private val engine: LocalFocusEngine,
     private val otherHostName: () -> String? = { null },
+    private val hostServiceReady: () -> Boolean = { true },
+    private val hostConnected: () -> Boolean = { true },
+    private val hostBusy: () -> Boolean = { false },
+    private val rtcReady: () -> Boolean = { true },
 ) : AndroidLocalFocusAdapter {
-    override fun snapshot(): AndroidFocusSnapshot = localFocusSnapshot(
-        state = engine.state.value,
-        npuProbe = engine.npuAvailableFlow.value,
-        gpuProbe = null,
-        modelInstalled = engine.isFocusModelInstalled,
-        rtcReady = true,
-        hostEnabled = engine.isHostEnabled,
-        hostModelReady = engine.hostModelReady,
-        hostDevice = engine.hostDevice,
-        otherHostName = otherHostName(),
-    )
+    override fun snapshot(): AndroidFocusSnapshot {
+        val rt = engine.runtime.value
+        val choice = engine.moduleChoice.value
+        return localFocusSnapshot(
+            state = engine.state.value,
+            npuProbe = engine.npuAvailableFlow.value,
+            gpuProbe = null,
+            modelInstalled = engine.isFocusModelInstalled,
+            rtcReady = rtcReady(),
+            hostEnabled = engine.isHostEnabled,
+            hostModelReady = engine.hostModelReady,
+            hostDevice = rt.device,
+            otherHostName = otherHostName(),
+            moduleEnabled = when (choice) {
+                "1" -> true
+                "0" -> false
+                else -> null
+            },
+            artifactsChecked = rt.checked,
+            benchmarking = rt.benchmarking,
+            hostFailed = rt.hostFailed,
+            hostServiceReady = hostServiceReady(),
+            hostConnected = hostConnected(),
+            hostBusy = hostBusy(),
+        )
+    }
 
     override fun probeNpu() = engine.probeNpu()
     override fun answerModelOffer(accept: Boolean) = engine.answerModelOffer(accept)

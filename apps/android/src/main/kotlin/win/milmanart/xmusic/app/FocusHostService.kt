@@ -65,6 +65,7 @@ class FocusHostService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!foreground) startForegroundCompat()
+        else controller.markForeground(true)
         if (intent?.action == ACTION_DISABLE || !controller.isEnabled) {
             if (intent?.action == ACTION_DISABLE) controller.disableFromNotification()
             stopSelf()
@@ -82,6 +83,7 @@ class FocusHostService : Service() {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             foreground = false
         }
+        (application as XMusicApp).focusHost.markForeground(false)
         super.onDestroy()
     }
 
@@ -90,6 +92,7 @@ class FocusHostService : Service() {
         try {
             ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), type)
             foreground = true
+            (application as XMusicApp).focusHost.markForeground(true)
         } catch (e: Exception) {
             // Android refused the promotion: the controller retries with the next onResume, and a service that never
             // reaches startForeground must stop itself or the process dies with a start timeout.

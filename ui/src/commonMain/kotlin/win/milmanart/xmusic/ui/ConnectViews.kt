@@ -43,6 +43,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,6 +87,7 @@ fun ConnectSettingsCard(
     onPlayHistory: ((String, String) -> Unit)? = null,
     onOpenYtSyncQr: (() -> Unit)? = null,
     capabilities: CapabilitySnapshot? = null,
+    focusModuleOn: Boolean = true,
 ) {
     val x = LocalX.current
     val scope = rememberCoroutineScope()
@@ -490,71 +492,95 @@ fun ConnectSettingsCard(
             }
         }
         // The phone can compute the account's Focus for other devices (spec B4); only NPU phones show it, unless the
-        // owner turned developer mode on to test the path on another device.
+        // owner turned developer mode on to test the path on another device. An enabled wired host always keeps its
+        // operable off switch; enabling is gated on module, Connect link and capability state.
         if (capSnapshot == null) {
-            if (focusHost.supported || developerMode) {
-                val other = focusHost.otherHostName
-                val sub = if (!focusHost.enabled && other != null) {
-                    tr(
-                        "Сейчас хост «$other». Включите здесь, и там он выключится",
-                        "The host is now \"$other\". Turn it on here and it turns off there",
-                    )
-                } else {
-                    tr(
-                        "Считать минус для телефонов в этой Wi-Fi сети. Хост у аккаунта один",
-                        "Compute the instrumental for phones on this Wi-Fi network. An account has one host",
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
-                SetRow(tr("Хост Фокуса", "Focus host"), sub) {
-                    Switch(
-                        checked = focusHost.enabled,
-                        onCheckedChange = { on -> onFocusHostToggle?.invoke(on) },
-                        enabled = onFocusHostToggle != null,
-                        colors = monochromeSwitchColors(),
-                    )
-                }
-            }
+            FocusHostControl(
+                host = focusHost,
+                state = null,
+                onFocusHostToggle = onFocusHostToggle,
+                moduleOn = true,
+                developerMode = developerMode,
+                connected = true,
+                langRu = langRu,
+                legacy = true,
+            )
         } else {
-            // With a capability snapshot the host role is shown with its real state: the switch exists only when
-            // FOCUS_HOST is usable/actionable, the device really supports hosting, and a toggle callback is wired.
-            val hostState = capSnapshot[FeatureKey.FOCUS_HOST]
-            val canToggle = capabilityAllowsFocusHostToggle(hostState) &&
-                (focusHost.supported || developerMode) && onFocusHostToggle != null
-            if (canToggle) {
-                val other = focusHost.otherHostName
-                val sub = if (!focusHost.enabled && other != null) {
-                    tr(
-                        "Сейчас хост «$other». Включите здесь, и там он выключится",
-                        "The host is now \"$other\". Turn it on here and it turns off there",
-                    )
-                } else {
-                    tr(
-                        "Считать минус для телефонов в этой Wi-Fi сети. Хост у аккаунта один",
-                        "Compute the instrumental for phones on this Wi-Fi network. An account has one host",
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
-                SetRow(tr("Хост Фокуса", "Focus host"), sub) {
-                    Switch(
-                        checked = focusHost.enabled,
-                        onCheckedChange = { on -> onFocusHostToggle?.invoke(on) },
-                        enabled = true,
-                        colors = monochromeSwitchColors(),
-                    )
-                }
-                if (hostState !is FeatureState.Ready) {
-                    StatusLine(capabilityStatusText(hostState, langRu))
-                }
-            } else {
-                Spacer(Modifier.height(4.dp))
-                CapabilityStatusRow(
-                    tr("Хост Фокуса", "Focus host"),
-                    hostState,
-                    testTag = "capability-FOCUS_HOST",
-                )
-            }
+            FocusHostControl(
+                host = focusHost,
+                state = capSnapshot[FeatureKey.FOCUS_HOST],
+                onFocusHostToggle = onFocusHostToggle,
+                moduleOn = focusModuleOn,
+                developerMode = developerMode,
+                connected = ui.linked && ui.ready,
+                langRu = langRu,
+                legacy = false,
+            )
         }
+    }
+}
+
+/**
+ * Shared Focus-host switch/status row for both the legacy null snapshot and registry branches.
+ * With a wired callback an enabled host keeps a checked operable off switch (with the non-ready
+ * reason beside it) even after losing support, module, network or developer mode; without a
+ * callback it stays status-only. Enabling is gated by [canToggleFocusHost].
+ */
+@Composable
+internal fun FocusHostControl(
+    host: FocusHostUi,
+    state: FeatureState?,
+    onFocusHostToggle: ((Boolean) -> Unit)?,
+    moduleOn: Boolean,
+    developerMode: Boolean,
+    connected: Boolean,
+    langRu: Boolean,
+    legacy: Boolean,
+) {
+    val wired = onFocusHostToggle != null
+    val canToggle = if (legacy) {
+        wired && (host.enabled || host.supported || developerMode)
+    } else {
+        canToggleFocusHost(state, host, developerMode, wired, moduleOn, connected)
+    }
+    if (canToggle) {
+        val other = host.otherHostName
+        val sub = if (!host.enabled && other != null) {
+            tr(
+                "Сейчас хост «$other». Включите здесь, и там он выключится",
+                "The host is now \"$other\". Turn it on here and it turns off there",
+            )
+        } else {
+            tr(
+                "Считать минус для телефонов в этой Wi-Fi сети. Хост у аккаунта один",
+                "Compute the instrumental for phones on this Wi-Fi network. An account has one host",
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        SetRow(tr("Хост Фокуса", "Focus host"), sub) {
+            Switch(
+                checked = host.enabled,
+                onCheckedChange = { on -> onFocusHostToggle?.invoke(on) },
+                enabled = true,
+                modifier = Modifier.testTag("focus-host-switch"),
+                colors = monochromeSwitchColors(),
+            )
+        }
+        if (!legacy && state != null && state !is FeatureState.Ready) {
+            StatusLine(capabilityStatusText(state, langRu))
+        }
+    } else if (legacy) {
+        if (host.enabled || host.supported || developerMode) {
+            Spacer(Modifier.height(4.dp))
+            StatusLine(tr("Хост Фокуса", "Focus host"))
+        }
+    } else {
+        Spacer(Modifier.height(4.dp))
+        CapabilityStatusRow(
+            tr("Хост Фокуса", "Focus host"),
+            state ?: FeatureState.Unknown,
+            testTag = "capability-FOCUS_HOST",
+        )
     }
 }
 

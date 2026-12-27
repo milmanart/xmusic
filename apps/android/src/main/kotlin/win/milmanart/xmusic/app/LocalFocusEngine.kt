@@ -28,6 +28,7 @@ import java.security.MessageDigest
 import java.util.EnumSet
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -68,6 +69,41 @@ import win.milmanart.xmusic.xlog
 import kotlin.math.max
 import kotlin.math.min
 
+/** Cached, checked engine facts used by the capability publisher (no hashing on UI or every emission). */
+internal data class FocusRuntime(
+    val pin: String? = null,
+    val checked: Boolean = false,
+    val installed: Boolean = false,
+    val benchmarking: Boolean = false,
+    val sessionReady: Boolean = false,
+    val hostFailed: Boolean = false,
+    val device: String? = null,
+)
+
+/**
+ * Pure per-pin artifact requirement check. [compatible] already carries fingerprint validity and candidate
+ * membership; [lite] = LiteRT model installed + supported ABI; [cpu] = raw CPU source verified by size/SHA;
+ * [qnnRuntime] = usable Qualcomm plugin + NPU discovery + required prepare/skels installed (model excluded);
+ * [quantized] = quantized pack model installed.
+ */
+internal fun pinnedArtifactsReady(
+    pin: String?,
+    compatible: Boolean,
+    lite: Boolean,
+    cpu: Boolean,
+    qnnRuntime: Boolean,
+    quantized: Boolean,
+): Boolean {
+    if (!compatible) return false
+    return when (pin) {
+        LocalFocusEngine.PIN_LITE_NPU, LocalFocusEngine.PIN_LITE_GPU -> lite
+        LocalFocusEngine.PIN_CPU -> cpu
+        LocalFocusEngine.PIN_U16U8 -> qnnRuntime && quantized
+        LocalFocusEngine.PIN_HTP_FP16, LocalFocusEngine.PIN_HYBRID -> cpu && qnnRuntime
+        else -> false
+    }
+}
+
 /**
  * On-device MDX-Net Inst HQ 4 vocal remover (phase M4): fallback when Focus mode is enabled without a
  * reachable PC GPU host. Model weights download once to app storage with SHA-256 verification; decoded
@@ -98,12 +134,17 @@ class LocalFocusEngine(
     private class OfferDeclined : Exception("model download declined")
     private class NpuNeedsRestart : Exception("the NPU appears after an app restart")
 
+    private val _moduleChoice = MutableStateFlow(prefs.get(MODULE_KEY))
+    /** Persisted module answer: null = undecided/setup, "0" = off, "1" = on. */
+    val moduleChoice: StateFlow<String?> = _moduleChoice.asStateFlow()
+
     /** The backend the one-time benchmark pinned; null until it ran, and then never switched. */
     @Volatile private var pinned: String? = prefs.get(PIN_KEY)?.takeIf { it.isNotBlank() }
     /** The benchmark runs without dialogs: the module question at install already answered them. */
     @Volatile private var noQuestions = false
 
     @Volatile private var active = false
+    @Volatile private var backendTier = 0  // 0 = QNN HTP (strict), 1 = QNN GPU, 2 = QNN HTP (hybrid), 3 = NNAPI FP16, 4 = XNNPACK CPU
     private var nowProvider: (() -> OffloadNow?)? = null
     private var workerJob: Job? = null
     private val workerLock = Mutex()
@@ -128,7 +169,7 @@ class LocalFocusEngine(
     private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
     // LiteRT (GPU on any chip, NPU on listed MediaTek): the accelerator path when the Qualcomm QNN path does not apply.
-    private var lite: LiteRtFocus? = null
+    @Volatile private var lite: LiteRtFocus? = null
     private var liteBroken = false
     private val acceleratorStarting = AtomicBoolean()
     private var acceleratorStartTimedOut = false
@@ -178,6 +219,7 @@ class LocalFocusEngine(
             pinned = null
             prefs.put(PIN_KEY, null)
             prefs.put(PIN_FINGERPRINT_KEY, null)
+            invalidateArtifacts()
             diagnostic("pin invalidated ($curPin): fingerprint changed")
             StructuredLog.record(
                 code = DiagCode.FOCUS_PIN_INVALIDATED,
@@ -191,7 +233,6 @@ class LocalFocusEngine(
     private var firstChunkForSession = true
     private var candidateProfile: OrtSession? = null
     private var candidateProfileBlocks = 0
-    @Volatile private var backendTier = 0  // 0 = QNN HTP (strict), 1 = QNN GPU, 2 = QNN HTP (hybrid), 3 = NNAPI FP16, 4 = XNNPACK CPU
 
     // ---- Focus host (spec B4) ------------------------------------------------------------------------------------
     // There is one model and one worker for both local playback and the account's Focus host. Host requests are
@@ -214,6 +255,19 @@ class LocalFocusEngine(
     val npuAvailable: Boolean get() = _npuAvailable.value == true
     private val npuProbeStarted = AtomicBoolean()
 
+    private val runtimeLock = Any()
+    private val runtimeVersion = AtomicLong()
+    @Volatile private var runtimeCheckJob: Job? = null
+    @Volatile private var artifactsChecked = false
+    @Volatile private var artifactsReady = false
+    private val _runtime = MutableStateFlow(FocusRuntime(pin = pinned, checked = false, installed = false))
+    /** Checked cached runtime facts for capability publication; updated on IO, never hashing on UI reads. */
+    internal val runtime: StateFlow<FocusRuntime> = _runtime.asStateFlow()
+
+    init {
+        refreshRuntime()
+    }
+
     private class HostRequest(
         val window: ShortArray,
         val out: ShortArray,
@@ -229,18 +283,121 @@ class LocalFocusEngine(
             else -> shortBackendName()
         }
 
-    /** True once the ONNX session can run (the host caps must not promise a model that is not loaded yet). */
-    val hostModelReady: Boolean get() = sessionReady
+    /** True once a real, non-benchmark session can run (the host caps must not promise a model that is not loaded). */
+    val hostModelReady: Boolean get() = sessionReady && !benchmarking && _moduleChoice.value == "1" && !hostFailed
 
-    /** True when the Focus pack model file is present and passes FocusPack size/hash checks. */
+    /** True when the checked cached pinned-backend artifacts are complete (never hashes on UI reads). */
     val isFocusModelInstalled: Boolean
-        get() = runCatching {
-            val model = pack.model ?: return false
-            pack.missing(listOf(model)).isEmpty()
-        }.getOrDefault(false)
+        get() = runtime.value.checked && runtime.value.installed
+
+    internal val moduleEnabledForHost: Boolean get() = _moduleChoice.value == "1"
 
     /** True while the user enabled the account Focus host role on this phone. */
     val isHostEnabled: Boolean get() = hostEnabled
+
+    private fun publishRuntimeLocked() {
+        val ready = sessionReady
+        _runtime.value = FocusRuntime(
+            pin = pinned,
+            checked = artifactsChecked,
+            installed = artifactsReady,
+            benchmarking = benchmarking,
+            sessionReady = ready,
+            hostFailed = hostFailed,
+            device = if (ready) runCatching { hostDevice }.getOrNull()?.takeIf { it.isNotBlank() } else null,
+        )
+    }
+
+    private fun publishRuntime() {
+        synchronized(runtimeLock) { publishRuntimeLocked() }
+    }
+
+    private fun invalidateArtifacts(checked: Boolean = false) {
+        runtimeVersion.incrementAndGet()
+        runtimeCheckJob?.cancel()
+        runtimeCheckJob = null
+        synchronized(runtimeLock) {
+            artifactsChecked = checked
+            artifactsReady = false
+            publishRuntimeLocked()
+        }
+    }
+
+    /**
+     * Recomputes the cached pinned-artifact facts on IO. Requests are versioned so a late result cannot overwrite a
+     * newer module answer or pin. A capability read never hashes, downloads, opens a model or benchmarks.
+     */
+    internal fun refreshRuntime() {
+        val version = runtimeVersion.incrementAndGet()
+        runtimeCheckJob?.cancel()
+        runtimeCheckJob = null
+        val moduleOn = _moduleChoice.value == "1"
+        val pinSnapshot = pinned
+        if (!moduleOn || pinSnapshot == null) {
+            synchronized(runtimeLock) {
+                artifactsChecked = true
+                artifactsReady = false
+                publishRuntimeLocked()
+            }
+            return
+        }
+        synchronized(runtimeLock) {
+            artifactsChecked = false
+            artifactsReady = false
+            publishRuntimeLocked()
+        }
+        val job = scope.launch(Dispatchers.IO) {
+            val ready = computePinnedArtifacts(pinSnapshot)
+            synchronized(runtimeLock) {
+                if (runtimeVersion.get() == version && pinned == pinSnapshot && _moduleChoice.value == "1") {
+                    artifactsChecked = true
+                    artifactsReady = ready
+                    publishRuntimeLocked()
+                }
+            }
+        }
+        runtimeCheckJob = job
+    }
+
+    private fun computePinnedArtifacts(pin: String): Boolean {
+        ensureQnnDiscoveredForCheck()
+        val candidates = benchmarkCandidates()
+        val stored = prefs.get(PIN_FINGERPRINT_KEY)
+        val expected = currentPinFingerprint(candidates)
+        val legacyPin = stored != expected && FOCUS_RUNTIME_VERSION == LEGACY_QNN_RUNTIME &&
+            pack.manifest?.qnn == "2.52.0" && stored == computeFocusPinFingerprint(
+                pack.manifest, candidates, Build.FINGERPRINT.orEmpty(), LEGACY_PIN_FINGERPRINT_RUNTIME,
+            )
+        val compatible = pin in candidates && (stored == expected || legacyPin)
+        val lite = pack.liteModel?.let(pack::isInstalled) == true &&
+            Build.SUPPORTED_ABIS.firstOrNull() in LITE_ABIS
+        val cpu = cpuSourceReady()
+        val requiredAll = pack.required(htpArch())
+        val runtimeFiles = requiredAll.filterNot { it == pack.model }
+        val qualcommPlugin = device.vendor == SocVendor.QUALCOMM && supportsQnnPlugin()
+        val npuEvidence = qnnDevice(OrtHardwareDeviceType.NPU) != null || _npuAvailable.value == true
+        val qnnRuntime = qualcommPlugin && npuEvidence && runtimeFiles.isNotEmpty() &&
+            runtimeFiles.any { it.kind == KIND_PREPARE } && runtimeFiles.any { it.kind == KIND_SKEL } &&
+            pack.missing(runtimeFiles).isEmpty()
+        val quantized = pack.model?.let(pack::isInstalled) == true
+        return pinnedArtifactsReady(pin, compatible, lite, cpu, qnnRuntime, quantized)
+    }
+
+    private fun cpuSourceReady(): Boolean {
+        val raw = File(context.filesDir, "models/$MODEL_FILE")
+        if (!raw.isFile || raw.length() != MODEL_SIZE) return false
+        return runCatching { sha256Hex(raw) == MODEL_SHA256 }.getOrDefault(false)
+    }
+
+    private fun ensureQnnDiscoveredForCheck() {
+        if (qnnDevices != null || !hasPortableQnn || !supportsQnnPlugin()) return
+        val ortEnv = runCatching { env ?: OrtEnvironment.getEnvironment().also { env = it } }.getOrNull() ?: return
+        synchronized(qnnLock) {
+            if (qnnDevices == null) {
+                qnnDevices = runCatching { discoverQnnDevices(ortEnv) }.getOrDefault(emptyList())
+            }
+        }
+    }
 
     // Reusable work buffers kept off-GC between chunks inside the single worker coroutine.
     private var pcm48Buf: ShortArray? = null
@@ -268,8 +425,11 @@ class LocalFocusEngine(
      */
     fun setModuleEnabled(on: Boolean) {
         prefs.put(MODULE_KEY, if (on) "1" else "0")
+        _moduleChoice.value = if (on) "1" else "0"
         if (on) {
             offerDeclined = false
+            hostFailed = false
+            refreshRuntime()
             if (pinned == null) startBenchmark()
             scope.launch {
                 if (active || hostEnabled) {
@@ -278,12 +438,15 @@ class LocalFocusEngine(
                 }
                 if (active && session == null && lite == null) _state.value = LocalFocusState.Loading
                 else if (!active && !hostEnabled && _state.value is LocalFocusState.Unavailable) _state.value = LocalFocusState.Idle
+                publishRuntime()
             }
         } else {
             offerDeclined = true
+            offerAnswer?.let { if (!it.isCompleted) it.complete(false) }
             benchmarkJob?.cancel()
             benchmarkJob = null
             noQuestions = false
+            invalidateArtifacts(checked = true)
             scope.launch {
                 if (prefs.get(MODULE_KEY) != "0") return@launch
                 stopWorker()
@@ -296,6 +459,7 @@ class LocalFocusEngine(
                         "module off",
                         tr("Модуль шумоподавления не подключён", "The noise-cancelling module is not enabled"),
                     )
+                    publishRuntime()
                 }
             }
         }
@@ -374,11 +538,13 @@ class LocalFocusEngine(
             idleUnloadJob?.cancel()
             idleUnloadJob = null
             retryAt = 0L
+            publishRuntime()
             if (workerJob?.isActive != true) startWorker()
         } else if (!active) {
             stopWorker()
             _state.value = LocalFocusState.Idle
             scheduleIdleUnload()
+            publishRuntime()
         }
     }
 
@@ -398,6 +564,7 @@ class LocalFocusEngine(
             // The worker died (model load/run error). Hosting alone restarts nothing else, so retry after the pause.
             if (Platform.monoMs() < retryAt) return false
             hostFailed = false
+            publishRuntime()
             scope.launch { if (hostEnabled && workerJob?.isActive != true) startWorker() }
         }
         val request = HostRequest(window, out, ahead, CompletableDeferred())
@@ -409,6 +576,7 @@ class LocalFocusEngine(
                 hostQueue.remove(request)
                 request.result.complete(false)
                 hostFailed = true
+                publishRuntime()
                 retryAt = Platform.monoMs() + ERROR_RETRY_MS
                 diagnostic("host job timed out")
                 false
@@ -445,6 +613,7 @@ class LocalFocusEngine(
                         pack.missing(pack.required(device.htpArch)).isNotEmpty())
             }.getOrDefault(false)
             _npuAvailable.value = available
+            refreshRuntime()
             xlog("localFocus: NPU ${if (available) "available" else "unavailable"}")
         }
     }
@@ -478,6 +647,7 @@ class LocalFocusEngine(
                     }
                     hostFailed = true
                     failHostQueue()
+                    publishRuntime()
                 } catch (_: OfferDeclined) {
                     // No download, no retries: asked again only when Focus (or the host) is switched on again.
                     offerDeclined = true
@@ -490,6 +660,7 @@ class LocalFocusEngine(
                     }
                     hostFailed = true
                     failHostQueue()
+                    publishRuntime()
                 } catch (t: Throwable) {
                     val msg = "${t::class.simpleName}: ${t.message ?: "error"}"
                     diagnostic(msg)
@@ -499,6 +670,7 @@ class LocalFocusEngine(
                     // Host jobs must not hang on an engine that could not load: they fail fast until a session exists.
                     hostFailed = true
                     failHostQueue()
+                    publishRuntime()
                 }
             }
         }
@@ -1065,6 +1237,7 @@ class LocalFocusEngine(
             }
             xlog("localFocus: model ready (${target.length()} bytes)")
             if (active) _state.value = LocalFocusState.Loading
+            refreshRuntime()
             target
         } catch (t: Throwable) {
             part.delete()
@@ -1236,6 +1409,7 @@ class LocalFocusEngine(
         acceleratorStartTimedOut = false
         tierRestartUsed = false
         noQuestions = true
+        invalidateArtifacts()
         try {
             for (pin in candidates) {
                 closeSession()
@@ -1289,6 +1463,7 @@ class LocalFocusEngine(
             noQuestions = false
             closeSession()
             if (!active && !hostEnabled) _state.value = LocalFocusState.Idle
+            refreshRuntime()
         }
     }
 
@@ -1349,6 +1524,7 @@ class LocalFocusEngine(
                 }
             }
             if (active) _state.value = LocalFocusState.Loading
+            refreshRuntime()
         }
         return pack.fileFor(entry)
     }
@@ -1370,6 +1546,7 @@ class LocalFocusEngine(
         backendName = opened.label
         sessionReady = true
         hostFailed = false
+        publishRuntime()
         hostWake.trySend(Unit)
         diagnostic("LiteRT ready in ${Platform.monoMs() - t0}ms (${opened.label})")
     }
@@ -1392,6 +1569,7 @@ class LocalFocusEngine(
             backendName = opened.label
             sessionReady = true
             hostFailed = false
+            publishRuntime()
             hostWake.trySend(Unit)
             diagnostic("LiteRT ready in ${Platform.monoMs() - t0}ms (${opened.label})")
         } catch (e: CancellationException) {
@@ -1429,6 +1607,7 @@ class LocalFocusEngine(
         val devices = runCatching { ortEnv.epDevices.filter { it.epName == epName } }.getOrNull() ?: return
         synchronized(qnnLock) { qnnDevices = devices }
         _npuAvailable.value = devices.any { it.device.type == OrtHardwareDeviceType.NPU }
+        refreshRuntime()
         diagnostic("QNN devices after the pack: ${devices.joinToString { it.device.type.name }.ifEmpty { "none" }}" +
             if (_npuAvailable.value == true) "" else " (the NPU is tried again on the next app start)")
     }
@@ -1450,6 +1629,7 @@ class LocalFocusEngine(
             }
         }
         diagnostic("Focus pack ready: ${need.joinToString { it.name }} in ${(Platform.monoMs() - t0) / 1000}s")
+        refreshRuntime()
     }
 
     /**
@@ -1922,6 +2102,7 @@ class LocalFocusEngine(
         backendName = label
         sessionReady = true
         hostFailed = false
+        publishRuntime()
         // Waiting host jobs may have been queued while the model loaded.
         hostWake.trySend(Unit)
     }
@@ -1984,6 +2165,7 @@ class LocalFocusEngine(
         speculativeSession = false
         balancedCachedSession = false
         firstChunkForSession = true
+        publishRuntime()
     }
 
     companion object {
@@ -2100,6 +2282,7 @@ class LocalFocusEngine(
         internal const val PIN_LITE_NPU = "litert-npu"
         internal const val PIN_LITE_GPU = "litert-gpu"
         internal const val PIN_CPU = "cpu"
+        private val LITE_ABIS = setOf("arm64-v8a", "x86_64")
 
         /**
          * Candidate order: vendor-specific NPU tiers first, MediaTek NPU when supported, the vendor-neutral LiteRT

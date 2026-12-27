@@ -213,6 +213,71 @@ class CapabilityUiTest {
     }
 
     @Test
+    fun setupIsRecoverableOnlyWhenWired() {
+        val states = listOf<FeatureState?>(
+            null,
+            FeatureState.Unknown,
+            FeatureState.Probing,
+            FeatureState.Ready("CPU"),
+            FeatureState.Degraded(ReasonCode.PLACEMENT_UNVERIFIED),
+            FeatureState.NeedsConsent("Focus model"),
+            FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER),
+            FeatureState.Unavailable(ReasonCode.MODEL_MISSING),
+            FeatureState.Unavailable(ReasonCode.PROBE_FAILED),
+            FeatureState.Unavailable(ReasonCode.ARTIFACT_CORRUPT),
+            FeatureState.Unavailable(ReasonCode.BENCHMARK_PENDING),
+            FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING),
+            FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING),
+            FeatureState.Unavailable(ReasonCode.PLATFORM_UNSUPPORTED),
+            FeatureState.Unavailable(ReasonCode.ADAPTER_NOT_WIRED),
+            FeatureState.Unavailable(ReasonCode.NOT_IMPLEMENTED),
+            FeatureState.Unavailable(ReasonCode.IO_ERROR),
+        )
+        for (state in states) {
+            assertFalse(canConfigureFocus(state, wired = false), "unwired must never configure: $state")
+        }
+        for (state in states.take(11)) {
+            assertTrue(canConfigureFocus(state, wired = true), "wired setup/recoverable state must configure: $state")
+        }
+        for (state in states.drop(11)) {
+            assertFalse(canConfigureFocus(state, wired = true), "unsupported/runtime-missing must stay status-only: $state")
+        }
+    }
+
+    @Test
+    fun enabledHostCanAlwaysBeDisabledButEnableIsGated() {
+        val offHost = FocusHostUi(supported = true, enabled = false)
+        val enabledHost = FocusHostUi(supported = false, enabled = true)
+        val unsupportedHost = FocusHostUi(supported = false, enabled = false)
+        val ready = FeatureState.Ready("NPU (QNN)")
+        val disabledByUser = FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER)
+        val runtimeMissing = FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING)
+
+        // Unwired never toggles, even an enabled host.
+        assertFalse(canToggleFocusHost(ready, enabledHost, developerMode = true, wired = false, moduleOn = true, connected = true))
+        assertFalse(canToggleFocusHost(null, offHost, developerMode = true, wired = false, moduleOn = true, connected = true))
+
+        // Enabled + wired can always be disabled regardless of module, link, support, developer mode or state.
+        for (state in listOf(null, ready, disabledByUser, runtimeMissing, FeatureState.Unknown)) {
+            assertTrue(canToggleFocusHost(state, enabledHost, developerMode = false, wired = true, moduleOn = false, connected = false))
+            assertTrue(canToggleFocusHost(state, enabledHost, developerMode = true, wired = true, moduleOn = false, connected = false))
+        }
+
+        // Enable requires module, connected (linked+ready), support/dev mode and an allowed state.
+        assertTrue(canToggleFocusHost(disabledByUser, offHost, developerMode = false, wired = true, moduleOn = true, connected = true))
+        assertTrue(canToggleFocusHost(ready, offHost, developerMode = false, wired = true, moduleOn = true, connected = true))
+        assertFalse(canToggleFocusHost(FeatureState.Unknown, offHost, developerMode = false, wired = true, moduleOn = true, connected = true))
+        assertFalse(canToggleFocusHost(runtimeMissing, offHost, developerMode = true, wired = true, moduleOn = true, connected = true))
+        assertFalse(canToggleFocusHost(ready, unsupportedHost, developerMode = false, wired = true, moduleOn = true, connected = true))
+        assertTrue(canToggleFocusHost(ready, unsupportedHost, developerMode = true, wired = true, moduleOn = true, connected = true))
+        assertFalse(canToggleFocusHost(ready, offHost, developerMode = false, wired = true, moduleOn = false, connected = true))
+        assertFalse(canToggleFocusHost(ready, offHost, developerMode = false, wired = true, moduleOn = true, connected = false))
+        // Legacy null state keeps enable support with module/connected flags true.
+        assertTrue(canToggleFocusHost(null, offHost, developerMode = false, wired = true, moduleOn = true, connected = true))
+        assertFalse(canToggleFocusHost(null, unsupportedHost, developerMode = false, wired = true, moduleOn = true, connected = true))
+    }
+
+    @Test
     fun connect_error_text_never_echoes_raw_broker_messages() {
         val badCode = ConnectException("bad_code", "bad_code <raw broker text>")
         assertEquals("bad_code", connectErrorTag(badCode))
