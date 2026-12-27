@@ -101,11 +101,12 @@ object DesktopSmokeArgs {
 }
 
 /**
- * Entry point `win.milmanart.xmusic.desktop.MainKt` of the first runnable unified desktop slice.
+ * Entry point `win.milmanart.xmusic.desktop.MainKt` of the unified desktop client.
  *
- * Guest-only: the app browses YouTube Music without an account (`connect = null`, `updates = null`, no
- * sign-in callbacks), uses its own `xMusic-Unified` profile and never contacts the production Connect
- * broker or update feeds.
+ * Default launch: guest catalog (no account, `updates = null`, no sign-in callbacks), durable offline downloads,
+ * Windows tray + opt-in global hotkeys + sleep inhibition. Connect is opt-in (profile settings or
+ * `XMUSIC_CONNECT_URL`, absent by default); no production broker or update endpoint is compiled in. Smoke mode
+ * disables Connect and all OS integration, starts on an empty Search page and exits with one metrics line.
  */
 fun main(args: Array<String>) {
     // Captured as early as possible for first-frame / uptime metrics.
@@ -163,7 +164,7 @@ fun main(args: Array<String>) {
                     graph.integration.tray.isInstalled &&
                     win != null
                 if (hideToTray) {
-                    SwingUtilities.invokeLater { runCatching { win?.isVisible = false } }
+                    SwingUtilities.invokeLater { runCatching { win.isVisible = false } }
                     return
                 }
                 shutdownAndExit()
@@ -210,10 +211,13 @@ fun main(args: Array<String>) {
                         )
                     }
                     // Global hotkeys are opt-in (prefs.json: hotkeys.enabled=1) to avoid surprising system-wide grabs.
+                    // Registration waits on the message-loop thread, so keep it off the Compose/EDT thread.
                     if (graph.prefs.get("hotkeys.enabled") == "1") {
-                        integration.hotkeys.register(
-                            DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) },
-                        )
+                        withContext(Dispatchers.IO) {
+                            integration.hotkeys.register(
+                                DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) },
+                            )
+                        }
                     }
                     graph.refreshIntegrationCapabilities()
                 }

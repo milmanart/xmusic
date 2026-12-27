@@ -378,6 +378,56 @@ class DesktopDownloadsTest {
     }
 
     @Test
+    fun redownloadWhileRemovedFileIsStillOpenResurrectsFileAndSurvivesOldHandleClose() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val downloader = RecordingDownloader({ id -> webmOpus(id, 128) })
+            val store = store(dir, downloader::download)
+            try {
+                store.awaitInitialized()
+                val song = Song("again", "Again")
+                store.save(listOf(song))
+                store.awaitIdle()
+                val file = audioFile(dir, "again")
+                val original = Files.readAllBytes(file)
+                val oldHandle = assertNotNull(store.open("again"))
+
+                // Removing an open track defers file deletion until the last reader closes.
+                store.remove("again")
+                store.awaitIdle()
+                assertTrue(store.state.value.saved.isEmpty())
+                assertTrue(Files.exists(file))
+                assertNull(store.open("again"))
+
+                // Re-download while the old reader still holds the file: resurrect the intact file instead of
+                // overwriting a possibly locked file; closing the old reader must not delete the re-saved track.
+                store.save(listOf(song))
+                store.awaitIdle()
+                assertEquals(listOf("again"), store.state.value.saved.map { it.song.videoId })
+                assertTrue(Files.exists(file), "resurrected file must stay on disk")
+                assertTrue(Files.readAllBytes(file).contentEquals(original), "resurrected bytes must stay intact")
+                assertEquals(1, downloader.calls.get(), "resurrecting an intact file must not re-download it")
+
+                // Old reader can still read; closing it must keep the resurrected file.
+                val buf = ByteArray(16)
+                oldHandle.read(0, buf, 16)
+                oldHandle.close()
+                assertTrue(Files.exists(file), "closing the superseded reader must not delete the re-saved file")
+
+                val current = assertNotNull(store.open("again"))
+                val whole = ByteArray(original.size)
+                current.read(0, whole, original.size)
+                current.close()
+                assertTrue(whole.contentEquals(original), "new reader sees the complete valid audio")
+            } finally {
+                store.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
     fun shutdownCancelsMidTransferAndRemovesPartialFile() = runBlocking<Unit> {
         val dir = tempDir()
         try {

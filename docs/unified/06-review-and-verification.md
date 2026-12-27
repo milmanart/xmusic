@@ -1,5 +1,8 @@
 # 06 — отчёт о ревью и проверках (27.12.2026)
 
+> **Снимок:** разделы 1–5 — история первых четырёх раундов (срез `5fd6529`). Актуальные проверки, ревью
+> милстоуна P0–P4 и текущие ограничения — в §6.
+
 ## 1. Внешнее ревью
 
 | Раунд | Ревьюер | Вердикт | Детали |
@@ -8,6 +11,8 @@
 | 2 | **Astra 6.3 xhigh** (ревью `e9f8a61`) | **REQUEST CHANGES** | 0 Critical, 5 High (N1–N5), 5 Medium (N6–N10), Low; 7 FIXED, 10 PARTIAL; исправлено в `961b1d0` |
 | 3 | **Neon xhigh** (Antigravity, fallback: OpenAI usage limit у Astra) — ревью `961b1d0` | **REQUEST CHANGES** | 1 High (Connect `runSession`/`rpc` finally вне `NonCancellable`), 4 Medium (EDT-запись resize-prefs; внешний manifest `$cur`; displaced pendingAuth + `clearCreds` sessionGen++; BackHandler expanded поверх QR), Low-заметки; исправлено в `5fd6529` |
 | 4 | **Neon xhigh** (Antigravity) — ревью `5fd6529` | **APPROVE** | High #1 и Medium #2–5 подтверждены FIXED; **0 новых Critical/High/Medium**; только non-blocking Low-заметки |
+| 5 | **Neon xhigh** (Antigravity, fallback: OpenAI usage limit у Astra) — ревью `7efeecf..8428382` (Android host + desktop P1–P4 + settings/docs) | **REQUEST CHANGES** | 0 Critical, **2 High** (H1: битые русские строки `\uFFFD` в `DesktopConnect.kt`; H2: поле адреса брокера в `DesktopSettingsCard` без `trackTextInputFocus` — шорткаты перехватывают ввод), **8 Medium** (M1: гонка deferred-delete + повторная загрузка; M2: глобальный `connect.signout.pending` и мёртвый listener в `init`; M3: гонки/утечка/JNA ABI в `WindowsGlobalHotkeys`; M4: гонки `AwtTrayController`/`WindowsSleepInhibitor`; M5: утечка `Player`/`DesktopIntegration` при ошибке `DesktopGraph.create`; M6: формулировка «этот компьютер» на Android; M7: порт/encoded-path/IPv6-loopback в `validateUrl`; M8: двойной счёт JNI smoke и устаревший `06`), Low L1–L7; исправлено в коммите после `8428382` |
+| 6 | **Neon xhigh** (Antigravity) — повторная проверка исправлений раунда 5 | **см. §6.3** | Ожидается подтверждение H1–H2 и M1–M8 |
 
 Рабочий канал ревью — OpenAI-субагент Astra 6.3 xhigh (Opus недоступен по квоте; Neon xhigh/Antigravity упирался в квоту; Codex-flow не видел локальных файлов без явных прав).
 
@@ -61,8 +66,8 @@
 ## 4. Известные ограничения / блокеры
 
 - Нет Mac/Xcode: iOS/macOS сборка и реальные проверки не выполнялись (commonTest очищен от JVM-only API; `04-mac-ios-checklist.md` обновлён).
-- Нет Android-устройств (`adb devices` пуст): Android host-приложение остаётся в `old/xmusic-mobile/androidApp`, в основном репозитории только `compileAndroidMain` и host-тесты; реальные QNN/LiteRT/energy/soak не проверялись.
-- Desktop: реальные ML-адаптеры (ORT/DirectML), C++ FIR DSP, Connect/Focus/RTC, downloads/OTA/tray/SMTC/sleep inhibit не подключены и честно отражены как `Unavailable`.
+- Android host-приложение перенесено в `apps/android` (см. §6); реальные Android-устройства с QNN/LiteRT NPU, энергопотребление/soak не проверялись (проверка на софт-рендер AVD).
+- Desktop: подключены опциональный Connect (DPAPI + привязка), офлайн-загрузки, tray/глобальные хоткеи/sleep inhibit (см. §6); SMTC, power events, ORT/DirectML, C++ FIR DSP, RTC, SQLite-персонализация, OTA/Updater, YouTube-вход/QR остаются честно `Unavailable`.
 - Root pytest упирается в окружение (установленный Discord.exe).
 
 ## 5. Как воспроизвести проверки
@@ -79,6 +84,70 @@ cd C:\Users\milma\RiderProjects\xMusic
 .\gradlew.bat compileKotlinDesktop compileAndroidMain desktopTest testAndroidHostTest --rerun-tasks --continue --console=plain
 
 # 3) Stage и smoke рабочего desktop-приложения
+.\gradlew.bat :apps:desktop:stageDesktopRuntime --console=plain
+.\apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000
+
+# 4) Синхронизация с архивным mobile-репозиторием
+powershell -ExecutionPolicy Bypass -File .\tools\test-sync-mobile.ps1
+powershell -ExecutionPolicy Bypass -File .\tools\sync-mobile.ps1 -Mode Check
+```
+
+---
+
+## 6. Милстоун P0–P4: проверки и ревью (27.12.2026, после раунда 4)
+
+### 6.1. Что проверено
+
+- **Код:** `7efeecf` (Android host `apps/android`), `7bbaab3` (DPAPI SecretStore + стабилизация флака FocusHostCoreTest), `405a22e` (опциональный Connect, привязка/QR-панель, endpoint-scoped DPAPI, durable sign-out), `1b31888` (DesktopDownloads), `0cb6496` (Windows tray/RegisterHotKey/SetThreadExecutionState, close-to-tray), `8428382` (DesktopSettingsCard + документация), плюс коммит исправлений раунда 5.
+- **Gradle (rerun-tasks):** `.\gradlew.bat compileKotlinDesktop compileAndroidMain desktopTest testAndroidHostTest :apps:android:testDebugUnitTest :apps:android:compileDebugKotlin --rerun-tasks --console=plain` → **BUILD SUCCESSFUL** (224 tasks).
+- **Тесты (0 failures/errors/skipped):** desktop **369** = apps/desktop 63 + connect 15 + ui 43 + base 15 + net 17 + audio 39 (35 unit + 4 JNI smoke) + audiomood 2 + personalization 34 + offload 40 + player 25 + ml 76; Android host **250** = base 15 + net 17 + connect 11 + audio 35 + personalization 29 + audiomood 2 + offload 40 + player 25 + ui 5 + ml 71; Android app **63**; **всего 682** Kotlin-теста. Отчёт `:audio:jniSmoke` (4) — те же JNI smoke-тесты, что уже входят в `audio:desktopTest` 39, поэтому отдельно не суммируется.
+- **Android APK:** `:apps:android:assembleDebug` → BUILD SUCCESSFUL (`android-debug.apk`, focusPack 9 файлов/70 MB); AVD `xmusic_api36`: установка `adb install -r`, запуск `MainActivity`, главная загрузилась, `logcat -b crash` пуст; на холодном software-render эмуляторе был системный ANR-диалог (после «Подождать» приложение работало, не падало).
+- **Stage/smoke:** `:apps:desktop:stageDesktopRuntime` → JNA 5.18.1 в stage; `xmusic.bat --smoke-exit-ms=3000` → exit 0 (`firstFrameMs=2573`, `uptimeMs=5680`, `heapUsedMiB=31.7`, `xcoreVersion="xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)"`, `audioEngine="Ready"`); smoke использует `DesktopConnectConfig.Disabled` и noop-интеграцию.
+- **Sync:** `sync-mobile.ps1 -Mode Check` → PASS (114 ok: 73 copy, 41 adapt; два offload-теста переведены в adapt для стабилизации замера времени отправки `job.need`); `test-sync-mobile.ps1` → PASS (162 assertions).
+- **Живые Win32-проверки в тестах:** `SetThreadExecutionState` self-test/acquire/release и конкурентный close; `RegisterHotKey` + `PeekMessage`/`GetMessage` + `PostMessage(WM_HOTKEY)` callback + конфликт второго менеджера + 5 быстрых циклов register/unregister; AWT tray install/uninstall (на сессии с треем).
+- **Root pytest (`old/xmusic-desktop`):** не перезапускался, код `old/` не менялся.
+
+### 6.2. Раунд 5 (Neon xhigh, fallback после usage limit Astra; ревью `8428382`) — REQUEST CHANGES
+
+Найдено: 0 Critical, 2 High, 8 Medium, 7 Low. Исправлено:
+
+- **H1:** `DesktopConnect.kt` — все русские строки переписаны валидным UTF-8 (0 `\uFFFD` во всех `.kt`), добавлен тест на кириллицу и отсутствие replacement-символов для всех `Problem`/состояний `CONNECT_SYNC`.
+- **H2:** поле адреса брокера в `DesktopSettingsCard` получило `testTag` и `trackTextInputFocus(...)`; добавлен Compose UI тест фокуса/ввода (`DesktopSettingsCardTest`).
+- **M1:** `DesktopDownloads` восстанавливает целый pending-delete файл при повторной загрузке во время открытого старого handle, не перезаписывает его и не удаляет при закрытии старого читателя (тест `redownloadWhileRemovedFileIsStillOpenResurrectsFileAndSurvivesOldHandleClose`).
+- **M2:** `ConnectClient` принимает `signOutPendingKey` и `secretStoreFailureListener` (работает в `init`); desktop использует ключ `connect.signout.pending.<endpointId>`; добавлен тест endpoint-изоляции, listener при init-retry и проброса ключа из `createDesktopConnectSession`.
+- **M3:** `WindowsGlobalHotkeys` переведён на `jna-platform` `User32`/`Kernel32`/`WinUser.MSG`/`WinDef`; `PeekMessage` создаёт очередь; cancel-флаг + generation + `stateLock`; локальная map callback; ретраи `PostThreadMessage(WM_QUIT)` + join; тесты быстрых циклов и доставки `WM_HOTKEY`.
+- **M4:** `AwtTrayController` — `closed` и мутация `icon` только внутри EDT-задачи; `WindowsSleepInhibitor` — `AtomicBoolean closed` (CAS), `opLock`, безусловный сброс `ES_CONTINUOUS` при живом worker, STOP/join; тест конкурентных acquire/release/close.
+- **M5:** `DesktopGraph.create()` в `catch` останавливает `Player`, закрывает session/downloads/integration/engine/HTTP; тест проверяет `integration.isClosed`, ровно один `engine.close()` и отсутствие polling тикера.
+- **M6:** общие строки `ConnectViews.kt` → «Это устройство / This device»; возвращена подсказка входа через Google, когда Google/YouTube-колбэки есть, а привязки нет.
+- **M7:** `validateUrl` проверяет порт `1..65535` (`PORT_OUT_OF_RANGE`), декодированный и raw путь (включая `%2e%2e`, `%5c`, double-encoded), bracketed IPv6 loopback; тесты на `:0`, `:70000`, `:65536`, `:abc`, `/%2e%2e/`, `/%5c`, `/%252e%252e/`.
+- **M8:** счётчики исправлены (369 / 250 / 63 = 682; JNI smoke не учитывается дважды); §1–4 `05-session-report.md` помечены как снимок раунда 4; этот файл обновлён.
+- **Low L1–L7:** состояние хоткеев из capability snapshot, монохромные Switch, prefs/регистрация хоткеев в `Dispatchers.IO` (включая `Main`); `DpapiSecretStore` parent `NOFOLLOW_LINKS`, обнуление plain-буфера, канонизация URL с fragment/query; `DesktopDownloads` чистит `index.json.*.tmp`, игнорирует операции при `FAILED`, сохраняет индекс после каждого трека; shutdown сбрасывает runtime-capability в `Unknown`, обновлены KDoc/README; `Player.toggleVocal` без offload — no-op; таймер приглашения инициализируется текущим временем, ошибка удаления без сырого текста; `signOut()` не вызывает `clearCreds()` дважды онлайн; комментарий `apps/android/build.gradle.kts` исправлен.
+- **Открытый вопрос `expires_ts`:** эталонный брокер (`old/xmusic-desktop/connect_server/server.py:904`) отдаёт миллисекунды (`now_ms() + PAIR_TTL_S * 1000`), что соответствует `ConnectClient.serverNowMs()` и UI-таймеру.
+
+### 6.3. Раунд 6 (Neon xhigh) — проверка исправлений
+
+Статус: запрошен после коммита исправлений; итог фиксируется здесь после ответа (см. также `docs/unified/brain/2026-12-27-neon-xhigh-review-round6.md`).
+
+### 6.4. Текущие ограничения / блокеры (после милстоуна)
+
+- **Desktop:** SMTC (`MEDIA_SESSION`) и power-broadcast suspend/resume (`PowerEventMonitor`) — честные no-op (`ADAPTER_NOT_WIRED`), нужен проверенный WinRT/COM-адаптер; Google/YouTube-вход и QR-обмен YouTube-сессией не реализованы; Focus/ML (ORT/DirectML), C++ FIR DSP в `xcore`, desktop WebRTC, SQLite/durable-персонализация, OTA/Updater не подключены. Реальный сон/пробуждение, 60-мин soak и физический вывод на разных устройствах не проверялись.
+- **Android:** реальные устройства с QNN/LiteRT NPU, Bluetooth-задержки, батарея/термалка не проверялись; на software-render AVD первый холодный запуск дал системный ANR-диалог (приложение не падало).
+- **iOS/macOS:** без Mac/Xcode сборка не выполнялась, `iosMain` — заглушки; Keychain/Now Playing/macOS-трей — будущие адаптеры.
+- **Root pytest (`old/xmusic-desktop`):** не перезапускался; старый код не менялся.
+
+### 6.5. Как воспроизвести
+
+```powershell
+$env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
+cd C:\Users\milma\RiderProjects\xMusic
+
+# 1) Kotlin: desktop + Android host + Android app (с Android SDK)
+.\gradlew.bat compileKotlinDesktop compileAndroidMain desktopTest testAndroidHostTest :apps:android:testDebugUnitTest :apps:android:compileDebugKotlin --rerun-tasks --console=plain
+
+# 2) Android debug APK
+.\gradlew.bat :apps:android:assembleDebug --console=plain
+
+# 3) Stage/smoke desktop
 .\gradlew.bat :apps:desktop:stageDesktopRuntime --console=plain
 .\apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000
 

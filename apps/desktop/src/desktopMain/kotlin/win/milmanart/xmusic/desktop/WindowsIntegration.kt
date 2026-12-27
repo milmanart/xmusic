@@ -1,9 +1,9 @@
 package win.milmanart.xmusic.desktop
 
-import com.sun.jna.Library
-import com.sun.jna.Native
-import com.sun.jna.Pointer
-import com.sun.jna.Structure
+import com.sun.jna.platform.win32.Kernel32
+import com.sun.jna.platform.win32.User32
+import com.sun.jna.platform.win32.WinDef
+import com.sun.jna.platform.win32.WinUser
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 import java.awt.GraphicsEnvironment
@@ -34,6 +34,7 @@ class AwtTrayController(
     private val iconImage: () -> Image? = { loadTrayImage() },
 ) : TrayController, AutoCloseable {
     @Volatile private var icon: TrayIcon? = null
+    @Volatile private var closed = false
 
     override val isSupported: Boolean
         get() = runCatching { !GraphicsEnvironment.isHeadless() && SystemTray.isSupported() }.getOrDefault(false)
@@ -48,7 +49,8 @@ class AwtTrayController(
     ): Boolean {
         if (!isSupported) return false
         val task = Runnable {
-            if (icon != null) return@Runnable
+            // Runs on the EDT: a concurrent close() may have set closed before this queued task executes.
+            if (closed || icon != null) return@Runnable
             try {
                 val image = iconImage() ?: run {
                     xlog("desktop: tray icon image is missing")
@@ -89,17 +91,22 @@ class AwtTrayController(
             }
         }
         if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
-        return icon != null
+        return icon != null && !closed
     }
 
     override fun uninstall() {
-        val current = icon ?: return
-        icon = null
-        val task = Runnable { runCatching { SystemTray.getSystemTray().remove(current) } }
+        val task = Runnable {
+            val current = icon
+            icon = null
+            if (current != null) runCatching { SystemTray.getSystemTray().remove(current) }
+        }
         if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
     }
 
-    override fun close() = uninstall()
+    override fun close() {
+        closed = true
+        uninstall()
+    }
 }
 
 private fun loadTrayImage(): Image? = runCatching {
@@ -108,13 +115,6 @@ private fun loadTrayImage(): Image? = runCatching {
 }.getOrNull()
 
 // ---- Sleep inhibitor -----------------------------------------------------------------------------------------
-
-/** JNA mapping of the kernel32 calls used for sleep inhibition and thread ids. */
-interface Kernel32ExecState : Library {
-    fun SetThreadExecutionState(esFlags: Int): Int
-    fun GetCurrentThreadId(): Int
-    fun GetLastError(): Int
-}
 
 /**
  * Windows sleep inhibitor based on `SetThreadExecutionState`.
@@ -128,8 +128,9 @@ class WindowsSleepInhibitor : SleepInhibitor, AutoCloseable {
     private enum class Op { ACQUIRE, RELEASE, STOP }
 
     private val queue = LinkedBlockingQueue<Pair<Op, CompletableFuture<Boolean>>>()
+    private val opLock = Any()
     private val held = AtomicBoolean(false)
-    @Volatile private var closed = false
+    private val closed = AtomicBoolean(false)
     @Volatile private var nativeVerified = false
     private val verified = CountDownLatch(1)
     private val worker: Thread
@@ -151,26 +152,25 @@ class WindowsSleepInhibitor : SleepInhibitor, AutoCloseable {
 
     private fun nativeLoop() {
         try {
-            val kernel32 = Native.load("kernel32", Kernel32ExecState::class.java)
-            val selfTestOk = kernel32.SetThreadExecutionState(ES_CONTINUOUS or ES_SYSTEM_REQUIRED) != 0 &&
-                kernel32.SetThreadExecutionState(ES_CONTINUOUS) != 0
+            val selfTestOk = Kernel32.INSTANCE.SetThreadExecutionState(ES_CONTINUOUS or ES_SYSTEM_REQUIRED) != 0 &&
+                Kernel32.INSTANCE.SetThreadExecutionState(ES_CONTINUOUS) != 0
             nativeVerified = selfTestOk
             verified.countDown()
             if (!selfTestOk) return
             while (true) {
                 val (op, future) = queue.take()
                 when (op) {
-                    Op.ACQUIRE -> future.complete(kernel32.SetThreadExecutionState(ES_CONTINUOUS or ES_SYSTEM_REQUIRED) != 0)
-                    Op.RELEASE -> future.complete(kernel32.SetThreadExecutionState(ES_CONTINUOUS) != 0)
+                    Op.ACQUIRE -> future.complete(Kernel32.INSTANCE.SetThreadExecutionState(ES_CONTINUOUS or ES_SYSTEM_REQUIRED) != 0)
+                    Op.RELEASE -> future.complete(Kernel32.INSTANCE.SetThreadExecutionState(ES_CONTINUOUS) != 0)
                     Op.STOP -> {
-                        kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+                        Kernel32.INSTANCE.SetThreadExecutionState(ES_CONTINUOUS)
                         future.complete(true)
                         return
                     }
                 }
             }
         } catch (t: Throwable) {
-            if (!closed) xlog("desktop: sleep inhibitor thread stopped (${t::class.simpleName})")
+            if (!closed.get()) xlog("desktop: sleep inhibitor thread stopped (${t::class.simpleName})")
         } finally {
             nativeVerified = false
             verified.countDown()
@@ -183,29 +183,35 @@ class WindowsSleepInhibitor : SleepInhibitor, AutoCloseable {
         return runCatching { future.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
     }
 
-    override fun acquire(reason: String): Boolean {
-        if (!nativeVerified || closed) return false
+    override fun acquire(reason: String): Boolean = synchronized(opLock) {
+        if (!nativeVerified || closed.get()) return false
         val ok = request(Op.ACQUIRE)
         if (ok) held.set(true)
-        return ok
+        ok
     }
 
     override fun release() {
-        if (held.getAndSet(false) && !closed && nativeVerified) request(Op.RELEASE)
+        synchronized(opLock) {
+            // Always reset ES_CONTINUOUS when the worker is alive, even if a racing acquire/release left held=false.
+            if (!closed.get() && nativeVerified && worker.isAlive) request(Op.RELEASE)
+            held.set(false)
+        }
     }
 
     override fun close() {
-        if (closed) return
-        val wasHeld = held.getAndSet(false)
-        if (wasHeld && nativeVerified) request(Op.RELEASE)
-        closed = true
-        if (worker.isAlive) {
-            val future = CompletableFuture<Boolean>()
-            queue.offer(Op.STOP to future)
-            runCatching { future.get(1_000, TimeUnit.MILLISECONDS) }
-            runCatching { worker.join(1_500) }
+        if (!closed.compareAndSet(false, true)) return
+        synchronized(opLock) {
+            held.set(false)
+            if (nativeVerified && worker.isAlive) request(Op.RELEASE)
+            if (worker.isAlive) {
+                val future = CompletableFuture<Boolean>()
+                if (queue.offer(Op.STOP to future)) {
+                    runCatching { future.get(1_000, TimeUnit.MILLISECONDS) }
+                }
+                runCatching { worker.join(1_500) }
+            }
+            nativeVerified = false
         }
-        nativeVerified = false
     }
 
     private companion object {
@@ -215,29 +221,6 @@ class WindowsSleepInhibitor : SleepInhibitor, AutoCloseable {
 }
 
 // ---- Global hotkeys ------------------------------------------------------------------------------------------
-
-/** JNA mapping of the Win32 message-queue API needed by RegisterHotKey (thread-owned hotkeys). */
-interface User32Hotkeys : Library {
-    fun RegisterHotKey(hWnd: Pointer?, id: Int, fsModifiers: Int, vk: Int): Boolean
-    fun UnregisterHotKey(hWnd: Pointer?, id: Int): Boolean
-    fun GetMessageW(lpMsg: WinMsg, hWnd: Pointer?, wMsgFilterMin: Int, wMsgFilterMax: Int): Int
-    fun TranslateMessage(lpMsg: WinMsg): Boolean
-    fun DispatchMessageW(lpMsg: WinMsg): Pointer?
-    fun PostThreadMessageW(idThread: Int, msg: Int, wParam: Long, lParam: Long): Boolean
-}
-
-/** Win32 `MSG` layout (x64 alignment handled by JNA's default structure alignment). */
-@Structure.FieldOrder("hwnd", "message", "wParam", "lParam", "time", "ptX", "ptY", "lPrivate")
-class WinMsg : Structure() {
-    @JvmField var hwnd: Pointer? = null
-    @JvmField var message: Int = 0
-    @JvmField var wParam: Long = 0
-    @JvmField var lParam: Long = 0
-    @JvmField var time: Int = 0
-    @JvmField var ptX: Int = 0
-    @JvmField var ptY: Int = 0
-    @JvmField var lPrivate: Int = 0
-}
 
 /** Parsed modifier/VK pair of one hotkey combo. */
 data class HotkeySpec(val modifiers: Int, val vk: Int)
@@ -296,18 +279,23 @@ private fun vkCode(key: String): Int? = when {
 
 /**
  * Windows global hotkeys via `RegisterHotKey(NULL, id, mods | MOD_NOREPEAT, vk)` on a dedicated message-loop
- * thread. Registration is all-or-nothing: if one combo is refused (usually already taken by another app), every
- * previously registered id is unregistered and [register] returns false with [failureReason]. The message loop
- * stays on the registering thread (required by Win32); `WM_HOTKEY` dispatches to the callback map, and
- * [unregisterAll] posts `WM_QUIT` to that same thread and joins it.
+ * thread (uses jna-platform `User32`/`Kernel32`, stdcall/x64-correct `WinUser.MSG`).
+ *
+ * Registration is all-or-nothing: if one combo is refused (usually already taken by another app), every previously
+ * registered id is unregistered and [register] returns false with [failureReason]. The message queue is created
+ * with `PeekMessage` before registration is reported ready, each worker has its own cancel flag and only the
+ * still-current worker generation may reset shared state. `WM_HOTKEY` dispatches to the local callback map;
+ * [unregisterAll] sets cancel, posts `WM_QUIT` to the owning thread and joins it.
  */
 class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
     private val lock = Any()
+    private val stateLock = Any()
     @Volatile private var active = false
     @Volatile private var failure: String? = null
     @Volatile private var thread: Thread? = null
     @Volatile private var threadId: Int = 0
-    @Volatile private var callbacks: Map<Int, () -> Unit> = emptyMap()
+    @Volatile private var workerCancel: AtomicBoolean? = null
+    @Volatile private var generation: Long = 0L
 
     override val isSupported: Boolean get() = DesktopOs.current() == DesktopOs.WINDOWS
     override val isActive: Boolean get() = active
@@ -331,21 +319,29 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
                 }
                 parsed.add(Triple(spec, callback, combo))
             }
+            val gen: Long
+            synchronized(stateLock) { gen = ++generation }
+            val cancel = AtomicBoolean(false)
             val ready = CountDownLatch(1)
             val succeeded = AtomicBoolean(false)
             val failReason = AtomicReference<String?>(null)
             val worker = Thread({
+                val registered = LinkedHashMap<Int, () -> Unit>()
                 try {
-                    val user32 = Native.load("user32", User32Hotkeys::class.java)
-                    val kernel32 = Native.load("kernel32", Kernel32ExecState::class.java)
-                    threadId = kernel32.GetCurrentThreadId()
-                    val registered = LinkedHashMap<Int, () -> Unit>()
+                    // Force creation of this thread's Win32 message queue so PostThreadMessage(WM_QUIT) always works.
+                    val msg = WinUser.MSG()
+                    User32.INSTANCE.PeekMessage(msg, null, 0, 0, 0)
+                    threadId = Kernel32.INSTANCE.GetCurrentThreadId()
+                    if (cancel.get()) {
+                        ready.countDown()
+                        return@Thread
+                    }
                     var ok = true
                     for ((index, entry) in parsed.withIndex()) {
                         val id = index + 1
                         val spec = entry.first
                         val accepted = runCatching {
-                            user32.RegisterHotKey(null, id, spec.modifiers or MOD_NOREPEAT, spec.vk)
+                            User32.INSTANCE.RegisterHotKey(null, id, spec.modifiers or MOD_NOREPEAT, spec.vk)
                         }.getOrDefault(false)
                         if (!accepted) {
                             ok = false
@@ -355,47 +351,47 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
                         registered[id] = entry.second
                     }
                     if (!ok) {
-                        for (id in registered.keys) runCatching { user32.UnregisterHotKey(null, id) }
+                        for (id in registered.keys) runCatching { User32.INSTANCE.UnregisterHotKey(null, id) }
                         ready.countDown()
                         return@Thread
                     }
-                    callbacks = registered.toMap()
                     active = true
                     succeeded.set(true)
                     ready.countDown()
-                    val msg = WinMsg()
-                    try {
-                        while (true) {
-                            val r = user32.GetMessageW(msg, null, 0, 0)
-                            if (r <= 0) break
-                            if (msg.message == WM_HOTKEY) {
-                                callbacks[msg.wParam.toInt()]?.let { cb -> runCatching { cb() } }
-                            } else {
-                                user32.TranslateMessage(msg)
-                                user32.DispatchMessageW(msg)
-                            }
+                    while (!cancel.get()) {
+                        val r = User32.INSTANCE.GetMessage(msg, null, 0, 0)
+                        if (r <= 0) break
+                        if (msg.message == WM_HOTKEY) {
+                            registered[msg.wParam.toInt()]?.let { cb -> runCatching { cb() } }
+                        } else {
+                            User32.INSTANCE.TranslateMessage(msg)
+                            User32.INSTANCE.DispatchMessage(msg)
                         }
-                    } catch (_: Throwable) {
-                    } finally {
-                        for (id in callbacks.keys) runCatching { user32.UnregisterHotKey(null, id) }
                     }
                 } catch (t: Throwable) {
                     failReason.compareAndSet(null, "hotkey thread failed: ${t::class.simpleName}")
-                } finally {
                     ready.countDown()
-                    callbacks = emptyMap()
-                    active = false
-                    threadId = 0
+                } finally {
+                    for (id in registered.keys) runCatching { User32.INSTANCE.UnregisterHotKey(null, id) }
+                    synchronized(stateLock) {
+                        if (generation == gen) {
+                            active = false
+                            threadId = 0
+                            thread = null
+                            workerCancel = null
+                        }
+                    }
                 }
-            }, "xmusic-global-hotkeys").apply {
-                isDaemon = true
-                start()
+            }, "xmusic-global-hotkeys").apply { isDaemon = true }
+            synchronized(stateLock) {
+                workerCancel = cancel
+                thread = worker
             }
-            thread = worker
+            worker.start()
             ready.await(2_500, TimeUnit.MILLISECONDS)
             if (!succeeded.get()) {
-                failure = failReason.get() ?: "hotkey registration timed out"
                 stopLocked()
+                failure = failReason.get() ?: "hotkey registration timed out"
                 return false
             }
             return true
@@ -403,7 +399,10 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
     }
 
     override fun unregisterAll() {
-        synchronized(lock) { stopLocked() }
+        synchronized(lock) {
+            stopLocked()
+            failure = null
+        }
     }
 
     override fun close() = unregisterAll()
@@ -415,23 +414,38 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
     internal fun postHotkeyForTest(id: Int): Boolean {
         val tid = threadId
         if (tid == 0 || !active) return false
-        return runCatching {
-            Native.load("user32", User32Hotkeys::class.java).PostThreadMessageW(tid, WM_HOTKEY, id.toLong(), 0)
-        }.getOrDefault(false)
+        return try {
+            User32.INSTANCE.PostThreadMessage(tid, WM_HOTKEY, WinDef.WPARAM(id.toLong()), WinDef.LPARAM(0L)) != 0
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun stopLocked() {
-        val worker = thread
-        val id = threadId
-        thread = null
-        if (worker != null && worker.isAlive && id != 0) {
-            runCatching { Native.load("user32", User32Hotkeys::class.java).PostThreadMessageW(id, WM_QUIT, 0, 0) }
-            runCatching { worker.join(1_500) }
-        } else if (worker != null && worker.isAlive) {
-            runCatching { worker.join(300) }
+        val worker: Thread?
+        val cancel: AtomicBoolean?
+        val id: Int
+        synchronized(stateLock) {
+            generation++
+            worker = thread
+            cancel = workerCancel
+            id = threadId
+            thread = null
+            workerCancel = null
+            threadId = 0
+            active = false
         }
-        if (worker != null && worker.isAlive) runCatching { worker.interrupt() }
-        callbacks = emptyMap()
-        active = false
+        cancel?.set(true)
+        if (worker != null && worker.isAlive) {
+            if (id != 0) {
+                for (attempt in 0 until 3) {
+                    runCatching { User32.INSTANCE.PostThreadMessage(id, WM_QUIT, WinDef.WPARAM(0L), WinDef.LPARAM(0L)) }
+                    runCatching { worker.join(300) }
+                    if (!worker.isAlive) break
+                }
+            }
+            if (worker.isAlive) runCatching { worker.join(700) }
+            if (worker.isAlive) runCatching { worker.interrupt() }
+        }
     }
 }

@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,40 +12,48 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.Btn
 import win.milmanart.xmusic.ui.CapabilityStatusRow
 import win.milmanart.xmusic.ui.Card
+import win.milmanart.xmusic.ui.LocalShortcutState
 import win.milmanart.xmusic.ui.LocalX
 import win.milmanart.xmusic.ui.SetRow
 import win.milmanart.xmusic.ui.StatusLine
 import win.milmanart.xmusic.ui.t
+import win.milmanart.xmusic.ui.trackTextInputFocus
 
 /**
  * Desktop-only settings card rendered inside the shared Settings page.
  *
  * Covers the desktop-specific surfaces that are intentionally opt-in:
  * - Connect broker address (validated, saved to `prefs.json`; endpoint changes apply after a restart);
- * - OS-global hotkeys (`hotkeys.enabled`, registered immediately, conflicts reported and rolled back);
+ * - OS-global hotkeys (`hotkeys.enabled`, registered immediately on IO, conflicts reported and rolled back);
  * - close-to-tray (only offered when the tray icon is really installed).
  *
  * Capability rows for the OS bridges are always shown so an unavailable surface explains its reason instead of
- * offering a dead switch.
+ * offering a dead switch. Disk writes and native hotkey registration run on `Dispatchers.IO`, never on the EDT.
  */
 @Composable
 fun DesktopSettingsCard(graph: DesktopGraph) {
@@ -55,32 +62,43 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
     val prefs = graph.prefs
     val snapshot by graph.capabilities.snapshot.collectAsStateWithLifecycle()
     val integration = graph.integration
+    val shortcuts = LocalShortcutState.current
+    val scope = rememberCoroutineScope()
 
     var brokerUrl by remember { mutableStateOf(prefs.get(DesktopConnectConfig.PREF_URL).orEmpty()) }
     var connectNote by remember { mutableStateOf<String?>(null) }
-    var hotkeysOn by remember { mutableStateOf(integration.hotkeys.isActive) }
+    var hotkeysBusy by remember { mutableStateOf(false) }
     var hotkeyError by remember { mutableStateOf<String?>(null) }
     var closeToTray by remember { mutableStateOf(prefs.get(PREF_CLOSE_TO_TRAY) == "1") }
+    val hotkeysActive = snapshot[FeatureKey.GLOBAL_HOTKEYS] is FeatureState.Ready
 
     fun toggleHotkeys(on: Boolean) {
+        if (hotkeysBusy) return
+        hotkeysBusy = true
         hotkeyError = null
-        if (!on) {
-            prefs.put(PREF_HOTKEYS_ENABLED, null)
-            integration.hotkeys.unregisterAll()
-            hotkeysOn = false
+        scope.launch {
+            val error = withContext(Dispatchers.IO) {
+                if (!on) {
+                    prefs.put(PREF_HOTKEYS_ENABLED, null)
+                    integration.hotkeys.unregisterAll()
+                    null
+                } else {
+                    val ok = integration.hotkeys.register(
+                        DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) },
+                    )
+                    if (ok) {
+                        prefs.put(PREF_HOTKEYS_ENABLED, "1")
+                        null
+                    } else {
+                        prefs.put(PREF_HOTKEYS_ENABLED, null)
+                        integration.hotkeys.failureReason ?: "registration failed"
+                    }
+                }
+            }
+            hotkeyError = error
+            hotkeysBusy = false
             graph.refreshIntegrationCapabilities()
-            return
         }
-        val ok = integration.hotkeys.register(DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) })
-        if (ok) {
-            prefs.put(PREF_HOTKEYS_ENABLED, "1")
-            hotkeysOn = true
-        } else {
-            hotkeysOn = false
-            prefs.put(PREF_HOTKEYS_ENABLED, null)
-            hotkeyError = integration.hotkeys.failureReason
-        }
-        graph.refreshIntegrationCapabilities()
     }
 
     Card(tr("Компьютер", "Desktop")) {
@@ -109,7 +127,9 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
                 singleLine = true,
                 textStyle = t(14),
                 cursorBrush = SolidColor(x.primary),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth()
+                    .testTag("desktop-connect-url")
+                    .trackTextInputFocus("desktop-connect-url", shortcuts),
             )
         }
         Spacer(Modifier.height(8.dp))
@@ -117,22 +137,28 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
             Btn(tr("Сохранить и включить", "Save and enable"), null, primary = true) {
                 val check = DesktopConnectConfig.validateUrl(brokerUrl)
                 if (check is UrlCheck.Valid) {
-                    prefs.put(DesktopConnectConfig.PREF_URL, check.url)
-                    prefs.put(DesktopConnectConfig.PREF_ENABLED, "1")
-                    brokerUrl = check.url
-                    connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы применить адрес."
-                    else "Saved. Restart xMusic to apply the broker address."
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            prefs.put(DesktopConnectConfig.PREF_URL, check.url)
+                            prefs.put(DesktopConnectConfig.PREF_ENABLED, "1")
+                        }
+                        brokerUrl = check.url
+                        connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы применить адрес."
+                        else "Saved. Restart xMusic to apply the broker address."
+                    }
                 } else {
                     val problem = (check as UrlCheck.Invalid).problem
                     val state = connectCapabilityState(DesktopConnectConfig.Invalid(problem), null, false)
-                    connectNote = (state as? win.milmanart.xmusic.capability.FeatureState.Unavailable)?.message
+                    connectNote = (state as? FeatureState.Unavailable)?.message
                         ?: (if (langRu) "Некорректный адрес" else "Invalid address")
                 }
             }
             Btn(tr("Выключить", "Disable"), null, primary = false) {
-                prefs.put(DesktopConnectConfig.PREF_ENABLED, "0")
-                connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы отключить синхронизацию."
-                else "Saved. Restart xMusic to turn device sync off."
+                scope.launch {
+                    withContext(Dispatchers.IO) { prefs.put(DesktopConnectConfig.PREF_ENABLED, "0") }
+                    connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы отключить синхронизацию."
+                    else "Saved. Restart xMusic to turn device sync off."
+                }
             }
         }
         if (System.getenv(DesktopConnectConfig.ENV_URL).orEmpty().isNotBlank()) {
@@ -150,7 +176,14 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
         }
         Spacer(Modifier.height(14.dp))
 
-        // ---- Global hotkeys (opt-in; no dead switch when unavailable) ----
+        // ---- Global hotkeys (opt-in; no dead switch when unavailable; state is derived from capabilities) ----
+        val switchColors = SwitchDefaults.colors(
+            checkedThumbColor = x.bg,
+            checkedTrackColor = x.primary,
+            uncheckedThumbColor = x.outline,
+            uncheckedTrackColor = x.surfaceContainerHigh,
+            uncheckedBorderColor = x.outlineVariant,
+        )
         if (integration.hotkeys.isSupported) {
             SetRow(
                 tr("Глобальные горячие клавиши", "Global hotkeys"),
@@ -160,17 +193,17 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
                 ),
             ) {
                 Switch(
-                    checked = hotkeysOn && integration.hotkeys.isActive,
+                    checked = hotkeysActive,
+                    enabled = !hotkeysBusy,
                     onCheckedChange = { on -> toggleHotkeys(on) },
+                    colors = switchColors,
                 )
             }
             hotkeyError?.let { reason ->
                 Spacer(Modifier.height(4.dp))
-                StatusLine(
-                    tr("Не удалось зарегистрировать: $reason", "Could not register: $reason"),
-                )
+                StatusLine(tr("Не удалось зарегистрировать: $reason", "Could not register: $reason"))
             }
-            if (!integration.hotkeys.isActive) {
+            if (!hotkeysActive) {
                 Spacer(Modifier.height(4.dp))
                 CapabilityStatusRow(
                     tr("Состояние горячих клавиш", "Hotkey status"),
@@ -200,8 +233,13 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
                     enabled = tray.isInstalled,
                     onCheckedChange = { on ->
                         closeToTray = on
-                        prefs.put(PREF_CLOSE_TO_TRAY, if (on) "1" else null)
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                prefs.put(PREF_CLOSE_TO_TRAY, if (on) "1" else null)
+                            }
+                        }
                     },
+                    colors = switchColors,
                 )
             }
             if (!tray.isInstalled) {

@@ -7,6 +7,7 @@ import kotlinx.serialization.json.put
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.CONNECT_SIGNOUT_PENDING_KEY_PREFIX
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.DeviceInfo
@@ -76,6 +77,11 @@ fun createDesktopConnectSession(
             device = { desktopDeviceInfo(prefs, version) },
             urlProvider = { config.url },
             userAgent = "xMusic/$version (windows)",
+            // A failed durable sign-out is scoped to this broker endpoint, never to another configured endpoint.
+            signOutPendingKey = "$CONNECT_SIGNOUT_PENDING_KEY_PREFIX.${config.endpointId}",
+            secretStoreFailureListener = { op, error ->
+                xlog("desktop: Connect secret store $op failed (${error::class.simpleName ?: "error"})")
+            },
         )
         client = created
         // Must be in place before the first hello; no offload/RTC/Focus host exists on desktop, so those caps are false.
@@ -145,14 +151,14 @@ fun connectCapabilityState(
         DesktopConnectConfig.Disabled -> FeatureState.Unavailable(
             ReasonCode.DISABLED_BY_USER,
             msg(
-                "������������ ���ন�� ��������. �������� ������ ������ � ���������� xMusic-Unified ��� ���������� XMUSIC_CONNECT_URL",
+                "Синхронизация устройств выключена. Укажите адрес брокера в профиле xMusic-Unified или задайте XMUSIC_CONNECT_URL",
                 "Device sync is turned off. Add a broker address in the desktop profile or set XMUSIC_CONNECT_URL to enable it",
             ),
         )
         is DesktopConnectConfig.Invalid -> FeatureState.Unavailable(
             ReasonCode.PROBE_FAILED,
             msg(
-                "��������� ���������� Connect: ${connectProblemText(config.problem, true)}",
+                "Конфигурация Connect неверна: ${connectProblemText(config.problem, true)}",
                 "Connect configuration is invalid: ${connectProblemText(config.problem, false)}",
             ),
         )
@@ -161,7 +167,7 @@ fun connectCapabilityState(
             ui?.linked == true -> FeatureState.Unavailable(
                 ReasonCode.SERVICE_UNAVAILABLE,
                 msg(
-                    "���� ���㤥� ��㤨���� � �������� Connect; ��������������",
+                    "Сервер Connect недоступен; переподключение",
                     "Connect broker is unreachable; reconnecting",
                 ),
             )
@@ -169,13 +175,13 @@ fun connectCapabilityState(
                 ReasonCode.SIGN_IN_REQUIRED,
                 if (persistent) {
                     msg(
-                        "������� ��� ���������, ��� ��������� 6-������ ��� � ������ ��� ����������",
-                        "Pair this PC using a 6-digit code from your other device",
+                        "Привяжите это устройство, введя 6-значный код с другого устройства",
+                        "Pair this device using a 6-digit code from your other device",
                     )
                 } else {
                     msg(
-                        "������� ��� ���������, ��� ��������� 6-������ ��� � ������ ��� ���������� (���� ���ᮢ�� ���� ��� ���������� ��� ���������� ���)",
-                        "Pair this PC using a 6-digit code from your other device (credentials are session-only on this system)",
+                        "Привяжите это устройство, введя 6-значный код с другого устройства (учётные данные не сохраняются на этой системе)",
+                        "Pair this device using a 6-digit code from your other device (credentials are session-only on this system)",
                     )
                 },
             )
@@ -184,15 +190,16 @@ fun connectCapabilityState(
 }
 
 private fun connectProblemText(problem: DesktopConnectConfig.Problem, ru: Boolean): String = when (problem) {
-    DesktopConnectConfig.Problem.URL_MISSING -> if (ru) "�� 㪠� ����� �����" else "broker address is missing"
-    DesktopConnectConfig.Problem.MALFORMED_URL -> if (ru) "�������� ������" else "malformed address"
-    DesktopConnectConfig.Problem.CREDENTIALS_IN_URL -> if (ru) "������ �� ������ �������� ������" else "credentials in URL are not allowed"
-    DesktopConnectConfig.Problem.SCHEME_NOT_WSS -> if (ru) "�㦥� wss://" else "wss:// is required"
-    DesktopConnectConfig.Problem.PLAIN_WS_NOT_LOOPBACK -> if (ru) "ws:// �������� ������ ��� ���������� ������" else "plain ws:// is allowed only for localhost"
-    DesktopConnectConfig.Problem.HOST_MISSING -> if (ru) "�� 㪠��� ����" else "host is missing"
-    DesktopConnectConfig.Problem.FRAGMENT_NOT_ALLOWED -> if (ru) "�ᮬ���� #... �����������" else "fragment is not allowed"
-    DesktopConnectConfig.Problem.SENSITIVE_QUERY -> if (ru) "����������� ��������� �������� � ������" else "sensitive query parameters are not allowed"
-    DesktopConnectConfig.Problem.PATH_INVALID -> if (ru) "�������� �����" else "invalid path"
+    DesktopConnectConfig.Problem.URL_MISSING -> if (ru) "не указан адрес брокера" else "broker address is missing"
+    DesktopConnectConfig.Problem.MALFORMED_URL -> if (ru) "некорректный адрес" else "malformed address"
+    DesktopConnectConfig.Problem.CREDENTIALS_IN_URL -> if (ru) "логин и пароль в адресе запрещены" else "credentials in URL are not allowed"
+    DesktopConnectConfig.Problem.SCHEME_NOT_WSS -> if (ru) "нужен wss://" else "wss:// is required"
+    DesktopConnectConfig.Problem.PLAIN_WS_NOT_LOOPBACK -> if (ru) "ws:// разрешён только для локального адреса" else "plain ws:// is allowed only for localhost"
+    DesktopConnectConfig.Problem.HOST_MISSING -> if (ru) "не указан хост" else "host is missing"
+    DesktopConnectConfig.Problem.PORT_OUT_OF_RANGE -> if (ru) "недопустимый порт" else "port is out of range"
+    DesktopConnectConfig.Problem.FRAGMENT_NOT_ALLOWED -> if (ru) "фрагмент #... запрещён" else "fragment is not allowed"
+    DesktopConnectConfig.Problem.SENSITIVE_QUERY -> if (ru) "секретные параметры запрещены в адресе" else "sensitive query parameters are not allowed"
+    DesktopConnectConfig.Problem.PATH_INVALID -> if (ru) "некорректный путь" else "invalid path"
 }
 
 private const val PREF_DEVICE_NAME = "connect.name"

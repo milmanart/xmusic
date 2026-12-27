@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.desktop
 
+import com.sun.jna.platform.win32.User32
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.EngineEvent
@@ -231,6 +232,41 @@ class DesktopIntegrationOsTest {
     }
 
     @Test
+    fun windowsSleepInhibitorConcurrentCloseAndReleaseRaceDoesNotStall() {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        val inhibitor = WindowsSleepInhibitor()
+        try {
+            assertTrue(inhibitor.isSupported)
+            val start = java.util.concurrent.CountDownLatch(1)
+            val failures = AtomicInteger()
+            val threads = (1..4).map { i ->
+                Thread({
+                    try {
+                        start.await()
+                        repeat(20) {
+                            inhibitor.acquire("race-$i")
+                            inhibitor.release()
+                            inhibitor.release()
+                        }
+                        inhibitor.close()
+                    } catch (_: Throwable) {
+                        failures.incrementAndGet()
+                    }
+                }, "sleep-race-$i").apply { isDaemon = true; start() }
+            }
+            start.countDown()
+            for (t in threads) t.join(5_000)
+            assertTrue(threads.none { it.isAlive }, "concurrent acquire/release/close stalled")
+            assertEquals(0, failures.get(), "concurrent sleep-inhibitor calls must not throw")
+        } finally {
+            inhibitor.close()
+        }
+        assertFalse(inhibitor.isSupported)
+        assertFalse(inhibitor.acquire("after"))
+        inhibitor.release()
+    }
+
+    @Test
     fun hotkeyParserHandlesModifiersAndRejectsUnsafeCombos() {
         assertEquals(HotkeySpec(0x0001 or 0x0002, 0x20), parseHotkey("Ctrl+Alt+Space"))
         assertEquals(HotkeySpec(0x0002 or 0x0004, 0x78), parseHotkey("ctrl+shift+f9"))
@@ -254,16 +290,15 @@ class DesktopIntegrationOsTest {
     @Test
     fun windowsGlobalHotkeysRegisterDispatchCallbackAndRefuseConflicts() {
         if (DesktopOs.current() != DesktopOs.WINDOWS) return
-        val user32 = com.sun.jna.Native.load("user32", User32Hotkeys::class.java)
         // Find a free Ctrl+Alt+Shift+Fn combo so the test never collides with common system shortcuts.
         val combos = (9..12).map { "Ctrl+Alt+Shift+F$it" }
         var chosen: String? = null
         for (combo in combos) {
             val spec = assertNotNull(parseHotkey(combo))
             val id = 0x7A00 + combo.last().code
-            val taken = user32.RegisterHotKey(null, id, spec.modifiers or 0x4000, spec.vk)
+            val taken = User32.INSTANCE.RegisterHotKey(null, id, spec.modifiers or 0x4000, spec.vk)
             if (taken) {
-                user32.UnregisterHotKey(null, id)
+                User32.INSTANCE.UnregisterHotKey(null, id)
                 chosen = combo
                 break
             }
@@ -298,6 +333,24 @@ class DesktopIntegrationOsTest {
             // After unregistration the combo is free again.
             assertTrue(second.register(mapOf(combo to {})), "combo must be reusable after unregister: ${second.failureReason}")
             assertTrue(second.isActive)
+            second.unregisterAll()
+            assertFalse(second.isActive)
+
+            // Rapid register/unregister cycles must not stall or let an old worker clobber a new registration.
+            repeat(5) { cycle ->
+                manager.unregisterAll()
+                assertFalse(manager.isActive)
+                assertTrue(
+                    manager.register(mapOf(combo to { fired.incrementAndGet() })),
+                    "rapid cycle $cycle register failed: ${manager.failureReason}",
+                )
+                assertTrue(manager.isActive)
+                val before = fired.get()
+                assertTrue(manager.postHotkeyForTest(1), "rapid cycle $cycle post failed")
+                val cycleDeadline = System.nanoTime() + 1_500_000_000L
+                while (fired.get() == before && System.nanoTime() < cycleDeadline) Thread.sleep(5)
+                assertEquals(before + 1, fired.get(), "rapid cycle $cycle callback missing")
+            }
         } finally {
             manager.close()
             second.close()

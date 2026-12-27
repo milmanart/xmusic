@@ -133,10 +133,13 @@ class DesktopDownloads(
         }
         Files.createDirectories(directory)
 
-        // Stale partial downloads are never useful after a crash/restart.
-        listFiles().filter { it.fileName.toString().endsWith(PART_SUFFIX) }.forEach { part ->
+        // Stale partial downloads and half-written index temp files are never useful after a crash/restart.
+        listFiles().filter { file ->
+            val name = file.fileName.toString()
+            name.endsWith(PART_SUFFIX) || (name.startsWith("$INDEX_FILE_NAME.") && name.endsWith(".tmp"))
+        }.forEach { part ->
             runCatching { Files.deleteIfExists(part) }
-                .onFailure { xlog("downloads: cannot remove stale part (${it::class.simpleName})") }
+                .onFailure { xlog("downloads: cannot remove stale temp file (${it::class.simpleName})") }
         }
 
         var changed = false
@@ -338,10 +341,10 @@ class DesktopDownloads(
     // ---- worker ---------------------------------------------------------------------------------------------
 
     private fun submit(block: suspend () -> Unit) {
-        if (closed) return
+        if (closed || _initState.value == DownloadsInitState.FAILED) return
         io.launch {
             lock.withLock {
-                if (closed) return@withLock
+                if (closed || _initState.value == DownloadsInitState.FAILED) return@withLock
                 try {
                     block()
                 } catch (e: CancellationException) {
@@ -390,6 +393,22 @@ class DesktopDownloads(
     private suspend fun downloadTrackLocked(song: Song, manual: Boolean, budget: Long): Long {
         val id = song.videoId
         val dest = fileFor(id)
+        // Re-downloading a track whose file is still open by a removed reader: instead of overwriting a file that
+        // Windows may keep locked (and later deleting the new file when the old reader closes), resurrect the intact
+        // pending-delete file and cancel the deferred deletion. The old reader keeps reading valid bytes.
+        val resurrectedBytes = synchronized(handleLock) {
+            if (pendingDelete.contains(id) && (activeHandles[id] ?: 0) > 0) {
+                val size = runCatching { Files.size(dest) }.getOrNull()
+                if (size != null && size > 0L && looksLikeOpusWebm(dest)) {
+                    pendingDelete.remove(id)
+                    size
+                } else null
+            } else null
+        }
+        if (resurrectedBytes != null) {
+            db.saved[id] = Download(song, resurrectedBytes, manual)
+            return if (resurrectedBytes <= budget) resurrectedBytes else 0L
+        }
         val existing = db.saved[id]
         if (existing != null) {
             val size = runCatching { Files.size(dest) }.getOrNull()
@@ -462,8 +481,12 @@ class DesktopDownloads(
                 val existing = db.saved[song.videoId]?.takeIf {
                     it.bytes > 0L && runCatching { Files.size(dest) }.getOrNull() == it.bytes
                 }
+                var indexDirty = false
                 if (existing != null) {
-                    if (!existing.manual) db.saved[song.videoId] = existing.copy(manual = true)
+                    if (!existing.manual) {
+                        db.saved[song.videoId] = existing.copy(manual = true)
+                        indexDirty = true
+                    }
                     ids.add(song.videoId)
                 } else if (remaining <= 0L) {
                     hitLimit = true
@@ -472,10 +495,13 @@ class DesktopDownloads(
                     if (size > 0L) {
                         ids.add(song.videoId)
                         remaining = (remaining - size).coerceAtLeast(0L)
+                        indexDirty = true
                     } else if (remaining < MIN_LIMIT_HINT_BYTES) {
                         hitLimit = true
                     }
                 }
+                // Persist each successful track immediately so a later failure/crash never loses earlier saves.
+                if (indexDirty) saveIndexLocked()
                 if (i % 5 == 0) publish("${i + 1} / $total")
             }
             val n = ids.size

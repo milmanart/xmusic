@@ -133,10 +133,13 @@ class DpapiSecretStore(
         } catch (_: Throwable) {
             return null
         }
-        if (plain.isEmpty() || plain.size > MAX_PLAIN_BYTES) return null
-        runCatching { String(plain, Charsets.UTF_8) }
-            .getOrNull()
-            ?.takeIf { it.isNotEmpty() }
+        if (plain.isEmpty() || plain.size > MAX_PLAIN_BYTES) {
+            plain.fill(0)
+            return null
+        }
+        val text = runCatching { String(plain, Charsets.UTF_8) }.getOrNull()
+        plain.fill(0)
+        text?.takeIf { it.isNotEmpty() }
     }
 
     override fun put(json: String) {
@@ -151,13 +154,15 @@ class DpapiSecretStore(
                 if (Files.isSymbolicLink(target)) throw IOException("refusing to write through a symbolic link")
                 val parent = target.parent
                 if (parent != null) {
-                    if (Files.exists(parent, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(parent)) {
-                        throw IOException("secret directory is not a directory: $parent")
+                    if (Files.exists(parent, LinkOption.NOFOLLOW_LINKS) &&
+                        !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)
+                    ) {
+                        throw IOException("secret directory is missing or is not a real directory: $parent")
                     }
                     Files.createDirectories(parent)
                 }
                 val tmp = target.resolveSibling(
-                    "${target.fileName}.${ProcessHandle.current().pid()}.${Thread.currentThread().id}.${System.nanoTime()}.tmp",
+                    "${target.fileName}.${ProcessHandle.current().pid()}.${Thread.currentThread().threadId()}.${System.nanoTime()}.tmp",
                 )
                 try {
                     FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { channel ->
@@ -261,15 +266,17 @@ class DpapiSecretStore(
          * slash or fragment. The caller is responsible for validating the URL before connecting to it.
          */
         fun canonicalBrokerUrl(raw: String): String {
-            val trimmed = raw.trim().trimEnd('/')
-            val schemeEnd = trimmed.indexOf("://")
-            if (schemeEnd <= 0) return trimmed
-            val scheme = trimmed.substring(0, schemeEnd).lowercase()
-            val rest = trimmed.substring(schemeEnd + 3)
-            val cut = rest.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) rest.length else it }
-            var authority = rest.substring(0, cut)
-            val tail = rest.substring(cut).substringBefore('#')
-            authority = authority.lowercase()
+            val noFragment = raw.trim().substringBefore('#')
+            val schemeEnd = noFragment.indexOf("://")
+            if (schemeEnd <= 0) return noFragment
+            val scheme = noFragment.substring(0, schemeEnd).lowercase()
+            val rest = noFragment.substring(schemeEnd + 3)
+            val cut = rest.indexOfAny(charArrayOf('/', '?')).let { if (it < 0) rest.length else it }
+            var authority = rest.substring(0, cut).lowercase()
+            val tail = rest.substring(cut)
+            val queryIdx = tail.indexOf('?')
+            val path = if (queryIdx >= 0) tail.substring(0, queryIdx) else tail
+            val query = if (queryIdx >= 0) tail.substring(queryIdx) else ""
             val defaultPort = when (scheme) {
                 "wss", "https" -> ":443"
                 "ws", "http" -> ":80"
@@ -278,7 +285,8 @@ class DpapiSecretStore(
             if (defaultPort != null && authority.endsWith(defaultPort)) {
                 authority = authority.removeSuffix(defaultPort)
             }
-            return "$scheme://$authority$tail"
+            val cleanPath = if (path == "/") "" else path.trimEnd('/')
+            return "$scheme://$authority$cleanPath$query"
         }
     }
 }

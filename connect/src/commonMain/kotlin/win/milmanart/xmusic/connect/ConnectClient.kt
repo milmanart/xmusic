@@ -57,6 +57,9 @@ import kotlin.concurrent.Volatile
 import kotlin.random.Random
 
 /** A broker refusal: [code] is the protocol error code (`bad_code`, `stale_rev`, `no_active_device`, …). */
+/** Pref key prefix remembering a failed durable sign-out (desktop hosts append the endpoint fingerprint). */
+const val CONNECT_SIGNOUT_PENDING_KEY_PREFIX = "connect.signout.pending"
+
 class ConnectException(
     val code: String,
     message: String = code,
@@ -80,6 +83,10 @@ class ConnectClient(
     private val device: () -> DeviceInfo,
     private val urlProvider: () -> String,
     private val userAgent: String,
+    /** Pref key remembering a failed durable sign-out; scoped per broker endpoint by desktop hosts. */
+    private val signOutPendingKey: String = CONNECT_SIGNOUT_PENDING_KEY_PREFIX,
+    /** Optional listener available from construction (also covers secret-store failures during init). */
+    private val secretStoreFailureListener: ((op: String, error: Throwable) -> Unit)? = null,
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -207,24 +214,24 @@ class ConnectClient(
     init {
         // A previous sign-out could not delete the persisted credential (I/O/OS error): never restore that token.
         // Retry the deletion now; while it keeps failing the pending flag stays and auto-restore stays suppressed.
-        if (prefs.get(KEY_SIGNOUT_PENDING) == "1") {
+        if (prefs.get(signOutPendingKey) == "1") {
             signOutPending = true
             val cleared = runCatching { secrets.clear() }
                 .onFailure {
                     log("secret clear failed (${it::class.simpleName ?: "error"})")
-                    onSecretStoreFailure?.invoke("clear", it)
+                    notifySecretStoreFailure("clear", it)
                 }
                 .isSuccess
             if (cleared) {
                 signOutPending = false
-                prefs.put(KEY_SIGNOUT_PENDING, null)
+                prefs.put(signOutPendingKey, null)
             }
         } else {
             val saved = try {
                 secrets.get()
             } catch (t: Throwable) {
                 log("secret read failed (${t::class.simpleName ?: "error"})")
-                onSecretStoreFailure?.invoke("read", t)
+                notifySecretStoreFailure("read", t)
                 null
             }
             val obj = saved?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
@@ -500,7 +507,8 @@ class ConnectClient(
     suspend fun signOut() {
         val me = selfId()
         if (me != null) runCatching { revoke(me) }
-        runCatching { clearCreds() }
+        // revoke(self) already cleared credentials when online; clear locally when offline or revoke failed.
+        if (withLock { deviceToken != null }) runCatching { clearCreds() }
         // An explicit unlink must not auto-link again on the next launch: the Google button stays.
         prefs.put(KEY_MANUAL_UNLINK, "1")
     }
@@ -1478,12 +1486,12 @@ class ConnectClient(
             secrets.put(payload)
         } catch (t: Throwable) {
             log("secret write failed (${t::class.simpleName ?: "error"})")
-            onSecretStoreFailure?.invoke("write", t)
+            notifySecretStoreFailure("write", t)
             throw t
         }
         // New credentials were stored: any earlier failed sign-out no longer applies.
         signOutPending = false
-        prefs.put(KEY_SIGNOUT_PENDING, null)
+        prefs.put(signOutPendingKey, null)
         accountId = newAccount
         deviceId = newDevice
         deviceToken = token
@@ -1499,7 +1507,7 @@ class ConnectClient(
         runCatching { secrets.put(merged.toString()) }
             .onFailure {
                 log("secret write failed (${it::class.simpleName ?: "error"})")
-                onSecretStoreFailure?.invoke("write", it)
+                notifySecretStoreFailure("write", it)
             }
     }
 
@@ -1511,10 +1519,10 @@ class ConnectClient(
             true
         } catch (t: Throwable) {
             log("secret clear failed (${t::class.simpleName ?: "error"})")
-            onSecretStoreFailure?.invoke("clear", t)
+            notifySecretStoreFailure("clear", t)
             false
         }
-        if (cleared) prefs.put(KEY_SIGNOUT_PENDING, null) else prefs.put(KEY_SIGNOUT_PENDING, "1")
+        if (cleared) prefs.put(signOutPendingKey, null) else prefs.put(signOutPendingKey, "1")
         prefs.put(KEY_PROFILE_NAME, null)
         prefs.put(KEY_PROFILE_EMAIL, null)
         mutate {
@@ -1572,6 +1580,11 @@ class ConnectClient(
             pendingPairConfirm = pendingPairConfirm,
             signOutPending = signOutPending,
         )
+    }
+
+    private fun notifySecretStoreFailure(op: String, error: Throwable) {
+        secretStoreFailureListener?.let { listener -> runCatching { listener(op, error) } }
+        onSecretStoreFailure?.let { listener -> runCatching { listener(op, error) } }
     }
 
     /** Only a sanitized protocol code or exception class reaches [ConnectUi.error]; broker text is never echoed. */
@@ -1642,7 +1655,7 @@ class ConnectClient(
         const val KEY_PROFILE_NAME = "connect.profile.name"
         const val KEY_PROFILE_EMAIL = "connect.profile.email"
         const val KEY_MANUAL_UNLINK = "connect.manual.unlink"
-        const val KEY_SIGNOUT_PENDING = "connect.signout.pending"
+        const val KEY_SIGNOUT_PENDING = CONNECT_SIGNOUT_PENDING_KEY_PREFIX
         const val KEY_CONFIG_VER = "connect.config.ver"
         const val CAPS_MIN_INTERVAL_MS = 300L
         val ALLOWED_CONFIG_KEYS = listOf("innertube_web_version", "innertube_android_version", "innertube_ios_version")

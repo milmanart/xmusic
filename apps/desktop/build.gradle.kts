@@ -43,6 +43,7 @@ kotlin {
         }
         getByName("desktopTest").dependencies {
             implementation(kotlin("test"))
+            implementation(compose.desktop.uiTestJUnit4)
         }
     }
 }

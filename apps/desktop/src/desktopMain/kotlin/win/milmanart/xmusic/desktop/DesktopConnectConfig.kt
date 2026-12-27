@@ -30,6 +30,7 @@ sealed interface DesktopConnectConfig {
         SCHEME_NOT_WSS,
         PLAIN_WS_NOT_LOOPBACK,
         HOST_MISSING,
+        PORT_OUT_OF_RANGE,
         FRAGMENT_NOT_ALLOWED,
         SENSITIVE_QUERY,
         PATH_INVALID,
@@ -44,7 +45,7 @@ sealed interface DesktopConnectConfig {
             "token", "access_token", "auth", "authorization", "key", "api_key", "apikey", "secret",
             "password", "passwd", "pwd", "sig", "signature", "jwt", "session", "sessionid", "cookie", "code",
         )
-        private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "::1", "[::1]", "0:0:0:0:0:0:0:1")
+        private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "::1", "0:0:0:0:0:0:0:1")
 
         /**
          * Resolves the effective configuration. Precedence: smoke mode -> Disabled; environment URL -> configured
@@ -84,10 +85,29 @@ sealed interface DesktopConnectConfig {
             }
             val scheme = uri.scheme?.lowercase()
             if (scheme != "wss" && scheme != "ws") return UrlCheck.Invalid(Problem.SCHEME_NOT_WSS)
-            val host = uri.host?.trim()?.lowercase().orEmpty()
-            if (host.isEmpty()) return UrlCheck.Invalid(Problem.HOST_MISSING)
+            val hostRaw = uri.host?.trim()?.lowercase().orEmpty()
+            if (hostRaw.isEmpty()) return UrlCheck.Invalid(Problem.HOST_MISSING)
+            val host = hostRaw.removePrefix("[").removeSuffix("]")
             if (scheme == "ws" && host !in LOOPBACK_HOSTS) {
                 return UrlCheck.Invalid(Problem.PLAIN_WS_NOT_LOOPBACK)
+            }
+            // Explicit ports must be real TCP ports (1..65535); reject :0, :70000 and non-numeric ports.
+            val authority = uri.rawAuthority.orEmpty()
+            val portPart = if (authority.startsWith("[")) {
+                val close = authority.indexOf(']')
+                if (close < 0) return UrlCheck.Invalid(Problem.MALFORMED_URL)
+                val tail = authority.substring(close + 1)
+                when {
+                    tail.isEmpty() -> null
+                    tail.startsWith(":") -> tail.substring(1)
+                    else -> return UrlCheck.Invalid(Problem.MALFORMED_URL)
+                }
+            } else if (authority.contains(':')) {
+                authority.substringAfterLast(':')
+            } else null
+            if (portPart != null) {
+                val port = portPart.toIntOrNull() ?: return UrlCheck.Invalid(Problem.MALFORMED_URL)
+                if (port !in 1..65535) return UrlCheck.Invalid(Problem.PORT_OUT_OF_RANGE)
             }
             if (uri.rawFragment != null) return UrlCheck.Invalid(Problem.FRAGMENT_NOT_ALLOWED)
             val rawQuery = uri.rawQuery
@@ -100,8 +120,16 @@ sealed interface DesktopConnectConfig {
                     if (key in SENSITIVE_QUERY_KEYS) return UrlCheck.Invalid(Problem.SENSITIVE_QUERY)
                 }
             }
-            val path = uri.rawPath.orEmpty()
-            if (path.contains('\\') || path.split('/').any { it == ".." || it == "." }) {
+            // Check both the raw and the percent-decoded path so /%2e%2e/ and /%5c cannot smuggle traversal or
+            // backslashes past the validation; also reject double-encoded traversal markers.
+            val rawPath = uri.rawPath.orEmpty()
+            val decodedPath = uri.path.orEmpty()
+            val lowerDecoded = decodedPath.lowercase()
+            if (rawPath.contains('\\') || decodedPath.contains('\\') ||
+                rawPath.split('/').any { it == ".." || it == "." } ||
+                decodedPath.split('/').any { it == ".." || it == "." } ||
+                lowerDecoded.contains("%2e") || lowerDecoded.contains("%2f") || lowerDecoded.contains("%5c")
+            ) {
                 return UrlCheck.Invalid(Problem.PATH_INVALID)
             }
             return UrlCheck.Valid(trimmed)

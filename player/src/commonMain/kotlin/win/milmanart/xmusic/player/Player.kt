@@ -578,6 +578,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     /** The mic button: local mode flips the engine and the offload; a remote player gets a `set_vocal_off` (§5). */
     fun toggleVocal() {
         if (closed) return
+        // No offload/Focus path (desktop slice): Focus is unavailable locally and cannot be requested remotely.
+        if (offload == null) return
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
             // Without an offload/Focus path (desktop slice) Focus is unavailable locally and on remote hosts.

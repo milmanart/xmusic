@@ -45,24 +45,27 @@ import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Per-process dependency graph of the unified desktop client (first runnable slice, guest-only).
+ * Per-process dependency graph of the unified desktop client (guest catalog by default, opt-in Connect).
  *
  * Construction order:
  * 1. `AppLanguage.refresh()` so `Lang.current` (UI strings + InnerTube `hl`) is valid before any UI.
  * 2. [FilePrefs] in the isolated `xMusic-Unified` profile directory (never the Python client's profile).
- * 3. `Platform.httpClient()` (OkHttp, no disk cache) → `InnerTube(http, prefs, jsSolver = null)` (guest path).
+ * 3. `Platform.httpClient()` (OkHttp, no disk cache) -> `InnerTube(http, prefs, jsSolver = null)` (guest path).
  * 4. `createAudioEngine()` in a guarded attempt; on failure an [UnavailableAudioEngine] is used and
- *    `AUDIO_ENGINE` is registered as `Unavailable(RUNTIME_MISSING, ...)` — the app still browses the catalog.
- * 5. `Player(yt, http, engine)` with persisted quality/volume, local-only `InMemoryPersonalizationStore` +
- *    `ChoiceTracker` attached. Offload/RTC, downloads, sign-in and update callbacks stay unwired; no telemetry upload.
+ *    `AUDIO_ENGINE` is registered as `Unavailable(RUNTIME_MISSING, ...)` - the app still browses the catalog.
+ * 5. `DesktopDownloads` under `<profile>/downloads` and `Player(yt, http, engine)` with persisted quality/volume,
+ *    local-only `InMemoryPersonalizationStore` + `ChoiceTracker` attached; downloads are wired to the player.
+ *    Offload/RTC, sign-in and update callbacks stay unwired; no telemetry upload.
  * 6. Opt-in Connect (`DesktopConnectConfig`): only when the profile explicitly configures a validated broker URL is
  *    a Connect session (separate WebSocket client + endpoint-scoped DPAPI secret store) created, attached to the
  *    player and started. A fresh profile keeps `connect = null` and opens no broker connection.
- * 7. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice, with `CONNECT_SYNC` following
- *    the live Connect state (disabled / invalid / sign-in required / service unavailable / ready).
+ * 7. `DesktopIntegration` from `integrationFactory` (no-op by default/tests/smoke; production passes real OS
+ *    adapters) with sleep inhibition bound to actual local playback.
+ * 8. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice, with `AUDIO_ENGINE`,
+ *    `OFFLINE_DOWNLOADS`, `CONNECT_SYNC` and OS integration keys following live runtime state.
  *
  * [shutdown] is deterministic, bounded, idempotent and thread-safe; [shutdownBlocking] is the wrapper for
- * non-suspending callers (window close, JVM shutdown hook).
+ * non-suspending callers (window close, tray Quit, JVM shutdown hook).
  */
 class DesktopGraph private constructor(
     /** Effective isolated profile directory (`%LOCALAPPDATA%\xMusic-Unified`, macOS Application Support, etc.). */
@@ -325,8 +328,15 @@ class DesktopGraph private constructor(
         // encrypted credential on disk until explicit sign-out calls clear().
         runCatching { secrets.close() }
 
-        // The engine is closed: do not keep claiming AUDIO_ENGINE is ready.
-        runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, FeatureState.Unknown) }
+        // Runtime-backed capabilities are no longer live after shutdown; do not keep stale Ready/Unavailable states.
+        runCatching {
+            capabilities.setAll(
+                listOf(
+                    FeatureKey.AUDIO_ENGINE, FeatureKey.OFFLINE_DOWNLOADS, FeatureKey.CONNECT_SYNC,
+                    FeatureKey.SYSTEM_TRAY, FeatureKey.GLOBAL_HOTKEYS, FeatureKey.MEDIA_SESSION, FeatureKey.SLEEP_INHIBIT,
+                ).associateWith { FeatureState.Unknown },
+            )
+        }
 
         // Releases this graph's HTTP client reference; a successor graph keeps the shared client alive.
         runCatching { releaseHttpClient() }
@@ -420,6 +430,7 @@ class DesktopGraph private constructor(
             var createdSession: DesktopConnectSession? = null
             var createdDownloads: DesktopDownloads? = null
             var createdPlayer: Player? = null
+            var createdIntegration: DesktopIntegration? = null
             try {
                 // Guest-only: no JS challenge solver, no cookies, never signed in.
                 val yt = InnerTube(http, prefs, jsSolver = null)
@@ -482,6 +493,7 @@ class DesktopGraph private constructor(
 
                 // Production passes DesktopIntegration.forCurrentOs(); tests/smoke default to honest no-ops.
                 val integration = integrationFactory()
+                createdIntegration = integration
 
                 // Advertised playback capability follows the real engine (updated on device errors/recovery).
                 val capsPlayback = AtomicBoolean(engine !is UnavailableAudioEngine)
@@ -527,8 +539,14 @@ class DesktopGraph private constructor(
                     capsPlayback = capsPlayback,
                 )
             } catch (t: Throwable) {
+                // Stop the player ticker before closing its engine, then release downloads, Connect, native
+                // integration threads (sleep inhibitor worker) and the shared HTTP client reference.
+                runBlocking {
+                    withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) { runCatching { createdPlayer?.shutdown() } }
+                }
                 runCatching { createdSession?.close() }
                 runCatching { createdDownloads?.close() }
+                runCatching { createdIntegration?.close() }
                 runCatching { createdEngine?.close() }
                 runCatching { releaseHttpClient() }
                 throw t

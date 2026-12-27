@@ -342,7 +342,7 @@ dependencies {
 // Debug builds only (release never sees these directories): cleartext ws:// to the local Connect broker
 // (10.0.2.2 = the dev PC from the emulator, 127.0.0.1 with `adb reverse`). Dev PCs behind a TLS-scanning
 // antivirus (Norton on the owner's PC also intercepts the emulator's traffic) put its public root in
-// androidApp/dev-ca/res/raw/dev_extra_ca.pem (git-ignored); dev-ca's config then also carries the cleartext rule.
+// apps/android/dev-ca/res/raw/dev_extra_ca.pem (git-ignored); dev-ca's config then also carries the cleartext rule.
 val debugNet = if (file("dev-ca/res/raw/dev_extra_ca.pem").exists()) "dev-ca" else "debug-net"
 for (type in listOf("debug", "qa")) {
     android.sourceSets.getByName(type) {

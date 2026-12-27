@@ -1,5 +1,7 @@
 package win.milmanart.xmusic.desktop
 
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.websocket.WebSockets
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -19,7 +21,10 @@ import win.milmanart.xmusic.audio.PlayState
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.CONNECT_SIGNOUT_PENDING_KEY_PREFIX
+import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
+import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.innertube.Prefs
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -307,9 +312,11 @@ class DesktopConnectTest {
             (DesktopConnectConfig.validateUrl(raw) as? UrlCheck.Invalid)?.problem
 
         assertNull(problem("wss://broker.example.test/v1/ws"))
+        assertNull(problem("wss://broker.example.test:65535/v1/ws"))
         assertNull(problem("ws://127.0.0.1:8080/v1/ws"))
         assertNull(problem("ws://localhost:8080/v1/ws"))
         assertNull(problem("ws://[::1]:8080/v1/ws"))
+        assertNull(problem("ws://[0:0:0:0:0:0:0:1]:8080/v1/ws"))
         assertNull(problem("wss://broker.example.test/v1/ws?foo=bar"))
 
         assertEquals(DesktopConnectConfig.Problem.MALFORMED_URL, problem("not a url"))
@@ -320,6 +327,126 @@ class DesktopConnectTest {
         assertEquals(DesktopConnectConfig.Problem.SENSITIVE_QUERY, problem("wss://broker.example.test/v1/ws?token=abc"))
         assertEquals(DesktopConnectConfig.Problem.SENSITIVE_QUERY, problem("wss://broker.example.test/v1/ws?access%5Ftoken=abc"))
         assertEquals(DesktopConnectConfig.Problem.PATH_INVALID, problem("wss://broker.example.test/v1/../ws"))
+        // Port bounds (both must be rejected; the problem may be PORT_OUT_OF_RANGE or HOST_MISSING depending on URI parsing).
+        assertEquals(DesktopConnectConfig.Problem.PORT_OUT_OF_RANGE, problem("wss://broker.example.test:0/v1/ws"))
+        assertNotNull(problem("wss://broker.example.test:70000/v1/ws"), ":70000 must be rejected")
+        assertNotNull(problem("wss://broker.example.test:65536/v1/ws"), ":65536 must be rejected")
+        assertNotNull(problem("wss://broker.example.test:abc/v1/ws"), "non-numeric port must be rejected")
+        // Percent-encoded path traversal / backslash must be rejected after decoding.
+        assertEquals(DesktopConnectConfig.Problem.PATH_INVALID, problem("wss://broker.example.test/%2e%2e/admin"))
+        assertEquals(DesktopConnectConfig.Problem.PATH_INVALID, problem("wss://broker.example.test/%5cws"))
+        assertEquals(DesktopConnectConfig.Problem.PATH_INVALID, problem("wss://broker.example.test/%252e%252e/ws"))
+    }
+
+    @Test
+    fun russianConnectStringsContainRealCyrillicAndNoReplacementCharacters() {
+        val prev = Lang.current
+        try {
+            Lang.set("ru")
+            fun assertGood(text: String, what: String) {
+                assertTrue(text.any { it in '\u0400'..'\u04FF' }, "$what must contain Russian text: $text")
+                assertFalse(text.contains('\uFFFD'), "$what contains replacement characters: $text")
+            }
+            assertGood(assertIs<FeatureState.Unavailable>(connectCapabilityState(DesktopConnectConfig.Disabled, null, false)).message, "disabled")
+            for (problem in DesktopConnectConfig.Problem.entries) {
+                val state = assertIs<FeatureState.Unavailable>(
+                    connectCapabilityState(DesktopConnectConfig.Invalid(problem), null, false),
+                )
+                assertEquals(ReasonCode.PROBE_FAILED, state.reasonCode)
+                assertGood(state.message, "problem $problem")
+            }
+            val configured = DesktopConnectConfig.Configured("wss://broker.example.test/v1/ws", "0123456789abcdef0123456789abcdef")
+            assertGood(assertIs<FeatureState.Unavailable>(connectCapabilityState(configured, ConnectUi(linked = false), true)).message, "sign-in")
+            assertGood(assertIs<FeatureState.Unavailable>(connectCapabilityState(configured, ConnectUi(linked = false), false)).message, "sign-in session")
+            assertGood(assertIs<FeatureState.Unavailable>(connectCapabilityState(configured, ConnectUi(linked = true, ready = false), true)).message, "reconnecting")
+        } finally {
+            Lang.set(prev)
+        }
+    }
+
+    @Test
+    fun signOutPendingIsEndpointScopedAndSecretFailureListenerFiresFromInit() = runBlocking<Unit> {
+        val prefs = MemoryPrefs()
+        val endpointA = DpapiSecretStore.endpointId("wss://a.example.test/v1/ws")
+        val keyA = "${CONNECT_SIGNOUT_PENDING_KEY_PREFIX}.$endpointA"
+        val token = """{"device_token":"tok-secret","account_id":"a1","device_id":"me"}"""
+        class FailingClearStore(private var value: String?) : DesktopSecretStore {
+            override val isPersistent: Boolean = true
+            override fun get(): String? = value
+            override fun put(json: String) { value = json }
+            override fun clear() { throw java.io.IOException("locked") }
+            override fun close() = Unit
+        }
+        fun client(secrets: DesktopSecretStore, pendingKey: String, failures: AtomicInteger): ConnectClient = ConnectClient(
+            http = HttpClient { install(WebSockets) },
+            secrets = secrets,
+            prefs = prefs,
+            device = { DeviceInfo("pc", "windows", "model", "1.0") },
+            urlProvider = { "ws://127.0.0.1:9/never-connected" },
+            userAgent = "xMusic/test",
+            signOutPendingKey = pendingKey,
+            secretStoreFailureListener = { _, _ -> failures.incrementAndGet() },
+        )
+
+        val failures = AtomicInteger()
+        val a = client(FailingClearStore(token), keyA, failures)
+        try {
+            assertTrue(a.ui.value.linked)
+            a.signOut()
+            assertTrue(a.ui.value.signOutPending)
+            assertEquals("1", prefs.get(keyA))
+            assertNull(prefs.get(CONNECT_SIGNOUT_PENDING_KEY_PREFIX), "endpoint-scoped pending must not touch the legacy global key")
+            assertTrue(failures.get() >= 1, "constructor-injected failure listener must observe the failed clear")
+        } finally {
+            a.close()
+        }
+
+        // Another endpoint (default/own pending key) is not suppressed by A's pending sign-out.
+        val b = client(InMemorySecretStore().apply { put(token) }, CONNECT_SIGNOUT_PENDING_KEY_PREFIX, failures)
+        try {
+            assertTrue(b.ui.value.linked, "pending sign-out of endpoint A must not suppress endpoint B")
+            assertFalse(b.ui.value.signOutPending)
+        } finally {
+            b.close()
+        }
+
+        // Returning to A still refuses to restore the old token and retries the failing deletion.
+        val failures2 = AtomicInteger()
+        val a2 = client(FailingClearStore(token), keyA, failures2)
+        try {
+            assertFalse(a2.ui.value.linked, "old endpoint-A token was restored despite pending sign-out")
+            assertTrue(a2.ui.value.signOutPending)
+            assertTrue(failures2.get() >= 1, "init retry must report the failed clear through the constructor listener")
+            assertEquals("1", prefs.get(keyA))
+        } finally {
+            a2.close()
+        }
+
+        // createDesktopConnectSession must derive the pending key from the endpoint fingerprint.
+        val dir = tempDir()
+        try {
+            val configA = DesktopConnectConfig.Configured("wss://a.example.test/v1/ws", endpointA)
+            val sessionPrefs = MemoryPrefs()
+            val session = createDesktopConnectSession(
+                config = configA,
+                profileDir = dir,
+                prefs = sessionPrefs,
+                version = "1.0",
+                capsProvider = { desktopDeviceCaps(false) },
+                attach = {},
+                httpFactory = { HttpClient { install(WebSockets) } },
+                secretsFactory = { _, _ -> FailingClearStore(token) },
+            )
+            try {
+                session.client.signOut()
+                assertEquals("1", sessionPrefs.get("${CONNECT_SIGNOUT_PENDING_KEY_PREFIX}.$endpointA"))
+                assertNull(sessionPrefs.get(CONNECT_SIGNOUT_PENDING_KEY_PREFIX))
+            } finally {
+                session.close()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
     }
 
     @Test

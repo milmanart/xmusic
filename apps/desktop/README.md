@@ -138,14 +138,19 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
 - **Desktop settings card** (`DesktopSettingsCard` inside shared Settings): Connect broker address save/disable
   (applies after restart; environment override is surfaced), global-hotkeys switch with immediate
   registration/rollback and status, close-to-tray switch only when the tray is installed, plus capability rows
-  that explain unavailable surfaces instead of showing dead controls.
+  that explain unavailable surfaces instead of showing dead controls. The broker URL field registers with
+  `trackTextInputFocus` so window shortcuts (Space, arrows, `m`) never steal typing; prefs writes and native
+  hotkey registration run on `Dispatchers.IO`, and switch states derive from the live capability snapshot.
 - **Capability registry**: every `FeatureKey` has an explicit state. `AUDIO_ENGINE`, `CONNECT_SYNC`,
   `OFFLINE_DOWNLOADS`, `SYSTEM_TRAY`, `GLOBAL_HOTKEYS`, `SLEEP_INHIBIT` follow live runtime state; language
   switches recompute localized messages without resetting dynamic states.
 - **Shutdown**: deterministic, bounded, idempotent, thread-safe (`shutdown()` / `shutdownBlocking()`):
-  stop player (<= 3 s) -> cancel/join downloads (<= 2.5 s) -> cancel capability observers -> release sleep
-  inhibitor -> join/close Connect (<= 2.5 s) -> release/close integration bridges -> close engine exactly once ->
-  close secret store session state -> `AUDIO_ENGINE = Unknown` -> release HTTP client -> flush prefs.
+  stop player (<= 3 s) -> cancel/join downloads (<= 2.5 s) -> join/close opt-in Connect (<= 2.5 s) ->
+  cancel capability observers and release any held sleep inhibitor -> close integration bridges (uninstall tray,
+  unregister hotkeys, stop native threads) -> close engine exactly once -> close secret store session state ->
+  reset runtime-backed capabilities (`AUDIO_ENGINE`, `OFFLINE_DOWNLOADS`, `CONNECT_SYNC`, integration keys)
+  to `Unknown` -> release HTTP client -> flush prefs. The same cleanup runs (player shutdown + integration
+  close + engine close + HTTP release) when `DesktopGraph.create()` fails halfway.
 - **Window**: restored size (`ui.window.w/h`, clamped 420x560 : 4096x2400), debounced save, theme-matched
   background, `WindowKeyDispatcher` in-window shortcuts, tray hide/show.
 
@@ -177,8 +182,10 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
   secret-looking keys; logs contain only exception class names / protocol codes, never tokens, URLs or broker text.
 - The Connect credential is bound to a canonical broker endpoint fingerprint (SHA-256 of canonical URL) in both
   file name and DPAPI entropy, so a token from one broker cannot be replayed against another.
-- A failed durable sign-out (`secrets.clear()` throwing) sets `connect.signout.pending=1`; the next start retries
-  deletion and refuses to restore the old token until it succeeds.
+- A failed durable sign-out (`secrets.clear()` throwing) sets `connect.signout.pending.<endpointId>=1` (scoped to
+  the broker endpoint, never suppressing another endpoint's token); the next start retries deletion and refuses
+  to restore the old token until it succeeds. Secret-store failures are also reported through the constructor
+  failure listener (class name only) as well as the assignable hook.
 
 ## Tests
 
@@ -207,8 +214,13 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
   releases, graph refresh after install, real Windows `SetThreadExecutionState` acquire/release, hotkey parser,
   real `RegisterHotKey` registration/callback dispatch/conflict rollback, real tray install/uninstall when a
   desktop tray exists.
+- `DesktopSettingsCardTest` - Compose UI test: focusing/typing in the broker URL field marks text-input focus so
+  window shortcuts stay suppressed.
 - `:connect` tests: lifecycle/teardown/superseded auth/real loopback WebSocket (pair/create/approve/transfer/
-  rename/revoke/bad-code sanitization) and failed durable sign-out pending/auto-restore suppression.
+  rename/revoke/bad-code sanitization), failed durable sign-out pending/auto-restore suppression, endpoint-scoped
+  pending keys and constructor failure listener.
+- `:player` `PlayerFocusGuardTest` - remote `set_vocal_off` and Focus inheritance on takeover are refused without
+  offload and honoured when `OffloadClient` is attached.
 
 The tests make no production network calls; native Windows tests exercise real Win32 APIs and skip gracefully
 on non-Windows.

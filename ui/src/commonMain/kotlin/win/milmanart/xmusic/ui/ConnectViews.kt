@@ -105,7 +105,7 @@ fun ConnectSettingsCard(
     var pairCodeInput by remember { mutableStateOf("") }
     var pairError by remember { mutableStateOf<String?>(null) }
     var inviteBusy by remember { mutableStateOf(false) }
-    var pairNowMs by remember { mutableStateOf(0L) }
+    var pairNowMs by remember { mutableStateOf(connect.serverNowMs()) }
     LaunchedEffect(ui.pairCode, ui.pairExpiresTs) {
         if (ui.pairCode != null) {
             while (true) {
@@ -167,7 +167,7 @@ fun ConnectSettingsCard(
             ?: tr("Синхронизация устройств активна", "Device sync is active")
         ui.linked -> who?.let { tr("$it · переподключение…", "$it · reconnecting…") }
             ?: tr("Нет связи с сервером — переподключение…", "No connection to the server — reconnecting…")
-        else -> tr("Этот компьютер не привязан к синхронизации устройств", "This computer is not linked to device sync")
+        else -> tr("Это устройство не привязано к синхронизации устройств", "This device is not linked to device sync")
     }
 
     Card(tr("Аккаунт", "Account")) {
@@ -184,7 +184,7 @@ fun ConnectSettingsCard(
             }
             if (!ui.linked) {
                 Spacer(Modifier.height(12.dp))
-                Text(tr("Привязать этот компьютер", "Link this computer"), style = t(14, FontWeight.SemiBold))
+                Text(tr("Привязать это устройство", "Link this device"), style = t(14, FontWeight.SemiBold))
                 Spacer(Modifier.height(4.dp))
                 Text(
                     tr(
@@ -279,6 +279,14 @@ fun ConnectSettingsCard(
         if (guestMode) {
             Spacer(Modifier.height(6.dp))
             StatusLine(guestModeStatusText(signInState ?: FeatureState.Unknown, langRu))
+        } else if (!anySigned && (onGoogleSignIn != null || onYouTubeSignIn != null)) {
+            Spacer(Modifier.height(6.dp))
+            StatusLine(
+                tr(
+                    "Войдите через Google для рекомендаций YouTube Music, библиотеки и синхронизации устройств",
+                    "Sign in with Google for YouTube Music recommendations, your library and device sync",
+                ),
+            )
         }
         if (!guestMode) {
             if (!ytSignedIn && !ui.linked) {
@@ -469,8 +477,8 @@ fun ConnectSettingsCard(
                                         Telemetry.log("delete_sync_data", source = "CONNECT", label = "failed", payload = buildJsonObject {
                                             put("error", connectErrorTag(e))
                                         })
-                                        val msg = e.message ?: tr("Не удалось удалить", "Could not delete")
-                                        if (msg != tr("Вход отменён", "Sign-in cancelled")) onToast(msg)
+                                        val cancelled = e.message == tr("Вход отменён", "Sign-in cancelled")
+                                        if (!cancelled) onToast(connectErrorText(e, langRu))
                                     } finally {
                                         busy = false
                                     }

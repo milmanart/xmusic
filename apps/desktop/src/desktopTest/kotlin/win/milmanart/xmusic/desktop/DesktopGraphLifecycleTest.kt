@@ -525,4 +525,36 @@ class DesktopGraphLifecycleTest {
             deleteRecursively(dir)
         }
     }
+
+    @Test
+    fun createFailureClosesIntegrationShutsDownPlayerAndClosesEngineOnce() {
+        val dir = tempDir()
+        try {
+            val engine = FakeEngine()
+            val integration = DesktopIntegration()
+            val config = DesktopConnectConfig.Configured(
+                "ws://127.0.0.1:1/ws",
+                "0123456789abcdef0123456789abcdef",
+            )
+            val boom = assertFailsWith<IllegalStateException> {
+                DesktopGraph.create(
+                    profileDir = dir,
+                    audioEngineFactory = { engine },
+                    connectConfig = config,
+                    connectHttpFactory = { throw IllegalStateException("http-factory-boom") },
+                    integrationFactory = { integration },
+                )
+            }
+            assertEquals("http-factory-boom", boom.message)
+            assertTrue(integration.isClosed, "create failure must close the integration (native threads)")
+            assertEquals(1, engine.closeCalls.get(), "engine must be closed exactly once on create failure")
+            assertTrue(engine.closed)
+            // The player ticker must not keep polling a closed engine after the failed create.
+            val calls = engine.statusCalls.get()
+            Thread.sleep(300)
+            assertEquals(calls, engine.statusCalls.get(), "player ticker leaked after failed create")
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
 }
