@@ -107,9 +107,24 @@ class ConnectClient(
     val state: StateFlow<RemoteState> = _state.asStateFlow()
     private val _queue = MutableStateFlow(RemoteQueue())
     val queue: StateFlow<RemoteQueue> = _queue.asStateFlow()
+    private val _syncSession = MutableStateFlow<SyncSession?>(null)
+    /** Ticket of the live authenticated session, or null while offline, signed out, stopped or closed. */
+    val syncSession: StateFlow<SyncSession?> = _syncSession.asStateFlow()
 
     /** Optional envelope preserved by execCmd so the player can distinguish PC-originated commands from local choices. */
     data class CmdEnvelope(val id: String?, val from: String?, val action: String, val args: JsonObject)
+
+    /**
+     * Ticket for one authenticated, live broker session. Identity equality only and never rendered as data.
+     * A ticket is published after `welcome` carried credentials and both IDs, and invalidated on any socket,
+     * credential or lifecycle change.
+     */
+    class SyncSession internal constructor(
+        val accountId: String,
+        val deviceId: String,
+        internal val gen: Long,
+        internal val socket: DefaultClientWebSocketSession,
+    )
 
     /** Set by the player: we are the active device and got a remote control command. */
     var onCmd: (suspend (action: String, args: JsonObject) -> Boolean)? = null
@@ -138,8 +153,11 @@ class ConnectClient(
     var onYtSyncRequest: ((from: String, reqId: Int, sid: String, challenge: String) -> Unit)? = null
     /** Incoming `yt.sync.ack`: that device saved the session (or could not); ignored while null. */
     var onYtSyncAck: ((from: String, sid: String, ok: Boolean, error: String) -> Unit)? = null
-    /** Account CRDT mood preference state pushed by the broker (`prefs.state`). */
+    /** Account CRDT mood preference state pushed by the broker (`prefs.state`), legacy unscoped path. */
     var onPrefsState: ((JsonObject) -> Unit)? = null
+    /** Scoped uncorrelated `prefs.state` push, delivered only while the captured session ticket is current. */
+    @Volatile
+    var onSessionPrefsState: ((SyncSession, JsonObject) -> Unit)? = null
     /** Caps of this device, owned by the app; defaults to a plain client. */
     @Volatile
     var capsProvider: () -> JsonObject = { DEFAULT_DEVICE_CAPS }
@@ -174,6 +192,7 @@ class ConnectClient(
     private var closed = false
     private val closeLock = Any()
     private val lifecycleLock = Any()
+    private val syncSessionLock = Any()
 
     // guarded by [lock]
     private var accountId: String? = null
@@ -207,6 +226,7 @@ class ConnectClient(
         val expectedFrom: String?,
         val expectedSid: String?,
         val deferred: CompletableDeferred<JsonObject>,
+        val socket: DefaultClientWebSocketSession? = null,
     )
 
     private class WsClosed(val code: Int, val reason: String) : Exception("closed ($code)")
@@ -279,6 +299,7 @@ class ConnectClient(
     /** Closes the socket and stops reconnecting. The token stays, so a later [start] links again. */
     fun stop() {
         val snapshot: Triple<Job?, PendingAuth?, DefaultClientWebSocketSession?>? = platformLocked(lifecycleLock) {
+            platformLocked(syncSessionLock) { _syncSession.value = null }
             if (!started.value) {
                 null
             } else {
@@ -322,6 +343,8 @@ class ConnectClient(
                 true to p
             }
         }
+        // Non-suspend invalidation guard shared with ticket publication. Never resurrect after close.
+        platformLocked(syncSessionLock) { _syncSession.value = null }
         if (!first) return
         val job: Job? = platformLocked(lifecycleLock) {
             started.value = false
@@ -787,6 +810,88 @@ class ConnectClient(
     }.getOrNull()
 
     /**
+     * Session-scoped analytics upload. Fails with `stale_session` when [s] is no longer the live authenticated
+     * ticket; the request is only ever delivered on [s]'s own socket and generation.
+     */
+    suspend fun uploadAnalytics(s: SyncSession, events: List<JsonObject>): Int {
+        if (!isCurrent(s)) throw staleSession()
+        if (events.isEmpty()) return 0
+        val res = rpc(
+            buildJsonObject {
+                put("t", "analytics")
+                put("events", JsonArray(events))
+            },
+            timeoutMs = 15_000L,
+            expectedTypes = setOf("analytics.ack"),
+            expectedSession = s,
+        )
+        if (!isCurrent(s)) throw staleSession()
+        val prim = res["count"] as? JsonPrimitive
+        val count = if (prim != null && !prim.isString) prim.intOrNull else null
+        if (count == null || count !in 1..events.size) {
+            throw ConnectException("bad_response", "Invalid analytics count")
+        }
+        return count
+    }
+
+    /** Session-scoped owner erase of uploaded analytics; see [uploadAnalytics]. */
+    suspend fun clearAnalytics(s: SyncSession) {
+        if (!isCurrent(s)) throw staleSession()
+        rpc(
+            buildJsonObject { put("t", "analytics.clear") },
+            timeoutMs = 10_000L,
+            expectedTypes = setOf("analytics.cleared"),
+            expectedSession = s,
+        )
+        if (!isCurrent(s)) throw staleSession()
+    }
+
+    /** Session-scoped preference pull; see [uploadAnalytics]. Never swallows failures. */
+    suspend fun getPrefs(s: SyncSession): JsonObject {
+        if (!isCurrent(s)) throw staleSession()
+        val res = rpc(
+            buildJsonObject { put("t", "prefs.get") },
+            timeoutMs = 8_000L,
+            expectedTypes = setOf("prefs.state"),
+            expectedSession = s,
+        )
+        if (!isCurrent(s)) throw staleSession()
+        return res
+    }
+
+    /** Session-scoped preference push; see [uploadAnalytics]. */
+    suspend fun putPrefs(s: SyncSession, bucket: JsonObject): JsonObject {
+        if (!isCurrent(s)) throw staleSession()
+        val res = rpc(
+            buildJsonObject {
+                put("t", "prefs.put")
+                put("bucket", bucket)
+            },
+            timeoutMs = 8_000L,
+            expectedTypes = setOf("prefs.ack", "prefs.state"),
+            expectedSession = s,
+        )
+        if (!isCurrent(s)) throw staleSession()
+        return res
+    }
+
+    /** Session-scoped preference clear; see [uploadAnalytics]. */
+    suspend fun clearPrefs(s: SyncSession, eraseEpoch: Long): JsonObject {
+        if (!isCurrent(s)) throw staleSession()
+        val res = rpc(
+            buildJsonObject {
+                put("t", "prefs.clear")
+                put("erase_epoch", eraseEpoch)
+            },
+            timeoutMs = 8_000L,
+            expectedTypes = setOf("prefs.cleared"),
+            expectedSession = s,
+        )
+        if (!isCurrent(s)) throw staleSession()
+        return res
+    }
+
+    /**
      * Sends `device.update` with [capsProvider]'s caps (and `host_takeover` when asked). Offline it only remembers the
      * takeover so the next `hello` carries it. Rapid calls are coalesced: one message at most every 300 ms.
      */
@@ -876,6 +981,7 @@ class ConnectClient(
             return Result.failure(ConnectException("disconnected", "Connection closed"))
         }
         // An open session is closed so the loop reconnects with this auth message (as on the desktop).
+        invalidateSyncSession()
         runCatching { session.value?.close(CloseReason(CloseReason.Codes.NORMAL, "re-auth")) }
         wake.trySend(Unit)
         val res = try {
@@ -1033,7 +1139,7 @@ class ConnectClient(
                     ),
                     AUTH_TIMEOUT_MS,
                 )
-                applyWelcome(welcome)
+                applyWelcome(welcome, s, gen)
                 takeoverPending.welcomeApplied()
                 syncClock()
                 established.value = true
@@ -1052,6 +1158,8 @@ class ConnectClient(
             // The coroutine is often already cancelled here (stop/close); the whole teardown must still
             // run, including mutex-protected state/RPC cleanup and closing the socket.
             withContext(NonCancellable) {
+                // A dying session may only clear its own ticket.
+                clearSyncSessionFor(gen, s)
                 val owned = session.compareAndSet(s, null)
                 if (owned || closed || !started.value) {
                     mutate { connected = false; ready = false; devices = emptyList() }
@@ -1072,8 +1180,13 @@ class ConnectClient(
                 val msg = runCatching { json.parseToJsonElement(frame.readText()) as? JsonObject }.getOrNull()
                     ?: continue
                 val re = msg.int("re")
-                if (re != null && completeRpc(re, msg, gen)) continue
-                dispatch(msg)
+                if (re != null) {
+                    // Correlated replies are consumed first; an unmatched correlated prefs.state (e.g. a late
+                    // timeout) must never be mistaken for an uncorrelated peer push.
+                    if (completeRpc(re, msg, gen, s)) continue
+                    if (msg.str("t") == "prefs.state") continue
+                }
+                dispatch(msg, s, gen)
             }
         } catch (e: CancellationException) {
             throw e
@@ -1084,7 +1197,7 @@ class ConnectClient(
         throw WsClosed(reason?.code?.toInt() ?: 0, reason?.message.orEmpty())
     }
 
-    private suspend fun dispatch(msg: JsonObject) {
+    private suspend fun dispatch(msg: JsonObject, socket: DefaultClientWebSocketSession, gen: Long) {
         when (val t = msg.str("t")) {
             "devices" -> applyDevices(msg["devices"] as? JsonArray, msg["host"])
             "state" -> (msg["state"] as? JsonObject)?.let { applyStateObject(it) }
@@ -1124,8 +1237,26 @@ class ConnectClient(
                 val ok = (msg["ok"] as? JsonPrimitive)?.booleanOrNull == true
                 runCatching { onYtSyncAck?.invoke(from, sid, ok, msg.str("error").orEmpty()) }
             }
-            "prefs.state" -> handlers.launch {
-                runCatching { onPrefsState?.invoke(msg) }
+            "prefs.state" -> {
+                // Capture the reader's exact ticket (matching this socket/generation) and handler before
+                // launching; never infer the push's owner at callback execution.
+                val scopedHandler = onSessionPrefsState
+                val ticket = platformLocked(syncSessionLock) {
+                    val cur = _syncSession.value
+                    if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
+                }
+                if (scopedHandler != null && ticket != null) {
+                    handlers.launch {
+                        if (isCurrent(ticket)) runCatching { scopedHandler.invoke(ticket, msg) }
+                    }
+                }
+                // Original unscoped push path (Android host).
+                val legacyHandler = onPrefsState
+                if (legacyHandler != null) {
+                    handlers.launch {
+                        runCatching { legacyHandler.invoke(msg) }
+                    }
+                }
             }
             else -> if (t != null) {
                 val hasSid = (msg["sid"] as? JsonPrimitive)?.contentOrNull?.isNotEmpty() == true
@@ -1181,7 +1312,7 @@ class ConnectClient(
 
     // ---- pushes --------------------------------------------------------------------------------------------------
 
-    private suspend fun applyWelcome(msg: JsonObject) {
+    private suspend fun applyWelcome(msg: JsonObject, socket: DefaultClientWebSocketSession, gen: Long) {
         bufferingClock.value = (msg["buffering_clock"] as? JsonPrimitive)?.booleanOrNull == true
         playbackMetadata.value = (msg["playback_metadata"] as? JsonPrimitive)?.booleanOrNull == true
         val st = (msg["state"] as? JsonObject)?.let { parseState(it) }
@@ -1189,6 +1320,8 @@ class ConnectClient(
         val devs = (msg["devices"] as? JsonArray)?.let { parseDevices(it) }
         val hostInfo = json.decodeHostInfo(msg["host"])
         val prof = msg["profile"] as? JsonObject
+        var ticketAccount: String? = null
+        var ticketDevice: String? = null
         mutate {
             accountId = msg.str("account_id") ?: accountId
             deviceId = msg.str("device_id") ?: deviceId
@@ -1204,7 +1337,11 @@ class ConnectClient(
             }
             ready = true
             error = null
+            ticketAccount = accountId
+            ticketDevice = deviceId
         }
+        // UI was published by mutate above; notify ticket collectors only after that.
+        publishSyncSession(socket, gen, ticketAccount, ticketDevice)
         val remoteCfgVer = msg.int("config_ver") ?: 0
         if (remoteCfgVer > configVer && verifyConfigSignature != null) {
             scope.launch { refreshSignedConfig() }
@@ -1378,23 +1515,37 @@ class ConnectClient(
         expectedTypes: Set<String>? = null,
         expectedFrom: String? = null,
         expectedSid: String? = null,
+        expectedSession: SyncSession? = null,
     ): JsonObject {
-        val s = session.value ?: throw ConnectException("offline", "not connected")
-        val gen = withLock { sessionGen }
+        val s: DefaultClientWebSocketSession
+        val gen: Long
+        if (expectedSession != null) {
+            // Validate before registration and pin delivery to the ticket's own socket and generation.
+            if (!isCurrent(expectedSession)) throw staleSession()
+            s = expectedSession.socket
+            gen = expectedSession.gen
+        } else {
+            s = session.value ?: throw ConnectException("offline", "not connected")
+            gen = withLock { sessionGen }
+        }
         val id = rpcLock.withLock { nextId++ }
         val deferred = CompletableDeferred<JsonObject>()
         rpcLock.withLock {
-            pendingRpc[id] = PendingRpc(gen, expectedTypes, expectedFrom, expectedSid, deferred)
+            pendingRpc[id] = PendingRpc(gen, expectedTypes, expectedFrom, expectedSid, deferred, expectedSession?.socket)
         }
         try {
+            // Validate again immediately before send; never re-read a replacement socket.
+            if (expectedSession != null && !isCurrent(expectedSession)) throw staleSession()
             s.send(Frame.Text(JsonObject(obj + ("id" to JsonPrimitive(id))).toString()))
             val res = withTimeout(timeoutMs) { deferred.await() }
+            if (expectedSession != null && !isCurrent(expectedSession)) throw staleSession()
             if (res.str("t") == "error") {
                 val code = res.str("code") ?: "error"
                 throw ConnectException(code, res.str("message") ?: code, res)
             }
             return res
         } catch (e: TimeoutCancellationException) {
+            if (expectedSession != null && !isCurrent(expectedSession)) throw staleSession()
             throw ConnectException("timeout", "request timed out")
         } finally {
             withContext(NonCancellable) {
@@ -1403,9 +1554,10 @@ class ConnectClient(
         }
     }
 
-    private suspend fun completeRpc(id: Int, msg: JsonObject, gen: Long): Boolean {
+    private suspend fun completeRpc(id: Int, msg: JsonObject, gen: Long, socket: DefaultClientWebSocketSession): Boolean {
         val pending = rpcLock.withLock { pendingRpc[id] } ?: return false
         if (pending.sessionGen != gen) return false
+        if (pending.socket != null && pending.socket !== socket) return false
         val t = msg.str("t")
         if (t != "error") {
             if (pending.expectedTypes != null && t !in pending.expectedTypes) return false
@@ -1473,28 +1625,32 @@ class ConnectClient(
 
     // ---- credentials ---------------------------------------------------------------------------------------------
 
-    private suspend fun storeCreds(account: String?, device: String?, token: String) = mutate {
-        val newAccount = account ?: accountId
-        val newDevice = device ?: deviceId
-        val payload = buildJsonObject {
-            put("account_id", newAccount)
-            put("device_id", newDevice)
-            put("device_token", token)
-            googleSub?.let { put("google_sub", it) }
-        }.toString()
-        try {
-            secrets.put(payload)
-        } catch (t: Throwable) {
-            log("secret write failed (${t::class.simpleName ?: "error"})")
-            notifySecretStoreFailure("write", t)
-            throw t
+    private suspend fun storeCreds(account: String?, device: String?, token: String) {
+        // Clear any ticket before credentials are replaced.
+        invalidateSyncSession()
+        mutate {
+            val newAccount = account ?: accountId
+            val newDevice = device ?: deviceId
+            val payload = buildJsonObject {
+                put("account_id", newAccount)
+                put("device_id", newDevice)
+                put("device_token", token)
+                googleSub?.let { put("google_sub", it) }
+            }.toString()
+            try {
+                secrets.put(payload)
+            } catch (t: Throwable) {
+                log("secret write failed (${t::class.simpleName ?: "error"})")
+                notifySecretStoreFailure("write", t)
+                throw t
+            }
+            // New credentials were stored: any earlier failed sign-out no longer applies.
+            signOutPending = false
+            prefs.put(signOutPendingKey, null)
+            accountId = newAccount
+            deviceId = newDevice
+            deviceToken = token
         }
-        // New credentials were stored: any earlier failed sign-out no longer applies.
-        signOutPending = false
-        prefs.put(signOutPendingKey, null)
-        accountId = newAccount
-        deviceId = newDevice
-        deviceToken = token
     }
 
     private fun persistGoogleSub(sub: String) {
@@ -1512,6 +1668,8 @@ class ConnectClient(
     }
 
     private suspend fun clearCreds() {
+        // Clear any ticket before credentials are removed.
+        invalidateSyncSession()
         // Durable sign-out: if the store cannot delete the persisted token, remember a pending sign-out so a restart
         // never restores the old credential (init retries the deletion and suppresses auto-restore while pending).
         val cleared = try {
@@ -1548,6 +1706,55 @@ class ConnectClient(
     private suspend fun selfId(): String? = withLock { deviceId }
 
     // ---- helpers -------------------------------------------------------------------------------------------------
+
+    /**
+     * True only while [s] is the exact reference ticket of the live, authenticated, linked and ready session:
+     * reference equality, socket equality, generation, open socket, started, ready, linked and matching IDs.
+     */
+    fun isCurrent(s: SyncSession): Boolean {
+        if (platformLocked(syncSessionLock) { _syncSession.value !== s }) return false
+        if (closed) return false
+        if (session.value !== s.socket) return false
+        if (sessionGen != s.gen) return false
+        if (!socketOpen(s.socket)) return false
+        if (!started.value) return false
+        val ui = _ui.value
+        if (!ui.connected || !ui.ready || !ui.linked) return false
+        if (ui.accountId != s.accountId || ui.deviceId != s.deviceId) return false
+        return s.accountId.isNotBlank() && s.deviceId.isNotBlank()
+    }
+
+    private fun socketOpen(socket: DefaultClientWebSocketSession): Boolean =
+        runCatching { socket.isActive && !socket.closeReason.isCompleted }.getOrDefault(false)
+
+    /**
+     * Publishes a fresh ticket for the live socket only after a successful welcome with credentials and both IDs.
+     * Caller has already published [ConnectUi] before ticket collectors are notified by [MutableStateFlow.value].
+     */
+    private fun publishSyncSession(socket: DefaultClientWebSocketSession, gen: Long, account: String?, device: String?) {
+        if (account.isNullOrBlank() || device.isNullOrBlank()) return
+        platformLocked(syncSessionLock) {
+            val ui = _ui.value
+            val valid = !closed && started.value && sessionGen == gen && session.value === socket &&
+                socketOpen(socket) && ui.ready && ui.linked && ui.accountId == account && ui.deviceId == device
+            if (valid) _syncSession.value = SyncSession(account, device, gen, socket)
+        }
+    }
+
+    private fun invalidateSyncSession() {
+        platformLocked(syncSessionLock) {
+            if (_syncSession.value != null) _syncSession.value = null
+        }
+    }
+
+    private fun clearSyncSessionFor(gen: Long, socket: DefaultClientWebSocketSession) {
+        platformLocked(syncSessionLock) {
+            val cur = _syncSession.value
+            if (cur != null && cur.gen == gen && cur.socket === socket) _syncSession.value = null
+        }
+    }
+
+    private fun staleSession(): ConnectException = ConnectException("stale_session", "Session changed")
 
     private suspend fun <T> withLock(block: () -> T): T = lock.withLock { block() }
 

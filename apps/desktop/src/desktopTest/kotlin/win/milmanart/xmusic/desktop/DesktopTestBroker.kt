@@ -5,8 +5,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -22,13 +22,22 @@ import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
  * Minimal RFC6455 loopback broker for the desktop graph tests: pairing, auth.token, hello/time, pair.create,
- * state.put, prefs.get/put/clear and analytics/analytics.clear. Keeps in-memory prefs devices, erase epoch and
- * counters so personalization sync can be verified without any production endpoint.
+ * state.put, prefs.get/put/clear and analytics/analytics.clear. Keeps in-memory per-account prefs documents,
+ * erase epoch, state revision, audit IDs and counters so sync can be verified without any production endpoint.
+ *
+ * Reference semantics for `prefs.*` follow `old/xmusic-desktop/connect_server/server.py:1383-1463`:
+ * - `prefs.get` replies with correlated `prefs.state` (schema_version=1, erase_epoch, state_rev, devices).
+ * - `prefs.put` with a stale or future epoch replies with correlated `prefs.state` and does not mutate.
+ * - `prefs.put` with the same epoch and seq <= stored seq replies `prefs.ack` carrying the stored seq/epoch/rev.
+ * - A first or advancing seq replaces only the authenticated device, increments state_rev once, replies
+ *   `prefs.ack`, and pushes uncorrelated `prefs.state` to other ready devices of that account only.
+ * - `prefs.clear` sets `erase_epoch = max(current + 1, requested)`, increments state_rev, empties devices,
+ *   replies `prefs.cleared` and pushes uncorrelated `prefs.state` to other ready devices.
  */
 internal class DesktopTestBroker : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
@@ -36,10 +45,84 @@ internal class DesktopTestBroker : AutoCloseable {
     private val sockets = Collections.synchronizedList(ArrayList<Socket>())
     val connections = AtomicInteger()
 
-    // In-memory account preference state for prefs.* testing.
-    @Volatile var prefsDevices: JsonObject = JsonObject(emptyMap())
-    @Volatile var prefsEraseEpoch: Long = 0L
-    private val prefsRev = AtomicLong(0L)
+    private val stateLock = Any()
+
+    private class PrefsDoc {
+        var eraseEpoch: Long = 0L
+        var stateRev: Long = 0L
+        val devices = LinkedHashMap<String, JsonObject>()
+
+        fun devicesJson(): JsonObject = JsonObject(LinkedHashMap(devices))
+    }
+
+    private class SignedConfig(val ver: Int, val body: String, val sig: String)
+
+    private inner class Conn(
+        val socket: Socket,
+        val output: OutputStream,
+        val account: String,
+        val device: String,
+    ) {
+        @Volatile
+        var ready: Boolean = false
+        private val writeLock = Any()
+
+        fun send(msg: JsonObject): Boolean = runCatching {
+            synchronized(writeLock) { writeTextFrame(output, msg.toString()) }
+            true
+        }.getOrDefault(false)
+    }
+
+    private class Outgoing(
+        val reply: JsonObject? = null,
+        val peers: List<Conn> = emptyList(),
+        val push: JsonObject? = null,
+        val disconnectRequester: Boolean = false,
+    )
+
+    private class PutOutcome(
+        val reply: JsonObject,
+        val push: JsonObject?,
+        val peers: List<Conn>,
+    )
+
+    private class ClearOutcome(
+        val drop: Boolean,
+        val reply: JsonObject,
+        val state: JsonObject,
+        val peers: List<Conn>,
+    )
+
+    private var nextAccount = "a1"
+    private var nextDevice = "me"
+    private val docs = LinkedHashMap<String, PrefsDoc>()
+    private val conns = ArrayList<Conn>()
+    private val hooks = HashMap<String, ArrayDeque<() -> Unit>>()
+    private val traceList = ArrayList<String>()
+    private val messagesByType = HashMap<String, MutableList<JsonObject>>()
+    private val analyticsByDevice = HashMap<Pair<String, String>, MutableList<JsonObject>>()
+    private val auditIds = HashMap<Pair<String, String>, MutableList<String>>()
+    private var dropClearReplyNext = false
+    private var failAnalyticsClearNext = false
+    private var nextAnalyticsCount: Int? = null
+    @Volatile
+    private var signed: SignedConfig? = null
+
+    // In-memory account preference state for prefs.* testing (default account view kept for compatibility).
+    var prefsDevices: JsonObject
+        get() = synchronized(stateLock) { docLocked("a1").devicesJson() }
+        set(value) {
+            synchronized(stateLock) {
+                val doc = docLocked("a1")
+                doc.devices.clear()
+                for ((k, v) in value) (v as? JsonObject)?.let { doc.devices[k] = it }
+            }
+        }
+    var prefsEraseEpoch: Long
+        get() = synchronized(stateLock) { docLocked("a1").eraseEpoch }
+        set(value) {
+            synchronized(stateLock) { docLocked("a1").eraseEpoch = value }
+        }
     val prefsGetCount = AtomicInteger()
     val prefsPutCount = AtomicInteger()
     val prefsClearCount = AtomicInteger()
@@ -48,7 +131,7 @@ internal class DesktopTestBroker : AutoCloseable {
     val analyticsClears = AtomicInteger()
     val lastPutBucket: JsonObject?
         get() = putBucketRef.get()
-    private val putBucketRef = java.util.concurrent.atomic.AtomicReference<JsonObject?>(null)
+    private val putBucketRef = AtomicReference<JsonObject?>(null)
 
     val port: Int get() = server.localPort
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -56,9 +139,11 @@ internal class DesktopTestBroker : AutoCloseable {
         while (running.get()) {
             try {
                 val socket = server.accept()
+                // Capture the socket identity exactly once at accept time.
+                val (account, device) = synchronized(stateLock) { nextAccount to nextDevice }
                 sockets.add(socket)
                 connections.incrementAndGet()
-                thread(isDaemon = true, name = "desktop-test-broker-conn") { handle(socket) }
+                thread(isDaemon = true, name = "desktop-test-broker-conn") { handle(socket, account, device) }
             } catch (_: Throwable) {
                 if (!running.get()) break
             }
@@ -67,7 +152,72 @@ internal class DesktopTestBroker : AutoCloseable {
 
     fun url(): String = "ws://127.0.0.1:$port/v1/ws"
 
-    private fun handle(socket: Socket) {
+    // ---- test controls -------------------------------------------------------------------------------------------
+
+    /** Identity (account/device) assigned to sockets connected from now on; default `a1/me`, captured per socket. */
+    fun nextIdentity(account: String, device: String) {
+        synchronized(stateLock) {
+            nextAccount = account
+            nextDevice = device
+        }
+    }
+
+    /** Closes every live client socket; connected clients reconnect and re-authenticate. */
+    fun disconnectAll() {
+        val copy = synchronized(sockets) { sockets.toList() }
+        synchronized(stateLock) { for (c in conns) c.ready = false }
+        for (s in copy) runCatching { s.close() }
+    }
+
+    /** Applies a peer device's prefs.put transition to [account] and pushes to other ready devices. */
+    fun peerPut(account: String, device: String, bucket: JsonObject) {
+        val outcome = synchronized(stateLock) { applyPutLocked(account, device, bucket) }
+        val push = outcome.push ?: return
+        for (peer in outcome.peers) peer.send(push)
+    }
+
+    /** Commits the next prefs.clear transition, then disconnects the requester without sending the reply. */
+    fun dropNextPrefsClearReply() {
+        synchronized(stateLock) { dropClearReplyNext = true }
+    }
+
+    /** Answers the next analytics.clear with a correlated error instead of committing. */
+    fun failNextAnalyticsClear() {
+        synchronized(stateLock) { failAnalyticsClearNext = true }
+    }
+
+    /** Overrides the count in the next analytics.ack (one-shot); events are still received and audited. */
+    fun ackNextAnalytics(count: Int) {
+        synchronized(stateLock) { nextAnalyticsCount = count }
+    }
+
+    /** Runs [hook] once, outside the state lock, right before the next reply to a request of [type]. */
+    fun beforeReply(type: String, hook: () -> Unit) {
+        synchronized(stateLock) {
+            hooks.getOrPut(type) { ArrayDeque() }.addLast(hook)
+        }
+    }
+
+    /** Chronological audit IDs received in analytics batches for [account]/[device]; never erased by clear. */
+    fun receivedIds(account: String, device: String): List<String> =
+        synchronized(stateLock) { auditIds[account to device]?.toList() ?: emptyList() }
+
+    /** Ordered RPC types (messages carrying a non-null `id`) observed by the broker. */
+    fun trace(): List<String> = synchronized(stateLock) { traceList.toList() }
+
+    /** Signed config served in welcome (`config_ver`) and `config.get` (`ver`, `body`, `sig`). */
+    fun signedConfig(ver: Int, body: String, sig: String) {
+        signed = SignedConfig(ver, body, sig)
+    }
+
+    /** Captured request messages of [type] (newest last), for asserting hello/device.update contents. */
+    fun receivedMessages(type: String): List<JsonObject> =
+        synchronized(stateLock) { messagesByType[type]?.toList() ?: emptyList() }
+
+    // ---- connection handling -------------------------------------------------------------------------------------
+
+    private fun handle(socket: Socket, socketAccount: String, socketDevice: String) {
+        var conn: Conn? = null
         try {
             socket.tcpNoDelay = true
             val input = socket.getInputStream()
@@ -83,121 +233,297 @@ internal class DesktopTestBroker : AutoCloseable {
                     "Sec-WebSocket-Accept: $accept\r\n\r\n").toByteArray(Charsets.US_ASCII),
             )
             output.flush()
+            val c = Conn(socket, output, socketAccount, socketDevice)
+            conn = c
+            synchronized(stateLock) { conns.add(c) }
             while (running.get()) {
                 val text = readTextFrame(input) ?: break
                 val msg = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: continue
                 val id = msg["id"]?.jsonPrimitive?.intOrNull
                 val t = msg["t"]?.jsonPrimitive?.content.orEmpty()
-                val response = when (t) {
-                    "auth.token", "auth.pair" -> buildJsonObject {
-                        if (id != null) put("re", id)
-                        put("t", t)
-                        put("device_token", "tok-secret")
-                        put("account_id", "a1")
-                        put("device_id", "me")
+                if (t == "ping") continue
+                synchronized(stateLock) {
+                    if (id != null) traceList.add(t)
+                    messagesByType.getOrPut(t) { ArrayList() }.add(msg)
+                }
+                val hook = synchronized(stateLock) {
+                    val q = hooks[t]
+                    val h = if (q != null && q.isNotEmpty()) q.removeFirst() else null
+                    if (q != null && q.isEmpty()) hooks.remove(t)
+                    h
+                }
+                val out: Outgoing = when (t) {
+                    "auth.token", "auth.pair" -> Outgoing(
+                        reply = buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", t)
+                            put("device_token", "tok-secret")
+                            put("account_id", c.account)
+                            put("device_id", c.device)
+                        },
+                    )
+                    "hello" -> {
+                        val configVer = signed?.ver ?: 0
+                        Outgoing(
+                            reply = buildJsonObject {
+                                if (id != null) put("re", id)
+                                put("t", "welcome")
+                                put("account_id", c.account)
+                                put("device_id", c.device)
+                                put("devices", JsonArray(emptyList()))
+                                put("config_ver", configVer)
+                            },
+                        )
                     }
-                    "hello" -> buildJsonObject {
-                        if (id != null) put("re", id)
-                        put("t", "welcome")
-                        put("account_id", "a1")
-                        put("device_id", "me")
-                        put("devices", JsonArray(emptyList()))
+                    "time" -> Outgoing(
+                        reply = buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", "time")
+                            val c0 = msg["c0"]?.jsonPrimitive?.longOrNull ?: 0L
+                            val now = Platform.nowMs()
+                            put("c0", c0); put("s1", now); put("s2", now)
+                        },
+                    )
+                    "pair.create" -> Outgoing(
+                        reply = buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", "pair.create")
+                            put("code", "654321")
+                            put("expires_ts", Platform.nowMs() + 300_000L)
+                        },
+                    )
+                    "config.get" -> {
+                        val cfg = signed
+                        Outgoing(
+                            reply = buildJsonObject {
+                                if (id != null) put("re", id)
+                                put("t", "config")
+                                put("ver", cfg?.ver ?: 0)
+                                if (cfg != null) {
+                                    put("body", cfg.body)
+                                    put("sig", cfg.sig)
+                                }
+                            },
+                        )
                     }
-                    "time" -> buildJsonObject {
-                        if (id != null) put("re", id)
-                        put("t", "time")
-                        val c0 = msg["c0"]?.jsonPrimitive?.longOrNull ?: 0L
-                        val now = Platform.nowMs()
-                        put("c0", c0); put("s1", now); put("s2", now)
-                    }
-                    "pair.create" -> buildJsonObject {
-                        if (id != null) put("re", id)
-                        put("t", "pair.create")
-                        put("code", "654321")
-                        put("expires_ts", Platform.nowMs() + 300_000L)
-                    }
-                    "state.put" -> buildJsonObject {
-                        if (id != null) put("re", id)
-                        put("t", "state.put")
-                        put("rev", 1)
-                    }
+                    "state.put" -> Outgoing(
+                        reply = buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", "state.put")
+                            put("rev", 1)
+                        },
+                    )
                     "prefs.get" -> {
                         prefsGetCount.incrementAndGet()
-                        prefsStateResponse(id)
+                        val state = synchronized(stateLock) { stateJsonLocked(docLocked(c.account), id) }
+                        Outgoing(reply = state)
                     }
                     "prefs.put" -> {
                         prefsPutCount.incrementAndGet()
                         val bucket = msg["bucket"] as? JsonObject
-                        if (bucket != null) {
+                        if (bucket == null) {
+                            Outgoing(
+                                reply = withRe(
+                                    buildJsonObject {
+                                        put("t", "error")
+                                        put("code", "bad_message")
+                                    },
+                                    id,
+                                ),
+                            )
+                        } else {
                             putBucketRef.set(bucket)
-                            // A real broker keys the bucket by the authenticated connection's device id ("me" here).
-                            val merged = LinkedHashMap<String, JsonObject>()
-                            for ((k, v) in prefsDevices) (v as? JsonObject)?.let { merged[k] = it }
-                            merged["me"] = bucket
-                            prefsDevices = JsonObject(merged)
+                            val outcome = synchronized(stateLock) { applyPutLocked(c.account, c.device, bucket) }
+                            Outgoing(
+                                reply = withRe(outcome.reply, id),
+                                peers = outcome.peers,
+                                push = outcome.push,
+                            )
                         }
-                        prefsRev.incrementAndGet()
-                        prefsStateResponse(id)
                     }
                     "prefs.clear" -> {
                         prefsClearCount.incrementAndGet()
                         val requested = msg["erase_epoch"]?.jsonPrimitive?.longOrNull ?: 0L
-                        prefsEraseEpoch = maxOf(prefsEraseEpoch + 1L, requested)
-                        prefsDevices = JsonObject(emptyMap())
-                        prefsRev.incrementAndGet()
-                        buildJsonObject {
-                            if (id != null) put("re", id)
-                            put("t", "prefs.cleared")
-                            put("erase_epoch", prefsEraseEpoch)
-                            put("state_rev", prefsRev.get())
+                        val clear = synchronized(stateLock) {
+                            val drop = dropClearReplyNext
+                            dropClearReplyNext = false
+                            val doc = docLocked(c.account)
+                            val newEpoch = maxOf(doc.eraseEpoch + 1L, requested)
+                            doc.eraseEpoch = newEpoch
+                            doc.stateRev += 1
+                            doc.devices.clear()
+                            val reply = buildJsonObject {
+                                put("t", "prefs.cleared")
+                                put("erase_epoch", newEpoch)
+                                put("state_rev", doc.stateRev)
+                            }
+                            ClearOutcome(
+                                drop = drop,
+                                reply = withRe(reply, id),
+                                state = stateJsonLocked(doc),
+                                peers = readyPeersLocked(c.account, c.device),
+                            )
                         }
+                        Outgoing(
+                            reply = if (clear.drop) null else clear.reply,
+                            peers = clear.peers,
+                            push = clear.state,
+                            disconnectRequester = clear.drop,
+                        )
                     }
                     "analytics" -> {
                         analyticsBatches.incrementAndGet()
-                        val events = (msg["events"] as? JsonArray)?.size ?: 0
-                        analyticsEvents.addAndGet(events)
-                        buildJsonObject {
-                            if (id != null) put("re", id)
-                            put("t", "analytics.ack")
-                            put("count", events)
+                        val events = msg["events"] as? JsonArray
+                        val eventCount = events?.size ?: 0
+                        analyticsEvents.addAndGet(eventCount)
+                        val ackCount = synchronized(stateLock) {
+                            val key = c.account to c.device
+                            val store = analyticsByDevice.getOrPut(key) { ArrayList() }
+                            val audit = auditIds.getOrPut(key) { ArrayList() }
+                            if (events != null) {
+                                for (el in events) {
+                                    val obj = el as? JsonObject
+                                    if (obj != null) {
+                                        store.add(obj)
+                                        val eid = obj.stringField("eventId") ?: obj.stringField("event_id")
+                                        if (eid != null) audit.add(eid)
+                                    }
+                                }
+                            }
+                            val override = nextAnalyticsCount
+                            nextAnalyticsCount = null
+                            override ?: eventCount
                         }
+                        Outgoing(
+                            reply = buildJsonObject {
+                                if (id != null) put("re", id)
+                                put("t", "analytics.ack")
+                                put("count", ackCount)
+                            },
+                        )
                     }
                     "analytics.clear" -> {
                         analyticsClears.incrementAndGet()
-                        buildJsonObject {
-                            if (id != null) put("re", id)
-                            put("t", "analytics.cleared")
+                        val fail = synchronized(stateLock) {
+                            val f = failAnalyticsClearNext
+                            failAnalyticsClearNext = false
+                            f
+                        }
+                        if (fail) {
+                            Outgoing(
+                                reply = withRe(
+                                    buildJsonObject {
+                                        put("t", "error")
+                                        put("code", "analytics_io")
+                                    },
+                                    id,
+                                ),
+                            )
+                        } else {
+                            synchronized(stateLock) { analyticsByDevice.remove(c.account to c.device) }
+                            Outgoing(
+                                reply = buildJsonObject {
+                                    if (id != null) put("re", id)
+                                    put("t", "analytics.cleared")
+                                },
+                            )
                         }
                     }
-                    "pair.approve", "device.revoke", "device.update", "transfer" -> buildJsonObject {
-                        if (id != null) put("re", id)
-                        put("t", t)
-                        put("ok", true)
-                    }
-                    "ping" -> continue
-                    else -> buildJsonObject {
-                        if (id != null) put("re", id)
-                        put("t", t.ifEmpty { "ok" })
-                    }
+                    "pair.approve", "device.revoke", "device.update", "transfer" -> Outgoing(
+                        reply = buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", t)
+                            put("ok", true)
+                        },
+                    )
+                    else -> Outgoing(
+                        reply = buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", t.ifEmpty { "ok" })
+                        },
+                    )
                 }
-                writeTextFrame(output, response.toString())
+                // Hook and all output happen outside the state lock; Conn.send serializes frames per socket.
+                hook?.invoke()
+                if (out.reply != null) c.send(out.reply)
+                // A device becomes push-ready only after its welcome frame was written.
+                if (t == "hello") synchronized(stateLock) { c.ready = true }
+                if (out.push != null) {
+                    for (peer in out.peers) peer.send(out.push)
+                }
+                if (out.disconnectRequester) {
+                    runCatching { socket.close() }
+                    break
+                }
             }
         } catch (_: Throwable) {
         } finally {
+            val c = conn
+            if (c != null) {
+                synchronized(stateLock) {
+                    conns.remove(c)
+                    c.ready = false
+                }
+            }
             runCatching { socket.close() }
             sockets.remove(socket)
         }
     }
 
-    private fun prefsStateResponse(id: Int?): JsonObject = buildJsonObject {
-        if (id != null) put("re", id)
+    // ---- state helpers (call with stateLock held) ----------------------------------------------------------------
+
+    private fun docLocked(account: String): PrefsDoc = docs.getOrPut(account) { PrefsDoc() }
+
+    private fun stateJsonLocked(doc: PrefsDoc, re: Int? = null): JsonObject = buildJsonObject {
         put("t", "prefs.state")
-        put("account_id", "a1")
-        put("device_id", "me")
-        put("erase_epoch", prefsEraseEpoch)
-        put("state_rev", prefsRev.get())
-        put("devices", prefsDevices)
+        if (re != null) put("re", re)
+        put("schema_version", 1)
+        put("erase_epoch", doc.eraseEpoch)
+        put("state_rev", doc.stateRev)
+        put("devices", doc.devicesJson())
     }
+
+    private fun readyPeersLocked(account: String, device: String): List<Conn> =
+        conns.filter { it.ready && it.account == account && it.device != device }.toList()
+
+    private fun applyPutLocked(account: String, device: String, bucket: JsonObject): PutOutcome {
+        val doc = docLocked(account)
+        val bucketEpoch = bucket.longField("erase_epoch") ?: 0L
+        val bucketSeq = bucket.longField("seq") ?: 0L
+        val prev = doc.devices[device]
+        val prevEpoch = prev?.longField("erase_epoch") ?: 0L
+        val prevSeq = prev?.longField("seq") ?: 0L
+        if (bucketEpoch < doc.eraseEpoch || bucketEpoch > doc.eraseEpoch) {
+            return PutOutcome(stateJsonLocked(doc), null, emptyList())
+        }
+        if (prev != null && bucketEpoch == prevEpoch && bucketSeq <= prevSeq) {
+            val ack = buildJsonObject {
+                put("t", "prefs.ack")
+                put("erase_epoch", doc.eraseEpoch)
+                put("state_rev", doc.stateRev)
+                put("seq", prevSeq)
+            }
+            return PutOutcome(ack, null, emptyList())
+        }
+        doc.devices[device] = bucket
+        doc.stateRev += 1
+        val ack = buildJsonObject {
+            put("t", "prefs.ack")
+            put("erase_epoch", doc.eraseEpoch)
+            put("state_rev", doc.stateRev)
+            put("seq", bucketSeq)
+        }
+        return PutOutcome(ack, stateJsonLocked(doc), readyPeersLocked(account, device))
+    }
+
+    private fun withRe(reply: JsonObject, id: Int?): JsonObject =
+        if (id == null) reply else JsonObject(reply + ("re" to JsonPrimitive(id)))
+
+    private fun JsonObject.longField(key: String): Long? =
+        (this[key] as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.longOrNull
+
+    private fun JsonObject.stringField(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.contentOrNull
 
     private fun readHeaders(input: InputStream): String {
         val bytes = ByteArrayOutputStream()
@@ -249,23 +575,25 @@ internal class DesktopTestBroker : AutoCloseable {
 
     private fun writeTextFrame(output: OutputStream, text: String) {
         val payload = text.toByteArray(Charsets.UTF_8)
-        synchronized(output) {
-            output.write(0x81)
-            if (payload.size < 126) {
-                output.write(payload.size)
-            } else {
-                output.write(126)
-                output.write((payload.size shr 8) and 0xFF)
-                output.write(payload.size and 0xFF)
-            }
-            output.write(payload)
-            output.flush()
+        output.write(0x81)
+        if (payload.size < 126) {
+            output.write(payload.size)
+        } else {
+            output.write(126)
+            output.write((payload.size shr 8) and 0xFF)
+            output.write(payload.size and 0xFF)
         }
+        output.write(payload)
+        output.flush()
     }
 
     override fun close() {
         running.set(false)
         runCatching { server.close() }
+        synchronized(stateLock) {
+            for (c in conns) c.ready = false
+            conns.clear()
+        }
         synchronized(sockets) {
             for (s in sockets) runCatching { s.close() }
             sockets.clear()
