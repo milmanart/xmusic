@@ -276,11 +276,19 @@ class DesktopGraphLifecycleTest {
                 assertTrue(graph.xcoreVersion.isNotBlank())
 
                 // ---- honest capability table ----
+                // Downloads storage initializes asynchronously on IO; it becomes Ready once the scan finishes.
+                assertTrue(
+                    awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Ready },
+                    "OFFLINE_DOWNLOADS should become Ready: ${graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)}",
+                )
                 val snapshot = graph.capabilities.snapshot.value
                 assertEquals(FeatureKey.entries.toSet(), snapshot.knownKeys, "every FeatureKey must have an explicit state")
                 val engineState = snapshot[FeatureKey.AUDIO_ENGINE]
                 assertIs<FeatureState.Ready>(engineState)
                 assertEquals(firstEngine.version, engineState.detail)
+                val downloadsCap = snapshot[FeatureKey.OFFLINE_DOWNLOADS]
+                assertIs<FeatureState.Ready>(downloadsCap)
+                assertEquals("Local WebM/Opus", downloadsCap.detail)
 
                 val expectedReasons = mapOf(
                     FeatureKey.EQUALIZER to ReasonCode.NOT_IMPLEMENTED,
@@ -293,7 +301,6 @@ class DesktopGraphLifecycleTest {
                     FeatureKey.PERSONALIZATION_SYNC to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.CONNECT_SYNC to ReasonCode.DISABLED_BY_USER,
                     FeatureKey.YOUTUBE_SIGN_IN to ReasonCode.ADAPTER_NOT_WIRED,
-                    FeatureKey.OFFLINE_DOWNLOADS to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.TRACK_VIDEO to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.SUBTITLE_TRANSLATION to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.UPDATES to ReasonCode.NOT_IMPLEMENTED,
@@ -304,9 +311,9 @@ class DesktopGraphLifecycleTest {
                     FeatureKey.SLEEP_INHIBIT to ReasonCode.ADAPTER_NOT_WIRED,
                 )
                 assertEquals(
-                    FeatureKey.entries.toSet() - FeatureKey.AUDIO_ENGINE,
+                    FeatureKey.entries.toSet() - setOf(FeatureKey.AUDIO_ENGINE, FeatureKey.OFFLINE_DOWNLOADS),
                     expectedReasons.keys,
-                    "test table must cover every non-engine key",
+                    "test table must cover every dynamic key",
                 )
                 for ((key, reason) in expectedReasons) {
                     val state = snapshot[key]
@@ -317,8 +324,10 @@ class DesktopGraphLifecycleTest {
                     assertFalse(state.isReady, "$key must never be Ready")
                 }
 
-                // ---- player wiring: guest-only, no downloads/connect/offload, prefs restored ----
-                assertNull(graph.player.downloads)
+                // ---- player wiring: downloads attached, guest-only, no connect/offload, prefs restored ----
+                assertNotNull(graph.player.downloads, "desktop downloads store must be attached to the player")
+                assertTrue(graph.downloads === graph.player.downloads, "graph and player share one downloads store")
+                assertEquals(dir.resolve("downloads"), graph.downloads.directory)
                 assertNull(graph.connect, "a default profile must not create a Connect client")
                 assertFalse(graph.connectEnabled)
                 assertFalse(graph.connectPersistent)

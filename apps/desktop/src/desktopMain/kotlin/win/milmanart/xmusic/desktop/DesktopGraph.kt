@@ -85,6 +85,8 @@ class DesktopGraph private constructor(
     val player: Player,
     /** OS integration bridges; all no-ops in this slice. */
     val integration: DesktopIntegration,
+    /** Durable offline downloads store (also assigned to [player].downloads). */
+    val downloads: DesktopDownloads,
     /** Resolved Connect broker configuration (disabled by default). */
     val connectConfig: DesktopConnectConfig,
     /** Opt-in Connect client; null unless [connectConfig] is a validated [DesktopConnectConfig.Configured]. */
@@ -108,9 +110,16 @@ class DesktopGraph private constructor(
     @Volatile private var deviceErrorCode: Int? = null
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var connectObserver: Job? = null
+    private var downloadsObserver: Job? = null
 
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
+        // OFFLINE_DOWNLOADS follows storage initialization and real playback availability.
+        downloadsObserver = backgroundScope.launch {
+            downloads.initState.collect {
+                runCatching { capabilities.set(FeatureKey.OFFLINE_DOWNLOADS, currentDownloadsState()) }
+            }
+        }
         val c = connect
         if (c != null) {
             // Keep CONNECT_SYNC honest while the broker connects, drops, reconnects or the user signs out.
@@ -143,7 +152,16 @@ class DesktopGraph private constructor(
             FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, audioEngineDeviceErrorMessage(code))
         }
         runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, state) }
+        // Offline playback is only Ready while the audio engine/device can actually play.
+        runCatching { capabilities.set(FeatureKey.OFFLINE_DOWNLOADS, currentDownloadsState()) }
     }
+
+    /** Live OFFLINE_DOWNLOADS state: storage initialization + real playback availability. */
+    private fun currentDownloadsState(): FeatureState = downloadsCapabilityState(
+        init = downloads.initState.value,
+        engineUnavailableReason = (engine as? UnavailableAudioEngine)?.reason,
+        deviceErrorCode = deviceErrorCode,
+    )
 
     /** True while the graph is running with a real (non-fallback) xcore engine; false after shutdown. */
     val audioEngineAvailable: Boolean get() = !isShutdownComplete() && engine !is UnavailableAudioEngine
@@ -165,9 +183,9 @@ class DesktopGraph private constructor(
         } else {
             FeatureState.Ready(engine.version)
         }
-        // Recompute the dynamic Connect state from the live client so a language switch never resets it.
+        // Recompute the dynamic Connect/downloads states from the live objects so a language switch never resets them.
         val connectState = connectCapabilityState(connectConfig, connect?.ui?.value, connectPersistent)
-        capabilities.setAll(desktopCapabilities(engineState, integration, connectState))
+        capabilities.setAll(desktopCapabilities(engineState, integration, connectState, currentDownloadsState()))
     }
 
     /** Human-readable (technical) reason when the native engine is unavailable; null when it is real. */
@@ -231,6 +249,12 @@ class DesktopGraph private constructor(
         } else if (playerResult.isFailure) {
             xlog("desktop: player shutdown failed (${playerResult.exceptionOrNull()?.let { it::class.simpleName }})")
         }
+
+        // Player streams are closed; cancel queued downloads/transfers and wait (bounded) for their cleanup.
+        runCatching { withTimeoutOrNull(DOWNLOADS_SHUTDOWN_TIMEOUT_MS) { downloads.closeAndJoin(DOWNLOADS_SHUTDOWN_TIMEOUT_MS) } }
+            .onFailure { xlog("desktop: downloads shutdown failed (${it::class.simpleName})") }
+        downloadsObserver?.cancel()
+        downloadsObserver = null
 
         // Stop capability observation, then close the opt-in Connect session (bounded wait for its coroutines).
         connectObserver?.cancel()
@@ -296,6 +320,9 @@ class DesktopGraph private constructor(
         /** Upper bound for joining the Connect client's background coroutines during shutdown. */
         const val CONNECT_SHUTDOWN_TIMEOUT_MS = 2_500L
 
+        /** Upper bound for cancelling downloads worker operations during shutdown. */
+        const val DOWNLOADS_SHUTDOWN_TIMEOUT_MS = 2_500L
+
         /** Default bound for the whole blocking/suspending shutdown (player wait + engine + HTTP + prefs). */
         const val DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000L
 
@@ -344,6 +371,8 @@ class DesktopGraph private constructor(
             val http = acquireHttpClient()
             var createdEngine: AudioEngine? = null
             var createdSession: DesktopConnectSession? = null
+            var createdDownloads: DesktopDownloads? = null
+            var createdPlayer: Player? = null
             try {
                 // Guest-only: no JS challenge solver, no cookies, never signed in.
                 val yt = InnerTube(http, prefs, jsSolver = null)
@@ -373,9 +402,19 @@ class DesktopGraph private constructor(
                     nowUtcMs = { Platform.nowMs() },
                 )
 
+                // Durable offline downloads under <profile>/downloads; playback uses the same xcore engine path.
+                val downloads = DesktopDownloads.create(
+                    profileDir = dir,
+                    yt = yt,
+                    http = http,
+                    qualityProvider = { createdPlayer?.quality ?: Quality.AUTO },
+                    toast = { message -> createdPlayer?.showToast(message) },
+                )
+                createdDownloads = downloads
+
                 val player = Player(yt, http, engine).also { p ->
-                    // Downloads/offload deliberately stay unwired in this slice; Connect is attached below when opted in.
-                    p.downloads = null
+                    // Offload/RTC and sign-in callbacks stay unwired; Connect is attached below when explicitly opted in.
+                    p.downloads = downloads
                     p.quality = prefs.get(PREF_AUDIO_QUALITY)
                         ?.trim()
                         ?.let { runCatching { Quality.valueOf(it) }.getOrNull() }
@@ -391,6 +430,7 @@ class DesktopGraph private constructor(
                     p.onVolumeChanged = { v -> prefs.put(PREF_AUDIO_VOLUME, v.toString()) }
                     p.onQualityChanged = { q -> prefs.put(PREF_AUDIO_QUALITY, q.name) }
                     p.attachChoiceTracker(tracker)
+                    createdPlayer = p
                 }
 
                 val integration = DesktopIntegration.noop()
@@ -412,7 +452,12 @@ class DesktopGraph private constructor(
                 val session = createdSession
                 val secrets: DesktopSecretStore = session?.secrets ?: InMemorySecretStore()
                 val connectState = connectCapabilityState(resolvedConnect, session?.client?.ui?.value, session?.isPersistent == true)
-                capabilities.setAll(desktopCapabilities(engineState, integration, connectState))
+                val downloadsState = downloadsCapabilityState(
+                    init = downloads.initState.value,
+                    engineUnavailableReason = (engine as? UnavailableAudioEngine)?.reason,
+                    deviceErrorCode = null,
+                )
+                capabilities.setAll(desktopCapabilities(engineState, integration, connectState, downloadsState))
 
                 return DesktopGraph(
                     profileDir = dir,
@@ -427,6 +472,7 @@ class DesktopGraph private constructor(
                     choiceTracker = tracker,
                     player = player,
                     integration = integration,
+                    downloads = downloads,
                     connectConfig = resolvedConnect,
                     connect = session?.client,
                     connectSession = session,
@@ -434,6 +480,7 @@ class DesktopGraph private constructor(
                 )
             } catch (t: Throwable) {
                 runCatching { createdSession?.close() }
+                runCatching { createdDownloads?.close() }
                 runCatching { createdEngine?.close() }
                 runCatching { releaseHttpClient() }
                 throw t
@@ -445,6 +492,10 @@ class DesktopGraph private constructor(
             engineState: FeatureState,
             integration: DesktopIntegration = DesktopIntegration.noop(),
             connectState: FeatureState = connectCapabilityState(DesktopConnectConfig.Disabled, null, false),
+            downloadsState: FeatureState = FeatureState.Unavailable(
+                ReasonCode.NOT_IMPLEMENTED,
+                if (Lang.isRu) "Загрузки недоступны в этом режиме" else "Downloads are not available in this mode",
+            ),
         ): Map<FeatureKey, FeatureState> {
             val ru = Lang.isRu
             fun msg(ruText: String, enText: String) = if (ru) ruText else enText
@@ -499,11 +550,7 @@ class DesktopGraph private constructor(
                 "Вход в YouTube Music пока недоступен — каталог и поиск работают без аккаунта",
                 "YouTube Music sign-in is not available yet — catalog and search work without an account",
             )
-            states[FeatureKey.OFFLINE_DOWNLOADS] = unavailable(
-                ReasonCode.ADAPTER_NOT_WIRED,
-                "Сохранение треков для прослушивания офлайн пока недоступно",
-                "Offline track downloads are not available yet",
-            )
+            states[FeatureKey.OFFLINE_DOWNLOADS] = downloadsState
             states[FeatureKey.TRACK_VIDEO] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
                 "Видеоклипы треков пока недоступны на компьютере",
@@ -537,6 +584,36 @@ class DesktopGraph private constructor(
                 }
             }
             return states
+        }
+
+        /**
+         * Honest OFFLINE_DOWNLOADS state: Probing during storage initialization, Unavailable(IO_ERROR) if the
+         * storage cannot be prepared, Unavailable(RUNTIME_MISSING/HARDWARE_MISSING) when the xcore engine or output
+         * device cannot play, and Ready("Local WebM/Opus") only when both storage and playback are real.
+         */
+        fun downloadsCapabilityState(
+            init: DownloadsInitState,
+            engineUnavailableReason: String?,
+            deviceErrorCode: Int?,
+        ): FeatureState {
+            val ru = Lang.isRu
+            return when {
+                init == DownloadsInitState.LOADING -> FeatureState.Probing
+                init == DownloadsInitState.FAILED -> FeatureState.Unavailable(
+                    ReasonCode.IO_ERROR,
+                    if (ru) "Не удалось подготовить хранилище загрузок"
+                    else "Download storage could not be initialized",
+                )
+                engineUnavailableReason != null -> FeatureState.Unavailable(
+                    ReasonCode.RUNTIME_MISSING,
+                    audioEngineUnavailableMessage(engineUnavailableReason),
+                )
+                deviceErrorCode != null -> FeatureState.Unavailable(
+                    ReasonCode.HARDWARE_MISSING,
+                    audioEngineDeviceErrorMessage(deviceErrorCode),
+                )
+                else -> FeatureState.Ready("Local WebM/Opus")
+            }
         }
 
         /** Localized "audio engine unavailable" text used both for the capability message and the UI banner. */
