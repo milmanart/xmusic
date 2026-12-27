@@ -291,7 +291,7 @@ class DesktopGraphLifecycleTest {
                     FeatureKey.AUDIO_MOOD to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.AUDIO_FEATURES to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.PERSONALIZATION_SYNC to ReasonCode.NOT_IMPLEMENTED,
-                    FeatureKey.CONNECT_SYNC to ReasonCode.ADAPTER_NOT_WIRED,
+                    FeatureKey.CONNECT_SYNC to ReasonCode.DISABLED_BY_USER,
                     FeatureKey.YOUTUBE_SIGN_IN to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.OFFLINE_DOWNLOADS to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.TRACK_VIDEO to ReasonCode.NOT_IMPLEMENTED,
@@ -319,6 +319,11 @@ class DesktopGraphLifecycleTest {
 
                 // ---- player wiring: guest-only, no downloads/connect/offload, prefs restored ----
                 assertNull(graph.player.downloads)
+                assertNull(graph.connect, "a default profile must not create a Connect client")
+                assertFalse(graph.connectEnabled)
+                assertFalse(graph.connectPersistent)
+                assertIs<DesktopConnectConfig.Disabled>(graph.connectConfig)
+                assertNull(graph.connectEndpointId)
                 assertEquals(Quality.HIGH, graph.player.quality)
                 assertEquals(0.35f, graph.player.ui.value.volume)
                 assertFalse(graph.yt.signedIn.value, "guest InnerTube must not be signed in")

@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -87,9 +88,11 @@ class ConnectClient(
         encodeDefaults = false
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("connect"))
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(scopeJob + Dispatchers.Default + crashLogger("connect"))
     /** Command/yield/take handlers must not stall the reader. */
-    private val handlers = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("connect"))
+    private val handlersJob = SupervisorJob()
+    private val handlers = CoroutineScope(handlersJob + Dispatchers.Default + crashLogger("connect"))
 
     private val _ui = MutableStateFlow(ConnectUi())
     val ui: StateFlow<ConnectUi> = _ui.asStateFlow()
@@ -111,6 +114,11 @@ class ConnectClient(
     var onTake: (suspend (RemoteState, RemoteQueue, play: Boolean) -> Boolean)? = null
     /** Platform signature verifier for signed broker config (`"xmusic-config-v1\n" + body`). */
     var verifyConfigSignature: ((body: ByteArray, sigHex: String) -> Boolean)? = null
+    /**
+     * Optional secret-store health hook (`op` is `read`, `write` or `clear`). The desktop graph uses it to surface a
+     * failed durable sign-out; the error is always logged as its class name only, never with the stored value.
+     */
+    var onSecretStoreFailure: ((op: String, error: Throwable) -> Unit)? = null
     /** Called when verified signed config parameters arrive from the broker. */
     var onConfigApplied: ((Map<String, String>) -> Unit)? = null
     /** WebRTC signalling (phase M4); ignored while null. */
@@ -175,6 +183,7 @@ class ConnectClient(
     private var pairCode: String? = null
     private var pairExpiresTs: Long? = null
     private var pendingPairConfirm: PairConfirmRequest? = null
+    private var signOutPending = false
     private var configVer: Int = prefs.get(KEY_CONFIG_VER)?.toIntOrNull() ?: 0
 
     /** A `host_takeover` asked for while offline rides on the next `hello` (spec B3). */
@@ -196,15 +205,37 @@ class ConnectClient(
     private class WsClosed(val code: Int, val reason: String) : Exception("closed ($code)")
 
     init {
-        val saved = runCatching { secrets.get() }.getOrNull()
-        val obj = saved?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
-        if (obj != null) {
-            val token = obj.str("device_token")
-            if (token != null) {
-                deviceToken = token
-                accountId = obj.str("account_id")
-                deviceId = obj.str("device_id")
-                googleSub = obj.str("google_sub")
+        // A previous sign-out could not delete the persisted credential (I/O/OS error): never restore that token.
+        // Retry the deletion now; while it keeps failing the pending flag stays and auto-restore stays suppressed.
+        if (prefs.get(KEY_SIGNOUT_PENDING) == "1") {
+            signOutPending = true
+            val cleared = runCatching { secrets.clear() }
+                .onFailure {
+                    log("secret clear failed (${it::class.simpleName ?: "error"})")
+                    onSecretStoreFailure?.invoke("clear", it)
+                }
+                .isSuccess
+            if (cleared) {
+                signOutPending = false
+                prefs.put(KEY_SIGNOUT_PENDING, null)
+            }
+        } else {
+            val saved = try {
+                secrets.get()
+            } catch (t: Throwable) {
+                log("secret read failed (${t::class.simpleName ?: "error"})")
+                onSecretStoreFailure?.invoke("read", t)
+                null
+            }
+            val obj = saved?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+            if (obj != null) {
+                val token = obj.str("device_token")
+                if (token != null) {
+                    deviceToken = token
+                    accountId = obj.str("account_id")
+                    deviceId = obj.str("device_id")
+                    googleSub = obj.str("google_sub")
+                }
             }
         }
         profileName = prefs.get(KEY_PROFILE_NAME)
@@ -307,6 +338,18 @@ class ConnectClient(
         }
         scope.cancel()
         handlers.cancel()
+    }
+
+    /**
+     * Final shutdown with a bounded wait for every background coroutine (including the non-cancellable socket
+     * teardown). Calls [close] first, so it is idempotent and safe to call on a client that was never started.
+     */
+    suspend fun closeAndJoin(timeoutMs: Long = 2_500L) {
+        close()
+        withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
+            scopeJob.children.toList().joinAll()
+            handlersJob.children.toList().joinAll()
+        }
     }
 
     /** Probes an open socket and wakes any reconnect backoff when returning to foreground. */
@@ -647,9 +690,8 @@ class ConnectClient(
             try {
                 val res = rpc(buildJsonObject { put("t", "cmd"); put("action", action); put("args", args) })
                 if (res.str("t") == "cmd.result" && (res["ok"] as? JsonPrimitive)?.booleanOrNull == false) {
-                    val msg = res.str("error") ?: "command refused"
-                    log("cmd $action refused: $msg")
-                    setError(msg)
+                    log("cmd $action refused")
+                    setError("command_refused")
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -663,7 +705,7 @@ class ConnectClient(
                     if (!_ui.value.remoteActive) onUnavailable?.invoke()
                     return@launch
                 }
-                log("cmd $action failed: ${e.message ?: e::class.simpleName}")
+                log("cmd $action failed: ${e::class.simpleName ?: "error"}")
                 setError(e)
             }
         }
@@ -901,12 +943,12 @@ class ConnectClient(
                     runCatching { clearCreds() }
                     fatal = true
                 } else if (started.value && e.code != 1000 && e.code != 0) {
-                    setError(e.message ?: "closed")
+                    setError("ws_closed_${e.code}")
                 }
                 failAuth(auth, e)
             } catch (e: ConnectException) {
                 log("auth failed (${e.code})")
-                setError(e.message ?: e.code)
+                setError(e)
                 failAuth(auth, e)
                 if (e.code == "bad_token") {
                     runCatching { clearCreds() }
@@ -914,7 +956,8 @@ class ConnectClient(
                 }
             } catch (e: Throwable) {
                 if (started.value) {
-                    log("${e::class.simpleName}: ${e.message ?: ""}")
+                    // Class name only: transport exception messages can embed addresses or handshake details.
+                    log(e::class.simpleName ?: "error")
                 }
                 setError(e)
                 failAuth(auth, e)
@@ -1248,12 +1291,12 @@ class ConnectClient(
         if (envHandler != null) {
             val env = CmdEnvelope(msg.str("id"), msg.str("from"), action, args)
             ok = runCatching { envHandler(env) }.getOrElse {
-                log("cmd $action failed: ${it.message ?: it::class.simpleName}")
+                log("cmd $action failed: ${it::class.simpleName ?: "error"}")
                 false
             }
         } else if (handler != null) {
             ok = runCatching { handler(action, args) }.getOrElse {
-                log("cmd $action failed: ${it.message ?: it::class.simpleName}")
+                log("cmd $action failed: ${it::class.simpleName ?: "error"}")
                 false
             }
         }
@@ -1303,8 +1346,8 @@ class ConnectClient(
             runCatching { handler(st, q, play) }
                 .onSuccess { ok = it; if (!ok) errMsg = "take refused" }
                 .onFailure {
-                    log("take failed: ${it.message}")
-                    errMsg = it.message ?: it::class.simpleName
+                    log("take failed: ${it::class.simpleName ?: "error"}")
+                    errMsg = it::class.simpleName ?: "error"
                 }
         }
         if (xfer != null) {
@@ -1431,7 +1474,16 @@ class ConnectClient(
             put("device_token", token)
             googleSub?.let { put("google_sub", it) }
         }.toString()
-        secrets.put(payload)
+        try {
+            secrets.put(payload)
+        } catch (t: Throwable) {
+            log("secret write failed (${t::class.simpleName ?: "error"})")
+            onSecretStoreFailure?.invoke("write", t)
+            throw t
+        }
+        // New credentials were stored: any earlier failed sign-out no longer applies.
+        signOutPending = false
+        prefs.put(KEY_SIGNOUT_PENDING, null)
         accountId = newAccount
         deviceId = newDevice
         deviceToken = token
@@ -1445,14 +1497,29 @@ class ConnectClient(
             put("google_sub", sub)
         }
         runCatching { secrets.put(merged.toString()) }
+            .onFailure {
+                log("secret write failed (${it::class.simpleName ?: "error"})")
+                onSecretStoreFailure?.invoke("write", it)
+            }
     }
 
     private suspend fun clearCreds() {
-        runCatching { secrets.clear() }
+        // Durable sign-out: if the store cannot delete the persisted token, remember a pending sign-out so a restart
+        // never restores the old credential (init retries the deletion and suppresses auto-restore while pending).
+        val cleared = try {
+            secrets.clear()
+            true
+        } catch (t: Throwable) {
+            log("secret clear failed (${t::class.simpleName ?: "error"})")
+            onSecretStoreFailure?.invoke("clear", t)
+            false
+        }
+        if (cleared) prefs.put(KEY_SIGNOUT_PENDING, null) else prefs.put(KEY_SIGNOUT_PENDING, "1")
         prefs.put(KEY_PROFILE_NAME, null)
         prefs.put(KEY_PROFILE_EMAIL, null)
         mutate {
             // Do not bump sessionGen mid-session: runSession/teardown own that generation for pending RPC cleanup.
+            signOutPending = !cleared
             accountId = null
             deviceId = null
             deviceToken = null
@@ -1503,12 +1570,23 @@ class ConnectClient(
             pairCode = pairCode,
             pairExpiresTs = pairExpiresTs,
             pendingPairConfirm = pendingPairConfirm,
+            signOutPending = signOutPending,
         )
     }
 
-    private suspend fun setError(t: Throwable) = setError(t.message ?: t::class.simpleName ?: "error")
+    /** Only a sanitized protocol code or exception class reaches [ConnectUi.error]; broker text is never echoed. */
+    private suspend fun setError(t: Throwable) {
+        val safe = when (t) {
+            is ConnectException -> t.code.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(64).ifBlank { "error" }
+            else -> t::class.simpleName?.take(64) ?: "error"
+        }
+        setError(safe)
+    }
 
-    private suspend fun setError(message: String) = mutate { error = message.take(200) }
+    private suspend fun setError(message: String) {
+        val safe = message.filter { it.isLetterOrDigit() || it == '_' || it == '-' || it == ' ' }.trim().take(120).ifBlank { "error" }
+        mutate { error = safe }
+    }
 
     private fun parseDevices(arr: JsonArray): List<Device> = arr.mapNotNull { el ->
         (el as? JsonObject)?.let { runCatching { json.decodeFromJsonElement(Device.serializer(), it) }.getOrNull() }
@@ -1564,6 +1642,7 @@ class ConnectClient(
         const val KEY_PROFILE_NAME = "connect.profile.name"
         const val KEY_PROFILE_EMAIL = "connect.profile.email"
         const val KEY_MANUAL_UNLINK = "connect.manual.unlink"
+        const val KEY_SIGNOUT_PENDING = "connect.signout.pending"
         const val KEY_CONFIG_VER = "connect.config.ver"
         const val CAPS_MIN_INTERVAL_MS = 300L
         val ALLOWED_CONFIG_KEYS = listOf("innertube_web_version", "innertube_android_version", "innertube_ios_version")

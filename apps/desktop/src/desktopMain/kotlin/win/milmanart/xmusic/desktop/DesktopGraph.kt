@@ -4,9 +4,12 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -21,6 +24,8 @@ import win.milmanart.xmusic.capability.CapabilityRegistry
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.connectHttpClient
 import win.milmanart.xmusic.releaseHttpClient
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Quality
@@ -45,9 +50,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 4. `createAudioEngine()` in a guarded attempt; on failure an [UnavailableAudioEngine] is used and
  *    `AUDIO_ENGINE` is registered as `Unavailable(RUNTIME_MISSING, ...)` — the app still browses the catalog.
  * 5. `Player(yt, http, engine)` with persisted quality/volume, local-only `InMemoryPersonalizationStore` +
- *    `ChoiceTracker` attached. No Connect broker (`connect = null`), no downloads (`downloads = null`), no
- *    offload/RTC (`attachOffload` is not called), no sign-in or update callbacks, no telemetry upload.
- * 6. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice.
+ *    `ChoiceTracker` attached. Offload/RTC, downloads, sign-in and update callbacks stay unwired; no telemetry upload.
+ * 6. Opt-in Connect (`DesktopConnectConfig`): only when the profile explicitly configures a validated broker URL is
+ *    a Connect session (separate WebSocket client + endpoint-scoped DPAPI secret store) created, attached to the
+ *    player and started. A fresh profile keeps `connect = null` and opens no broker connection.
+ * 7. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice, with `CONNECT_SYNC` following
+ *    the live Connect state (disabled / invalid / sign-in required / service unavailable / ready).
  *
  * [shutdown] is deterministic, bounded, idempotent and thread-safe; [shutdownBlocking] is the wrapper for
  * non-suspending callers (window close, JVM shutdown hook).
@@ -57,7 +65,7 @@ class DesktopGraph private constructor(
     val profileDir: Path,
     /** Thread-safe, atomically written `prefs.json` (service data only, never secrets). */
     val prefs: FilePrefs,
-    /** Secret store of the graph; RAM-only until an endpoint-scoped DPAPI store is wired. */
+    /** Secret store of the graph: the Connect endpoint store when configured, otherwise a RAM-only store. */
     val secrets: DesktopSecretStore,
     /** Honest capability snapshot for the whole UI. */
     val capabilities: CapabilityRegistry,
@@ -73,24 +81,58 @@ class DesktopGraph private constructor(
     val personalization: InMemoryPersonalizationStore,
     /** Choice tracker writing into [personalization]; attached to [player]. */
     val choiceTracker: ChoiceTracker,
-    /** The one player of the process (guest-only: no Connect, no offload, no downloads). */
+    /** The one player of the process (guest-only: no offload, no downloads). */
     val player: Player,
     /** OS integration bridges; all no-ops in this slice. */
     val integration: DesktopIntegration,
+    /** Resolved Connect broker configuration (disabled by default). */
+    val connectConfig: DesktopConnectConfig,
+    /** Opt-in Connect client; null unless [connectConfig] is a validated [DesktopConnectConfig.Configured]. */
+    val connect: ConnectClient?,
+    private val connectSession: DesktopConnectSession?,
+    private val capsPlayback: AtomicBoolean,
 ) : AutoCloseable {
+    /** True while Connect is explicitly configured (not disabled/invalid). */
+    val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
+
+    /** True when the Connect credential is persisted with OS encryption (Windows DPAPI); false for session-only. */
+    val connectPersistent: Boolean get() = connectSession?.isPersistent == true
+
+    /** Broker endpoint fingerprint of the configured Connect URL, or null when Connect is not configured. */
+    val connectEndpointId: String? get() = (connectConfig as? DesktopConnectConfig.Configured)?.endpointId
+
     private val shutdownLock = Any()
     private var shutdownStarted = false
     private var shutdownComplete = false
     private val engineCloseOnce = AtomicBoolean(false)
     @Volatile private var deviceErrorCode: Int? = null
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var connectObserver: Job? = null
 
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
+        val c = connect
+        if (c != null) {
+            // Keep CONNECT_SYNC honest while the broker connects, drops, reconnects or the user signs out.
+            connectObserver = backgroundScope.launch {
+                c.ui.collect { ui ->
+                    runCatching {
+                        capabilities.set(
+                            FeatureKey.CONNECT_SYNC,
+                            connectCapabilityState(connectConfig, ui, connectPersistent),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun onAudioDeviceError(code: Int?) {
         if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return
         deviceErrorCode = code
+        capsPlayback.set(code == null && engine !is UnavailableAudioEngine)
+        // Advertised broker capabilities must follow real playback availability.
+        runCatching { connect?.updateCaps() }
         val state = if (code == null) {
             if (engine is UnavailableAudioEngine) {
                 FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING, audioEngineUnavailableMessage(engine.reason))
@@ -123,7 +165,9 @@ class DesktopGraph private constructor(
         } else {
             FeatureState.Ready(engine.version)
         }
-        capabilities.setAll(desktopCapabilities(engineState, integration))
+        // Recompute the dynamic Connect state from the live client so a language switch never resets it.
+        val connectState = connectCapabilityState(connectConfig, connect?.ui?.value, connectPersistent)
+        capabilities.setAll(desktopCapabilities(engineState, integration, connectState))
     }
 
     /** Human-readable (technical) reason when the native engine is unavailable; null when it is real. */
@@ -188,6 +232,17 @@ class DesktopGraph private constructor(
             xlog("desktop: player shutdown failed (${playerResult.exceptionOrNull()?.let { it::class.simpleName }})")
         }
 
+        // Stop capability observation, then close the opt-in Connect session (bounded wait for its coroutines).
+        connectObserver?.cancel()
+        connectObserver = null
+        val session = connectSession
+        if (session != null) {
+            runCatching { withTimeoutOrNull(CONNECT_SHUTDOWN_TIMEOUT_MS) { session.client.closeAndJoin(CONNECT_SHUTDOWN_TIMEOUT_MS) } }
+            runCatching { session.close() }
+                .onFailure { xlog("desktop: Connect session close failed (${it::class.simpleName})") }
+        }
+        backgroundScope.cancel()
+
         runCatching { integration.close() }
             .onFailure { xlog("desktop: integration close failed (${it::class.simpleName})") }
 
@@ -233,10 +288,13 @@ class DesktopGraph private constructor(
 
     companion object {
         /** Display/version string of the unified desktop slice. */
-        const val APP_VERSION = "0.4.0-unified"
+        const val APP_VERSION = "0.5.0-unified"
 
         /** Upper bound for waiting on `player.shutdown()` before continuing with the rest of cleanup. */
         const val PLAYER_SHUTDOWN_TIMEOUT_MS = 3_000L
+
+        /** Upper bound for joining the Connect client's background coroutines during shutdown. */
+        const val CONNECT_SHUTDOWN_TIMEOUT_MS = 2_500L
 
         /** Default bound for the whole blocking/suspending shutdown (player wait + engine + HTTP + prefs). */
         const val DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000L
@@ -248,15 +306,24 @@ class DesktopGraph private constructor(
         const val DEFAULT_VOLUME = 0.8f
 
         /**
-         * Builds the graph. Performs no network requests and never touches the Python profile or production
-         * broker/update endpoints.
+         * Builds the graph. Performs no network requests by itself; a fresh profile never touches the Python
+         * profile or any production broker/update endpoint. Connect opens a socket only when [connectConfig] (or the
+         * profile's explicit opt-in) resolves to a validated broker URL.
          *
          * @param profileDir isolated profile directory; defaults to [DesktopProfile.resolveProfileDir].
          * @param audioEngineFactory engine factory, injectable for tests; defaults to the native xcore factory.
+         * @param connectConfig explicit Connect configuration override (tests, smoke mode); null resolves prefs/env.
+         * @param connectHttpFactory WebSocket HTTP client factory for Connect; injectable for tests.
+         * @param connectSecretsFactory endpoint-scoped secret store factory for Connect; injectable for tests.
          */
         fun create(
             profileDir: Path = DesktopProfile.resolveProfileDir(),
             audioEngineFactory: () -> AudioEngine = { createAudioEngine() },
+            connectConfig: DesktopConnectConfig? = null,
+            connectHttpFactory: () -> HttpClient = { connectHttpClient() },
+            connectSecretsFactory: (Path, String) -> DesktopSecretStore = { dir, endpointId ->
+                DesktopSecretStores.connectToken(dir, endpointId)
+            },
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -270,12 +337,13 @@ class DesktopGraph private constructor(
                 .onFailure { xlog("desktop: cannot create profile directory (${it::class.simpleName})") }
 
             val prefs = FilePrefs(DesktopProfile.prefsFile(dir))
-            val secrets: DesktopSecretStore = InMemorySecretStore()
+            val resolvedConnect = connectConfig ?: DesktopConnectConfig.resolve(prefs)
             val capabilities = CapabilityRegistry()
 
             // Shared OkHttp client (no disk cache) with owner reference counting; released on shutdown.
             val http = acquireHttpClient()
             var createdEngine: AudioEngine? = null
+            var createdSession: DesktopConnectSession? = null
             try {
                 // Guest-only: no JS challenge solver, no cookies, never signed in.
                 val yt = InnerTube(http, prefs, jsSolver = null)
@@ -306,7 +374,7 @@ class DesktopGraph private constructor(
                 )
 
                 val player = Player(yt, http, engine).also { p ->
-                    // Guest-only desktop slice: downloads/offload/Connect deliberately stay unwired.
+                    // Downloads/offload deliberately stay unwired in this slice; Connect is attached below when opted in.
                     p.downloads = null
                     p.quality = prefs.get(PREF_AUDIO_QUALITY)
                         ?.trim()
@@ -326,7 +394,25 @@ class DesktopGraph private constructor(
                 }
 
                 val integration = DesktopIntegration.noop()
-                capabilities.setAll(desktopCapabilities(engineState, integration))
+
+                // Advertised playback capability follows the real engine (updated on device errors/recovery).
+                val capsPlayback = AtomicBoolean(engine !is UnavailableAudioEngine)
+                if (resolvedConnect is DesktopConnectConfig.Configured) {
+                    createdSession = createDesktopConnectSession(
+                        config = resolvedConnect,
+                        profileDir = dir,
+                        prefs = prefs,
+                        version = APP_VERSION,
+                        capsProvider = { desktopDeviceCaps(capsPlayback.get()) },
+                        attach = { client -> player.attachConnect(client) },
+                        httpFactory = connectHttpFactory,
+                        secretsFactory = connectSecretsFactory,
+                    )
+                }
+                val session = createdSession
+                val secrets: DesktopSecretStore = session?.secrets ?: InMemorySecretStore()
+                val connectState = connectCapabilityState(resolvedConnect, session?.client?.ui?.value, session?.isPersistent == true)
+                capabilities.setAll(desktopCapabilities(engineState, integration, connectState))
 
                 return DesktopGraph(
                     profileDir = dir,
@@ -341,18 +427,24 @@ class DesktopGraph private constructor(
                     choiceTracker = tracker,
                     player = player,
                     integration = integration,
+                    connectConfig = resolvedConnect,
+                    connect = session?.client,
+                    connectSession = session,
+                    capsPlayback = capsPlayback,
                 )
             } catch (t: Throwable) {
+                runCatching { createdSession?.close() }
                 runCatching { createdEngine?.close() }
                 runCatching { releaseHttpClient() }
                 throw t
             }
         }
 
-        /** Honest capability states of the first desktop slice: everything except a working audio engine is unavailable. */
+        /** Honest capability states of the desktop slice; everything not wired stays unavailable with a reason. */
         fun desktopCapabilities(
             engineState: FeatureState,
             integration: DesktopIntegration = DesktopIntegration.noop(),
+            connectState: FeatureState = connectCapabilityState(DesktopConnectConfig.Disabled, null, false),
         ): Map<FeatureKey, FeatureState> {
             val ru = Lang.isRu
             fun msg(ruText: String, enText: String) = if (ru) ruText else enText
@@ -401,11 +493,7 @@ class DesktopGraph private constructor(
                 "Синхронизация рекомендаций требует входа и сейчас недоступна",
                 "Personalization sync requires sign-in and is currently unavailable",
             )
-            states[FeatureKey.CONNECT_SYNC] = unavailable(
-                ReasonCode.ADAPTER_NOT_WIRED,
-                "Синхронизация устройств пока недоступна в этой версии",
-                "Device sync is not available in this build yet",
-            )
+            states[FeatureKey.CONNECT_SYNC] = connectState
             states[FeatureKey.YOUTUBE_SIGN_IN] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
                 "Вход в YouTube Music пока недоступен — каталог и поиск работают без аккаунта",

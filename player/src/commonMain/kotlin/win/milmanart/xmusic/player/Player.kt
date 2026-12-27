@@ -580,6 +580,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (closed) return
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
+            // Without an offload/Focus path (desktop slice) Focus is unavailable locally and on remote hosts.
+            if (offload == null) return
             c.sendCmd("set_vocal_off", buildJsonObject { put("on", !c.state.value.vocalOff) })
             return
         }
@@ -661,7 +663,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             put("is_playing", playing)
             if (c.supportsBufferingClock) put("is_buffering", buffering)
             put("volume", volume.toDouble())
-            put("vocal_off", vocalOff)
+            put("vocal_off", if (offload == null) false else vocalOff)
             put("quality", qualityName())
             put("repeat", repeatMode)
             put("shuffle", shuffleOn)
@@ -2027,6 +2029,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 true
             }
             "set_vocal_off" -> {
+                // A device without any Focus/offload path must not advertise or accept Focus commands.
+                if (offload == null) return@withContext false
                 // Without an explicit "on" the command is refused: Focus is never switched off by a default.
                 val on = args.optBool("on") ?: return@withContext false
                 setVocalMode(on)
@@ -2134,9 +2138,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         repeatMode = rep
         shuffleOn = state.shuffle
         // A transfer continues the session's Focus; the play button's own take-over must not switch it on here.
+        // A device without offload/Focus support never inherits Focus from the shared session state.
         val keepFocus = takeOverKeepsFocus
         takeOverKeepsFocus = false
-        val focusOn = if (keepFocus) vocalOff else state.vocalOff
+        val focusOn = if (offload == null) false else if (keepFocus) vocalOff else state.vocalOff
         _ui.update { it.copy(queue = items, index = idx, remoteDevice = null, badge = null, premium = false,
             focusBadge = null, vocalOff = focusOn, vocalReady = false, repeat = rep, shuffle = state.shuffle,
             volume = volume) }

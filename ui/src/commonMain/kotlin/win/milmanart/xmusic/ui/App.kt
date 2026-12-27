@@ -227,6 +227,8 @@ fun App(
     capabilities: CapabilityRegistry? = null,
     // Optional window-level key dispatcher wired by desktop hosts so shortcuts keep working regardless of focus.
     windowKeyDispatcher: WindowKeyDispatcher? = null,
+    // Optional initial page; desktop smoke runs start on SEARCH (empty query) so no catalog request is fired at boot.
+    initialPage: Page = Page.HOME,
 ) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
@@ -264,7 +266,8 @@ fun App(
             state
         } else null
         val signInAllowed = capabilityCanInteract(capSnapshot, FeatureKey.YOUTUBE_SIGN_IN)
-        val connectAllowed = capabilityCanInteract(capSnapshot, FeatureKey.CONNECT_SYNC)
+        // Connect pairing/reconnect surfaces stay reachable while configured but unlinked or temporarily offline.
+        val connectAllowed = capabilityAllowsConnectUi(capSnapshot)
         val offlineAllowed = capabilityIsUsable(capSnapshot, FeatureKey.OFFLINE_DOWNLOADS)
         val updatesAllowed = capabilityIsUsable(capSnapshot, FeatureKey.UPDATES)
         val focusLocalAllowed = capabilityCanInteract(capSnapshot, FeatureKey.FOCUS_LOCAL)
@@ -294,7 +297,7 @@ fun App(
                 cache.rankedFiltersSessionId = null
             }
         }
-        var route by remember { mutableStateOf(Route(Page.HOME)) }
+        var route by remember { mutableStateOf(Route(initialPage)) }
         LaunchedEffect(route) {
             val r = route
             Telemetry.log(
@@ -1115,7 +1118,13 @@ fun App(
                     }
                     if (connectAllowed) connectUi.pendingPairConfirm?.let { req ->
                         PairConfirmDialog(req) { approve ->
-                            connect?.let { c -> appScope.launch { c.respondPairConfirm(req.reqId, approve) } }
+                            connect?.let { c ->
+                                appScope.launch {
+                                    c.respondPairConfirm(req.reqId, approve).onFailure { err ->
+                                        pushToast(connectErrorText(err, Lang.isRu), ToastKind.ERROR)
+                                    }
+                                }
+                            }
                         }
                     }
                         } // inner shortcut/focus Box

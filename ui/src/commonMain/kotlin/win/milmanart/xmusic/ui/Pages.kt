@@ -1515,7 +1515,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                     when (shown) {
                         SettingsTab.GENERAL -> {
                             if (connect != null) {
-                                if (capabilities == null || capabilityCanInteract(capabilities, FeatureKey.CONNECT_SYNC)) {
+                                if (capabilities == null || capabilityAllowsConnectUi(capabilities)) {
                                     ConnectSettingsCard(
                                         ui = connectUi,
                                         connect = connect,

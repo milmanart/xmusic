@@ -364,16 +364,16 @@
                     {
                         "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/offload/host/FocusHostCoreTest.kt",
                         "target":  "offload/src/commonTest/kotlin/win/milmanart/xmusic/offload/host/FocusHostCoreTest.kt",
-                        "mode":  "copy",
+                        "mode":  "adapt",
                         "upstreamSha256":  "7ba9af0a40edda6693335192ba2cf3e4b7439df093d1760113aa6e7a62152b45",
-                        "note":  "Exact copy of upstream (recorded by Generate)."
+                        "note":  "Adapted: test observes real send timestamps via HostTestLink.stampClock instead of polling time, removing timing flake under parallel Gradle load."
                     },
                     {
                         "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/offload/host/HostTestSupport.kt",
                         "target":  "offload/src/commonTest/kotlin/win/milmanart/xmusic/offload/host/HostTestSupport.kt",
-                        "mode":  "copy",
+                        "mode":  "adapt",
                         "upstreamSha256":  "2a936b5198e7377aa6d33454c4bd28e87bf3b68afa77f2cf6a7ea52041c6a7f5",
-                        "note":  "Exact copy of upstream (recorded by Generate)."
+                        "note":  "Adapted: added optional stampClock and stampedCtrl to HostTestLink so timing assertions measure send time."
                     },
                     {
                         "upstream":  "shared/src/commonTest/kotlin/win/milmanart/xmusic/offload/IceFilterTest.kt",

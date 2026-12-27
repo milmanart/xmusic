@@ -137,6 +137,8 @@ data class ConnectUi(
     val pairCode: String? = null,
     val pairExpiresTs: Long? = null,
     val pendingPairConfirm: PairConfirmRequest? = null,
+    /** A durable sign-out could not delete the saved credential; auto-restore stays suppressed until it succeeds. */
+    val signOutPending: Boolean = false,
 )
 
 /** Caps of a device that neither plays nor offers a Focus host; the platform replaces them through [ConnectClient.capsProvider]. */

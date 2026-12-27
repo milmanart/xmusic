@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -55,6 +56,7 @@ import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectException
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.Device
 import win.milmanart.xmusic.connect.HistoryEntry
@@ -93,12 +95,25 @@ fun ConnectSettingsCard(
     // Without a snapshot the card behaves exactly as before. With a snapshot, sign-in entry points disappear when
     // YOUTUBE_SIGN_IN is not usable/actionable; the account/sync callbacks themselves are never altered here.
     val guestMode = signInState != null && !capabilityIsInteractive(signInState)
+    val connectUiAllowed = capabilityAllowsConnectUi(capSnapshot)
     val shortcuts = LocalShortcutState.current
     var busy by remember { mutableStateOf(false) }
     var editingName by remember(deviceName) { mutableStateOf(deviceName) }
     var showHistory by remember { mutableStateOf(false) }
     var historyItems by remember { mutableStateOf<List<HistoryEntry>?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var pairCodeInput by remember { mutableStateOf("") }
+    var pairError by remember { mutableStateOf<String?>(null) }
+    var inviteBusy by remember { mutableStateOf(false) }
+    var pairNowMs by remember { mutableStateOf(0L) }
+    LaunchedEffect(ui.pairCode, ui.pairExpiresTs) {
+        if (ui.pairCode != null) {
+            while (true) {
+                pairNowMs = connect.serverNowMs()
+                delay(1_000)
+            }
+        }
+    }
 
     val who = ui.profileEmail?.takeIf { it.isNotBlank() } ?: ui.profileName?.takeIf { it.isNotBlank() }
     val signedIn = ytSignedIn && ui.linked
@@ -112,9 +127,9 @@ fun ConnectSettingsCard(
             val ch = connect.requestAuthChallenge("sign_in").getOrElse { err ->
                 Telemetry.log("google_sign_in", source = "CONNECT", label = "challenge_failed", payload = buildJsonObject {
                     put("stage", "challenge")
-                    put("error", err.message?.take(160))
+                    put("error", connectErrorTag(err))
                 })
-                onToast(err.message ?: tr("Нет связи с сервером", "No connection to the server"))
+                onToast(connectErrorText(err, langRu))
                 return
             }
             picker(ch).fold(
@@ -127,9 +142,9 @@ fun ConnectSettingsCard(
                         onFailure = {
                             Telemetry.log("google_sign_in", source = "CONNECT", label = "sign_in_failed", payload = buildJsonObject {
                                 put("stage", "sign_in")
-                                put("error", it.message?.take(160))
+                                put("error", connectErrorTag(it))
                             })
-                            onToast(it.message ?: tr("Ошибка входа", "Sign-in error"))
+                            onToast(connectErrorText(it, langRu))
                         },
                     )
                 },
@@ -147,25 +162,124 @@ fun ConnectSettingsCard(
             busy = false
         }
     }
-    val statusText = when {
-        guestMode && !anySigned -> guestModeStatusText(signInState ?: FeatureState.Unknown, langRu)
-        !anySigned -> tr(
-            "Войдите через Google для рекомендаций YouTube Music, библиотеки и синхронизации устройств",
-            "Sign in with Google for YouTube Music recommendations, your library and device sync",
-        )
-        !ytSignedIn && ui.linked -> "${who ?: tr("Аккаунт Google", "Google account")} · " + tr(
-            "отсканируйте QR на ПК или войдите в браузере для YouTube Music",
-            "scan the QR code on your PC or sign in through the browser for YouTube Music",
-        )
-        ui.ready -> who ?: tr("Аккаунт Google", "Google account")
-        ui.error != null -> tr("Синхронизация устройств временно недоступна", "Device sync is temporarily unavailable")
-        ui.linked -> if (who != null) "$who · ${tr("переподключение…", "reconnecting…")}"
-            else tr("Нет связи с сервером — переподключение…", "No connection to the server — reconnecting…")
-        else -> tr("YouTube Music подключён", "YouTube Music connected")
+    val connectStatusText = when {
+        ui.ready -> who?.let { tr("$it · синхронизация активна", "$it · device sync is active") }
+            ?: tr("Синхронизация устройств активна", "Device sync is active")
+        ui.linked -> who?.let { tr("$it · переподключение…", "$it · reconnecting…") }
+            ?: tr("Нет связи с сервером — переподключение…", "No connection to the server — reconnecting…")
+        else -> tr("Этот компьютер не привязан к синхронизации устройств", "This computer is not linked to device sync")
     }
 
     Card(tr("Аккаунт", "Account")) {
-        StatusLine(statusText)
+        if (connectUiAllowed) {
+            StatusLine(connectStatusText)
+            if (ui.signOutPending) {
+                Spacer(Modifier.height(6.dp))
+                StatusLine(
+                    tr(
+                        "Не удалось удалить сохранённый токен — выход повторится при следующем запуске",
+                        "Saved credentials could not be removed — sign-out will be retried on the next launch",
+                    ),
+                )
+            }
+            if (!ui.linked) {
+                Spacer(Modifier.height(12.dp))
+                Text(tr("Привязать этот компьютер", "Link this computer"), style = t(14, FontWeight.SemiBold))
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr(
+                        "Введите 6-значный код из раздела «Аккаунт» на уже привязанном устройстве.",
+                        "Enter the 6-digit code from Account on a device that is already linked.",
+                    ),
+                    style = t(12, color = x.onSurfaceVariant),
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer)
+                            .border(1.dp, x.outlineVariant, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        if (pairCodeInput.isEmpty()) Text(tr("6 цифр", "6 digits"), style = t(14, color = x.outline))
+                        BasicTextField(
+                            value = pairCodeInput,
+                            onValueChange = { v -> pairCodeInput = v.filter { it.isDigit() }.take(6); pairError = null },
+                            singleLine = true,
+                            textStyle = t(14),
+                            cursorBrush = SolidColor(x.primary),
+                            modifier = Modifier.fillMaxWidth().trackTextInputFocus("connect-pair-code", shortcuts),
+                        )
+                    }
+                    Btn(tr("Привязать", "Link"), null, primary = true, enabled = !busy && pairCodeInput.length == 6) {
+                        busy = true
+                        pairError = null
+                        scope.launch {
+                            try {
+                                Telemetry.log("connect_pair", source = "CONNECT", label = "attempt")
+                                connect.pair(pairCodeInput).fold(
+                                    onSuccess = {
+                                        Telemetry.log("connect_pair", source = "CONNECT", label = "ok")
+                                        pairCodeInput = ""
+                                        pairError = null
+                                        onToast(tr("Устройство привязано", "Device linked"))
+                                    },
+                                    onFailure = { err ->
+                                        Telemetry.log("connect_pair", source = "CONNECT", label = "failed", payload = buildJsonObject {
+                                            put("code", connectErrorTag(err))
+                                        })
+                                        pairError = connectErrorText(err, langRu)
+                                    },
+                                )
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }
+                }
+                pairError?.let { errText ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(errText, style = t(12, color = x.err))
+                }
+            } else if (ui.ready) {
+                Spacer(Modifier.height(12.dp))
+                Btn(tr("Пригласить другое устройство", "Link another device"), null, primary = false, enabled = !busy && !inviteBusy) {
+                    inviteBusy = true
+                    scope.launch {
+                        try {
+                            Telemetry.log("connect_pair_create", source = "CONNECT", label = "attempt")
+                            connect.createPairCode().fold(
+                                onSuccess = { Telemetry.log("connect_pair_create", source = "CONNECT", label = "ok") },
+                                onFailure = { err ->
+                                    Telemetry.log("connect_pair_create", source = "CONNECT", label = "failed", payload = buildJsonObject {
+                                        put("code", connectErrorTag(err))
+                                    })
+                                    onToast(connectErrorText(err, langRu))
+                                },
+                            )
+                        } finally {
+                            inviteBusy = false
+                        }
+                    }
+                }
+                ui.pairCode?.let { shownCode ->
+                    Spacer(Modifier.height(10.dp))
+                    val expiresAt = ui.pairExpiresTs
+                    val remainingSec = if (expiresAt != null && expiresAt > 0L) {
+                        ((expiresAt - pairNowMs).coerceAtLeast(0L) / 1000L)
+                    } else null
+                    PairCodePanel(code = shownCode, remainingSec = remainingSec)
+                }
+            } else {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    tr("Сервер недоступен — приложение переподключается.", "Server is unreachable — reconnecting."),
+                    style = t(12, color = x.onSurfaceVariant),
+                )
+            }
+        }
+        if (guestMode) {
+            Spacer(Modifier.height(6.dp))
+            StatusLine(guestModeStatusText(signInState ?: FeatureState.Unknown, langRu))
+        }
         if (!guestMode) {
             if (!ytSignedIn && !ui.linked) {
                 if (onYouTubeSignIn != null) {
@@ -239,9 +353,9 @@ fun ConnectSettingsCard(
                                                 }
                                                 .onFailure {
                                                     Telemetry.log("connect_transfer_result", source = "CONNECT", label = "failed", payload = buildJsonObject {
-                                                        put("error", it.message?.take(160))
+                                                        put("error", connectErrorTag(it))
                                                     })
-                                                    onToast(it.message ?: tr("Не удалось переключить", "Couldn't switch device"))
+                                                    onToast(connectErrorText(it, langRu))
                                                 }
                                         } finally {
                                             busy = false
@@ -301,7 +415,7 @@ fun ConnectSettingsCard(
                     historyItems = null
                     scope.launch {
                         historyItems = connect.getHistory(50).getOrElse {
-                            onToast(it.message ?: tr("Не удалось загрузить историю", "Could not load history"))
+                            onToast(connectErrorText(it, langRu))
                             emptyList()
                         }
                     }
@@ -353,7 +467,7 @@ fun ConnectSettingsCard(
                                         onToast(tr("Данные синхронизации удалены", "Sync data deleted"))
                                     } catch (e: Throwable) {
                                         Telemetry.log("delete_sync_data", source = "CONNECT", label = "failed", payload = buildJsonObject {
-                                            put("error", e.message?.take(160))
+                                            put("error", connectErrorTag(e))
                                         })
                                         val msg = e.message ?: tr("Не удалось удалить", "Could not delete")
                                         if (msg != tr("Вход отменён", "Sign-in cancelled")) onToast(msg)
@@ -509,6 +623,7 @@ fun DevicesSheet(
     onToast: (String) -> Unit,
 ) {
     val x = LocalX.current
+    val langRu = Lang.isRu
     val scope = rememberCoroutineScope()
     val playerUi by player.ui.collectAsStateWithLifecycle()
     val remoteName = playerUi.remoteDevice ?: ui.remoteDeviceName.takeIf { ui.remoteActive }
@@ -559,9 +674,9 @@ fun DevicesSheet(
                                             },
                                             onFailure = {
                                                 Telemetry.log("connect_transfer_result", source = "CONNECT", label = "failed", payload = buildJsonObject {
-                                                    put("error", it.message?.take(160))
+                                                    put("error", connectErrorTag(it))
                                                 })
-                                                onToast(it.message ?: tr("Не удалось переключить", "Couldn't switch device"))
+                                                onToast(connectErrorText(it, langRu))
                                             },
                                         )
                                     }
@@ -581,11 +696,6 @@ fun DevicesSheet(
                 )
                 Spacer(Modifier.height(2.dp))
                 VolumeRow(player)
-                Text(
-                    tr("Аппаратные кнопки громкости тоже управляют этим устройством.",
-                        "Hardware volume keys also control this device."),
-                    style = t(11, color = x.onSurfaceVariant),
-                )
             }
             Spacer(Modifier.height(14.dp))
             Btn(tr("Настройки", "Settings"), XIcons.Settings, primary = false) {
@@ -839,4 +949,66 @@ private fun monochromeSwitchColors() = LocalX.current.let { x ->
         disabledUncheckedTrackColor = x.surfaceContainer,
         disabledUncheckedBorderColor = x.outlineVariant,
     )
+}
+
+/** Stable, non-sensitive error tag for telemetry/diagnostics (protocol code or exception class). */
+internal fun connectErrorTag(error: Throwable): String {
+    val code = (error as? ConnectException)?.code
+    return (code ?: error::class.simpleName ?: "error")
+        .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+        .take(64)
+        .ifBlank { "error" }
+}
+
+/** Localized, user-safe Connect error text; broker messages are never echoed. */
+internal fun connectErrorText(error: Throwable, langRu: Boolean): String {
+    val tag = connectErrorTag(error)
+    return when (tag) {
+        "bad_code", "expired", "no_code" -> if (langRu) "Неверный или просроченный код" else "Invalid or expired code"
+        "rate_limited", "too_many_attempts" -> if (langRu) "Слишком много попыток — попробуйте позже" else "Too many attempts — try again later"
+        "timeout" -> if (langRu) "Сервер не ответил вовремя" else "The server did not respond in time"
+        "offline", "disconnected", "network_error", "not_connected" -> if (langRu) "Нет связи с сервером" else "No connection to the server"
+        "bad_token", "device_removed" -> if (langRu) "Устройство отвязано — привяжите его заново" else "This device was unlinked — link it again"
+        "bad_google_token", "bad_challenge", "auth_failed" -> if (langRu) "Не удалось войти в аккаунт" else "Could not sign in to the account"
+        "command_refused" -> if (langRu) "Другое устройство отклонило команду" else "The other device refused the command"
+        else -> if (langRu) "Не удалось выполнить действие ($tag)" else "Action failed ($tag)"
+    }
+}
+
+/** One-time 6-digit pairing code, its validity countdown and a QR encoding the same digits. */
+@Composable
+private fun PairCodePanel(code: String, remainingSec: Long?) {
+    val x = LocalX.current
+    val matrix = remember(code) { runCatching { qrMatrix(code) }.getOrNull() }
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (matrix != null) {
+            Box(Modifier.size(168.dp).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(16.dp)) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val n = matrix.size
+                    val cell = size.minDimension / n
+                    val left = (size.width - cell * n) / 2f
+                    val top = (size.height - cell * n) / 2f
+                    for (r in 0 until n) {
+                        for (c in 0 until n) {
+                            if (matrix[r][c]) drawRect(Color.Black, Offset(left + c * cell, top + r * cell), Size(cell, cell))
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        Text(code.chunked(3).joinToString(" "), style = t(26, FontWeight.SemiBold))
+        Spacer(Modifier.height(2.dp))
+        Text(
+            when {
+                remainingSec == null -> tr("Одноразовый код для привязки другого устройства", "One-time code to link another device")
+                remainingSec <= 0L -> tr("Срок действия кода истёк — создайте новый", "The code has expired — create a new one")
+                else -> {
+                    val time = "${remainingSec / 60}:${(remainingSec % 60).toString().padStart(2, '0')}"
+                    tr("Код действует ещё $time", "The code is valid for $time")
+                }
+            },
+            style = t(12, color = x.onSurfaceVariant),
+        )
+    }
 }

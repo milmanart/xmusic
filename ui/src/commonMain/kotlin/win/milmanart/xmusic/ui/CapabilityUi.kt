@@ -47,6 +47,25 @@ fun capabilityCanInteract(snapshot: CapabilitySnapshot?, key: FeatureKey): Boole
     snapshot == null || capabilityIsInteractive(snapshot[key])
 
 /**
+ * Whether the Connect settings/pairing surface must stay reachable.
+ *
+ * Connect is special among capabilities: `Unavailable(SIGN_IN_REQUIRED)` and `Unavailable(SERVICE_UNAVAILABLE)` are
+ * states the user can resolve from the Connect card itself (enter a pairing code / retry reconnect / sign out
+ * locally), so the card must render for configured-but-unlinked and temporarily offline sessions. Disabled, invalid
+ * configuration and unwired platforms stay status-only.
+ */
+fun capabilityAllowsConnectUi(state: FeatureState): Boolean = when (state) {
+    is FeatureState.Ready, is FeatureState.Degraded, is FeatureState.NeedsConsent -> true
+    is FeatureState.Unavailable ->
+        state.reasonCode == ReasonCode.SIGN_IN_REQUIRED || state.reasonCode == ReasonCode.SERVICE_UNAVAILABLE
+    else -> false
+}
+
+/** Snapshot variant of [capabilityAllowsConnectUi] (`null` keeps legacy callers interactive). */
+fun capabilityAllowsConnectUi(snapshot: CapabilitySnapshot?): Boolean =
+    snapshot == null || capabilityAllowsConnectUi(snapshot[FeatureKey.CONNECT_SYNC])
+
+/**
  * Decides between an interactive control, a read-only status row and hiding the row.
  *
  * With a snapshot, an unavailable/probing/unknown feature is STATUS_ONLY even when it used to be shown; a

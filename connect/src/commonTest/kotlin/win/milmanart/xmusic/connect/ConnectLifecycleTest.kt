@@ -22,6 +22,69 @@ class ConnectLifecycleTest {
         override fun clear() { value = null }
     }
 
+    private class FailingClearSecrets(initial: String? = null) : SecretStore {
+        var value: String? = initial
+        var failClear = true
+        override fun get(): String? = value
+        override fun put(json: String) { value = json }
+        override fun clear() {
+            if (failClear) throw IllegalStateException("store busy")
+            value = null
+        }
+    }
+
+    private fun clientWith(secrets: SecretStore, prefs: Prefs): ConnectClient = ConnectClient(
+        http = HttpClient { install(WebSockets) },
+        secrets = secrets,
+        prefs = prefs,
+        device = { DeviceInfo(name = "test", platform = "desktop", model = "test", appVersion = "test") },
+        urlProvider = { "ws://192.0.2.1:81/" },
+        userAgent = "xMusic/test",
+    )
+
+    @Test
+    fun failedSecretClearKeepsSignOutPendingAndSuppressesAutoRestore() = runBlocking {
+        val prefs = MemoryPrefs()
+        val secrets = FailingClearSecrets("""{"device_token":"old","account_id":"a1","device_id":"me"}""")
+        val c = clientWith(secrets, prefs)
+        assertTrue(c.ui.value.linked, "saved token should load on a clean start")
+        c.signOut()
+        assertFalse(c.ui.value.linked)
+        assertTrue(c.ui.value.signOutPending, "a failed durable clear must be reported")
+        assertEquals("1", prefs.get("connect.signout.pending"))
+        c.close()
+
+        // Restart while the store still cannot delete: the old token must NOT be restored.
+        val c2 = clientWith(secrets, prefs)
+        assertFalse(c2.ui.value.linked, "old token was restored after a failed sign-out")
+        assertTrue(c2.ui.value.signOutPending)
+        assertEquals("1", prefs.get("connect.signout.pending"))
+        c2.close()
+
+        // The transient lock is gone on the next start: the pending deletion succeeds and the flag clears.
+        secrets.failClear = false
+        val c3 = clientWith(secrets, prefs)
+        assertFalse(c3.ui.value.linked)
+        assertFalse(c3.ui.value.signOutPending)
+        assertEquals(null, prefs.get("connect.signout.pending"))
+        assertEquals(null, secrets.value)
+        c3.close()
+    }
+
+    @Test
+    fun secretReadFailureDoesNotCrashOrRestoreAnything() = runBlocking {
+        val prefs = MemoryPrefs()
+        val secrets = object : SecretStore {
+            override fun get(): String? = throw IllegalStateException("cannot read")
+            override fun put(json: String) = Unit
+            override fun clear() = Unit
+        }
+        val c = clientWith(secrets, prefs)
+        assertFalse(c.ui.value.linked)
+        assertFalse(c.ui.value.ready)
+        c.close()
+    }
+
     private class MemoryPrefs : Prefs {
         private val map = LinkedHashMap<String, String>()
         override fun get(key: String): String? = map[key]

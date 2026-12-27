@@ -5,6 +5,7 @@ import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.ConnectException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -180,5 +181,47 @@ class CapabilityUiTest {
         registry.set(FeatureKey.FOCUS_LOCAL, FeatureState.Ready("CPU"))
         assertTrue(shouldShowDownloadsTab(registry.snapshot.value))
         assertTrue(capabilityCanInteract(registry.snapshot.value, FeatureKey.FOCUS_LOCAL))
+    }
+
+    @Test
+    fun connect_ui_stays_reachable_while_unlinked_or_reconnecting_but_not_when_disabled() {
+        assertTrue(capabilityAllowsConnectUi(null as CapabilitySnapshot?))
+        assertTrue(capabilityAllowsConnectUi(FeatureState.Ready("Connect proto 2")))
+        assertTrue(capabilityAllowsConnectUi(FeatureState.Degraded(ReasonCode.FALLBACK_ACTIVE)))
+        assertTrue(capabilityAllowsConnectUi(FeatureState.Unavailable(ReasonCode.SIGN_IN_REQUIRED, "pair")))
+        assertTrue(capabilityAllowsConnectUi(FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE, "retry")))
+        assertFalse(capabilityAllowsConnectUi(FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER, "off")))
+        assertFalse(capabilityAllowsConnectUi(FeatureState.Unavailable(ReasonCode.PROBE_FAILED, "bad url")))
+        assertFalse(capabilityAllowsConnectUi(FeatureState.Unavailable(ReasonCode.ADAPTER_NOT_WIRED, "nowhere")))
+        assertFalse(capabilityAllowsConnectUi(FeatureState.Probing))
+        assertFalse(capabilityAllowsConnectUi(FeatureState.Unknown))
+
+        assertTrue(capabilityAllowsConnectUi(snap(FeatureKey.CONNECT_SYNC to FeatureState.Unavailable(ReasonCode.SIGN_IN_REQUIRED))))
+        assertFalse(capabilityAllowsConnectUi(snap(FeatureKey.CONNECT_SYNC to FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER))))
+        // The generic helper still treats Unavailable(SIGN_IN_REQUIRED) as non-interactive (old gating semantics).
+        assertFalse(capabilityCanInteract(snap(FeatureKey.CONNECT_SYNC to FeatureState.Unavailable(ReasonCode.SIGN_IN_REQUIRED)), FeatureKey.CONNECT_SYNC))
+    }
+
+    @Test
+    fun connect_error_text_never_echoes_raw_broker_messages() {
+        val badCode = ConnectException("bad_code", "bad_code <raw broker text>")
+        assertEquals("bad_code", connectErrorTag(badCode))
+        val en = connectErrorText(badCode, langRu = false)
+        val ru = connectErrorText(badCode, langRu = true)
+        assertTrue(en.contains("Invalid or expired", ignoreCase = true), en)
+        assertFalse(en.contains("raw broker"), en)
+        assertFalse(ru.contains("raw broker"), ru)
+        assertTrue(ru.contains("Неверный"), ru)
+
+        val transport = IllegalStateException("https://secret.example/?token=abc")
+        assertEquals("IllegalStateException", connectErrorTag(transport))
+        val fallback = connectErrorText(transport, langRu = false)
+        assertTrue(fallback.contains("IllegalStateException"), fallback)
+        assertFalse(fallback.contains("secret.example"), fallback)
+        assertFalse(fallback.contains("token=abc"), fallback)
+
+        assertTrue(connectErrorText(ConnectException("bad_token", "raw"), langRu = false).contains("unlinked", ignoreCase = true))
+        assertTrue(connectErrorText(ConnectException("timeout", "raw"), langRu = false).contains("did not respond", ignoreCase = true))
+        assertTrue(connectErrorText(ConnectException("offline", "raw"), langRu = false).contains("No connection", ignoreCase = true))
     }
 }

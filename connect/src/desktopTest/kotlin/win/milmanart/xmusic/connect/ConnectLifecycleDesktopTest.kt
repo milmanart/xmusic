@@ -4,6 +4,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -26,6 +27,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -36,6 +39,8 @@ private class FakeBroker : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
     private val running = AtomicBoolean(true)
     private val sockets = Collections.synchronizedList(ArrayList<Socket>())
+    private val outputs = Collections.synchronizedList(ArrayList<Pair<Socket, OutputStream>>())
+    val received = CopyOnWriteArrayList<JsonObject>()
     val connections = AtomicInteger()
     val port: Int get() = server.localPort
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -73,18 +78,24 @@ private class FakeBroker : AutoCloseable {
                     "Sec-WebSocket-Accept: $accept\r\n\r\n").toByteArray(Charsets.US_ASCII),
             )
             output.flush()
+            outputs.add(socket to output)
             while (running.get()) {
                 val text = readTextFrame(input) ?: break
                 val msg = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: continue
+                received.add(msg)
                 val id = msg["id"]?.jsonPrimitive?.intOrNull
                 val t = msg["t"]?.jsonPrimitive?.contentOrNullSafe().orEmpty()
                 val response = when (t) {
-                    "auth.token", "auth.pair" -> buildJsonObject {
-                        if (id != null) put("re", id)
-                        put("t", t)
-                        put("device_token", "tok")
-                        put("account_id", "a1")
-                        put("device_id", "me")
+                    "auth.token" -> authOk(id, t)
+                    "auth.pair" -> {
+                        val code = msg["code"]?.jsonPrimitive?.contentOrNullSafe()
+                        if (code == "123456") authOk(id, t) else buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", "error")
+                            put("code", "bad_code")
+                            // Raw broker text must never reach ConnectUi.error or logs.
+                            put("message", "bad_code <raw broker text should never leak>")
+                        }
                     }
                     "hello" -> buildJsonObject {
                         if (id != null) put("re", id)
@@ -102,6 +113,22 @@ private class FakeBroker : AutoCloseable {
                         put("s1", now)
                         put("s2", now)
                     }
+                    "pair.create" -> buildJsonObject {
+                        if (id != null) put("re", id)
+                        put("t", "pair.create")
+                        put("code", "654321")
+                        put("expires_ts", Platform.nowMs() + 300_000L)
+                    }
+                    "state.put" -> buildJsonObject {
+                        if (id != null) put("re", id)
+                        put("t", "state.put")
+                        put("rev", 1)
+                    }
+                    "pair.approve", "device.revoke", "device.update", "transfer" -> buildJsonObject {
+                        if (id != null) put("re", id)
+                        put("t", t)
+                        put("ok", true)
+                    }
                     "ping" -> continue
                     else -> buildJsonObject {
                         if (id != null) put("re", id)
@@ -112,10 +139,28 @@ private class FakeBroker : AutoCloseable {
             }
         } catch (_: Throwable) {
         } finally {
+            outputs.removeIf { it.first === socket }
             runCatching { socket.close() }
             sockets.remove(socket)
         }
     }
+
+    private fun authOk(id: Int?, t: String): JsonObject = buildJsonObject {
+        if (id != null) put("re", id)
+        put("t", t)
+        put("device_token", "tok")
+        put("account_id", "a1")
+        put("device_id", "me")
+    }
+
+    /** Pushes an unsolicited broker message (e.g. `pair.confirm`) to every connected socket. */
+    fun broadcast(msg: JsonObject) {
+        val snapshot = synchronized(outputs) { outputs.toList() }
+        for ((_, out) in snapshot) runCatching { writeTextFrame(out, msg.toString()) }
+    }
+
+    /** Last RPC/control message of type [t] received from the client, or null. */
+    fun lastOfType(t: String): JsonObject? = received.lastOrNull { it["t"]?.jsonPrimitive?.contentOrNullSafe() == t }
 
     private fun kotlinx.serialization.json.JsonPrimitive.contentOrNullSafe(): String? =
         if (this is kotlinx.serialization.json.JsonNull) null else content
@@ -172,16 +217,18 @@ private class FakeBroker : AutoCloseable {
 
     private fun writeTextFrame(output: OutputStream, text: String) {
         val payload = text.toByteArray(Charsets.UTF_8)
-        output.write(0x81)
-        if (payload.size < 126) {
-            output.write(payload.size)
-        } else {
-            output.write(126)
-            output.write((payload.size shr 8) and 0xFF)
-            output.write(payload.size and 0xFF)
+        synchronized(output) {
+            output.write(0x81)
+            if (payload.size < 126) {
+                output.write(payload.size)
+            } else {
+                output.write(126)
+                output.write((payload.size shr 8) and 0xFF)
+                output.write(payload.size and 0xFF)
+            }
+            output.write(payload)
+            output.flush()
         }
-        output.write(payload)
-        output.flush()
     }
 
     override fun close() {
@@ -269,6 +316,87 @@ class ConnectLifecycleDesktopTest {
                 assertTrue(res.isSuccess, "pair over real WebSocket should succeed: ${res.exceptionOrNull()}")
                 assertTrue(secrets.get()?.contains("\"tok\"") == true)
                 assertTrue(awaitTrue { c.ui.value.ready })
+            } finally {
+                c.close()
+            }
+        }
+    }
+
+    @Test
+    fun pairingFlowCreateCodeConfirmTransferRenameRevokeAndCloseAndJoin() = runBlocking {
+        FakeBroker().use { broker ->
+            val token = """{"device_token":"tok","account_id":"a1","device_id":"me"}"""
+            val secrets = MemorySecrets(token)
+            val c = client(broker.port, secrets)
+            try {
+                c.start()
+                assertTrue(awaitTrue { c.ui.value.ready }, "linked client should become ready")
+
+                // Invite another device: one-time code + expiry shown in ConnectUi.
+                val created = c.createPairCode()
+                assertTrue(created.isSuccess, "pair.create should succeed: ${created.exceptionOrNull()}")
+                assertEquals("654321", created.getOrNull())
+                assertEquals("654321", c.ui.value.pairCode)
+                assertTrue((c.ui.value.pairExpiresTs ?: 0L) > Platform.nowMs())
+
+                // Approval prompt pushed by the broker is surfaced and answered with the real RPC.
+                broker.broadcast(
+                    buildJsonObject {
+                        put("t", "pair.confirm")
+                        put("req_id", "r1")
+                        put("device", buildJsonObject { put("name", "Phone"); put("platform", "android") })
+                        put("ip", "10.0.0.2")
+                    },
+                )
+                assertTrue(awaitTrue { c.ui.value.pendingPairConfirm?.reqId == "r1" }, "pair.confirm must reach ConnectUi")
+                assertEquals("Phone", c.ui.value.pendingPairConfirm?.deviceName)
+                assertTrue(c.respondPairConfirm("r1", true).isSuccess)
+                assertTrue(awaitTrue { broker.lastOfType("pair.approve") != null }, "pair.approve must reach the broker")
+                val approve = broker.lastOfType("pair.approve")!!
+                assertEquals("r1", approve["req_id"]?.jsonPrimitive?.content)
+                assertEquals(true, approve["approve"]?.jsonPrimitive?.booleanOrNull)
+                assertNull(c.ui.value.pendingPairConfirm, "answered prompt must be cleared")
+
+                // Rename this device.
+                assertTrue(c.updateDeviceName("Studio PC").isSuccess)
+                assertEquals("Studio PC", broker.lastOfType("device.update")?.get("name")?.jsonPrimitive?.content)
+
+                // Transfer playback to another online device.
+                assertTrue(c.transfer("dev-2", play = true).isSuccess)
+                val transfer = broker.lastOfType("transfer")!!
+                assertEquals("dev-2", transfer["to"]?.jsonPrimitive?.content)
+                assertEquals(true, transfer["play"]?.jsonPrimitive?.booleanOrNull)
+                assertTrue(c.ui.value.linked, "transferring must not unlink this device")
+
+                // Revoking another device keeps this device linked; revoking self clears the credential.
+                c.revoke("dev-2")
+                assertTrue(c.ui.value.linked)
+                c.revoke("me")
+                assertTrue(awaitTrue { !c.ui.value.linked }, "self-revoke must drop the local credential")
+                assertNull(secrets.get(), "revoking this device must delete its stored token")
+
+                val started = Platform.monoMs()
+                c.closeAndJoin(2_000)
+                assertTrue(Platform.monoMs() - started < 3_000, "closeAndJoin must stay bounded")
+            } finally {
+                c.close()
+            }
+        }
+    }
+
+    @Test
+    fun badPairCodeReturnsSanitizedErrorCodeNeverRawBrokerText() = runBlocking {
+        FakeBroker().use { broker ->
+            val secrets = MemorySecrets()
+            val c = client(broker.port, secrets)
+            try {
+                val res = c.pair("000000")
+                assertTrue(res.isFailure)
+                assertEquals("bad_code", (res.exceptionOrNull() as? ConnectException)?.code)
+                assertTrue(awaitTrue { c.ui.value.error == "bad_code" }, "ui.error=${c.ui.value.error}")
+                assertFalse(c.ui.value.error.orEmpty().contains("raw broker"), "broker text leaked into ConnectUi.error")
+                assertNull(secrets.get())
+                assertFalse(c.ui.value.linked)
             } finally {
                 c.close()
             }

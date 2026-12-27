@@ -45,6 +45,7 @@ import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.App
 import win.milmanart.xmusic.ui.DarkX
+import win.milmanart.xmusic.ui.Page
 import win.milmanart.xmusic.ui.IconBtn
 import win.milmanart.xmusic.ui.LightX
 import win.milmanart.xmusic.ui.LocalX
@@ -116,7 +117,12 @@ fun main(args: Array<String>) {
     try {
         // exitProcessOnExit = false: we shut the graph down ourselves and exit with a deterministic code.
         application(exitProcessOnExit = false) {
-            val graph = remember { DesktopGraph.create().also { createdGraph = it } }
+            // Smoke runs never contact a Connect broker, even when the profile or environment configures one.
+            val graph = remember {
+                DesktopGraph.create(
+                    connectConfig = if (smokeMs != null) DesktopConnectConfig.Disabled else null,
+                ).also { createdGraph = it }
+            }
             val initialSize = remember(graph) {
                 val restored = DesktopWindowSize.restore(graph.prefs)
                 DpSize(restored.width.dp, restored.height.dp)
@@ -206,11 +212,13 @@ fun main(args: Array<String>) {
                             prefs = graph.prefs,
                             version = DesktopGraph.APP_VERSION,
                             updates = null,
-                            connect = null,
+                            connect = graph.connect,
                             onCopyText = ::copyToDesktopClipboard,
                             // Honest capability snapshot: the UI hides/blocks features that are not usable in this slice.
                             capabilities = graph.capabilities,
                             windowKeyDispatcher = keyDispatcher,
+                            // Smoke runs open Search (empty query) so no catalog request fires on boot.
+                            initialPage = if (smokeMs != null) Page.SEARCH else Page.HOME,
                         )
                     }
                 }

@@ -1,0 +1,199 @@
+package win.milmanart.xmusic.desktop
+
+import io.ktor.client.HttpClient
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import win.milmanart.xmusic.Lang
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectUi
+import win.milmanart.xmusic.connect.DeviceInfo
+import win.milmanart.xmusic.connect.connectHttpClient
+import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.xlog
+import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Connect runtime of the desktop graph: owns the dedicated WebSocket client, its HTTP engine and the endpoint-scoped
+ * secret store. It is created only when [DesktopConnectConfig] is [DesktopConnectConfig.Configured]; a default
+ * profile never opens a broker connection.
+ *
+ * Closing the session cancels the client's coroutines and HTTP engine and closes the secret store's session state;
+ * a persistent (DPAPI) credential stays on disk until explicit sign-out calls `clear()`.
+ */
+class DesktopConnectSession(
+    val config: DesktopConnectConfig.Configured,
+    val secrets: DesktopSecretStore,
+    private val http: HttpClient,
+    val client: ConnectClient,
+) : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+
+    val isPersistent: Boolean get() = secrets.isPersistent
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { client.close() }
+            .onFailure { xlog("desktop: Connect client close failed (${it::class.simpleName})") }
+        runCatching { http.close() }
+            .onFailure { xlog("desktop: Connect HTTP close failed (${it::class.simpleName})") }
+        runCatching { secrets.close() }
+            .onFailure { xlog("desktop: Connect secret store close failed (${it::class.simpleName})") }
+    }
+}
+
+/**
+ * Builds the Connect session for an explicitly configured broker endpoint.
+ *
+ * @param attach called once with the fresh client before it starts (the graph attaches the player handlers here).
+ * @param capsProvider device capabilities read on every `hello` / `device.update`; it must reflect real state.
+ * @param httpFactory injectable for tests; production uses [connectHttpClient].
+ * @param secretsFactory injectable for tests; production uses an endpoint-scoped DPAPI store.
+ */
+fun createDesktopConnectSession(
+    config: DesktopConnectConfig.Configured,
+    profileDir: Path,
+    prefs: Prefs,
+    version: String,
+    capsProvider: () -> JsonObject,
+    attach: (ConnectClient) -> Unit,
+    httpFactory: () -> HttpClient = { connectHttpClient() },
+    secretsFactory: (Path, String) -> DesktopSecretStore = { dir, endpointId ->
+        DesktopSecretStores.connectToken(dir, endpointId)
+    },
+): DesktopConnectSession {
+    val secrets = secretsFactory(profileDir, config.endpointId)
+    val http = httpFactory()
+    var client: ConnectClient? = null
+    try {
+        val created = ConnectClient(
+            http = http,
+            secrets = secrets,
+            prefs = prefs,
+            device = { desktopDeviceInfo(prefs, version) },
+            urlProvider = { config.url },
+            userAgent = "xMusic/$version (windows)",
+        )
+        client = created
+        // Must be in place before the first hello; no offload/RTC/Focus host exists on desktop, so those caps are false.
+        created.capsProvider = capsProvider
+        attach(created)
+        created.start()
+        return DesktopConnectSession(config = config, secrets = secrets, http = http, client = created)
+    } catch (t: Throwable) {
+        runCatching { client?.close() }
+        runCatching { http.close() }
+        runCatching { secrets.close() }
+        throw t
+    }
+}
+
+/** Device identity shown to account peers: user-edited `connect.name`, else the computer name, never a secret. */
+fun desktopDeviceInfo(
+    prefs: Prefs,
+    version: String,
+    env: Map<String, String> = System.getenv(),
+    osName: String = System.getProperty("os.name").orEmpty(),
+    osVersion: String = System.getProperty("os.version").orEmpty(),
+    arch: String = System.getProperty("os.arch").orEmpty(),
+): DeviceInfo {
+    val name = prefs.get(PREF_DEVICE_NAME)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: env["COMPUTERNAME"]?.trim()?.takeIf { it.isNotEmpty() }
+        ?: "Windows PC"
+    val model = buildString {
+        append(osName.ifBlank { "Windows" })
+        if (osVersion.isNotBlank()) append(' ').append(osVersion)
+        if (arch.isNotBlank()) append(" (").append(arch).append(')')
+    }.take(80)
+    return DeviceInfo(
+        name = name.take(64),
+        platform = PLATFORM_WINDOWS,
+        model = model,
+        appVersion = version,
+    )
+}
+
+/** Capabilities advertised to the broker: playback only when the real engine can play; never Focus host/NPU/GPU. */
+fun desktopDeviceCaps(playback: Boolean): JsonObject = buildJsonObject {
+    put("playback", playback)
+    put("gpu_host", false)
+    put("host_available", false)
+    put("host_load", 0.0)
+    put("npu", false)
+}
+
+/**
+ * Honest [win.milmanart.xmusic.capability.FeatureKey.CONNECT_SYNC] state derived from the resolved configuration and
+ * the live client state:
+ * - disabled by the user -> `Unavailable(DISABLED_BY_USER)`;
+ * - invalid configuration -> `Unavailable(PROBE_FAILED)` (never echoes the secret URL parts);
+ * - configured but not linked -> `Unavailable(SIGN_IN_REQUIRED)` (pairing UI stays reachable);
+ * - linked but not ready -> `Unavailable(SERVICE_UNAVAILABLE)` (reconnecting; unlink stays reachable);
+ * - authenticated `welcome` applied -> `Ready("Connect proto 2")`.
+ */
+fun connectCapabilityState(
+    config: DesktopConnectConfig,
+    ui: ConnectUi?,
+    persistent: Boolean,
+): FeatureState {
+    val ru = Lang.isRu
+    fun msg(ruText: String, enText: String) = if (ru) ruText else enText
+    return when (config) {
+        DesktopConnectConfig.Disabled -> FeatureState.Unavailable(
+            ReasonCode.DISABLED_BY_USER,
+            msg(
+                "������������ ���ন�� ��������. �������� ������ ������ � ���������� xMusic-Unified ��� ���������� XMUSIC_CONNECT_URL",
+                "Device sync is turned off. Add a broker address in the desktop profile or set XMUSIC_CONNECT_URL to enable it",
+            ),
+        )
+        is DesktopConnectConfig.Invalid -> FeatureState.Unavailable(
+            ReasonCode.PROBE_FAILED,
+            msg(
+                "��������� ���������� Connect: ${connectProblemText(config.problem, true)}",
+                "Connect configuration is invalid: ${connectProblemText(config.problem, false)}",
+            ),
+        )
+        is DesktopConnectConfig.Configured -> when {
+            ui?.ready == true && ui.linked -> FeatureState.Ready("Connect proto 2")
+            ui?.linked == true -> FeatureState.Unavailable(
+                ReasonCode.SERVICE_UNAVAILABLE,
+                msg(
+                    "���� ���㤥� ��㤨���� � �������� Connect; ��������������",
+                    "Connect broker is unreachable; reconnecting",
+                ),
+            )
+            else -> FeatureState.Unavailable(
+                ReasonCode.SIGN_IN_REQUIRED,
+                if (persistent) {
+                    msg(
+                        "������� ��� ���������, ��� ��������� 6-������ ��� � ������ ��� ����������",
+                        "Pair this PC using a 6-digit code from your other device",
+                    )
+                } else {
+                    msg(
+                        "������� ��� ���������, ��� ��������� 6-������ ��� � ������ ��� ���������� (���� ���ᮢ�� ���� ��� ���������� ��� ���������� ���)",
+                        "Pair this PC using a 6-digit code from your other device (credentials are session-only on this system)",
+                    )
+                },
+            )
+        }
+    }
+}
+
+private fun connectProblemText(problem: DesktopConnectConfig.Problem, ru: Boolean): String = when (problem) {
+    DesktopConnectConfig.Problem.URL_MISSING -> if (ru) "�� 㪠� ����� �����" else "broker address is missing"
+    DesktopConnectConfig.Problem.MALFORMED_URL -> if (ru) "�������� ������" else "malformed address"
+    DesktopConnectConfig.Problem.CREDENTIALS_IN_URL -> if (ru) "������ �� ������ �������� ������" else "credentials in URL are not allowed"
+    DesktopConnectConfig.Problem.SCHEME_NOT_WSS -> if (ru) "�㦥� wss://" else "wss:// is required"
+    DesktopConnectConfig.Problem.PLAIN_WS_NOT_LOOPBACK -> if (ru) "ws:// �������� ������ ��� ���������� ������" else "plain ws:// is allowed only for localhost"
+    DesktopConnectConfig.Problem.HOST_MISSING -> if (ru) "�� 㪠��� ����" else "host is missing"
+    DesktopConnectConfig.Problem.FRAGMENT_NOT_ALLOWED -> if (ru) "�ᮬ���� #... �����������" else "fragment is not allowed"
+    DesktopConnectConfig.Problem.SENSITIVE_QUERY -> if (ru) "����������� ��������� �������� � ������" else "sensitive query parameters are not allowed"
+    DesktopConnectConfig.Problem.PATH_INVALID -> if (ru) "�������� �����" else "invalid path"
+}
+
+private const val PREF_DEVICE_NAME = "connect.name"
+private const val PLATFORM_WINDOWS = "windows"
