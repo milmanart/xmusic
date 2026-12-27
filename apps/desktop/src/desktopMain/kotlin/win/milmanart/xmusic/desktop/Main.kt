@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,9 +58,14 @@ import win.milmanart.xmusic.ui.t
 import java.awt.Color as AwtColor
 import java.awt.Dimension
 import java.awt.Toolkit
+import java.awt.Window as AwtWindow
 import java.awt.datatransfer.StringSelection
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
+import javax.swing.SwingUtilities
 import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.system.exitProcess
@@ -117,10 +123,12 @@ fun main(args: Array<String>) {
     try {
         // exitProcessOnExit = false: we shut the graph down ourselves and exit with a deterministic code.
         application(exitProcessOnExit = false) {
-            // Smoke runs never contact a Connect broker, even when the profile or environment configures one.
+            // Smoke runs never contact a Connect broker or register with the OS, even when the profile/environment
+            // configures them; production uses the real Windows tray/hotkeys/sleep-inhibitor adapters.
             val graph = remember {
                 DesktopGraph.create(
                     connectConfig = if (smokeMs != null) DesktopConnectConfig.Disabled else null,
+                    integrationFactory = { if (smokeMs != null) DesktopIntegration.noop() else DesktopIntegration.forCurrentOs() },
                 ).also { createdGraph = it }
             }
             val initialSize = remember(graph) {
@@ -132,8 +140,9 @@ fun main(args: Array<String>) {
             val keyDispatcher = remember { WindowKeyDispatcher() }
             val scope = rememberCoroutineScope()
             val closing = remember { AtomicBoolean(false) }
+            val awtWindowRef = remember { AtomicReference<AwtWindow?>(null) }
 
-            fun requestClose() {
+            fun shutdownAndExit() {
                 if (!closing.compareAndSet(false, true)) return
                 // Window-size persistence and bounded shutdown both run off the EDT.
                 scope.launch {
@@ -145,6 +154,21 @@ fun main(args: Array<String>) {
                 }
             }
 
+            fun requestClose() {
+                // Close-to-tray needs both the explicit user preference and a really installed tray icon;
+                // otherwise closing the window exits (and always performs the bounded shutdown).
+                val win = awtWindowRef.get()
+                val hideToTray = smokeMs == null &&
+                    graph.prefs.get("ui.closeToTray") == "1" &&
+                    graph.integration.tray.isInstalled &&
+                    win != null
+                if (hideToTray && win != null) {
+                    SwingUtilities.invokeLater { runCatching { win.isVisible = false } }
+                    return
+                }
+                shutdownAndExit()
+            }
+
             Window(
                 onCloseRequest = { requestClose() },
                 state = windowState,
@@ -153,6 +177,50 @@ fun main(args: Array<String>) {
                 onPreviewKeyEvent = keyDispatcher::dispatch,
             ) {
                 val composeWindow = window
+                DisposableEffect(composeWindow) {
+                    awtWindowRef.set(composeWindow)
+                    val focusListener = object : WindowAdapter() {
+                        override fun windowGainedFocus(e: WindowEvent?) { graph.onForeground() }
+                    }
+                    composeWindow.addWindowFocusListener(focusListener)
+                    onDispose {
+                        composeWindow.removeWindowFocusListener(focusListener)
+                        if (awtWindowRef.get() === composeWindow) awtWindowRef.set(null)
+                    }
+                }
+                // OS integration activation is skipped in smoke runs (nothing registered with the OS).
+                LaunchedEffect(composeWindow) {
+                    if (smokeMs != null) return@LaunchedEffect
+                    val integration = graph.integration
+                    if (integration.tray.isSupported) {
+                        integration.tray.install(
+                            onShow = {
+                                SwingUtilities.invokeLater {
+                                    runCatching {
+                                        composeWindow.isVisible = true
+                                        composeWindow.isMinimized = false
+                                        composeWindow.toFront()
+                                        composeWindow.requestFocus()
+                                    }
+                                }
+                            },
+                            onQuit = { SwingUtilities.invokeLater { shutdownAndExit() } },
+                            onTogglePlay = { graph.player.toggle() },
+                            onNext = { graph.player.next() },
+                        )
+                    }
+                    // Global hotkeys are opt-in (prefs.json: hotkeys.enabled=1) to avoid surprising system-wide grabs.
+                    if (graph.prefs.get("hotkeys.enabled") == "1") {
+                        integration.hotkeys.register(
+                            mapOf(
+                                "Ctrl+Alt+Space" to { graph.player.toggle() },
+                                "Ctrl+Alt+Right" to { graph.player.next() },
+                                "Ctrl+Alt+Left" to { graph.player.prev() },
+                            ),
+                        )
+                    }
+                    graph.refreshIntegrationCapabilities()
+                }
                 val savedTheme = remember(graph) { graph.prefs.get("ui.theme") ?: "system" }
                 LaunchedEffect(composeWindow, savedTheme) {
                     composeWindow.minimumSize = Dimension(DesktopWindowSize.MIN_WIDTH, DesktopWindowSize.MIN_HEIGHT)

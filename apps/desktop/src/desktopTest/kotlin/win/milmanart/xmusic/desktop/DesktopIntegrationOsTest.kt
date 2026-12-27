@@ -1,0 +1,329 @@
+package win.milmanart.xmusic.desktop
+
+import win.milmanart.xmusic.audio.AudioEngine
+import win.milmanart.xmusic.audio.AudioTrack
+import win.milmanart.xmusic.audio.EngineEvent
+import win.milmanart.xmusic.audio.EngineStatus
+import win.milmanart.xmusic.audio.PlayState
+import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.player.Load
+import win.milmanart.xmusic.player.PlayerUi
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class DesktopIntegrationOsTest {
+    private fun baseUi(
+        playing: Boolean = true,
+        wantPlay: Boolean = true,
+        current: Boolean = true,
+        remoteDevice: String? = null,
+        deviceError: Int? = null,
+        load: Load = Load.Idle,
+    ): PlayerUi = PlayerUi(
+        queue = if (current) listOf(Song("t", "Track")) else emptyList(),
+        index = if (current) 0 else -1,
+        playing = playing,
+        wantPlay = wantPlay,
+        load = load,
+        remoteDevice = remoteDevice,
+        audioDeviceError = deviceError,
+    )
+
+    @Test
+    fun sleepInhibitOnlyWhileLocalAudioReallyPlays() {
+        assertTrue(shouldInhibitSleep(baseUi(), remoteActive = false))
+        assertFalse(shouldInhibitSleep(baseUi(playing = false), remoteActive = false), "paused")
+        assertFalse(shouldInhibitSleep(baseUi(wantPlay = false), remoteActive = false), "paused by user")
+        assertFalse(shouldInhibitSleep(baseUi(current = false), remoteActive = false), "no current track")
+        assertFalse(shouldInhibitSleep(baseUi(remoteDevice = "Phone"), remoteActive = false), "mirroring a remote device")
+        assertFalse(shouldInhibitSleep(baseUi(deviceError = -3), remoteActive = false), "output device failed")
+        assertFalse(shouldInhibitSleep(baseUi(load = Load.Resolving), remoteActive = false), "loading/buffering")
+        assertFalse(shouldInhibitSleep(baseUi(load = Load.Waiting), remoteActive = false), "waiting for stream")
+        assertFalse(shouldInhibitSleep(baseUi(load = Load.Error("x")), remoteActive = false), "load error")
+        assertFalse(shouldInhibitSleep(baseUi(), remoteActive = true), "Connect reports remote playback active")
+    }
+
+    private class FakeTray : TrayController, AutoCloseable {
+        override var isSupported: Boolean = true
+        override var isInstalled: Boolean = false
+            private set
+        var closed = false
+        var installs = 0
+        var onShow: (() -> Unit)? = null
+        var onQuit: (() -> Unit)? = null
+        var onTogglePlay: (() -> Unit)? = null
+        var onNext: (() -> Unit)? = null
+
+        override fun install(
+            onShow: () -> Unit,
+            onQuit: () -> Unit,
+            onTogglePlay: (() -> Unit)?,
+            onNext: (() -> Unit)?,
+        ): Boolean {
+            if (!isSupported) return false
+            installs++
+            this.onShow = onShow
+            this.onQuit = onQuit
+            this.onTogglePlay = onTogglePlay
+            this.onNext = onNext
+            isInstalled = true
+            return true
+        }
+
+        override fun uninstall() { isInstalled = false }
+        override fun close() { closed = true }
+    }
+
+    private class FakeHotkeys : GlobalHotkeyManager, AutoCloseable {
+        override var isSupported: Boolean = true
+        override var isActive: Boolean = false
+        override var failureReason: String? = null
+        var failNext = false
+        var unregisters = 0
+        var closed = false
+
+        override fun register(bindings: Map<String, () -> Unit>): Boolean {
+            if (!isSupported) return false
+            if (failNext || bindings.isEmpty()) {
+                failureReason = "simulated conflict"
+                isActive = false
+                return false
+            }
+            failureReason = null
+            isActive = true
+            return true
+        }
+
+        override fun unregisterAll() {
+            unregisters++
+            isActive = false
+        }
+
+        override fun close() { closed = true }
+    }
+
+    private class FakeSleep : SleepInhibitor, AutoCloseable {
+        override var isSupported: Boolean = true
+        var acquires = 0
+        var releases = 0
+        var closed = false
+        override fun acquire(reason: String): Boolean { acquires++; return true }
+        override fun release() { releases++ }
+        override fun close() { closed = true }
+    }
+
+    private class FakeEngine : AudioEngine {
+        override val version: String = "fake"
+        override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = error("no tracks")
+        override fun setTrack(track: AudioTrack?, startSample: Long) = Unit
+        override fun setNext(track: AudioTrack?) = Unit
+        override fun play(fadeMs: Int) = Unit
+        override fun pause(fadeMs: Int) = Unit
+        override fun seek(sample: Long) = Unit
+        override fun setVolume(volume: Float) = Unit
+        override fun setVocalOff(on: Boolean) = Unit
+        override fun status(): EngineStatus = EngineStatus(PlayState.STOPPED, false, 0, 0, 0, 48_000, 0, 0, 0, -1)
+        override fun pollEvent(): EngineEvent? = null
+        override fun stopDevice() = Unit
+        override fun close() = Unit
+    }
+
+    @Test
+    fun capabilityStatesRequireRealActivationAndCloseReleasesBridges() {
+        val tray = FakeTray()
+        val hotkeys = FakeHotkeys()
+        val sleep = FakeSleep()
+        val integration = DesktopIntegration(tray = tray, hotkeys = hotkeys, sleepInhibitor = sleep)
+
+        var states = integration.capabilityStates()
+        val trayBefore = assertIs<FeatureState.Unavailable>(states[FeatureKey.SYSTEM_TRAY])
+        assertEquals(ReasonCode.ADAPTER_NOT_WIRED, trayBefore.reasonCode)
+        assertFalse(trayBefore.isUsable, "a supported but not installed tray must not claim Ready")
+        val hotkeysBefore = assertIs<FeatureState.Unavailable>(states[FeatureKey.GLOBAL_HOTKEYS])
+        assertEquals(ReasonCode.DISABLED_BY_USER, hotkeysBefore.reasonCode)
+        assertIs<FeatureState.Ready>(states[FeatureKey.SLEEP_INHIBIT])
+        val media = assertIs<FeatureState.Unavailable>(states[FeatureKey.MEDIA_SESSION])
+        assertEquals(ReasonCode.ADAPTER_NOT_WIRED, media.reasonCode, "SMTC has no verified adapter yet")
+
+        assertTrue(tray.install({}, {}, {}, {}))
+        states = integration.capabilityStates()
+        assertIs<FeatureState.Ready>(states[FeatureKey.SYSTEM_TRAY])
+
+        hotkeys.failNext = true
+        assertFalse(hotkeys.register(mapOf("Ctrl+Alt+Space" to {})))
+        val failed = assertIs<FeatureState.Unavailable>(integration.capabilityStates()[FeatureKey.GLOBAL_HOTKEYS])
+        assertEquals(ReasonCode.PROBE_FAILED, failed.reasonCode)
+        assertTrue(failed.message.contains("simulated conflict"))
+
+        hotkeys.failNext = false
+        assertTrue(hotkeys.register(mapOf("Ctrl+Alt+Space" to {})))
+        assertIs<FeatureState.Ready>(integration.capabilityStates()[FeatureKey.GLOBAL_HOTKEYS])
+
+        integration.close()
+        assertTrue(integration.isClosed)
+        assertTrue(tray.closed)
+        assertTrue(hotkeys.closed)
+        assertTrue(sleep.closed)
+        assertTrue(hotkeys.unregisters >= 1)
+        assertTrue(sleep.releases >= 1)
+        integration.close() // idempotent
+        assertEquals(1, tray.installs)
+    }
+
+    @Test
+    fun graphPublishesIntegrationActivationOnlyAfterRealInstall() {
+        val dir = Files.createTempDirectory("xmusic-integration-graph-test-")
+        try {
+            val tray = FakeTray()
+            val hotkeys = FakeHotkeys()
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { FakeEngine() },
+                integrationFactory = { DesktopIntegration(tray = tray, hotkeys = hotkeys) },
+            )
+            try {
+                assertFalse(graph.integration.tray.isInstalled)
+                assertIs<FeatureState.Unavailable>(graph.capabilities.get(FeatureKey.SYSTEM_TRAY))
+                assertTrue(tray.install({}, {}, {}, {}))
+                graph.refreshIntegrationCapabilities()
+                assertIs<FeatureState.Ready>(graph.capabilities.get(FeatureKey.SYSTEM_TRAY))
+                assertTrue(hotkeys.register(mapOf("Ctrl+Alt+Space" to {})))
+                graph.refreshIntegrationCapabilities()
+                assertIs<FeatureState.Ready>(graph.capabilities.get(FeatureKey.GLOBAL_HOTKEYS))
+                graph.onForeground() // must be safe with no Connect and STOPPED playback
+            } finally {
+                graph.shutdownBlocking()
+            }
+            assertFalse(tray.isInstalled, "graph shutdown must uninstall the tray")
+            assertFalse(hotkeys.isActive, "graph shutdown must unregister hotkeys")
+        } finally {
+            Files.walk(dir).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } }
+        }
+    }
+
+    @Test
+    fun windowsSleepInhibitorVerifiesNativelyAcquiresAndReleases() {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        val inhibitor = WindowsSleepInhibitor()
+        try {
+            assertTrue(inhibitor.isSupported, "native SetThreadExecutionState self-test must succeed")
+            assertTrue(inhibitor.acquire("test playback"))
+            inhibitor.release()
+            inhibitor.release() // idempotent
+            assertTrue(inhibitor.acquire("second"))
+            inhibitor.release()
+        } finally {
+            inhibitor.close()
+        }
+        assertFalse(inhibitor.isSupported, "closed inhibitor no longer claims native support")
+        assertFalse(inhibitor.acquire("after close"))
+        inhibitor.close() // idempotent
+    }
+
+    @Test
+    fun hotkeyParserHandlesModifiersAndRejectsUnsafeCombos() {
+        assertEquals(HotkeySpec(0x0001 or 0x0002, 0x20), parseHotkey("Ctrl+Alt+Space"))
+        assertEquals(HotkeySpec(0x0002 or 0x0004, 0x78), parseHotkey("ctrl+shift+f9"))
+        assertEquals(HotkeySpec(0x0001 or 0x0002, 0x27), parseHotkey("Ctrl+Alt+Right"))
+        assertEquals(HotkeySpec(0x0001 or 0x0002, 0xB3), parseHotkey("Ctrl+Alt+MediaPlayPause"))
+        assertEquals(HotkeySpec(0x0008 or 0x0002, 'K'.code), parseHotkey("Win+Ctrl+k"))
+        assertFalse(parseHotkey("Ctrl+Alt+Space").let { it == null || (it.modifiers and 0x4000) != 0 })
+
+        assertEquals(null, parseHotkey("Space"), "plain key without modifier must be rejected")
+        assertEquals(null, parseHotkey("Ctrl+Alt+Bogus"))
+        assertEquals(null, parseHotkey("Ctrl+Alt+A+B"))
+        assertEquals(null, parseHotkey("Ctrl+Alt+F25"))
+        assertEquals(null, parseHotkey(""))
+        assertEquals(null, parseHotkey("Ctrl"))
+    }
+
+    @Test
+    fun windowsGlobalHotkeysRegisterDispatchCallbackAndRefuseConflicts() {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        val user32 = com.sun.jna.Native.load("user32", User32Hotkeys::class.java)
+        // Find a free Ctrl+Alt+Shift+Fn combo so the test never collides with common system shortcuts.
+        val combos = (9..12).map { "Ctrl+Alt+Shift+F$it" }
+        var chosen: String? = null
+        for (combo in combos) {
+            val spec = assertNotNull(parseHotkey(combo))
+            val id = 0x7A00 + combo.last().code
+            val taken = user32.RegisterHotKey(null, id, spec.modifiers or 0x4000, spec.vk)
+            if (taken) {
+                user32.UnregisterHotKey(null, id)
+                chosen = combo
+                break
+            }
+        }
+        val combo = assertNotNull(chosen, "no free test hotkey combo among $combos")
+
+        val manager = WindowsGlobalHotkeys()
+        val second = WindowsGlobalHotkeys()
+        try {
+            assertTrue(manager.isSupported)
+            assertFalse(manager.register(mapOf("Space" to {})), "invalid combo must fail before touching Win32")
+            assertFalse(manager.isActive)
+            assertNotNull(manager.failureReason)
+
+            val fired = AtomicInteger()
+            assertTrue(manager.register(mapOf(combo to { fired.incrementAndGet() })), "register failed: ${manager.failureReason}")
+            assertTrue(manager.isActive)
+            assertEquals(null, manager.failureReason)
+            assertTrue(manager.postHotkeyForTest(1), "test hook must post WM_HOTKEY to the message-loop thread")
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (fired.get() == 0 && System.nanoTime() < deadline) Thread.sleep(10)
+            assertEquals(1, fired.get(), "WM_HOTKEY callback must be dispatched on the message-loop thread")
+
+            // Another manager cannot take the same global combo; it must fail cleanly and leave the first active.
+            assertFalse(second.register(mapOf(combo to {})), "duplicate global hotkey must be refused")
+            assertFalse(second.isActive)
+            assertNotNull(second.failureReason)
+            assertTrue(manager.isActive)
+
+            manager.unregisterAll()
+            assertFalse(manager.isActive)
+            // After unregistration the combo is free again.
+            assertTrue(second.register(mapOf(combo to {})), "combo must be reusable after unregister: ${second.failureReason}")
+            assertTrue(second.isActive)
+        } finally {
+            manager.close()
+            second.close()
+        }
+        assertFalse(manager.isActive)
+        assertFalse(second.isActive)
+    }
+
+    @Test
+    fun trayControllerInstallsAndUninstallsWhenDesktopTrayExists() {
+        val tray = AwtTrayController()
+        val integration = DesktopIntegration(tray = tray)
+        try {
+            if (tray.isSupported) {
+                assertTrue(tray.install({}, {}, {}, {}), "AWT tray installation should succeed on a desktop session")
+                assertTrue(tray.isInstalled)
+                assertIs<FeatureState.Ready>(integration.capabilityStates()[FeatureKey.SYSTEM_TRAY])
+                tray.uninstall()
+                assertFalse(tray.isInstalled)
+                val state = assertIs<FeatureState.Unavailable>(integration.capabilityStates()[FeatureKey.SYSTEM_TRAY])
+                assertEquals(ReasonCode.ADAPTER_NOT_WIRED, state.reasonCode)
+            } else {
+                assertFalse(tray.install({}, {}, {}, {}), "headless/no-tray environment must not pretend to install")
+                assertFalse(tray.isInstalled)
+                val state = assertIs<FeatureState.Unavailable>(integration.capabilityStates()[FeatureKey.SYSTEM_TRAY])
+                assertEquals(ReasonCode.ADAPTER_NOT_WIRED, state.reasonCode)
+            }
+        } finally {
+            integration.close()
+        }
+        assertFalse(tray.isInstalled)
+    }
+}

@@ -9,7 +9,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -25,6 +28,7 @@ import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.connectHttpClient
 import win.milmanart.xmusic.releaseHttpClient
 import win.milmanart.xmusic.innertube.InnerTube
@@ -111,6 +115,8 @@ class DesktopGraph private constructor(
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var connectObserver: Job? = null
     private var downloadsObserver: Job? = null
+    private var sleepObserver: Job? = null
+    private val sleepHeld = AtomicBoolean(false)
 
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
@@ -118,6 +124,25 @@ class DesktopGraph private constructor(
         downloadsObserver = backgroundScope.launch {
             downloads.initState.collect {
                 runCatching { capabilities.set(FeatureKey.OFFLINE_DOWNLOADS, currentDownloadsState()) }
+            }
+        }
+        // Sleep inhibitor: acquired only while local audio really plays; released on pause/error/takeover/shutdown.
+        if (integration.sleepInhibitor.isSupported) {
+            val connectUiFlow = connect?.ui ?: MutableStateFlow(ConnectUi())
+            sleepObserver = backgroundScope.launch {
+                combine(player.ui, connectUiFlow) { ui, connectUi -> shouldInhibitSleep(ui, connectUi.remoteActive) }
+                    .distinctUntilChanged()
+                    .collect { want ->
+                        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return@collect
+                        if (want) {
+                            if (sleepHeld.compareAndSet(false, true)) {
+                                val ok = runCatching { integration.sleepInhibitor.acquire("playback") }.getOrDefault(false)
+                                if (!ok) sleepHeld.set(false)
+                            }
+                        } else if (sleepHeld.compareAndSet(true, false)) {
+                            runCatching { integration.sleepInhibitor.release() }
+                        }
+                    }
             }
         }
         val c = connect
@@ -186,6 +211,22 @@ class DesktopGraph private constructor(
         // Recompute the dynamic Connect/downloads states from the live objects so a language switch never resets them.
         val connectState = connectCapabilityState(connectConfig, connect?.ui?.value, connectPersistent)
         capabilities.setAll(desktopCapabilities(engineState, integration, connectState, currentDownloadsState()))
+    }
+
+    /** Re-publishes OS integration capability states after a tray/hotkey adapter was installed or removed. */
+    fun refreshIntegrationCapabilities() {
+        if (isShutdownComplete()) return
+        runCatching { capabilities.setAll(integration.capabilityStates()) }
+    }
+
+    /**
+     * Called when the app window becomes foreground again: drops stale preloads on network changes and lets an
+     * opt-in Connect session probe its socket/reconnect. Never forces paused playback to start.
+     */
+    fun onForeground() {
+        if (isShutdownComplete()) return
+        runCatching { player.onNetworkChanged() }
+        runCatching { connect?.onForeground() }
     }
 
     /** Human-readable (technical) reason when the native engine is unavailable; null when it is real. */
@@ -266,6 +307,11 @@ class DesktopGraph private constructor(
                 .onFailure { xlog("desktop: Connect session close failed (${it::class.simpleName})") }
         }
         backgroundScope.cancel()
+
+        // Release any held sleep inhibition before closing the native bridge (which also joins its thread).
+        sleepObserver?.cancel()
+        sleepObserver = null
+        if (sleepHeld.getAndSet(false)) runCatching { integration.sleepInhibitor.release() }
 
         runCatching { integration.close() }
             .onFailure { xlog("desktop: integration close failed (${it::class.simpleName})") }
@@ -351,6 +397,7 @@ class DesktopGraph private constructor(
             connectSecretsFactory: (Path, String) -> DesktopSecretStore = { dir, endpointId ->
                 DesktopSecretStores.connectToken(dir, endpointId)
             },
+            integrationFactory: () -> DesktopIntegration = { DesktopIntegration.noop() },
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -433,7 +480,8 @@ class DesktopGraph private constructor(
                     createdPlayer = p
                 }
 
-                val integration = DesktopIntegration.noop()
+                // Production passes DesktopIntegration.forCurrentOs(); tests/smoke default to honest no-ops.
+                val integration = integrationFactory()
 
                 // Advertised playback capability follows the real engine (updated on device errors/recovery).
                 val capsPlayback = AtomicBoolean(engine !is UnavailableAudioEngine)

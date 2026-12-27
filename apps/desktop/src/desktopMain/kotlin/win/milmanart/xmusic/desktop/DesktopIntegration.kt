@@ -4,6 +4,8 @@ import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.player.Load
+import win.milmanart.xmusic.player.PlayerUi
 
 /**
  * Data pushed to an OS media-session bridge (Windows SMTC, macOS Now Playing, Linux MPRIS).
@@ -18,13 +20,19 @@ data class MediaSessionState(
 )
 
 /**
- * System tray contract (Windows notification area / macOS status item). A future adapter can close the
- * window to tray and restore it via [install] callbacks; the no-op implementation reports unsupported.
+ * System tray contract (Windows notification area / macOS status item). A working adapter installs an icon
+ * whose menu can restore the window, toggle playback, skip to the next track and quit; close-to-tray is only
+ * honoured by the host when [isInstalled] is true and the user preference allows it.
  */
 interface TrayController {
     val isSupported: Boolean
     val isInstalled: Boolean
-    fun install(onShow: () -> Unit, onQuit: () -> Unit): Boolean
+    fun install(
+        onShow: () -> Unit,
+        onQuit: () -> Unit,
+        onTogglePlay: (() -> Unit)? = null,
+        onNext: (() -> Unit)? = null,
+    ): Boolean
     fun uninstall()
 }
 
@@ -35,6 +43,13 @@ interface TrayController {
  */
 interface GlobalHotkeyManager {
     val isSupported: Boolean
+
+    /** True only while the OS actually holds every requested hotkey registration. */
+    val isActive: Boolean get() = false
+
+    /** Human-readable technical reason of the last failed registration (null when none/disabled). */
+    val failureReason: String? get() = null
+
     fun register(bindings: Map<String, () -> Unit>): Boolean
     fun unregisterAll()
 }
@@ -64,7 +79,12 @@ interface PowerEventMonitor {
 object NoopTrayController : TrayController {
     override val isSupported: Boolean = false
     override val isInstalled: Boolean = false
-    override fun install(onShow: () -> Unit, onQuit: () -> Unit): Boolean = false
+    override fun install(
+        onShow: () -> Unit,
+        onQuit: () -> Unit,
+        onTogglePlay: (() -> Unit)?,
+        onNext: (() -> Unit)?,
+    ): Boolean = false
     override fun uninstall() = Unit
 }
 
@@ -99,10 +119,11 @@ object NoopPowerEventMonitor : PowerEventMonitor {
 /**
  * Collection point for OS integration bridges of the desktop client.
  *
- * The interfaces above are the seams for future adapters (Windows tray + RegisterHotKey + SMTC,
- * macOS status item + Now Playing); in the first runnable desktop slice every bridge is the honest
- * no-op implementation: nothing is registered with the OS, no fake state is reported, and the
- * corresponding capabilities are published as `Unavailable(ADAPTER_NOT_WIRED, ...)`.
+ * Bridges are independent seams: a platform adapter is activated only when it really works (tray installed,
+ * hotkeys registered, native sleep call verified); everything else stays a no-op and is reported as
+ * `Unavailable` with a stable [ReasonCode]. On Windows [forCurrentOs] uses real AWT tray, JNA `RegisterHotKey`
+ * and JNA `SetThreadExecutionState` adapters; SMTC and power broadcasts still have no production adapter and
+ * stay honest no-ops.
  */
 class DesktopIntegration(
     val tray: TrayController = NoopTrayController,
@@ -118,8 +139,8 @@ class DesktopIntegration(
 
     /**
      * Releases every bridge (uninstalls tray, unregisters hotkeys, clears media session, releases the sleep
-     * inhibitor, stops power monitoring). Idempotent and thread-safe; a failing adapter never prevents the
-     * remaining bridges from closing.
+     * inhibitor, stops power monitoring and joins native worker threads). Idempotent and thread-safe; a failing
+     * adapter never prevents the remaining bridges from closing.
      */
     fun close() {
         synchronized(lock) {
@@ -127,45 +148,123 @@ class DesktopIntegration(
             closed = true
         }
         runCatching { tray.uninstall() }
+        runCatching { (tray as? AutoCloseable)?.close() }
         runCatching { hotkeys.unregisterAll() }
+        runCatching { (hotkeys as? AutoCloseable)?.close() }
         runCatching { mediaSession.clear() }
         runCatching { sleepInhibitor.release() }
+        runCatching { (sleepInhibitor as? AutoCloseable)?.close() }
         runCatching { powerEvents.stop() }
     }
 
-    /** Honest capability states for the integration surfaces, derived from what each bridge really supports. */
+    /** Honest capability states for the integration surfaces, derived from what each bridge really achieved. */
     fun capabilityStates(): Map<FeatureKey, FeatureState> {
         val ru = Lang.isRu
         fun msg(ruText: String, enText: String) = if (ru) ruText else enText
-        fun state(supported: Boolean, readyDetail: String, ruText: String, enText: String): FeatureState =
-            if (supported) FeatureState.Ready(readyDetail)
-            else FeatureState.Unavailable(ReasonCode.ADAPTER_NOT_WIRED, msg(ruText, enText))
+
+        val trayState: FeatureState = when {
+            tray.isInstalled -> FeatureState.Ready("tray")
+            tray.isSupported -> FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                msg(
+                    "Значок в трее не установлен; закрытие окна завершает приложение",
+                    "Tray icon is not installed; closing the window quits the app",
+                ),
+            )
+            else -> FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                msg(
+                    "Системный трей не подключён: окно закрывается с приложением",
+                    "System tray adapter is not wired; closing the window quits the app",
+                ),
+            )
+        }
+        val hotkeysState: FeatureState = when {
+            hotkeys.isActive -> FeatureState.Ready("global-hotkeys")
+            hotkeys.isSupported -> {
+                val reason = hotkeys.failureReason
+                FeatureState.Unavailable(
+                    if (reason != null) ReasonCode.PROBE_FAILED else ReasonCode.DISABLED_BY_USER,
+                    if (reason != null) {
+                        msg(
+                            "Глобальные горячие клавиши недоступны: $reason",
+                            "Global hotkeys are unavailable: $reason",
+                        )
+                    } else {
+                        msg(
+                            "Глобальные горячие клавиши выключены; включите hotkeys.enabled=1 в профиле",
+                            "Global hotkeys are off; set hotkeys.enabled=1 in the profile to enable them",
+                        )
+                    },
+                )
+            }
+            else -> FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                msg(
+                    "Глобальные горячие клавиши не подключены; работают только сочетания внутри окна",
+                    "OS-global hotkeys are not wired; only in-window shortcuts work",
+                ),
+            )
+        }
+        val mediaState: FeatureState = if (mediaSession.isSupported) {
+            FeatureState.Ready("media-session")
+        } else {
+            FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                msg(
+                    "Системная медиасессия (SMTC/Now Playing/MPRIS) не подключена",
+                    "OS media session bridge (SMTC/Now Playing/MPRIS) is not wired",
+                ),
+            )
+        }
+        val sleepState: FeatureState = if (sleepInhibitor.isSupported) {
+            FeatureState.Ready("sleep-inhibit")
+        } else {
+            FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                msg(
+                    "Продление сна во время воспроизведения не подключено",
+                    "Sleep inhibitor during playback is not wired",
+                ),
+            )
+        }
         return linkedMapOf(
-            FeatureKey.SYSTEM_TRAY to state(
-                tray.isSupported, "tray",
-                "Системный трей не подключён: окно закрывает приложение",
-                "System tray adapter is not wired; closing the window quits the app",
-            ),
-            FeatureKey.GLOBAL_HOTKEYS to state(
-                hotkeys.isSupported, "global-hotkeys",
-                "Глобальные горячие клавиши ОС не подключены; работают только сочетания внутри окна",
-                "OS-global hotkeys are not wired; only in-window shortcuts work",
-            ),
-            FeatureKey.MEDIA_SESSION to state(
-                mediaSession.isSupported, "media-session",
-                "Системная медиасессия (SMTC/Now Playing/MPRIS) не подключена",
-                "OS media session bridge (SMTC/Now Playing/MPRIS) is not wired",
-            ),
-            FeatureKey.SLEEP_INHIBIT to state(
-                sleepInhibitor.isSupported, "sleep-inhibit",
-                "Блокировка сна во время воспроизведения не подключена",
-                "Sleep inhibitor during playback is not wired",
-            ),
+            FeatureKey.SYSTEM_TRAY to trayState,
+            FeatureKey.GLOBAL_HOTKEYS to hotkeysState,
+            FeatureKey.MEDIA_SESSION to mediaState,
+            FeatureKey.SLEEP_INHIBIT to sleepState,
         )
     }
 
     companion object {
-        /** All-no-op integration for the first desktop slice. */
+        /** All-no-op integration (tests, non-Windows platforms, smoke runs). */
         fun noop(): DesktopIntegration = DesktopIntegration()
+
+        /**
+         * Real OS adapters for the current platform. Windows gets the AWT tray, JNA RegisterHotKey and JNA
+         * SetThreadExecutionState; SMTC and WM_POWERBROADCAST stay no-ops until a verified adapter exists.
+         */
+        fun forCurrentOs(os: DesktopOs = DesktopOs.current()): DesktopIntegration =
+            if (os == DesktopOs.WINDOWS) {
+                DesktopIntegration(
+                    tray = AwtTrayController(),
+                    hotkeys = WindowsGlobalHotkeys(),
+                    mediaSession = NoopMediaSessionBridge,
+                    sleepInhibitor = WindowsSleepInhibitor(),
+                    powerEvents = NoopPowerEventMonitor,
+                )
+            } else {
+                noop()
+            }
     }
 }
+
+/**
+ * True only while local audio is really playing without a remote/connect mirror, an output-device error or a
+ * loading/buffering state. The graph uses it to acquire the sleep inhibitor and releases it on pause, error,
+ * takeover, buffering or shutdown. Never holds the display awake.
+ */
+fun shouldInhibitSleep(ui: PlayerUi, remoteActive: Boolean): Boolean =
+    ui.playing && ui.wantPlay && ui.current != null &&
+        ui.remoteDevice == null && ui.audioDeviceError == null &&
+        ui.load == Load.Idle && !remoteActive
