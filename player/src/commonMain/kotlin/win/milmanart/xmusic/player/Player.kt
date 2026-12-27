@@ -35,6 +35,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlin.concurrent.Volatile
+import kotlin.random.Random
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.platformLocked
 import win.milmanart.xmusic.audio.AudioEngine
@@ -51,6 +52,7 @@ import win.milmanart.xmusic.connect.remoteTrackIndex
 import win.milmanart.xmusic.connect.RemoteState
 import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.innertube.AudioNetworkSpeed
+import win.milmanart.xmusic.innertube.AudioTier
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.InnerTubeException
 import win.milmanart.xmusic.innertube.Quality
@@ -68,6 +70,9 @@ import win.milmanart.xmusic.personalization.telemetryJson
 import win.milmanart.xmusic.topFrame
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
+
+/** Which device hosts this player: PC local choices are recorded as [ChoiceOrigin.PC_LOCAL], phones keep the old origin. */
+enum class HostDeviceKind { PHONE, PC }
 
 /** What the stream is doing right now; the player bar shows it in place of the artist line (as on the PC). */
 sealed interface Load {
@@ -137,13 +142,22 @@ data class ResumePoint(
  * RAM rule (docs/ARCHITECTURE.md §4.5): the current track plus the beginning of the next one.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-class Player(private val yt: InnerTube, private val http: HttpClient, private val engine: AudioEngine) {
+class Player(
+    private val yt: InnerTube,
+    private val http: HttpClient,
+    private val engine: AudioEngine,
+    private val hostDeviceKind: HostDeviceKind = HostDeviceKind.PHONE,
+) {
     var downloads: Downloads? = null
     private val listens = ListenMeter()
     private val serial = Dispatchers.Default.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + serial + crashLogger("player"))
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("player"))
-    private val audioNetwork = AudioNetworkSpeed()
+    internal val audioNetwork = AudioNetworkSpeed()
+
+    /** Local choices (play, queue start, autoplay, local take-over) carry the host's origin. */
+    private fun localOrigin(): ChoiceOrigin =
+        if (hostDeviceKind == HostDeviceKind.PC) ChoiceOrigin.PC_LOCAL else ChoiceOrigin.PHONE_LOCAL
     private val shutdownLock = Any()
     @Volatile private var closed = false
 
@@ -172,6 +186,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             volumeHudJob = null
             volumePublishJob?.cancel()
             volumePublishJob = null
+            warmJob?.cancel()
+            warmJob = null
             val scopeJob = scope.coroutineContext[Job]
             val ioJob = ioScope.coroutineContext[Job]
             scopeJob?.cancel()
@@ -204,6 +220,29 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (closed) return
         audioNetwork.reset()
         scope.launch { if (quality == Quality.AUTO) dropNext() }
+    }
+
+    /** Optional resolver cache warmer (wired to InnerTube.warm in the host): best-effort, cancelled/replaced per track. */
+    var streamWarmer: (suspend (videoId: String, quality: Quality, tier: AudioTier) -> Unit)? = null
+    private var warmJob: Job? = null
+    private var warmVideoId: String? = null
+    private var warmAtMs = 0L
+
+    /** Warms the stream cache for [videoId] in the background; the same id within 30 s is ignored, a new one cancels the old. */
+    fun warmTrack(videoId: String) {
+        if (closed) return
+        val id = videoId.trim()
+        if (id.isEmpty()) return
+        val warmer = streamWarmer ?: return
+        val now = Platform.monoMs()
+        if (id == warmVideoId && now - warmAtMs < 30_000L) return
+        warmJob?.cancel()
+        warmVideoId = id
+        warmAtMs = now
+        val q = quality
+        warmJob = ioScope.launch {
+            runCatching { warmer(id, q, audioNetwork.tier(q)) }
+        }
     }
 
     private val _ui = MutableStateFlow(PlayerUi())
@@ -407,6 +446,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val track: AudioTrack,
         val loader: StreamLoader,
         val quality: Quality,
+        /** Target index in the queue when this slot was created (gapless switch lands here, not at old index + 1). */
+        val queueIndex: Int,
     ) {
         fun close() {
             loader.cancel()
@@ -421,6 +462,14 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private var preloadDeniedSongId: String? = null
     private var opening: Job? = null
     private var radioFor: String? = null
+    private var radioGeneration = 0L
+    /** Shuffle index chosen ahead for a gapless preload; cleared whenever the queue/next slot changes. */
+    private var plannedShuffleNext: Int? = null
+    @Volatile private var failedInRow = 0
+    private var stallsInTrack = 0
+    private var lastStallCountedMs = 0L
+    /** Test seam for radio results; when null the real InnerTube.radio is used. */
+    internal var radioProvider: (suspend (videoId: String) -> List<Song>)? = null
 
     // Connect (phase M2): the link itself is in ConnectClient; here only the player side of it.
     private val connectJson = Json { encodeDefaults = true; explicitNulls = false }
@@ -431,6 +480,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     @Volatile private var takeOverInFlight = false
     private var localSnapshot: Pair<PlayerUi, Progress>? = null
     private var publishedQueueIds: List<String> = emptyList()
+    private var publishedContext: String? = null
     private var publishedWindowStart = 0
     /** The account's saved place is taken at most once per process: a reconnect's `welcome` never moves the player. */
     private var serverResumeChecked = false
@@ -445,6 +495,36 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     @Volatile private var repeatMode: String = "off"
     @Volatile private var shuffleOn: Boolean = false
     var onQualityChanged: ((Quality) -> Unit)? = null
+
+    /** Current playback position in ms (engine cursor when this track is loaded, else the shown position). */
+    private fun currentPositionMs(): Long =
+        transportPosition(_ui.value, engine.status()).coerceAtLeast(0L)
+
+    /**
+     * Changes the audio quality. With [applyNow] the current local track is reopened at the current position so the new
+     * quality takes effect immediately; a remote active device gets a `set_quality` command instead.
+     */
+    fun setQuality(q: Quality, applyNow: Boolean = false) {
+        if (closed) return
+        val c = connect
+        if (c != null && c.ui.value.remoteActive) {
+            c.sendCmd("set_quality", buildJsonObject { put("quality", q.name.lowercase()) })
+            quality = q
+            onQualityChanged?.invoke(q)
+            return
+        }
+        quality = q
+        onQualityChanged?.invoke(q)
+        if (applyNow && cur != null && !remoteMirror && _ui.value.current != null) {
+            val pos = currentPositionMs()
+            scope.launch {
+                if (closed) return@launch
+                val u = _ui.value
+                if (cur == null || remoteMirror || u.current == null) return@launch
+                startAt(u.index, pos, autoplay = u.wantPlay)
+            }
+        }
+    }
 
     // Vocal removal (phase M3): the mode lives here, the offload link lives in OffloadClient.
     private var offload: OffloadClient? = null
@@ -524,6 +604,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     tickRemote(c)
                 } else if (presence.ready && !wasReady && _ui.value.wantPlay && _ui.value.current != null) {
                     publishedQueueIds = emptyList()
+                    publishedContext = null
                     val pendingTs = offlineActionTs
                     offlineActionTs = 0L
                     val force = pendingTs > c.state.value.lastActionTs
@@ -673,12 +754,14 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             }
         }
         val ids = window.items.map { it.videoId }
-        val queue = if (ids == publishedQueueIds) {
+        val context = remoteQueueContext()
+        val queue = if (ids == publishedQueueIds && context == publishedContext) {
             null
         } else {
             publishedQueueIds = ids
+            publishedContext = context
             publishedWindowStart = window.start
-            RemoteQueue(context = null, items = window.items)
+            RemoteQueue(context = context, items = window.items)
         }
         c.publish(
             patch,
@@ -686,13 +769,24 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             actionTs = actionTs,
             forceLastAction = forceLastAction,
             onResult = if (queue != null) {
-                { ok -> if (!ok && publishedQueueIds == ids) publishedQueueIds = emptyList() }
+                { ok ->
+                    if (!ok && publishedQueueIds == ids && publishedContext == context) {
+                        publishedQueueIds = emptyList()
+                        publishedContext = null
+                    }
+                }
             } else null,
         )
         lastPublishedBuffering = buffering
         lastPublishedMetadata = metadata
         lastPublishAt = Platform.monoMs()
     }
+
+    /** Shared queue context: "radio" while this host is playing a song's radio, otherwise null. */
+    internal fun remoteQueueContext(): String? = if (radioFor != null) "radio" else null
+
+    /** Current radio request generation (bumped by playSong/playQueue/setQueue); stale responses are dropped. */
+    internal fun radioGenerationNow(): Long = radioGeneration
 
     private fun qualityName(): String = when (quality) {
         Quality.HIGH -> "high"
@@ -767,6 +861,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     /** Plays [song] and continues with YouTube Music's radio for it. */
     fun playSong(song: Song, selection: SelectionMeta = SelectionMeta(source = ChoiceSource.SEARCH)) {
         if (closed) return
+        radioGeneration++
+        failedInRow = 0
         val remoteActive = connect?.ui?.value?.remoteActive == true
         Telemetry.log(
             "play_song",
@@ -797,11 +893,12 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 syncRemoteMirror()
                 if (!remoteMirror) {
                     if (recordChoice) {
-                        choiceTracker?.onChoice(song.videoId, song.title, song.durationMs, ChoiceOrigin.PHONE_LOCAL, selection)
+                        choiceTracker?.onChoice(song.videoId, song.title, song.durationMs, localOrigin(), selection)
                     }
+                    failedInRow = 0
                     setQueue(listOf(song), 0)
                     radioFor = song.videoId
-                    launchRadio(song.videoId)
+                    launchRadio(song.videoId, radioGeneration)
                 }
             }
         }
@@ -822,6 +919,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         selection: SelectionMeta = SelectionMeta(source = ChoiceSource.PLAYLIST),
     ) {
         if (closed) return
+        radioGeneration++
+        failedInRow = 0
         val chosen = songs.getOrNull(index)
         Telemetry.log(
             "play_queue",
@@ -853,8 +952,9 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 syncRemoteMirror()
                 if (!remoteMirror) {
                     if (recordChoice && chosen != null) {
-                        choiceTracker?.onChoice(chosen.videoId, chosen.title, chosen.durationMs, ChoiceOrigin.PHONE_LOCAL, selection)
+                        choiceTracker?.onChoice(chosen.videoId, chosen.title, chosen.durationMs, localOrigin(), selection)
                     }
+                    failedInRow = 0
                     radioFor = null
                     setQueue(songs, index)
                 }
@@ -899,6 +999,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     /** Pressing play while another device plays but is paused takes playback over here (§6.6). */
     fun play() {
         if (closed) return
+        failedInRow = 0
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
             if (!c.state.value.isPlaying) takeOver(c)
@@ -983,6 +1084,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     fun next() {
         if (closed) return
+        failedInRow = 0
         Telemetry.log(
             "skip_next",
             source = "PLAYER",
@@ -1008,6 +1110,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     fun prev() {
         if (closed) return
+        failedInRow = 0
         Telemetry.log(
             "skip_prev",
             source = "PLAYER",
@@ -1031,6 +1134,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     fun jump(index: Int) {
         if (closed) return
+        failedInRow = 0
         Telemetry.log(
             "queue_jump",
             source = "PLAYER",
@@ -1116,21 +1220,25 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             return
         }
         noteOfflineAction()
-        scope.launch {
-            val u = _ui.value
-            if (u.queue.isEmpty()) setQueue(listOf(song), 0)
-            else {
-                val trackId = u.current?.videoId
-                val at = nextInsertAt?.takeIf { nextInsertTrackId == trackId && it in 0..u.queue.size }
-                    ?: (u.index + 1).coerceIn(0, u.queue.size)
-                val q = u.queue.toMutableList().apply { add(at, song) }
-                _ui.update { it.copy(queue = q) }
-                nextInsertAt = at + 1
-                nextInsertTrackId = trackId
-                if (at == u.index + 1) dropNext()
-                publishState()
-            }
+        scope.launch { insertPlayNextLocal(song) }
+    }
+
+    /** Inserts [song] into the FIFO play-next cursor: the first goes after the current track, later ones after those. */
+    private fun insertPlayNextLocal(song: Song) {
+        val u = _ui.value
+        if (u.queue.isEmpty()) {
+            setQueue(listOf(song), 0)
+            return
         }
+        val trackId = u.current?.videoId
+        val at = nextInsertAt?.takeIf { nextInsertTrackId == trackId && it in 0..u.queue.size }
+            ?: (u.index + 1).coerceIn(0, u.queue.size)
+        val q = u.queue.toMutableList().apply { add(at, song) }
+        _ui.update { it.copy(queue = q) }
+        nextInsertAt = at + 1
+        nextInsertTrackId = trackId
+        if (at == u.index + 1) dropNext()
+        publishState()
     }
 
     fun removeAt(index: Int) {
@@ -1181,6 +1289,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         scope.launch {
             repeatMode = clean
             _ui.update { it.copy(repeat = clean) }
+            plannedShuffleNext = null
+            dropNext()
             publishState()
         }
     }
@@ -1207,6 +1317,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         scope.launch {
             shuffleOn = on
             _ui.update { it.copy(shuffle = on) }
+            plannedShuffleNext = null
+            dropNext()
             publishState()
         }
     }
@@ -1539,6 +1651,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     // ---- internals (serial dispatcher) ----
 
     private fun setQueue(songs: List<Song>, index: Int, posMs: Long = 0, autoplay: Boolean = true) {
+        radioGeneration++
         _ui.update { it.copy(queue = songs, index = index) }
         dropNext()
         startAt(index, posMs, autoplay)
@@ -1581,6 +1694,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     private fun nextNow() {
+        failedInRow = 0
         val u = _ui.value
         val n = u.queue.size
         if (n <= 0) return
@@ -1596,6 +1710,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     private fun prevNow() {
+        failedInRow = 0
         val u = _ui.value
         if (_progress.value.positionMs > 3000 || u.index <= 0) {
             seekNow(0)
@@ -1605,11 +1720,13 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     }
 
     private fun jumpNow(index: Int) {
+        failedInRow = 0
         if (index in _ui.value.queue.indices) startAt(index, 0)
     }
 
     private fun playNow() {
         if (closed) return
+        failedInRow = 0
         Telemetry.log(
             "play",
             source = "PLAYER",
@@ -1696,6 +1813,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         seekTarget = -1
         seekApplied = true
         firstAudioPending = true
+        stallsInTrack = 0
         xlog("open ${song.videoId} \"${song.title}\" at $posMs ms")
         _ui.update { it.copy(index = index, load = Load.Resolving, wantPlay = autoplay, badge = null,
             premium = false, focusBadge = null, vocalReady = false) }
@@ -1707,7 +1825,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (automatic) {
             choiceTracker?.onChoice(
                 song.videoId, song.title, song.durationMs,
-                ChoiceOrigin.PHONE_LOCAL, SelectionMeta(source = ChoiceSource.AUTOPLAY),
+                localOrigin(), SelectionMeta(source = ChoiceSource.AUTOPLAY),
             )
         }
         publishState(positionMs = posMs, playingOverride = autoplay)
@@ -1720,7 +1838,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         dropNext()
         opening = scope.launch {
             try {
-                val slot = open(song, fetchLimitMs = 0, replacement)
+                val slot = open(song, fetchLimitMs = 0, replacement, queueIndex = index)
                 install(slot, _progress.value.positionMs)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -1728,6 +1846,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     stopForYouTubeSignIn()
                     return@launch
                 }
+                if (closed || _ui.value.index != index) return@launch
                 val msg = e.message ?: e.toString()
                 Telemetry.log(
                     "track_error",
@@ -1742,13 +1861,33 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                         if (Telemetry.isDetailed()) put("message", msg.take(300))
                     },
                 )
+                failedInRow++
                 _ui.update { it.copy(load = Load.Error(msg)) }
                 _toasts.tryEmit(msg)
-                delay(2500)
-                val u = _ui.value
-                if (u.index == index && index + 1 < u.queue.size) startAt(index + 1, 0)
+                val nextIdx = failureNextIndex(index)
+                if (failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
+                    delay(2500)
+                    if (!closed && _ui.value.index == index) {
+                        startAt(nextIdx, 0, autoplay = true, automatic = true)
+                    }
+                } else {
+                    engine.pause(60)
+                    _ui.update { it.copy(wantPlay = false, load = Load.Error(msg)) }
+                    _toasts.tryEmit(tr(
+                        "Воспроизведение остановлено после нескольких ошибок подряд",
+                        "Playback stopped after consecutive track errors",
+                    ))
+                    publishState(playingOverride = false)
+                }
             }
         }
+    }
+
+    /** Next queue index to skip to after a resolve/stream failure; repeat-one and the end of the queue stop instead. */
+    private fun failureNextIndex(index: Int): Int? {
+        val size = _ui.value.queue.size
+        if (size <= 0 || repeatMode == "one") return null
+        return nextIndexFor(size, index, repeatMode, shuffleOn)
     }
 
     private fun stopForYouTubeSignIn() {
@@ -1795,7 +1934,12 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         offload?.onTrackClosed()  // the offload client reopens a job for the new track on its next tick
     }
 
-    private suspend fun open(song: Song, fetchLimitMs: Long, replacement: StreamInfo? = null): Slot {
+    private suspend fun open(
+        song: Song,
+        fetchLimitMs: Long,
+        replacement: StreamInfo? = null,
+        queueIndex: Int = -1,
+    ): Slot {
         if (closed) throw CancellationException("player shut down")
         val requestedQuality = quality
         val local = if (replacement == null) downloads?.open(song.videoId) else null
@@ -1821,7 +1965,29 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                         }
                     }
                 } else {
-                    _toasts.tryEmit(e.message ?: e.toString())
+                    scope.launch {
+                        if (nxt?.track === t) {
+                            dropNext()
+                        } else if (cur?.track === t && !remoteMirror && opening?.isActive != true) {
+                            val msg = e.message ?: e.toString()
+                            xlog("stream_fatal ${song.videoId}: $msg")
+                            _ui.update { it.copy(load = Load.Error(msg)) }
+                            _toasts.tryEmit(msg)
+                            failedInRow++
+                            val nextIdx = failureNextIndex(_ui.value.index)
+                            if (failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
+                                startAt(nextIdx, 0, autoplay = true, automatic = true)
+                            } else {
+                                engine.pause(60)
+                                _ui.update { it.copy(wantPlay = false) }
+                                _toasts.tryEmit(tr(
+                                    "Воспроизведение остановлено после нескольких ошибок подряд",
+                                    "Playback stopped after consecutive track errors",
+                                ))
+                                publishState(playingOverride = false)
+                            }
+                        }
+                    }
                 }
             },
             onReplacement = { fresh ->
@@ -1842,13 +2008,14 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             },
         )
         loader.start()
-        return Slot(song, s, t, loader, requestedQuality)
+        return Slot(song, s, t, loader, requestedQuality, queueIndex)
     }
 
     private fun dropNext() {
         preloading?.cancel()
         preloading = null
         preloadDeniedSongId = null
+        plannedShuffleNext = null
         nxt?.close()
         nxt = null
         engine.setNext(null)
@@ -1860,13 +2027,22 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         val u = _ui.value
         val slot = cur ?: return
         if (nxt != null || preloading?.isActive == true || opening?.isActive == true) return
-        val nextSong = u.queue.getOrNull(u.index + 1) ?: return
+        if (u.queue.isEmpty()) return
+        val nextIdx: Int = when {
+            repeatMode == "one" -> u.index.takeIf { it in u.queue.indices }
+            shuffleOn -> plannedShuffleNext?.takeIf { it in u.queue.indices && it != u.index }
+                ?: nextIndexFor(u.queue.size, u.index, repeatMode, true)?.also { plannedShuffleNext = it }
+            u.index + 1 < u.queue.size -> u.index + 1
+            repeatMode == "all" -> 0
+            else -> null
+        } ?: return
+        val nextSong = u.queue.getOrNull(nextIdx) ?: return
         if (nextSong.videoId == preloadDeniedSongId || durMs <= 0 || durMs - posMs > 30_000) return
         preloading = scope.launch {
             try {
-                val s = open(nextSong, fetchLimitMs = 30_000)
-                if (_ui.value.queue.getOrNull(_ui.value.index + 1)?.videoId == nextSong.videoId &&
-                    cur === slot && s.quality == quality
+                val s = open(nextSong, fetchLimitMs = 30_000, queueIndex = nextIdx)
+                if (_ui.value.queue.getOrNull(nextIdx)?.videoId == nextSong.videoId &&
+                    cur === slot && s.quality == quality && nxt == null
                 ) {
                     nxt = s
                     engine.setNext(s.track)
@@ -1880,22 +2056,30 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         }
     }
 
-    private fun launchRadio(videoId: String) {
+    private fun launchRadio(videoId: String, gen: Long = radioGeneration) {
         if (closed) return
+        val provider = radioProvider
         ioScope.launch {
-            val more = runCatching { yt.radio(videoId) }.getOrDefault(emptyList())
-            scope.launch {
-                if (radioFor != videoId && _ui.value.queue.lastOrNull()?.videoId != videoId) return@launch
-                val add = more.dedupeSongs(existing = _ui.value.queue)
-                if (add.isNotEmpty()) {
-                    // One atomic change: a radio appends forever, so the played tail is dropped in the same update.
-                    _ui.update {
-                        val (queue, index) = trimPlayed(it.queue + add, it.index, RADIO_KEEP_PLAYED)
-                        it.copy(queue = queue, index = index)
-                    }
-                    if (_ui.value.current != null) publishState()
-                }
+            val more = runCatching {
+                if (provider != null) provider(videoId) else yt.radio(videoId)
+            }.getOrDefault(emptyList())
+            scope.launch { applyRadioResult(videoId, gen, more) }
+        }
+    }
+
+    /** Appends a radio result only while it belongs to the current playback generation and radio. */
+    internal suspend fun applyRadioResult(videoId: String, gen: Long, more: List<Song>) = withContext(serial) {
+        if (closed) return@withContext
+        if (gen != radioGeneration) return@withContext
+        if (radioFor != videoId && _ui.value.queue.lastOrNull()?.videoId != videoId) return@withContext
+        val add = more.dedupeSongs(existing = _ui.value.queue)
+        if (add.isNotEmpty()) {
+            // One atomic change: a radio appends forever, so the played tail is dropped in the same update.
+            _ui.update {
+                val (queue, index) = trimPlayed(it.queue + add, it.index, RADIO_KEEP_PLAYED)
+                it.copy(queue = queue, index = index)
             }
+            if (_ui.value.current != null) publishState()
         }
     }
 
@@ -1903,20 +2087,18 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
 
     /** The slice of the queue that goes to Connect: at most 200 items, halved while its JSON is over the broker cap. */
     private fun connectQueueWindow(queue: List<Song>, index: Int, prevStart: Int?): QueueWindow {
-        var max = CONNECT_QUEUE_ITEMS
-        var start = connectWindow(queue.size, index, prevStart, max)
-        while (true) {
-            val items = queue.subList(start, minOf(queue.size, start + max)).toList()
-            if (max <= CONNECT_QUEUE_MIN_ITEMS ||
-                connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), items)
-                    .toString().encodeToByteArray().size <= CONNECT_QUEUE_MAX_BYTES
-            ) {
-                return QueueWindow(start, items)
-            }
-            max = (max / 2).coerceAtLeast(CONNECT_QUEUE_MIN_ITEMS)
-            // The smaller window must still hold the current track: centre it on the index.
-            start = (index - max / 2).coerceIn(0, (queue.size - max).coerceAtLeast(0))
-        }
+        val (start, items) = fitConnectWindow(
+            queue = queue,
+            index = index,
+            prevStart = prevStart,
+            maxItems = CONNECT_QUEUE_ITEMS,
+            maxBytes = CONNECT_QUEUE_MAX_BYTES,
+            measureBytes = { list ->
+                connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), list)
+                    .toString().encodeToByteArray().size
+            },
+        )
+        return QueueWindow(start, items)
     }
 
     // ---- Connect: handler hooks (the active device executes remote commands) ----
@@ -1992,9 +2174,12 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 true
             }
             "set_queue" -> {
-                val items = parseItems(args["queue"] as? JsonObject)
+                val qobj = args["queue"] as? JsonObject
+                val items = parseItems(qobj)
                 if (items.isEmpty()) return@withContext false
                 val idx = (args.optInt("index") ?: 0).coerceIn(0, items.lastIndex)
+                val ctx = qobj?.optString("context")
+                radioFor = if (ctx == "radio") items.lastOrNull()?.videoId else null
                 setQueue(items, idx, (args.optLong("position_ms") ?: 0).coerceAtLeast(0), args.optBool("play") ?: true)
                 true
             }
@@ -2038,8 +2223,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     "auto" -> Quality.AUTO
                     else -> return@withContext false
                 }
-                quality = q
-                onQualityChanged?.invoke(q)
+                setQuality(q, applyNow = cur != null)
                 publishState()
                 true
             }
@@ -2048,6 +2232,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 if (mode !in listOf("off", "all", "one")) return@withContext false
                 repeatMode = mode!!
                 _ui.update { it.copy(repeat = mode) }
+                plannedShuffleNext = null
+                dropNext()
                 publishState()
                 true
             }
@@ -2055,6 +2241,8 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                 val on = args.optBool("on") ?: return@withContext false
                 shuffleOn = on
                 _ui.update { it.copy(shuffle = on) }
+                plannedShuffleNext = null
+                dropNext()
                 publishState()
                 true
             }
@@ -2073,16 +2261,20 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     private fun insertConnectItem(el: JsonElement?, asNext: Boolean): Boolean {
         if (closed) return false
         val song = parseSong(el) ?: return false
+        if (asNext) {
+            insertPlayNextLocal(song)
+            return true
+        }
         val u = _ui.value
         if (u.queue.isEmpty()) {
             setQueue(listOf(song), 0)
             return true
         }
         val q = u.queue.toMutableList()
-        val at = (if (asNext) u.index + 1 else q.size).coerceIn(0, q.size)
+        val at = q.size
         q.add(at, song)
         _ui.update { it.copy(queue = q) }
-        if (asNext || at == u.index + 1) dropNext()
+        if (at == u.index + 1) dropNext()
         publishState()
         return true
     }
@@ -2132,7 +2324,9 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             put("track_id", song.videoId)
             put("index", u.index - window.start)
             if (u.queue.isNotEmpty()) {
+                val context = remoteQueueContext()
                 put("queue", buildJsonObject {
+                    if (context != null) put("context", context)
                     put("items", connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), window.items))
                 })
             }
@@ -2144,9 +2338,29 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (closed) return@withContext false
         val shared = queue.items
         val current = _ui.value.queue
-        val items = shared.takeIf { it.remoteTrackIndex(state) >= 0 } ?: current
-        val idx = items.remoteTrackIndex(state)
-        if (idx < 0) return@withContext false
+        val sharedIdx = shared.remoteTrackIndex(state)
+        val currentIdx = current.remoteTrackIndex(state)
+        val frozenTrackId = state.trackId
+        val items: List<Song>
+        val idx: Int
+        when {
+            sharedIdx >= 0 -> {
+                items = shared
+                idx = sharedIdx
+            }
+            currentIdx >= 0 -> {
+                items = current
+                idx = currentIdx
+            }
+            frozenTrackId != null -> {
+                // The queue did not carry the frozen track: synthesise a one-track queue so the take-over still works.
+                items = listOf(
+                    Song(videoId = frozenTrackId, title = frozenTrackId, durationMs = state.playbackMeta?.durationMs ?: 0L),
+                )
+                idx = 0
+            }
+            else -> return@withContext false
+        }
         val elapsed = if (state.isPlaying && !state.isBuffering && state.serverTs > 0) {
             ((connect?.serverNowMs() ?: Platform.nowMs()) - state.serverTs).coerceAtLeast(0)
         } else {
@@ -2156,6 +2370,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         remoteMirror = false
         localSnapshot = null
         publishedQueueIds = emptyList()
+        publishedContext = null
         pendingRemoteDeviceId = null
         resetRemoteVolumeState()
         volumeHudJob?.cancel()
@@ -2177,7 +2392,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             volume = volume) }
         if (!keepFocus) setVocalMode(focusOn, publish = false)
         dropNext()
-        choiceTracker?.onTransfer(ChoiceOrigin.PHONE_LOCAL)
+        choiceTracker?.onTransfer(localOrigin())
         startAt(idx, pos, play)
         true
     }
@@ -2208,9 +2423,16 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                         offload?.onTrackChanged(n.track.id)
                         choiceTracker?.onChoice(
                             n.song.videoId, n.song.title, n.stream.durationMs,
-                            ChoiceOrigin.PHONE_LOCAL, SelectionMeta(source = ChoiceSource.AUTOPLAY),
+                            localOrigin(), SelectionMeta(source = ChoiceSource.AUTOPLAY),
                         )
-                        _ui.update { it.copy(index = it.index + 1, badge = n.stream.label, premium = n.stream.itag == 774) }
+                        plannedShuffleNext = null
+                        failedInRow = 0
+                        stallsInTrack = 0
+                        _ui.update { state ->
+                            val landing = if (state.queue.isEmpty()) state.index
+                            else n.queueIndex.coerceIn(0, state.queue.lastIndex)
+                            state.copy(index = landing, badge = n.stream.label, premium = n.stream.itag == 774)
+                        }
                         _progress.value = Progress(0, n.stream.durationMs, 0f)
                         publishState(positionMs = 0, playingOverride = true)
                     }
@@ -2240,7 +2462,10 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                         when {
                             repeatMode == "one" && u.index in 0 until n -> startAt(u.index, 0, automatic = true)
                             shuffleOn && n > 1 -> {
-                                val nextIdx = u.queue.indices.filter { it != u.index }.random()
+                                val nextIdx = plannedShuffleNext?.takeIf { it in u.queue.indices && it != u.index }
+                                    ?: nextIndexFor(n, u.index, repeatMode, true)
+                                    ?: u.queue.indices.first { it != u.index }
+                                plannedShuffleNext = null
                                 startAt(nextIdx, 0, automatic = true)
                             }
                             u.index + 1 < n -> startAt(u.index + 1, 0, automatic = true)
@@ -2252,7 +2477,18 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                         }
                     }
                 }
-                is EngineEvent.Buffering -> xlog("buffering ${if (ev.on) "on" else "off"}")
+                is EngineEvent.Buffering -> {
+                    xlog("buffering ${if (ev.on) "on" else "off"}")
+                    if (ev.on && cur?.track?.id == ev.trackId && !remoteMirror && _ui.value.load == Load.Idle) {
+                        stallsInTrack++
+                        val nowMono = Platform.monoMs()
+                        if (stallsInTrack >= 2 && (lastStallCountedMs == 0L || nowMono - lastStallCountedMs >= 5_000L)) {
+                            stallsInTrack = 0
+                            lastStallCountedMs = nowMono
+                            audioNetwork.stall(audioNetwork.generation)
+                        }
+                    }
+                }
                 is EngineEvent.DeviceError -> {
                     xlog("audio device error (code ${ev.code})")
                     setAudioDeviceError(ev.code)
@@ -2322,6 +2558,9 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             (st.buffering || !info.headerReady) && _ui.value.wantPlay -> Load.Waiting
             else -> Load.Idle
         }
+        if (failedInRow > 0 && st.state == PlayState.PLAYING && (st.framesPlayed > 0 || load == Load.Idle)) {
+            failedInRow = 0
+        }
         val vocalReady = vocalOff && st.vocalMix >= 1000
         if (vocalReady && vocalOnAt > 0) {
             xlog("vocal off: instrumental after ${now - vocalOnAt} ms")
@@ -2360,7 +2599,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         if (radioFor != null && u.index >= u.queue.size - 3) {
             u.queue.lastOrNull()?.videoId?.takeIf { it != radioFor }?.let {
                 radioFor = it
-                launchRadio(it)
+                launchRadio(it, radioGeneration)
             }
         }
     }
@@ -2399,6 +2638,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             )
             _progress.value = progress
             publishedQueueIds = emptyList()
+            publishedContext = null
         }
     }
 
@@ -2499,6 +2739,29 @@ private fun parseItems(q: JsonObject?): List<Song> {
     return arr.mapNotNull { parseSong(it) }
 }
 
+/**
+ * Pure next-track rule for gapless preload and failure retries: repeat-one stays on the same index, shuffle picks any
+ * other index (never the current one), otherwise advance, wrap to 0 on repeat-all, or return null at the end.
+ */
+internal fun nextIndexFor(
+    size: Int,
+    index: Int,
+    repeatMode: String,
+    shuffleOn: Boolean,
+    randomInt: (Int) -> Int = { Random.nextInt(it) },
+): Int? {
+    if (size <= 0) return null
+    if (repeatMode == "one") return index.coerceIn(0, size - 1)
+    val cur = index.coerceIn(0, size - 1)
+    if (shuffleOn && size > 1) {
+        val pick = randomInt(size - 1).coerceIn(0, size - 2)
+        return if (pick < cur) pick else pick + 1
+    }
+    if (index + 1 < size) return index + 1
+    if (repeatMode == "all") return 0
+    return null
+}
+
 private val PlayerJson = Json { ignoreUnknownKeys = true; isLenient = true; explicitNulls = false }
 
 /** One queue slice sent to Connect: [start] is its offset in the full queue. */
@@ -2506,8 +2769,8 @@ private class QueueWindow(val start: Int, val items: List<Song>)
 
 /** Connect carries at most this many queue items; the broker refuses a `state.put` whose queue JSON is over the cap. */
 private const val CONNECT_QUEUE_ITEMS = 200
-/** A shrunk window never goes below this, so the receiver keeps some context around the current track. */
-private const val CONNECT_QUEUE_MIN_ITEMS = 20
 private const val CONNECT_QUEUE_MAX_BYTES = 200_000
+/** Consecutive resolve/stream failures after which automatic skipping stops and playback pauses. */
+private const val MAX_FAILED_IN_ROW = 3
 /** Played tracks kept behind the current one when a radio grows the queue. */
 private const val RADIO_KEEP_PLAYED = 100

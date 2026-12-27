@@ -16,7 +16,7 @@ enum class ChoiceSource {
 }
 
 @Serializable
-enum class ChoiceOrigin { PHONE_LOCAL, PHONE_TO_PC, PC_REMOTE }
+enum class ChoiceOrigin { PHONE_LOCAL, PHONE_TO_PC, PC_REMOTE, PC_LOCAL }
 
 @Serializable
 enum class QualificationStatus { PENDING, QUALIFIED, EARLY_SKIP, UNVERIFIED_REMOTE, INELIGIBLE }

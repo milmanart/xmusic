@@ -319,7 +319,7 @@ fun NowPlayingPane(
                                 tr("Следующий трек", "Next track"),
                                 size = 38.dp,
                                 iconSize = 24.dp,
-                                enabled = ui.index + 1 < ui.queue.size,
+                                enabled = canGoNext(ui),
                             ) { player.next() }
                             val nextRep = when (ui.repeat) {
                                 "off" -> "all"
