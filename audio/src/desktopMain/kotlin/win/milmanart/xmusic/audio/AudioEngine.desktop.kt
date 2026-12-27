@@ -139,10 +139,10 @@ private class XCoreEngine : AudioEngine {
 
     override fun listOutputDevices(): List<AudioOutputDevice> = synchronized(lock) {
         val h = ptr
-        if (h == 0L) {
+        val flat = if (h != 0L) XCoreNative.engineListOutputDevices(h) else null
+        if (flat == null) {
             emptyList()
         } else {
-            val flat = XCoreNative.engineListOutputDevices(h)
             val out = ArrayList<AudioOutputDevice>(flat.size / 3)
             var i = 0
             while (i + 2 < flat.size) {

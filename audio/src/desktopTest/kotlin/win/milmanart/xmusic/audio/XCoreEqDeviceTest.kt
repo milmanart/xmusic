@@ -71,6 +71,7 @@ class XCoreEqDeviceTest {
             assertTrue(engine.setEqProfile(EqProfile.preset(EqPresets.BASS)), "bass FIR must be accepted")
             assertTrue(engine.setEqProfile(EqProfile.preset(EqPresets.FLAT)), "flat profile must disable the EQ")
             assertFalse(engine.setEqTaps(FloatArray(123)), "non power-of-two taps must be rejected")
+            assertFalse(engine.setEqTaps(FloatArray(4097)), "taps above 4096 must be rejected before allocation")
         } finally {
             engine.close()
         }

@@ -936,7 +936,7 @@ static void test_eq_fir_rejects_invalid_taps() {
         CHECK(xc_engine_set_eq_ir(e, inf_taps.data(), 4096) == XC_ERR_ARG);
         CHECK(xc_engine_set_eq_ir(e, nullptr, 4096) == XC_ERR_ARG);
         CHECK(xc_engine_set_eq_ir(e, nullptr, 0) == XC_OK);
-        CHECK(xc_engine_set_eq_ir(nullptr, taps.data(), 4096) == XC_ERR_ARG);
+        CHECK(xc_engine_set_eq_ir(e, nullptr, 4096) == XC_ERR_ARG);
         xc_engine_destroy(e);
     }
     CHECK(xc_engine_list_output_devices(nullptr, nullptr, 0) == XC_ERR_ARG);
@@ -945,6 +945,7 @@ static void test_eq_fir_rejects_invalid_taps() {
 
 static void test_silent_watchdog_reopens_and_caps() {
     xc::Engine e(48000, 0);
+    e.test_set_auto_housekeeping(false);
     e.test_set_fake_device(true);
     e.test_set_pub_playing(false);  // playing, not silent
     e.test_run_housekeeping_at(10000);  // baseline: frozen generation
@@ -981,6 +982,7 @@ static void test_silent_watchdog_reopens_and_caps() {
 
     // Callback progress resets the reopen budget.
     xc::Engine p(48000, 0);
+    p.test_set_auto_housekeeping(false);
     p.test_set_fake_device(true);
     p.test_set_pub_playing(false);
     p.test_run_housekeeping_at(5000);
@@ -990,6 +992,493 @@ static void test_silent_watchdog_reopens_and_caps() {
     p.test_run_housekeeping_at(9000);   // progress observed -> counters reset
     p.test_run_housekeeping_at(12001);  // a fresh attempt is allowed
     CHECK(p.test_start_calls() == 2);
+}
+
+// ---- W1-A review fixes: B1/B2/H1/H2/H3/H4/M1 ---------------------------------------------------------------
+
+static std::shared_ptr<xc::Track> make_pcm_track(xc::Engine& e, const std::vector<int16_t>& pcm, int64_t frames) {
+    auto t = std::make_shared<xc::Track>(e.next_track_id(), e.shared(), 1, 0);
+    t->orig.init(frames + 48000);
+    CHECK(t->orig.write(0, pcm.data(), frames));
+    t->orig.set_end(frames);
+    t->end_samples.store(frames, std::memory_order_release);
+    t->ready.store(true, std::memory_order_release);
+    return t;
+}
+
+static void fill_tone_pcm(std::vector<int16_t>& pcm, int64_t frames, double freq, double amp, int sr,
+                          int64_t from = 0, int64_t to = -1) {
+    if (to < 0 || to > frames) to = frames;
+    for (int64_t n = from; n < to; ++n) {
+        const double tt = static_cast<double>(n) / sr;
+        const int16_t v = static_cast<int16_t>(amp * std::sin(2.0 * kPi * freq * tt));
+        pcm[2 * n] = v;
+        pcm[2 * n + 1] = v;
+    }
+}
+
+static void test_wasapi_latency_formula_and_cache() {
+    // W1-A §3.2: successful GetStreamLatency adds one internal period; fallback uses period * periods; 0..2000.
+    CHECK(xc::wasapi_base_latency_ms(true, 100000, 480, 48000, 2) == 20);  // 10 ms stream + 10 ms period
+    CHECK(xc::wasapi_base_latency_ms(true, 250000, 144, 48000, 3) == 28);  // 25 ms + 3 ms
+    CHECK(xc::wasapi_base_latency_ms(false, 250000, 480, 48000, 3) == 30);
+    CHECK(xc::wasapi_base_latency_ms(true, 0, 480, 48000, 2) == 20);
+    CHECK(xc::wasapi_base_latency_ms(true, 5000000000LL, 480, 48000, 2) == 2000);
+    CHECK(xc::wasapi_base_latency_ms(false, 0, 0, 48000, 0) == 0);
+
+    xc::Engine e(48000, 0);
+    e.test_set_auto_housekeeping(false);
+    e.test_set_fake_device(true);
+    e.test_set_fake_latency_base_ms(12);
+    e.test_set_eq_latency_ms(7);
+    CHECK(e.output_latency_ms() == 19);
+    e.test_set_eq_latency_ms(1995);
+    CHECK(e.output_latency_ms() == 2000);  // clamped
+    e.test_set_eq_latency_ms(7);
+    CHECK(e.stop() == XC_OK);
+    CHECK(e.output_latency_ms() == -1);  // invalidated on stop
+    CHECK(e.play(0) == XC_OK);           // fake open re-measures base latency
+    CHECK(e.output_latency_ms() == 19);
+
+    // Reroute notification only invalidates/requests a serialized reopen; housekeeping restarts and re-measures.
+    ma_device_notification n;
+    std::memset(&n, 0, sizeof(n));
+    n.type = ma_device_notification_type_rerouted;
+    e.on_notification(&n);
+    CHECK(e.output_latency_ms() == -1);
+    const int before = e.test_start_attempts();
+    e.test_run_housekeeping_at(5000);
+    CHECK(e.test_start_attempts() == before + 1);
+    CHECK(e.test_is_running());
+    CHECK(e.output_latency_ms() == 19);
+
+    // Poll concurrently while the device repeatedly stops, reopens and receives reroute notifications.
+    xc::Engine s(48000, 0);
+    s.test_set_auto_housekeeping(false);
+    s.test_set_fake_device(true);
+    s.test_set_fake_latency_base_ms(5);
+    s.test_set_eq_latency_ms(3);
+    std::atomic<bool> done{false};
+    std::atomic<bool> bad{false};
+    std::thread poll([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            const int32_t lat = s.output_latency_ms();
+            xc_engine_status st{};
+            s.status(&st);
+            if (lat != -1 && lat != 8) bad.store(true);
+            if (st.output_latency_ms != -1 && st.output_latency_ms != 8) bad.store(true);
+        }
+    });
+    std::vector<float> buf(2 * 480);
+    for (int i = 0; i < 120 && !bad.load(); ++i) {
+        if (i % 5 == 0) s.on_notification(&n);
+        if (i % 3 == 0) s.stop();
+        s.play(0);
+        s.render(buf.data(), 480);
+        s.test_run_housekeeping_at(100000 + i * 10);
+    }
+    done.store(true, std::memory_order_relaxed);
+    poll.join();
+    CHECK(!bad.load());
+}
+
+static void test_silent_watchdog_blocked_callback_cap_and_retry() {
+    // Scenario A: a blocked callback resumes exactly during the cap quiesce. stop_locked waits for it (like
+    // ma_device_uninit), the cap path rechecks sh_->gen/progress and keeps playback instead of pausing.
+    {
+        xc::Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        std::vector<int16_t> pcm(2 * 96000, 0);
+        fill_tone_pcm(pcm, 96000, 440.0, 8000.0, 48000);
+        auto t = make_pcm_track(e, pcm, 96000);
+        e.set_track(t, 0);
+        e.play(0);
+        std::vector<float> buf(2 * 480);
+        e.render(buf.data(), 480);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.state == XC_PLAYING);
+        e.test_run_housekeeping_at(10000);
+        e.test_run_housekeeping_at(13001);
+        e.test_run_housekeeping_at(14001);
+        e.test_run_housekeeping_at(16001);
+        CHECK(e.test_start_calls() == 3);
+
+        e.test_set_render_gate(true);
+        std::thread renderer([&] {
+            std::vector<float> rb(2 * 480);
+            e.render(rb.data(), 480);
+        });
+        CHECK(e.test_wait_render_entered(2000));
+        std::thread cap([&] { e.test_run_housekeeping_at(20001); });
+        bool waiting = false;
+        for (int i = 0; i < 2000 && !waiting; ++i) {
+            waiting = e.test_fake_stop_waiting() > 0;
+            if (!waiting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(waiting);
+        // Cap path must not have published anything while the callback is still in flight.
+        xc_event ev{};
+        CHECK(!e.poll_event(&ev));
+        e.status(&st);
+        CHECK(st.state == XC_PLAYING);
+        CHECK(e.test_start_calls() == 3);
+
+        e.test_release_render_gate();
+        renderer.join();
+        cap.join();
+        e.test_set_render_gate(false);
+        CHECK(e.test_start_calls() == 4);  // progress observed -> restarted fresh device
+        CHECK(e.test_is_running());
+        CHECK(!e.poll_event(&ev));
+        e.status(&st);
+        CHECK(st.state == XC_PLAYING);
+    }
+
+    // Scenario B: truly frozen callback at the cap: device is quiesced/closed, PAUSED published and exactly one
+    // DEVICE_ERROR emitted; an explicit play() retry reopens and restores a fresh watchdog budget.
+    {
+        xc::Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        std::vector<int16_t> pcm(2 * 96000, 0);
+        fill_tone_pcm(pcm, 96000, 440.0, 8000.0, 48000);
+        auto t = make_pcm_track(e, pcm, 96000);
+        e.set_track(t, 0);
+        e.play(0);
+        std::vector<float> buf(2 * 480);
+        e.render(buf.data(), 480);
+        e.test_run_housekeeping_at(10000);
+        e.test_run_housekeeping_at(13001);
+        e.test_run_housekeeping_at(14001);
+        e.test_run_housekeeping_at(16001);
+        CHECK(e.test_start_calls() == 3);
+        e.test_run_housekeeping_at(20001);  // cap
+        CHECK(e.test_start_calls() == 3);
+        CHECK(!e.test_is_running());
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.state == XC_PAUSED);
+        xc_event ev{};
+        CHECK(e.poll_event(&ev) && ev.type == XC_EV_DEVICE_ERROR && ev.arg == XC_ERR_DEVICE);
+        CHECK(!e.poll_event(&ev));
+
+        CHECK(e.play(0) == XC_OK);  // explicit retry path
+        CHECK(e.test_start_calls() == 4);
+        CHECK(e.test_is_running());
+        e.render(buf.data(), 480);
+        e.status(&st);
+        CHECK(st.state == XC_PLAYING);
+        e.test_run_housekeeping_at(30000);  // fresh baseline
+        e.test_run_housekeeping_at(33001);  // budget reset: a new attempt is allowed
+        CHECK(e.test_start_calls() == 5);
+    }
+}
+
+static void test_eq_generation_seek_no_stale() {
+    const int sr = 48000;
+    const int64_t frames = 192000;  // 4 s
+    std::vector<int16_t> pcm(2 * frames, 0);
+    fill_tone_pcm(pcm, frames, 440.0, 8000.0, sr, 0, 72000);
+    // New position starts at 1.5 s (72000): silence, then one clean impulse 0.25 s later.
+    const int64_t seek_pos = 72000;
+    const int64_t impulse_pos = seek_pos + 12000;
+    pcm[2 * impulse_pos] = 16000;
+    pcm[2 * impulse_pos + 1] = 16000;
+
+    xc::Engine e(sr, 0);
+    auto t = make_pcm_track(e, pcm, frames);
+    e.set_track(t, 0);
+    e.play(0);
+    std::vector<float> buf(2 * 480);
+    auto render_paced = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            e.render(buf.data(), 480);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    render_paced(10);
+    std::vector<float> h(64, 0.f);
+    h[0] = 1.f;
+    CHECK(e.set_eq_ir(h.data(), 64) == XC_OK);
+    render_paced(80);  // ~43200 frames: old sine still playing, EQ ramp and pipeline settled
+    CHECK(e.test_eq_worker_active());
+    CHECK(e.test_eq_latency_ms() > 0);
+
+    // Block the worker with an old-generation convolution result ready to publish, then seek and keep rendering.
+    e.test_eq_block(true);
+    bool blocked = false;
+    for (int i = 0; i < 40 && !blocked; ++i) {
+        e.render(buf.data(), 480);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        blocked = e.test_eq_wait_blocked(2);
+    }
+    CHECK(blocked);
+    e.seek(seek_pos);
+    // Force ring/carry backpressure while the worker is still blocked (M1: no silent input drops).
+    for (int i = 0; i < 70; ++i) e.render(buf.data(), 480);
+    e.test_eq_release_block();
+
+    std::vector<float> out;
+    for (int i = 0; i < 140; ++i) {
+        e.render(buf.data(), 480);
+        out.insert(out.end(), buf.begin(), buf.end());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // Find the new impulse and verify: it survives intact, and no stale pre-seek audio plays beyond the mixer fade.
+    size_t peak_idx = 0;
+    float peak = 0.f;
+    for (size_t i = 0; i < out.size(); i += 2) {
+        if (std::fabs(out[i]) > peak) {
+            peak = std::fabs(out[i]);
+            peak_idx = i / 2;
+        }
+    }
+    const float expected = 16000.f / 32768.f;
+    if (peak_idx == 0 || std::fabs(peak - expected) > 0.05f) {
+        std::printf("  eq seek impulse peak %.4f (expected %.4f) at frame %zu\n", peak, expected, peak_idx);
+    }
+    CHECK(peak_idx > 2000);
+    CHECK(std::fabs(peak - expected) <= 0.05f);
+    // Identity 64-tap target: the impulse is a single sample (neighbours at numerical noise level).
+    for (int d = -3; d <= 3; ++d) {
+        if (d == 0) continue;
+        const size_t j = peak_idx + d;
+        if (j < out.size() / 2) CHECK(std::fabs(out[2 * j]) < 0.02f);
+    }
+    // Old audio may only appear as the intended 15 ms (720-frame) seek crossfade; a leaked old FFT block would add
+    // ~2048 frames of steady sine.
+    size_t loud_before = 0;
+    for (size_t i = 0; i < peak_idx; ++i) {
+        if (std::fabs(out[2 * i]) > 0.01f) ++loud_before;
+    }
+    CHECK(loud_before < 1500);
+    for (size_t i = peak_idx + 4; i < out.size() / 2; ++i) {
+        if (std::fabs(out[2 * i]) > 0.01f) {
+            CHECK(false);
+            break;
+        }
+    }
+}
+
+static void test_eq_live_toggle_handoff() {
+    const int sr = 48000;
+    const int64_t frames = 480000;  // 10 s: the whole toggle test stays well inside the synthetic track
+    std::vector<int16_t> pcm(2 * frames, 0);
+    fill_tone_pcm(pcm, frames, 440.0, 16000.0, sr);
+    const std::vector<double> bass = {6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<float> taps = eq_design_fir(bass, sr, 4096);
+
+    xc::Engine e(sr, 0);
+    auto t = make_pcm_track(e, pcm, frames);
+    e.set_track(t, 0);
+    e.play(0);
+    std::vector<float> buf(2 * 480);
+    auto render = [&](int n, float* min_peak, float* max_jump, float* tail_rms) {
+        float prev_l = 0.f, prev_r = 0.f;
+        bool have_prev = false;
+        double rms = 0.0;
+        int rms_frames = 0;
+        for (int i = 0; i < n; ++i) {
+            e.render(buf.data(), 480);
+            float cb_peak = 0.f;
+            for (int k = 0; k < 480; ++k) {
+                const float l = buf[2 * k], r = buf[2 * k + 1];
+                cb_peak = std::max(cb_peak, std::max(std::fabs(l), std::fabs(r)));
+                if (have_prev) {
+                    const float j = std::max(std::fabs(l - prev_l), std::fabs(r - prev_r));
+                    if (max_jump != nullptr && j > *max_jump) *max_jump = j;
+                }
+                prev_l = l;
+                prev_r = r;
+                have_prev = true;
+                if (i >= n - 10) {
+                    rms += static_cast<double>(l) * l + static_cast<double>(r) * r;
+                    ++rms_frames;
+                }
+            }
+            if (min_peak != nullptr && cb_peak < *min_peak) *min_peak = cb_peak;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (tail_rms != nullptr && rms_frames > 0) {
+            *tail_rms = static_cast<float>(std::sqrt(rms / (2.0 * rms_frames)));
+        }
+    };
+
+    float min_peak = 1.f, max_jump = 0.f, dry_rms = 0.f;
+    render(40, &min_peak, &max_jump, &dry_rms);  // warm-up + steady bypass
+    CHECK(dry_rms > 0.2f);
+
+    // enable (bypass -> EQ): no silence callback, no click, and the bass curve really takes effect.
+    CHECK(e.set_eq_ir(taps.data(), 4096) == XC_OK);
+    float en_min = 1.f, en_jump = 0.f, wet_rms = 0.f;
+    render(200, &en_min, &en_jump, &wet_rms);
+    if (en_min < 0.02f || en_jump > 0.12f) std::printf("  EQ enable handoff: min peak %.4f jump %.4f\n", en_min, en_jump);
+    CHECK(en_min > 0.02f);
+    CHECK(en_jump < 0.12f);
+    CHECK(wet_rms < dry_rms * 0.8f && wet_rms > dry_rms * 0.3f);
+    CHECK(e.test_eq_latency_ms() > 0);
+
+    // disable (EQ -> bypass): consume the fade ramp/last fade block and hand off without gap/click.
+    CHECK(e.set_eq_ir(nullptr, 0) == XC_OK);
+    float dis_min = 1.f, dis_jump = 0.f, bypass_rms = 0.f;
+    render(220, &dis_min, &dis_jump, &bypass_rms);
+    if (dis_min < 0.02f || dis_jump > 0.12f) std::printf("  EQ disable handoff: min peak %.4f jump %.4f\n", dis_min, dis_jump);
+    CHECK(dis_min > 0.02f);
+    CHECK(dis_jump < 0.12f);
+    CHECK(std::fabs(bypass_rms - dry_rms) < dry_rms * 0.15f);
+    CHECK(e.test_eq_latency_ms() == 0);
+    CHECK(e.test_eq_bypass_ready());
+
+    // enable again (bypass -> EQ after a completed bypass): both directions covered in one continuous stream.
+    CHECK(e.set_eq_ir(taps.data(), 4096) == XC_OK);
+    float en2_min = 1.f, en2_jump = 0.f, wet2_rms = 0.f;
+    render(200, &en2_min, &en2_jump, &wet2_rms);
+    CHECK(en2_min > 0.02f);
+    CHECK(en2_jump < 0.12f);
+    CHECK(wet2_rms < dry_rms * 0.8f);
+}
+
+static void test_eq_rapid_toggle_race() {
+    const int sr = 48000;
+    const int64_t frames = 480000;
+    std::vector<int16_t> pcm(2 * frames, 0);
+    fill_tone_pcm(pcm, frames, 440.0, 16000.0, sr);
+    std::vector<float> taps(64, 0.f);
+    taps[0] = 1.f;
+
+    xc::Engine e(sr, 0);
+    auto t = make_pcm_track(e, pcm, frames);
+    e.set_track(t, 0);
+    e.play(0);
+    std::vector<float> buf(2 * 480);
+    auto render_paced = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            e.render(buf.data(), 480);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    render_paced(20);
+    CHECK(e.set_eq_ir(taps.data(), 64) == XC_OK);
+    render_paced(40);
+    CHECK(e.test_eq_worker_active());
+    CHECK(e.test_eq_latency_ms() > 0);
+
+    // Deterministic H4 race: block the worker right at the fade-to-bypass completion decision, enable a new preset
+    // from the control thread, then release. The worker must not publish bypass_ready/latency 0 over the enable.
+    e.test_eq_block_mode(2);
+    CHECK(e.set_eq_ir(nullptr, 0) == XC_OK);
+    bool blocked = false;
+    for (int i = 0; i < 80 && !blocked; ++i) {
+        e.render(buf.data(), 480);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        blocked = e.test_eq_wait_blocked(2);
+    }
+    CHECK(blocked);
+    std::vector<float> taps2 = taps;
+    taps2[0] = 0.5f;
+    CHECK(e.set_eq_ir(taps2.data(), 64) == XC_OK);  // enable wins the race window
+    e.test_eq_release_block();
+    render_paced(50);
+    CHECK(e.test_eq_worker_active());
+    CHECK(e.test_eq_latency_ms() > 0);
+    CHECK(!e.test_eq_bypass_ready());
+
+    // Rapid preset/Flat toggles must settle cleanly in bypass: inactive, bypass_ready, latency 0.
+    for (int i = 0; i < 25; ++i) {
+        CHECK(e.set_eq_ir(taps.data(), 64) == XC_OK);
+        e.render(buf.data(), 480);
+        CHECK(e.set_eq_ir(nullptr, 0) == XC_OK);
+        e.render(buf.data(), 480);
+    }
+    CHECK(e.set_eq_ir(nullptr, 0) == XC_OK);
+    render_paced(140);
+    CHECK(e.test_eq_bypass_ready());
+    CHECK(!e.test_eq_worker_active());
+    CHECK(e.test_eq_latency_ms() == 0);
+}
+
+static void test_output_device_change_rollback() {
+    xc::Engine e(48000, 0);
+    e.test_set_auto_housekeeping(false);
+    e.test_set_fake_device(true);
+    e.test_fake_set_available("devA", true);
+    e.test_fake_set_available("devB", true);
+    e.test_set_fake_latency_base_ms(9);
+    CHECK(e.set_output_device("devA") == XC_OK);
+    CHECK(e.test_effective_device_id() == "devA");
+    CHECK(!e.test_device_fallback());
+    CHECK(e.output_latency_ms() == 9);
+
+    std::vector<int16_t> pcm(2 * 96000, 0);
+    fill_tone_pcm(pcm, 96000, 440.0, 8000.0, 48000);
+    auto t = make_pcm_track(e, pcm, 96000);
+    e.set_track(t, 0);
+    e.play(0);
+    std::vector<float> buf(2 * 480);
+    e.render(buf.data(), 480);
+    xc_engine_status st{};
+    e.status(&st);
+    CHECK(st.state == XC_PLAYING);
+
+    // Inject an open/start failure for devB: rollback to the previous working selection and keep playing.
+    int attempts = e.test_start_attempts();
+    e.test_fake_fail_start(1);
+    const int rc = e.set_output_device("devB");
+    CHECK(rc != XC_OK);
+    CHECK(e.test_start_attempts() == attempts + 2);
+    CHECK(e.test_effective_device_id() == "devA");
+    CHECK(!e.test_device_fallback());
+    CHECK(e.test_is_running());
+    e.status(&st);
+    CHECK(st.state == XC_PLAYING);
+    xc_event ev{};
+    CHECK(!e.poll_event(&ev));
+
+    // Successful switch and latency recomputation.
+    attempts = e.test_start_attempts();
+    CHECK(e.set_output_device("devB") == XC_OK);
+    CHECK(e.test_start_attempts() == attempts + 1);
+    CHECK(e.test_effective_device_id() == "devB");
+    CHECK(e.output_latency_ms() == 9);
+    // Same verified effective id is a no-op.
+    attempts = e.test_start_attempts();
+    CHECK(e.set_output_device("devB") == XC_OK);
+    CHECK(e.test_start_attempts() == attempts);
+
+    // Missing requested device falls back to system default and is marked as an unverified fallback.
+    CHECK(e.set_output_device("missing") == XC_OK);
+    CHECK(e.test_effective_device_id().empty());
+    CHECK(e.test_device_fallback());
+    // Reconnect: selecting the same requested id again must retry instead of no-op.
+    e.test_fake_set_available("missing", true);
+    attempts = e.test_start_attempts();
+    CHECK(e.set_output_device("missing") == XC_OK);
+    CHECK(e.test_start_attempts() > attempts);
+    CHECK(e.test_effective_device_id() == "missing");
+    CHECK(!e.test_device_fallback());
+
+    // Recovery failure: both the new device attempt and the rollback attempt fail -> PAUSED + exactly one error.
+    e.test_fake_fail_start(2);
+    attempts = e.test_start_attempts();
+    const int rc2 = e.set_output_device("devB");
+    CHECK(rc2 != XC_OK);
+    CHECK(e.test_start_attempts() == attempts + 2);
+    CHECK(!e.test_is_running());
+    e.status(&st);
+    CHECK(st.state == XC_PAUSED);
+    CHECK(e.poll_event(&ev) && ev.type == XC_EV_DEVICE_ERROR);
+    CHECK(!e.poll_event(&ev));
+
+    // Explicit retry reopens the previous working selection and resumes playback.
+    CHECK(e.play(0) == XC_OK);
+    CHECK(e.test_is_running());
+    CHECK(e.test_effective_device_id() == "missing");
+    CHECK(!e.test_device_fallback());
+    e.render(buf.data(), 480);
+    e.status(&st);
+    CHECK(st.state == XC_PLAYING);
 }
 
 int main() {
@@ -1019,6 +1508,12 @@ int main() {
     test_eq_fir_crossfade_no_click();
     test_eq_fir_rejects_invalid_taps();
     test_silent_watchdog_reopens_and_caps();
+    test_wasapi_latency_formula_and_cache();
+    test_silent_watchdog_blocked_callback_cap_and_retry();
+    test_eq_generation_seek_no_stale();
+    test_eq_live_toggle_handoff();
+    test_eq_rapid_toggle_race();
+    test_output_device_change_rollback();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }

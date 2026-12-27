@@ -47,7 +47,9 @@ private:
     std::atomic<size_t> tail_{0};
 };
 
-// Lock-free single-producer single-consumer ring of interleaved stereo float frames.
+// Lock-free single-producer single-consumer ring of interleaved stereo float frames. Every frame carries the
+// command generation it was rendered in, so obsolete output can be rejected at consumption without touching
+// newer frames, and a worker reset can discard exactly the stale prefix of its input.
 class EqFrameRing {
 public:
     static constexpr size_t kCapacityFrames = 16384;
@@ -58,7 +60,7 @@ public:
         const uint32_t t = tail_.load(std::memory_order_acquire);
         return kCapacityFrames - static_cast<size_t>(h - t);
     }
-    size_t push(const float* src, size_t frames) {
+    size_t push(const float* src, size_t frames, uint64_t gen) {
         const uint32_t h = head_.load(std::memory_order_relaxed);
         const uint32_t t = tail_.load(std::memory_order_acquire);
         const size_t space = kCapacityFrames - static_cast<size_t>(h - t);
@@ -67,9 +69,15 @@ public:
             const uint32_t slot = (h + static_cast<uint32_t>(i)) & (kCapacityFrames - 1);
             buf_[slot * 2] = src[i * 2];
             buf_[slot * 2 + 1] = src[i * 2 + 1];
+            gen_[slot] = gen;
         }
         head_.store(h + static_cast<uint32_t>(frames), std::memory_order_release);
         return frames;
+    }
+    // All-or-nothing push for fixed-size EQ blocks: returns false and writes nothing when the ring is too full.
+    bool push_full(const float* src, size_t frames, uint64_t gen) {
+        if (writable() < frames) return false;
+        return push(src, frames, gen) == frames;
     }
 
     // Consumer side (EQ thread for the input ring, audio callback for the output ring).
@@ -77,6 +85,17 @@ public:
         const uint32_t h = head_.load(std::memory_order_acquire);
         const uint32_t t = tail_.load(std::memory_order_relaxed);
         return static_cast<size_t>(h - t);
+    }
+    // Number of contiguous frames at the consumer front sharing one generation; sets *gen when non-empty.
+    size_t front_run(uint64_t* gen) const {
+        const uint32_t h = head_.load(std::memory_order_acquire);
+        const uint32_t t = tail_.load(std::memory_order_relaxed);
+        if (h == t) return 0;
+        const uint64_t g = gen_[t & (kCapacityFrames - 1)];
+        if (gen != nullptr) *gen = g;
+        size_t run = 1;
+        while (t + run != h && gen_[(t + run) & (kCapacityFrames - 1)] == g) ++run;
+        return run;
     }
     size_t pop(float* dst, size_t frames) {
         const uint32_t t = tail_.load(std::memory_order_relaxed);
@@ -91,14 +110,53 @@ public:
         tail_.store(t + static_cast<uint32_t>(frames), std::memory_order_release);
         return frames;
     }
+    // Pops only frames tagged with want_gen, dropping any other generation already queued at the consumer front.
+    size_t pop_matching(uint64_t want_gen, float* dst, size_t frames) {
+        const uint32_t h = head_.load(std::memory_order_acquire);
+        uint32_t t = tail_.load(std::memory_order_relaxed);
+        const uint32_t old_t = t;
+        size_t copied = 0;
+        while (t != h && copied < frames) {
+            const uint32_t slot = t & (kCapacityFrames - 1);
+            if (gen_[slot] == want_gen) {
+                dst[copied * 2] = buf_[slot * 2];
+                dst[copied * 2 + 1] = buf_[slot * 2 + 1];
+                ++copied;
+            }
+            ++t;
+        }
+        if (t != old_t) tail_.store(t, std::memory_order_release);
+        return copied;
+    }
+    size_t pop_discard(size_t frames) {
+        const uint32_t t = tail_.load(std::memory_order_relaxed);
+        const uint32_t h = head_.load(std::memory_order_acquire);
+        const size_t avail = static_cast<size_t>(h - t);
+        if (frames > avail) frames = avail;
+        tail_.store(t + static_cast<uint32_t>(frames), std::memory_order_release);
+        return frames;
+    }
     // Consumer-side discard of everything currently queued.
     void discard() {
         const uint32_t h = head_.load(std::memory_order_acquire);
         tail_.store(h, std::memory_order_release);
     }
+    // Consumer-side discard of everything queued; returns how many dropped frames carried want_gen.
+    size_t discard_counting(uint64_t want_gen) {
+        const uint32_t h = head_.load(std::memory_order_acquire);
+        uint32_t t = tail_.load(std::memory_order_relaxed);
+        size_t n = 0;
+        while (t != h) {
+            if (gen_[t & (kCapacityFrames - 1)] == want_gen) ++n;
+            ++t;
+        }
+        tail_.store(h, std::memory_order_release);
+        return n;
+    }
 
 private:
     float buf_[kCapacityFrames * 2];
+    uint64_t gen_[kCapacityFrames];
     std::atomic<uint32_t> head_{0};
     std::atomic<uint32_t> tail_{0};
 };
@@ -108,6 +166,13 @@ struct Command {
     Track* track = nullptr;
     int64_t value = 0;
 };
+
+// Base WASAPI latency from the device's own measurements (before EQ pipeline + group delay):
+//   GetStreamLatency succeeded -> hns/10000 + one internal period
+//   otherwise / zero          -> period_ms * max(1, internalPeriods)
+// Returned value is clamped to 0..2000 ms.
+int32_t wasapi_base_latency_ms(bool have_stream_latency, int64_t stream_latency_hns, uint32_t period_frames,
+                               uint32_t sample_rate, uint32_t periods);
 
 class Engine {
 public:
@@ -152,7 +217,36 @@ public:
     void test_set_pub_playing(bool silent);
     void test_run_housekeeping_at(int64_t fake_now_ms);
     int test_start_calls() const { return test_start_calls_; }
+    int test_start_attempts() const { return test_start_attempts_.load(std::memory_order_acquire); }
+    bool test_is_running() const { return running_.load(std::memory_order_acquire); }
     void test_bump_gen() { sh_->gen.fetch_add(1, std::memory_order_release); }
+    // Deterministic blocked-callback gate for the watchdog cap path.
+    void test_render_enter();
+    void test_render_leave();
+    void test_set_render_gate(bool on);
+    bool test_wait_render_entered(int timeout_ms);
+    void test_release_render_gate();
+    int test_fake_stop_waiting() const { return test_fake_stop_waiting_.load(std::memory_order_acquire); }
+    // Latency cache injection (base latency normally measured at open on the owner thread).
+    void test_set_fake_latency_base_ms(int32_t ms);
+    int32_t test_latency_base_ms() const { return latency_base_ms_.load(std::memory_order_acquire); }
+    void test_set_eq_latency_ms(int32_t ms) { eq_latency_ms_.store(ms, std::memory_order_release); }
+    // EQ worker block gate (mode 1: active convolution between processing and publishing;
+    // mode 2: fade-to-bypass completion decision race window).
+    void test_eq_block(bool on) { test_eq_block_mode(on ? 1 : 0); }
+    void test_eq_block_mode(int mode);
+    bool test_eq_wait_blocked(int timeout_ms);
+    void test_eq_release_block();
+    int32_t test_eq_latency_ms() const { return eq_latency_ms_.load(std::memory_order_acquire); }
+    bool test_eq_bypass_ready() const { return eq_bypass_ready_.load(std::memory_order_acquire); }
+    bool test_eq_worker_active() const { return eq_fir_active_.load(std::memory_order_acquire); }
+    // Device-change rollback hooks.
+    void test_fake_set_available(const char* id, bool available);
+    void test_fake_fail_start(int count);
+    bool test_device_fallback();
+    std::string test_effective_device_id();
+    // Disable the decoder thread's real-clock housekeeping in deterministic fake-clock tests.
+    void test_set_auto_housekeeping(bool on) { test_auto_housekeeping_.store(on, std::memory_order_release); }
 #endif
 
 private:
@@ -183,6 +277,9 @@ private:
     bool ensure_context_locked();
     int start_locked();
     void stop_locked();
+    void compute_latency_base_locked();
+    void watchdog_reset_locked();
+    void terminal_pause_locked(int err);  // device must already be stopped (exclusive cb_/event ownership)
     int send_locked(const Command& c);
     void apply(const Command& c);      // callback thread, or control thread while the device is stopped
     void publish(uint64_t applied_delta = 0);  // same threads as apply()
@@ -190,6 +287,7 @@ private:
     void decoder_main();
     void eq_main();
     void render_mixer(float* out, uint32_t frames);
+    void render_pipeline(float* out, uint32_t frames);
     void housekeeping_locked();
     void housekeeping_locked_at(int64_t now);
 
@@ -201,7 +299,13 @@ private:
     std::mutex mu_;                    // control-side state
     ma_context ctx_{};
     bool ctx_inited_ = false;
-    std::string selected_device_id_;
+    std::string selected_device_id_;   // requested selection ("" = system default)
+    std::string effective_device_id_;  // actually opened explicit device ("" = system default)
+    bool device_fallback_ = false;     // requested non-empty device was missing and the system default was opened
+    std::string opened_default_id_;    // system default device id observed when the current device was opened
+#if defined(_WIN32)
+    int64_t reroute_check_ms_ = 0;     // throttled default-output-change check (protected by mu_)
+#endif
     ma_device dev_{};
     bool dev_inited_ = false;
     std::atomic<bool> running_{false};
@@ -216,6 +320,7 @@ private:
     int64_t wd_last_progress_ms_ = 0;
     int wd_reopens_ = 0;
     int64_t wd_next_try_ms_ = 0;
+    std::atomic<bool> reroute_requested_{false};
 
     SpscRing<Command, 64> cmds_;
     std::atomic<uint64_t> cmd_pushed_{0};
@@ -251,6 +356,9 @@ private:
     std::atomic<uint64_t> pub_seq_{0};
     std::atomic<int64_t> frames_played_{0};
     std::atomic<int32_t> latency_ms_{-1};
+    // Device base latency (WASAPI GetStreamLatency + period) measured only at open/restart under mu_ on the
+    // owning thread, then published atomically for lock-free polling. -1 = unknown / stopped.
+    std::atomic<int32_t> latency_base_ms_{-1};
     std::atomic<int64_t> underruns_{0};
     std::atomic<int64_t> soft_pauses_{0};
     std::atomic<int> pub_gmix_{0};
@@ -261,9 +369,9 @@ private:
     // system call; the dedicated xcore-eq thread applies the pending FIR and runs the overlap-add blocks.
     std::unique_ptr<EqFrameRing> eq_in_ring_;
     std::unique_ptr<EqFrameRing> eq_out_ring_;
-    std::atomic<bool> eq_enabled_{false};
-    std::atomic<bool> eq_bypass_ready_{true};
-    std::atomic<uint64_t> eq_reset_req_{0};
+    std::atomic<bool> eq_want_active_{false};  // requested state from set_eq_ir
+    std::atomic<bool> eq_bypass_ready_{true};  // worker finished the fade out and is processing dry history only
+    std::atomic<uint64_t> eq_reset_req_{0};    // command generation (bumped on seek / track switch)
     std::atomic<int32_t> eq_latency_ms_{0};
     std::mutex eq_cfg_mu_;
     std::vector<float> eq_pending_taps_;
@@ -273,9 +381,25 @@ private:
     std::condition_variable eq_cv_;
     std::thread eq_thread_;
     EqFir eq_fir_;
-    uint64_t eq_reset_seen_ = 0;  // audio callback only
-    bool eq_routed_ = false;      // audio callback only
-    float render_tmp_[2 * 512];   // audio callback scratch, kChunk stereo frames
+    // Worker -> callback disable-ramp completion, tagged with the generation and cumulative output frame count.
+    std::atomic<bool> eq_ramp_done_{false};
+    std::atomic<uint64_t> eq_ramp_end_gen_{0};
+    std::atomic<uint64_t> eq_ramp_end_count_{0};
+    // Audio callback only: live EQ handoff state machine.
+    enum EqMode { kEqDirect, kEqHandoffIn, kEqRouted, kEqHandoffOut };
+    EqMode eq_mode_ = kEqDirect;
+    int eq_handoff_pos_ = 0;
+    uint64_t eq_cb_gen_ = 0;
+    uint64_t eq_cons_count_ = 0;
+    float render_tmp_[2 * 512];      // audio callback scratch, kChunk stereo frames (live/mixer)
+    float render_tmp_wet_[2 * 512];  // audio callback scratch, kChunk stereo frames (EQ output)
+    // Callback-side carry for input-ring backpressure (never block or drop silently under jitter).
+    static constexpr size_t kEqCarryFrames = 8192;
+    float eq_carry_[kEqCarryFrames * 2];
+    size_t eq_carry_len_ = 0;
+    uint64_t eq_carry_gen_ = 0;
+    std::atomic<uint64_t> eq_input_overflows_{0};
+    std::atomic<bool> eq_fir_active_{false};  // worker-published EqFir::active() for tests
 
     std::thread dec_thread_;
     std::mutex dec_mu_;
@@ -285,6 +409,24 @@ private:
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     bool test_fake_device_ = false;
     int test_start_calls_ = 0;
+    std::vector<std::string> test_fake_devices_;
+    int test_fail_starts_ = 0;
+    std::atomic<int> test_start_attempts_{0};
+    int32_t test_fake_latency_base_ms_ = -1;
+    std::atomic<bool> test_auto_housekeeping_{true};
+    // Blocked callback gate (emulates a stalled audio callback that resumes during stop).
+    std::atomic<int> test_render_inflight_{0};
+    std::mutex test_gate_mu_;
+    std::condition_variable test_gate_cv_;
+    bool test_gate_armed_ = false;
+    bool test_gate_entered_ = false;
+    bool test_gate_open_ = true;
+    std::atomic<int> test_fake_stop_waiting_{0};
+    // EQ worker block gate.
+    std::atomic<int> test_eq_block_mode_{0};
+    std::mutex test_eq_block_mu_;
+    std::condition_variable test_eq_block_cv_;
+    bool test_eq_blocked_ = false;
 #endif
 };
 
