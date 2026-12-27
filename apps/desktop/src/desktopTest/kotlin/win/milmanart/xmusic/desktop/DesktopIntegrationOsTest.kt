@@ -23,6 +23,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DesktopIntegrationOsTest {
@@ -98,6 +99,7 @@ class DesktopIntegrationOsTest {
         override var isSupported: Boolean = true
         override var isActive: Boolean = false
         override var failureReason: String? = null
+        override var failedCombos: List<String> = emptyList()
         var failNext = false
         var unregisters = 0
         var closed = false
@@ -190,6 +192,27 @@ class DesktopIntegrationOsTest {
         assertTrue(sleep.releases >= 1)
         integration.close() // idempotent
         assertEquals(1, tray.installs)
+    }
+
+    @Test
+    fun partialHotkeyConflictsReportDegradedAndIgnoreMediaConflicts() {
+        val hotkeys = FakeHotkeys()
+        val integration = DesktopIntegration(hotkeys = hotkeys)
+        assertTrue(hotkeys.register(mapOf("Ctrl+Alt+Space" to {})))
+        assertIs<FeatureState.Ready>(integration.capabilityStates()[FeatureKey.GLOBAL_HOTKEYS])
+
+        hotkeys.failedCombos = listOf("MediaNext", "MediaPlayPause")
+        assertIs<FeatureState.Ready>(integration.capabilityStates()[FeatureKey.GLOBAL_HOTKEYS])
+
+        hotkeys.failedCombos = listOf("MediaNext", "Ctrl+Alt+V", "VolumeUp")
+        val degraded = assertIs<FeatureState.Degraded>(integration.capabilityStates()[FeatureKey.GLOBAL_HOTKEYS])
+        assertEquals(ReasonCode.PROBE_FAILED, degraded.reasonCode)
+        assertEquals("global-hotkeys", degraded.fallbackDetail)
+        assertTrue(degraded.message.contains("Ctrl+Alt+V"))
+        assertTrue(degraded.message.contains("VolumeUp"))
+        assertFalse(degraded.message.contains("MediaNext"))
+        assertTrue(degraded.isUsable)
+        integration.close()
     }
 
     @Test
@@ -434,6 +457,26 @@ class DesktopIntegrationOsTest {
         // Identical player state maps to the same payload (distinctUntilChanged in the graph relies on it).
         val pr = Progress(positionMs = 61_100L, durationMs = 200_000L)
         assertEquals(mediaSessionState(ui, pr), mediaSessionState(ui, pr.copy(atMs = 12345L)))
+    }
+
+    @Test
+    fun mediaSessionStateReturnsNullWhenRemoteDeviceActive() {
+        val song = Song(videoId = "vid-remote", title = "Remote Track", durationMs = 120_000L)
+        val localUi = PlayerUi(
+            queue = listOf(song),
+            index = 0,
+            playing = true,
+            wantPlay = true,
+            load = Load.Idle,
+        )
+        val progress = Progress(positionMs = 5_000L, durationMs = 120_000L)
+        assertNotNull(mediaSessionState(localUi, progress), "local playback must publish to SMTC")
+        assertNull(
+            mediaSessionState(localUi.copy(remoteDevice = "Phone"), progress),
+            "remote playback on another device must clear SMTC instead of publishing it",
+        )
+        // Also guarded when nothing is loaded locally.
+        assertNull(mediaSessionState(PlayerUi(remoteDevice = "Phone"), Progress()))
     }
 
     @Test
