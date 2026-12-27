@@ -298,7 +298,6 @@ class DesktopGraphLifecycleTest {
                     FeatureKey.FOCUS_HOST to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.AUDIO_MOOD to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.AUDIO_FEATURES to ReasonCode.ADAPTER_NOT_WIRED,
-                    FeatureKey.PERSONALIZATION_SYNC to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.CONNECT_SYNC to ReasonCode.DISABLED_BY_USER,
                     FeatureKey.YOUTUBE_SIGN_IN to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.TRACK_VIDEO to ReasonCode.NOT_IMPLEMENTED,
@@ -311,10 +310,21 @@ class DesktopGraphLifecycleTest {
                     FeatureKey.SLEEP_INHIBIT to ReasonCode.ADAPTER_NOT_WIRED,
                 )
                 assertEquals(
-                    FeatureKey.entries.toSet() - setOf(FeatureKey.AUDIO_ENGINE, FeatureKey.OFFLINE_DOWNLOADS),
+                    FeatureKey.entries.toSet() - setOf(
+                        FeatureKey.AUDIO_ENGINE,
+                        FeatureKey.OFFLINE_DOWNLOADS,
+                        FeatureKey.PERSONALIZATION_SYNC,
+                    ),
                     expectedReasons.keys,
                     "test table must cover every dynamic key",
                 )
+                // A fresh desktop profile is not paired with Connect: history is local-only, sync is unavailable.
+                val personalizationSync = assertIs<FeatureState.Unavailable>(
+                    snapshot[FeatureKey.PERSONALIZATION_SYNC],
+                    "PERSONALIZATION_SYNC must be Unavailable on an unpaired profile",
+                )
+                assertEquals(ReasonCode.SIGN_IN_REQUIRED, personalizationSync.reasonCode)
+                assertFalse(snapshot.isUsable(FeatureKey.PERSONALIZATION_SYNC))
                 for ((key, reason) in expectedReasons) {
                     val state = snapshot[key]
                     assertIs<FeatureState.Unavailable>(state, "$key must be Unavailable, was $state")
@@ -337,6 +347,10 @@ class DesktopGraphLifecycleTest {
                 assertEquals(0.35f, graph.player.ui.value.volume)
                 assertFalse(graph.yt.signedIn.value, "guest InnerTube must not be signed in")
                 assertTrue(graph.personalization.historyEnabled())
+                assertTrue(graph.personalization.isPersistent, "the real profile must use the durable SQLite store")
+                assertTrue(Files.isRegularFile(dir.resolve(DesktopPersonalizationStore.DB_NAME)))
+                assertIs<DesktopPersonalizationStore>(graph.personalization.store)
+                assertNull(graph.personalization.registry.active("residual_linear"), "fresh profile has no trained model")
 
                 // A committed volume change is persisted through onVolumeChanged.
                 graph.player.setVolume(0.5f, commit = true)

@@ -35,7 +35,6 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.personalization.ChoiceTracker
 import win.milmanart.xmusic.personalization.ContextSnapshot
-import win.milmanart.xmusic.personalization.InMemoryPersonalizationStore
 import win.milmanart.xmusic.personalization.localCalendarOf
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.xlog
@@ -53,16 +52,19 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 3. `Platform.httpClient()` (OkHttp, no disk cache) -> `InnerTube(http, prefs, jsSolver = null)` (guest path).
  * 4. `createAudioEngine()` in a guarded attempt; on failure an [UnavailableAudioEngine] is used and
  *    `AUDIO_ENGINE` is registered as `Unavailable(RUNTIME_MISSING, ...)` - the app still browses the catalog.
- * 5. `DesktopDownloads` under `<profile>/downloads` and `Player(yt, http, engine)` with persisted quality/volume,
- *    local-only `InMemoryPersonalizationStore` + `ChoiceTracker` attached; downloads are wired to the player.
- *    Offload/RTC, sign-in and update callbacks stay unwired; no telemetry upload.
+ * 5. [DesktopPersonalizationService]: durable SQLite personalization store (`<profile>/personalization.db`,
+ *    in-memory fallback), model registry, `ChoiceTracker`, `HomeSessionCoordinator` and local-only `Telemetry`
+ *    installed before the player exists; `DesktopDownloads` under `<profile>/downloads` and `Player(yt, http,
+ *    engine)` with persisted quality/volume and the tracker attached; downloads are wired to the player.
+ *    Offload/RTC, sign-in and update callbacks stay unwired; uploads only happen when opt-in Connect is ready.
  * 6. Opt-in Connect (`DesktopConnectConfig`): only when the profile explicitly configures a validated broker URL is
  *    a Connect session (separate WebSocket client + endpoint-scoped DPAPI secret store) created, attached to the
  *    player and started. A fresh profile keeps `connect = null` and opens no broker connection.
  * 7. `DesktopIntegration` from `integrationFactory` (no-op by default/tests/smoke; production passes real OS
  *    adapters) with sleep inhibition bound to actual local playback.
  * 8. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice, with `AUDIO_ENGINE`,
- *    `OFFLINE_DOWNLOADS`, `CONNECT_SYNC` and OS integration keys following live runtime state.
+ *    `OFFLINE_DOWNLOADS`, `CONNECT_SYNC`, `PERSONALIZATION_SYNC` and OS integration keys following live runtime
+ *    state.
  *
  * [shutdown] is deterministic, bounded, idempotent and thread-safe; [shutdownBlocking] is the wrapper for
  * non-suspending callers (window close, tray Quit, JVM shutdown hook).
@@ -84,8 +86,8 @@ class DesktopGraph private constructor(
     val http: HttpClient,
     /** Guest-only InnerTube (`jsSolver = null`, never signed in). */
     val yt: InnerTube,
-    /** Session-only in-memory personalization store (nothing is persisted or uploaded). */
-    val personalization: InMemoryPersonalizationStore,
+    /** Durable personalization runtime (SQLite store, model registry, Home session, telemetry, Connect sync). */
+    val personalization: DesktopPersonalizationService,
     /** Choice tracker writing into [personalization]; attached to [player]. */
     val choiceTracker: ChoiceTracker,
     /** The one player of the process (guest catalog, downloads attached, opt-in Connect, no offload). */
@@ -127,6 +129,11 @@ class DesktopGraph private constructor(
 
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
+        // Bind the opt-in Connect client to personalization (remote prefs.state + periodic prefs/analytics loops)
+        // and open the first Home recommendation session off the UI thread.
+        runCatching { personalization.attachConnect(connect) }
+            .onFailure { xlog("desktop: personalization Connect attach failed (${it::class.simpleName})") }
+        runCatching { personalization.onHomeForeground() }
         // Auto-save the queue/position (paused) every 30 s, and restore a fresh local save on start unless an
         // opt-in Connect session is linked (then the server resume wins; local save is a bounded fallback).
         if (resumeEnabled) {
@@ -182,6 +189,10 @@ class DesktopGraph private constructor(
                         capabilities.set(
                             FeatureKey.CONNECT_SYNC,
                             connectCapabilityState(connectConfig, ui, connectPersistent),
+                        )
+                        capabilities.set(
+                            FeatureKey.PERSONALIZATION_SYNC,
+                            personalizationSyncState(personalization.historyEnabled(), ui),
                         )
                     }
                 }
@@ -299,15 +310,28 @@ class DesktopGraph private constructor(
         } else {
             FeatureState.Ready(engine.version)
         }
-        // Recompute the dynamic Connect/downloads states from the live objects so a language switch never resets them.
+        // Recompute the dynamic Connect/downloads/personalization states from the live objects so a language switch
+        // never resets them.
         val connectState = connectCapabilityState(connectConfig, connect?.ui?.value, connectPersistent)
-        capabilities.setAll(desktopCapabilities(engineState, integration, connectState, currentDownloadsState()))
+        val personalizationState = personalizationSyncState(personalization.historyEnabled(), connect?.ui?.value)
+        capabilities.setAll(desktopCapabilities(engineState, integration, connectState, currentDownloadsState(), personalizationState))
     }
 
     /** Re-publishes OS integration capability states after a tray/hotkey adapter was installed or removed. */
     fun refreshIntegrationCapabilities() {
         if (isShutdownComplete()) return
         runCatching { capabilities.setAll(integration.capabilityStates()) }
+    }
+
+    /** Re-publishes `PERSONALIZATION_SYNC` after the history switch was toggled in Settings. */
+    fun refreshPersonalizationCapability() {
+        if (isShutdownComplete()) return
+        runCatching {
+            capabilities.set(
+                FeatureKey.PERSONALIZATION_SYNC,
+                personalizationSyncState(personalization.historyEnabled(), connect?.ui?.value),
+            )
+        }
     }
 
     /**
@@ -402,6 +426,10 @@ class DesktopGraph private constructor(
         }
         backgroundScope.cancel()
 
+        // Flush telemetry, stop personalization loops and close the durable SQLite store.
+        runCatching { personalization.close() }
+            .onFailure { xlog("desktop: personalization close failed (${it::class.simpleName})") }
+
         // Release any held sleep inhibition before closing the native bridge (which also joins its thread).
         sleepObserver?.cancel()
         sleepObserver = null
@@ -427,6 +455,7 @@ class DesktopGraph private constructor(
             capabilities.setAll(
                 listOf(
                     FeatureKey.AUDIO_ENGINE, FeatureKey.OFFLINE_DOWNLOADS, FeatureKey.CONNECT_SYNC,
+                    FeatureKey.PERSONALIZATION_SYNC,
                     FeatureKey.SYSTEM_TRAY, FeatureKey.GLOBAL_HOTKEYS, FeatureKey.MEDIA_SESSION, FeatureKey.SLEEP_INHIBIT,
                 ).associateWith { FeatureState.Unknown },
             )
@@ -529,6 +558,7 @@ class DesktopGraph private constructor(
             var createdDownloads: DesktopDownloads? = null
             var createdPlayer: Player? = null
             var createdIntegration: DesktopIntegration? = null
+            var createdPersonalization: DesktopPersonalizationService? = null
             try {
                 // Guest-only: no JS challenge solver, no cookies, never signed in.
                 val yt = InnerTube(http, prefs, jsSolver = null)
@@ -551,12 +581,16 @@ class DesktopGraph private constructor(
                 }
 
                 createdEngine = engine
-                val store = InMemoryPersonalizationStore()
-                val tracker = ChoiceTracker(
-                    store = store,
-                    snapshotProvider = { desktopContextSnapshot() },
-                    nowUtcMs = { Platform.nowMs() },
+                // Durable personalization runtime (SQLite + model registry + Home session + local Telemetry); its
+                // Telemetry is installed before the player exists so playback events are recorded from the first tick.
+                val personalization = DesktopPersonalizationService(
+                    profileDir = dir,
+                    prefs = prefs,
+                    connectProvider = { createdSession?.client },
                 )
+                createdPersonalization = personalization
+                personalization.start()
+                val tracker = personalization.choiceTracker
 
                 // Durable offline downloads under <profile>/downloads; playback uses the same xcore engine path.
                 val downloads = DesktopDownloads.create(
@@ -615,7 +649,13 @@ class DesktopGraph private constructor(
                     engineUnavailableReason = (engine as? UnavailableAudioEngine)?.reason,
                     deviceErrorCode = null,
                 )
-                capabilities.setAll(desktopCapabilities(engineState, integration, connectState, downloadsState))
+                val personalizationState = personalizationSyncState(
+                    personalization.historyEnabled(),
+                    session?.client?.ui?.value,
+                )
+                capabilities.setAll(
+                    desktopCapabilities(engineState, integration, connectState, downloadsState, personalizationState),
+                )
 
                 return DesktopGraph(
                     profileDir = dir,
@@ -626,7 +666,7 @@ class DesktopGraph private constructor(
                     engineFailure = engineFailure,
                     http = http,
                     yt = yt,
-                    personalization = store,
+                    personalization = personalization,
                     choiceTracker = tracker,
                     player = player,
                     integration = integration,
@@ -648,6 +688,7 @@ class DesktopGraph private constructor(
                 }
                 runCatching { createdSession?.close() }
                 runCatching { createdDownloads?.close() }
+                runCatching { createdPersonalization?.close() }
                 runCatching { createdIntegration?.close() }
                 runCatching { createdEngine?.close() }
                 runCatching { releaseHttpClient() }
@@ -664,6 +705,7 @@ class DesktopGraph private constructor(
                 ReasonCode.NOT_IMPLEMENTED,
                 if (Lang.isRu) "Загрузки недоступны в этом режиме" else "Downloads are not available in this mode",
             ),
+            personalizationState: FeatureState = personalizationSyncState(historyEnabled = true, connectUi = null),
         ): Map<FeatureKey, FeatureState> {
             val ru = Lang.isRu
             fun msg(ruText: String, enText: String) = if (ru) ruText else enText
@@ -707,11 +749,7 @@ class DesktopGraph private constructor(
                 "Определение настроения по звуку пока недоступно на компьютере",
                 "Live audio mood detection is not available on desktop yet",
             )
-            states[FeatureKey.PERSONALIZATION_SYNC] = unavailable(
-                ReasonCode.NOT_IMPLEMENTED,
-                "Синхронизация рекомендаций требует входа и сейчас недоступна",
-                "Personalization sync requires sign-in and is currently unavailable",
-            )
+            states[FeatureKey.PERSONALIZATION_SYNC] = personalizationState
             states[FeatureKey.CONNECT_SYNC] = connectState
             states[FeatureKey.YOUTUBE_SIGN_IN] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
@@ -827,5 +865,28 @@ internal fun desktopContextSnapshot(
         isWeekend = cal.isWeekend,
         month = cal.month,
         season = cal.season,
+    )
+}
+
+/**
+ * Honest `PERSONALIZATION_SYNC` state, mirroring the Android host: unavailable when the owner turned history off,
+ * Ready("Connect CRDT") while the opt-in Connect session is ready, waiting for the server when linked but not ready,
+ * and sign-in required otherwise (fresh desktop profile, Connect not configured or not paired yet).
+ */
+fun personalizationSyncState(historyEnabled: Boolean, connectUi: ConnectUi?): FeatureState = when {
+    !historyEnabled -> FeatureState.Unavailable(
+        ReasonCode.DISABLED_BY_USER,
+        if (Lang.isRu) "История рекомендаций выключена" else "Recommendation history is off",
+    )
+    connectUi?.ready == true -> FeatureState.Ready("Connect CRDT")
+    connectUi?.linked == true -> FeatureState.Unavailable(
+        ReasonCode.SERVICE_UNAVAILABLE,
+        if (Lang.isRu) "Синхронизация рекомендаций ждёт сервер Connect"
+        else "Recommendation sync is waiting for the Connect server",
+    )
+    else -> FeatureState.Unavailable(
+        ReasonCode.SIGN_IN_REQUIRED,
+        if (Lang.isRu) "Привяжите устройство к Connect для синхронизации рекомендаций"
+        else "Pair this device with Connect to sync recommendations",
     )
 }

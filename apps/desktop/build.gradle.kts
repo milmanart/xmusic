@@ -37,6 +37,10 @@ kotlin {
             implementation(libs.ktor.client.okhttp)
             // JNA: Windows DPAPI secret store and Win32 OS integration adapters (tray, hotkeys, sleep inhibit, power events).
             implementation(libs.jna.platform)
+            // Durable local personalization store (same schema as the Android host's SQLite analytics store).
+            implementation(libs.sqlite.jdbc)
+            // sqlite-jdbc logs through SLF4J; the desktop has no logger backend, so silence the no-provider warning.
+            implementation(libs.slf4j.nop)
             implementation(libs.lifecycle.runtime.compose)
             implementation(libs.coil.compose)
             implementation(libs.coil.network.ktor)

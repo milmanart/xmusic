@@ -13,6 +13,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,11 +48,14 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.App
+import win.milmanart.xmusic.ui.BackupPasswordDialog
 import win.milmanart.xmusic.ui.DarkX
+import win.milmanart.xmusic.ui.ModelsDevCard
 import win.milmanart.xmusic.ui.Page
 import win.milmanart.xmusic.ui.IconBtn
 import win.milmanart.xmusic.ui.LightX
 import win.milmanart.xmusic.ui.LocalX
+import win.milmanart.xmusic.ui.PersonalizationSettingsCard
 import win.milmanart.xmusic.ui.WindowKeyDispatcher
 import win.milmanart.xmusic.ui.XIcons
 import win.milmanart.xmusic.ui.XTheme
@@ -64,9 +68,12 @@ import java.awt.Window as AwtWindow
 import java.awt.datatransfer.StringSelection
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
+import javax.swing.JFileChooser
 import javax.swing.SwingUtilities
 import kotlin.math.round
 import kotlin.math.roundToInt
@@ -107,9 +114,11 @@ object DesktopSmokeArgs {
  *
  * Default launch: guest catalog (no account, `updates = null`, no sign-in callbacks), durable offline downloads,
  * auto-save/resume of the queue, single-instance guard, Windows tray/Prev/tooltip + opt-in global hotkeys +
- * sleep inhibition. Connect is opt-in (profile settings or `XMUSIC_CONNECT_URL`, absent by default); no production
- * broker or update endpoint is compiled in. Smoke mode disables Connect, resume and OS integration, starts on an
- * empty Search page and exits with one metrics line.
+ * sleep inhibition + SMTC media session + suspend/resume handling, and durable local personalization (SQLite
+ * history, Home recommendations, shadow models, encrypted backup export/import, action log export). Connect is
+ * opt-in (profile settings or `XMUSIC_CONNECT_URL`, absent by default); personalization sync/analytics upload start
+ * only when that session is ready, and no production broker or update endpoint is compiled in. Smoke mode disables
+ * Connect, resume and OS integration, starts on an empty Search page and exits with one metrics line.
  */
 fun main(args: Array<String>) {
     // Captured as early as possible for first-frame / uptime metrics.
@@ -300,6 +309,75 @@ fun main(args: Array<String>) {
                         exitApplication()
                     }
                 }
+                // Durable personalization state (Settings → Personalization card, shadow model summary, Home recs).
+                var passwordDialogMode by remember { mutableStateOf<String?>(null) }
+                var historyEnabled by remember { mutableStateOf(graph.personalization.historyEnabled()) }
+                var dataGen by remember { mutableStateOf(graph.personalization.dataGeneration()) }
+                val homeRec by graph.personalization.homeSession.ui.collectAsState()
+                val shadowMetrics by graph.personalization.homeSession.metrics.collectAsState()
+                val lastSnapshot by graph.personalization.homeSession.lastSnapshot.collectAsState()
+                passwordDialogMode?.let { mode ->
+                    BackupPasswordDialog(
+                        isExport = mode == "export",
+                        onDismiss = { passwordDialogMode = null },
+                        onConfirm = { pwText ->
+                            passwordDialogMode = null
+                            val pw = pwText.toCharArray()
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    try {
+                                        if (mode == "export") {
+                                            val chosen = chooseSaveFile(
+                                                tr("Сохранить копию истории", "Save history backup"),
+                                                "xmusic-analytics.xmbk",
+                                            )
+                                            if (chosen != null) {
+                                                val bytes = graph.personalization.exportBackup(pw).getOrNull()
+                                                if (bytes == null) {
+                                                    graph.player.showToast(tr("Ошибка экспорта копии", "Backup export failed"))
+                                                } else {
+                                                    runCatching { Files.write(chosen, bytes) }
+                                                        .onSuccess {
+                                                            graph.player.showToast(
+                                                                tr("Копия истории сохранена", "History backup saved"),
+                                                            )
+                                                        }
+                                                        .onFailure {
+                                                            graph.player.showToast(
+                                                                tr("Ошибка экспорта копии", "Backup export failed"),
+                                                            )
+                                                        }
+                                                }
+                                            }
+                                        } else {
+                                            val chosen = chooseOpenFile(tr("Выбрать копию истории", "Choose history backup"))
+                                            if (chosen != null) {
+                                                val bytes = runCatching { Files.readAllBytes(chosen) }.getOrNull()
+                                                val res = bytes?.let { graph.personalization.importBackup(it, pw) }
+                                                val imported = res?.getOrNull()
+                                                if (imported == null) {
+                                                    graph.player.showToast(
+                                                        tr("Ошибка восстановления копии", "Backup restore failed"),
+                                                    )
+                                                } else {
+                                                    dataGen = graph.personalization.dataGeneration()
+                                                    graph.player.showToast(
+                                                        tr(
+                                                            "Импортировано: ${imported.added} (дублей: ${imported.skippedDuplicates})",
+                                                            "Imported: ${imported.added} (skipped: ${imported.skippedDuplicates})",
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } finally {
+                                        pw.fill('\u0000')
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
                 var bannerDismissed by remember { mutableStateOf(false) }
                 val engineReason = graph.audioEngineUnavailableReason
                 Column(Modifier.fillMaxSize()) {
@@ -326,6 +404,84 @@ fun main(args: Array<String>) {
                             // Smoke runs open Search (empty query) so no catalog request fires on boot.
                             initialPage = if (smokeMs != null) Page.SEARCH else Page.HOME,
                             desktopSettingsCard = { DesktopSettingsCard(graph) },
+                            homeRec = homeRec,
+                            onRecImpression = { pid ->
+                                graph.personalization.launch { graph.personalization.homeSession.markImpression(pid) }
+                            },
+                            onMoodChipsVisible = { sid, items ->
+                                graph.personalization.recordMoodImpressions(sid, items)
+                            },
+                            onCuratedTracks = { moodId, playlistId, trackIds ->
+                                graph.personalization.recordCuratedTracks(moodId, playlistId, trackIds)
+                            },
+                            onCandidatesDiscovered = { items ->
+                                graph.personalization.launch {
+                                    graph.personalization.recordCandidates(items)
+                                    runCatching { graph.personalization.homeSession.refreshIfEmpty() }
+                                }
+                            },
+                            personalizationCard = {
+                                PersonalizationSettingsCard(
+                                    historyEnabled = historyEnabled,
+                                    onHistoryToggle = { on ->
+                                        historyEnabled = on
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                graph.personalization.setHistoryEnabled(on)
+                                                graph.refreshPersonalizationCapability()
+                                            }
+                                        }
+                                    },
+                                    onEraseHistory = {
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                val gen = graph.personalization.eraseHistoryAndServer()
+                                                withContext(Dispatchers.Main) {
+                                                    dataGen = gen
+                                                    graph.player.showToast(tr("История очищена", "History erased"))
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onExportBackup = { passwordDialogMode = "export" },
+                                    onImportBackup = { passwordDialogMode = "import" },
+                                    onExportActionLog = {
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                val chosen = chooseSaveFile(
+                                                    tr("Сохранить журнал действий", "Save action log"),
+                                                    "xmusic-action-log.jsonl",
+                                                )
+                                                if (chosen != null) {
+                                                    val result = runCatching {
+                                                        Files.newOutputStream(chosen).use { out ->
+                                                            graph.personalization.exportActionLog(out)
+                                                        }
+                                                    }
+                                                    result
+                                                        .onSuccess { n ->
+                                                            graph.player.showToast(
+                                                                tr("Логи экспортированы ($n)", "Action logs exported ($n)"),
+                                                            )
+                                                        }
+                                                        .onFailure {
+                                                            graph.player.showToast(
+                                                                tr("Ошибка экспорта логов", "Action log export failed"),
+                                                            )
+                                                        }
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            },
+                            modelsDevCard = {
+                                ModelsDevCard(
+                                    metrics = shadowMetrics,
+                                    dataGeneration = dataGen,
+                                    lastSnapshot = lastSnapshot,
+                                )
+                            },
                         )
                     }
                 }
@@ -446,3 +602,38 @@ internal fun buildSmokeJson(
 }
 
 private fun round1(value: Double): Double = round(value * 10.0) / 10.0
+
+/** Shows a native save dialog on the EDT; returns null in headless environments or on cancel. */
+internal fun chooseSaveFile(title: String, defaultName: String): Path? {
+    if (java.awt.GraphicsEnvironment.isHeadless()) return null
+    var result: Path? = null
+    val task = Runnable {
+        runCatching {
+            val chooser = JFileChooser()
+            chooser.dialogTitle = title
+            chooser.selectedFile = java.io.File(defaultName)
+            if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
+                result = chooser.selectedFile?.toPath()
+            }
+        }
+    }
+    if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
+    return result
+}
+
+/** Shows a native open dialog on the EDT; returns null in headless environments or on cancel. */
+internal fun chooseOpenFile(title: String): Path? {
+    if (java.awt.GraphicsEnvironment.isHeadless()) return null
+    var result: Path? = null
+    val task = Runnable {
+        runCatching {
+            val chooser = JFileChooser()
+            chooser.dialogTitle = title
+            if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
+                result = chooser.selectedFile?.toPath()
+            }
+        }
+    }
+    if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
+    return result
+}
