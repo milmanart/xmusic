@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -65,6 +66,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -231,6 +233,8 @@ fun App(
     initialPage: Page = Page.HOME,
     // Optional desktop-only settings card (Connect broker URL, global hotkeys, close-to-tray).
     desktopSettingsCard: (@Composable () -> Unit)? = null,
+    // Typed desktop host contract (Wave 2a). Null keeps the legacy UI (Android and old desktop Main) untouched.
+    desktop: DesktopUiBindings? = null,
 ) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
@@ -249,15 +253,38 @@ fun App(
         settingsTab = t
         prefs.put("ui.settings_tab", t.name)
     }
-    var quality by remember { mutableStateOf(prefs.get("audio.quality")?.let { runCatching { Quality.valueOf(it) }.getOrNull() } ?: Quality.AUTO) }
+    // Legacy quality state is only read/written without a desktop host; desktop quality is owned by the host.
+    var quality by remember {
+        mutableStateOf(
+            if (desktop == null) {
+                prefs.get("audio.quality")?.let { runCatching { Quality.valueOf(it) }.getOrNull() } ?: Quality.AUTO
+            } else {
+                Quality.AUTO
+            },
+        )
+    }
     var developerMode by remember(prefs) { mutableStateOf(prefs.get("ui.developer_mode") == "1") }
-    LaunchedEffect(quality) { player.quality = quality }
+    LaunchedEffect(quality, desktop == null) { if (desktop == null) player.quality = quality }
 
-    XTheme(theme) {
+    val hostUriHandler = LocalUriHandler.current
+    val desktopOpenLink = desktop?.onOpenExternalLink
+    val effectiveUriHandler: UriHandler = remember(hostUriHandler, desktopOpenLink) {
+        effectiveDesktopUriHandler(hostUriHandler, desktop)
+    }
+    val effectiveTheme = if (theme == "system" && desktop?.systemDark != null) {
+        if (desktop.systemDark) "dark" else "light"
+    } else {
+        theme
+    }
+    CompositionLocalProvider(LocalUriHandler provides effectiveUriHandler) {
+    XTheme(effectiveTheme) {
         val x = LocalX.current
         val ui by player.ui.collectAsStateWithLifecycle()
         val connectUi by remember(connect) { connect?.ui ?: MutableStateFlow(ConnectUi()) }.collectAsStateWithLifecycle()
         val ytSignedIn by yt.signedIn.collectAsStateWithLifecycle()
+        // User-facing screens trust the desktop host's confirmed session; legacy screens keep yt.signedIn.
+        val accountSignedIn = if (desktop != null) desktop.account.signedIn else ytSignedIn
+        val sessionGeneration = desktop?.account?.sessionGeneration ?: 0L
         // U1: the update card is idle everywhere except on Android, where the Updater feeds it.
         val update by remember(updates) { updates?.ui ?: MutableStateFlow(UpdateUi()) }.collectAsStateWithLifecycle()
         // Capability snapshot from :base (optional). With a snapshot, UI entry points for unusable features are
@@ -277,28 +304,36 @@ fun App(
         val focusSurfaceAllowed = focusLocalAllowed || ui.vocalOff
         // Gated UI callbacks: identical references when the capability is available (or when no snapshot is given).
         val gatedYouTubeSignIn: (() -> Unit)? = if (signInAllowed) onYouTubeSignIn else null
-        val gatedGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? =
-            if (signInAllowed && connectAllowed) onGoogleSignIn else null
+        // Desktop Google sign-in belongs to Connect only and does not depend on YOUTUBE_SIGN_IN capability.
+        val gatedGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? = when {
+            desktop != null -> if (connect != null && connectAllowed) onGoogleSignIn else null
+            signInAllowed && connectAllowed -> onGoogleSignIn
+            else -> null
+        }
         val gatedQrYouTubeSync: (suspend () -> Result<Unit>)? =
             if (signInAllowed && connectAllowed) onQrYouTubeSync else null
-        val gatedShowYtSyncQr: (() -> Unit)? = if (signInAllowed && connectAllowed) onShowYtSyncQr else null
+        // Desktop QR sender needs a confirmed YouTube session, linked/ready Connect with a device id, and a callback.
+        val gatedShowYtSyncQr: (() -> Unit)? = if (desktop != null) {
+            if (desktop.account.signedIn && connect != null && connectUi.linked && connectUi.ready &&
+                !connectUi.deviceId.isNullOrBlank()
+            ) {
+                onShowYtSyncQr
+            } else null
+        } else if (signInAllowed && connectAllowed) {
+            onShowYtSyncQr
+        } else null
         val qrSyncAllowed = gatedQrYouTubeSync != null
         val showYtQrAllowed = gatedShowYtSyncQr != null
         PlatformSystemBars(dark = x.dark)
         // A new language: YouTube texts must be fetched again (hl), so the page cache starts over.
         val cache = remember(Lang.current) { PageCache() }
-        var lastYtSignedIn by remember { mutableStateOf(ytSignedIn) }
-        LaunchedEffect(ytSignedIn) {
-            if (lastYtSignedIn != ytSignedIn) {
-                lastYtSignedIn = ytSignedIn
-                cache.home = null
-                cache.homeFilter = null
-                cache.filteredHome = null
-                cache.library = null
-                cache.rankedFiltersSource = emptyList()
-                cache.rankedFilters = emptyList()
-                cache.rankedFiltersReady = false
-                cache.rankedFiltersSessionId = null
+        // Logout, 401 and even a true → true session replacement (new sessionGeneration) drop all account caches.
+        val accountSessionKey = Triple(accountSignedIn, sessionGeneration, desktop == null)
+        var lastAccountSessionKey by remember { mutableStateOf(accountSessionKey) }
+        LaunchedEffect(accountSessionKey) {
+            if (lastAccountSessionKey != accountSessionKey) {
+                lastAccountSessionKey = accountSessionKey
+                cache.resetForSession()
             }
         }
         var route by remember { mutableStateOf(Route(initialPage)) }
@@ -340,6 +375,18 @@ fun App(
         var songActions by remember { mutableStateOf<Song?>(null) }
         var tileActions by remember { mutableStateOf<Tile?>(null) }
         var qrAutoLaunch by remember { mutableStateOf(false) }
+        fun openDesktopAccount() {
+            expanded = false
+            showQueue = false
+            showDevices = false
+            showQrSyncSheet = false
+            qrAutoLaunch = false
+            songActions = null
+            tileActions = null
+            catalogHistory.clear()
+            openSettingsTab(SettingsTab.GENERAL)
+            route = Route(Page.SETTINGS)
+        }
         val rail = if (route.page == Page.COLLECTION) route.from else route.page
         fun openCatalog(tile: Tile, fromPlayer: Boolean, selectionMeta: SelectionMeta? = null) {
             val current = route.tile
@@ -391,9 +438,8 @@ fun App(
                     )
                     player.playSong(it, meta)
                 }
-                Tile.Kind.PROFILE -> catalogUri.openUri("https://music.youtube.com/channel/${tile.id}")
-                Tile.Kind.PODCAST -> catalogUri.openUri("https://music.youtube.com/browse/${tile.id}")
-                Tile.Kind.UPLOAD -> catalogUri.openUri("https://music.youtube.com/watch?v=${tile.id}")
+                Tile.Kind.PROFILE, Tile.Kind.PODCAST, Tile.Kind.UPLOAD ->
+                    catalogTileUrl(tile)?.let { catalogUri.openUri(it) }
                 else -> {
                     val meta = if (tile.kind == Tile.Kind.PLAYLIST || tile.kind == Tile.Kind.ALBUM) {
                         activeHomeMoodMeta(tile)
@@ -414,6 +460,7 @@ fun App(
         }
         // Closing the QR sheet ends the offer: its key never outlives the code on screen.
         fun closeYtSyncQr() {
+            if (!showYtSyncQr) return
             showYtSyncQr = false
             onCloseYtSyncQr?.invoke()
         }
@@ -445,6 +492,29 @@ fun App(
             }
         }
         val appScope = rememberCoroutineScope()
+        // Desktop: one shared like/media/warm owner for every visible track copy, recreated per confirmed session.
+        val trackInteractions: TrackInteractions? = if (desktop != null) {
+            remember(player, appScope, accountSignedIn, sessionGeneration) {
+                TrackInteractions(
+                    scope = appScope,
+                    readMedia = { id -> player.trackMedia(id) },
+                    writeLike = { id, liked -> player.setLike(id, liked) },
+                    warm = { id -> player.warmTrack(id) },
+                    onNotice = { message -> pushToast(message) },
+                    onLibraryInvalidated = { cache.library = null },
+                    signedIn = accountSignedIn,
+                    signInAction = { openDesktopAccount() },
+                    warmAllowed = { id ->
+                        val playerUi = player.ui.value
+                        val downloaded = player.downloads?.state?.value?.saved?.any { it.song.videoId == id } == true
+                        playerUi.current?.videoId != id && playerUi.remoteDevice == null && !downloaded
+                    },
+                )
+            }
+        } else null
+        DisposableEffect(trackInteractions) {
+            onDispose { trackInteractions?.close() }
+        }
         suspend fun runQuickGoogleQrSignIn(): Boolean {
             val c = connect ?: return false
             val picker = gatedGoogleSignIn ?: return false
@@ -473,7 +543,8 @@ fun App(
             return true
         }
         LaunchedEffect(connect, gatedGoogleSignIn, signInAllowed, connectAllowed) {
-            if (signInAllowed && connectAllowed && connect != null && gatedGoogleSignIn != null &&
+            // Desktop never auto-opens a browser: the legacy Quick sign-in flow is kept for legacy callers only.
+            if (desktop == null && signInAllowed && connectAllowed && connect != null && gatedGoogleSignIn != null &&
                 !connect.ui.value.linked && !yt.signedIn.value &&
                 prefs.get("connect.manual.unlink") != "1"
             ) {
@@ -487,6 +558,18 @@ fun App(
                 qrAutoLaunch = false
             }
             if (!showYtQrAllowed && showYtSyncQr) closeYtSyncQr()
+        }
+        // The offer sheet closes/cancels on a finished ACK, session replacement and window disposal too.
+        LaunchedEffect(ytSyncOffer.done) {
+            if (ytSyncOffer.done && showYtSyncQr) closeYtSyncQr()
+        }
+        LaunchedEffect(accountSignedIn, sessionGeneration) {
+            if (showYtSyncQr) closeYtSyncQr()
+        }
+        val showYtQrOpen by rememberUpdatedState(showYtSyncQr)
+        val closeYtSyncOffer by rememberUpdatedState(onCloseYtSyncQr)
+        DisposableEffect(Unit) {
+            onDispose { if (showYtQrOpen) closeYtSyncOffer?.invoke() }
         }
         LaunchedEffect(Unit) {
             player.toasts.collect { msg -> pushToast(msg) }
@@ -526,6 +609,7 @@ fun App(
         val scrimHeight = with(density) { chrome.playerHeightPx.toDp() } + railOffset + chromeBottom - topHalf
 
         val shortcuts = remember { ShortcutState() }
+        val hotkeyRecorder = remember { HotkeyRecorderState() }
         val rootFocus = remember { FocusRequester() }
         val focusManager = LocalFocusManager.current
         var restoreVolume by remember { mutableFloatStateOf(0.5f) }
@@ -534,6 +618,8 @@ fun App(
             LocalChrome provides chrome,
             LocalShortcutState provides shortcuts,
             LocalRootFocus provides rootFocus,
+            LocalTrackInteractions provides trackInteractions,
+            LocalHotkeyRecorder provides hotkeyRecorder,
         ) {
             SharedTransitionLayout {
                 Box(
@@ -573,7 +659,7 @@ fun App(
                         val sheetOpen = songActions != null || tileActions != null ||
                             (showQueue && !expandedLayout) || (showDevices && connect != null && connectAllowed) ||
                             (showQrSyncSheet && gatedQrYouTubeSync != null) ||
-                            (showYtSyncQr && gatedShowYtSyncQr != null)
+                            showYtSyncQr
                         val dialogOpen = focusModuleUndecided ||
                             (focusModelOffer != null && (capSnapshot == null || focusModuleOn)) ||
                             (connectAllowed && connectUi.pendingPairConfirm != null)
@@ -587,7 +673,7 @@ fun App(
                                 showQueue && !expandedLayout -> showQueue = false
                                 showDevices && connect != null && connectAllowed -> showDevices = false
                                 showQrSyncSheet && gatedQrYouTubeSync != null -> { showQrSyncSheet = false; qrAutoLaunch = false }
-                                showYtSyncQr && gatedShowYtSyncQr != null -> closeYtSyncQr()
+                                showYtSyncQr -> closeYtSyncQr()
                                 expanded && ui.current != null && !expandedLayout -> expanded = false
                                 else -> Unit // a dialog window handles its own Escape
                             }
@@ -598,9 +684,14 @@ fun App(
                             else -> 16.dp
                         }
                         fun handleKeyEvent(event: KeyEvent): Boolean {
+                            val keysUi = desktop?.hotkeys
+                            if (keysUi != null) {
+                                val consumedByRecorder = hotkeyRecorder.handleKeyEvent(event, keysUi)
+                                if (consumedByRecorder != null) return consumedByRecorder
+                            }
                             if (event.type != KeyEventType.KeyDown) return false
                             val action = shortcutFor(
-                                key = shortcutKeyOf(event.key),
+                                key = shortcutKeyOf(event),
                                 ctrlMeta = event.isCtrlPressed || event.isMetaPressed,
                                 textInputFocused = shortcuts.textInputFocused,
                                 alt = event.isAltPressed,
@@ -609,11 +700,16 @@ fun App(
                                 topLayerOpen = modalOpen || fullPlayerOpen,
                                 canGoBack = canGoBack,
                             )
+                            // The hotkey text field keeps its own Ctrl+F instead of jumping to Search.
+                            if (action == ShortcutAction.FOCUS_SEARCH && hotkeyRecorder.textFieldAction != null) return false
                             return when (action) {
                                 ShortcutAction.NONE -> false
                                 ShortcutAction.TOGGLE_PLAY -> { if (ui.current != null) player.toggle(); true }
                                 ShortcutAction.PREVIOUS -> { if (ui.current != null) player.prev(); true }
-                                ShortcutAction.NEXT -> { if (ui.current != null) player.next(); true }
+                                ShortcutAction.NEXT -> {
+                                    if (ui.current != null && canGoNext(ui)) player.next()
+                                    true
+                                }
                                 ShortcutAction.SEEK_BACK -> {
                                     if (ui.current != null) {
                                         val p = player.progress.value
@@ -714,7 +810,7 @@ fun App(
                                             onSongLongPress = { songActions = it },
                                             onOpenDevices = devicesAction,
                                             onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), false) },
-                                            signedIn = ytSignedIn,
+                                            signedIn = accountSignedIn,
                                             onSignIn = gatedYouTubeSignIn,
                                             onLikeChanged = { cache.library = null },
                                             focusAvailable = focusSurfaceAllowed,
@@ -722,6 +818,7 @@ fun App(
                                             compactArtwork = compactArtwork,
                                             capabilities = capSnapshot,
                                             modifier = Modifier.fillMaxHeight(),
+                                            onAccountSettings = if (desktop != null) ({ openDesktopAccount() }) else null,
                                         )
                                     }
                                 } else null,
@@ -738,7 +835,7 @@ fun App(
                         ) { r ->
                             when (r.page) {
                                 Page.HOME -> HomePage(
-                                    cache, yt, ytSignedIn, ::open, if (updatesAllowed) update else UpdateUi(),
+                                    cache, yt, accountSignedIn, ::open, if (updatesAllowed) update else UpdateUi(),
                                     {
                                         player.playQueue(
                                             it, 0,
@@ -778,7 +875,7 @@ fun App(
                                 Page.LIBRARY -> LibraryPage(
                                     cache = cache,
                                     yt = yt,
-                                    ytSignedIn = ytSignedIn,
+                                    ytSignedIn = accountSignedIn,
                                     player = player,
                                     ui = ui,
                                     open = ::open,
@@ -787,7 +884,7 @@ fun App(
                                     onQrSyncClick = if (gatedQrYouTubeSync != null) {
                                         { qrAutoLaunch = true; showQrSyncSheet = true }
                                     } else null,
-                                    onQuickSignIn = if (connect != null && gatedGoogleSignIn != null && gatedQrYouTubeSync != null) {
+                                    onQuickSignIn = if (desktop == null && connect != null && gatedGoogleSignIn != null && gatedQrYouTubeSync != null) {
                                         { appScope.launch { runQuickGoogleQrSignIn() } }
                                     } else null,
                                     onOpenArtist = openArtistFromPage,
@@ -796,6 +893,7 @@ fun App(
                                     onTileLongPress = { tileActions = it },
                                     signInAvailable = signInAllowed,
                                     downloadsEnabled = offlineAllowed,
+                                    onDesktopAccount = if (desktop != null) ({ openDesktopAccount() }) else null,
                                 )
                                 Page.SETTINGS -> SettingsPage(
                                     theme, { next ->
@@ -804,13 +902,25 @@ fun App(
                                             put("to", next)
                                         })
                                         theme = next; prefs.put("ui.theme", next)
+                                        desktop?.onThemeChanged?.invoke(next)
                                     },
                                     quality, { next ->
-                                        Telemetry.log("setting_quality", source = "SETTINGS", payload = buildJsonObject {
-                                            put("from", quality.name)
-                                            put("to", next.name)
-                                        })
-                                        quality = next; prefs.put("audio.quality", next.name)
+                                        if (desktop != null) {
+                                            val previous = desktop.quality
+                                            if (next != previous) {
+                                                Telemetry.log("setting_quality", source = "SETTINGS", payload = buildJsonObject {
+                                                    put("from", previous.name)
+                                                    put("to", next.name)
+                                                })
+                                                desktop.onQualityChange(next)
+                                            }
+                                        } else {
+                                            Telemetry.log("setting_quality", source = "SETTINGS", payload = buildJsonObject {
+                                                put("from", quality.name)
+                                                put("to", next.name)
+                                            })
+                                            quality = next; prefs.put("audio.quality", next.name)
+                                        }
                                     },
                                     version, update, {
                                         Telemetry.log("update_install", source = "UPDATE", label = version)
@@ -819,7 +929,7 @@ fun App(
                                     onCheckUpdate = if (updates != null && updatesAllowed) { { Telemetry.log("update_check", source = "SETTINGS", label = "manual"); updates.checkNow(true) } } else null,
                                     onAutoCheckUpdate = if (updates != null && updatesAllowed) { { Telemetry.log("update_check", source = "SETTINGS", label = "auto"); updates.checkNow(false) } } else null,
                                     connect, connectUi, gatedGoogleSignIn,
-                                    ytSignedIn, gatedYouTubeSignIn, onYouTubeSignOut,
+                                    accountSignedIn, gatedYouTubeSignIn, onYouTubeSignOut,
                                     onQrYouTubeSync = gatedQrYouTubeSync,
                                     onOpenQrSync = if (gatedQrYouTubeSync != null) {
                                         { qrAutoLaunch = true; showQrSyncSheet = true }
@@ -908,6 +1018,7 @@ fun App(
                                     modelsDevCard = modelsDevCard,
                                     desktopSettingsCard = desktopSettingsCard,
                                     capabilities = capSnapshot,
+                                    desktop = desktop,
                                 )
                                 Page.COLLECTION -> {
                                     val tile = r.tile ?: return@AnimatedContent
@@ -998,7 +1109,7 @@ fun App(
                             onOpenArtistFromBar = openArtistFromPage,
                             onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), true) },
                             onCopyText = copyText,
-                            signedIn = ytSignedIn,
+                            signedIn = accountSignedIn,
                             onSignIn = gatedYouTubeSignIn,
                             onLikeChanged = { cache.library = null },
                             onOpenQueue = { showQueue = true },
@@ -1008,6 +1119,7 @@ fun App(
                             downloadsAvailable = offlineAllowed,
                             capabilities = capSnapshot,
                             onSongContextMenu = { songActions = it },
+                            onAccountSettings = if (desktop != null) ({ openDesktopAccount() }) else null,
                         )
                     } else if (fullPlayerOpen) {
                         // Medium layout: tapping the fixed mini bar opens the same full-screen player overlay.
@@ -1025,7 +1137,7 @@ fun App(
                             onOpenArtistFromBar = openArtistFromPage,
                             onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), true) },
                             onCopyText = copyText,
-                            signedIn = ytSignedIn,
+                            signedIn = accountSignedIn,
                             onSignIn = gatedYouTubeSignIn,
                             onLikeChanged = { cache.library = null },
                             onOpenQueue = { showQueue = true },
@@ -1035,6 +1147,7 @@ fun App(
                             downloadsAvailable = offlineAllowed,
                             capabilities = capSnapshot,
                             onSongContextMenu = { songActions = it },
+                            onAccountSettings = if (desktop != null) ({ openDesktopAccount() }) else null,
                         )
                     }
                     AnimatedContent(
@@ -1145,5 +1258,6 @@ fun App(
                 }
             }
         }
+    }
     }
 }

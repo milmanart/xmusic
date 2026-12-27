@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -76,6 +77,7 @@ fun NowPlayingPane(
     compactArtwork: Boolean = false,
     capabilities: CapabilitySnapshot? = null,
     modifier: Modifier = Modifier,
+    onAccountSettings: (() -> Unit)? = null,
 ) {
     val x = LocalX.current
     val song = ui.current
@@ -114,10 +116,17 @@ fun NowPlayingPane(
                 }
             } else {
                 val artistId = song.artistIds.firstOrNull { it.isNotBlank() }
-                val loadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn) {
+                val interactions = LocalTrackInteractions.current
+                val legacyLoadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn, interactions == null) {
                     value = null
-                    value = optionalTrackData { player.trackMedia(song.videoId) } ?: TrackMedia()
+                    if (interactions == null) {
+                        value = optionalTrackData { player.trackMedia(song.videoId) } ?: TrackMedia()
+                    }
                 }
+                if (interactions != null) {
+                    LaunchedEffect(song.videoId, interactions, signedIn) { interactions.requestMedia(song.videoId) }
+                }
+                val loadedMedia: TrackMedia? = if (interactions != null) interactions.media(song.videoId) else legacyLoadedMedia
                 val media = loadedMedia ?: TrackMedia()
                 val artist by produceState<TrackArtist?>(null, artistId, activeTab) {
                     if (activeTab != NowPlayingTab.INFO || artistId == null) {
@@ -210,33 +219,44 @@ fun NowPlayingPane(
                                     failedClip = false
                                 }
                             }
-                            val likeDesc = when {
-                                liked -> tr("Убрать из понравившихся", "Remove from liked")
-                                !signedIn && onSignIn == null -> tr("Нравится (вход недоступен)", "Like (sign-in unavailable)")
-                                else -> tr("Нравится", "Like")
-                            }
-                            IconBtn(
-                                icon = if (liked) XIcons.Heart else XIcons.HeartOutline,
-                                desc = likeDesc,
-                                size = 36.dp,
-                                iconSize = 20.dp,
-                                on = liked,
-                                enabled = !likeBusy && (if (signedIn) loadedMedia != null else onSignIn != null),
-                                modifier = Modifier.testTag("side-pane-like"),
-                            ) {
-                                if (!signedIn) {
-                                    onSignIn?.invoke()
-                                } else {
-                                    likeBusy = true
-                                    likeMessage = null
-                                    scope.launch {
-                                        val updated = player.setLike(song.videoId, !liked)
-                                        likeBusy = false
-                                        if (updated) {
-                                            likeOverride = !liked
-                                            onLikeChanged()
-                                        } else {
-                                            likeMessage = tr("Не удалось изменить отметку", "Couldn't update the like")
+                            if (interactions != null) {
+                                TrackLikeButton(
+                                    videoId = song.videoId,
+                                    signedIn = signedIn,
+                                    size = 36.dp,
+                                    iconSize = 20.dp,
+                                    modifier = Modifier.testTag("side-pane-like"),
+                                    onSignIn = onAccountSettings ?: onSignIn,
+                                )
+                            } else {
+                                val likeDesc = when {
+                                    liked -> tr("Убрать из понравившихся", "Remove from liked")
+                                    !signedIn && onSignIn == null -> tr("Нравится (вход недоступен)", "Like (sign-in unavailable)")
+                                    else -> tr("Нравится", "Like")
+                                }
+                                IconBtn(
+                                    icon = if (liked) XIcons.Heart else XIcons.HeartOutline,
+                                    desc = likeDesc,
+                                    size = 36.dp,
+                                    iconSize = 20.dp,
+                                    on = liked,
+                                    enabled = !likeBusy && (if (signedIn) loadedMedia != null else onSignIn != null),
+                                    modifier = Modifier.testTag("side-pane-like"),
+                                ) {
+                                    if (!signedIn) {
+                                        onSignIn?.invoke()
+                                    } else {
+                                        likeBusy = true
+                                        likeMessage = null
+                                        scope.launch {
+                                            val updated = player.setLike(song.videoId, !liked)
+                                            likeBusy = false
+                                            if (updated) {
+                                                likeOverride = !liked
+                                                onLikeChanged()
+                                            } else {
+                                                likeMessage = tr("Не удалось изменить отметку", "Couldn't update the like")
+                                            }
                                         }
                                     }
                                 }
@@ -276,6 +296,14 @@ fun NowPlayingPane(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(top = 3.dp),
+                            )
+                        }
+                        if (ui.load == Load.YouTubeSignInRequired && onAccountSettings != null) {
+                            Btn(
+                                tr("Настроить вход", "Set up sign-in"),
+                                null,
+                                primary = false,
+                                onClick = onAccountSettings,
                             )
                         }
                         likeMessage?.let {

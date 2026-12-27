@@ -10,7 +10,9 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +59,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -170,6 +173,53 @@ class PageCache {
     var rankedFiltersReady by mutableStateOf(false)
     var rankedFilters by mutableStateOf<List<Pair<HomeFilter, RankedFilterEntry>>>(emptyList())
     var lastFilterRankLoggedPredId by mutableStateOf<String?>(null)
+    /** Snapshot of the mood probability map that produced [rankedFilters] (desktop mood can change at the same id). */
+    var rankedFiltersMoodProbs by mutableStateOf<Map<String, Double>>(emptyMap())
+
+    /** Drops cached account data when the signed-in session ends or is replaced (even true → true). */
+    fun resetForSession() {
+        home = null
+        publicHome = null
+        homeFilter = null
+        filteredHome = null
+        discovery = null
+        homeTopic = null
+        homeTopicShelves = null
+        library = null
+        rankedFiltersSource = emptyList()
+        rankedFiltersSessionId = null
+        rankedFiltersReady = false
+        rankedFiltersMoodProbs = emptyMap()
+        rankedFilters = emptyList()
+        lastFilterRankLoggedPredId = null
+    }
+}
+
+private val SEARCH_NORMALIZE = Regex("[^\\p{L}\\p{N}]+")
+
+private fun normalizeSearchText(text: String): String =
+    text.lowercase().replace(SEARCH_NORMALIZE, " ").trim()
+
+/**
+ * Whether the first video of a search result should be promoted above Songs (the old client's top-hit rule):
+ * normalize query and first video title to lowercase words (non letters/digits become one space, trim);
+ * for two non-empty strings a containment either way matches, otherwise at least ceil(0.6 × N) query tokens
+ * longer than 2 characters must occur in the title (N > 0); an empty title never matches.
+ */
+internal fun promoteVideos(query: String, videos: List<Song>): Boolean {
+    val first = videos.firstOrNull() ?: return false
+    if (first.title.trim().isEmpty()) return false
+    val q = normalizeSearchText(query)
+    val t = normalizeSearchText(first.title)
+    if (q.isEmpty() || t.isEmpty()) return false
+    if (q.contains(t) || t.contains(q)) return true
+    val queryTokens = q.split(' ').filter { it.length > 2 }
+    val n = queryTokens.size
+    if (n == 0) return false
+    val titleTokens = t.split(' ').toSet()
+    val matched = queryTokens.count { it in titleTokens }
+    val needed = (3 * n + 4) / 5
+    return matched >= needed
 }
 
 /** `.stage`: a page column with the desktop's paddings; the last rows can scroll above the floating chrome. */
@@ -418,9 +468,17 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
     val filters = baseFeed?.filters.orEmpty()
     val recReady = homeRec?.ready == true
     val rankKey = homeRec?.predictionId ?: homeRec?.sessionId
+    val rankMoodProbs = if (recReady) homeRec?.moodProbs.orEmpty() else emptyMap()
+    // On desktop losing a previously ready recommendation also drops the cached ranking with its mood snapshot.
+    val desktopReadyLost = isDesktopPlatform && cache.rankedFiltersReady && !recReady
     val needRank = filters != cache.rankedFiltersSource ||
-        (recReady && (!cache.rankedFiltersReady || rankKey != cache.rankedFiltersSessionId))
-    val orderedFilters = remember(filters, recReady, rankKey, needRank, cache.rankedFilters) {
+        desktopReadyLost ||
+        (recReady && (
+            !cache.rankedFiltersReady ||
+                rankKey != cache.rankedFiltersSessionId ||
+                rankMoodProbs != cache.rankedFiltersMoodProbs
+            ))
+    val orderedFilters = remember(filters, recReady, rankKey, rankMoodProbs, needRank, cache.rankedFilters) {
         if (needRank) {
             HomeFilterRanker.rank(
                 filters.map { it.title },
@@ -430,11 +488,12 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
             cache.rankedFilters
         }
     }
-    LaunchedEffect(needRank, orderedFilters, filters, recReady, rankKey) {
+    LaunchedEffect(needRank, orderedFilters, filters, recReady, rankKey, rankMoodProbs) {
         if (needRank) {
             cache.rankedFiltersSource = filters
             cache.rankedFiltersReady = recReady
             cache.rankedFiltersSessionId = if (recReady) rankKey else null
+            cache.rankedFiltersMoodProbs = if (recReady) rankMoodProbs else emptyMap()
             cache.rankedFilters = orderedFilters
         }
     }
@@ -874,8 +933,17 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
         if (submitted == q) refresh.refresh() else submitted = q
     }
     LaunchedEffect(Unit) { if (cache.search == null && focusRequest == 0) requester.requestFocus() }
-    // Ctrl/Cmd+F (or a repeated search shortcut) asks the page to focus the field again.
-    LaunchedEffect(focusRequest) { if (focusRequest > 0) runCatching { requester.requestFocus() } }
+    // Ctrl/Cmd+F (or a repeated search shortcut) asks the page to focus the field again. The request may race
+    // the AnimatedContent page transition on first arrival, so retry until the field reports focus.
+    LaunchedEffect(focusRequest) {
+        if (focusRequest > 0) {
+            repeat(20) {
+                if (focused) return@LaunchedEffect
+                runCatching { requester.requestFocus() }
+                delay(40)
+            }
+        }
+    }
 
     // Always keep PullToRefreshBox in the composition: switching it on/off when the query goes
     // empty <-> non-empty recreates the LazyColumn and drops focus, closing the keyboard.
@@ -973,53 +1041,66 @@ fun SearchPage(cache: PageCache, yt: InnerTube, player: Player, ui: PlayerUi, op
                 val showArtists = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.ARTISTS) && r.artists.isNotEmpty()
                 val showAlbums = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.ALBUMS) && r.albums.isNotEmpty()
                 val showPlaylists = (activeFilter == SearchFilter.ALL || activeFilter == SearchFilter.PLAYLISTS) && r.playlists.isNotEmpty()
-                if (showSongs) {
-                    if (activeFilter == SearchFilter.ALL) item("songs-t") { SectionTitle(tr("Песни", "Songs")) }
-                    item("songs") {
-                        TrackList(r.songs, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
-                            val song = r.songs[i]
-                            Telemetry.log(
-                                "search_select",
-                                source = "SEARCH",
-                                label = "song",
-                                payload = buildJsonObject {
-                                    put("kind", "song")
-                                    put("position", i)
-                                    put("resultCount", r.songs.size)
-                                    put("videoId", song.videoId)
-                                    put("title", song.title)
-                                    put("artists", song.artists.joinToString(", "))
-                                    if (Telemetry.isDetailed()) put("query", submitted)
-                                },
-                            )
-                            player.playSong(song, SelectionMeta(source = ChoiceSource.SEARCH))
+                val emitSongs: LazyListScope.() -> Unit = {
+                    if (showSongs) {
+                        if (activeFilter == SearchFilter.ALL) item("songs-t") { SectionTitle(tr("Песни", "Songs")) }
+                        item("songs") {
+                            TrackList(r.songs, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
+                                val song = r.songs[i]
+                                Telemetry.log(
+                                    "search_select",
+                                    source = "SEARCH",
+                                    label = "song",
+                                    payload = buildJsonObject {
+                                        put("kind", "song")
+                                        put("position", i)
+                                        put("resultCount", r.songs.size)
+                                        put("videoId", song.videoId)
+                                        put("title", song.title)
+                                        put("artists", song.artists.joinToString(", "))
+                                        if (Telemetry.isDetailed()) put("query", submitted)
+                                    },
+                                )
+                                player.playSong(song, SelectionMeta(source = ChoiceSource.SEARCH))
+                            }
+                            Spacer(Modifier.height(26.dp))
                         }
-                        Spacer(Modifier.height(26.dp))
                     }
                 }
-                if (showVideos) {
-                    if (activeFilter == SearchFilter.ALL) item("videos-t") { SectionTitle(tr("Видео", "Videos")) }
-                    item("videos") {
-                        TrackList(r.videos, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
-                            val video = r.videos[i]
-                            Telemetry.log(
-                                "search_select",
-                                source = "SEARCH",
-                                label = "video",
-                                payload = buildJsonObject {
-                                    put("kind", "video")
-                                    put("position", i)
-                                    put("resultCount", r.videos.size)
-                                    put("videoId", video.videoId)
-                                    put("title", video.title)
-                                    put("artists", video.artists.joinToString(", "))
-                                    if (Telemetry.isDetailed()) put("query", submitted)
-                                },
-                            )
-                            player.playSong(video, SelectionMeta(source = ChoiceSource.SEARCH))
+                val emitVideos: LazyListScope.() -> Unit = {
+                    if (showVideos) {
+                        if (activeFilter == SearchFilter.ALL) item("videos-t") { SectionTitle(tr("Видео", "Videos")) }
+                        item("videos") {
+                            TrackList(r.videos, ui.current?.videoId, onOpenArtist, onSongLongPress) { i ->
+                                val video = r.videos[i]
+                                Telemetry.log(
+                                    "search_select",
+                                    source = "SEARCH",
+                                    label = "video",
+                                    payload = buildJsonObject {
+                                        put("kind", "video")
+                                        put("position", i)
+                                        put("resultCount", r.videos.size)
+                                        put("videoId", video.videoId)
+                                        put("title", video.title)
+                                        put("artists", video.artists.joinToString(", "))
+                                        if (Telemetry.isDetailed()) put("query", submitted)
+                                    },
+                                )
+                                player.playSong(video, SelectionMeta(source = ChoiceSource.SEARCH))
+                            }
+                            Spacer(Modifier.height(26.dp))
                         }
-                        Spacer(Modifier.height(26.dp))
                     }
+                }
+                val videosFirst = isDesktopPlatform && activeFilter == SearchFilter.ALL &&
+                    promoteVideos(submitted, r.videos)
+                if (videosFirst) {
+                    emitVideos()
+                    emitSongs()
+                } else {
+                    emitSongs()
+                    emitVideos()
                 }
                 if (showArtists) {
                     if (activeFilter == SearchFilter.ALL) item("artists-t") { SectionTitle(tr("Исполнители", "Artists")) }
@@ -1105,6 +1186,7 @@ fun LibraryPage(
     onTileLongPress: ((Tile) -> Unit)? = null,
     signInAvailable: Boolean = true,
     downloadsEnabled: Boolean = true,
+    onDesktopAccount: (() -> Unit)? = null,
 ) {
     // Without usable offline downloads the «Скачанное» tab is not offered; a previously selected tab falls back to
     // the library itself instead of opening an empty/dead downloads view.
@@ -1213,13 +1295,15 @@ fun LibraryPage(
                     }
                 }
                 if (tracks.isEmpty()) item { StatusLine(tr("Пока нет загрузок", "No downloads yet")) }
-                items(tracks.size, key = { "offline:" + tracks[it].videoId }) { i ->
+                items(tracks.size, key = { "offline:" + tracks[it].videoId + ":" + it }) { i ->
                     val song = tracks[i]
                     TrackRow(
                         n = i + 1,
                         song = song,
                         current = song.videoId == ui.current?.videoId,
+                        onOpenArtist = onOpenArtist,
                         onLongPress = { onSongLongPress?.invoke(song) },
+                        warmEnabled = false,
                         trailing = {
                             IconBtn(XIcons.Close, tr("Удалить загрузку", "Remove download"), size = 40.dp, iconSize = 18.dp) {
                                 downloads.remove(song.videoId)
@@ -1231,7 +1315,16 @@ fun LibraryPage(
             }
             if (!ytSignedIn) {
                 item {
-                    if (!signInAvailable) {
+                    if (onDesktopAccount != null) {
+                        Box(Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
+                            Card(tr("Войдите в аккаунт", "Sign in to your account")) {
+                                StatusLine(tr("Настройте вход в YouTube Music в разделе «Настройки» → «Общие».",
+                                    "Set up YouTube Music sign-in in Settings → General."))
+                                Spacer(Modifier.height(14.dp))
+                                Btn(tr("Настроить вход", "Set up sign-in"), XIcons.User, primary = true) { onDesktopAccount() }
+                            }
+                        }
+                    } else if (!signInAvailable) {
                         Box(Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
                             Card(tr("Гостевой режим", "Guest mode")) {
                                 StatusLine(tr("Вход в аккаунт недоступен на этом устройстве. Поиск и публичные подборки работают без входа.",
@@ -1481,7 +1574,8 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  personalizationCard: (@Composable () -> Unit)? = null,
                  modelsDevCard: (@Composable () -> Unit)? = null,
                  desktopSettingsCard: (@Composable () -> Unit)? = null,
-                 capabilities: CapabilitySnapshot? = null) {
+                 capabilities: CapabilitySnapshot? = null,
+                 desktop: DesktopUiBindings? = null) {
     val x = LocalX.current
     val uriHandler = LocalUriHandler.current
     val langRu = Lang.isRu
@@ -1489,21 +1583,30 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
     // honestly: unavailable ones show a status row with the reason instead of a control that cannot work.
     val downloadsVisible = shouldShowDownloadsTab(capabilities)
     val updatesVisible = shouldShowUpdates(capabilities)
-    // A previously saved DOWNLOADS tab falls back to General when downloads are not usable here.
-    val effectiveTab = if (tab == SettingsTab.DOWNLOADS && !downloadsVisible) SettingsTab.GENERAL else tab
+    val hotkeysVisible = desktop?.hotkeys != null
+    // A previously saved hidden tab (DOWNLOADS or HOTKEYS) falls back to General exactly once via onTab.
+    val effectiveTab = when {
+        tab == SettingsTab.DOWNLOADS && !downloadsVisible -> SettingsTab.GENERAL
+        tab == SettingsTab.HOTKEYS && !hotkeysVisible -> SettingsTab.GENERAL
+        else -> tab
+    }
     LaunchedEffect(effectiveTab, tab) { if (effectiveTab != tab) onTab(effectiveTab) }
     LaunchedEffect(Unit) { if (updatesVisible) onAutoCheckUpdate?.invoke() }
     Stage("settings") {
         item { PageTitle(tr("Настройки", "Settings")) }
         if (updatesVisible) item("update") { UpdateBanner(update, onInstall) }
         // Categories as on Windows 0.3.33 (owner, 06.12.2026): the same segment as «Для вас / Навигатор» on Home.
-        // No «Горячие клавиши» on a phone: headset and notification buttons go through MediaSession.
+        // No «Горячие клавиши» on a phone: headset and notification buttons go through MediaSession. On desktop the
+        // fourth tab appears only when the host supplies DesktopKeysUi; a narrow window scrolls instead of clipping.
         item("settings-tabs") {
-            Box(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 16.dp)) {
+            Box(
+                Modifier.padding(start = 4.dp, end = 4.dp, bottom = 16.dp).horizontalScroll(rememberScrollState()),
+            ) {
                 Segment(buildList {
                     add(SettingsTab.GENERAL to tr("Общие", "General"))
                     add(SettingsTab.PLAYBACK to tr("Звук", "Sound"))
                     if (downloadsVisible) add(SettingsTab.DOWNLOADS to tr("Загрузки", "Downloads"))
+                    if (hotkeysVisible) add(SettingsTab.HOTKEYS to tr("Горячие клавиши", "Hotkeys"))
                 }, effectiveTab, onTab)
             }
         }
@@ -1537,17 +1640,34 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         onOpenYtSyncQr = onOpenYtSyncQr,
                                         capabilities = capabilities,
                                         focusModuleOn = focusModuleOn,
+                                        desktopAccount = desktop?.account,
                                     )
                                 } else {
                                     Card(tr("Аккаунт", "Account")) {
-                                        if (!capabilityCanInteract(capabilities, FeatureKey.YOUTUBE_SIGN_IN)) {
-                                            StatusLine(guestModeStatusText(capabilities[FeatureKey.YOUTUBE_SIGN_IN], langRu))
+                                        if (desktop == null) {
+                                            if (!capabilityCanInteract(capabilities, FeatureKey.YOUTUBE_SIGN_IN)) {
+                                                StatusLine(guestModeStatusText(capabilities[FeatureKey.YOUTUBE_SIGN_IN], langRu))
+                                            }
+                                            CapabilityStatusRow(
+                                                tr("Синхронизация устройств", "Device sync"),
+                                                capabilities[FeatureKey.CONNECT_SYNC],
+                                                testTag = "capability-CONNECT_SYNC",
+                                            )
+                                        } else {
+                                            // Desktop: status-only Connect plus the one YouTube Music account block.
+                                            CapabilityStatusRow(
+                                                tr("Синхронизация устройств", "Device sync"),
+                                                capabilities[FeatureKey.CONNECT_SYNC],
+                                                testTag = "capability-CONNECT_SYNC",
+                                            )
+                                            DesktopAccountControls(
+                                                account = desktop.account,
+                                                connectUi = connectUi,
+                                                state = capabilities[FeatureKey.YOUTUBE_SIGN_IN],
+                                                onShowQr = onOpenYtSyncQr,
+                                                onToast = onToast,
+                                            )
                                         }
-                                        CapabilityStatusRow(
-                                            tr("Синхронизация устройств", "Device sync"),
-                                            capabilities[FeatureKey.CONNECT_SYNC],
-                                            testTag = "capability-CONNECT_SYNC",
-                                        )
                                         if (focusHost.enabled) {
                                             FocusHostControl(
                                                 host = focusHost,
@@ -1560,6 +1680,35 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                                 legacy = false,
                                             )
                                         }
+                                    }
+                                }
+                            } else if (desktop != null) {
+                                Card(tr("Аккаунт", "Account")) {
+                                    if (capabilities != null) {
+                                        CapabilityStatusRow(
+                                            tr("Синхронизация устройств", "Device sync"),
+                                            capabilities[FeatureKey.CONNECT_SYNC],
+                                            testTag = "capability-CONNECT_SYNC",
+                                        )
+                                    }
+                                    DesktopAccountControls(
+                                        account = desktop.account,
+                                        connectUi = connectUi,
+                                        state = capabilities?.get(FeatureKey.YOUTUBE_SIGN_IN) ?: FeatureState.Unknown,
+                                        onShowQr = onOpenYtSyncQr,
+                                        onToast = onToast,
+                                    )
+                                    if (focusHost.enabled) {
+                                        FocusHostControl(
+                                            host = focusHost,
+                                            state = capabilities?.get(FeatureKey.FOCUS_HOST) ?: FeatureState.Unknown,
+                                            onFocusHostToggle = onFocusHostToggle,
+                                            moduleOn = focusModuleOn,
+                                            developerMode = developerMode,
+                                            connected = connectUi.linked && connectUi.ready,
+                                            langRu = langRu,
+                                            legacy = false,
+                                        )
                                     }
                                 }
                             } else if (capabilities != null && !capabilityCanInteract(capabilities, FeatureKey.YOUTUBE_SIGN_IN)) {
@@ -1601,7 +1750,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                             "On-device subtitle translation with Google Translate"),
                                         style = t(12, color = x.onSurfaceVariant),
                                         modifier = Modifier.pressable(.98f) {
-                                            uriHandler.openUri("https://developers.google.com/ml-kit/language/translation")
+                                            uriHandler.openUri(ML_KIT_TRANSLATION_URL)
                                         }.padding(top = 8.dp),
                                     )
                                 }
@@ -1651,14 +1800,23 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                             if (developerMode) modelsDevCard?.invoke()
                         }
                         SettingsTab.PLAYBACK -> {
+                            val shownQuality = desktop?.quality ?: quality
                             Card(tr("Звук", "Audio")) {
-                                SetRow(tr("Поток", "Stream"),
-                                    tr("Новое качество включится со следующего трека", "New quality applies from the next track")) {
+                                SetRow(
+                                    tr("Поток", "Stream"),
+                                    if (desktop != null) {
+                                        // Desktop applies the chosen quality to streaming playback right away via the host.
+                                        tr("Применить сейчас к потоковому воспроизведению", "Apply now to streaming playback")
+                                    } else {
+                                        tr("Новое качество включится со следующего трека", "New quality applies from the next track")
+                                    },
+                                ) {
                                     Segment(listOf(Quality.AUTO to tr("Авто", "Auto"), Quality.HIGH to tr("Высокое", "High"),
-                                        Quality.LOW to tr("Экономия", "Data saver")), quality, onQuality)
+                                        Quality.LOW to tr("Экономия", "Data saver")), shownQuality, onQuality)
                                 }
-                                StatusLine(QUALITY_INFO.getValue(quality))
+                                StatusLine(QUALITY_INFO.getValue(shownQuality))
                             }
+                            desktop?.let { DesktopPlaybackControls(audio = it.audio, capabilities = capabilities) }
                             val focusState = capabilities?.get(FeatureKey.FOCUS_LOCAL)
                             val focusRecoverable = focusState == FeatureState.Unknown ||
                                 (focusState is FeatureState.Unavailable && when (focusState.reasonCode) {
@@ -1717,25 +1875,36 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                             primary = false, onClick = onRecheckFocusModel)
                                     }
                                 }
-                                val eqState = capabilities[FeatureKey.EQUALIZER]
-                                Card(tr("Эквалайзер", "Equalizer")) {
-                                    CapabilityStatusRow(
-                                        tr("10-полосный эквалайзер", "10-band equalizer"),
-                                        eqState,
-                                        testTag = "capability-EQUALIZER",
-                                    )
-                                    if (eqState is FeatureState.Degraded) {
-                                        // Profile/presets may exist, but without a Ready DSP path no slider is offered.
-                                        StatusLine(tr(
-                                            "Профиль и пресеты сохраняются, но обработка звука отключена, пока DSP не активен.",
-                                            "Profile and presets are saved, but audio processing is off while DSP is inactive.",
-                                        ))
+                                if (desktop == null) {
+                                    val eqState = capabilities[FeatureKey.EQUALIZER]
+                                    Card(tr("Эквалайзер", "Equalizer")) {
+                                        CapabilityStatusRow(
+                                            tr("10-полосный эквалайзер", "10-band equalizer"),
+                                            eqState,
+                                            testTag = "capability-EQUALIZER",
+                                        )
+                                        if (eqState is FeatureState.Degraded) {
+                                            // Profile/presets may exist, but without a Ready DSP path no slider is offered.
+                                            StatusLine(tr(
+                                                "Профиль и пресеты сохраняются, но обработка звука отключена, пока DSP не активен.",
+                                                "Profile and presets are saved, but audio processing is off while DSP is inactive.",
+                                            ))
+                                        }
                                     }
                                 }
                             }
                         }
                         SettingsTab.DOWNLOADS -> {
                             DownloadSettingsCard(downloads)
+                        }
+                        SettingsTab.HOTKEYS -> {
+                            val keysUi = desktop?.hotkeys
+                            if (keysUi != null) {
+                                val hotkeyState = capabilities?.get(FeatureKey.GLOBAL_HOTKEYS) ?: FeatureState.Unknown
+                                CompositionLocalProvider(LocalDesktopCapabilities provides capabilities) {
+                                    DesktopHotkeyControls(keysUi, hotkeyState)
+                                }
+                            }
                         }
                     }
                 }
@@ -1858,8 +2027,8 @@ private fun DownloadSettingsCard(downloads: Downloads?) {
     }
 }
 
-/** Settings categories (Windows has a third, «Горячие клавиши»). */
-enum class SettingsTab { GENERAL, PLAYBACK, DOWNLOADS }
+/** Settings categories; HOTKEYS exists only on desktop hosts that supply DesktopKeysUi. */
+enum class SettingsTab { GENERAL, PLAYBACK, DOWNLOADS, HOTKEYS }
 
 /** `.card.glass` with an `h2`. */
 @Composable

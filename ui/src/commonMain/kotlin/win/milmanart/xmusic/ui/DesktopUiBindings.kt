@@ -1,0 +1,81 @@
+package win.milmanart.xmusic.ui
+
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.platform.UriHandler
+import win.milmanart.xmusic.audio.AudioOutputDevice
+import win.milmanart.xmusic.audio.dsp.EqProfile
+import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.innertube.YouTubeAccountInfo
+
+/**
+ * The one typed contract between the shared Compose UI and a desktop host (Wave 2a).
+ *
+ * All state is supplied by the host, recreating these values whenever its flows change. The UI never keeps a
+ * private copy of bindings, profiles, quality or account state without a key. `desktop == null` keeps the legacy
+ * UI (auto sign-in, local quality writes, no fourth settings tab) untouched.
+ */
+data class DesktopUiBindings(
+    val audio: DesktopAudioUi,
+    val account: DesktopAccountUi,
+    val hotkeys: DesktopKeysUi?,
+    val quality: Quality,
+    val onQualityChange: (Quality) -> Unit,
+    val onOpenExternalLink: (String) -> Unit,
+    val onThemeChanged: (String) -> Unit,
+    val systemDark: Boolean? = null,
+)
+
+/** Desktop audio settings state: output devices and the 10-band equalizer profile. */
+data class DesktopAudioUi(
+    val outputDevices: List<AudioOutputDevice> = emptyList(),
+    val selectedOutputDeviceId: String? = null,
+    val deviceBusy: Boolean = false,
+    val deviceNotice: String? = null,
+    val onRefreshDevices: (() -> Unit)? = null,
+    val onSelectOutputDevice: ((String?) -> Unit)? = null,
+    val eqProfile: EqProfile = EqProfile(),
+    val onEqProfileChange: ((EqProfile) -> Unit)? = null,
+    val onRetryEq: (() -> Unit)? = null,
+)
+
+/** Desktop YouTube Music account state (separate from the Connect profile). */
+data class DesktopAccountUi(
+    val signedIn: Boolean = false,
+    val account: YouTubeAccountInfo? = null,
+    val premium: Boolean? = null,
+    val loading: Boolean = false,
+    val sessionGeneration: Long = 0L,
+    val googleNotice: String? = null,
+    val onReceiveUri: (suspend (String) -> Result<Unit>)? = null,
+    val onSignOutAll: (suspend () -> Result<Unit>)? = null,
+)
+
+/**
+ * URI handler for the root of the app: with a desktop host every call is delegated exactly once to
+ * [DesktopUiBindings.onOpenExternalLink] (a host refusal is final); without one the original handler stays in place.
+ */
+internal fun effectiveDesktopUriHandler(host: UriHandler, desktop: DesktopUiBindings?): UriHandler {
+    val open = desktop?.onOpenExternalLink ?: return host
+    return object : UriHandler {
+        override fun openUri(uri: String) {
+            open(uri)
+        }
+    }
+}
+
+/** The six editable global hotkey actions. */
+enum class KeyActionUi { PLAY_PAUSE, NEXT, PREV, INSTRUMENTAL, VOLUME_UP, VOLUME_DOWN }
+
+/** Desktop global hotkey state: user intent, media keys, editable bindings and failures. */
+data class DesktopKeysUi(
+    val enabled: Boolean,
+    val mediaKeys: Boolean,
+    val bindings: Map<KeyActionUi, String>,
+    val busy: Boolean,
+    val failedCombos: List<String>,
+    val keyName: (KeyEvent) -> String?,
+    val onEnabled: (Boolean) -> Unit,
+    val onMediaKeys: (Boolean) -> Unit,
+    val onBind: (KeyActionUi, String) -> Unit,
+    val onReset: () -> Unit,
+)

@@ -120,6 +120,9 @@ import win.milmanart.xmusic.innertube.TrackCaptions
 import win.milmanart.xmusic.innertube.TrackClip
 import win.milmanart.xmusic.innertube.TrackLyrics
 import win.milmanart.xmusic.innertube.TrackMedia
+import win.milmanart.xmusic.innertube.Tile
+import win.milmanart.xmusic.personalization.ChoiceSource
+import win.milmanart.xmusic.personalization.SelectionMeta
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.player.PlayerUi
@@ -161,6 +164,7 @@ fun SharedTransitionScope.PlayerOverlay(
     capabilities: CapabilitySnapshot? = null,
     showVolumeControl: Boolean = isDesktopPlatform,
     onSongContextMenu: ((Song) -> Unit)? = null,
+    onAccountSettings: (() -> Unit)? = null,
 ) {
     val song = ui.current
     val container = rememberSharedContentState("player")
@@ -176,7 +180,7 @@ fun SharedTransitionScope.PlayerOverlay(
                 ui, player, haze, container, cover, this@AnimatedContent, onCollapse,
                 onOpenArtist, onOpenAlbum, onCopyText, signedIn, onSignIn, onLikeChanged, onOpenQueue,
                 connectUi, onOpenDevices, focusAvailable, downloadsAvailable, capabilities,
-                showVolumeControl, onSongContextMenu,
+                showVolumeControl, onSongContextMenu, onAccountSettings,
             )
         } else {
             Box(Modifier.fillMaxSize()) {
@@ -318,6 +322,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
     capabilities: CapabilitySnapshot? = null,
     showVolumeControl: Boolean = isDesktopPlatform,
     onSongContextMenu: ((Song) -> Unit)? = null,
+    onAccountSettings: (() -> Unit)? = null,
 ) {
     val x = LocalX.current
     val song = ui.current ?: return
@@ -327,10 +332,17 @@ private fun SharedTransitionScope.ExpandedPlayer(
     val videoEnabled = trackVideoAvailable && capabilityIsUsable(capabilities, FeatureKey.TRACK_VIDEO)
     val translationEnabled = capabilityIsUsable(capabilities, FeatureKey.SUBTITLE_TRANSLATION)
     val artistId = song.artistIds.firstOrNull { it.isNotBlank() }
-    val loadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn) {
+    val interactions = LocalTrackInteractions.current
+    val legacyLoadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn, interactions == null) {
         value = null
-        value = optionalTrackData { player.trackMedia(song.videoId) } ?: TrackMedia()
+        if (interactions == null) {
+            value = optionalTrackData { player.trackMedia(song.videoId) } ?: TrackMedia()
+        }
     }
+    if (interactions != null) {
+        LaunchedEffect(song.videoId, interactions, signedIn) { interactions.requestMedia(song.videoId) }
+    }
+    val loadedMedia: TrackMedia? = if (interactions != null) interactions.media(song.videoId) else legacyLoadedMedia
     val media = loadedMedia ?: TrackMedia()
     val artist by produceState<TrackArtist?>(null, artistId) {
         value = null
@@ -464,10 +476,15 @@ private fun SharedTransitionScope.ExpandedPlayer(
                                 modifier = Modifier.padding(start = 4.dp))
                         }
                         if (ui.load == Load.YouTubeSignInRequired) {
-                            val uri = LocalUriHandler.current
-                            val label = tr("Открыть в YouTube Music", "Open in YouTube Music")
-                            if (song.videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) {
-                                Btn(label, null, primary = false) { uri.openUri("https://music.youtube.com/watch?v=${song.videoId}") }
+                            if (onAccountSettings != null) {
+                                // Desktop routes the guest prompt to the real sign-in settings instead of a dead link.
+                                Btn(tr("Настроить вход", "Set up sign-in"), null, primary = false) { onAccountSettings() }
+                            } else {
+                                val uri = LocalUriHandler.current
+                                val label = tr("Открыть в YouTube Music", "Open in YouTube Music")
+                                catalogWatchUrl(song.videoId)?.let { watchUrl ->
+                                    Btn(label, null, primary = false) { uri.openUri(watchUrl) }
+                                }
                             }
                         }
                         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
@@ -543,28 +560,39 @@ private fun SharedTransitionScope.ExpandedPlayer(
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val likeDesc = when {
-                                liked -> tr("Убрать из понравившихся", "Remove from liked")
-                                !signedIn && onSignIn == null -> tr("Нравится (вход недоступен)", "Like (sign-in unavailable)")
-                                else -> tr("Нравится", "Like")
-                            }
-                            IconBtn(if (liked) XIcons.Heart else XIcons.HeartOutline,
-                                likeDesc,
-                                size = 44.dp, iconSize = 24.dp,
-                                on = liked,
-                                enabled = !likeBusy && (if (signedIn) loadedMedia != null else onSignIn != null)) {
-                                if (!signedIn) {
-                                    onSignIn?.invoke()
-                                } else {
-                                    likeBusy = true
-                                    message = null
-                                    scope.launch {
-                                        val updated = player.setLike(song.videoId, !liked)
-                                        likeBusy = false
-                                        if (updated) {
-                                            likeOverride = !liked
-                                            onLikeChanged()
-                                        } else message = tr("Не удалось изменить отметку", "Couldn't update the like")
+                            if (interactions != null) {
+                                TrackLikeButton(
+                                    videoId = song.videoId,
+                                    signedIn = signedIn,
+                                    size = 44.dp,
+                                    iconSize = 24.dp,
+                                    modifier = Modifier.testTag("track-like"),
+                                    onSignIn = onAccountSettings ?: onSignIn,
+                                )
+                            } else {
+                                val likeDesc = when {
+                                    liked -> tr("Убрать из понравившихся", "Remove from liked")
+                                    !signedIn && onSignIn == null -> tr("Нравится (вход недоступен)", "Like (sign-in unavailable)")
+                                    else -> tr("Нравится", "Like")
+                                }
+                                IconBtn(if (liked) XIcons.Heart else XIcons.HeartOutline,
+                                    likeDesc,
+                                    size = 44.dp, iconSize = 24.dp,
+                                    on = liked,
+                                    enabled = !likeBusy && (if (signedIn) loadedMedia != null else onSignIn != null)) {
+                                    if (!signedIn) {
+                                        onSignIn?.invoke()
+                                    } else {
+                                        likeBusy = true
+                                        message = null
+                                        scope.launch {
+                                            val updated = player.setLike(song.videoId, !liked)
+                                            likeBusy = false
+                                            if (updated) {
+                                                likeOverride = !liked
+                                                onLikeChanged()
+                                            } else message = tr("Не удалось изменить отметку", "Couldn't update the like")
+                                        }
                                     }
                                 }
                             }
@@ -740,6 +768,57 @@ internal fun TrackInfoContent(
             }
         }
         artist?.description?.let { Text(it.take(600), style = t(13, color = x.onSurfaceVariant), modifier = Modifier.padding(top = 6.dp)) }
+        if (artist != null) {
+            val topSongs = artist.songs.take(3)
+            if (topSongs.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text(tr("Популярные треки", "Popular tracks"), style = t(14, FontWeight.SemiBold))
+                Spacer(Modifier.height(4.dp))
+                val meta = SelectionMeta(
+                    source = ChoiceSource.ARTIST,
+                    playlistTitle = artist.name?.takeIf { it.isNotBlank() } ?: song.artistLine,
+                )
+                topSongs.forEachIndexed { index, top ->
+                    TrackRow(
+                        n = index + 1,
+                        song = top,
+                        current = ui.current?.videoId == top.videoId,
+                        onOpenArtist = { id, name ->
+                            onAfterNavigate?.invoke()
+                            onOpenArtist(id, name)
+                        },
+                        compact = true,
+                    ) {
+                        onAfterNavigate?.invoke()
+                        player.playQueue(artist.songs, index, meta)
+                    }
+                }
+            }
+            val albums = artist.shelves.flatMap { it.tiles }
+                .filter { it.kind == Tile.Kind.ALBUM }
+                .distinctBy { it.id }
+                .take(3)
+            if (albums.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text(tr("Альбомы", "Albums"), style = t(14, FontWeight.SemiBold))
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    albums.forEach { album ->
+                        Box(Modifier.weight(1f)) {
+                            TileCard(
+                                tile = album,
+                                width = Dp.Unspecified,
+                                onClick = {
+                                    onAfterNavigate?.invoke()
+                                    onOpenAlbum?.invoke(album.id, album.title)
+                                },
+                            )
+                        }
+                    }
+                    repeat(3 - albums.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
     }
 }
 
@@ -965,7 +1044,7 @@ internal fun AudioDeviceErrorLine(ui: PlayerUi, onRetry: () -> Unit, modifier: M
 }
 
 /** Whether the Next button can move to another track: repeat-all/one and shuffle keep it alive on the last track. */
-internal fun canGoNext(ui: PlayerUi): Boolean {
+fun canGoNext(ui: PlayerUi): Boolean {
     if (ui.queue.isEmpty()) return false
     if (ui.repeat == "all" || ui.repeat == "one") return true
     if (ui.shuffle && ui.queue.size > 1) return true

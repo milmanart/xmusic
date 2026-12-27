@@ -88,10 +88,12 @@ fun ConnectSettingsCard(
     onOpenYtSyncQr: (() -> Unit)? = null,
     capabilities: CapabilitySnapshot? = null,
     focusModuleOn: Boolean = true,
+    desktopAccount: DesktopAccountUi? = null,
 ) {
     val x = LocalX.current
     val scope = rememberCoroutineScope()
     val langRu = Lang.isRu
+    val desktopMode = desktopAccount != null
     val capSnapshot = capabilities
     val signInState = capSnapshot?.get(FeatureKey.YOUTUBE_SIGN_IN)
     // Without a snapshot the card behaves exactly as before. With a snapshot, sign-in entry points disappear when
@@ -155,7 +157,12 @@ fun ConnectSettingsCard(
                     val cancelled = msg == tr("Вход отменён", "Sign-in cancelled")
                     Telemetry.log("google_sign_in", source = "CONNECT", label = if (cancelled) "cancelled" else "picker_failed", payload = buildJsonObject {
                         put("stage", "picker")
-                        if (!cancelled) put("error", msg.take(160))
+                        if (desktopMode) {
+                            // Desktop telemetry carries only the fixed stage and result category, never free error text.
+                            put("result", if (cancelled) "cancelled" else "failed")
+                        } else if (!cancelled) {
+                            put("error", msg.take(160))
+                        }
                     })
                     if (!cancelled) onToast(msg)
                 },
@@ -278,61 +285,100 @@ fun ConnectSettingsCard(
                 )
             }
         }
-        if (guestMode) {
-            Spacer(Modifier.height(6.dp))
-            StatusLine(guestModeStatusText(signInState ?: FeatureState.Unknown, langRu))
-        } else if (!anySigned && (onGoogleSignIn != null || onYouTubeSignIn != null)) {
-            Spacer(Modifier.height(6.dp))
-            StatusLine(
-                tr(
-                    "Войдите через Google для рекомендаций YouTube Music, библиотеки и синхронизации устройств",
-                    "Sign in with Google for YouTube Music recommendations, your library and device sync",
-                ),
-            )
-        }
-        if (!guestMode) {
-            if (!ytSignedIn && !ui.linked) {
-                if (onYouTubeSignIn != null) {
+        if (!desktopMode) {
+            if (guestMode) {
+                Spacer(Modifier.height(6.dp))
+                StatusLine(guestModeStatusText(signInState ?: FeatureState.Unknown, langRu))
+            } else if (!anySigned && (onGoogleSignIn != null || onYouTubeSignIn != null)) {
+                Spacer(Modifier.height(6.dp))
+                StatusLine(
+                    tr(
+                        "Войдите через Google для рекомендаций YouTube Music, библиотеки и синхронизации устройств",
+                        "Sign in with Google for YouTube Music recommendations, your library and device sync",
+                    ),
+                )
+            }
+            if (!guestMode) {
+                if (!ytSignedIn && !ui.linked) {
+                    if (onYouTubeSignIn != null) {
+                        Spacer(Modifier.height(14.dp))
+                        Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true, enabled = !busy) { onYouTubeSignIn() }
+                    }
+                    if (onGoogleSignIn != null && onQrYouTubeSync != null && onOpenQrSync != null) {
+                        Spacer(Modifier.height(10.dp))
+                        Btn(tr("Быстрый вход (аккаунт + QR)", "Quick sign-in (account + QR)"), null, primary = onYouTubeSignIn == null, enabled = !busy) {
+                            scope.launch { runChallengeGoogleSignIn { onOpenQrSync() } }
+                        }
+                    }
+                } else if (ui.linked && !ytSignedIn) {
+                    if (onOpenQrSync != null) {
+                        Spacer(Modifier.height(14.dp))
+                        Btn(tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true, enabled = !busy) { onOpenQrSync() }
+                    }
+                    if (onYouTubeSignIn != null) {
+                        Spacer(Modifier.height(10.dp))
+                        Btn(tr("Войти в браузере", "Sign in via browser"), XIcons.User, primary = onOpenQrSync == null, enabled = !busy) { onYouTubeSignIn() }
+                    }
+                } else if (!ui.linked && onGoogleSignIn != null) {
                     Spacer(Modifier.height(14.dp))
-                    Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true, enabled = !busy) { onYouTubeSignIn() }
-                }
-                if (onGoogleSignIn != null && onQrYouTubeSync != null && onOpenQrSync != null) {
-                    Spacer(Modifier.height(10.dp))
-                    Btn(tr("Быстрый вход (аккаунт + QR)", "Quick sign-in (account + QR)"), null, primary = onYouTubeSignIn == null, enabled = !busy) {
-                        scope.launch { runChallengeGoogleSignIn { onOpenQrSync() } }
+                    Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true, enabled = !busy) {
+                        scope.launch { runChallengeGoogleSignIn { onToast(tr("Вы вошли", "You're signed in")) } }
                     }
                 }
-            } else if (ui.linked && !ytSignedIn) {
-                if (onOpenQrSync != null) {
-                    Spacer(Modifier.height(14.dp))
-                    Btn(tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true, enabled = !busy) { onOpenQrSync() }
-                }
-                if (onYouTubeSignIn != null) {
-                    Spacer(Modifier.height(10.dp))
-                    Btn(tr("Войти в браузере", "Sign in via browser"), XIcons.User, primary = onOpenQrSync == null, enabled = !busy) { onYouTubeSignIn() }
-                }
-            } else if (!ui.linked && onGoogleSignIn != null) {
-                Spacer(Modifier.height(14.dp))
-                Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true, enabled = !busy) {
-                    scope.launch { runChallengeGoogleSignIn { onToast(tr("Вы вошли", "You're signed in")) } }
-                }
             }
+        } else {
+            // Desktop: Connect sign-in is a separate Google OIDC button, available without the YouTube capability
+            // and outside the legacy guest-mode wrapper. The YouTube Music account lives in DesktopAccountControls.
+            Spacer(Modifier.height(12.dp))
+            val desktop = requireNotNull(desktopAccount)
+            val notice = desktop.googleNotice?.takeIf { it.isNotBlank() }
+            if (!ui.linked) {
+                if (onGoogleSignIn != null) {
+                    Btn(
+                        tr("Войти в xMusic Connect через Google", "Sign in to xMusic Connect with Google"),
+                        XIcons.User,
+                        primary = true,
+                        enabled = !busy,
+                    ) {
+                        scope.launch { runChallengeGoogleSignIn { onToast(tr("Вы вошли", "You're signed in")) } }
+                    }
+                    if (notice != null) {
+                        Spacer(Modifier.height(6.dp))
+                        StatusLine(notice)
+                    }
+                } else {
+                    StatusLine(notice ?: tr("OAuth не настроен", "Google sign-in is not configured"))
+                }
+            } else if (notice != null) {
+                Spacer(Modifier.height(6.dp))
+                StatusLine(notice)
+            }
+            DesktopAccountControls(
+                account = desktop,
+                connectUi = ui,
+                state = signInState ?: FeatureState.Unknown,
+                onShowQr = onOpenYtSyncQr,
+                onToast = onToast,
+            )
         }
-        if (anySigned) {
+        val managementVisible = if (desktopMode) ui.linked else anySigned
+        if (managementVisible) {
             Spacer(Modifier.height(10.dp))
-            Btn(tr("Выйти", "Sign out"), null, primary = false, enabled = !busy) {
-                scope.launch {
-                    busy = true
-                    try {
-                        Telemetry.log("sign_out", source = "CONNECT", payload = buildJsonObject {
-                            put("linked", ui.linked)
-                            put("ytSignedIn", ytSignedIn)
-                        })
-                        if (ui.linked) connect.signOut()
-                        onYouTubeSignOut?.invoke()
-                        onToast(tr("Вы вышли", "You're signed out"))
-                    } finally {
-                        busy = false
+            if (!desktopMode) {
+                Btn(tr("Выйти", "Sign out"), null, primary = false, enabled = !busy) {
+                    scope.launch {
+                        busy = true
+                        try {
+                            Telemetry.log("sign_out", source = "CONNECT", payload = buildJsonObject {
+                                put("linked", ui.linked)
+                                put("ytSignedIn", ytSignedIn)
+                            })
+                            if (ui.linked) connect.signOut()
+                            onYouTubeSignOut?.invoke()
+                            onToast(tr("Вы вышли", "You're signed out"))
+                        } finally {
+                            busy = false
+                        }
                     }
                 }
             }
@@ -388,8 +434,8 @@ fun ConnectSettingsCard(
                     }
                 }
             }
-            // This phone hands its own YouTube Music session to another device by QR (the PC's «Показать QR»).
-            if (ytSignedIn && ui.linked && onOpenYtSyncQr != null) {
+            // Legacy phone sends its own YouTube Music session by QR; desktop owns this in DesktopAccountControls.
+            if (!desktopMode && ytSignedIn && ui.linked && onOpenYtSyncQr != null) {
                 Spacer(Modifier.height(10.dp))
                 Btn(tr("Показать QR", "Show QR"), null, primary = false, enabled = !busy) { onOpenYtSyncQr() }
             }
@@ -834,11 +880,28 @@ data class YtSyncOfferUi(
     val error: String? = null,
 )
 
+/** Localized category for a host-provided sync-offer error code; raw text is never echoed into the UI. */
+internal fun ytSyncOfferErrorText(error: String, langRu: Boolean): String {
+    val code = error.trim().lowercase()
+    return when (code) {
+        "expired", "ttl", "timeout", "code_expired" ->
+            if (langRu) "Код истёк" else "Code expired"
+        "not_xmusic", "invalid_qr", "bad_uri", "invalid_uri", "bad_qr" ->
+            if (langRu) "Это не QR-код xMusic" else "This is not an xMusic QR code"
+        else -> if (langRu) {
+            "Не удалось получить сессию. Обновите код и повторите попытку"
+        } else {
+            "Could not receive the session. Refresh the code and try again"
+        }
+    }
+}
+
 /** This phone as the sender: the QR another device scans to pull its YouTube Music session. */
 @Composable
 fun YtSyncShowSheet(offer: YtSyncOfferUi, onRefresh: () -> Unit, onClose: () -> Unit) {
     val x = LocalX.current
     val matrix = remember(offer.uri) { offer.uri?.let { runCatching { qrMatrix(it) }.getOrNull() } }
+    val showQr = offer.uri != null && offer.remainingSec > 0
     // As on the PC: the sheet closes itself once the other device has saved the session.
     LaunchedEffect(offer.done) { if (offer.done) onClose() }
 
@@ -871,33 +934,42 @@ fun YtSyncShowSheet(offer: YtSyncOfferUi, onRefresh: () -> Unit, onClose: () -> 
             )
             Spacer(Modifier.height(14.dp))
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                if (matrix != null) {
-                    Box(Modifier.size(268.dp).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(22.dp)) {
-                        Canvas(Modifier.fillMaxSize()) {
-                            val n = matrix.size
-                            val cell = size.minDimension / n
-                            val left = (size.width - cell * n) / 2f
-                            val top = (size.height - cell * n) / 2f
-                            for (r in 0 until n) {
-                                for (c in 0 until n) {
-                                    if (matrix[r][c]) {
-                                        drawRect(Color.Black, Offset(left + c * cell, top + r * cell), Size(cell, cell))
+                when {
+                    showQr && matrix != null -> {
+                        Box(
+                            Modifier.size(268.dp).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(22.dp)
+                                .testTag("yt-qr"),
+                        ) {
+                            Canvas(Modifier.fillMaxSize()) {
+                                val n = matrix.size
+                                val cell = size.minDimension / n
+                                val left = (size.width - cell * n) / 2f
+                                val top = (size.height - cell * n) / 2f
+                                for (r in 0 until n) {
+                                    for (c in 0 until n) {
+                                        if (matrix[r][c]) {
+                                            drawRect(Color.Black, Offset(left + c * cell, top + r * cell), Size(cell, cell))
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                } else {
-                    Text(tr("QR-код не создан", "No QR code yet"), style = t(14, color = x.onSurfaceVariant))
+                    offer.uri != null && !showQr -> {
+                        // An expired QR is never drawn: there is nothing to scan, only Refresh remains.
+                    }
+                    else -> {
+                        Text(tr("QR-код не создан", "No QR code yet"), style = t(14, color = x.onSurfaceVariant))
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))
             val time = "${offer.remainingSec / 60}:${(offer.remainingSec % 60).toString().padStart(2, '0')}"
             val line = when {
-                offer.error != null -> offer.error
+                offer.error != null -> ytSyncOfferErrorText(offer.error, Lang.isRu)
                 offer.sent -> tr("Отправлено, жду сохранения…", "Sent, waiting for it to be saved…")
-                offer.uri != null && offer.remainingSec > 0 -> tr("Код действует $time", "The code is valid for $time")
-                else -> tr("Код истёк — нажмите «Обновить»", "The code has expired — tap \"Refresh\"")
+                showQr -> tr("Код действует $time", "The code is valid for $time")
+                else -> tr("Код истёк", "Code expired")
             }
             Text(line, style = t(13, color = if (offer.error != null) x.err else x.onSurfaceVariant))
             Spacer(Modifier.height(14.dp))
