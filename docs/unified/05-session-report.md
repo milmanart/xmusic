@@ -1,6 +1,6 @@
 # 05 — итоговый отчёт миграции xMusic Unified (26–27.12.2026)
 
-**Состояние на 27.12.2026 (после двух раундов ревью Astra 6.3 xhigh):** основной проект перенесён в корень `C:\Users\milma\RiderProjects\xMusic` (ветка `main`, локальный git без remote). Старые репозитории сохранены без потерь в `old/` (в `.gitignore` основного репозитория, собственные `.git` и история не тронуты):
+**Состояние на 27.12.2026 (после внешних ревью: Astra 6.3 xhigh — раунды 1–2, Neon xhigh — раунды 3–4; итоговый вердикт APPROVE):** основной проект перенесён в корень `C:\Users\milma\RiderProjects\xMusic` (ветка `main`, локальный git без remote). Старые репозитории сохранены без потерь в `old/` (в `.gitignore` основного репозитория, собственные `.git` и история не тронуты):
 
 - `old/xmusic-desktop` — Windows-клиент (Python + WebView2 + PyAV/FFmpeg + ONNX Runtime/DirectML), 0.3.53, ветка `main` + ветка `feat/unified-multiplatform`.
 - `old/xmusic-mobile` — Android-клиент (KMP shared + Compose + androidApp + xcore), 0.1.73 (versionCode 74), ветка `master`.
@@ -60,7 +60,7 @@
 ### 1.5. ML-контракты, хранилище и EQ
 
 - `:ml`: `PlacementReport` нельзя подделать (private constructor, defensive snapshots `evidence`/`assignments`, `@ConsistentCopyVisibility`-подобный закрытый API — обычный class с явными equals/hashCode), `ProviderAssignment` валидирует `nodeCount >= 0`, `nodeFraction ∈ [0,1]`, помечает противоречивые `nodeCount`/`nodeFraction` и не позволяет им стать `Verified`/`Mixed` (в `strict` с CPU — `Failed`). `FallbackPolicy` вычисляет ожидаемый `requested` явно из device/accelerator/mode, отклоняет inconsistent device (accelerator ≠ backend.accelerator через `MlCompatibility`) и противоречивые отчёты; `MlCapabilityStates`/`AndroidFocusBridge` пересчитывают статус и для NPU, и для GPU.
-- `MlModelRegistry`: durable receipt v2 хранит файлы и измерения применимости (`arch`, `npu`, `soc`), `commitStagedWithReceipt` обязателен в `ArtifactStore` и атомарен (в `InMemoryArtifactStore` — под одним lock); receipt v1 принимается только для полностью arch-neutral пакетов. Установка: fetch/verify → staging → `lifecycleMutex` → проверка отмены → `NonCancellable` commit+receipt+activation bookkeeping одной транзакцией; `verifyInstalled`/`activate`/`rollback`/`resolve` работают под тем же `lifecycleMutex` и возвращают `VerifiedModel` из того же проверенного снимка файлов, без повторного чтения store. Receiptless многоархитектурный набор (две полные arch-группы) отклоняется; Android-устройство с `arm64-v8a` + `npu.arch=73` и двумя плагинами принимается. Добавлен `FileArtifactStore` (desktop) с атомарной публикацией каталога вместе с `.receipt` и тестом переживания перезапуска store/registry.
+- `MlModelRegistry`: durable receipt v2 хранит файлы и измерения применимости (`arch`, `npu`, `soc`), `commitStagedWithReceipt` обязателен в `ArtifactStore` и атомарен (в `InMemoryArtifactStore` — под одним lock); receipt v1 принимается только для полностью arch-neutral пакетов. Установка: fetch/verify → staging → `lifecycleMutex` → проверка отмены → `NonCancellable` commit+receipt+activation bookkeeping одной транзакцией; `verifyInstalled`/`activate`/`rollback`/`resolve` работают под тем же `lifecycleMutex` и возвращают `VerifiedModel` из того же проверенного снимка файлов, без повторного чтения store. Receiptless многоархитектурный набор (две полные arch-группы) отклоняется; Android-устройство с `arm64-v8a` + `npu.arch=73` и двумя плагинами принимается. Добавлен `FileArtifactStore` (desktop) с атомарной публикацией каталога вместе с `.receipt` (fsync файлов/квитанции) и тестом переживания перезапуска store/registry; fallback на in-memory receipt убран, чтобы удалённый `.receipt` не маскировался.
 - `:audio/dsp`: 10 полос 31–16000 Гц, ±12 дБ, 7 пресетов + custom, preamp, flat-bypass, `groupDelaySeconds`, FIR 4096 taps (radix-2 FFT/IFFT + Hann) для 48/44.1 кГц; 35 тестов, сверка с `xmusic/audio/eq.py`. Аудируемый C++ FIR DSP в xcore пока не включён (честный capability).
 
 ### 1.6. Синхронизация с архивом mobile-репозитория
@@ -68,7 +68,7 @@
 - `tools/sync-mobile.ps1`: режимы `Check`/`Apply`/`Generate`, `-WhatIf`, `-RepoRoot`, `-ManifestPath`; flat-layout `old/xmusic-mobile/` → корень, legacy `mobile/` → `unified/` для self-tests.
 - Безопасность (H1): все назначения валидируются до первой записи; разрешены только `<module>/src/<sourceSet>/...`; запрещены `old/`, `.git` (в т.ч. вложенный), `..`, абсолютные пути, прохождение через reparse points/junctions, неверные file/directory комбинации (родитель-файл, конечный каталог). Манифест защищён от записи в upstream, `.git`, `old/`, reparse points и конечный каталог.
 - Хеши (M10/N6): канонический SHA-256 текста (CRLF/CR → LF), бинарники byte-exact; `Copy-FileAtomic` проверяет temp-файл по режиму исходного назначения (расширение), поэтому Apply/restore CRLF-текста и бинарников работает. Манифест: **114 записей (75 copy, 39 adapt)**.
-- Self-tests: **159 assertions PASS** — flat-layout запреты, manifest path protection, реальный junction, неверные file/dir комбинации, восстановление CRLF-файла через Apply, byte-exact binary mode/hash, mixed-manifest с реально необходимым copy, канонические EOL.
+- Self-tests: **162 assertions PASS** — flat-layout запреты, manifest path protection (включая внешние manifest-пути), реальный junction, неверные file/dir комбинации, восстановление CRLF-файла через Apply, byte-exact binary mode/hash, mixed-manifest с реально необходимым copy, канонические EOL.
 
 ---
 
@@ -94,7 +94,21 @@
 | **N8 (Med)** | `retryAudioDevice` и `playNow` шли вне serial dispatcher/очищали ошибку до восстановления | retry запускается `scope.launch { retryAudioDeviceNow() }`; `setAudioDeviceError(null)` удалён из playNow/retry, ошибка очищается только в tick при подтверждённом `PLAYING` |
 | **N9 (Med)** | Timed-out cleanup мог закрыть `shutdownAudioEngine()`/общий HTTP client нового графа; сохранение prefs на EDT | Убран process-wide `shutdownAudioEngine()`; HTTP client через `acquireHttpClient()/releaseHttpClient()` refcount; `Main.kt` сохраняет размер окна в `Dispatchers.IO`; тест successor-графа после timeout |
 | **N10 (Med)** | Android JNI + tests теряли линковку `log/dl/m` для `xcore_tests_core` | Android libs применяются к обоим core-таргетам и `xcore_tests`; `xcore_tests` получает тестовый define |
-| **Low** | Weak sync tests (identical first entry, no junction, binary asserts); QR BackHandler raw flags; Offload close не ждёт children; Mac checklist paths/failures | Тесты усилены (159 assertions); QR-состояние сбрасывается и BackHandler'ы используют точные предикаты; `OffloadClient.close()` джойнит scope job; `04-mac-ios-checklist.md` обновлён (`portable` пути, `OK (0 failures)`, dylib smoke) |
+| **Low** | Weak sync tests (identical first entry, no junction, binary asserts); QR BackHandler raw flags; Offload close не ждёт children; Mac checklist paths/failures | Тесты усилены (162 assertions); QR-состояние сбрасывается и BackHandler'ы используют точные предикаты; `OffloadClient.close()` джойнит scope job; `04-mac-ios-checklist.md` обновлён (`portable` пути, `OK (0 failures)`, dylib smoke) |
+
+### Раунд 3 (Neon xhigh, fallback после usage limit Astra; ревью `961b1d0`) — REQUEST CHANGES
+
+1 High, 4 Medium, Low; все blocking-замечания закрыты в `5fd6529`:
+- **High #1:** `ConnectClient.runSession` finally и `rpc()` finally обёрнуты в `NonCancellable` (mutate/teardown/pendingRpc/close сокета выполняются даже при уже отменённой корутине).
+- **Medium #2:** `Main.kt` debounced-сохранение размера окна перенесено в `Dispatchers.IO`.
+- **Medium #3:** `Assert-SafeManifestPath` сбрасывает `$cur` для внешних `-ManifestPath`; добавлены тесты external directory / file-as-parent.
+- **Medium #4:** `authenticate()` завершает вытесненный `PendingAuth` ошибкой `superseded`; `clearCreds()` больше не инкрементит `sessionGen` посреди сессии.
+- **Medium #5:** `PlatformBackHandler` expanded-плеера использует взаимоисключающие предикаты с QR/Devices/панелями.
+- **Low:** исправлены deadline в `OffloadClientTest`, KDoc/refcount-утечка при сбое `DesktopGraph.create`, тест `retryAudioDevice`, fsync в `FileArtifactStore`, удалён in-memory fallback receipt, обновлена DoD-строка Mac checklist.
+
+### Раунд 4 (Neon xhigh, `5fd6529`) — **APPROVE**
+
+Проверка исходников подтвердила: High #1 и Medium #2–5 — **FIXED**, новые Critical/High/Medium отсутствуют. Остались только non-blocking Low-заметки (не влияют на приёмку): `mutate` перед `try` в `runSession` и `finally` в `requestYtSync` вне `NonCancellable`; тест retry с `cur == null`; этот отчёт обновлён после ревью.
 
 ---
 
@@ -130,11 +144,11 @@
 ### 3.3. Desktop stage и smoke
 
 - `:apps:desktop:stageDesktopRuntime` → 88 jar в `apps\desktop\build\stage\lib`; `jvmArgs.txt` с `-Dxmusic.xcore.dir=C:/Users/milma/RiderProjects/xMusic/native/xcore/build/windows-x64` (без `unified`).
-- `apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000` → **exit 0**, elapsed ~7.3 с, `firstFrameMs=3312`, `uptimeMs=6380`, `heapUsedMiB=36.2`, `xcoreVersion="xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)"`, `audioEngine="Ready"`, профиль `C:\Users\milma\AppData\Local\xMusic-Unified`.
+- `apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000` → **exit 0**, elapsed ~7.5 с, `firstFrameMs=3627`, `uptimeMs=6683`, `heapUsedMiB=33.7`, `xcoreVersion="xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)"`, `audioEngine="Ready"`, профиль `C:\Users\milma\AppData\Local\xMusic-Unified`.
 
 ### 3.4. Синхронизация
 
-- `test-sync-mobile.ps1` → **PASS (159 assertions, 0 failed)**.
+- `test-sync-mobile.ps1` → **PASS (162 assertions, 0 failed)**.
 - `sync-mobile.ps1 -Mode Generate` → manifest unchanged, PASS; `-Mode Check` → **PASS** (114 ok: 75 copy, 39 adapt; 0 errors/warnings/unlisted).
 
 ### 3.5. Root pytest (архивный Python-клиент)
@@ -149,4 +163,4 @@
 - **Android**: `compileAndroidMain` и 246 host-тестов; полноценный Android host (Activity/Service/Focus/QNN/LiteRT/Updater/Keystore) остаётся в `old/xmusic-mobile/androidApp`, реальных устройств нет (`adb devices` пуст).
 - **iOS/macOS**: нет Mac/Xcode; `iosMain` — заглушки; iOS/macOS сборка не выполнялась; commonTest больше не содержит JVM-only API (`synchronized`/`System.*`).
 - **ML/EQ/Connect/Focus/RTC/Downloads/Updates**: контракты, тесты и UI-гейты есть; реальные адаптеры (QNN/LiteRT/DirectML/CoreML, C++ FIR DSP, WebRTC desktop, Connect-вход, загрузки, OTA) не подключены и отражены как `Unavailable`.
-- **Внешнее ревью**: раунд 1 — REQUEST CHANGES (исправлен), раунд 2 — REQUEST CHANGES (исправлен в этом отчёте); раунд 3 запускается после коммита, результат — в `06-review-and-verification.md`.
+- **Внешнее ревью**: раунд 1 (Astra 6.3 xhigh) — REQUEST CHANGES, исправлен; раунд 2 (Astra 6.3 xhigh, `e9f8a61`) — REQUEST CHANGES, исправлен; раунд 3 (Neon xhigh, fallback после usage limit Astra, `961b1d0`) — REQUEST CHANGES (1 High, 4 Medium, Low), исправлен в `5fd6529`; раунд 4 (Neon xhigh, `5fd6529`) — **APPROVE**, 0 новых Critical/High/Medium, только non-blocking Low-заметки.

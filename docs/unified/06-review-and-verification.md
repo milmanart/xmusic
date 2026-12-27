@@ -4,9 +4,10 @@
 
 | Раунд | Ревьюер | Вердикт | Детали |
 |---|---|---|---|
-| 1 | **Astra 6.3 xhigh** (OpenAI-субагент, `openai/gpt-6.3-astra#xhigh`) | **REQUEST CHANGES** | 0 Critical, 4 High (H1–H4), 10 Medium (M1–M10), 3 Low (L1–L3); подтверждены перенос 642 файлов, 543 теста, OTA-архив и подписи |
-| 2 | **Astra 6.3 xhigh** (ревью `e9f8a61`) | **REQUEST CHANGES** | 0 Critical, **5 High (N1–N5), 5 Medium (N6–N10), Low**; 7 FIXED (M2, M3, M4, M7, M9, L1, L2), 10 PARTIAL |
-| 3 | Astra 6.3 xhigh (после исправлений раунда 2) | *ожидает запуска* | Запускается после коммита; итог дополняется |
+| 1 | **Astra 6.3 xhigh** (OpenAI-субагент, `openai/gpt-6.3-astra#xhigh`) | **REQUEST CHANGES** | 0 Critical, 4 High (H1–H4), 10 Medium (M1–M10), 3 Low (L1–L3); подтверждены перенос 642 файлов, 543 теста, OTA-архив и подписи; исправлено в `e9f8a61` |
+| 2 | **Astra 6.3 xhigh** (ревью `e9f8a61`) | **REQUEST CHANGES** | 0 Critical, 5 High (N1–N5), 5 Medium (N6–N10), Low; 7 FIXED, 10 PARTIAL; исправлено в `961b1d0` |
+| 3 | **Neon xhigh** (Antigravity, fallback: OpenAI usage limit у Astra) — ревью `961b1d0` | **REQUEST CHANGES** | 1 High (Connect `runSession`/`rpc` finally вне `NonCancellable`), 4 Medium (EDT-запись resize-prefs; внешний manifest `$cur`; displaced pendingAuth + `clearCreds` sessionGen++; BackHandler expanded поверх QR), Low-заметки; исправлено в `5fd6529` |
+| 4 | **Neon xhigh** (Antigravity) — ревью `5fd6529` | **APPROVE** | High #1 и Medium #2–5 подтверждены FIXED; **0 новых Critical/High/Medium**; только non-blocking Low-заметки |
 
 Рабочий канал ревью — OpenAI-субагент Astra 6.3 xhigh (Opus недоступен по квоте; Neon xhigh/Antigravity упирался в квоту; Codex-flow не видел локальных файлов без явных прав).
 
@@ -38,13 +39,23 @@
 - **N10 (Med, Android CMake):** `log`/`dl`/`m` линкуются к `xcore_tests_core`/`xcore_tests` в Android-конфигурации; тестовый define добавлен и `xcore_tests`.
 - **Low:** sync-тесты усилены (реальный junction, manifest path protection, invalid file/dir combos, binary mode/hash asserts, mixed-manifest с реально необходимой записью); QR-флаги сбрасываются при отзыве capability, BackHandler'ы используют точные предикаты; `OffloadClient.close()` джойнит scope job; `04-mac-ios-checklist.md` обновлён (пути от корня, `OK (0 failures)`, dylib smoke).
 
+
+### Раунд 3–4 (Neon xhigh, fallback; `961b1d0` → `5fd6529`)
+
+- **High #1:** `runSession` finally (state reset, `teardown(gen)`, bounded close/cancel) и `rpc()` finally (`pendingRpc.remove(id)`) обёрнуты в `withContext(NonCancellable)`.
+- **Medium #2:** debounced resize prefs в `Main.kt` — `withContext(Dispatchers.IO)`.
+- **Medium #3:** `Assert-SafeManifestPath` сбрасывает `$cur` в external-ветке; тесты external directory и file-as-parent добавлены (162 assertions).
+- **Medium #4:** `authenticate()` под `closeLock` забирает предыдущий `pendingAuth` и завершает его `ConnectException("superseded", ...)`; `clearCreds()` больше не меняет `sessionGen`.
+- **Medium #5:** `PlatformBackHandler(enabled = ...)` expanded-плеера исключает открытые QR/Devices/панели (взаимоисключающие предикаты).
+- **Low:** `OffloadClientTest` deadline 3 с; `DesktopGraph` KDoc обновлён, HTTP refcount освобождается при исключении в `create`, engine закрывается; тест `retryAudioDevice()` проверяет отсутствие преждевременного сброса ошибки; `FileArtifactStore` пишет файлы/квитанцию с `force(true)`; in-memory fallback receipt удалён; Mac checklist DoD исправлен.
+
 ## 3. Фактические проверки (27.12.2026, после раунда 2)
 
 - **Gradle:** `.\gradlew.bat compileKotlinDesktop compileAndroidMain desktopTest testAndroidHostTest --rerun-tasks --continue --console=plain` → **BUILD SUCCESSFUL** (166 tasks, 1m29s). Desktop **327** (base 15, net 17, connect 11 [вкл. 2 real-WS desktop], audio 39, personalization 34, audiomood 2, offload 40, player 23, ui 41, ml 76 [вкл. FileArtifactStoreTest], apps/desktop 29), Android host **246** (base 15, net 17, connect 9, audio 35, personalization 29, audiomood 2, offload 40, player 23, ui 5, ml 71). **Итого 573 теста, 0 failures / 0 errors / 0 skipped.**
 - **xcore:** `native\xcore\scripts\build_windows.cmd` → `xcore.dll` + `xcore_tests.exe`; `xcore_tests.exe` → **OK (0 failures)** (`test_tap_capture`, `test_tap_concurrent_restart`, `test_device_notification_suppresses_deliberate_stop`, `test_host_handoff`). CMakeCache указывает на новый путь.
 - **JNI smoke:** 4 теста в `:audio:desktopTest` на реальной `xcore.dll` — PASS.
-- **Desktop stage/smoke:** `:apps:desktop:stageDesktopRuntime` → 88 jar; `apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000` → **exit 0**, elapsed ~7.3 с, `firstFrameMs=3312`, `uptimeMs=6380`, `heapUsedMiB=36.2`, `xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)`, `audioEngine="Ready"`.
-- **Sync:** `test-sync-mobile.ps1` → **PASS (159 assertions, 0 failed)**; `sync-mobile.ps1 -Mode Check` → **PASS** (114 ok, 0 errors/warnings/unlisted; 75 copy / 39 adapt).
+- **Desktop stage/smoke:** `:apps:desktop:stageDesktopRuntime` → 88 jar; `apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000` → **exit 0**, elapsed ~7.5 с, `firstFrameMs=3627`, `uptimeMs=6683`, `heapUsedMiB=33.7`, `xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)`, `audioEngine="Ready"`.
+- **Sync:** `test-sync-mobile.ps1` → **PASS (162 assertions, 0 failed)**; `sync-mobile.ps1 -Mode Check` → **PASS** (114 ok, 0 errors/warnings/unlisted; 75 copy / 39 adapt).
 - **Root pytest (`old/xmusic-desktop`):** не перезапускался (старый код/тесты не менялись); ранее 313 passed, 3 skipped, 2 failed по среде (Discord.exe 1.0.9275; флейк GPU-таймера).
 
 ## 4. Известные ограничения / блокеры
