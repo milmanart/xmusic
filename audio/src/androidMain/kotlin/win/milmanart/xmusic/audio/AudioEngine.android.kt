@@ -133,6 +133,11 @@ private class XCoreEngine : AudioEngine {
         }
     }
 
+    override fun setEqTaps(taps: FloatArray?): Boolean = synchronized(lock) {
+        val h = ptr
+        if (h == 0L) false else XCoreNative.engineSetEqIr(h, taps) == 0
+    }
+
     /** Idempotently stops and destroys the native engine; later calls on this instance become no-ops. */
     override fun close() {
         synchronized(lock) {

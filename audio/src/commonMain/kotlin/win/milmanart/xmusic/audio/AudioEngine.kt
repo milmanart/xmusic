@@ -1,5 +1,8 @@
 package win.milmanart.xmusic.audio
 
+import win.milmanart.xmusic.audio.dsp.EqFirDesigner
+import win.milmanart.xmusic.audio.dsp.EqProfile
+
 /** The native audio core (xcore). One engine per process. */
 interface AudioEngine {
     fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack
@@ -16,6 +19,21 @@ interface AudioEngine {
     val version: String
     /** Idempotently stops and releases native resources; later calls on this instance become safe no-ops. */
     fun close() {}
+
+    // Default implementations keep platforms without device selection / EQ (iOS) compiling unchanged.
+
+    /** Playback devices available to the engine; empty when the platform does not enumerate them. */
+    fun listOutputDevices(): List<AudioOutputDevice> = emptyList()
+
+    /** Selects a playback device by its stable id (null/"" = system default). Returns true when accepted. */
+    fun setOutputDevice(deviceId: String?): Boolean = false
+
+    /** Installs a FIR equalizer impulse response (null disables the EQ). Returns false when rejected. */
+    fun setEqTaps(taps: FloatArray?): Boolean = false
+
+    /** Designs and installs the FIR for [profile] (flat curves bypass the EQ entirely). */
+    fun setEqProfile(profile: EqProfile, sampleRate: Int = 48_000): Boolean =
+        setEqTaps(if (profile.isFlat) null else EqFirDesigner.design(profile.gainsDb, sampleRate, EqFirDesigner.DEFAULT_TAPS))
 }
 
 /** One stream in RAM: the loader feeds it bytes, the engine decodes and plays it. */

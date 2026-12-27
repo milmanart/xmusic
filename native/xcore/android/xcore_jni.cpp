@@ -113,6 +113,64 @@ JNIEXPORT jboolean JNICALL FN(enginePollEvent)(JNIEnv* env, jobject, jlong e, jl
     })
 }
 
+// Flat array of triples [id, name, "1"|"0", ...] for every playback device.
+JNIEXPORT jobjectArray JNICALL FN(engineListOutputDevices)(JNIEnv* env, jobject, jlong e) {
+    XC_GUARD(nullptr, {
+        jclass strClass = env->FindClass("java/lang/String");
+        if (strClass == nullptr) return nullptr;
+        int32_t count = xc_engine_list_output_devices(E(e), nullptr, 0);
+        if (count < 0) count = 0;
+        std::vector<xc_output_device> devices;
+        int32_t n = 0;
+        if (count > 0) {
+            devices.resize(static_cast<size_t>(count));
+            n = xc_engine_list_output_devices(E(e), devices.data(), count);
+            if (n < 0) n = 0;
+            if (n > count) n = count;
+        }
+        jobjectArray result = env->NewObjectArray(n * 3, strClass, nullptr);
+        if (result == nullptr) return nullptr;
+        for (int32_t i = 0; i < n; ++i) {
+            const xc_output_device& d = devices[static_cast<size_t>(i)];
+            const jint base = i * 3;
+            jstring id = env->NewStringUTF(d.id);
+            jstring name = env->NewStringUTF(d.name);
+            jstring def = env->NewStringUTF(d.is_default ? "1" : "0");
+            if (id == nullptr || name == nullptr || def == nullptr) return nullptr;
+            env->SetObjectArrayElement(result, base, id);
+            env->SetObjectArrayElement(result, base + 1, name);
+            env->SetObjectArrayElement(result, base + 2, def);
+            env->DeleteLocalRef(id);
+            env->DeleteLocalRef(name);
+            env->DeleteLocalRef(def);
+        }
+        return result;
+    })
+}
+
+JNIEXPORT jint JNICALL FN(engineSetOutputDevice)(JNIEnv* env, jobject, jlong e, jstring deviceId) {
+    XC_GUARD_STATUS({
+        if (deviceId == nullptr) return xc_engine_set_output_device(E(e), nullptr);
+        const char* utf = env->GetStringUTFChars(deviceId, nullptr);
+        if (utf == nullptr) return XC_ERR_ARG;
+        const int rc = xc_engine_set_output_device(E(e), utf);
+        env->ReleaseStringUTFChars(deviceId, utf);
+        return rc;
+    })
+}
+
+JNIEXPORT jint JNICALL FN(engineSetEqIr)(JNIEnv* env, jobject, jlong e, jfloatArray taps) {
+    XC_GUARD_STATUS({
+        if (taps == nullptr) return xc_engine_set_eq_ir(E(e), nullptr, 0);
+        const jsize n = env->GetArrayLength(taps);
+        if (n <= 0) return xc_engine_set_eq_ir(E(e), nullptr, 0);
+        std::vector<float> buf(static_cast<size_t>(n));
+        env->GetFloatArrayRegion(taps, 0, n, buf.data());
+        if (env->ExceptionCheck()) return XC_ERR_ARG;
+        return xc_engine_set_eq_ir(E(e), buf.data(), static_cast<int32_t>(n));
+    })
+}
+
 JNIEXPORT jlong JNICALL FN(trackCreate)(JNIEnv*, jobject, jlong e, jlong len, jlong index_end) {
     XC_GUARD(0, return reinterpret_cast<jlong>(xc_track_create(E(e), len, index_end));)
 }

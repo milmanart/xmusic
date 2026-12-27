@@ -7,9 +7,11 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "eq_fir.h"
 #include "miniaudio.h"
 #include "track.h"
 #include "xcore.h"
@@ -45,6 +47,62 @@ private:
     std::atomic<size_t> tail_{0};
 };
 
+// Lock-free single-producer single-consumer ring of interleaved stereo float frames.
+class EqFrameRing {
+public:
+    static constexpr size_t kCapacityFrames = 16384;
+
+    // Producer side (audio callback for the input ring, EQ thread for the output ring).
+    size_t writable() const {
+        const uint32_t h = head_.load(std::memory_order_relaxed);
+        const uint32_t t = tail_.load(std::memory_order_acquire);
+        return kCapacityFrames - static_cast<size_t>(h - t);
+    }
+    size_t push(const float* src, size_t frames) {
+        const uint32_t h = head_.load(std::memory_order_relaxed);
+        const uint32_t t = tail_.load(std::memory_order_acquire);
+        const size_t space = kCapacityFrames - static_cast<size_t>(h - t);
+        if (frames > space) frames = space;
+        for (size_t i = 0; i < frames; ++i) {
+            const uint32_t slot = (h + static_cast<uint32_t>(i)) & (kCapacityFrames - 1);
+            buf_[slot * 2] = src[i * 2];
+            buf_[slot * 2 + 1] = src[i * 2 + 1];
+        }
+        head_.store(h + static_cast<uint32_t>(frames), std::memory_order_release);
+        return frames;
+    }
+
+    // Consumer side (EQ thread for the input ring, audio callback for the output ring).
+    size_t readable() const {
+        const uint32_t h = head_.load(std::memory_order_acquire);
+        const uint32_t t = tail_.load(std::memory_order_relaxed);
+        return static_cast<size_t>(h - t);
+    }
+    size_t pop(float* dst, size_t frames) {
+        const uint32_t t = tail_.load(std::memory_order_relaxed);
+        const uint32_t h = head_.load(std::memory_order_acquire);
+        const size_t avail = static_cast<size_t>(h - t);
+        if (frames > avail) frames = avail;
+        for (size_t i = 0; i < frames; ++i) {
+            const uint32_t slot = (t + static_cast<uint32_t>(i)) & (kCapacityFrames - 1);
+            dst[i * 2] = buf_[slot * 2];
+            dst[i * 2 + 1] = buf_[slot * 2 + 1];
+        }
+        tail_.store(t + static_cast<uint32_t>(frames), std::memory_order_release);
+        return frames;
+    }
+    // Consumer-side discard of everything currently queued.
+    void discard() {
+        const uint32_t h = head_.load(std::memory_order_acquire);
+        tail_.store(h, std::memory_order_release);
+    }
+
+private:
+    float buf_[kCapacityFrames * 2];
+    std::atomic<uint32_t> head_{0};
+    std::atomic<uint32_t> tail_{0};
+};
+
 struct Command {
     enum Kind { SetTrack, SetNext, Play, Pause, Seek, Vocal } kind;
     Track* track = nullptr;
@@ -73,6 +131,11 @@ public:
     int32_t output_latency_ms();
     bool poll_event(xc_event* out);
 
+    // Playback devices (P6.3) and FIR equalizer (P8).
+    int32_t list_output_devices(xc_output_device* out, int32_t cap);
+    int set_output_device(const char* device_id);
+    int set_eq_ir(const float* taps, int32_t count);
+
     void render(float* out, uint32_t frames);  // audio callback
     // Debug capture (Focus echo hunt): the next `frames` output frames, each with the original at the same cursor and
     // the mix state. Layout per frame: outL, outR, origL, origR, g, host_mix. Read once it is full.
@@ -83,6 +146,13 @@ public:
     // Test-only hooks for exercising notification suppression without opening a physical device.
     void test_set_running(bool v) { running_.store(v, std::memory_order_release); }
     void test_set_stopping(bool v) { stopping_.store(v, std::memory_order_release); }
+    // Test-only hooks for the silent-callback watchdog: a fake running device that survives stop/start
+    // and a deterministic clock for housekeeping.
+    void test_set_fake_device(bool on);
+    void test_set_pub_playing(bool silent);
+    void test_run_housekeeping_at(int64_t fake_now_ms);
+    int test_start_calls() const { return test_start_calls_; }
+    void test_bump_gen() { sh_->gen.fetch_add(1, std::memory_order_release); }
 #endif
 
 private:
@@ -110,6 +180,7 @@ private:
         float xf_gain = 1.f;
     };
 
+    bool ensure_context_locked();
     int start_locked();
     void stop_locked();
     int send_locked(const Command& c);
@@ -117,7 +188,10 @@ private:
     void publish(uint64_t applied_delta = 0);  // same threads as apply()
     void push_event(int type, int64_t arg, int64_t track_id);
     void decoder_main();
+    void eq_main();
+    void render_mixer(float* out, uint32_t frames);
     void housekeeping_locked();
+    void housekeeping_locked_at(int64_t now);
 
     std::shared_ptr<Shared> sh_;
     const int32_t sample_rate_;
@@ -125,6 +199,9 @@ private:
     std::atomic<int64_t> track_ids_{0};
 
     std::mutex mu_;                    // control-side state
+    ma_context ctx_{};
+    bool ctx_inited_ = false;
+    std::string selected_device_id_;
     ma_device dev_{};
     bool dev_inited_ = false;
     std::atomic<bool> running_{false};
@@ -132,6 +209,13 @@ private:
     bool user_stopped_ = false;
     std::vector<std::shared_ptr<Track>> held_;
     int64_t idle_since_ms_ = 0;
+
+    // Silent-callback watchdog (R2): remembers the last callback progress generation and reopens a frozen
+    // output device with bounded backoff (protected by mu_).
+    uint64_t wd_last_gen_ = 0;
+    int64_t wd_last_progress_ms_ = 0;
+    int wd_reopens_ = 0;
+    int64_t wd_next_try_ms_ = 0;
 
     SpscRing<Command, 64> cmds_;
     std::atomic<uint64_t> cmd_pushed_{0};
@@ -173,11 +257,35 @@ private:
     std::atomic<bool> pub_silent_{true};
     std::atomic<uint64_t> events_dropped_{0};
 
+    // Lock-free EQ pipeline (P8): the audio callback never takes a lock, allocates, runs an FFT or makes a
+    // system call; the dedicated xcore-eq thread applies the pending FIR and runs the overlap-add blocks.
+    std::unique_ptr<EqFrameRing> eq_in_ring_;
+    std::unique_ptr<EqFrameRing> eq_out_ring_;
+    std::atomic<bool> eq_enabled_{false};
+    std::atomic<bool> eq_bypass_ready_{true};
+    std::atomic<uint64_t> eq_reset_req_{0};
+    std::atomic<int32_t> eq_latency_ms_{0};
+    std::mutex eq_cfg_mu_;
+    std::vector<float> eq_pending_taps_;
+    int32_t eq_pending_sr_ = 48000;
+    bool eq_pending_dirty_ = false;
+    std::mutex eq_wait_mu_;
+    std::condition_variable eq_cv_;
+    std::thread eq_thread_;
+    EqFir eq_fir_;
+    uint64_t eq_reset_seen_ = 0;  // audio callback only
+    bool eq_routed_ = false;      // audio callback only
+    float render_tmp_[2 * 512];   // audio callback scratch, kChunk stereo frames
+
     std::thread dec_thread_;
     std::mutex dec_mu_;
     std::condition_variable dec_cv_;
     bool dec_wake_ = false;
     std::atomic<bool> quit_{false};
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    bool test_fake_device_ = false;
+    int test_start_calls_ = 0;
+#endif
 };
 
 }  // namespace xc

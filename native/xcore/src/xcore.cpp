@@ -70,6 +70,21 @@ int xc_engine_poll_event(xc_engine* e, xc_event* out) {
     return e->e->poll_event(out) ? 1 : 0;
 }
 
+int32_t xc_engine_list_output_devices(xc_engine* e, xc_output_device* out, int32_t cap) {
+    if (!e) return XC_ERR_ARG;
+    return e->e->list_output_devices(out, cap);
+}
+
+int xc_engine_set_output_device(xc_engine* e, const char* device_id) {
+    if (!e) return XC_ERR_ARG;
+    return e->e->set_output_device(device_id);
+}
+
+int xc_engine_set_eq_ir(xc_engine* e, const float* taps, int32_t count) {
+    if (!e) return XC_ERR_ARG;
+    return e->e->set_eq_ir(taps, count);
+}
+
 xc_track* xc_track_create(xc_engine* e, int64_t content_length, int64_t index_end) {
     if (!e || content_length <= 0) return nullptr;
     try {
