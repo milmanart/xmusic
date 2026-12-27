@@ -3,161 +3,320 @@ package win.milmanart.xmusic.desktop
 import win.milmanart.xmusic.xlog
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Single-instance guard for the desktop client, scoped to the isolated profile directory.
  *
- * The first process holds an OS file lock on `<profile>/app.lock` and listens on a loopback activation socket
- * whose port is written to `<profile>/instance.port`. A second launch fails to take the lock, sends `show` to the
- * running instance (so its main window is restored from tray) and exits without creating a second graph, avoiding
- * concurrent access to `prefs.json`, `downloads/index.json`, DPAPI files and global `RegisterHotKey` ids.
+ * The owner holds an OS file lock on `<profile>/app.lock`, listens on a loopback activation socket and atomically
+ * publishes its port to `<profile>/instance.port` (unique sibling temp file + atomic move). A second launch fails
+ * to take the lock, signals `show` to the running instance outside the lifecycle monitor and returns `false`; only
+ * lock contention is reported that way. Directory, lock-open, lock-acquisition, listener and port-publication
+ * failures unwind every acquired resource and throw, so the caller never starts an unguarded graph.
+ *
+ * Closing is idempotent. Only the instance that still owns a valid lock removes a port file that still contains
+ * its own published port, and it does so before releasing the lock/channel. Closing a loser never touches the port
+ * file, allowing a losing, unclosed instance to retry acquisition.
  */
-class SingleInstanceLock(private val profileDir: Path) : AutoCloseable {
+class SingleInstanceLock internal constructor(
+    private val profileDir: Path,
+    private val publishPortAtomically: (Path, Path) -> Unit,
+) : AutoCloseable {
+    constructor(profileDir: Path) : this(profileDir, ::atomicReplacePort)
+
     private val lockFile: Path = profileDir.resolve(LOCK_FILE)
     private val portFile: Path = profileDir.resolve(PORT_FILE)
-    private val closed = AtomicBoolean(false)
+    private val monitor = Any()
+    @Volatile private var closed = false
     private var channel: FileChannel? = null
     private var fileLock: FileLock? = null
     private var server: ServerSocket? = null
     private var acceptThread: Thread? = null
-    @Volatile private var activateHandler: (() -> Unit)? = null
-    @Volatile private var pendingActivate = false
+    private var publishedPort: Int? = null
+    private var activateHandler: (() -> Unit)? = null
+    private var pendingActivate = false
 
     /**
-     * Tries to become the primary instance. Returns true when this process owns the lock; returns false (after
-     * signalling the running instance) when another process already owns it.
+     * Tries to become the primary instance. Returns true only when this object owns a valid [FileLock]. Returns
+     * false after signalling the running instance when another process/object owns the profile lock. Any I/O or
+     * publication failure unwinds acquired resources and throws.
      */
     fun tryAcquire(): Boolean {
-        if (closed.get()) return false
-        try {
-            Files.createDirectories(profileDir)
-            val ch = FileChannel.open(
-                lockFile,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE,
-            )
-            val acquired = try {
-                ch.tryLock()
-            } catch (_: OverlappingFileLockException) {
-                null
-            } catch (_: IOException) {
-                null
+        var signal = false
+        var acquired = false
+        synchronized(monitor) {
+            if (closed) return false
+            if (hasValidOwnedLockLocked()) return true
+            if (channel != null || fileLock != null) {
+                runCatching { fileLock?.release() }
+                fileLock = null
+                runCatching { channel?.close() }
+                channel = null
+                publishedPort = null
             }
-            if (acquired == null) {
-                runCatching { ch.close() }
-                signalExisting()
-                return false
+
+            var opened: FileChannel? = null
+            try {
+                Files.createDirectories(profileDir)
+                val ch = FileChannel.open(
+                    lockFile,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE,
+                )
+                opened = ch
+                val lock: FileLock? = try {
+                    ch.tryLock()
+                } catch (_: OverlappingFileLockException) {
+                    null
+                }
+                if (lock == null) {
+                    runCatching { ch.close() }
+                    opened = null
+                    signal = true
+                } else {
+                    if (!lock.isValid || !ch.isOpen) {
+                        runCatching { lock.release() }
+                        throw IOException("acquired instance lock is not valid")
+                    }
+                    channel = ch
+                    fileLock = lock
+                    opened = null
+                    startListenerLocked()
+                    acquired = true
+                }
+            } catch (t: Throwable) {
+                if (channel != null || fileLock != null || server != null || publishedPort != null) {
+                    unwindAcquiredLocked()
+                } else {
+                    runCatching { opened?.close() }
+                }
+                throw t
             }
-            channel = ch
-            fileLock = acquired
-            startListener()
-            return true
-        } catch (t: Throwable) {
-            xlog("desktop: single-instance lock failed (${t::class.simpleName}); continuing without it")
-            runCatching { fileLock?.release() }
-            runCatching { channel?.close() }
-            fileLock = null
-            channel = null
-            return true
         }
+        if (signal) signalExisting()
+        return acquired
     }
 
-    /** Installs the callback that restores/focuses the window; runs immediately if a signal arrived earlier. */
+    /** Installs the callback that restores/focuses the window; runs once immediately if a signal arrived earlier. */
     fun setActivateHandler(handler: (() -> Unit)?) {
-        activateHandler = handler
-        if (handler != null && pendingActivate) {
-            pendingActivate = false
-            runCatching { handler() }
+        var replay: (() -> Unit)? = null
+        synchronized(monitor) {
+            if (closed) {
+                activateHandler = null
+                pendingActivate = false
+            } else {
+                activateHandler = handler
+                if (handler != null && pendingActivate) {
+                    pendingActivate = false
+                    replay = handler
+                }
+            }
         }
+        val captured = replay
+        if (captured != null) invokeHandler(captured)
     }
 
-    private fun startListener() {
-        val socket = try {
-            ServerSocket(0, 16, InetAddress.getLoopbackAddress())
-        } catch (t: Throwable) {
-            xlog("desktop: instance activation socket unavailable (${t::class.simpleName})")
-            return
-        }
+    private fun hasValidOwnedLockLocked(): Boolean {
+        val lock = fileLock ?: return false
+        val ch = channel ?: return false
+        return lock.isValid && ch.isOpen
+    }
+
+    private fun startListenerLocked() {
+        val socket = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
         server = socket
-        writePortFile(socket.localPort)
+        try {
+            writePortFileLocked(socket.localPort)
+        } catch (t: Throwable) {
+            runCatching { socket.close() }
+            if (server === socket) server = null
+            throw t
+        }
         val thread = Thread({
-            while (!closed.get() && !socket.isClosed) {
+            while (!closed && !socket.isClosed) {
                 try {
                     socket.accept().use { client ->
-                        client.soTimeout = 500
+                        client.soTimeout = CLIENT_READ_TIMEOUT_MS
                         val line = client.getInputStream().bufferedReader(Charsets.UTF_8).readLine()?.trim()
                         if (line == "show") requestActivate()
                     }
                 } catch (_: Throwable) {
-                    if (closed.get() || socket.isClosed) break
+                    if (closed || socket.isClosed) break
                 }
             }
         }, "xmusic-single-instance").apply {
             isDaemon = true
-            start()
         }
         acceptThread = thread
+        try {
+            thread.start()
+        } catch (t: Throwable) {
+            acceptThread = null
+            throw t
+        }
+    }
+
+    private fun writePortFileLocked(port: Int) {
+        var tmp: Path? = null
+        try {
+            val created = Files.createTempFile(profileDir, ".$PORT_FILE.", ".tmp")
+            tmp = created
+            Files.writeString(created, port.toString(), StandardCharsets.UTF_8)
+            publishPortAtomically(created, portFile)
+            tmp = null
+            publishedPort = port
+        } catch (t: Throwable) {
+            if (t is IOException) throw t
+            throw IOException("cannot publish instance port", t)
+        } finally {
+            val leftover = tmp
+            if (leftover != null) runCatching { Files.deleteIfExists(leftover) }
+        }
     }
 
     private fun requestActivate() {
-        val handler = activateHandler
-        if (handler != null) {
-            runCatching { handler() }
-                .onFailure { xlog("desktop: activation handler failed (${it::class.simpleName})") }
-        } else {
-            // A second launch may race the first window creation; remember it and replay once the window is ready.
-            pendingActivate = true
+        var handler: (() -> Unit)? = null
+        synchronized(monitor) {
+            if (closed) return
+            val installed = activateHandler
+            if (installed != null) {
+                handler = installed
+            } else {
+                // A second launch may race the first window creation; replay once the handler is installed.
+                pendingActivate = true
+            }
         }
+        val captured = handler
+        if (captured != null) invokeHandler(captured)
     }
 
-    private fun writePortFile(port: Int) {
-        try {
-            val tmp = profileDir.resolve("$PORT_FILE.${ProcessHandle.current().pid()}.tmp")
-            Files.writeString(tmp, port.toString())
-            Files.move(tmp, portFile, StandardCopyOption.REPLACE_EXISTING)
-        } catch (t: Throwable) {
-            xlog("desktop: cannot write instance port file (${t::class.simpleName})")
-        }
+    private fun invokeHandler(handler: () -> Unit) {
+        runCatching { handler() }
+            .onFailure { xlog("desktop: activation handler failed (${it::class.simpleName})") }
     }
 
     private fun signalExisting() {
-        val port = runCatching { Files.readString(portFile).trim().toIntOrNull() }.getOrNull() ?: return
-        if (port <= 0 || port > 65535) return
-        runCatching {
-            Socket(InetAddress.getLoopbackAddress(), port).use { socket ->
-                socket.soTimeout = 750
-                socket.getOutputStream().write("show\n".toByteArray(Charsets.UTF_8))
-                socket.getOutputStream().flush()
+        repeat(SIGNAL_ATTEMPTS) { attempt ->
+            val port = readPublishedPort()
+            if (port != null && sendShow(port)) return
+            if (attempt < SIGNAL_ATTEMPTS - 1) {
+                try {
+                    Thread.sleep(SIGNAL_RETRY_DELAY_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                }
             }
         }
     }
 
-    override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        activateHandler = null
-        runCatching { server?.close() }
-        server = null
-        runCatching { acceptThread?.join(500) }
+    private fun readPublishedPort(): Int? {
+        return try {
+            if (!Files.isRegularFile(portFile)) return null
+            if (Files.size(portFile) > MAX_PORT_FILE_BYTES) return null
+            val port = Files.readString(portFile, StandardCharsets.UTF_8).trim().toIntOrNull() ?: return null
+            if (port in 1..65535) port else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun sendShow(port: Int): Boolean {
+        return try {
+            Socket().use { socket ->
+                socket.soTimeout = SIGNAL_TIMEOUT_MS
+                socket.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), SIGNAL_TIMEOUT_MS)
+                val output = socket.getOutputStream()
+                output.write("show\n".toByteArray(StandardCharsets.UTF_8))
+                output.flush()
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun unwindAcquiredLocked() {
+        val thread = acceptThread
         acceptThread = null
-        runCatching { Files.deleteIfExists(portFile) }
-        runCatching { fileLock?.release() }
-        runCatching { channel?.close() }
+        val srv = server
+        server = null
+        runCatching { srv?.close() }
+        if (thread != null && thread !== Thread.currentThread()) {
+            runCatching { thread.join(CLOSE_JOIN_TIMEOUT_MS) }
+        }
+        deleteOwnedPortLocked()
+        val lock = fileLock
         fileLock = null
+        runCatching { lock?.release() }
+        val ch = channel
         channel = null
+        runCatching { ch?.close() }
+        publishedPort = null
+    }
+
+    private fun deleteOwnedPortLocked() {
+        val port = publishedPort ?: return
+        if (!hasValidOwnedLockLocked()) return
+        try {
+            if (!Files.isRegularFile(portFile, LinkOption.NOFOLLOW_LINKS)) return
+            if (Files.size(portFile) > MAX_PORT_FILE_BYTES) return
+            val text = Files.readString(portFile, StandardCharsets.UTF_8).trim()
+            if (text == port.toString()) Files.deleteIfExists(portFile)
+        } catch (_: Throwable) {
+            // Best effort only; the port file stays untouched when ownership cannot be proven.
+        }
+    }
+
+    override fun close() {
+        synchronized(monitor) {
+            if (closed) return
+            closed = true
+            activateHandler = null
+            pendingActivate = false
+            val srv = server
+            server = null
+            runCatching { srv?.close() }
+            val thread = acceptThread
+            acceptThread = null
+            if (thread != null && thread !== Thread.currentThread()) {
+                runCatching { thread.join(CLOSE_JOIN_TIMEOUT_MS) }
+            }
+            deleteOwnedPortLocked()
+            val lock = fileLock
+            fileLock = null
+            runCatching { lock?.release() }
+            val ch = channel
+            channel = null
+            runCatching { ch?.close() }
+            publishedPort = null
+        }
     }
 
     companion object {
         const val LOCK_FILE = "app.lock"
         const val PORT_FILE = "instance.port"
+
+        private const val CLIENT_READ_TIMEOUT_MS = 500
+        private const val CLOSE_JOIN_TIMEOUT_MS = 500L
+        private const val SIGNAL_TIMEOUT_MS = 500
+        private const val SIGNAL_ATTEMPTS = 5
+        private const val SIGNAL_RETRY_DELAY_MS = 50L
+        private const val MAX_PORT_FILE_BYTES = 32L
+
+        private fun atomicReplacePort(source: Path, target: Path) {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        }
     }
 }
