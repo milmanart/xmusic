@@ -1,0 +1,304 @@
+package win.milmanart.xmusic.app
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import win.milmanart.xmusic.crashLogger
+import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.xlog
+
+/** The lowercased host of an absolute URL, or "" when it has none (a malformed or opaque one is never allowed). */
+internal fun urlHost(url: String): String =
+    runCatching { java.net.URI(url).host }.getOrNull()?.lowercase().orEmpty()
+
+/**
+ * Only Google's own sign-in pages: `https`, host exactly google.com / youtube.com or a subdomain of either.
+ * The OAuth redirect (a loopback address) is handled separately, before this check.
+ */
+internal fun isAllowedLoginHost(url: String): Boolean {
+    val scheme = runCatching { java.net.URI(url).scheme }.getOrNull() ?: return false
+    if (!scheme.equals("https", ignoreCase = true)) return false
+    val host = urlHost(url)
+    return host == "google.com" || host == "youtube.com" ||
+        host.endsWith(".google.com") || host.endsWith(".youtube.com")
+}
+
+/** The `nonce` claim of an OpenID id_token, or null when the token is malformed or has none. */
+internal fun idTokenNonce(idToken: String): String? {
+    val payload = idToken.split('.').getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
+    val json = runCatching { String(java.util.Base64.getUrlDecoder().decode(payload), Charsets.UTF_8) }
+        .getOrNull() ?: return null
+    return runCatching { Json.parseToJsonElement(json).jsonObject["nonce"]?.jsonPrimitive?.contentOrNull }
+        .getOrNull()
+}
+
+/**
+ * Unified single-step Google + YouTube Music sign-in on Android (mirrors the PC flow):
+ * 1) Sign in to Google -> YouTube Music once to capture YouTube Music session cookies for Home/Library.
+ * 2) Immediately reuse that Google browser session for OpenID `id_token` (using `prompt=none`, falling
+ *    back to interactive 1-tap confirmation if needed) so Connect links the matching account in the background.
+ */
+class YouTubeLoginActivity : ComponentActivity() {
+    private var webView: WebView? = null
+    private var titleView: TextView? = null
+    private var ytSaved = false
+    private var oauthPhase = false
+    private var retriedInteractive = false
+    private var done = false
+
+    @Volatile private var oauthNonce: String = ""
+    private val oauthState = UUID.randomUUID().toString().replace("-", "")
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#111113"))
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(32, 24, 24, 24)
+        }
+        val title = TextView(this).apply {
+            text = tr("Вход через Google", "Sign in with Google")
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleView = title
+        val closeBtn = Button(this).apply {
+            text = tr("Закрыть", "Close")
+            setOnClickListener { finish() }
+        }
+        bar.addView(title)
+        bar.addView(closeBtn)
+
+        val wv = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+            isFocusable = true
+            isFocusableInTouchMode = true
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            // The login page never needs the file system or content:// providers.
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.userAgentString = CHROME_MOBILE_UA
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(this, true)
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val u = request?.url?.toString().orEmpty()
+                    if (oauthPhase && u.startsWith(REDIRECT_URI)) {
+                        handleOAuthRedirect(u)
+                        return true
+                    }
+                    if (request?.isForMainFrame == true && !isAllowedLoginHost(u)) {
+                        xlog("yt-login: blocked navigation to ${urlHost(u)}")
+                        return true
+                    }
+                    checkYouTubeCookies(u)
+                    return false
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    val u = url.orEmpty()
+                    if (oauthPhase && u.startsWith(REDIRECT_URI)) {
+                        view?.stopLoading()
+                        handleOAuthRedirect(u)
+                        return
+                    }
+                    // about:blank is WebView's own empty page (no host, nothing loaded from anywhere).
+                    if (u != "about:blank" && !isAllowedLoginHost(u)) {
+                        xlog("yt-login: blocked navigation to ${urlHost(u)}")
+                        view?.stopLoading()
+                        return
+                    }
+                    super.onPageStarted(view, url, favicon)
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    val u = url.orEmpty()
+                    if (oauthPhase && u.startsWith(REDIRECT_URI)) {
+                        handleOAuthRedirect(u)
+                    } else {
+                        checkYouTubeCookies(u)
+                    }
+                }
+            }
+            loadUrl(LOGIN_URL)
+        }
+        webView = wv
+        root.addView(bar)
+        root.addView(wv)
+        setContentView(root)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val cur = webView
+                if (cur != null && cur.canGoBack()) cur.goBack() else finish()
+            }
+        })
+    }
+
+    private fun checkYouTubeCookies(url: String) {
+        if (ytSaved || done) return
+        val host = urlHost(url)
+        if (host != "youtube.com" && !host.endsWith(".youtube.com")) return
+        val cm = CookieManager.getInstance()
+        val merged = LinkedHashMap<String, String>()
+        for (domain in listOf("https://youtube.com", "https://.youtube.com", "https://music.youtube.com")) {
+            val raw = cm.getCookie(domain) ?: continue
+            for (part in raw.split(';')) {
+                val eq = part.indexOf('=')
+                if (eq > 0) merged[part.substring(0, eq).trim()] = part.substring(eq + 1).trim()
+            }
+        }
+        if ("__Secure-3PAPISID" in merged || "SAPISID" in merged) {
+            ytSaved = true
+            cm.flush()
+            val header = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            xlog("yt: captured web session cookies (${merged.size})")
+            val app = application as XMusicApp
+            app.saveYouTubeCookie(header)
+            if (app.connect.ui.value.linked) {
+                done = true
+                finish()
+                return
+            }
+            oauthPhase = true
+            CoroutineScope(Dispatchers.IO + crashLogger("yt-challenge")).launch {
+                val ch = app.connect.requestAuthChallenge("sign_in").getOrNull()?.ifBlank { null }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || done) return@runOnUiThread
+                    if (ch == null) {
+                        done = true
+                        xlog("connect: unified oauth skipped (no challenge)")
+                        finish()
+                        return@runOnUiThread
+                    }
+                    oauthNonce = ch
+                    titleView?.text = tr("Подключаю аккаунт…", "Linking your account…")
+                    webView?.loadUrl(oauthUrl(promptNone = true))
+                }
+            }
+        }
+    }
+
+    private fun oauthUrl(promptNone: Boolean): String {
+        fun enc(v: String) = URLEncoder.encode(v, "UTF-8")
+        val base = "https://accounts.google.com/o/oauth2/v2/auth" +
+            "?client_id=${enc(WEB_CLIENT_ID)}" +
+            "&redirect_uri=${enc(REDIRECT_URI)}" +
+            "&response_type=id_token" +
+            "&scope=${enc("openid email profile")}" +
+            "&nonce=${enc(oauthNonce)}" +
+            "&state=${enc(oauthState)}"
+        return if (promptNone) "$base&prompt=none" else base
+    }
+
+    private fun handleOAuthRedirect(url: String) {
+        if (done) return
+        val frag = url.substringAfter('#', "")
+        val params = LinkedHashMap<String, String>()
+        if (frag.isNotEmpty()) {
+            for (pair in frag.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq > 0) {
+                    val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
+                    val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+                    params[k] = v
+                }
+            }
+        }
+        val idTok = params["id_token"]
+        val st = params["state"]
+        val err = params["error"]
+        if (!idTok.isNullOrBlank() && st == oauthState) {
+            // The nonce binds this id_token to the request this activity made.
+            if (idTokenNonce(idTok) != oauthNonce) {
+                done = true
+                xlog("connect: unified oauth skipped (nonce)")
+                finish()
+                return
+            }
+            done = true
+            val app = application as XMusicApp
+            CoroutineScope(Dispatchers.IO + crashLogger("yt-login")).launch {
+                val r = runCatching { app.connect.signInGoogle(idTok, oauthNonce) }.getOrElse { Result.failure(it) }
+                xlog("connect: unified google sign-in ${if (r.isSuccess) "ok" else "failed (${r.exceptionOrNull()?.message})"}")
+                runOnUiThread { finish() }
+            }
+            return
+        }
+        if (err in setOf("interaction_required", "consent_required", "login_required") && !retriedInteractive) {
+            retriedInteractive = true
+            runOnUiThread {
+                titleView?.text = tr("Подтвердите аккаунт", "Confirm your account")
+                webView?.loadUrl(oauthUrl(promptNone = false))
+            }
+            return
+        }
+        xlog("connect: unified oauth skipped (${err ?: "no_token"})")
+        done = true
+        finish()
+    }
+
+    override fun onDestroy() {
+        webView?.let { wv ->
+            runCatching { wv.clearCache(true) }
+            runCatching { wv.clearHistory() }
+            runCatching { wv.clearFormData() }
+            runCatching { wv.destroy() }
+        }
+        runCatching {
+            CookieManager.getInstance().apply {
+                removeAllCookies(null)
+                flush()
+            }
+        }
+        webView = null
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val LOGIN_URL =
+            "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
+        private const val WEB_CLIENT_ID =
+            "305808898597-vogmsg7b0vagcohsrtk1nk3kbepu4ugj.apps.googleusercontent.com"
+        private const val REDIRECT_URI = "http://127.0.0.1:53682/"
+        private const val CHROME_MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    }
+}

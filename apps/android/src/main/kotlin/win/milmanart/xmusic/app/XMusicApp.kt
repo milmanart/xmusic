@@ -1,0 +1,597 @@
+package win.milmanart.xmusic.app
+
+import android.app.Application
+import win.milmanart.xmusic.xlog
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.Json
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import io.ktor.client.statement.bodyAsText
+import io.ktor.client.request.get
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.webkit.CookieManager
+import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.app.audiomood.AndroidAudioMoodAnalyzer
+import win.milmanart.xmusic.app.personalization.AndroidContextProbe
+import win.milmanart.xmusic.app.personalization.FileModelRegistry
+import win.milmanart.xmusic.app.personalization.SqlitePersonalizationStore
+import win.milmanart.xmusic.app.update.Resume
+import win.milmanart.xmusic.audio.createAudioEngine
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.DeviceInfo
+import win.milmanart.xmusic.connect.KeystoreSecretStore
+import win.milmanart.xmusic.connect.connectHttpClient
+import win.milmanart.xmusic.crashLogger
+import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.offload.OffloadClient
+import win.milmanart.xmusic.personalization.AnalyticsEvent
+import win.milmanart.xmusic.personalization.CandidateGenerator
+import win.milmanart.xmusic.personalization.CandidateKind
+import win.milmanart.xmusic.personalization.ChoiceTracker
+import win.milmanart.xmusic.personalization.HomeSessionCoordinator
+import win.milmanart.xmusic.personalization.RecommendationCandidate
+import win.milmanart.xmusic.personalization.Telemetry
+import win.milmanart.xmusic.personalization.telemetryJson
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.app.update.Updater
+
+/** Service data only (theme, quality, YouTube visitorData); audio never goes here. */
+class SharedPrefs(c: Context) : Prefs {
+    private val sp = c.getSharedPreferences("xmusic", Context.MODE_PRIVATE)
+    override fun get(key: String): String? = sp.getString(key, null)
+    override fun put(key: String, value: String?) {
+        sp.edit().apply { if (value == null) remove(key) else putString(key, value) }.apply()
+    }
+}
+
+class XMusicApp : Application() {
+    // Single background writer: UI/playback never wait on SQLite, and the unbounded FIFO keeps every event.
+    private val telemetryExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "xmusic-telemetry").apply { isDaemon = true }
+    }
+
+    val prefs: Prefs by lazy { SharedPrefs(this) }
+    val ytSecrets: KeystoreSecretStore by lazy { KeystoreSecretStore(this, "yt_cookie") }
+    val jsSolver: WebViewJsSolver by lazy { WebViewJsSolver(this) }
+    val yt: InnerTube by lazy {
+        InnerTube(Platform.httpClient(), prefs, jsSolver).also { it.setCookie(ytSecrets.get()) }
+    }
+
+    /**
+     * Debug/qa builds only (`--es solver_probe <base64 json>`): solves real sig/n challenges with the same WebView
+     * solver the Premium path uses and logs timing and whether the answer equals the desktop's. No values are logged.
+     */
+    fun debugSolverProbe(b64: String) {
+        CoroutineScope(Dispatchers.Default + crashLogger("solverProbe")).launch {
+            runCatching {
+                val cfg = Json.parseToJsonElement(String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))).jsonObject
+                fun str(k: String) = cfg.getValue(k).jsonPrimitive.content
+                val url = str("player_url")
+                val t0 = Platform.monoMs()
+                val code = Platform.httpClient().get(url).bodyAsText()
+                xlog("solver_probe: player js ${code.length / 1024} KB downloaded in ${Platform.monoMs() - t0} ms")
+                for (round in 1..3) {
+                    val t1 = Platform.monoMs()
+                    val r = runCatching { jsSolver.solve(url, { code }, listOf(str("n")), listOf(str("sig"))) }
+                    val ms = Platform.monoMs() - t1
+                    val (nMap, sigMap) = r.getOrNull() ?: (emptyMap<String, String>() to emptyMap())
+                    xlog("solver_probe: round $round ${ms} ms ok=${r.isSuccess} n_match=${nMap[str("n")] == str("expected_n")} " +
+                        "sig_match=${sigMap[str("sig")] == str("expected_sig")} err=${r.exceptionOrNull()?.let { it::class.simpleName + ": " + it.message?.take(100) }}")
+                }
+            }.onFailure { xlog("solver_probe: bad input (${it::class.simpleName})") }
+        }
+    }
+
+    /** Saves or clears YouTube Music session cookies and updates InnerTube auth in RAM. */
+    fun saveYouTubeCookie(cookie: String?): Boolean {
+        return if (cookie.isNullOrBlank()) {
+            runCatching { ytSecrets.clear() }
+            yt.setCookie(null)
+            runCatching { CookieManager.getInstance().removeAllCookies(null) }
+            true
+        } else {
+            runCatching { ytSecrets.put(cookie) }
+                .onSuccess { yt.setCookie(cookie) }
+                .onFailure { xlog("yt: could not persist cookies (${it::class.simpleName})") }
+                .isSuccess
+        }
+    }
+
+    /** On-device neural vocal remover (M4 fallback when no PC GPU host is connected). */
+    val localFocus: LocalFocusEngine by lazy { LocalFocusEngine(this, Platform.httpClient(), prefs) }
+
+    // Serializes all Home-session generation/retrain/erase mutations (sensor burst + SQLite) on one worker lane.
+    val personalizationDispatcher = Dispatchers.Default.limitedParallelism(1)
+
+    // Local-only personalization store, model registry, context probe, choice tracker & Home session coordinator.
+    val personalizationStore: SqlitePersonalizationStore by lazy { SqlitePersonalizationStore(this) }
+    val modelRegistry: FileModelRegistry by lazy { FileModelRegistry(filesDir) }
+    val contextProbe: AndroidContextProbe by lazy { AndroidContextProbe(this) }
+    val choiceTracker: ChoiceTracker by lazy {
+        ChoiceTracker(
+            store = personalizationStore,
+            snapshotProvider = { contextProbe.cachedOrSystemOnly() },
+            nowUtcMs = { Platform.nowMs() },
+        )
+    }
+    private val candidateJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
+    private val candidateListSer = kotlinx.serialization.builtins.ListSerializer(RecommendationCandidate.serializer())
+    private val candidateLock = Any()
+
+    fun cachedCandidates(): List<RecommendationCandidate> = synchronized(candidateLock) {
+        val raw = prefs.get(PREF_CANDIDATES) ?: return emptyList()
+        runCatching { candidateJson.decodeFromString(candidateListSer, raw) }.getOrDefault(emptyList())
+    }
+
+    fun recordCandidates(items: List<RecommendationCandidate>) {
+        if (items.isEmpty()) return
+        synchronized(candidateLock) {
+            val merged = CandidateGenerator.merge(cachedCandidates(), items, maxCandidates = 40)
+            runCatching { prefs.put(PREF_CANDIDATES, candidateJson.encodeToString(candidateListSer, merged)) }
+        }
+    }
+
+    val homeSession: HomeSessionCoordinator by lazy {
+        HomeSessionCoordinator(
+            store = personalizationStore,
+            registry = modelRegistry,
+            snapshotProvider = { contextProbe.captureBurst(forceFresh = true) },
+            candidateProvider = { habits ->
+                val all = cachedCandidates()
+                CandidateGenerator.generate(
+                    ownPlaylists = all.filter { it.kind == CandidateKind.OWN_PLAYLIST },
+                    curatedPlaylists = all.filter { it.kind == CandidateKind.CURATED_MOOD },
+                    habits = habits,
+                )
+            },
+            nowUtcMs = { Platform.nowMs() },
+            sessionProvider = { choiceTracker.ensureSession("home") },
+            deviceIdProvider = { connect.ui.value.deviceId ?: "local-mobile" },
+        )
+    }
+
+    /** Safe incremental PCM AudioMood analyzer (yields to Focus/Focus-host; zero bundled weights). */
+    val audioMood: AndroidAudioMoodAnalyzer by lazy {
+        AndroidAudioMoodAnalyzer(
+            context = this,
+            prefs = prefs,
+            store = personalizationStore,
+            player = player,
+            isFocusBusy = { player.ui.value.vocalOff || focusHost.ui.value.enabled },
+        )
+    }
+
+    /** The phone's real STREAM_MUSIC volume; shared over Connect as 0..1. */
+    val volumeBridge: AndroidVolumeBridge by lazy { AndroidVolumeBridge(this) }
+
+    /** Vocal removal offloaded to the desktop host (M3), falling back to on-device NPU/CPU (M4). */
+    val offload: OffloadClient by lazy { OffloadClient({ connect }, localFocus) }
+    val downloads: DeviceDownloads by lazy {
+        DeviceDownloads(this, yt, Platform.httpClient(), { player.quality }) { player.showToast(it) }
+    }
+    val player: Player by lazy {
+        Player(yt, Platform.httpClient(), createAudioEngine()).also { p ->
+            p.downloads = downloads
+            p.attachOffload(offload)
+            p.attachChoiceTracker(choiceTracker)
+            // Focus survives a restart, process death and an in-app update (it never switches itself off).
+            p.onVocalModeChanged = { on -> prefs.put(PREF_FOCUS, if (on) "1" else null) }
+            p.onQualityChanged = { q -> prefs.put("audio.quality", q.name) }
+            // The queue saved right before an in-app update wins over the account's place on the server.
+            p.serverResumeAllowed = { !Resume.hasUpdateSave(prefs) }
+            p.attachVolumeBridge(volumeBridge)
+            volumeBridge.observe { p.onLocalVolumeChanged(it) }
+            if (prefs.get(PREF_FOCUS) == "1") p.restoreVocalMode(true)
+        }
+    }
+    /** This phone as the account's Focus host (spec B4): one core shared with the local NPU path. */
+    val focusHost: FocusHostController by lazy {
+        FocusHostController(
+            context = this,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("focusHost")),
+            connectProvider = { connect },
+            playerProvider = { player },
+            prefs = prefs,
+            localFocus = localFocus,
+        )
+    }
+
+    val version: String by lazy { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }
+
+    /** In-app updates (U1): the check loop, the install and the playback point across a replaced APK. */
+    val updates: Updater by lazy { Updater(this) }
+
+    /** This phone hands its own YouTube Music session to another device by QR. */
+    val ytSyncHost: YtSyncHost by lazy { YtSyncHost(this) }
+
+    /** The queue auto-save loop (item 43); its own root scope so the handler logs instead of killing the app. */
+    private val autoSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("app"))
+    private val analyticsUploadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + crashLogger("analytics-upload"))
+
+    /** What the last auto-save wrote, so the 30 s tick only writes on a change (or a forced refresh). */
+    private var autoSaveIds: List<String>? = null
+    private var autoSaveIndex = -1
+    private var autoSaveAt = 0L
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // The system language (or the per-app one in the system settings) changed.
+        win.milmanart.xmusic.AppLanguage.refresh()
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        // First: every later string (notification, InnerTube hl) reads the app language.
+        win.milmanart.xmusic.AppLanguage.init(this)
+        Telemetry.install(
+            Telemetry.Config(
+                // Single-owner phase (owner decision, 24.12.2026): full detailed logs for everyone.
+                // Later remove this temporary override and go back to dev-mode-only detailed fields
+                // (`prefs.get("ui.developer_mode") == "1"`) while keeping basic action logs for all.
+                detailed = { true },
+                now = { Platform.nowMs() },
+                sessionId = { choiceTracker.currentSessionId() },
+                writer = { event ->
+                    telemetryExecutor.execute {
+                        runCatching { personalizationStore.appendEvent(event) }
+                    }
+                },
+            ),
+        )
+        AndroidDiagnostics.install(this)
+        // Debug builds are not release-signed: the updater logs one line and stays idle.
+        updates.start()
+        watchNetwork()
+        // NPU caches of an older firmware / QAIRT / skel set would otherwise stay forever (~100 MB each).
+        Thread({ LocalFocusEngine.pruneStaleFiles(this) }, "xmusic-prune").apply { isDaemon = true }.start()
+        startAutoSave()
+        startAnalyticsUpload()
+        connect.onPrefsState = { msg -> applyRemotePrefs(msg) }
+        startPrefsSyncLoop()
+        audioMood.start()
+        Telemetry.log(
+            "app_start",
+            source = "LIFECYCLE",
+            payload = buildJsonObject {
+                put("appVersion", runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull())
+                put("detailed", Telemetry.isDetailed())
+                put("historyEnabled", personalizationStore.historyEnabled())
+                put("dataGeneration", personalizationStore.dataGeneration())
+            },
+        )
+    }
+
+    /** Waits until every event queued before this call is written to SQLite. */
+    fun flushTelemetry(timeoutMs: Long = 1500L) {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        runCatching { telemetryExecutor.execute { latch.countDown() } }
+        runCatching { latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
+    }
+
+    /**
+     * Automatic diagnostics upload: every minute while Connect is ready, send local analytics events created after
+     * the persisted cursor to the broker (`analytics`), in batches the server accepts (≤60 events, ≤150 KB).
+     * Nothing is logged through [Telemetry] here, otherwise each upload would create another event to upload.
+     */
+    private fun startAnalyticsUpload() {
+        analyticsUploadScope.launch {
+            delay(25_000L)
+            while (true) {
+                runCatching { uploadAnalyticsOnce() }
+                    .onFailure { xlog("analytics upload failed (${it::class.simpleName})") }
+                delay(60_000L)
+            }
+        }
+    }
+
+    private suspend fun uploadAnalyticsOnce() {
+        val c = connect
+        if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return
+        flushTelemetry(2_000L)
+        val generation = personalizationStore.dataGeneration()
+        val accountId = c.ui.value.accountId
+        val cursor = prefs.get(PREF_ANALYTICS_CURSOR)
+        val sep = cursor?.indexOf('|') ?: -1
+        val cursorTs = if (sep > 0) cursor!!.substring(0, sep).toLongOrNull() ?: Long.MIN_VALUE else Long.MIN_VALUE
+        val cursorId = if (sep > 0) cursor!!.substring(sep + 1) else ""
+        val pending = personalizationStore.eventsAfter(cursorTs, cursorId, limit = 960)
+        if (pending.isEmpty()) return
+        var index = 0
+        var batches = 0
+        var lastUploaded = 0
+        fun sameHistory(): Boolean = c.ui.value.ready && c.ui.value.accountId == accountId &&
+            personalizationStore.historyEnabled() && personalizationStore.dataGeneration() == generation
+
+        while (index < pending.size && batches < 16 && sameHistory()) {
+            val batch = ArrayList<AnalyticsEvent>(60)
+            val json = ArrayList<JsonObject>(60)
+            var bytes = 0
+            while (index < pending.size && batch.size < 60) {
+                val event = pending[index]
+                val obj = telemetryJson.encodeToJsonElement(AnalyticsEvent.serializer(), event).jsonObject
+                val size = obj.toString().encodeToByteArray().size + 1
+                if (size > 150_000) {
+                    index++
+                    continue
+                }
+                if (batch.isNotEmpty() && bytes + size > 150_000) break
+                batch.add(event)
+                json.add(obj)
+                bytes += size
+                index++
+            }
+            if (batch.isEmpty()) break
+            val accepted = c.uploadAnalytics(json)
+            if (!sameHistory() || accepted !in 1..batch.size) break
+            val last = batch[accepted - 1]
+            prefs.put(PREF_ANALYTICS_CURSOR, "${last.createdUtcMs}|${last.eventId}")
+            lastUploaded = accepted
+            batches++
+            if (accepted < batch.size) break
+        }
+        if (batches > 0) xlog("analytics: uploaded $batches batch(es), last=$lastUploaded events")
+    }
+
+    /** Owner erase: forget the upload cursor and delete this device's uploaded analytics on the broker. */
+    fun clearServerAnalytics() {
+        prefs.put(PREF_ANALYTICS_CURSOR, null)
+        val epoch = personalizationStore.pendingClearEpoch().takeIf { it > 0L } ?: personalizationStore.prefsEraseEpoch()
+        analyticsUploadScope.launch {
+            if (!connect.ui.value.ready) return@launch
+            runCatching { connect.clearAnalytics() }
+                .onFailure { xlog("analytics clear failed (${it::class.simpleName})") }
+            runCatching {
+                val res = connect.clearPrefs(epoch)
+                if (res != null) {
+                    val sEpoch = res["erase_epoch"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: epoch
+                    val sRev = res["state_rev"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
+                    personalizationStore.confirmPrefsClear(sEpoch, sRev)
+                }
+            }.onFailure { xlog("prefs clear failed (${it::class.simpleName})") }
+        }
+    }
+
+    private fun startPrefsSyncLoop() {
+        analyticsUploadScope.launch {
+            delay(15_000L)
+            while (true) {
+                runCatching { syncPrefsOnce() }
+                    .onFailure { xlog("prefs sync failed (${it::class.simpleName})") }
+                delay(120_000L)
+            }
+        }
+    }
+
+    private fun applyRemotePrefs(msg: JsonObject) {
+        val state = runCatching {
+            candidateJson.decodeFromJsonElement(
+                win.milmanart.xmusic.personalization.AccountPreferenceState.serializer(),
+                msg,
+            )
+        }.getOrNull() ?: return
+        val wiped = personalizationStore.applyRemotePreferenceState(state)
+        if (wiped) {
+            homeSession.refreshMetrics()
+        }
+    }
+
+    fun pushPrefsNow() {
+        analyticsUploadScope.launch {
+            runCatching {
+                val c = connect
+                if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return@launch
+                if (personalizationStore.setAccountId(c.ui.value.accountId)) {
+                    homeSession.refreshMetrics()
+                }
+                val pending = personalizationStore.pendingClearEpoch()
+                if (pending > 0L) {
+                    val clr = c.clearPrefs(pending)
+                    if (clr != null) {
+                        val sEpoch = clr["erase_epoch"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: pending
+                        val sRev = clr["state_rev"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
+                        personalizationStore.confirmPrefsClear(sEpoch, sRev)
+                    }
+                    return@launch
+                }
+                val did = c.ui.value.deviceId ?: return@launch
+                val bucket = personalizationStore.buildLocalPreferenceBucket(Platform.nowMs(), did)
+                if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
+                    val obj = candidateJson.encodeToJsonElement(
+                        win.milmanart.xmusic.personalization.DevicePreferenceBucket.serializer(),
+                        bucket,
+                    ).jsonObject
+                    val res = c.putPrefs(obj)
+                    if (res != null && res["t"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } == "prefs.state") {
+                        applyRemotePrefs(res)
+                    }
+                }
+            }.onFailure { xlog("prefs push failed (${it::class.simpleName})") }
+        }
+    }
+
+    private suspend fun syncPrefsOnce() {
+        val c = connect
+        if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return
+        if (personalizationStore.setAccountId(c.ui.value.accountId)) {
+            homeSession.refreshMetrics()
+        }
+        val pending = personalizationStore.pendingClearEpoch()
+        if (pending > 0L) {
+            val clr = c.clearPrefs(pending)
+            if (clr != null) {
+                val sEpoch = clr["erase_epoch"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: pending
+                val sRev = clr["state_rev"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
+                personalizationStore.confirmPrefsClear(sEpoch, sRev)
+            }
+            return
+        }
+        val did = c.ui.value.deviceId ?: return
+        val remote = c.getPrefs()
+        if (remote != null) applyRemotePrefs(remote)
+        val bucket = personalizationStore.buildLocalPreferenceBucket(Platform.nowMs(), did)
+        if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
+            val remoteDevices = remote?.get("devices") as? JsonObject
+            val remoteSeq = (remoteDevices?.get(did) as? JsonObject)
+                ?.get("seq")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: -1L
+            if (bucket.seq > remoteSeq) {
+                val obj = candidateJson.encodeToJsonElement(
+                    win.milmanart.xmusic.personalization.DevicePreferenceBucket.serializer(),
+                    bucket,
+                ).jsonObject
+                val res = c.putPrefs(obj)
+                if (res != null && res["t"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } == "prefs.state") {
+                    applyRemotePrefs(res)
+                }
+            }
+        }
+    }
+
+    /** Item 43: the queue survives a kill/swipe; only the device that owns playback writes it. */
+    private fun startAutoSave() {
+        autoSaveScope.launch {
+            // Linked but the broker never answered (offline, broker down): the phone's own last queue comes back.
+            delay(RESUME_FALLBACK_MS)
+            if (connect.ui.value.linked && !connect.ui.value.ready && player.ui.value.current == null) {
+                Resume.restore(this@XMusicApp, afterUpdate = false, fallback = true)
+            }
+        }
+        autoSaveScope.launch {
+            while (true) {
+                delay(AUTO_SAVE_TICK_MS)
+                runCatching { saveAutoResume() }
+                    .onFailure { xlog("app: auto-save failed (${it::class.simpleName})") }
+            }
+        }
+    }
+
+    private fun saveAutoResume() {
+        val u = player.ui.value
+        if (u.remoteDevice != null) return
+        val point = player.resumePoint() ?: return
+        val ids = point.queue.map { it.videoId }
+        val now = Platform.nowMs()
+        if (ids == autoSaveIds && point.index == autoSaveIndex && now - autoSaveAt < AUTO_SAVE_FORCE_MS) {
+            // Same queue and track: only the position moves, a two-key write instead of the whole queue.
+            Resume.saveAutoPosition(prefs, point.positionMs)
+            return
+        }
+        Resume.saveAuto(prefs, point)
+        autoSaveIds = ids
+        autoSaveIndex = point.index
+        autoSaveAt = now
+    }
+
+    private fun watchNetwork() {
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            var initialized = false
+            var lastHandle: Long? = null
+            var lastTransport = 0
+
+            fun notifyIfChanged(handle: Long?, transport: Int) {
+                if (!initialized) {
+                    initialized = true
+                    lastHandle = handle
+                    lastTransport = transport
+                    return
+                }
+                if (handle != lastHandle || (transport != 0 && transport != lastTransport)) {
+                    lastHandle = handle
+                    if (transport != 0) lastTransport = transport
+                    connect.onNetworkChanged()
+                    player.onNetworkChanged()
+                    offload.onNetworkChanged()
+                }
+            }
+
+            fun transportBits(caps: NetworkCapabilities): Int {
+                var bits = 0
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) bits = bits or 1
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) bits = bits or 2
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) bits = bits or 4
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) bits = bits or 8
+                return bits
+            }
+
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                    val tr = if (caps != null) transportBits(caps) else lastTransport
+                    notifyIfChanged(network.networkHandle, tr)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    notifyIfChanged(network.networkHandle, transportBits(networkCapabilities))
+                }
+
+                override fun onLost(network: Network) {
+                    if (network.networkHandle == lastHandle) {
+                        lastHandle = null
+                        lastTransport = 0
+                        connect.onNetworkChanged()
+                        player.onNetworkChanged()
+                        offload.onNetworkChanged()
+                    }
+                }
+            })
+        }
+    }
+
+    /** The Connect link (docs/ARCHITECTURE.md §6): one per app, created and started with the first access. */
+    val connect: ConnectClient by lazy {
+        ConnectClient(
+            http = connectHttpClient(),
+            secrets = KeystoreSecretStore(this),
+            prefs = prefs,
+            device = { deviceInfo() },
+            urlProvider = { prefs.get(PREF_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_URL },
+            userAgent = "xMusic/$version (android)",
+        ).also {
+            it.verifyConfigSignature = { body, sigHex ->
+                val pub = win.milmanart.xmusic.app.update.FEED_PUBLIC_KEY_HEX
+                    .chunked(2).map { hex -> hex.toInt(16).toByte() }.toByteArray()
+                val sig = runCatching {
+                    sigHex.trim().chunked(2).map { hex -> hex.toInt(16).toByte() }.toByteArray()
+                }.getOrNull()
+                sig != null && win.milmanart.xmusic.app.update.Ed25519.verify(pub, body, sig)
+            }
+            it.onConfigApplied = { params ->
+                params.forEach { (k, v) -> prefs.put("config.$k", v) }
+                xlog("connect: applied ${params.size} signed config overrides")
+            }
+            player.attachConnect(it)
+            it.start()
+        }
+    }
+
+    private fun deviceInfo(): DeviceInfo {
+        val name = prefs.get(PREF_NAME)?.takeIf { it.isNotBlank() }
+            ?: "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        return DeviceInfo(name = name, platform = "android", model = Build.MODEL, appVersion = version)
+    }
+
+    companion object {
+        const val PREF_URL = "connect.url"
+        const val PREF_FOCUS = "focus.on"
+        const val PREF_CANDIDATES = "personalization.candidates"
+        const val PREF_NAME = "connect.name"
+        private const val PREF_ANALYTICS_CURSOR = "telemetry.upload.cursor"
+        const val DEFAULT_URL = "wss://xmusic.milmanart.win/v1/ws"
+        private const val AUTO_SAVE_TICK_MS = 30_000L
+        private const val RESUME_FALLBACK_MS = 15_000L
+        // The write is repeated this often even without a change, so a kill loses very little of the position.
+        private const val AUTO_SAVE_FORCE_MS = 60_000L
+    }
+}

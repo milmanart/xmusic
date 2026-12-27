@@ -10,3 +10,12 @@ local.properties
 native/xcore/build/
 xcache
 old/
+**/.cxx/
+apps/android/dev-ca/
+*.apk
+*.aab
+*.keystore
+*.jks
+**/android-release.properties
+*.onnx
+*.tflite

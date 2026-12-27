@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_description">xMusic: лайк, Focus и управление воспроизведением</string>
+    <string name="widget_open">Открыть xMusic</string>
+    <string name="widget_like">Нравится</string>
+    <string name="widget_focus">Focus</string>
+    <string name="widget_prev">Предыдущий трек</string>
+    <string name="widget_play">Пауза</string>
+    <string name="widget_next">Следующий трек</string>
+</resources>
