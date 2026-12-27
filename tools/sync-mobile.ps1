@@ -1,31 +1,35 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    One-way drift checker and synchronizer: mobile/ (upstream, read-only) -> unified/ (target).
+    One-way drift checker and synchronizer: old/xmusic-mobile/ (upstream, read-only) -> repository root
+    (flat layout). Legacy mobile/ -> unified/ repositories remain supported for self-tests.
 
 .DESCRIPTION
-    Controls drift between the local mobile/ repository (source of truth) and the standalone unified/
-    KMP migration copy. The script NEVER writes to mobile/: Check only reads, Apply writes only to
-    unified/ targets and the manifest, Generate only writes the manifest.
+    Controls drift between the archived old/xmusic-mobile repository (source of truth) and the unified
+    KMP project at the repository root. The script NEVER writes to the upstream repository: Check only
+    reads, Apply writes only to allow-listed <module>/src/<sourceSet>/ targets and the manifest,
+    Generate only writes the manifest.
 
 CONVENTIONS
-    - Script location: <repo>/unified/tools/sync-mobile.ps1
-      Repo root defaults to two levels above the script directory. Override with -RepoRoot.
-    - Manifest default: <repo>/unified/tools/upstream-manifest.json. Override with -ManifestPath.
-    - Manifest "upstream" paths are relative to <repo>/mobile/
-        e.g. shared/src/commonMain/kotlin/win/milmanart/xmusic/Platform.kt
-    - Manifest "target" paths are relative to <repo>/unified/
-        e.g. base/src/commonMain/kotlin/win/milmanart/xmusic/Platform.kt
+    - Script location: <repo>/tools/sync-mobile.ps1 (flat layout: upstream old/xmusic-mobile, target .)
+      or <repo>/unified/tools/sync-mobile.ps1 (legacy layout: upstream mobile, target unified).
+      Repo root is detected from the script location (or override with -RepoRoot).
+    - Manifest default: <script dir>/upstream-manifest.json. Override with -ManifestPath.
+    - Manifest "upstream" paths are relative to the upstream root (old/xmusic-mobile/ or mobile/), e.g.
+        shared/src/commonMain/kotlin/win/milmanart/xmusic/Platform.kt
+    - Manifest "target" paths are relative to the target root (repository root or unified/), e.g.
+        base/src/commonMain/kotlin/win/milmanart/xmusic/Platform.kt
     - Manifest schemaVersion = 1:
-        { "schemaVersion": 1, "upstreamRoot": "mobile", "targetRoot": "unified",
+        { "schemaVersion": 1, "upstreamRoot": "old/xmusic-mobile", "targetRoot": ".",
           "entries": [ { "upstream": "...", "target": "...", "mode": "copy"|"adapt",
                          "upstreamSha256": "<64 lowercase hex or null>", "note": "..." } ] }
       A raw array of entries is also accepted when reading.
-    - upstreamSha256 is the SHA-256 of the upstream file bytes at the time the mapping was last
-      accepted (the baseline for drift detection). null is allowed by the schema for placeholder
-      entries, but Check and Apply report an error for copy/adapt entries without a valid baseline.
-    - Paths in the manifest use '/' separators. Both CRLF and LF files are hashed byte-for-byte
-      (file bytes are never normalized).
+    - upstreamSha256 is the SHA-256 baseline for drift detection. Text files (.kt, .xml, .json, .md,
+      .properties, ...) are hashed canonically with CRLF/CR normalized to LF, so a fresh checkout with
+      a different core.autocrlf setting keeps the manifest valid. Binary files are hashed byte-exact.
+    - Paths in the manifest use '/' separators.
+    - Flat-layout targets are restricted to <module>/src/<sourceSet>/... for known unified modules and
+      source sets; old/, .git, traversal and reparse points/junctions are rejected.
 
 MODES
     -Mode Check     Read-only. For every entry:
@@ -33,42 +37,39 @@ MODES
                              sha256(target) == upstreamSha256.
                       adapt: upstream exists and sha256(upstream) == upstreamSha256, target exists
                              (target bytes are NOT compared; adaptations are accepted).
-                    Also scans unified/*/src/{commonMain,commonTest,androidMain,iosMain} for files
-                    that share a relative path with an upstream mobile/shared/src file but are not
-                    listed in the manifest ("unlisted copy candidate"). This is an ERROR by default;
-                    pass -UnlistedAsWarning to downgrade it to a warning.
-                    Never writes anything. Exit code 0 only when there are no errors.
+                    Also scans <target>/<module>/src/{commonMain,commonTest,androidMain,iosMain} for
+                    files that share a relative path with an upstream file but are not listed in the
+                    manifest ("unlisted copy candidate"). This is an ERROR by default; pass
+                    -UnlistedAsWarning to downgrade it to a warning. Never writes anything.
 
-    -Mode Apply     Copies only entries with mode == "copy" where the target is missing OR equals the
-                    recorded hash (clean). If upstream drifted and the target is clean, the target is
-                    updated atomically and the entry's upstreamSha256 is refreshed to the new upstream
-                    hash; the manifest is then rewritten atomically. Adapt entries are skipped and
-                    reported (not an error). Locally modified targets are never overwritten: if the
-                    target differs from the recorded hash (with or without upstream drift) it is
-                    reported as a conflict and Apply exits non-zero. -WhatIf / -DryRun prints the plan
-                    without touching targets or the manifest.
+    -Mode Apply     Validates every destination before the first write (one unsafe entry aborts the
+                    whole Apply with no changes). Copies only entries with mode == "copy" where the
+                    target is missing OR equals the recorded hash (clean). If upstream drifted and the
+                    target is clean, the target is updated atomically and the entry's upstreamSha256 is
+                    refreshed; the manifest is rewritten atomically. Adapt entries are skipped and
+                    reported (not an error). Locally modified targets are never overwritten: reported as
+                    a conflict and Apply exits non-zero. -WhatIf / -DryRun prints the plan.
 
     -Mode Generate  Rebuilds/refreshes the manifest from the current tree. Scans upstream
-                    mobile/shared/src/{commonMain,commonTest,androidMain,iosMain}/kotlin/win/milmanart/xmusic/**
-                    and .../composeResources/** and matches unified/<module>/src/<sourceSet>/<same tail>.
-                    For each match: identical bytes => mode "copy", different bytes => mode "adapt";
-                    upstreamSha256 = current upstream hash. New target files without an upstream
-                    counterpart (ml, capability, etc.) stay unlisted; desktopMain/desktopTest are
-                    skipped; mobile/xcore and build directories are never scanned. Existing notes are
-                    preserved while the mode is unchanged. Idempotent; writes the manifest atomically.
+                    shared/src/{commonMain,commonTest,androidMain,iosMain}/kotlin/win/milmanart/xmusic/**
+                    (and composeResources where present) and matches <module>/src/<sourceSet>/<same tail>.
+                    Canonically identical text / byte-identical binaries => mode "copy", different
+                    bytes => mode "adapt"; upstreamSha256 = current canonical upstream hash. New target
+                    files without an upstream counterpart (ml, capability, etc.) stay unlisted;
+                    desktopMain/desktopTest are skipped; xcore and build directories are never scanned.
+                    Existing notes are preserved while the mode is unchanged. Writes manifest atomically.
 
     -WhatIf / -DryRun   No writes (Apply, Generate).
     -UnlistedAsWarning  Check: report unlisted copy candidates as warnings instead of errors.
-    -RepoRoot <dir>     Repository root (contains mobile/ and unified/).
+    -RepoRoot <dir>     Repository root (contains old/xmusic-mobile/ or mobile/).
     -ManifestPath <p>   Manifest file path.
 
 USAGE
-    powershell -ExecutionPolicy Bypass -File unified\tools\sync-mobile.ps1 -Mode Check
-    powershell -ExecutionPolicy Bypass -File unified\tools\sync-mobile.ps1 -Mode Check -UnlistedAsWarning
-    powershell -ExecutionPolicy Bypass -File unified\tools\sync-mobile.ps1 -Mode Apply -WhatIf
-    powershell -ExecutionPolicy Bypass -File unified\tools\sync-mobile.ps1 -Mode Apply
-    powershell -ExecutionPolicy Bypass -File unified\tools\sync-mobile.ps1 -Mode Generate
-    powershell -ExecutionPolicy Bypass -File unified\tools\test-sync-mobile.ps1
+    powershell -ExecutionPolicy Bypass -File tools\sync-mobile.ps1 -Mode Check
+    powershell -ExecutionPolicy Bypass -File tools\sync-mobile.ps1 -Mode Apply -WhatIf
+    powershell -ExecutionPolicy Bypass -File tools\sync-mobile.ps1 -Mode Apply
+    powershell -ExecutionPolicy Bypass -File tools\sync-mobile.ps1 -Mode Generate
+    powershell -ExecutionPolicy Bypass -File tools\test-sync-mobile.ps1
 
 EXIT CODES
     0 = success (Check: no errors, warnings allowed; Apply: no conflicts/errors; Generate: ok)
@@ -78,11 +79,9 @@ LIMITATIONS
     - One-way only: upstream deletions or renames are never mirrored; Generate drops entries whose
       target disappeared or no longer matches an upstream path (reported as [DROP]).
     - Adapted files are only checked for upstream drift; porting upstream changes into an adapted
-      target is manual, then run -Mode Generate to record the new baseline (and flip copy/adapt mode
-      if the bytes became identical or diverged).
-    - mobile/xcore, mobile/androidApp and Gradle build files are out of scope (managed separately).
-    - The manifest is a whitelist: unified files with no upstream path match are intentionally
-      unlisted and are not tracked.
+      target is manual, then run -Mode Generate to record the new baseline.
+    - xcore, androidApp and Gradle build files are out of scope (managed separately).
+    - The manifest is a whitelist: target files with no upstream path match are intentionally unlisted.
     - When Apply/Generate rewrite the manifest, entries are normalized to the five schema fields
       (upstream, target, mode, upstreamSha256, note); unknown extra fields are dropped.
     - Scan scope is fixed to source sets commonMain, commonTest, androidMain, iosMain;
@@ -139,20 +138,71 @@ function Test-Sha256Hex {
     return ($Value -match '^[0-9a-fA-F]{64}$')
 }
 
+$script:TextHashExtensions = @(
+    '.kt', '.kts', '.java', '.xml', '.json', '.md', '.txt', '.properties', '.toml', '.gradle',
+    '.pro', '.ftl', '.csv', '.js', '.html', '.css', '.yml', '.yaml'
+)
+function Test-TextHashPath {
+    param([string]$Path)
+    $ext = [System.IO.Path]::GetExtension($Path)
+    if ([string]::IsNullOrEmpty($ext)) { return $false }
+    return ($script:TextHashExtensions -contains $ext.ToLowerInvariant())
+}
+
+# Canonical text hash: CRLF/CR and LF are equivalent for text files so a fresh checkout with
+# different core.autocrlf settings keeps the manifest valid. Binary files are hashed byte-for-byte.
 function Get-Sha256Hex {
     param([string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        try {
-            $bytes = $sha.ComputeHash($stream)
-        } finally {
-            $stream.Dispose()
+        $raw = [System.IO.File]::ReadAllBytes($Path)
+        if (Test-TextHashPath -Path $Path) {
+            $out = New-Object System.Collections.Generic.List[byte]($raw.Length)
+            $i = 0
+            while ($i -lt $raw.Length) {
+                $b = $raw[$i]
+                if (($b -eq 13) -and (($i + 1) -lt $raw.Length) -and ($raw[$i + 1] -eq 10)) {
+                    $i++
+                    continue
+                }
+                if ($b -eq 13) { $out.Add([byte]10) } else { $out.Add([byte]$b) }
+                $i++
+            }
+            $bytes = $sha.ComputeHash($out.ToArray())
+        } else {
+            $bytes = $sha.ComputeHash($raw)
         }
     } finally {
         $sha.Dispose()
     }
     return ([System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant())
+}
+
+function Assert-SafeTargetPath {
+    param([string]$UnifiedDir, [string]$MobileDir, [string]$TargetRel)
+    $allowedModules = @('base', 'net', 'connect', 'audio', 'personalization', 'audiomood', 'offload', 'player', 'ui', 'ml')
+    $allowedSets = @('commonMain', 'commonTest', 'androidMain', 'iosMain')
+    $parts = $TargetRel.Split('/')
+    if ($parts.Count -lt 4) { throw "target path must be <module>/src/<sourceSet>/<file>: $TargetRel" }
+    if ($allowedModules -notcontains $parts[0]) { throw "target module '$($parts[0])' is not allowed: $TargetRel" }
+    if ($parts[1] -ne 'src') { throw "target path must start with <module>/src/: $TargetRel" }
+    if ($allowedSets -notcontains $parts[2]) { throw "target source set '$($parts[2])' is not allowed: $TargetRel" }
+    $full = Resolve-UnderRoot -Root $UnifiedDir -RelativePath $TargetRel
+    if (Test-PathInside -Path $full -Root $MobileDir) {
+        throw "target resolves inside the read-only upstream repository: $TargetRel"
+    }
+    # Reject existing junction/symlink segments so writes cannot escape the target root through a reparse point.
+    $cur = [System.IO.Path]::GetFullPath($UnifiedDir).TrimEnd([char[]]@('\', '/'))
+    foreach ($seg in $parts) {
+        $cur = Join-Path $cur $seg
+        if (Test-Path -LiteralPath $cur) {
+            $attr = [System.IO.File]::GetAttributes($cur)
+            if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "target path traverses a reparse point/junction: $TargetRel"
+            }
+        }
+    }
+    return $full
 }
 
 function ConvertTo-NormalizedRelativePath {
@@ -464,7 +514,7 @@ function Invoke-Check {
             }
             $tgtRel = ConvertTo-NormalizedRelativePath -Path ([string]$tgtRaw) -Label 'target'
             $upPath = Resolve-UnderRoot -Root $MobileDir -RelativePath $upRel
-            $tgtPath = Resolve-UnderRoot -Root $UnifiedDir -RelativePath $tgtRel
+            $tgtPath = Assert-SafeTargetPath -UnifiedDir $UnifiedDir -MobileDir $MobileDir -TargetRel $tgtRel
         } catch {
             $errors++
             $problemLines.Add("[ERROR] invalid entry #$idx : $($_.Exception.Message)")
@@ -610,6 +660,12 @@ function Invoke-Apply {
     $manifest = Read-Manifest -Path $ManifestPath
     $entries = @($manifest.Entries)
 
+    # Validate every destination before the first write: a single unsafe entry aborts Apply with no changes.
+    foreach ($e in $entries) {
+        $tr = ConvertTo-NormalizedRelativePath -Path ([string](Get-Field $e 'target')) -Label 'target'
+        [void](Assert-SafeTargetPath -UnifiedDir $UnifiedDir -MobileDir $MobileDir -TargetRel $tr)
+    }
+
     $newEntries = New-Object System.Collections.Generic.List[object]
     $out = New-Object System.Collections.Generic.List[string]
     $conflicts = 0
@@ -644,7 +700,7 @@ function Invoke-Apply {
             }
             $tgtRel = ConvertTo-NormalizedRelativePath -Path ([string]$tgtRaw) -Label 'target'
             $upPath = Resolve-UnderRoot -Root $MobileDir -RelativePath $upRel
-            $tgtPath = Resolve-UnderRoot -Root $UnifiedDir -RelativePath $tgtRel
+            $tgtPath = Assert-SafeTargetPath -UnifiedDir $UnifiedDir -MobileDir $MobileDir -TargetRel $tgtRel
         } catch {
             $pathOk = $false
             $errors++

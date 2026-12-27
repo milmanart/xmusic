@@ -6,7 +6,7 @@
 **Что заблокировано сегодня:**
 
 - macOS: нет Mac, нет `libxcore.dylib`, не проверены Skiko Metal, Keychain, tray/Now Playing, подпись/нотаризация.
-- iOS: нет Xcode/Apple SDK; `iosMain` в `mobile/shared` и `unified/*` — заглушки (`createAudioEngine()` бросает `UnsupportedOperationException`, `RtcLink.ios` — `UnsupportedRtcLink`/`UnsupportedRtcAnswerer`, `trackVideoAvailable=false`, пустой `SubtitleTranslator`); компиляция `iosArm64`/`iosSimulatorArm64` не выполнялась.
+- iOS: нет Xcode/Apple SDK; `iosMain` в `old/xmusic-mobile/shared` и модулях основного репозитория — заглушки (`createAudioEngine()` бросает `UnsupportedOperationException`, `RtcLink.ios` — `UnsupportedRtcLink`/`UnsupportedRtcAnswerer`, `trackVideoAvailable=false`, пустой `SubtitleTranslator`); компиляция `iosArm64`/`iosSimulatorArm64` не выполнялась.
 - Android: `apps/android` (Android host unified) ещё не создан; `adb devices` пуст; QNN HTP/Hexagon, MediaTek LiteRT NPU, thermal/saver, энергопотребление, underruns за час, 60-мин soak и задержки Focus не измерены.
 - Общее: энергия/RAM/underruns/ML-латентность не измерялись ни на одной платформе (см. `02-baseline-metrics.md` §4).
 
@@ -18,19 +18,19 @@
 
 ### 1.1. Сборка и запуск `:apps:desktop`
 
-- [ ] `cd unified && chmod +x gradlew` (если нужно), проверить `./gradlew --version` и `./gradlew projects` (11 проектов).
+- [ ] `chmod +x gradlew` (из корня репозитория) (если нужно), проверить `./gradlew --version` и `./gradlew projects` (11 проектов).
 - [ ] Сборка компиляцией: `JAVA_HOME=$(/usr/libexec/java_home -v 21) ./gradlew compileKotlinDesktop :apps:desktop:classes --stacktrace` (имена задач сверить с `./gradlew :apps:desktop:tasks --all`).
 - [ ] Запуск окна: `JAVA_HOME=$(/usr/libexec/java_home -v 21) ./gradlew :apps:desktop:run -PxcoreDir=build/xcore-macos` после сборки dylib (п. 1.2); при отсутствии/ошибке dylib — проверить экран диагностики/`UnavailableAudioEngine`, а не падение.
 - [ ] Проверить, что приложение не открывает профиль Python (`~/Library/Application Support/xMusic`) и не пишет в него; `FilePrefs` создаёт только `~/Library/Application Support/xMusic-Unified/prefs.json` (атомарная запись, битый JSON восстанавливается).
 - [ ] Проверить runtime-ветку `DesktopOs.MACOS` (пути, `⌘`-шорткаты); `DesktopOs.WINDOWS` не активна.
 - [ ] Чистый выход: закрыть окно → процесс `java` завершается (нет висящих потоков OkHttp/корутин); повторить с `--smoke-exit-ms=<N>`; проверить `pgrep -fl java` через 2 с.
-- [ ] Холодный старт и idle RSS измерять на `installDist` (`unified/apps/desktop/build/install/desktop/bin/desktop`), **не** через `gradlew run` (Gradle daemon искажает время старта). Зафиксировать 3 прогона: time-to-first-frame, RSS/WorkingSet, JVM heap, exit code 0.
+- [ ] Холодный старт и idle RSS измерять на `installDist` (`apps/desktop/build/install/desktop/bin/desktop`), **не** через `gradlew run` (Gradle daemon искажает время старта). Зафиксировать 3 прогона: time-to-first-frame, RSS/WorkingSet, JVM heap, exit code 0.
 
 ### 1.2. Нативный `xcore` на macOS: `libxcore.dylib` вместо `xcore.dll`
 
 - [ ] Собрать CMake с desktop JNI (CMake уже выбирает `include/darwin` JNI-заголовки):
   ```bash
-  cd unified/native/xcore
+  cd native/xcore
   cmake -S . -B build/xcore-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DXCORE_DESKTOP_JNI=ON -DXCORE_ANDROID_JNI=OFF -DXCORE_BUILD_TESTS=ON \
     -DJAVA_HOME="$(/usr/libexec/java_home -v 21)"
@@ -40,7 +40,7 @@
 - [ ] Проверить символы: `nm -gU build/xcore-macos/libxcore.dylib | grep XCoreNative | wc -l` → ожидается **36** имён `Java_win_milmanart_xmusic_audio_XCoreNative_*`; `otool -L build/xcore-macos/libxcore.dylib` — системные фреймворки и libc++/libSystem, без неожиданных зависимостей.
 - [ ] Запустить `./build/xcore-macos/xcore_tests` — ожидается та же картина, что на Windows: 11/12 групп; `test_host_handoff` — 4 наследуемых падения (1.0-с рампа, ADR-008); `test_xf_track_lifetime` — проверить флак на CoreAudio-устройстве Mac (несколько прогонов).
 - [ ] `XCoreLoader` на macOS: проверить приоритеты загрузки — `-Dxmusic.xcore.path=<...>/libxcore.dylib`, `-Dxmusic.xcore.dir=<dir>`, env `XMUSIC_XCORE_DIR`, каталог приложения, fallback `System.loadLibrary("xcore")`; убедиться, что ищется именно `libxcore.dylib` и что ошибка без dylib контролируемая (не `UnsatisfiedLinkError` в UI-потоке).
-- [ ] `./gradlew :audio:jniSmoke -PxcoreDir=build/xcore-macos` с `-Xcheck:jni` (если задача перенесена в unified): загрузка, `version()`, lifecycle, стресс `status()`/`close()`, `mdxForward`/`mdxInverse`.
+- [ ] `./gradlew :audio:jniSmoke -PxcoreDir=build/xcore-macos` с `-Xcheck:jni` (если задача перенесена в основной проект): загрузка, `version()`, lifecycle, стресс `status()`/`close()`, `mdxForward`/`mdxInverse`.
 - [ ] Живой звук: CoreAudio-вывод (miniaudio), 48 кГц Opus/WebM; проверить паузу/seek/gapless/переключение устройства вывода (наушники ↔ динамики), поведение при отсутствии устройства (не падать).
 
 ### 1.3. Skiko Metal и рендеринг
@@ -89,15 +89,15 @@
 
 ### 2.1. Xcode/Swift host app и компиляция KMP
 
-- [ ] Создать Xcode-проект/workspace host-приложения (SwiftUI/UIKit), подключить KMP-фреймворк/статическую библиотеку из `unified/`; точка входа, жизненный цикл, `Info.plist` (`UIBackgroundModes: audio`, privacy-строки).
+- [ ] Создать Xcode-проект/workspace host-приложения (SwiftUI/UIKit), подключить KMP-фреймворк/статическую библиотеку из корня репозитория; точка входа, жизненный цикл, `Info.plist` (`UIBackgroundModes: audio`, privacy-строки).
 - [ ] Включить `iosArm64` и `iosSimulatorArm64` согласованно во всех 10 KMP-модулях (флаг/условие по хосту); проверить, что на Windows эти цели не ломают сборку.
 - [ ] Команды (имена задач сверить с `./gradlew tasks` после настройки; ожидаемые — `compileKotlinIosArm64`, `compileKotlinIosSimulatorArm64`, `linkDebugFrameworkIosArm64`/`linkDebugFrameworkIosSimulatorArm64`):
   ```bash
   ./gradlew compileKotlinIosArm64 compileKotlinIosSimulatorArm64 --stacktrace
   ./gradlew iosSimulatorArm64Test --stacktrace   # если настроен test task
   ```
-- [ ] Ожидаемые проблемы, которые нужно разобрать и исправить в `unified/` (не в `mobile/`):
-  - [ ] `commonTest` с `java.*`/`java.io.File`/абсолютными путями (эталон — `MoodPriorV2Test.kt`; в unified уже перенесён в `desktopTest` с ресурсом — проверить остальные `commonTest`).
+- [ ] Ожидаемые проблемы, которые нужно разобрать и исправить в основном репозитории (не в `old/xmusic-mobile/`):
+  - [ ] `commonTest` с `java.*`/`java.io.File`/абсолютными путями (эталон — `MoodPriorV2Test.kt`; в основном проекте уже перенесён в `desktopTest` с ресурсом — проверить остальные `commonTest`).
   - [ ] `runBlocking`/`Dispatchers.Main`/JVM-only API в common-коде; `expect/actual` без iOS-реализации; `OkHttp` в common-зависимостях (на iOS — Darwin).
   - [ ] `XCoreNative` (JNI) не компилируется в `iosMain` — там должен быть cinterop/заглушка; `createAudioEngine()` пока бросает `UnsupportedOperationException` — заменить на реальную реализацию после п. 2.2.
   - [ ] `RtcLink.ios.kt` (`UnsupportedRtcLink`), `TrackVideo.ios.kt` (no-op), `SubtitleTranslator.ios.kt` (пустой), `BackHandler.ios.kt`/`PlatformSystemBars` (no-op), `ConnectHttp.ios.kt` (Darwin без подключения) — явные заглушки; UI должен показывать причину/недоступность, не падать.
@@ -146,8 +146,8 @@
 
 ### 3.1. Сборка unified Android-приложения
 
-- [ ] Создать Android host-модуль в `unified/` (например, `:apps:android`; имя и задачи зафиксировать после создания), подключить `:ui`, `:player`, `:base`, `:net`, `:connect`, `:audio`, `:offload`, `:personalization`, `:audiomood`, `:ml` и перенести из `mobile/androidApp` интеграцию: `MainActivity`, `XMusicApp`, `PlaybackService`, `FocusHostService`, `PlayerWidget`, `AndroidVolumeBridge`, `DeviceDownloads`, `LocalFocusEngine`, `LiteRtFocus`, `FocusDevice`, `FocusPack`, `FocusDiagnostics`, `OnnxStaticPatcher`, `KeystoreSecretStore`, `WebViewJsSolver`, `QrSync`, `YouTubeLoginActivity`, `Updater`/`UpdateManifest`/`Ed25519`/`ApkCheck`, `AndroidAudioMoodAnalyzer`, `SqlitePersonalizationStore`, `FileModelRegistry`, `AnalyticsBackupCrypto`.
-- [ ] Нативный `xcore`: собрать `libxcore.so` из `unified/native/xcore` с `-DXCORE_ANDROID_JNI=ON` (NDK 27.0.12077973, CMake 3.22.1, `-DANDROID_STL=c++_static`, `max-page-size=16384`, release `arm64-v8a`, x86_64 — debug/qa для эмулятора); проверить, что `XCoreNative`/JNI-имена и 36 методов совпадают.
+- [ ] Создать Android host-модуль в основном репозитории (например, `:apps:android`; имя и задачи зафиксировать после создания), подключить `:ui`, `:player`, `:base`, `:net`, `:connect`, `:audio`, `:offload`, `:personalization`, `:audiomood`, `:ml` и перенести из `old/xmusic-mobile/androidApp` интеграцию: `MainActivity`, `XMusicApp`, `PlaybackService`, `FocusHostService`, `PlayerWidget`, `AndroidVolumeBridge`, `DeviceDownloads`, `LocalFocusEngine`, `LiteRtFocus`, `FocusDevice`, `FocusPack`, `FocusDiagnostics`, `OnnxStaticPatcher`, `KeystoreSecretStore`, `WebViewJsSolver`, `QrSync`, `YouTubeLoginActivity`, `Updater`/`UpdateManifest`/`Ed25519`/`ApkCheck`, `AndroidAudioMoodAnalyzer`, `SqlitePersonalizationStore`, `FileModelRegistry`, `AnalyticsBackupCrypto`.
+- [ ] Нативный `xcore`: собрать `libxcore.so` из `native/xcore` с `-DXCORE_ANDROID_JNI=ON` (NDK 27.0.12077973, CMake 3.22.1, `-DANDROID_STL=c++_static`, `max-page-size=16384`, release `arm64-v8a`, x86_64 — debug/qa для эмулятора); проверить, что `XCoreNative`/JNI-имена и 36 методов совпадают.
 - [ ] Сборка debug: `.\gradlew.bat :apps:android:assembleDebug` (имя задачи — по факту); release: `assembleRelease` с ключом владельца **вне репозитория**; `JAVA_HOME=C:\Program Files\Java\jdk-21.0.10`, truststore `Windows-ROOT`.
 - [ ] Проверить APK: `aapt2 dump badging` (package `win.milmanart.xmusic`, `minSdk 26`, `targetSdk 36`, `compileSdk 37.2`, `versionCode`, non-debuggable для release), `apksigner verify --print-certs` (pin release-сертификата), отсутствие QNN-скелетов/prepare/GPU в APK (FocusPack вне APK), `usesCleartextTraffic=false`, `allowBackup=false`, `dataExtractionRules`.
 - [ ] Обновления: `Updater` проверяет `latest.json` + Ed25519, `versionCode`/`minSdk`, размер/SHA-256, package/сертификат; установка через `PackageInstaller`, resume очереди/позиции; debug-сборки не обновляются. Проверить на тестовом фиде (не на боевом без нужды).
@@ -166,7 +166,7 @@
 
 ### 3.3. AVD smoke (`xmusic_api36`)
 
-- [ ] Эмулятор Pixel 7 API 36 x86_64 (уже упомянут в `mobile/README`): запустить `emulator -avd xmusic_api36`, установить debug/qa APK с x86_64 `libxcore.so` (`adb install -r ...`), открыть приложение, пройти каталог/поиск/плеер (без Focus/QNN — на эмуляторе их нет), проверить отсутствие крашей в `adb logcat`.
+- [ ] Эмулятор Pixel 7 API 36 x86_64 (уже упомянут в `old/xmusic-mobile/README`): запустить `emulator -avd xmusic_api36`, установить debug/qa APK с x86_64 `libxcore.so` (`adb install -r ...`), открыть приложение, пройти каталог/поиск/плеер (без Focus/QNN — на эмуляторе их нет), проверить отсутствие крашей в `adb logcat`.
 - [ ] AVD **не** заменяет физическое устройство: QNN HTP/Hexagon, MediaTek NPU, thermal/saver, реальные underruns/энергия/латентности на эмуляторе не проверяются и не заявляются.
 
 ---

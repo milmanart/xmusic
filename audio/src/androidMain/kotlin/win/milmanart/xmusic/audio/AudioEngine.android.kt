@@ -121,7 +121,7 @@ private class XCoreEngine : AudioEngine {
                 1 -> EngineEvent.TrackEnded(ev[2])
                 2 -> EngineEvent.TrackChanged(ev[2])
                 3 -> EngineEvent.Buffering(ev[2], ev[1] != 0L)
-                else -> EngineEvent.DeviceError(ev[2])
+                else -> EngineEvent.DeviceError(ev[2], ev[1].toInt())
             }
         }
     }
@@ -257,9 +257,8 @@ private class XCoreTrack(handle: Long) : AudioTrack {
     }
 }
 
-private val engine by lazy { XCoreEngine() }
-
-actual fun createAudioEngine(): AudioEngine = engine
+/** Creates a fresh native engine; an engine closed earlier in the process never poisons later callers. */
+actual fun createAudioEngine(): AudioEngine = XCoreEngine()
 
 /**
  * Debug builds only (the Focus echo hunt): captures what the engine really sends to the speaker, with the original

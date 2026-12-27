@@ -45,7 +45,7 @@ kotlin {
     }
 }
 
-// -PxcoreDir=<path relative to unified/ or absolute>, or native/xcore/build/windows-x64 when present.
+// -PxcoreDir=<path relative to the repository root or absolute>, or native/xcore/build/windows-x64 when present.
 val xcoreDir: String? = run {
     val prop = providers.gradleProperty("xcoreDir").orNull
     when {
@@ -89,6 +89,14 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
     into(stageDir.map { it.dir("lib") })
     from(tasks.named<Jar>("desktopJar").flatMap { it.archiveFile })
     from(desktopRuntimeClasspath)
+    // The generated launcher files carry absolute paths and must be regenerated when the project or xcore path
+    // changes (e.g. after moving the repository); declare them as outputs and path/flag inputs explicitly.
+    inputs.property("xcoreDir", xcoreDir ?: "")
+    inputs.property("stageRoot", stageDir.get().asFile.absolutePath)
+    inputs.property("isWindowsHost", isWindowsHost)
+    inputs.property("launcherJavaHome", System.getProperty("java.home") ?: "")
+    outputs.file(stageDir.map { it.file("jvmArgs.txt") })
+    outputs.file(stageDir.map { it.file("xmusic.bat") })
     doLast {
         val root = stageDir.get().asFile
         val libDir = File(root, "lib")

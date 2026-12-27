@@ -362,6 +362,32 @@ static void test_mixer_rules() {
     CHECK(st.state == XC_PAUSED);
 }
 
+// Debug tap: start/read returns the mixed output only once the requested capture is full, and stop/reset is safe.
+static void test_tap_capture() {
+    auto file = tone_webm();
+    xc::Engine e(48000, 0);
+    auto t = std::make_shared<xc::Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(file.size()), 0);
+    e.set_track(t, 0);
+    e.play(0);
+    t->feed(0, file.data(), file.size());
+    for (int i = 0; i < 100 && t->orig.first_missing(0, 48000 * 3) < 48000 * 3; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::vector<float> buf(2 * 960);
+    e.tap_start(32);
+    CHECK(e.tap_read(buf.data(), 32) == 0);  // empty before any render
+    e.render(buf.data(), 960);
+    const int64_t got = e.tap_read(buf.data(), 32);
+    CHECK(got == 32);
+    bool nonZero = false;
+    for (int i = 0; i < 32 * 6; ++i) nonZero = nonZero || buf[static_cast<size_t>(i)] != 0.f;
+    CHECK(nonZero);
+    e.tap_start(0);
+    CHECK(e.tap_read(buf.data(), 8) == 0);
+    e.tap_start((1LL << 26) + 1);  // out of range: capture stays off, no allocation
+    CHECK(e.tap_read(buf.data(), 8) == 0);
+}
+
 // A connected host must buffer ahead before it can replace the local instrumental. If it stops
 // delivering, locally prepared audio takes over while the last host frames are still available.
 // Timeline notes (kVocalRampMs = 1000 ms): the vocal gain g and the host blend both ramp over 1 s,
@@ -618,6 +644,7 @@ int main() {
     test_evicted_bytes_refetch();
     test_host_track();
     test_mixer_rules();
+    test_tap_capture();
     test_host_handoff();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;

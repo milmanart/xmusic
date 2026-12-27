@@ -94,7 +94,8 @@ sealed interface EngineEvent {
     data class TrackEnded(override val trackId: Long) : EngineEvent
     data class TrackChanged(override val trackId: Long) : EngineEvent
     data class Buffering(override val trackId: Long, val on: Boolean) : EngineEvent
-    data class DeviceError(override val trackId: Long) : EngineEvent
+    /** Output device failure; [code] is the engine error code (0 when reported by a device notification). */
+    data class DeviceError(override val trackId: Long, val code: Int = 0) : EngineEvent
 }
 
 expect fun createAudioEngine(): AudioEngine

@@ -151,10 +151,13 @@ class ConnectClient(
     private var sessionGen = 0L
     private var loopJob: Job? = null
     @Volatile
+    private var loopGeneration = 0L
+    @Volatile
     private var lastRxMs = 0L
     @Volatile
     private var closed = false
     private val closeLock = Any()
+    private val lifecycleLock = Any()
 
     // guarded by [lock]
     private var accountId: String? = null
@@ -212,16 +215,43 @@ class ConnectClient(
 
     /** Opens the link (idempotent). Does nothing but idle until there is a device token or a [pair]/[signInGoogle]. */
     fun start() {
-        if (closed) return
-        if (!started.compareAndSet(false, true)) return
-        loopJob = scope.launch { runLoop() }
+        val previous: Job?
+        val gen: Long
+        synchronized(lifecycleLock) {
+            if (closed || started.value) return
+            started.value = true
+            previous = loopJob
+            gen = ++loopGeneration
+            loopJob = scope.launch {
+                // A previous loop may still be unwinding a NonCancellable socket close; never overlap loops.
+                if (previous != null) runCatching { previous.join() }
+                if (!started.value || closed || loopGeneration != gen) return@launch
+                runLoop(gen)
+            }
+        }
     }
 
     /** Closes the socket and stops reconnecting. The token stays, so a later [start] links again. */
     fun stop() {
-        if (!started.compareAndSet(true, false)) return
-        loopJob?.cancel()
-        loopJob = null
+        val job: Job?
+        synchronized(lifecycleLock) {
+            if (!started.value) return
+            started.value = false
+            loopGeneration++
+            job = loopJob
+            loopJob = null
+        }
+        job?.cancel()
+        val pending = platformLocked(closeLock) {
+            val p = pendingAuth.value
+            pendingAuth.value = null
+            p
+        }
+        pending?.let { auth ->
+            if (!auth.result.isCompleted) {
+                auth.result.complete(Result.failure(ConnectException("disconnected", "Connection stopped")))
+            }
+        }
         val s = session.value
         if (s != null) {
             scope.launch {
@@ -233,16 +263,23 @@ class ConnectClient(
 
     /** Final shutdown: stops reconnecting, closes the socket, cancels background scopes and completes waiting auth. Idempotent. */
     fun close() {
-        val first = platformLocked(closeLock) {
-            if (closed) false else {
+        val (first, pendingToFail) = platformLocked(closeLock) {
+            if (closed) false to null else {
                 closed = true
-                true
+                val p = pendingAuth.value
+                pendingAuth.value = null
+                true to p
             }
         }
         if (!first) return
-        started.value = false
-        loopJob?.cancel()
-        loopJob = null
+        val job: Job?
+        synchronized(lifecycleLock) {
+            started.value = false
+            loopGeneration++
+            job = loopJob
+            loopJob = null
+        }
+        job?.cancel()
         capsUpdateJob?.cancel()
         capsUpdateJob = null
         val s = session.value
@@ -250,10 +287,9 @@ class ConnectClient(
         if (s != null) {
             runCatching { s.cancel(CancellationException("client closed")) }
         }
-        pendingAuth.value?.let { auth ->
-            pendingAuth.compareAndSet(auth, null)
+        pendingToFail?.let { auth ->
             if (!auth.result.isCompleted) {
-                auth.result.completeExceptionally(ConnectException("disconnected", "Connection closed"))
+                auth.result.complete(Result.failure(ConnectException("disconnected", "Connection closed")))
             }
         }
         scope.cancel()
@@ -759,13 +795,31 @@ class ConnectClient(
         start()
         val id = withLock { ++authSeq }
         val pending = PendingAuth(id, msg, CompletableDeferred())
-        pendingAuth.value = pending
+        val accepted = platformLocked(closeLock) {
+            if (closed) false else {
+                pendingAuth.value = pending
+                true
+            }
+        }
+        if (!accepted) return Result.failure(ConnectException("disconnected", "Connection closed"))
+        if (!started.value) {
+            platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
+            return Result.failure(ConnectException("disconnected", "Connection closed"))
+        }
         // An open session is closed so the loop reconnects with this auth message (as on the desktop).
         runCatching { session.value?.close(CloseReason(CloseReason.Codes.NORMAL, "re-auth")) }
         wake.trySend(Unit)
-        val res = withTimeoutOrNull(AUTH_WAIT_MS) { pending.result.await() }
+        val res = try {
+            withTimeoutOrNull(AUTH_WAIT_MS) { pending.result.await() }
+        } catch (e: CancellationException) {
+            platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
+            throw e
+        } catch (t: Throwable) {
+            platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
+            return Result.failure(ConnectException("auth_failed", t.message ?: t::class.simpleName ?: "auth failed"))
+        }
         if (res == null) {
-            pendingAuth.compareAndSet(pending, null)
+            platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
             return Result.failure(ConnectException("timeout", "auth timed out"))
         }
         return res
@@ -773,11 +827,14 @@ class ConnectClient(
 
     // ---- connection loop -----------------------------------------------------------------------------------------
 
-    private suspend fun runLoop() {
+    private suspend fun runLoop(gen: Long) {
         var attempt = 0
-        while (currentCoroutineContext().isActive && started.value) {
-            val auth = pendingAuth.value
-            if (auth != null) pendingAuth.value = null
+        while (currentCoroutineContext().isActive && started.value && loopGeneration == gen) {
+            val auth = platformLocked(closeLock) {
+                val a = pendingAuth.value
+                pendingAuth.value = null
+                a
+            }
             val token = withLock { deviceToken }
             if (auth == null && token == null) {
                 wake.receive()
@@ -794,6 +851,21 @@ class ConnectClient(
             try {
                 runSession(url, auth, token)
             } catch (e: CancellationException) {
+                // The loop was stopped/cancelled while an auth message was already picked up: never let the
+                // caller wait for the full timeout. After a quick stop/start, hand it to the new loop.
+                if (auth != null && !auth.result.isCompleted) {
+                    val requeued = platformLocked(closeLock) {
+                        if (!closed && started.value && loopGeneration != gen && pendingAuth.value == null) {
+                            pendingAuth.value = auth
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!requeued && !auth.result.isCompleted) {
+                        auth.result.complete(Result.failure(ConnectException("cancelled", "Connection cancelled")))
+                    }
+                }
                 throw e
             } catch (e: WsClosed) {
                 if (e.code == 4001 || e.code == 4002) {
@@ -822,7 +894,7 @@ class ConnectClient(
                 withContext(NonCancellable) { teardown() }
             }
 
-            if (!started.value) break
+            if (!started.value || loopGeneration != gen) break
             if (fatal || withLock { deviceToken } == null) {
                 attempt = 0
                 continue

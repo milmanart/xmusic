@@ -567,4 +567,28 @@ class FallbackPolicyTest {
         assertFalse(registry.setAll(MlCapabilityStates.forDecision(FallbackDecision.Cancelled())))
         assertEquals(1L, registry.snapshot.value.revision)
     }
+
+    @Test
+    fun zeroFractionNpuAssignmentIsNeverVerifiedAndMismatchedPlacementIsRejected() {
+        val npu = npuDevice()
+        val hybrid = RequestedPlacement(npu.id, Accelerator.NPU, Backend.ORT_QNN_HTP, Backend.ORT_QNN_HTP.provider, strict = false)
+        val zeroFraction = ActualPlacement(
+            listOf(ProviderAssignment("QNNExecutionProvider", Accelerator.NPU, nodeCount = null, nodeFraction = 0.0))
+        )
+        val report = PlacementReport.assess(
+            hybrid, zeroFraction, listOf(PlacementEvidence(PlacementEvidenceKind.PROFILER_NODE_ASSIGNMENT, "profiler")),
+        )
+        assertEquals(PlacementStatus.Unknown, report.status)
+        assertFalse(report.isVerified)
+        val mapped = MlCapabilityStates.forPlacement(report)
+        assertIs<FeatureState.Degraded>(mapped)
+
+        // A placement report for another device/accelerator must not be accepted for this candidate.
+        val cpu = cpuDevice()
+        val wrongPlacement = verifiedPlacement(cpu)
+        val policy = FallbackPolicy(FallbackPolicyConfig(allowUnbenchmarkedCandidates = true))
+        val decision = policy.select(listOf(candidate(npu, rtf = 0.5, placement = wrongPlacement)))
+        val unavailable = assertIs<FallbackDecision.Unavailable>(decision)
+        assertTrue(unavailable.rejections.first().message.contains("does not match"))
+    }
 }

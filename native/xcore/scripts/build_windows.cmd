@@ -27,6 +27,20 @@ if errorlevel 1 exit /b 1
 set "BUILD=%ROOT%\build\windows-x64"
 if /I not "%XCORE_BUILD_TYPE%"=="Release" set "BUILD=%ROOT%\build\windows-x64-%XCORE_BUILD_TYPE%"
 
+rem A build directory copied/moved with the repository has a stale CMakeCache pointing at the old source path.
+set "ROOT_FWD=%ROOT:\=/%"
+if exist "%BUILD%\CMakeCache.txt" (
+    findstr /X /C:"CMAKE_HOME_DIRECTORY:INTERNAL=%ROOT_FWD%" "%BUILD%\CMakeCache.txt" >nul 2>nul
+    if errorlevel 1 (
+        echo Stale CMake cache for another source path in "%BUILD%"; removing it
+        rmdir /s /q "%BUILD%"
+        if exist "%BUILD%" (
+            echo ERROR: could not remove stale build directory "%BUILD%"
+            exit /b 1
+        )
+    )
+)
+
 cmake -S "%ROOT%" -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%XCORE_BUILD_TYPE% -DXCORE_BUILD_TESTS=ON -DXCORE_DESKTOP_JNI=ON "-DJAVA_HOME=%JAVA_HOME%"
 if errorlevel 1 exit /b 1
 

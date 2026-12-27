@@ -84,9 +84,9 @@ endif()
 
 # Host-side tests run on the emulator via adb (built with the NDK as a plain executable).
 if(XCORE_BUILD_TESTS)
-    if(XCORE_DESKTOP_JNI AND NOT XCORE_ANDROID_JNI)
-        # The desktop xcore is a shared library that exports only the JNI entry points; build the same core
-        # statically for the host test executable.
+    if(XCORE_DESKTOP_JNI OR XCORE_ANDROID_JNI)
+        # A JNI build (shared library exporting only JNI entry points) must never carry the test-only hook;
+        # build the same core statically for the host test executable.
         add_library(xcore_tests_core STATIC ${XCORE_SOURCES})
         xcore_configure_target(xcore_tests_core)
         target_compile_definitions(xcore_tests_core PRIVATE XCORE_ENABLE_TEST_NO_DEVICE=1)

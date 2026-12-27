@@ -170,7 +170,8 @@ class AndroidFocusBridge(
         label: String?,
     ): FeatureState {
         val npuPlacementOk = placement?.requested?.accelerator == Accelerator.NPU &&
-            placement.status == PlacementStatus.Verified
+            placement.status == PlacementStatus.Verified &&
+            placement.recomputedStatus() == PlacementStatus.Verified
         return when (s.npuProbe) {
             null -> FeatureState.Probing
             false -> FeatureState.Unavailable(

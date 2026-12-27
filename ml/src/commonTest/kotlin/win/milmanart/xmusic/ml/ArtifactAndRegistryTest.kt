@@ -512,4 +512,99 @@ class ArtifactAndRegistryTest {
         val corrupted = assertIs<ResolveResult.Corrupted>(registry.resolve(descriptor.id))
         assertEquals(ArtifactFailure.MISSING_FILE, corrupted.failure)
     }
+
+    @Test
+    fun freshRegistryUsesDurableReceiptAndRejectsIncompleteReceiptlessInstall() = runSuspend {
+        val modelBytes = byteArrayOf(1, 2, 3, 4)
+        val pluginBytes = byteArrayOf(9, 9)
+        val descriptor = testDescriptor(
+            bytes = modelBytes,
+            extraFiles = listOf(
+                ModelFile("plugin.so", ArtifactRole.RUNTIME_PLUGIN, pluginBytes.size.toLong(), Sha256.hex(pluginBytes))
+            ),
+        )
+        val device = testDevice()
+        val store = InMemoryArtifactStore()
+        val first = registryWith(descriptor, store = store)
+        assertIs<InstallResult.Installed>(
+            first.install(
+                descriptor.id, descriptor.version, device, true,
+                CountingSource(mapOf("model.onnx" to modelBytes, "plugin.so" to pluginBytes)),
+            )
+        )
+        // A brand-new registry instance sees the durable receipt in the store and verifies the install.
+        val fresh = registryWith(descriptor, store = store)
+        val valid = assertIs<VerificationResult.Valid>(fresh.verifyInstalled(descriptor.id, descriptor.version))
+        assertEquals(2, valid.fileCount)
+
+        // Receipt-less partial install (only model, mandatory plugin missing) must be rejected, not activated.
+        val partialStore = InMemoryArtifactStore()
+        partialStore.writeStaged(descriptor.id, descriptor.version, "legacy-staging", "model.onnx", modelBytes)
+        partialStore.commitStaged(descriptor.id, descriptor.version, "legacy-staging")
+        val partialRegistry = registryWith(descriptor, store = partialStore)
+        val invalid = assertIs<VerificationResult.Invalid>(partialRegistry.verifyInstalled(descriptor.id, descriptor.version))
+        assertEquals(ArtifactFailure.MISSING_FILE, invalid.failure)
+        assertEquals("plugin.so", invalid.file)
+        val activation = assertIs<ActivationResult.Rejected>(partialRegistry.activate(descriptor.id, descriptor.version))
+        assertEquals(ArtifactFailure.MISSING_FILE, activation.failure)
+        assertNull(partialRegistry.activeVersion(descriptor.id))
+
+        // Even a receipt that only lists the model does not make an incomplete package valid.
+        partialStore.writeReceipt(descriptor.id, descriptor.version, "xmusic-ml-receipt-v1\nmodel.onnx\n")
+        val invalidReceipt = assertIs<VerificationResult.Invalid>(
+            partialRegistry.verifyInstalled(descriptor.id, descriptor.version),
+        )
+        assertEquals(ArtifactFailure.MISSING_FILE, invalidReceipt.failure)
+        assertTrue(invalidReceipt.message.contains("plugin.so"), invalidReceipt.message)
+    }
+
+    @Test
+    fun receiptCoverageRejectsMixedOrPartialArchitectureGroups() = runSuspend {
+        val modelBytes = byteArrayOf(1, 2, 3, 4)
+        val x86Plugin = byteArrayOf(5, 5)
+        val armPlugin = byteArrayOf(6, 6)
+        val x86 = ModelFile("plugin-x86.so", ArtifactRole.RUNTIME_PLUGIN, x86Plugin.size.toLong(), Sha256.hex(x86Plugin), arch = "x86_64")
+        val arm = ModelFile("plugin-arm.so", ArtifactRole.RUNTIME_PLUGIN, armPlugin.size.toLong(), Sha256.hex(armPlugin), arch = "arm64-v8a")
+        val descriptor = testDescriptor(bytes = modelBytes, extraFiles = listOf(x86, arm))
+        val store = InMemoryArtifactStore()
+        val registry = registryWith(descriptor, store = store)
+        assertIs<InstallResult.Installed>(
+            registry.install(
+                descriptor.id, descriptor.version, testDevice(), true,
+                CountingSource(mapOf("model.onnx" to modelBytes, x86.name to x86Plugin)),
+            )
+        )
+        // Fresh registry sees the durable receipt: model + the complete x86_64 group is valid.
+        val fresh = registryWith(descriptor, store = store)
+        assertIs<VerificationResult.Valid>(fresh.verifyInstalled(descriptor.id, descriptor.version))
+
+        // A receipt mixing x86_64 and arm64 files (both actually present) is ambiguous and rejected.
+        val mixedStore = InMemoryArtifactStore()
+        mixedStore.writeStaged(descriptor.id, descriptor.version, "m", "model.onnx", modelBytes)
+        mixedStore.writeStaged(descriptor.id, descriptor.version, "m", x86.name, x86Plugin)
+        mixedStore.writeStaged(descriptor.id, descriptor.version, "m", arm.name, armPlugin)
+        mixedStore.commitStaged(descriptor.id, descriptor.version, "m")
+        mixedStore.writeReceipt(
+            descriptor.id, descriptor.version,
+            "xmusic-ml-receipt-v1\nmodel.onnx\nplugin-x86.so\nplugin-arm.so\n",
+        )
+        val mixedRegistry = registryWith(descriptor, store = mixedStore)
+        val mixed = assertIs<VerificationResult.Invalid>(
+            mixedRegistry.verifyInstalled(descriptor.id, descriptor.version),
+        )
+        assertEquals(ArtifactFailure.MISSING_FILE, mixed.failure)
+        assertTrue(mixed.message.contains("mixes architectures"), mixed.message)
+
+        // A receipt with only the arch-neutral model selects no complete architecture group.
+        val noneStore = InMemoryArtifactStore()
+        noneStore.writeStaged(descriptor.id, descriptor.version, "m", "model.onnx", modelBytes)
+        noneStore.commitStaged(descriptor.id, descriptor.version, "m")
+        noneStore.writeReceipt(descriptor.id, descriptor.version, "xmusic-ml-receipt-v1\nmodel.onnx\n")
+        val noneRegistry = registryWith(descriptor, store = noneStore)
+        val none = assertIs<VerificationResult.Invalid>(
+            noneRegistry.verifyInstalled(descriptor.id, descriptor.version),
+        )
+        assertEquals(ArtifactFailure.MISSING_FILE, none.failure)
+        assertTrue(none.message.contains("no complete architecture group"), none.message)
+    }
 }

@@ -536,18 +536,25 @@ private fun SharedTransitionScope.ExpandedPlayer(
                         }
                         if (failedClip) Text(tr("Клип недоступен", "Clip unavailable"), style = t(12, color = x.onSurfaceVariant))
                         message?.let { Text(it, style = t(12, color = x.onSurfaceVariant), modifier = Modifier.padding(start = 4.dp)) }
+                        AudioDeviceErrorLine(ui, onRetry = { player.retryAudioDevice() }, Modifier.padding(start = 4.dp))
                         SeekRow(player)
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val likeDesc = when {
+                                liked -> tr("Убрать из понравившихся", "Remove from liked")
+                                !signedIn && onSignIn == null -> tr("Нравится (вход недоступен)", "Like (sign-in unavailable)")
+                                else -> tr("Нравится", "Like")
+                            }
                             IconBtn(if (liked) XIcons.Heart else XIcons.HeartOutline,
-                                if (liked) tr("Убрать из понравившихся", "Remove from liked") else tr("Нравится", "Like"),
+                                likeDesc,
                                 size = 44.dp, iconSize = 24.dp,
-                                on = liked, enabled = !likeBusy && (!signedIn || loadedMedia != null)) {
+                                on = liked,
+                                enabled = !likeBusy && (if (signedIn) loadedMedia != null else onSignIn != null)) {
                                 if (!signedIn) {
-                                    if (onSignIn != null) onSignIn() else message = tr("Войдите в YouTube Music", "Sign in to YouTube Music")
+                                    onSignIn?.invoke()
                                 } else {
                                     likeBusy = true
                                     message = null
@@ -931,6 +938,32 @@ suspend fun <T> optionalTrackData(load: suspend () -> T): T? = try {
 }
 
 /** The artist line doubles as the loading status (as on the PC). */
+/** Visible audio-output failure reason with a retry action (engine refused to open/start the device). */
+@Composable
+internal fun AudioDeviceErrorLine(ui: PlayerUi, onRetry: () -> Unit, modifier: Modifier = Modifier) {
+    val code = ui.audioDeviceError ?: return
+    val x = LocalX.current
+    val message = if (code != 0) {
+        tr("Ошибка аудиоустройства (код $code)", "Audio output device error (code $code)")
+    } else {
+        tr("Ошибка аудиоустройства", "Audio output device error")
+    }
+    Row(
+        modifier.fillMaxWidth().padding(top = 4.dp).testTag("audio-device-error"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(message, style = t(12, FontWeight.Medium, x.err), modifier = Modifier.weight(1f))
+        val pill = RoundedCornerShape(999.dp)
+        Box(
+            Modifier.clip(pill).pressable(.95f, focusShape = pill, onClick = onRetry)
+                .testTag("audio-device-retry").padding(horizontal = 10.dp, vertical = 6.dp),
+        ) {
+            Text(tr("Повторить", "Retry"), style = t(12, FontWeight.SemiBold, x.onSurface))
+        }
+    }
+}
+
 internal fun statusLine(ui: PlayerUi, song: Song?): String {
     if (song == null) return ""
     return when (val l = ui.load) {

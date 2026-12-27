@@ -183,6 +183,23 @@ internal class CountingStore(val memory: InMemoryArtifactStore = InMemoryArtifac
         platformLocked(lock) { deletes++ }
         memory.deleteInstalled(modelId, version)
     }
+
+    override suspend fun writeReceipt(modelId: String, version: String, receipt: String) {
+        memory.writeReceipt(modelId, version, receipt)
+    }
+
+    override suspend fun readReceipt(modelId: String, version: String): String? =
+        memory.readReceipt(modelId, version)
+
+    override suspend fun commitStagedWithReceipt(
+        modelId: String,
+        version: String,
+        stagingId: String,
+        receipt: String,
+    ) {
+        platformLocked(lock) { commits++ }
+        memory.commitStagedWithReceipt(modelId, version, stagingId, receipt)
+    }
 }
 
 internal class CountingSource(private val files: Map<String, ByteArray>) : ArtifactSource {
@@ -203,6 +220,15 @@ internal class FailingCommitStore(private val delegate: ArtifactStore = InMemory
         private set
 
     override suspend fun commitStaged(modelId: String, version: String, stagingId: String) {
+        throw MlArtifactException("simulated commit failure")
+    }
+
+    override suspend fun commitStagedWithReceipt(
+        modelId: String,
+        version: String,
+        stagingId: String,
+        receipt: String,
+    ) {
         throw MlArtifactException("simulated commit failure")
     }
 

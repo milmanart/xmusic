@@ -131,7 +131,8 @@ private:
     std::atomic<uint64_t> cmd_pushed_{0};
     std::atomic<uint64_t> cmd_applied_{0};
     CbState cb_;
-    std::vector<float> tap_;
+    std::mutex tap_mu_;                // control-side capture API; never taken by the audio callback
+    std::vector<float> tap_;           // owned by control; replaced only after two callback generations with cap=0
     std::atomic<int64_t> tap_cap_{0};
     std::atomic<int64_t> tap_len_{0};
     std::atomic<float> volume_{1.f};

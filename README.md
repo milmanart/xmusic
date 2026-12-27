@@ -36,20 +36,19 @@
 $env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
 cd C:\Users\milma\RiderProjects\xMusic
 
-# все общие тесты (desktop + Android host) и компиляция
-.\gradlew.bat compileKotlinDesktop compileAndroidMain desktopTest testAndroidHostTest --continue
-
-# desktop-приложение
-.\gradlew.bat :apps:desktop:stageDesktopRuntime
-.\apps\desktop\build\stage\xmusic.bat
-# smoke-режим с метриками и чистым выходом
-.\apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000
-
-# нативное ядро и его тесты
+# 1) Сначала нативный xcore (DLL + xcore_tests.exe); JNI smoke в Gradle загружает xcore.dll
 .\native\xcore\scripts\build_windows.cmd
 .\native\xcore\build\windows-x64\xcore_tests.exe
 
-# сверка переноса с архивным mobile-репозиторием
+# 2) Компиляция и все тесты (desktop + Android host; JNI smoke требует собранный xcore.dll)
+.\gradlew.bat compileKotlinDesktop compileAndroidMain desktopTest testAndroidHostTest --continue
+
+# 3) desktop-приложение: staging и smoke-режим
+.\gradlew.bat :apps:desktop:stageDesktopRuntime
+.\apps\desktop\build\stage\xmusic.bat
+.\apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000
+
+# 4) Сверка проекта с архивным mobile-репозиторием
 powershell -ExecutionPolicy Bypass -File .\tools\test-sync-mobile.ps1
 powershell -ExecutionPolicy Bypass -File .\tools\sync-mobile.ps1 -Mode Check
 ```

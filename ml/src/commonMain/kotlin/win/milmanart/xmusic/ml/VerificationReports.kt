@@ -56,7 +56,14 @@ data class ProviderAssignment(
     val accelerator: Accelerator,
     val nodeCount: Int? = null,
     val nodeFraction: Double? = null,
-)
+) {
+    init {
+        require(nodeCount == null || nodeCount >= 0) { "nodeCount must be >= 0, got $nodeCount" }
+        require(nodeFraction == null || (nodeFraction.isFinite() && nodeFraction in 0.0..1.0)) {
+            "nodeFraction must be a finite value in 0..1, got $nodeFraction"
+        }
+    }
+}
 
 /** What the caller asked for. Kept strictly separate from [ActualPlacement]. */
 data class RequestedPlacement(
@@ -72,9 +79,16 @@ data class RequestedPlacement(
 data class ActualPlacement(
     val assignments: List<ProviderAssignment> = emptyList(),
 ) {
-    /** Assignments that actually executed nodes (zero-node assignments are ignored). */
+    /**
+     * Assignments that actually executed nodes. Zero-node assignments and assignments reporting a zero
+     * node fraction are ignored even when the node count is omitted by the profiler.
+     */
     val activeAssignments: List<ProviderAssignment>
-        get() = assignments.filter { it.nodeCount == null || it.nodeCount > 0 }
+        get() = assignments.filter { a ->
+            val countActive = a.nodeCount == null || a.nodeCount > 0
+            val fractionActive = a.nodeFraction == null || a.nodeFraction > 0.0
+            countActive && fractionActive
+        }
 
     val reported: Boolean get() = activeAssignments.isNotEmpty()
     val accelerators: Set<Accelerator> get() = activeAssignments.map { it.accelerator }.toSet()
@@ -105,7 +119,8 @@ object PlacementReasons {
  * with no contradicting CPU assignment. Anything weaker is [PlacementStatus.Unknown], or [Mixed]/
  * [Failed] when assignments show fallback.
  */
-data class PlacementReport(
+@ConsistentCopyVisibility
+data class PlacementReport private constructor(
     val requested: RequestedPlacement,
     val actual: ActualPlacement = ActualPlacement(),
     val status: PlacementStatus,
@@ -113,10 +128,46 @@ data class PlacementReport(
     val reasonCode: String = "",
     val message: String = "",
 ) {
+    init {
+        // The invariant is enforced at construction, not just by convention: a report cannot claim
+        // Verified without valid strong evidence and matching active assignments.
+        require(status != PlacementStatus.Verified || verifiedEvidenceValid()) {
+            "PlacementReport cannot be Verified without valid placement evidence and assignments"
+        }
+    }
+
+    private fun verifiedEvidenceValid(): Boolean {
+        val active = actual.activeAssignments
+        val profiler = evidence.any { it.kind == PlacementEvidenceKind.PROFILER_NODE_ASSIGNMENT }
+        val strictEvidence = requested.strict &&
+            evidence.any { it.kind == PlacementEvidenceKind.STRICT_NO_CPU_FALLBACK }
+        if (requested.accelerator == Accelerator.CPU) {
+            val nonCpu = active.any { it.accelerator != Accelerator.CPU }
+            val cpuAssignmentOk = active.isEmpty() || active.any { it.accelerator == Accelerator.CPU }
+            val cpuEvidence = evidence.any {
+                it.kind == PlacementEvidenceKind.PROFILER_NODE_ASSIGNMENT ||
+                    it.kind == PlacementEvidenceKind.LOAD_SUCCEEDED ||
+                    it.kind == PlacementEvidenceKind.STRICT_NO_CPU_FALLBACK
+            }
+            return !nonCpu && cpuAssignmentOk && cpuEvidence
+        }
+        if (requested.strict && active.any { it.accelerator == Accelerator.CPU }) return false
+        val strong = profiler || strictEvidence
+        if (!strong) return false
+        if (active.isEmpty()) return strictEvidence
+        val hasRequested = active.any { it.accelerator == requested.accelerator }
+        val hasCpu = active.any { it.accelerator == Accelerator.CPU }
+        val hasOther = active.any { it.accelerator != requested.accelerator && it.accelerator != Accelerator.CPU }
+        return hasRequested && !hasCpu && !hasOther
+    }
+
     val isVerified: Boolean get() = status == PlacementStatus.Verified
     val hasStrongEvidence: Boolean
         get() = evidence.any { it.kind == PlacementEvidenceKind.PROFILER_NODE_ASSIGNMENT } ||
             (requested.strict && evidence.any { it.kind == PlacementEvidenceKind.STRICT_NO_CPU_FALLBACK })
+
+    /** Recomputes the status from the stored facts; a consistent report always matches [status]. */
+    fun recomputedStatus(): PlacementStatus = assess(requested, actual, evidence).status
 
     companion object {
         /**

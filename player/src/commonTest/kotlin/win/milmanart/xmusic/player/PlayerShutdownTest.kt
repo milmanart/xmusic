@@ -1,7 +1,10 @@
 package win.milmanart.xmusic.player
 
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.audio.AudioEngine
@@ -76,5 +79,51 @@ class PlayerShutdownTest {
         assertEquals(1f, engine.appliedVolume)
         assertTrue(engine.plays.isEmpty())
         assertTrue(player.ui.value.queue.isEmpty())
+    }
+
+    private class BlockingStatusEngine : AudioEngine {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        @Volatile var trackCleared = false
+
+        override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = error("no stream in this test")
+        override fun setTrack(track: AudioTrack?, startSample: Long) { if (track == null) trackCleared = true }
+        override fun setNext(track: AudioTrack?) {}
+        override fun play(fadeMs: Int) {}
+        override fun pause(fadeMs: Int) {}
+        override fun seek(sample: Long) {}
+        override fun setVolume(volume: Float) {}
+        override fun setVocalOff(on: Boolean) {}
+        override fun status(): EngineStatus {
+            entered.complete(Unit)
+            runBlocking { release.await() }
+            return EngineStatus(PlayState.STOPPED, false, 0, 0, 0, 48_000, 0, 0, 0)
+        }
+        override fun pollEvent(): EngineEvent? = null
+        override fun stopDevice() {}
+        override fun close() {}
+        override val version = "blocking"
+    }
+
+    @Test
+    fun cancelledCallerStillCompletesShutdownCleanup() = runBlocking {
+        val engine = BlockingStatusEngine()
+        val player = Player(InnerTube(HttpClient()), HttpClient(), engine)
+        val enteredDeadline = Platform.monoMs() + 3_000
+        while (!engine.entered.isCompleted && Platform.monoMs() < enteredDeadline) delay(20)
+        assertTrue(engine.entered.isCompleted, "ticker should be inside status()")
+
+        val job = launch(Dispatchers.Default) { player.shutdown() }
+        delay(40)
+        job.cancel()
+        delay(40)
+        assertFalse(engine.trackCleared, "cleanup must be waiting for the ticker")
+
+        engine.release.complete(Unit)
+        job.join()
+        assertTrue(engine.trackCleared, "shutdown cleanup must finish even when the caller was cancelled")
+        assertFalse(job.isActive)
+        player.shutdown()  // idempotent after cancelled first call
+        assertTrue(engine.trackCleared)
     }
 }

@@ -1,5 +1,9 @@
 package win.milmanart.xmusic.offload
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -201,6 +205,48 @@ class OffloadClientTest {
         assertEquals(listOf(Triple(95L, 5, true)), written)
         fakeTrack.acceptWrite = false
         assertFalse(OffloadClient.applyInstPcm(fakeTrack, XaFrame(XaFrame.KIND_INST_PCM, 0, 1, 1, 0L, 2, ByteArray(8))))
+    }
+
+    @Test
+    fun closeSerializesCleanupAndDeactivatesLocalFocus() = runBlocking {
+        val states = mutableListOf<Boolean>()
+        val stateLock = Any()
+        val focus = object : LocalFocus {
+            override val state: StateFlow<LocalFocusState> = MutableStateFlow(LocalFocusState.Idle)
+            override fun setActive(active: Boolean, now: () -> OffloadNow?) {
+                synchronized(stateLock) { states.add(active) }
+            }
+            override fun onSeek() {}
+            override fun onTrackChanged() {}
+        }
+        val track = object : win.milmanart.xmusic.audio.AudioTrack {
+            override val id = 1L
+            override fun feed(offset: Long, data: ByteArray, off: Int, len: Int) = 0
+            override fun nextFetch(maxLen: Int): LongRange? = null
+            override fun setFetchLimitMs(ms: Long) = Unit
+            override fun info() = win.milmanart.xmusic.audio.TrackInfo(
+                headerReady = true, error = false, sampleRate = 48000, channels = 2, preSkip = 0,
+                clusters = 1, durationSamples = 100L, contentLength = 1000L,
+                bytesResident = 1000L, pcmBytes = 0L, decodedUntil = 100L,
+            )
+            override fun release() = Unit
+            override fun readBytes(offset: Long, dst: ByteArray, len: Int) = 0
+            override fun clusterAt(sample: Long): win.milmanart.xmusic.audio.ClusterInfo? = null
+            override fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int, host: Boolean) = false
+            override fun instReset(host: Boolean) = 1
+            override fun instReadyUntil(from: Long, host: Boolean) = 0L
+            override fun hostInstSelected() = false
+        }
+        val client = OffloadClient(connect = { null }, localFocus = focus)
+        client.now = { OffloadNow(track, "t1", "251", 48000L, 0L, playing = true) }
+        client.setEnabled(true)
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (System.nanoTime() < deadline && synchronized(stateLock) { states.lastOrNull() } != true) delay(20)
+        assertTrue(synchronized(stateLock) { states.lastOrNull() } == true, "local focus should be active before close: $states")
+        client.close()
+        client.close()  // idempotent, concurrent-safe
+        assertTrue(synchronized(stateLock) { states.lastOrNull() } == false, "close must deactivate local focus: $states")
+        assertEquals(OffloadStatus.IDLE, client.status.value)
     }
 
     private fun json(text: String): JsonObject = Json.parseToJsonElement(text) as JsonObject

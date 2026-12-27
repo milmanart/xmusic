@@ -1,8 +1,13 @@
 package win.milmanart.xmusic.desktop
 
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -77,6 +82,26 @@ class DesktopGraph private constructor(
     private var shutdownStarted = false
     private var shutdownComplete = false
     private val engineCloseOnce = AtomicBoolean(false)
+    @Volatile private var deviceErrorCode: Int? = null
+
+    init {
+        player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
+    }
+
+    private fun onAudioDeviceError(code: Int?) {
+        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return
+        deviceErrorCode = code
+        val state = if (code == null) {
+            if (engine is UnavailableAudioEngine) {
+                FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING, audioEngineUnavailableMessage(engine.reason))
+            } else {
+                FeatureState.Ready(engine.version)
+            }
+        } else {
+            FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, audioEngineDeviceErrorMessage(code))
+        }
+        runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, state) }
+    }
 
     /** True while the graph is running with a real (non-fallback) xcore engine; false after shutdown. */
     val audioEngineAvailable: Boolean get() = !isShutdownComplete() && engine !is UnavailableAudioEngine
@@ -87,11 +112,14 @@ class DesktopGraph private constructor(
     /** Re-publishes localized capability descriptions after a runtime language switch (no restart required). */
     fun refreshCapabilitiesForLanguage() {
         if (isShutdownComplete()) return
+        val error = deviceErrorCode
         val engineState = if (engine is UnavailableAudioEngine) {
             FeatureState.Unavailable(
                 ReasonCode.RUNTIME_MISSING,
                 audioEngineUnavailableMessage(engine.reason),
             )
+        } else if (error != null) {
+            FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, audioEngineDeviceErrorMessage(error))
         } else {
             FeatureState.Ready(engine.version)
         }
@@ -110,9 +138,10 @@ class DesktopGraph private constructor(
      * `shutdownAudioEngine()` safety net), clears the session secret store, marks `AUDIO_ENGINE` as `Unknown`,
      * closes the shared HTTP client/OkHttp dispatcher/pool and flushes prefs.
      *
-     * The cleanup itself runs in a [NonCancellable] context from the first caller only, so cancelling a caller
-     * cannot leave the engine or OkHttp threads behind. Concurrent callers wait (bounded by [timeoutMs]) for
-     * the first caller to finish; later calls return immediately. Calling it twice is safe.
+     * The cleanup itself runs in a [NonCancellable] background job from the first caller only, so cancelling a
+     * caller or hitting [timeoutMs] never leaves the engine or OkHttp threads behind and never blocks the caller
+     * past its budget. Concurrent callers wait (bounded by [timeoutMs]) for the cleanup to finish; later calls
+     * return immediately. Calling it twice is safe.
      */
     suspend fun shutdown(timeoutMs: Long = DEFAULT_SHUTDOWN_TIMEOUT_MS) {
         val owner = synchronized(shutdownLock) {
@@ -126,52 +155,62 @@ class DesktopGraph private constructor(
             }
         }
         if (!owner) {
-            withTimeoutOrNull(timeoutMs) {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
                 while (!isShutdownComplete()) delay(10)
             }
             return
         }
-        try {
-            withContext(NonCancellable) {
-                val playerResult = withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) {
-                    runCatching { player.shutdown() }
+        val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                withContext(NonCancellable) { runCleanup() }
+            } finally {
+                synchronized(shutdownLock) {
+                    shutdownComplete = true
+                    shutdownStarted = false
                 }
-                if (playerResult == null) {
-                    xlog("desktop: player shutdown timed out after $PLAYER_SHUTDOWN_TIMEOUT_MS ms")
-                } else if (playerResult.isFailure) {
-                    xlog("desktop: player shutdown failed (${playerResult.exceptionOrNull()?.let { it::class.simpleName }})")
-                }
-
-                runCatching { integration.close() }
-                    .onFailure { xlog("desktop: integration close failed (${it::class.simpleName})") }
-
-                if (engineCloseOnce.compareAndSet(false, true)) {
-                    runCatching { engine.close() }
-                        .onFailure { xlog("desktop: audio engine close failed (${it::class.simpleName})") }
-                }
-                // Safety net for any other engine created through createAudioEngine() in this process.
-                runCatching { shutdownAudioEngine() }
-                    .onFailure { xlog("desktop: shutdownAudioEngine failed (${it::class.simpleName})") }
-
-                // Session-only secret: drop it when the app stops (nothing is persisted to the profile).
-                runCatching { secrets.clear() }
-
-                // The engine is closed: do not keep claiming AUDIO_ENGINE is ready.
-                runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, FeatureState.Unknown) }
-
-                // Releases OkHttp dispatcher/connection pool so no non-daemon threads keep the JVM alive.
-                runCatching { closeHttpClient() }
-                    .onFailure { xlog("desktop: closeHttpClient failed (${it::class.simpleName})") }
-
-                runCatching { prefs.flush() }
-                    .onFailure { xlog("desktop: prefs flush failed (${it::class.simpleName})") }
-            }
-        } finally {
-            synchronized(shutdownLock) {
-                shutdownComplete = true
-                shutdownStarted = false
             }
         }
+        try {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) { cleanup.join() }
+        } catch (e: CancellationException) {
+            // Cleanup is owned by its own job and continues to completion.
+            throw e
+        }
+    }
+
+    private suspend fun runCleanup() {
+        val playerResult = withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) {
+            runCatching { player.shutdown() }
+        }
+        if (playerResult == null) {
+            xlog("desktop: player shutdown timed out after $PLAYER_SHUTDOWN_TIMEOUT_MS ms")
+        } else if (playerResult.isFailure) {
+            xlog("desktop: player shutdown failed (${playerResult.exceptionOrNull()?.let { it::class.simpleName }})")
+        }
+
+        runCatching { integration.close() }
+            .onFailure { xlog("desktop: integration close failed (${it::class.simpleName})") }
+
+        if (engineCloseOnce.compareAndSet(false, true)) {
+            runCatching { engine.close() }
+                .onFailure { xlog("desktop: audio engine close failed (${it::class.simpleName})") }
+        }
+        // Safety net for any other engine created through createAudioEngine() in this process.
+        runCatching { shutdownAudioEngine() }
+            .onFailure { xlog("desktop: shutdownAudioEngine failed (${it::class.simpleName})") }
+
+        // Session-only secret: drop it when the app stops (nothing is persisted to the profile).
+        runCatching { secrets.clear() }
+
+        // The engine is closed: do not keep claiming AUDIO_ENGINE is ready.
+        runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, FeatureState.Unknown) }
+
+        // Releases OkHttp dispatcher/connection pool so no non-daemon threads keep the JVM alive.
+        runCatching { closeHttpClient() }
+            .onFailure { xlog("desktop: closeHttpClient failed (${it::class.simpleName})") }
+
+        runCatching { prefs.flush() }
+            .onFailure { xlog("desktop: prefs flush failed (${it::class.simpleName})") }
     }
 
     /**
@@ -181,9 +220,9 @@ class DesktopGraph private constructor(
     fun shutdownBlocking(timeoutMs: Long = DEFAULT_SHUTDOWN_TIMEOUT_MS): Boolean {
         if (isShutdownComplete()) return true
         return runBlocking {
-            withTimeoutOrNull(timeoutMs) {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
                 shutdown(timeoutMs)
-                true
+                isShutdownComplete()
             } ?: isShutdownComplete()
         }
     }
@@ -410,6 +449,11 @@ class DesktopGraph private constructor(
         fun audioEngineUnavailableMessage(reason: String): String =
             if (Lang.isRu) "Аудиоядро xcore недоступно: $reason"
             else "xcore audio engine unavailable: $reason"
+
+        /** Localized reason for an output-device failure reported by xcore at play/start time. */
+        fun audioEngineDeviceErrorMessage(code: Int): String =
+            if (Lang.isRu) "Устройство вывода звука недоступно (код $code)"
+            else "Audio output device unavailable (code $code)"
 
         private fun describeEngineFailure(error: Throwable): String {
             val root = generateSequence(error) { it.cause }.last()

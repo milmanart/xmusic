@@ -237,7 +237,11 @@ int Engine::play(int32_t fade_ms) {
     user_stopped_ = false;
     int r = start_locked();
     if (r != XC_OK) r = start_locked();  // one more try on a freshly opened device
-    if (r != XC_OK) return r;
+    if (r != XC_OK) {
+        // Surface the failure as an engine event too, not only as the JNI return code.
+        push_event(XC_EV_DEVICE_ERROR, r, pub_track_id_.load());
+        return r;
+    }
     Command c{Command::Play, nullptr, fade_ms};
     return send_locked(c);
 }
@@ -400,14 +404,31 @@ void Engine::push_event(int type, int64_t arg, int64_t track_id) {
 }
 
 void Engine::tap_start(int64_t frames) {
+    std::lock_guard<std::mutex> tl(tap_mu_);
+    // Publish cap=0 first so no new callback touches tap_, then wait for the audio thread to finish
+    // any callback that may already have loaded the previous capacity before reallocating the buffer.
     tap_cap_.store(0, std::memory_order_release);
     tap_len_.store(0, std::memory_order_release);
     if (frames <= 0 || frames > (1LL << 26)) return;
+    if (running_.load(std::memory_order_acquire)) {
+        const uint64_t g0 = sh_->gen.load(std::memory_order_acquire);
+        bool drained = false;
+        for (int i = 0; i < 200 && running_.load(std::memory_order_acquire); ++i) {
+            if (sh_->gen.load(std::memory_order_acquire) >= g0 + 2) {
+                drained = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!drained) return;  // audio stalled: leave capture off rather than risk reallocating under it
+    }
     tap_.assign(static_cast<size_t>(frames) * 6, 0.f);
+    tap_len_.store(0, std::memory_order_release);
     tap_cap_.store(frames, std::memory_order_release);
 }
 
 int64_t Engine::tap_read(float* dst, int64_t max_frames) {
+    std::lock_guard<std::mutex> tl(tap_mu_);
     const int64_t cap = tap_cap_.load(std::memory_order_acquire);
     const int64_t n = tap_len_.load(std::memory_order_acquire);
     if (cap == 0 || n < cap) return -n;  // still filling: minus the frames so far

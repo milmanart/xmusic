@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -105,6 +106,8 @@ data class PlayerUi(
     val volume: Float = 1f,
     /** Short-lived indicator shown after hardware volume keys change a remote device («Galaxy Tab · 43%»). */
     val volumeHud: String? = null,
+    /** Last audio output device error code from the engine, or null when playback output is healthy. */
+    val audioDeviceError: Int? = null,
 ) {
     val current: Song? get() = queue.getOrNull(index)
 }
@@ -157,37 +160,43 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             }
         }
         if (alreadyClosed) return
-        opening?.cancel()
-        opening = null
-        preloading?.cancel()
-        preloading = null
-        remoteVolumeJob?.cancel()
-        remoteVolumeJob = null
-        volumeHudJob?.cancel()
-        volumeHudJob = null
-        volumePublishJob?.cancel()
-        volumePublishJob = null
-        val scopeJob = scope.coroutineContext[Job]
-        val ioJob = ioScope.coroutineContext[Job]
-        scopeJob?.cancel()
-        ioJob?.cancel()
-        withTimeoutOrNull(2_000) {
-            scopeJob?.join()
-            ioJob?.join()
-        }
-        val oldCur = cur
-        val oldNxt = nxt
-        cur = null
-        nxt = null
-        engine.setNext(null)
-        engine.setTrack(null, 0)
-        oldNxt?.close()
-        oldCur?.close()
-        _ui.update {
-            it.copy(
-                playing = false, wantPlay = false, load = Load.Idle, vocalReady = false,
-                focusBadge = null, vocalDownloadPct = null, vocalPreparing = false,
-            )
+        // Cleanup must finish even if the caller is cancelled mid-join; the whole block stays bounded (~2 s).
+        withContext(NonCancellable) {
+            opening?.cancel()
+            opening = null
+            preloading?.cancel()
+            preloading = null
+            remoteVolumeJob?.cancel()
+            remoteVolumeJob = null
+            volumeHudJob?.cancel()
+            volumeHudJob = null
+            volumePublishJob?.cancel()
+            volumePublishJob = null
+            val scopeJob = scope.coroutineContext[Job]
+            val ioJob = ioScope.coroutineContext[Job]
+            scopeJob?.cancel()
+            ioJob?.cancel()
+            withTimeoutOrNull(2_000) {
+                scopeJob?.join()
+                ioJob?.join()
+            }
+            val oldCur = cur
+            val oldNxt = nxt
+            cur = null
+            nxt = null
+            engine.setNext(null)
+            engine.setTrack(null, 0)
+            oldNxt?.close()
+            oldCur?.close()
+            val hadError = _ui.value.audioDeviceError != null
+            _ui.update {
+                it.copy(
+                    playing = false, wantPlay = false, load = Load.Idle, vocalReady = false,
+                    focusBadge = null, vocalDownloadPct = null, vocalPreparing = false,
+                    audioDeviceError = null,
+                )
+            }
+            if (hadError) runCatching { onAudioDeviceError?.invoke(null) }
         }
     }
 
@@ -208,6 +217,27 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
     /** One user-facing line in the same toast row (e.g. the Focus host role moved elsewhere). */
     fun showToast(msg: String) {
         _toasts.tryEmit(msg)
+    }
+
+    /** Called with the engine error code when the audio output fails, and with null when playback recovers. */
+    var onAudioDeviceError: ((Int?) -> Unit)? = null
+
+    private fun setAudioDeviceError(code: Int?) {
+        if (_ui.value.audioDeviceError == code) return
+        _ui.update { it.copy(audioDeviceError = code) }
+        runCatching { onAudioDeviceError?.invoke(code) }
+    }
+
+    /** Re-tries opening the audio output after a device error (capability + UI surface the reason). */
+    fun retryAudioDevice() {
+        if (closed) return
+        val slot = cur ?: return
+        val status = engine.status()
+        if (status.trackId != slot.track.id) engine.setTrack(slot.track, status.cursor.coerceAtLeast(0L))
+        setAudioDeviceError(null)
+        _ui.update { it.copy(wantPlay = true) }
+        engine.play(15)
+        publishState(playingOverride = true)
     }
 
     suspend fun trackMedia(videoId: String) = yt.trackMedia(videoId)
@@ -1569,6 +1599,7 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
             if (u.index >= 0) startAt(u.index, _progress.value.positionMs)
             return
         }
+        setAudioDeviceError(null)
         engine.play(15)
         publishState(playingOverride = true)
     }
@@ -2181,16 +2212,21 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
                     }
                 }
                 is EngineEvent.Buffering -> xlog("buffering ${if (ev.on) "on" else "off"}")
-                is EngineEvent.DeviceError -> xlog("audio device error")
+                is EngineEvent.DeviceError -> {
+                    xlog("audio device error (code ${ev.code})")
+                    setAudioDeviceError(ev.code)
+                }
             }
         }
         val st = engine.status()
         val slot = cur
         if (slot == null || st.trackId != slot.track.id || slot.song.videoId != _ui.value.current?.videoId ||
             _ui.value.load == Load.Resolving) {
+            if (st.state == PlayState.PLAYING && st.trackId != 0L) setAudioDeviceError(null)
             _ui.update { it.copy(playing = st.state == PlayState.PLAYING && slot != null) }
             return
         }
+        if (st.state == PlayState.PLAYING && !st.buffering) setAudioDeviceError(null)
         val info = slot.track.info()
         val now = Platform.monoMs()
         val audible = st.state == PlayState.PLAYING && !st.buffering

@@ -125,7 +125,7 @@ private class XCoreEngine : AudioEngine {
                 1 -> EngineEvent.TrackEnded(ev[2])
                 2 -> EngineEvent.TrackChanged(ev[2])
                 3 -> EngineEvent.Buffering(ev[2], ev[1] != 0L)
-                else -> EngineEvent.DeviceError(ev[2])
+                else -> EngineEvent.DeviceError(ev[2], ev[1].toInt())
             }
         }
     }

@@ -264,14 +264,17 @@ fun App(
             state
         } else null
         val signInAllowed = capabilityCanInteract(capSnapshot, FeatureKey.YOUTUBE_SIGN_IN)
+        val connectAllowed = capabilityCanInteract(capSnapshot, FeatureKey.CONNECT_SYNC)
         val offlineAllowed = capabilityIsUsable(capSnapshot, FeatureKey.OFFLINE_DOWNLOADS)
         val updatesAllowed = capabilityIsUsable(capSnapshot, FeatureKey.UPDATES)
         val focusLocalAllowed = capabilityCanInteract(capSnapshot, FeatureKey.FOCUS_LOCAL)
         // Gated UI callbacks: identical references when the capability is available (or when no snapshot is given).
         val gatedYouTubeSignIn: (() -> Unit)? = if (signInAllowed) onYouTubeSignIn else null
-        val gatedGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? = if (signInAllowed) onGoogleSignIn else null
-        val gatedQrYouTubeSync: (suspend () -> Result<Unit>)? = if (signInAllowed) onQrYouTubeSync else null
-        val gatedShowYtSyncQr: (() -> Unit)? = if (signInAllowed) onShowYtSyncQr else null
+        val gatedGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? =
+            if (signInAllowed && connectAllowed) onGoogleSignIn else null
+        val gatedQrYouTubeSync: (suspend () -> Result<Unit>)? =
+            if (signInAllowed && connectAllowed) onQrYouTubeSync else null
+        val gatedShowYtSyncQr: (() -> Unit)? = if (signInAllowed && connectAllowed) onShowYtSyncQr else null
         PlatformSystemBars(dark = x.dark)
         // A new language: YouTube texts must be fetched again (hl), so the page cache starts over.
         val cache = remember(Lang.current) { PageCache() }
@@ -406,8 +409,8 @@ fun App(
             onCloseYtSyncQr?.invoke()
         }
         PlatformBackHandler(enabled = showQrSyncSheet) { showQrSyncSheet = false }
-        PlatformBackHandler(enabled = !showQrSyncSheet && showDevices) { showDevices = false }
-        PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && showYtSyncQr) { closeYtSyncQr() }
+        PlatformBackHandler(enabled = !showQrSyncSheet && showDevices && connectAllowed) { showDevices = false }
+        PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && showYtSyncQr && gatedShowYtSyncQr != null) { closeYtSyncQr() }
         PlatformBackHandler(enabled = !showQrSyncSheet && !showDevices && !showYtSyncQr && route.page == Page.COLLECTION && !expanded) { leaveCollection() }
 
         val toasts = remember { mutableStateListOf<ToastMsg>() }
@@ -457,12 +460,16 @@ fun App(
             }
             return true
         }
-        LaunchedEffect(connect, gatedGoogleSignIn, signInAllowed) {
-            if (signInAllowed && connect != null && gatedGoogleSignIn != null && !connect.ui.value.linked && !yt.signedIn.value &&
+        LaunchedEffect(connect, gatedGoogleSignIn, signInAllowed, connectAllowed) {
+            if (signInAllowed && connectAllowed && connect != null && gatedGoogleSignIn != null &&
+                !connect.ui.value.linked && !yt.signedIn.value &&
                 prefs.get("connect.manual.unlink") != "1"
             ) {
                 runQuickGoogleQrSignIn()
             }
+        }
+        LaunchedEffect(connectAllowed) {
+            if (!connectAllowed) showDevices = false
         }
         LaunchedEffect(Unit) {
             player.toasts.collect { msg -> pushToast(msg) }
@@ -524,7 +531,7 @@ fun App(
                         val wideRail = useWideSideRail(maxWidth)
                         val compactArtwork = useCompactArtwork(maxHeight)
                         val paneWidth = sidePaneWidthFor(maxWidth.value)
-                        val devicesAction: (() -> Unit)? = if (connect != null) {
+                        val devicesAction: (() -> Unit)? = if (connect != null && connectAllowed) {
                             {
                                 if (connectUi.linked) showDevices = true
                                 else { expanded = false; openSettingsTab(SettingsTab.GENERAL); route = Route(Page.SETTINGS) }
@@ -544,9 +551,12 @@ fun App(
                         // handle their own Escape. While any modal is open, transport/navigation shortcuts are not
                         // intercepted; Escape first closes the topmost layer and only then blurs input / goes back.
                         val sheetOpen = songActions != null || tileActions != null ||
-                            (showQueue && !expandedLayout) || (showDevices && connect != null) ||
-                            (showQrSyncSheet && gatedQrYouTubeSync != null) || (showYtSyncQr && signInAllowed)
-                        val dialogOpen = focusModuleUndecided || focusModelOffer != null || connectUi.pendingPairConfirm != null
+                            (showQueue && !expandedLayout) || (showDevices && connect != null && connectAllowed) ||
+                            (showQrSyncSheet && gatedQrYouTubeSync != null) ||
+                            (showYtSyncQr && gatedShowYtSyncQr != null)
+                        val dialogOpen = focusModuleUndecided ||
+                            (focusModelOffer != null && focusLocalAllowed) ||
+                            (connectAllowed && connectUi.pendingPairConfirm != null)
                         val modalOpen = sheetOpen || dialogOpen
                         val fullPlayerOpen = expanded && ui.current != null && !expandedLayout
                         val canGoBack = route.page == Page.COLLECTION && !sheetOpen && !dialogOpen
@@ -555,9 +565,9 @@ fun App(
                                 songActions != null -> songActions = null
                                 tileActions != null -> tileActions = null
                                 showQueue && !expandedLayout -> showQueue = false
-                                showDevices && connect != null -> showDevices = false
+                                showDevices && connect != null && connectAllowed -> showDevices = false
                                 showQrSyncSheet && gatedQrYouTubeSync != null -> { showQrSyncSheet = false; qrAutoLaunch = false }
-                                showYtSyncQr && signInAllowed -> closeYtSyncQr()
+                                showYtSyncQr && gatedShowYtSyncQr != null -> closeYtSyncQr()
                                 expanded && ui.current != null && !expandedLayout -> expanded = false
                                 else -> Unit // a dialog window handles its own Escape
                             }
@@ -612,6 +622,7 @@ fun App(
                                     true
                                 }
                                 ShortcutAction.FOCUS_SEARCH -> {
+                                    if (fullPlayerOpen) expanded = false
                                     catalogHistory.clear()
                                     if (route.page != Page.SEARCH) route = Route(Page.SEARCH)
                                     shortcuts.requestSearchFocus()
@@ -1052,7 +1063,7 @@ fun App(
                             openCatalog(Tile(Tile.Kind.ARTIST, id, name, "", null), false)
                         },
                         onClose = { showQueue = false })
-                    if (showDevices && connect != null) {
+                    if (showDevices && connect != null && connectAllowed) {
                         DevicesSheet(
                             ui = connectUi,
                             connect = connect,
@@ -1077,7 +1088,7 @@ fun App(
                             onToast = { msg -> pushToast(msg) },
                         )
                     }
-                    if (showYtSyncQr && signInAllowed) {
+                    if (showYtSyncQr && gatedShowYtSyncQr != null) {
                         YtSyncShowSheet(
                             offer = ytSyncOffer,
                             onRefresh = { onRefreshYtSyncQr?.invoke() },
@@ -1089,7 +1100,7 @@ fun App(
                     if (focusModelOffer != null && focusLocalAllowed) {
                         FocusModelDialog(focusModelOffer, onFocusModelAnswer)
                     }
-                    connectUi.pendingPairConfirm?.let { req ->
+                    if (connectAllowed) connectUi.pendingPairConfirm?.let { req ->
                         PairConfirmDialog(req) { approve ->
                             connect?.let { c -> appScope.launch { c.respondPairConfirm(req.reqId, approve) } }
                         }

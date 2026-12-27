@@ -20,7 +20,17 @@ object MlCapabilityStates {
         val label = detail.ifBlank {
             "${placement.requested.accelerator} (${placement.requested.backend.displayName})"
         }
-        return when (placement.status) {
+        // Defensive: never publish Ready for a Verified/Mixed claim unless the evidence recomputes to it.
+        val effectiveStatus = when (placement.status) {
+            PlacementStatus.Verified ->
+                if (placement.recomputedStatus() == PlacementStatus.Verified) PlacementStatus.Verified
+                else PlacementStatus.Unknown
+            PlacementStatus.Mixed ->
+                if (placement.recomputedStatus() == PlacementStatus.Mixed && placement.hasStrongEvidence) PlacementStatus.Mixed
+                else PlacementStatus.Unknown
+            else -> placement.status
+        }
+        return when (effectiveStatus) {
             PlacementStatus.Verified -> FeatureState.Ready(detail = label)
             PlacementStatus.Mixed -> FeatureState.Degraded(
                 reasonCode = ReasonCode.PLACEMENT_UNVERIFIED,

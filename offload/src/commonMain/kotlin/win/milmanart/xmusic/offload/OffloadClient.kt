@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -135,9 +137,8 @@ class OffloadClient(
     // One thread of execution for all state below: the tick loop, the link's incoming frames, the signalling from
     // Connect and the player's hooks all run here, so nothing needs a lock.
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val scope = CoroutineScope(
-        SupervisorJob() + Dispatchers.Default.limitedParallelism(1) + crashLogger("offload"),
-    )
+    private val dispatcher = Dispatchers.Default.limitedParallelism(1)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher + crashLogger("offload"))
     private val _status = MutableStateFlow(OffloadStatus.IDLE)
     val status: StateFlow<OffloadStatus> = _status.asStateFlow()
     val localState: StateFlow<LocalFocusState> =
@@ -189,28 +190,51 @@ class OffloadClient(
     private var focusOffGen = 0L
     @Volatile private var closed = false
     private val closeLock = Any()
+    private val closeDone = CompletableDeferred<Unit>()
     private val hostEvents = MutableStateFlow<List<String>>(emptyList())
 
-    /** Stops the tick loop, cancels watchers and closes the WebRTC link. Thread-safe and idempotent. */
-    fun close() {
-        val first = platformLocked(closeLock) {
+    /**
+     * Stops the tick loop, cancels watchers, closes the WebRTC link and turns local Focus off. All state changes
+     * run on the serial dispatcher after any in-flight step/link attempt, and concurrent callers wait for the same
+     * cleanup; safe to call more than once. Caller cancellation does not skip cleanup.
+     */
+    suspend fun close() {
+        val owner = platformLocked(closeLock) {
             if (closed) false else {
                 closed = true
                 true
             }
         }
-        if (!first) return
-        scope.cancel()
-        linkWatchers?.cancel()
-        linkWatchers = null
-        val l = link
-        link = null
-        val c = connect()
-        c?.onRtc = null
-        if (l != null) runCatching { l.close() }
-        jobs.clear()
-        current = null
-        _status.value = OffloadStatus.IDLE
+        if (!owner) {
+            closeDone.await()
+            return
+        }
+        try {
+            withContext(NonCancellable) {
+                withContext(dispatcher) {
+                    try {
+                        linkWatchers?.cancel()
+                        linkWatchers = null
+                        val l = link
+                        link = null
+                        val c = connect()
+                        if (c != null) c.onRtc = null
+                        closeJobs()
+                        jobs.clear()
+                        current = null
+                        if (l != null) runCatching { l.close() }
+                        enabled = false
+                        retry.reset()
+                        runCatching { localFocus?.setActive(false) { now?.invoke() } }
+                        setStatus(OffloadStatus.IDLE)
+                    } finally {
+                        scope.cancel()
+                    }
+                }
+            }
+        } finally {
+            closeDone.complete(Unit)
+        }
     }
 
     fun hostDiagnosticsReport(): String = hostEvents.value.joinToString("\n")
@@ -753,6 +777,7 @@ class OffloadClient(
     // ---- the link ------------------------------------------------------------------------------------------------
 
     private suspend fun connectLink(c: ConnectClient) {
+        if (closed) return
         val ui = c.ui.value
         if (!ui.ready) {
             unavailable("connect not ready", retryDelayMs = CONNECT_WAIT_RETRY_MS)
@@ -767,9 +792,10 @@ class OffloadClient(
         hostPlatform = host.platform
         sid = "s_" + Random.nextLong().toULong().toString(16)
         xlog("offload: trying host=${host.name} sameLan=${host.sameLanHint} timeout=${ICE_TIMEOUT_LAN_MS}ms")
+        if (closed) return
         val l = createRtcLink()
         link = l
-        c.onRtc = { msg -> scope.launch { onRtc(c, msg) } }
+        c.onRtc = { msg -> scope.launch { if (!closed) onRtc(c, msg) } }
         val to = hostId
         val sessionId = sid
         val offerSent = CompletableDeferred<Unit>()

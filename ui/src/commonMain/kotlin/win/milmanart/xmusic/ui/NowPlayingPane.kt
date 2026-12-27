@@ -43,6 +43,7 @@ import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.TrackArtist
+import win.milmanart.xmusic.innertube.TrackClip
 import win.milmanart.xmusic.innertube.TrackMedia
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.Player
@@ -79,6 +80,8 @@ fun NowPlayingPane(
     val x = LocalX.current
     val song = ui.current
     val translationEnabled = capabilityIsUsable(capabilities, FeatureKey.SUBTITLE_TRANSLATION)
+    // Same contract as ExpandedPlayer: real platform support is the base, a supplied snapshot can only hide it.
+    val videoEnabled = trackVideoAvailable && capabilityIsUsable(capabilities, FeatureKey.TRACK_VIDEO)
     var activeTab by remember { mutableStateOf(NowPlayingTab.QUEUE) }
     val scope = rememberCoroutineScope()
 
@@ -127,6 +130,16 @@ fun NowPlayingPane(
                 var likeBusy by remember(song.videoId, signedIn) { mutableStateOf(false) }
                 var likeMessage by remember(song.videoId) { mutableStateOf<String?>(null) }
                 val liked = likeOverride ?: media.liked
+                var preferVideo by remember { mutableStateOf(false) }
+                var failedClip by remember(song.videoId) { mutableStateOf(false) }
+                val clipId = media.clipId.takeIf { videoEnabled && preferVideo && !failedClip }
+                val clip by produceState<TrackClip?>(null, clipId) {
+                    value = null
+                    if (clipId != null) {
+                        value = optionalTrackData { player.trackClip(clipId) }
+                        if (value == null) failedClip = true
+                    }
+                }
 
                 Column(Modifier.fillMaxSize()) {
                     // Top player block: always natural height (never weighted/clipped), so Play/Seek/Volume/Like
@@ -146,6 +159,11 @@ fun NowPlayingPane(
                                     if (song.thumb != null) {
                                         AsyncImage(song.thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                                     }
+                                    clip?.takeIf { clipId != null }?.let {
+                                        TrackVideo(it, player.progress, ui.playing && ui.load == Load.Idle, Modifier.matchParentSize()) {
+                                            failedClip = true
+                                        }
+                                    }
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
@@ -161,6 +179,11 @@ fun NowPlayingPane(
                                     if (song.thumb != null) {
                                         AsyncImage(song.thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                                     }
+                                    clip?.takeIf { clipId != null }?.let {
+                                        TrackVideo(it, player.progress, ui.playing && ui.load == Load.Idle, Modifier.matchParentSize()) {
+                                            failedClip = true
+                                        }
+                                    }
                                 }
                                 Spacer(Modifier.width(10.dp))
                             }
@@ -174,18 +197,35 @@ fun NowPlayingPane(
                                 )
                                 ArtistLinks(song, onCopyText, onOpenArtist)
                             }
+                            if (videoEnabled && media.clipId != null) {
+                                IconBtn(
+                                    icon = if (clipId != null) XIcons.Cover else XIcons.Video,
+                                    desc = if (clipId != null) tr("Обложка", "Cover") else tr("Видео", "Video"),
+                                    size = 36.dp,
+                                    iconSize = 20.dp,
+                                    on = clipId != null,
+                                    modifier = Modifier.testTag("side-pane-media-mode"),
+                                ) {
+                                    preferVideo = !preferVideo
+                                    failedClip = false
+                                }
+                            }
+                            val likeDesc = when {
+                                liked -> tr("Убрать из понравившихся", "Remove from liked")
+                                !signedIn && onSignIn == null -> tr("Нравится (вход недоступен)", "Like (sign-in unavailable)")
+                                else -> tr("Нравится", "Like")
+                            }
                             IconBtn(
                                 icon = if (liked) XIcons.Heart else XIcons.HeartOutline,
-                                desc = if (liked) tr("Убрать из понравившихся", "Remove from liked") else tr("Нравится", "Like"),
+                                desc = likeDesc,
                                 size = 36.dp,
                                 iconSize = 20.dp,
                                 on = liked,
-                                enabled = !likeBusy && (!signedIn || loadedMedia != null),
+                                enabled = !likeBusy && (if (signedIn) loadedMedia != null else onSignIn != null),
                                 modifier = Modifier.testTag("side-pane-like"),
                             ) {
                                 if (!signedIn) {
-                                    if (onSignIn != null) onSignIn()
-                                    else likeMessage = tr("Войдите в YouTube Music", "Sign in to YouTube Music")
+                                    onSignIn?.invoke()
                                 } else {
                                     likeBusy = true
                                     likeMessage = null
@@ -241,6 +281,14 @@ fun NowPlayingPane(
                         likeMessage?.let {
                             Text(it, style = t(12, color = x.onSurfaceVariant), modifier = Modifier.padding(top = 3.dp))
                         }
+                        if (failedClip && preferVideo) {
+                            Text(
+                                tr("Клип недоступен", "Clip unavailable"),
+                                style = t(12, color = x.onSurfaceVariant),
+                                modifier = Modifier.padding(top = 3.dp),
+                            )
+                        }
+                        AudioDeviceErrorLine(ui, onRetry = { player.retryAudioDevice() })
 
                         Spacer(Modifier.height(4.dp))
                         SeekRow(player)
@@ -348,7 +396,12 @@ fun NowPlayingPane(
                                     player = player,
                                     onOpenArtist = onOpenArtist,
                                     onOpenAlbum = onOpenAlbum,
-                                    onOpenVideo = null,
+                                    onOpenVideo = if (videoEnabled && media.clipId != null) {
+                                        {
+                                            failedClip = false
+                                            preferVideo = true
+                                        }
+                                    } else null,
                                 )
                             }
                         }

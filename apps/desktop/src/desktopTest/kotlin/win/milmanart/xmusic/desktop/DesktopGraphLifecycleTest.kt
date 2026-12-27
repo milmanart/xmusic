@@ -109,6 +109,112 @@ class DesktopGraphLifecycleTest {
         }
     }
 
+    private class DeviceErrorEngine : AudioEngine {
+        @Volatile var pendingErrors = 0
+        @Volatile var playing = false
+        @Volatile var closed = false
+
+        override val version: String = "device-error-fake"
+        override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = error("no tracks")
+        override fun setTrack(track: AudioTrack?, startSample: Long) = Unit
+        override fun setNext(track: AudioTrack?) = Unit
+        override fun play(fadeMs: Int) = Unit
+        override fun pause(fadeMs: Int) = Unit
+        override fun seek(sample: Long) = Unit
+        override fun setVolume(volume: Float) = Unit
+        override fun setVocalOff(on: Boolean) = Unit
+        override fun status(): EngineStatus = EngineStatus(
+            if (playing) PlayState.PLAYING else PlayState.STOPPED,
+            false, 0, 0, 0, 48_000, 0, if (playing) 1L else 0L, 0, -1,
+        )
+        override fun pollEvent(): EngineEvent? {
+            if (pendingErrors > 0) {
+                pendingErrors--
+                return EngineEvent.DeviceError(0L, -3)
+            }
+            return null
+        }
+        override fun stopDevice() = Unit
+        override fun close() { closed = true }
+    }
+
+    private class HangingCloseEngine : AudioEngine {
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val closeCalls = AtomicInteger()
+
+        override val version: String = "hanging-close"
+        override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = error("no tracks")
+        override fun setTrack(track: AudioTrack?, startSample: Long) = Unit
+        override fun setNext(track: AudioTrack?) = Unit
+        override fun play(fadeMs: Int) = Unit
+        override fun pause(fadeMs: Int) = Unit
+        override fun seek(sample: Long) = Unit
+        override fun setVolume(volume: Float) = Unit
+        override fun setVocalOff(on: Boolean) = Unit
+        override fun status(): EngineStatus =
+            EngineStatus(PlayState.STOPPED, false, 0, 0, 0, 48_000, 0, 0, 0, -1)
+        override fun pollEvent(): EngineEvent? = null
+        override fun stopDevice() = Unit
+        override fun close() {
+            closeCalls.incrementAndGet()
+            entered.complete(Unit)
+            runBlocking { release.await() }
+        }
+    }
+
+    @Test
+    fun deviceErrorEventMarksCapabilityUnavailableAndRecoveryRestoresReady(): Unit = runBlocking {
+        val dir = tempDir()
+        try {
+            val engine = DeviceErrorEngine()
+            val graph = DesktopGraph.create(profileDir = dir, audioEngineFactory = { engine })
+            try {
+                engine.pendingErrors = 1
+                assertTrue(
+                    awaitTrue { graph.capabilities.get(FeatureKey.AUDIO_ENGINE) is FeatureState.Unavailable },
+                    "AUDIO_ENGINE must stop claiming Ready after a device failure",
+                )
+                val failed = assertIs<FeatureState.Unavailable>(graph.capabilities.get(FeatureKey.AUDIO_ENGINE))
+                assertEquals(ReasonCode.HARDWARE_MISSING, failed.reasonCode)
+                assertTrue(failed.message.contains("код") || failed.message.contains("code"), failed.message)
+                assertEquals(-3, graph.player.ui.value.audioDeviceError)
+
+                engine.playing = true
+                assertTrue(
+                    awaitTrue { graph.capabilities.get(FeatureKey.AUDIO_ENGINE) is FeatureState.Ready },
+                    "AUDIO_ENGINE must return to Ready when playback output recovers",
+                )
+                assertNull(graph.player.ui.value.audioDeviceError)
+            } finally {
+                graph.shutdown()
+            }
+            assertTrue(engine.closed)
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun shutdownCallerBudgetIsHonoredWhenEngineCloseBlocks(): Unit = runBlocking {
+        val dir = tempDir()
+        try {
+            val engine = HangingCloseEngine()
+            val graph = DesktopGraph.create(profileDir = dir, audioEngineFactory = { engine })
+            delay(50)
+            val started = System.nanoTime()
+            graph.shutdown(timeoutMs = 250)
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+            assertTrue(elapsedMs < 1_500, "shutdown blocked ${elapsedMs} ms past its 250 ms budget")
+            assertTrue(awaitTrue(2_000) { engine.entered.isCompleted }, "engine.close must still be attempted")
+            engine.release.complete(Unit)
+            assertTrue(graph.shutdownBlocking(2_000), "cleanup must finish after the blocking close returns")
+            assertEquals(1, engine.closeCalls.get(), "engine.close called exactly once")
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
     @Test
     fun realGraphPublishesHonestCapabilitiesAndShutsDownCleanlyTwice(): Unit = runBlocking {
         val xcoreProp = System.getProperty("xmusic.xcore.dir")?.trim()?.takeIf { it.isNotEmpty() }

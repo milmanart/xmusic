@@ -262,6 +262,17 @@ class FallbackPolicy(val config: FallbackPolicyConfig = FallbackPolicyConfig()) 
         }
 
         val placement = effectivePlacement(candidate)
+        val expectedRequested = LoadOptions(
+            backend = candidate.device.backend,
+            executionMode = candidate.mode,
+        ).requestedPlacement(candidate.device)
+        if (placement.requested != expectedRequested) {
+            return CandidateEvaluation.Rejected(
+                RejectionReasons.PLACEMENT_FAILED,
+                "placement report does not match candidate device/backend/mode " +
+                    "(report=${placement.requested.deviceId}/${placement.requested.accelerator}/${placement.requested.backend} strict=${placement.requested.strict})",
+            )
+        }
         val strict = candidate.mode == ExecutionMode.STRICT_ACCELERATOR
         when (placement.status) {
             PlacementStatus.Failed -> return CandidateEvaluation.Rejected(
@@ -272,13 +283,28 @@ class FallbackPolicy(val config: FallbackPolicyConfig = FallbackPolicyConfig()) 
                 RejectionReasons.PLACEMENT_NOT_VERIFIED,
                 placement.message.ifBlank { "placement is not verified (${placement.reasonCode})" },
             )
-            PlacementStatus.Mixed -> if (strict) {
-                return CandidateEvaluation.Rejected(
-                    RejectionReasons.PLACEMENT_FAILED,
-                    "strict ${candidate.device.accelerator} placement required, but placement is mixed",
-                )
+            PlacementStatus.Mixed -> {
+                if (strict) {
+                    return CandidateEvaluation.Rejected(
+                        RejectionReasons.PLACEMENT_FAILED,
+                        "strict ${candidate.device.accelerator} placement required, but placement is mixed",
+                    )
+                }
+                if (!candidate.isCpu && !placement.hasStrongEvidence) {
+                    return CandidateEvaluation.Rejected(
+                        RejectionReasons.PLACEMENT_NOT_VERIFIED,
+                        "mixed placement has no strong profiler/strict evidence",
+                    )
+                }
             }
-            PlacementStatus.Verified -> Unit
+            PlacementStatus.Verified -> {
+                if (placement.recomputedStatus() != PlacementStatus.Verified) {
+                    return CandidateEvaluation.Rejected(
+                        RejectionReasons.PLACEMENT_NOT_VERIFIED,
+                        "placement report failed verification recomputation",
+                    )
+                }
+            }
         }
 
         var verdict: BenchmarkVerdict? = null

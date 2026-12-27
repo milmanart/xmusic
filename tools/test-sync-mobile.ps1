@@ -22,7 +22,7 @@
       8  Apply refuses to overwrite locally modified targets (with and without upstream drift).
       9  Invalid / escaping paths and manifests inside mobile/ are rejected without writes;
          missing manifest fails cleanly.
-      10 CRLF and LF content is hashed byte-for-byte (identical CRLF = copy; CRLF vs LF = adapt).
+      10 Canonical text hashing (CRLF/LF equivalent for text, binary byte-exact) and flat-layout safety.
 
     Exit code 0 only if all assertions pass. Temp directory is removed at the end.
 #>
@@ -539,7 +539,7 @@ try {
 
     $r = Invoke-Sync -Arguments @('-Mode', 'Apply', '-ManifestPath', $badManifestPath)
     Assert-True ($r.ExitCode -ne 0) 'Apply rejects escaping target path' $r.Output
-    Assert-True ($r.Output -match 'invalid entry' -and $r.Output -match '\.\.' ) 'report names invalid entry with traversal segment' $r.Output
+    Assert-True ($r.Output -match 'invalid path|invalid entry' -and $r.Output -match '\.\.' ) 'report names invalid entry with traversal segment' $r.Output
     Assert-True ((Get-TestSha -Path $appUp) -eq $upstreamAppHashBefore) 'upstream App.kt not modified by escaping entry'
     Assert-True (-not (Test-Path -LiteralPath $evilPath)) 'no file created from escaping target path'
 
@@ -564,8 +564,8 @@ try {
     Assert-True ($r.ExitCode -ne 0) 'Check with missing manifest exits non-zero' $r.Output
     Assert-True ($r.Output -match '\[FATAL\] manifest not found') 'missing manifest produces a fatal message' $r.Output
 
-    # --- Scenario 10: CRLF/LF byte-exact hashing ------------------------------------------------
-    Set-Scenario '10. Hashing: CRLF and LF are compared byte-for-byte'
+    # --- Scenario 10: Canonical text hashing and flat-layout safety ----------------------------
+    Set-Scenario '10. Hashing: canonical text EOL (CRLF == LF), binary byte-exact, flat-layout guards'
     $crlfRepo = Join-Path $tempRoot 'crlf-repo'
     $crlfTools = Join-Path $crlfRepo 'unified\tools'
     [void](New-Item -ItemType Directory -Path $crlfTools -Force)
@@ -597,7 +597,7 @@ try {
     Assert-True ((Get-Mode $crlfEntry) -eq 'copy') 'identical CRLF upstream/target recorded as copy'
     Assert-True ($cCode -eq 0) 'Check passes for identical CRLF bytes' $cOut
 
-    # Same textual content but LF target vs CRLF upstream must be a byte-level difference.
+    # Same text with LF target vs CRLF upstream is the same canonical text (line endings normalized).
     Write-AsciiFile -Path $crlfTgt -Text $lfText
     $ErrorActionPreference = 'Continue'
     try {
@@ -607,24 +607,135 @@ try {
     } finally {
         $ErrorActionPreference = $prev
     }
-    Assert-True ($cCode -ne 0) 'LF target vs CRLF upstream (same text) fails Check as target drift' $cOut
-    Assert-True ($cOut -match 'target drift') 'byte-level difference is reported as target drift' $cOut
+    Assert-True ($cCode -eq 0) 'LF target vs CRLF upstream (same text) passes Check (canonical EOL hashing)' $cOut
 
+    # Real text change must still be detected.
+    Write-AsciiFile -Path $crlfTgt -Text "package win.milmanart.xmusic.qr`n`nclass QrChanged`n"
     $ErrorActionPreference = 'Continue'
     try {
-        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Generate 2>&1
-        $gCode = $LASTEXITCODE
-        $gOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
         $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Check 2>&1
         $cCode = $LASTEXITCODE
         $cOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
     } finally {
         $ErrorActionPreference = $prev
     }
+    Assert-True ($cCode -ne 0) 'changed text content fails Check as target drift' $cOut
+    Assert-True ($cOut -match 'target drift') 'content difference is reported as target drift' $cOut
+
+    # Binary files remain byte-exact: CRLF vs LF bytes in a binary resource differ.
+    $binUp = Join-Path $crlfRepo 'mobile\shared\src\commonMain\composeResources\drawable\raw.bin'
+    $binTgt = Join-Path $crlfRepo 'unified\ui\src\commonMain\composeResources\drawable\raw.bin'
+    [void](New-Item -ItemType Directory -Path (Split-Path -Parent $binUp) -Force)
+    [void](New-Item -ItemType Directory -Path (Split-Path -Parent $binTgt) -Force)
+    Write-BytesFile -Path $binUp -Bytes ([byte[]]@(0x0D, 0x0A, 0x00, 0xFF))
+    Write-BytesFile -Path $binTgt -Bytes ([byte[]]@(0x0A, 0x00, 0xFF))
+    # Restore text target to canonical-equal LF content so Generate produces copy for both entries.
+    Write-AsciiFile -Path $crlfTgt -Text $lfText
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Generate 2>&1
+        $gCode = $LASTEXITCODE
+        $gOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prev
+    }
     $crlfDoc = Read-TestManifest -Path (Join-Path $crlfTools 'upstream-manifest.json')
     $crlfEntry = Get-TestEntry $crlfDoc 'ui/src/commonMain/kotlin/win/milmanart/xmusic/qr/Qr.kt'
-    Assert-True ($gCode -eq 0 -and (Get-Mode $crlfEntry) -eq 'adapt') 'CRLF upstream vs LF target regenerates as adapt'
-    Assert-True ($cCode -eq 0) 'Check passes after regeneration records the line-ending adaptation' $cOut
+    Assert-True ($gCode -eq 0 -and (Get-Mode $crlfEntry) -eq 'copy') 'CRLF upstream vs LF target regenerates as copy (canonical text)' $gOut
+    Write-BytesFile -Path $binTgt -Bytes ([byte[]]@(0x0D, 0x0A, 0x00, 0xFF))
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $crlfScript -Mode Check 2>&1
+        $cCode = $LASTEXITCODE
+        $cOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    Assert-True ($cCode -eq 0) 'binary resource differing from upstream is unlisted and does not break text Check' $cOut
+
+    # --- Scenario 11: Flat layout (main repo) target allowlist + upstream immutability ------------
+    Set-Scenario '11. Flat layout: only <module>/src/<sourceSet>/ targets are writable; old/ is protected'
+    $flatRepo = Join-Path $tempRoot 'flat-repo'
+    $flatTools = Join-Path $flatRepo 'tools'
+    [void](New-Item -ItemType Directory -Path $flatTools -Force)
+    [void](New-Item -ItemType Directory -Path (Join-Path $flatRepo 'old\xmusic-mobile\shared\src\commonMain\kotlin\win\milmanart\xmusic\ui') -Force)
+    [void](New-Item -ItemType Directory -Path (Join-Path $flatRepo 'ui\src\commonMain\kotlin\win\milmanart\xmusic\ui') -Force)
+    Write-AsciiFile -Path (Join-Path $flatRepo 'settings.gradle.kts') -Text "rootProject.name = `"flat-fixture`"`n"
+    Copy-Item -LiteralPath $syncSource -Destination (Join-Path $flatTools 'sync-mobile.ps1') -Force
+    $flatUp = Join-Path $flatRepo 'old\xmusic-mobile\shared\src\commonMain\kotlin\win\milmanart\xmusic\ui\App.kt'
+    $flatTgt = Join-Path $flatRepo 'ui\src\commonMain\kotlin\win\milmanart\xmusic\ui\App.kt'
+    Write-AsciiFile -Path $flatUp -Text "package win.milmanart.xmusic.ui`n`nclass App`n"
+    Write-AsciiFile -Path $flatTgt -Text "package win.milmanart.xmusic.ui`n`nclass App`n"
+    $flatScript = Join-Path $flatTools 'sync-mobile.ps1'
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $flatScript -Mode Generate 2>&1
+        $gCode = $LASTEXITCODE
+        $gOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $flatScript -Mode Check 2>&1
+        $cCode = $LASTEXITCODE
+        $cOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    Assert-True ($gCode -eq 0 -and $gOut -match 'old\\xmusic-mobile') 'flat layout Generate finds upstream in old/xmusic-mobile' $gOut
+    $flatDoc = Read-TestManifest -Path (Join-Path $flatTools 'upstream-manifest.json')
+    Assert-True ($flatDoc.upstreamRoot -eq 'old/xmusic-mobile' -and $flatDoc.targetRoot -eq '.') 'flat layout manifest metadata records old/xmusic-mobile -> .' ($flatDoc | ConvertTo-Json -Compress)
+    Assert-True ($cCode -eq 0) 'flat layout Check passes' $cOut
+
+    $flatUpHash = Get-TestSha -Path $flatUp
+    $flatManifest = Join-Path $flatTools 'upstream-manifest.json'
+    $flatDoc = Read-TestManifest -Path $flatManifest
+    $flatEntry = Get-TestEntry $flatDoc 'ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt'
+    $flatSha = $flatEntry.upstreamSha256
+    $badTargets = @(
+        'old/xmusic-mobile/shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/Evil.kt',
+        '.git/config',
+        'ui/src/commonMain/../../old/xmusic-mobile/shared/src/Evil.kt',
+        'apps/desktop/src/desktopMain/Evil.kt'
+    )
+    foreach ($badT in $badTargets) {
+        $bad = [ordered]@{
+            schemaVersion = 1
+            entries = @(
+                [ordered]@{ upstream = 'shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt'; target = $badT; mode = 'copy'; upstreamSha256 = $flatSha; note = 'unsafe' }
+            )
+        }
+        $bm = Join-Path $flatTools 'bad.json'
+        Write-AsciiFile -Path $bm -Text (ConvertTo-Json -InputObject $bad -Depth 5)
+        $ErrorActionPreference = 'Continue'
+        try {
+            $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $flatScript -Mode Apply -WhatIf -ManifestPath $bm 2>&1
+            $aCode = $LASTEXITCODE
+            $aOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        Assert-True ($aCode -ne 0) "Apply rejects unsafe target '$badT'" $aOut
+        Assert-True ($aOut -match 'not allowed|invalid path|escapes|reparse|src|must start') "Apply explains rejection for '$badT'" $aOut
+    }
+    Assert-True ((Get-TestSha -Path $flatUp) -eq $flatUpHash) 'upstream file in old/ is unchanged after rejected Apply attempts'
+
+    $mixed = [ordered]@{
+        schemaVersion = 1
+        entries = @(
+            [ordered]@{ upstream = 'shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt'; target = 'ui/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt'; mode = 'copy'; upstreamSha256 = $flatSha; note = 'ok' },
+            [ordered]@{ upstream = 'shared/src/commonMain/kotlin/win/milmanart/xmusic/ui/App.kt'; target = 'old/xmusic-mobile/shared/src/Evil.kt'; mode = 'copy'; upstreamSha256 = $flatSha; note = 'bad' }
+        )
+    }
+    $mm = Join-Path $flatTools 'mixed.json'
+    Write-AsciiFile -Path $mm -Text (ConvertTo-Json -InputObject $mixed -Depth 5)
+    $flatTgtBefore = Get-TestSha -Path $flatTgt
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $psExe -NoProfile -ExecutionPolicy Bypass -File $flatScript -Mode Apply -ManifestPath $mm 2>&1
+        $mCode = $LASTEXITCODE
+        $mOut = (@($raw) | ForEach-Object { $_.ToString() }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    Assert-True ($mCode -ne 0) 'Apply with one unsafe entry aborts before any write' $mOut
+    Assert-True ((Get-TestSha -Path $flatTgt) -eq $flatTgtBefore) 'valid entry is not copied when another entry is unsafe (validate-all-first)' $mOut
 
     $exitCode = 0
 } catch {

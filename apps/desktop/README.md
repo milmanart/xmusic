@@ -7,14 +7,14 @@ the public YouTube Music catalog without an account.
 ## Requirements
 
 - JDK 21 (`JAVA_HOME`), Windows 10/11 x64 (or macOS with the matching `libxcore.dylib`).
-- Native audio core `xcore` built into `unified/native/xcore/build/windows-x64` (or pass
+- Native audio core `xcore` built into `native/xcore/build/windows-x64` (or pass
   `-PxcoreDir=<dir>` / `-Dxmusic.xcore.dir=<dir>`). The app starts without it — catalog browsing still
   works and a non-blocking banner reports that the audio engine is unavailable; playback is not faked.
 - No Android SDK is needed for the desktop target.
 
 ## Run
 
-From `unified/`:
+From the repository root:
 
 ```powershell
 $env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
@@ -26,7 +26,7 @@ $env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
 .\gradlew.bat :apps:desktop:stageDesktopRuntime --console=plain
 .\apps\desktop\build\stage\xmusic.bat
 # or:
-& 'C:\Program Files\Java\jdk-21.0.10\bin\java.exe' "@unified\apps\desktop\build\stage\jvmArgs.txt"
+& 'C:\Program Files\Java\jdk-21.0.10\bin\java.exe' "@apps\desktop\build\stage\jvmArgs.txt"
 ```
 
 `stageDesktopRuntime` writes `build/stage/lib/*.jar` (app + runtime classpath), `build/stage/jvmArgs.txt`
