@@ -7,6 +7,7 @@ import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
 import win.milmanart.xmusic.player.Progress
+import win.milmanart.xmusic.tr
 
 /**
  * Data pushed to an OS media-session bridge (Windows SMTC, macOS Now Playing, Linux MPRIS).
@@ -55,6 +56,9 @@ interface GlobalHotkeyManager {
 
     /** Human-readable technical reason of the last failed registration (null when none/disabled). */
     val failureReason: String? get() = null
+
+    /** Combos the last registration attempt could not grab (best-effort; empty when all succeeded). */
+    val failedCombos: List<String> get() = emptyList()
 
     fun register(bindings: Map<String, () -> Unit>): Boolean
     fun unregisterAll()
@@ -209,7 +213,19 @@ class DesktopIntegration(
             )
         }
         val hotkeysState: FeatureState = when {
-            hotkeys.isActive -> FeatureState.Ready("global-hotkeys")
+            hotkeys.isActive -> {
+                val nonMedia = hotkeys.failedCombos.filterNot { it.startsWith("Media", ignoreCase = true) }
+                if (nonMedia.isNotEmpty()) {
+                    FeatureState.Degraded(
+                        ReasonCode.PROBE_FAILED,
+                        tr("Заняты другим приложением: %s", "Already in use by another app: %s")
+                            .format(nonMedia.joinToString(", ")),
+                        fallbackDetail = "global-hotkeys",
+                    )
+                } else {
+                    FeatureState.Ready("global-hotkeys")
+                }
+            }
             hotkeys.isSupported -> {
                 val reason = hotkeys.failureReason
                 FeatureState.Unavailable(
@@ -295,6 +311,7 @@ class DesktopIntegration(
  * not-yet-started track must report paused.
  */
 fun mediaSessionState(ui: PlayerUi, progress: Progress): MediaSessionState? {
+    if (ui.remoteDevice != null) return null
     val song = ui.current ?: return null
     val duration = when {
         progress.durationMs > 0L -> progress.durationMs

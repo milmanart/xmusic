@@ -247,11 +247,13 @@ private const val WM_QUIT = 0x0012
 
 /**
  * Parses a combo like `Ctrl+Alt+Space` / `Ctrl+Alt+Shift+F9` / `Ctrl+Alt+MediaPlayPause` into Win32 modifiers
- * and a virtual-key code. At least one modifier is required so plain typing keys are never stolen globally.
+ * and a virtual-key code. A modifier is required for ordinary keys so plain typing keys are never stolen globally;
+ * bare media keys (`MediaPlayPause`, `MediaNext`, `MediaPrev`, `MediaStop`) and function keys (`F1..F24`) are
+ * allowed without modifiers.
  */
 fun parseHotkey(combo: String): HotkeySpec? {
     val parts = combo.split('+').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
-    if (parts.size < 2) return null
+    if (parts.isEmpty()) return null
     var mods = 0
     var vk: Int? = null
     for (part in parts) {
@@ -267,9 +269,12 @@ fun parseHotkey(combo: String): HotkeySpec? {
         }
     }
     val code = vk ?: return null
-    if (mods == 0) return null
+    if (mods == 0 && !isBareAllowedKey(code)) return null
     return HotkeySpec(mods, code)
 }
+
+/** Bare keys that are safe to register globally without a modifier: media keys and F1..F24. */
+private fun isBareAllowedKey(vk: Int): Boolean = vk in 0xB0..0xB3 || vk in 0x70..0x87
 
 private fun vkCode(key: String): Int? = when {
     key.length == 1 && key[0] in 'a'..'z' -> key[0].uppercaseChar().code
@@ -281,6 +286,15 @@ private fun vkCode(key: String): Int? = when {
     key == "down" -> 0x28
     key == "enter" -> 0x0D
     key == "tab" -> 0x09
+    key == "esc" || key == "escape" -> 0x1B
+    key == "backspace" -> 0x08
+    key == "insert" -> 0x2D
+    key == "delete" -> 0x2E
+    key == "home" -> 0x24
+    key == "end" -> 0x23
+    key == "pageup" -> 0x21
+    key == "pagedown" -> 0x22
+    key == "pause" -> 0x13
     key == "mediaplaypause" -> 0xB3
     key == "medianext" -> 0xB0
     key == "mediaprev" -> 0xB1
@@ -293,17 +307,20 @@ private fun vkCode(key: String): Int? = when {
  * Windows global hotkeys via `RegisterHotKey(NULL, id, mods | MOD_NOREPEAT, vk)` on a dedicated message-loop
  * thread (uses jna-platform `User32`/`Kernel32`, stdcall/x64-correct `WinUser.MSG`).
  *
- * Registration is all-or-nothing: if one combo is refused (usually already taken by another app), every previously
- * registered id is unregistered and [register] returns false with [failureReason]. The message queue is created
- * with `PeekMessage` before registration is reported ready, each worker has its own cancel flag and only the
- * still-current worker generation may reset shared state. `WM_HOTKEY` dispatches to the local callback map;
- * [unregisterAll] sets cancel, posts `WM_QUIT` to the owning thread and joins it.
+ * Registration is best-effort per combo: a refused combo (usually already taken by another app) is recorded in
+ * [failedCombos] while the remaining combos stay registered. If no combo at all could be registered, [register]
+ * returns false with [failureReason]; if only media keys were refused, [failureReason] stays null because the media
+ * session bridge covers them. The message queue is created with `PeekMessage` before registration is reported ready,
+ * each worker has its own cancel flag and only the still-current worker generation may reset shared state.
+ * `WM_HOTKEY` dispatches to the local callback map; [unregisterAll] sets cancel, posts `WM_QUIT` to the owning
+ * thread and joins it.
  */
 class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
     private val lock = Any()
     private val stateLock = Any()
     @Volatile private var active = false
     @Volatile private var failure: String? = null
+    @Volatile private var failed: List<String> = emptyList()
     @Volatile private var thread: Thread? = null
     @Volatile private var threadId: Int = 0
     @Volatile private var workerCancel: AtomicBoolean? = null
@@ -312,12 +329,14 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
     override val isSupported: Boolean get() = DesktopOs.current() == DesktopOs.WINDOWS
     override val isActive: Boolean get() = active
     override val failureReason: String? get() = failure
+    override val failedCombos: List<String> get() = failed
 
     override fun register(bindings: Map<String, () -> Unit>): Boolean {
         if (!isSupported) return false
         synchronized(lock) {
             stopLocked()
             failure = null
+            failed = emptyList()
             if (bindings.isEmpty()) {
                 failure = "no shortcuts configured"
                 return false
@@ -337,8 +356,10 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
             val ready = CountDownLatch(1)
             val succeeded = AtomicBoolean(false)
             val failReason = AtomicReference<String?>(null)
+            val refusedRef = AtomicReference<List<String>>(emptyList())
             val worker = Thread({
                 val registered = LinkedHashMap<Int, () -> Unit>()
+                val refused = ArrayList<String>()
                 try {
                     // Force creation of this thread's Win32 message queue so PostThreadMessage(WM_QUIT) always works.
                     val msg = WinUser.MSG()
@@ -349,7 +370,6 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
                         ready.countDown()
                         return@Thread
                     }
-                    var ok = true
                     for ((index, entry) in parsed.withIndex()) {
                         val id = index + 1
                         val spec = entry.first
@@ -357,19 +377,27 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
                             User32.INSTANCE.RegisterHotKey(null, id, spec.modifiers or MOD_NOREPEAT, spec.vk)
                         }.getOrDefault(false)
                         if (!accepted) {
-                            ok = false
-                            failReason.set("shortcut is already in use or refused: ${entry.third}")
-                            break
+                            refused.add(entry.third)
+                            continue
                         }
                         registered[id] = entry.second
                     }
-                    if (!ok) {
-                        for (id in registered.keys) runCatching { User32.INSTANCE.UnregisterHotKey(null, id) }
+                    refusedRef.set(refused.toList())
+                    if (registered.isEmpty()) {
+                        failReason.set(
+                            "shortcut is already in use or refused: ${refused.firstOrNull() ?: parsed.first().third}",
+                        )
                         ready.countDown()
                         return@Thread
                     }
+                    val refusedList = refused.toList()
+                    val nonMedia = refusedList.filterNot { it.startsWith("Media", ignoreCase = true) }
+                    val partialFailure = nonMedia.takeIf { it.isNotEmpty() }
+                        ?.let { "shortcut is already in use or refused: ${it.joinToString(", ")}" }
                     val published = synchronized(stateLock) {
                         if (generation == gen && !cancel.get()) {
+                            failed = refusedList
+                            if (partialFailure != null) failure = partialFailure
                             active = true
                             true
                         } else false
@@ -392,6 +420,7 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
                         }
                     }
                 } catch (t: Throwable) {
+                    refusedRef.set(refused.toList())
                     failReason.compareAndSet(null, "hotkey thread failed: ${t::class.simpleName}")
                     ready.countDown()
                 } finally {
@@ -414,6 +443,7 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
             ready.await(2_500, TimeUnit.MILLISECONDS)
             if (!succeeded.get()) {
                 stopLocked()
+                failed = refusedRef.get()
                 failure = failReason.get() ?: "hotkey registration timed out"
                 return false
             }
@@ -425,6 +455,7 @@ class WindowsGlobalHotkeys : GlobalHotkeyManager, AutoCloseable {
         synchronized(lock) {
             stopLocked()
             failure = null
+            failed = emptyList()
         }
     }
 

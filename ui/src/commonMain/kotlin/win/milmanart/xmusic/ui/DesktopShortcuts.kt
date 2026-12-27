@@ -13,6 +13,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.utf16CodePoint
 
 /** Keys that the app gives a meaning to inside its window. Everything else is left to the focused control. */
 enum class ShortcutKey { SPACE, ARROW_LEFT, ARROW_RIGHT, ARROW_UP, ARROW_DOWN, F, M, ESCAPE, OTHER }
@@ -55,6 +57,24 @@ fun shortcutKeyOf(key: Key): ShortcutKey = when (key) {
     Key.M -> ShortcutKey.M
     Key.Escape -> ShortcutKey.ESCAPE
     else -> ShortcutKey.OTHER
+}
+
+/** Platform fallback for layouts where the logical key or code point does not identify the physical shortcut key. */
+expect fun platformShortcutKey(event: KeyEvent): ShortcutKey
+
+/**
+ * Maps a Compose [KeyEvent] to a [ShortcutKey]. Uses the logical key first, then the typed code point (so
+ * `Ctrl+а` on the Russian layout and `ь` for mute work regardless of keyboard layout) and finally the platform
+ * fallback [platformShortcutKey] (AWT key code / extended key code on desktop).
+ */
+fun shortcutKeyOf(event: KeyEvent): ShortcutKey {
+    val primary = shortcutKeyOf(event.key)
+    if (primary != ShortcutKey.OTHER) return primary
+    return when (event.utf16CodePoint) {
+        'а'.code, 'А'.code, 'f'.code, 'F'.code -> ShortcutKey.F
+        'ь'.code, 'Ь'.code, 'm'.code, 'M'.code -> ShortcutKey.M
+        else -> platformShortcutKey(event)
+    }
 }
 
 /**
