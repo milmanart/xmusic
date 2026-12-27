@@ -1,8 +1,12 @@
 package win.milmanart.xmusic.desktop
 
+import win.milmanart.xmusic.AppLanguage
+import win.milmanart.xmusic.Lang
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class SmokeArgsTest {
     @Test
@@ -56,5 +60,62 @@ class SmokeArgsTest {
         assertEquals(DesktopSmokeArgs.MAX_SMOKE_EXIT_MS, DesktopSmokeArgs.parse(arrayOf("--smoke-exit-ms=600000"), null))
         // Overflowing number is not a valid Long -> ignored.
         assertNull(DesktopSmokeArgs.parse(arrayOf("--smoke-exit-ms=999999999999999999999"), null))
+    }
+
+    @Test
+    fun smokeBootstrapRedirectsLanguageAndRestoresOverride() {
+        val base = Files.createTempDirectory("xmusic-smoke-args-test-")
+        val fixture = base.resolve("normal-profile")
+        Files.createDirectories(fixture)
+        val normalLanguage = fixture.resolve("language.txt")
+        Files.writeString(normalLanguage, "ru", Charsets.UTF_8)
+        val prevProperty = System.getProperty(DesktopProfile.PROFILE_DIR_PROPERTY)
+        val prevLang = Lang.current
+        var firstSmoke: DesktopRunProfile? = null
+        var secondSmoke: DesktopRunProfile? = null
+        try {
+            System.setProperty(DesktopProfile.PROFILE_DIR_PROPERTY, fixture.toString())
+            // Success path: language changes land in the disposable smoke directory, not the old profile.
+            val first = DesktopRunProfile.open(smoke = true)
+            firstSmoke = first
+            var propertyInside: String? = null
+            withSmokeProfileOverride(first) {
+                propertyInside = System.getProperty(DesktopProfile.PROFILE_DIR_PROPERTY)
+                AppLanguage.refresh()
+                AppLanguage.setChoice("en")
+                assertEquals("en", AppLanguage.choice())
+            }
+            assertEquals(first.dir.toString(), propertyInside)
+            assertEquals(fixture.toString(), System.getProperty(DesktopProfile.PROFILE_DIR_PROPERTY))
+            assertEquals("ru", Files.readString(normalLanguage, Charsets.UTF_8), "old language.txt must stay unchanged")
+            assertTrue(Files.isRegularFile(first.dir.resolve("language.txt")), "smoke language choice goes to disposable dir")
+            assertEquals("en", Files.readString(first.dir.resolve("language.txt"), Charsets.UTF_8))
+
+            // Thrown construction path: the override is still restored and the old language.txt stays untouched.
+            val second = DesktopRunProfile.open(smoke = true)
+            secondSmoke = second
+            val thrown = runCatching {
+                withSmokeProfileOverride(second) {
+                    assertEquals(second.dir.toString(), System.getProperty(DesktopProfile.PROFILE_DIR_PROPERTY))
+                    AppLanguage.setChoice("ru")
+                    throw IllegalStateException("construction failed")
+                }
+            }
+            assertTrue(thrown.isFailure)
+            assertEquals(fixture.toString(), System.getProperty(DesktopProfile.PROFILE_DIR_PROPERTY))
+            assertEquals("ru", Files.readString(normalLanguage, Charsets.UTF_8), "old language.txt must stay unchanged on throw")
+            assertEquals("ru", Files.readString(second.dir.resolve("language.txt"), Charsets.UTF_8))
+        } finally {
+            Lang.set(prevLang)
+            if (prevProperty == null) System.clearProperty(DesktopProfile.PROFILE_DIR_PROPERTY)
+            else System.setProperty(DesktopProfile.PROFILE_DIR_PROPERTY, prevProperty)
+            runCatching { firstSmoke?.finish(true) }
+            runCatching { secondSmoke?.finish(true) }
+            runCatching {
+                Files.walk(base).use { stream ->
+                    stream.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } }
+                }
+            }
+        }
     }
 }

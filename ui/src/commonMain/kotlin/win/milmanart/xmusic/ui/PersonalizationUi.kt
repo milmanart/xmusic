@@ -42,14 +42,24 @@ fun PersonalizationSettingsCard(
     onExportBackup: (() -> Unit)? = null,
     onImportBackup: (() -> Unit)? = null,
     onExportActionLog: (() -> Unit)? = null,
+    statusText: String? = null,
+    storageAvailable: Boolean = true,
+    eraseDetail: String? = null,
 ) {
     val x = LocalX.current
     var confirmErase by remember { mutableStateOf(false) }
+    if (!storageAvailable) {
+        // Durable storage is unavailable: show the reason only, never offer mutating actions or the dialog.
+        Card(tr("Персонализация", "Personalization")) {
+            StatusLine(statusText ?: tr("Хранилище истории недоступно", "History storage unavailable"))
+        }
+        return
+    }
     Card(tr("Персонализация", "Personalization")) {
         SetRow(
             tr("История рекомендаций", "Recommendation history"),
-            tr("Предпочтения настроений синхронизируются с аккаунтом Connect; диагностические логи загружаются на Connect и удаляются вместе с историей",
-                "Mood preferences sync with your linked Connect account; diagnostic logs are uploaded to Connect and deleted with your history"),
+            tr("Предпочтения настроений синхронизируются с привязанным аккаунтом Connect; история хранится на этом устройстве, диагностические логи загружаются на Connect при включённой истории",
+                "Mood preferences sync with your linked Connect account; history is stored on this device and diagnostic logs are uploaded to Connect while history is on"),
         ) {
             Segment(listOf(false to tr("Выкл", "Off"), true to tr("Вкл", "On")), historyEnabled, onHistoryToggle)
         }
@@ -68,6 +78,8 @@ fun PersonalizationSettingsCard(
         }
         Spacer(Modifier.height(10.dp))
         Btn(tr("Очистить историю", "Erase history"), null, primary = false) { confirmErase = true }
+        statusText?.let { StatusLine(it) }
+        eraseDetail?.let { StatusLine(it) }
     }
     if (confirmErase) {
         Dialog(onDismissRequest = { confirmErase = false }) {
@@ -79,8 +91,8 @@ fun PersonalizationSettingsCard(
             ) {
                 Text(tr("Очистить историю?", "Erase history?"), style = t(17, FontWeight.SemiBold))
                 Text(
-                    tr("Все локальные события, оценки, обучающие примеры и веса теневой модели будут удалены.",
-                        "All local events, labels, training examples and shadow model weights will be deleted."),
+                    tr("Все локальные события, оценки, обучающие примеры и веса теневой модели будут удалены. Предпочтения настроений в привязанном аккаунте Connect и загруженная с этого устройства диагностика также будут удалены.",
+                        "All local events, labels, training examples and shadow model weights will be deleted. Mood preferences in the linked Connect account and diagnostics uploaded from this device will be deleted too."),
                     style = t(13, color = x.onSurfaceVariant),
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

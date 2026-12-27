@@ -5,6 +5,8 @@ import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.player.PlayerUi
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -16,6 +18,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -335,5 +338,50 @@ class DesktopSupportTest {
         } finally {
             Lang.set(prev)
         }
+    }
+
+    @Test
+    fun trayTooltipChangesLanguageWithoutPlaybackTick() {
+        val song = Song("unicode-track", "Ночная волна 🎵 — очень длинное название трека для проверки ограничения длины подсказки в системном трее")
+        val playingUi = PlayerUi(queue = listOf(song), index = 0, playing = true, wantPlay = true)
+        val pausedUi = playingUi.copy(playing = false, wantPlay = false)
+
+        val ruPlaying = trayTooltip(playingUi, "ru")
+        val enPlaying = trayTooltip(playingUi, "en")
+        assertTrue(ruPlaying.startsWith("xMusic — "), ruPlaying)
+        assertTrue(ruPlaying.contains("Ночная волна 🎵"), "Unicode title must survive: $ruPlaying")
+        assertTrue(ruPlaying.contains("воспроизводится"), ruPlaying)
+        assertFalse(ruPlaying.contains("playing"), ruPlaying)
+        assertTrue(enPlaying.contains("playing"), enPlaying)
+        assertFalse(enPlaying.contains("воспроизводится"), enPlaying)
+        assertNotEquals(ruPlaying, enPlaying, "language change must change the tooltip without a playback tick")
+        assertTrue(ruPlaying.length <= 120 && enPlaying.length <= 120, "tooltip length bound: ${ruPlaying.length}/${enPlaying.length}")
+
+        // Paused/playing UI state itself is unchanged by tooltip localization.
+        assertTrue(playingUi.playing)
+        assertTrue(playingUi.wantPlay)
+        val ruPaused = trayTooltip(pausedUi, "ru")
+        val enPaused = trayTooltip(pausedUi, "en")
+        assertTrue(ruPaused.contains("на паузе"), ruPaused)
+        assertTrue(enPaused.contains("paused"), enPaused)
+        assertFalse(ruPaused.contains("воспроизводится"), ruPaused)
+        assertFalse(enPaused.contains("playing"), enPaused)
+        assertFalse(pausedUi.playing)
+        assertFalse(pausedUi.wantPlay)
+
+        // Remote device name is preserved verbatim in both languages.
+        val remoteUi = playingUi.copy(remoteDevice = "Pixel 9 Pro")
+        val ruRemote = trayTooltip(remoteUi, "ru")
+        val enRemote = trayTooltip(remoteUi, "en")
+        assertTrue(ruRemote.contains(" • Pixel 9 Pro"), ruRemote)
+        assertTrue(enRemote.contains(" • Pixel 9 Pro"), enRemote)
+        assertEquals(ruRemote, enRemote, "remote name is not localized")
+
+        // Empty player only has the app name; title is bounded to 80 chars before the overall 120 cap.
+        assertEquals("xMusic", trayTooltip(PlayerUi(), "ru"))
+        val asciiLong = PlayerUi(queue = listOf(Song("long", "T".repeat(200))), index = 0, playing = false)
+        val bounded = trayTooltip(asciiLong, "en")
+        assertTrue(bounded.length <= 120, "bounded tooltip length=${bounded.length}")
+        assertFalse(bounded.contains("T".repeat(81)), "title must be truncated to 80 chars")
     }
 }

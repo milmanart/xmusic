@@ -2,17 +2,23 @@ package win.milmanart.xmusic.desktop
 
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -30,18 +36,20 @@ import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.connectHttpClient
-import win.milmanart.xmusic.releaseHttpClient
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.personalization.ChoiceTracker
 import win.milmanart.xmusic.personalization.ContextSnapshot
 import win.milmanart.xmusic.personalization.localCalendarOf
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.releaseHttpClient
+import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Per-process dependency graph of the unified desktop client (guest catalog by default, opt-in Connect).
@@ -53,21 +61,23 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 4. `createAudioEngine()` in a guarded attempt; on failure an [UnavailableAudioEngine] is used and
  *    `AUDIO_ENGINE` is registered as `Unavailable(RUNTIME_MISSING, ...)` - the app still browses the catalog.
  * 5. [DesktopPersonalizationService]: durable SQLite personalization store (`<profile>/personalization.db`,
- *    in-memory fallback), model registry, `ChoiceTracker`, `HomeSessionCoordinator` and local-only `Telemetry`
- *    installed before the player exists; `DesktopDownloads` under `<profile>/downloads` and `Player(yt, http,
+ *    fail-closed in-memory fallback), model registry, `ChoiceTracker`, `HomeSessionCoordinator` and token-owned
+ *    `Telemetry` installed before the player exists; the resolved Connect endpoint is configured before start and
+ *    the tracker is bound to the player. `DesktopDownloads` under `<profile>/downloads` and `Player(yt, http,
  *    engine)` with persisted quality/volume and the tracker attached; downloads are wired to the player.
- *    Offload/RTC, sign-in and update callbacks stay unwired; uploads only happen when opt-in Connect is ready.
  * 6. Opt-in Connect (`DesktopConnectConfig`): only when the profile explicitly configures a validated broker URL is
  *    a Connect session (separate WebSocket client + endpoint-scoped DPAPI secret store) created, attached to the
- *    player and started. A fresh profile keeps `connect = null` and opens no broker connection.
+ *    player and personalization before start.
  * 7. `DesktopIntegration` from `integrationFactory` (no-op by default/tests/smoke; production passes real OS
- *    adapters) with sleep inhibition bound to actual local playback.
+ *    adapters) with sleep inhibition bound to actual local playback, media buttons bound only for a supported
+ *    adapter, and the power monitor started once without a readiness precondition.
  * 8. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice, with `AUDIO_ENGINE`,
  *    `OFFLINE_DOWNLOADS`, `CONNECT_SYNC`, `PERSONALIZATION_SYNC` and OS integration keys following live runtime
  *    state.
  *
  * [shutdown] is deterministic, bounded, idempotent and thread-safe; [shutdownBlocking] is the wrapper for
- * non-suspending callers (window close, tray Quit, JVM shutdown hook).
+ * non-suspending callers (window close, tray Quit, JVM shutdown hook). Cleanup runs once on an independent job and
+ * all callers await the same completion result with their own budget.
  */
 class DesktopGraph private constructor(
     /** Effective isolated profile directory (`%LOCALAPPDATA%\xMusic-Unified`, macOS Application Support, etc.). */
@@ -88,8 +98,6 @@ class DesktopGraph private constructor(
     val yt: InnerTube,
     /** Durable personalization runtime (SQLite store, model registry, Home session, telemetry, Connect sync). */
     val personalization: DesktopPersonalizationService,
-    /** Choice tracker writing into [personalization]; attached to [player]. */
-    val choiceTracker: ChoiceTracker,
     /** The one player of the process (guest catalog, downloads attached, opt-in Connect, no offload). */
     val player: Player,
     /** OS integration bridges (real Windows adapters in production, no-op in tests/smoke/other OSes). */
@@ -113,45 +121,68 @@ class DesktopGraph private constructor(
     /** Broker endpoint fingerprint of the configured Connect URL, or null when Connect is not configured. */
     val connectEndpointId: String? get() = (connectConfig as? DesktopConnectConfig.Configured)?.endpointId
 
+    /** Current generation's tracker; rotates with the service boundary (erase/bind/wipe/toggle). */
+    val choiceTracker: ChoiceTracker get() = personalization.choiceTracker
+
     private val shutdownLock = Any()
     private var shutdownStarted = false
     private var shutdownComplete = false
+    private val shutdownCompletion = CompletableDeferred<Boolean>()
+    private val shutdownLaunchOnce = AtomicBoolean(false)
     private val engineCloseOnce = AtomicBoolean(false)
     @Volatile private var deviceErrorCode: Int? = null
-    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var connectObserver: Job? = null
+    private val backgroundJob = SupervisorJob()
+    private val backgroundScope = CoroutineScope(backgroundJob + Dispatchers.Default)
+    private var syncStatusObserver: Job? = null
     private var downloadsObserver: Job? = null
     private var sleepObserver: Job? = null
     private var mediaSessionObserver: Job? = null
+    private var resumeRestoreJob: Job? = null
     private var resumeSaveJob: Job? = null
     private val sleepHeld = AtomicBoolean(false)
     private val powerEventsStarted = AtomicBoolean(false)
+    private val suspended = AtomicBoolean(false)
+    private val powerResumeCounter = AtomicLong(0L)
+    private val mediaSessionBindFailed = AtomicBoolean(false)
+    private val visibilityLock = Any()
+    private var windowVisible = false
+
+    /** Test-only hook awaited at the entry of every periodic resume save task. */
+    @Volatile internal var beforePeriodicSave: suspend () -> Unit = {}
+
+    /** Test-only hook awaited immediately before the W3 close/drain call during shutdown. */
+    @Volatile internal var beforePersonalizationClose: suspend () -> Unit = {}
+
+    /** Number of accepted power-resume callbacks delivered to this graph (diagnostics/tests). */
+    internal val powerResumeCount: Long get() = powerResumeCounter.get()
+
+    /** True once the independent cleanup job has completed (regardless of whether it succeeded). */
+    internal val isShutdownFinished: Boolean get() = synchronized(shutdownLock) { shutdownComplete }
 
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
-        // Bind the opt-in Connect client to personalization (remote prefs.state + periodic prefs/analytics loops)
-        // and open the first Home recommendation session off the UI thread.
-        runCatching { personalization.attachConnect(connect) }
-            .onFailure { xlog("desktop: personalization Connect attach failed (${it::class.simpleName})") }
-        runCatching { personalization.onHomeForeground() }
-        // Auto-save the queue/position (paused) every 30 s, and restore a fresh local save on start unless an
-        // opt-in Connect session is linked (then the server resume wins; local save is a bounded fallback).
+        val connectUiFlow: StateFlow<ConnectUi> = connect?.ui ?: MutableStateFlow(ConnectUi())
+        // Resume: save the queue/position periodically, and restore a fresh local save on start unless an opt-in
+        // Connect session is linked (then the server resume wins; the local record is a bounded fallback).
         if (resumeEnabled) {
             resumeSaveJob = backgroundScope.launch {
-                while (true) {
-                    delay(DesktopResume.AUTO_SAVE_INTERVAL_MS)
-                    runCatching { DesktopResume.saveCurrent(prefs, player) }
-                }
+                runResumeSaveLoop(DesktopResume.AUTO_SAVE_INTERVAL_MS, beforeSave = {
+                    beforePeriodicSave()
+                }, save = {
+                    DesktopResume.saveCurrentSerial(prefs, player)
+                })
             }
-            val linked = connect?.ui?.value?.linked == true
-            if (!linked) {
-                runCatching { DesktopResume.restoreIfIdle(prefs, player) }
-            } else {
-                backgroundScope.launch {
-                    delay(RESUME_FALLBACK_MS)
-                    if (player.ui.value.current == null) {
-                        runCatching { DesktopResume.restoreIfIdle(prefs, player) }
-                    }
+            resumeRestoreJob = backgroundScope.launch {
+                val c = connect
+                if (c == null || c.ui.value.linked != true) {
+                    runCatching { DesktopResume.restorePending(prefs, player, c, linkedAtStart = false) }
+                        .onFailure { xlog("desktop: resume restore failed (${it::class.simpleName})") }
+                } else {
+                    runCatching {
+                        awaitLinkedResumeFallback(c.ui, RESUME_FALLBACK_MS) { linkedAtStart ->
+                            DesktopResume.restorePending(prefs, player, c, linkedAtStart = linkedAtStart)
+                        }
+                    }.onFailure { xlog("desktop: resume fallback failed (${it::class.simpleName})") }
                 }
             }
         }
@@ -161,15 +192,15 @@ class DesktopGraph private constructor(
                 runCatching { capabilities.set(FeatureKey.OFFLINE_DOWNLOADS, currentDownloadsState()) }
             }
         }
-        // Sleep inhibitor: acquired only while local audio really plays; released on pause/error/takeover/shutdown.
+        // Sleep inhibitor: acquired only while local audio really plays; released on pause/error/takeover/suspend/shutdown.
         if (integration.sleepInhibitor.isSupported) {
-            val connectUiFlow = connect?.ui ?: MutableStateFlow(ConnectUi())
             sleepObserver = backgroundScope.launch {
                 combine(player.ui, connectUiFlow) { ui, connectUi -> shouldInhibitSleep(ui, connectUi.remoteActive) }
                     .distinctUntilChanged()
                     .collect { want ->
-                        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return@collect
-                        if (want) {
+                        if (isShuttingDown()) return@collect
+                        val shouldHold = want && !suspended.get()
+                        if (shouldHold) {
                             if (sleepHeld.compareAndSet(false, true)) {
                                 val ok = runCatching { integration.sleepInhibitor.acquire("playback") }.getOrDefault(false)
                                 if (!ok) sleepHeld.set(false)
@@ -180,11 +211,12 @@ class DesktopGraph private constructor(
                     }
             }
         }
-        val c = connect
-        if (c != null) {
-            // Keep CONNECT_SYNC honest while the broker connects, drops, reconnects or the user signs out.
-            connectObserver = backgroundScope.launch {
-                c.ui.collect { ui ->
+        // Keep CONNECT_SYNC and PERSONALIZATION_SYNC honest from live Connect + committed history status, also
+        // in local-only mode so committing history/erase updates the capability without Connect.
+        syncStatusObserver = backgroundScope.launch {
+            combine(connectUiFlow, personalization.status) { ui, status -> ui to status }
+                .collect { (ui, status) ->
+                    if (isShuttingDown()) return@collect
                     runCatching {
                         capabilities.set(
                             FeatureKey.CONNECT_SYNC,
@@ -192,14 +224,13 @@ class DesktopGraph private constructor(
                         )
                         capabilities.set(
                             FeatureKey.PERSONALIZATION_SYNC,
-                            personalizationSyncState(personalization.historyEnabled(), ui),
+                            personalizationSyncStateFor(status, ui),
                         )
                     }
                 }
-            }
         }
         // OS media session (SMTC / Now Playing / MPRIS): media buttons drive the player; the current track + timeline
-        // are pushed to the OS and the session is cleared when nothing is loaded.
+        // are pushed to the OS and the session is cleared when nothing is loaded. Bind only for a supported adapter.
         if (integration.mediaSession.isSupported) {
             val bound = runCatching {
                 integration.mediaSession.bindButtons(
@@ -210,38 +241,49 @@ class DesktopGraph private constructor(
                     onSeek = { ms -> runCatching { player.seekTo(ms.coerceAtLeast(0L)) } },
                 )
             }.getOrDefault(false)
-            if (!bound) xlog("desktop: media session button binding did not start")
-            mediaSessionObserver = backgroundScope.launch {
-                combine(player.ui, player.progress) { ui, pr -> mediaSessionState(ui, pr) }
-                    .distinctUntilChanged()
-                    .collect { state ->
-                        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return@collect
-                        runCatching {
-                            if (state == null) integration.mediaSession.clear() else integration.mediaSession.update(state)
-                        }.onFailure { xlog("desktop: media session update failed (${it::class.simpleName})") }
-                    }
-            }
-        }
-        // Suspend/resume: pause local playback and drop sleep inhibition on suspend; refresh network/Connect and retry
-        // a failed audio output on resume. Never forces paused playback to start.
-        if (integration.powerEvents.isSupported) {
-            val started = runCatching {
-                integration.powerEvents.start(
-                    onSuspend = { runCatching { onPowerSuspend() } },
-                    onResume = { runCatching { onPowerResume() } },
-                )
-            }.getOrDefault(false)
-            if (started) {
-                powerEventsStarted.set(true)
+            if (!bound) {
+                xlog("desktop: media session button binding did not start")
+                mediaSessionBindFailed.set(true)
+                runCatching { (integration.mediaSession as? AutoCloseable)?.close() }
+                    .onFailure { xlog("desktop: failed media session bridge close failed (${it::class.simpleName})") }
+                refreshIntegrationCapabilities()
             } else {
-                xlog("desktop: power event monitor did not start")
+                mediaSessionObserver = backgroundScope.launch {
+                    combine(player.ui, player.progress) { ui, pr -> mediaSessionState(ui, pr) }
+                        .distinctUntilChanged()
+                        .collect { state ->
+                            if (isShuttingDown()) return@collect
+                            runCatching {
+                                if (state == null) integration.mediaSession.clear() else integration.mediaSession.update(state)
+                            }.onFailure { xlog("desktop: media session update failed (${it::class.simpleName})") }
+                        }
+                }
             }
         }
+        // Suspend/resume: always attempt to start the power monitor once (no readiness preflight); its Boolean result
+        // is the running state. Suspend pauses local playback and drops sleep inhibition; resume only refreshes
+        // network/Connect and never retries audio or starts playback.
+        val started = try {
+            integration.powerEvents.start(
+                onSuspend = { runCatching { onPowerSuspend() } },
+                onResume = { runCatching { onPowerResume() } },
+            )
+        } catch (t: Throwable) {
+            xlog("desktop: power event monitor start failed (${t::class.simpleName})")
+            false
+        }
+        powerEventsStarted.set(started)
+        if (!started && integration.powerEvents !== NoopPowerEventMonitor) {
+            xlog("desktop: power event monitor did not start")
+        }
+        // Initial visible session once (Home foreground session + network refresh).
+        onWindowVisible()
     }
 
     /** Suspend handler: pauses only local playback (never sends a remote pause) and releases the sleep inhibitor. */
     private fun onPowerSuspend() {
-        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return
+        if (isShuttingDown()) return
+        suspended.set(true)
         runCatching { player.pauseLocal() }
             .onFailure { xlog("desktop: pause on suspend failed (${it::class.simpleName})") }
         if (sleepHeld.compareAndSet(true, false)) {
@@ -250,21 +292,27 @@ class DesktopGraph private constructor(
         }
     }
 
-    /** Resume handler: foreground refresh (network/Connect) plus an output retry when the device had failed. */
+    /** Resume handler: network/Connect refresh only. Never retries the audio device, plays or publishes playing. */
     private fun onPowerResume() {
-        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return
-        onForeground()
-        if (player.ui.value.audioDeviceError != null) {
-            runCatching { player.retryAudioDevice() }
-                .onFailure { xlog("desktop: audio device retry on resume failed (${it::class.simpleName})") }
-        }
+        if (isShuttingDown()) return
+        suspended.set(false)
+        powerResumeCounter.incrementAndGet()
+        refreshNetworkAndConnect()
     }
 
-    /** True while the OS power-event monitor was started by this graph (diagnostics/tests). */
-    internal val powerEventsActive: Boolean get() = powerEventsStarted.get() && !isShutdownComplete()
+    private fun refreshNetworkAndConnect() {
+        runCatching { player.onNetworkChanged() }
+            .onFailure { xlog("desktop: network refresh failed (${it::class.simpleName})") }
+        runCatching { connect?.onForeground() }
+            .onFailure { xlog("desktop: Connect foreground failed (${it::class.simpleName})") }
+    }
+
+    /** True while the OS power-event monitor was started by this graph, still supported and not shutting down. */
+    internal val powerEventsActive: Boolean
+        get() = powerEventsStarted.get() && integration.powerEvents.isSupported && !isShuttingDown()
 
     private fun onAudioDeviceError(code: Int?) {
-        if (synchronized(shutdownLock) { shutdownStarted || shutdownComplete }) return
+        if (isShuttingDown()) return
         deviceErrorCode = code
         capsPlayback.set(code == null && engine !is UnavailableAudioEngine)
         // Advertised broker capabilities must follow real playback availability.
@@ -296,6 +344,20 @@ class DesktopGraph private constructor(
     /** Current `AUDIO_ENGINE` capability state (Ready while running with a real engine, Unknown after shutdown). */
     val audioEngineState: FeatureState get() = capabilities.get(FeatureKey.AUDIO_ENGINE)
 
+    private fun mediaSessionUnavailableState(): FeatureState = FeatureState.Unavailable(
+        ReasonCode.ADAPTER_NOT_WIRED,
+        if (Lang.isRu) "Системная медиасессия (SMTC/Now Playing/MPRIS) не подключена"
+        else "OS media session bridge (SMTC/Now Playing/MPRIS) is not wired",
+    )
+
+    private fun applyIntegrationCapabilities() {
+        val states = integration.capabilityStates().toMutableMap()
+        if (mediaSessionBindFailed.get()) {
+            states[FeatureKey.MEDIA_SESSION] = mediaSessionUnavailableState()
+        }
+        capabilities.setAll(states)
+    }
+
     /** Re-publishes localized capability descriptions after a runtime language switch (no restart required). */
     fun refreshCapabilitiesForLanguage() {
         if (isShutdownComplete()) return
@@ -313,14 +375,17 @@ class DesktopGraph private constructor(
         // Recompute the dynamic Connect/downloads/personalization states from the live objects so a language switch
         // never resets them.
         val connectState = connectCapabilityState(connectConfig, connect?.ui?.value, connectPersistent)
-        val personalizationState = personalizationSyncState(personalization.historyEnabled(), connect?.ui?.value)
+        val personalizationState = personalizationSyncStateFor(personalization.status.value, connect?.ui?.value)
         capabilities.setAll(desktopCapabilities(engineState, integration, connectState, currentDownloadsState(), personalizationState))
+        if (mediaSessionBindFailed.get()) {
+            runCatching { capabilities.set(FeatureKey.MEDIA_SESSION, mediaSessionUnavailableState()) }
+        }
     }
 
     /** Re-publishes OS integration capability states after a tray/hotkey adapter was installed or removed. */
     fun refreshIntegrationCapabilities() {
         if (isShutdownComplete()) return
-        runCatching { capabilities.setAll(integration.capabilityStates()) }
+        runCatching { applyIntegrationCapabilities() }
     }
 
     /** Re-publishes `PERSONALIZATION_SYNC` after the history switch was toggled in Settings. */
@@ -329,19 +394,50 @@ class DesktopGraph private constructor(
         runCatching {
             capabilities.set(
                 FeatureKey.PERSONALIZATION_SYNC,
-                personalizationSyncState(personalization.historyEnabled(), connect?.ui?.value),
+                personalizationSyncStateFor(personalization.status.value, connect?.ui?.value),
             )
         }
     }
 
     /**
-     * Called when the app window becomes foreground again: drops stale preloads on network changes and lets an
-     * opt-in Connect session probe its socket/reconnect. Never forces paused playback to start.
+     * Called on ordinary window focus/foreground: refreshes network state and lets an opt-in Connect session probe
+     * its socket/reconnect. Never forces paused playback to start and never starts a new Home session.
      */
     fun onForeground() {
-        if (isShutdownComplete()) return
-        runCatching { player.onNetworkChanged() }
-        runCatching { connect?.onForeground() }
+        if (isShuttingDown()) return
+        refreshNetworkAndConnect()
+    }
+
+    /**
+     * Called on an actual hidden -> visible window/tray transition (idempotent). Starts one fresh Home session and
+     * refreshes network/Connect. Repeated notifications while visible are a no-op.
+     */
+    fun onWindowVisible() {
+        if (isShuttingDown()) return
+        val transitioned = synchronized(visibilityLock) {
+            if (windowVisible) false else {
+                windowVisible = true
+                true
+            }
+        }
+        if (!transitioned) return
+        runCatching { personalization.onHomeForeground() }
+            .onFailure { xlog("desktop: Home foreground failed (${it::class.simpleName})") }
+        refreshNetworkAndConnect()
+    }
+
+    /** Called on a visible -> hidden window/tray transition (idempotent). Stops the active Home session. */
+    fun onBackground() {
+        if (isShuttingDown()) return
+        val transitioned = synchronized(visibilityLock) {
+            if (!windowVisible) false else {
+                windowVisible = false
+                true
+            }
+        }
+        if (!transitioned) return
+        runCatching { personalization.onBackground() }
+            .onFailure { xlog("desktop: Home background failed (${it::class.simpleName})") }
     }
 
     /** Human-readable (technical) reason when the native engine is unavailable; null when it is real. */
@@ -350,108 +446,190 @@ class DesktopGraph private constructor(
     /** Version string of the active engine, or `"unavailable"` for [UnavailableAudioEngine]. */
     val xcoreVersion: String get() = engine.version
 
-    /**
-     * Deterministic shutdown: stops the player (`player.shutdown()`, bounded by [PLAYER_SHUTDOWN_TIMEOUT_MS]),
-     * closes the OS integration bridges, closes this graph's audio engine exactly once, clears the session
-     * secret store, marks `AUDIO_ENGINE` as `Unknown`, releases this graph's reference to the shared HTTP
-     * client/OkHttp dispatcher/pool and flushes prefs.
-     *
-     * The cleanup itself runs in a [NonCancellable] background job from the first caller only, so cancelling a
-     * caller or hitting [timeoutMs] never leaves the engine or OkHttp threads behind and never blocks the caller
-     * past its budget. Concurrent callers wait (bounded by [timeoutMs]) for the cleanup to finish; later calls
-     * return immediately. Calling it twice is safe.
-     */
-    suspend fun shutdown(timeoutMs: Long = DEFAULT_SHUTDOWN_TIMEOUT_MS) {
-        val owner = synchronized(shutdownLock) {
-            when {
-                shutdownComplete -> return
-                shutdownStarted -> false
-                else -> {
-                    shutdownStarted = true
-                    true
-                }
-            }
+    private fun beginShutdown() {
+        val launch = synchronized(shutdownLock) {
+            shutdownStarted = true
+            shutdownLaunchOnce.compareAndSet(false, true)
         }
-        if (!owner) {
-            withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
-                while (!isShutdownComplete()) delay(10)
-            }
-            return
-        }
-        val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try {
+        if (!launch) return
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val ok = try {
                 withContext(NonCancellable) { runCleanup() }
-            } finally {
-                synchronized(shutdownLock) {
-                    shutdownComplete = true
-                    shutdownStarted = false
-                }
+            } catch (t: Throwable) {
+                xlog("desktop: shutdown failed (${t::class.simpleName})")
+                false
             }
+            synchronized(shutdownLock) { shutdownComplete = true }
+            shutdownCompletion.complete(ok)
         }
-        try {
-            withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) { cleanup.join() }
+    }
+
+    /**
+     * Deterministic bounded shutdown. Cleanup starts once on an independent IO job; every caller awaits the same
+     * completion value with its own budget. Returns true only when cleanup completed successfully within the budget.
+     * A caller timeout or cancellation never cancels the actual cleanup; a completed failure stays false forever.
+     */
+    suspend fun shutdown(timeoutMs: Long = DEFAULT_SHUTDOWN_TIMEOUT_MS): Boolean {
+        beginShutdown()
+        return try {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) { shutdownCompletion.await() } ?: false
         } catch (e: CancellationException) {
-            // Cleanup is owned by its own job and continues to completion.
+            // Cleanup is owned by its independent job and continues to completion.
             throw e
         }
     }
 
-    private suspend fun runCleanup() {
-        resumeSaveJob?.cancel()
+    private suspend fun runCleanup(): Boolean {
+        var ok = true
+        fun recordFailure(op: String, t: Throwable) {
+            ok = false
+            xlog("desktop: $op failed (${t::class.simpleName ?: "error"})")
+        }
+        suspend fun joinObserver(name: String, job: Job?) {
+            if (job == null) return
+            try {
+                job.cancelAndJoin()
+            } catch (t: Throwable) {
+                recordFailure(name, t)
+            }
+        }
+
+        // 1. Fence and join all observation jobs before touching shared resources.
+        joinObserver("media_session_observer", mediaSessionObserver)
+        mediaSessionObserver = null
+        joinObserver("sleep_observer", sleepObserver)
+        sleepObserver = null
+        joinObserver("downloads_observer", downloadsObserver)
+        downloadsObserver = null
+        joinObserver("sync_status_observer", syncStatusObserver)
+        syncStatusObserver = null
+        joinObserver("resume_restore", resumeRestoreJob)
+        resumeRestoreJob = null
+        joinObserver("resume_save", resumeSaveJob)
         resumeSaveJob = null
-        if (resumeEnabled) runCatching { DesktopResume.saveCurrent(prefs, player) }
-        val playerResult = withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) {
-            runCatching { player.shutdown() }
+
+        // 2. Release any held sleep inhibition.
+        if (sleepHeld.getAndSet(false)) {
+            try {
+                integration.sleepInhibitor.release()
+            } catch (t: Throwable) {
+                recordFailure("sleep release", t)
+            }
+        }
+
+        // 3. Final serial resume save while the player is still alive (after periodic saver joined).
+        if (resumeEnabled) {
+            try {
+                DesktopResume.saveCurrentSerial(prefs, player)
+            } catch (t: Throwable) {
+                recordFailure("final resume save", t)
+            }
+        }
+
+        // 4. Close OS integration outside locks and verify native SMTC teardown.
+        try {
+            integration.close()
+        } catch (t: Throwable) {
+            recordFailure("integration close", t)
+        }
+        powerEventsStarted.set(false)
+        val smtc = integration.mediaSession as? WindowsSmtcBridge
+        if (smtc != null && !smtc.teardownComplete) {
+            ok = false
+            xlog("desktop: media session teardown incomplete")
+        }
+
+        // 5. Stop personalization sync jobs, then shut down the player and dependent resources.
+        try {
+            personalization.stopSync()
+        } catch (t: Throwable) {
+            recordFailure("personalization stopSync", t)
+        }
+        val playerResult = try {
+            withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) { runCatching { player.shutdown() } }
+        } catch (t: Throwable) {
+            recordFailure("player shutdown", t)
+            null
         }
         if (playerResult == null) {
+            ok = false
             xlog("desktop: player shutdown timed out after $PLAYER_SHUTDOWN_TIMEOUT_MS ms")
         } else if (playerResult.isFailure) {
-            xlog("desktop: player shutdown failed (${playerResult.exceptionOrNull()?.let { it::class.simpleName }})")
+            recordFailure("player shutdown", playerResult.exceptionOrNull() ?: IllegalStateException("player shutdown"))
         }
-
-        // Player streams are closed; cancel queued downloads/transfers and wait (bounded) for their cleanup.
-        runCatching { withTimeoutOrNull(DOWNLOADS_SHUTDOWN_TIMEOUT_MS) { downloads.closeAndJoin(DOWNLOADS_SHUTDOWN_TIMEOUT_MS) } }
-            .onFailure { xlog("desktop: downloads shutdown failed (${it::class.simpleName})") }
-        downloadsObserver?.cancel()
-        downloadsObserver = null
-
-        // Stop capability observation, then close the opt-in Connect session (bounded wait for its coroutines).
-        connectObserver?.cancel()
-        connectObserver = null
+        try {
+            val downloadsResult = withTimeoutOrNull(DOWNLOADS_SHUTDOWN_TIMEOUT_MS) {
+                downloads.closeAndJoin(DOWNLOADS_SHUTDOWN_TIMEOUT_MS)
+            }
+            if (downloadsResult == null) {
+                ok = false
+                xlog("desktop: downloads shutdown timed out after $DOWNLOADS_SHUTDOWN_TIMEOUT_MS ms")
+            }
+        } catch (t: Throwable) {
+            recordFailure("downloads shutdown", t)
+        }
         val session = connectSession
         if (session != null) {
-            runCatching { withTimeoutOrNull(CONNECT_SHUTDOWN_TIMEOUT_MS) { session.client.closeAndJoin(CONNECT_SHUTDOWN_TIMEOUT_MS) } }
-            runCatching { session.close() }
-                .onFailure { xlog("desktop: Connect session close failed (${it::class.simpleName})") }
+            try {
+                val clientClosed = withTimeoutOrNull(CONNECT_SHUTDOWN_TIMEOUT_MS) {
+                    session.client.closeAndJoin(CONNECT_SHUTDOWN_TIMEOUT_MS)
+                }
+                if (clientClosed == null) {
+                    ok = false
+                    xlog("desktop: Connect client shutdown timed out after $CONNECT_SHUTDOWN_TIMEOUT_MS ms")
+                }
+            } catch (t: Throwable) {
+                recordFailure("Connect client shutdown", t)
+            }
+            try {
+                session.close()
+            } catch (t: Throwable) {
+                recordFailure("Connect session close", t)
+            }
         }
         backgroundScope.cancel()
-
-        // Flush telemetry, stop personalization loops and close the durable SQLite store.
-        runCatching { personalization.close() }
-            .onFailure { xlog("desktop: personalization close failed (${it::class.simpleName})") }
-
-        // Release any held sleep inhibition before closing the native bridge (which also joins its thread).
-        sleepObserver?.cancel()
-        sleepObserver = null
-        mediaSessionObserver?.cancel()
-        mediaSessionObserver = null
-        if (sleepHeld.getAndSet(false)) runCatching { integration.sleepInhibitor.release() }
-        powerEventsStarted.set(false)
-
-        runCatching { integration.close() }
-            .onFailure { xlog("desktop: integration close failed (${it::class.simpleName})") }
-
-        if (engineCloseOnce.compareAndSet(false, true)) {
-            runCatching { engine.close() }
-                .onFailure { xlog("desktop: audio engine close failed (${it::class.simpleName})") }
+        try {
+            val joined = withTimeoutOrNull(BACKGROUND_SHUTDOWN_TIMEOUT_MS) { backgroundJob.cancelAndJoin() }
+            if (joined == null) {
+                ok = false
+                xlog("desktop: background scope shutdown timed out after $BACKGROUND_SHUTDOWN_TIMEOUT_MS ms")
+            }
+        } catch (t: Throwable) {
+            recordFailure("background scope shutdown", t)
         }
 
-        // Closes the store's session state: RAM-only values are wiped; a persistent (DPAPI) store keeps its
-        // encrypted credential on disk until explicit sign-out calls clear().
-        runCatching { secrets.close() }
+        // 6. W3 close/drain (single owner of drain + SQLite close).
+        try {
+            beforePersonalizationClose()
+        } catch (t: Throwable) {
+            recordFailure("beforePersonalizationClose hook", t)
+        }
+        val drained = try {
+            personalization.closeAndDrain()
+        } catch (t: Throwable) {
+            recordFailure("personalization close", t)
+            false
+        }
+        if (!drained) {
+            ok = false
+            xlog("desktop: personalization close incomplete")
+        }
 
+        // 7. Engine (once), secrets, runtime capabilities, HTTP lease and prefs flush.
+        if (engineCloseOnce.compareAndSet(false, true)) {
+            try {
+                engine.close()
+            } catch (t: Throwable) {
+                recordFailure("audio engine close", t)
+            }
+        }
+        try {
+            secrets.close()
+        } catch (t: Throwable) {
+            recordFailure("secrets close", t)
+        }
         // Runtime-backed capabilities are no longer live after shutdown; do not keep stale Ready/Unavailable states.
-        runCatching {
+        try {
             capabilities.setAll(
                 listOf(
                     FeatureKey.AUDIO_ENGINE, FeatureKey.OFFLINE_DOWNLOADS, FeatureKey.CONNECT_SYNC,
@@ -459,31 +637,49 @@ class DesktopGraph private constructor(
                     FeatureKey.SYSTEM_TRAY, FeatureKey.GLOBAL_HOTKEYS, FeatureKey.MEDIA_SESSION, FeatureKey.SLEEP_INHIBIT,
                 ).associateWith { FeatureState.Unknown },
             )
+        } catch (t: Throwable) {
+            recordFailure("capabilities reset", t)
         }
-
-        // Releases this graph's HTTP client reference; a successor graph keeps the shared client alive.
-        runCatching { releaseHttpClient() }
-            .onFailure { xlog("desktop: releaseHttpClient failed (${it::class.simpleName})") }
-
-        runCatching { prefs.flush() }
-            .onFailure { xlog("desktop: prefs flush failed (${it::class.simpleName})") }
+        try {
+            releaseHttpClient()
+        } catch (t: Throwable) {
+            recordFailure("releaseHttpClient", t)
+        }
+        val flushed = try {
+            prefs.flush()
+        } catch (t: Throwable) {
+            recordFailure("prefs flush", t)
+            false
+        }
+        if (!flushed) {
+            ok = false
+            xlog("desktop: prefs flush failed")
+        }
+        return ok
     }
 
     /**
      * Blocking shutdown for the window close handler, the JVM shutdown hook and tests that are not in a
-     * coroutine. Waits at most [timeoutMs] for [shutdown] to finish; returns true when shutdown is complete.
+     * coroutine. Waits at most [timeoutMs] for cleanup; returns true only when cleanup completed successfully
+     * within the budget. A later call never turns a completed failure into true.
      */
     fun shutdownBlocking(timeoutMs: Long = DEFAULT_SHUTDOWN_TIMEOUT_MS): Boolean {
-        if (isShutdownComplete()) return true
-        return runBlocking {
-            withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
-                shutdown(timeoutMs)
-                isShutdownComplete()
-            } ?: isShutdownComplete()
+        beginShutdown()
+        return try {
+            runBlocking {
+                withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) { shutdownCompletion.await() } ?: false
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } catch (e: CancellationException) {
+            false
         }
     }
 
     private fun isShutdownComplete(): Boolean = synchronized(shutdownLock) { shutdownComplete }
+
+    private fun isShuttingDown(): Boolean = synchronized(shutdownLock) { shutdownStarted || shutdownComplete }
 
     override fun close() {
         shutdownBlocking()
@@ -505,13 +701,16 @@ class DesktopGraph private constructor(
         /** Upper bound for cancelling downloads worker operations during shutdown. */
         const val DOWNLOADS_SHUTDOWN_TIMEOUT_MS = 2_500L
 
+        /** Upper bound for joining the graph's own background scope during shutdown. */
+        const val BACKGROUND_SHUTDOWN_TIMEOUT_MS = 2_000L
+
         /** Default bound for the whole blocking/suspending shutdown (player wait + engine + HTTP + prefs). */
         const val DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000L
 
         const val PREF_AUDIO_VOLUME = "audio.volume"
         const val PREF_AUDIO_QUALITY = "audio.quality"
 
-        /** Default local output volume when `audio.volume` is absent or invalid (matches the Python desktop). */
+        /** Default local output volume when `audio.volume` is absent/invalid (matches the Python desktop). */
         const val DEFAULT_VOLUME = 0.8f
 
         /**
@@ -581,16 +780,18 @@ class DesktopGraph private constructor(
                 }
 
                 createdEngine = engine
-                // Durable personalization runtime (SQLite + model registry + Home session + local Telemetry); its
-                // Telemetry is installed before the player exists so playback events are recorded from the first tick.
+                // Durable personalization runtime (SQLite + model registry + Home session + token-owned Telemetry);
+                // endpoint is configured before start so the sync pump can validate scopes as soon as it binds.
                 val personalization = DesktopPersonalizationService(
                     profileDir = dir,
                     prefs = prefs,
                     connectProvider = { createdSession?.client },
                 )
                 createdPersonalization = personalization
+                if (resolvedConnect is DesktopConnectConfig.Configured) {
+                    personalization.configureEndpoint(resolvedConnect.endpointId)
+                }
                 personalization.start()
-                val tracker = personalization.choiceTracker
 
                 // Durable offline downloads under <profile>/downloads; playback uses the same xcore engine path.
                 val downloads = DesktopDownloads.create(
@@ -619,9 +820,10 @@ class DesktopGraph private constructor(
                     // Persist later user changes through the same atomic prefs file.
                     p.onVolumeChanged = { v -> prefs.put(PREF_AUDIO_VOLUME, v.toString()) }
                     p.onQualityChanged = { q -> prefs.put(PREF_AUDIO_QUALITY, q.name) }
-                    p.attachChoiceTracker(tracker)
                     createdPlayer = p
                 }
+                // Bind the current tracker and every rotated boundary tracker to the player.
+                personalization.bindTracker { tracker -> createdPlayer?.attachChoiceTracker(tracker) }
 
                 // Production passes DesktopIntegration.forCurrentOs(); tests/smoke default to honest no-ops.
                 val integration = integrationFactory()
@@ -636,7 +838,10 @@ class DesktopGraph private constructor(
                         prefs = prefs,
                         version = APP_VERSION,
                         capsProvider = { desktopDeviceCaps(capsPlayback.get()) },
-                        attach = { client -> player.attachConnect(client) },
+                        attach = { client ->
+                            player.attachConnect(client)
+                            personalization.attachSession(client)
+                        },
                         httpFactory = connectHttpFactory,
                         secretsFactory = connectSecretsFactory,
                     )
@@ -649,8 +854,8 @@ class DesktopGraph private constructor(
                     engineUnavailableReason = (engine as? UnavailableAudioEngine)?.reason,
                     deviceErrorCode = null,
                 )
-                val personalizationState = personalizationSyncState(
-                    personalization.historyEnabled(),
+                val personalizationState = personalizationSyncStateFor(
+                    personalization.status.value,
                     session?.client?.ui?.value,
                 )
                 capabilities.setAll(
@@ -667,7 +872,6 @@ class DesktopGraph private constructor(
                     http = http,
                     yt = yt,
                     personalization = personalization,
-                    choiceTracker = tracker,
                     player = player,
                     integration = integration,
                     downloads = downloads,
@@ -678,19 +882,52 @@ class DesktopGraph private constructor(
                     resumeEnabled = restoreResume,
                 )
             } catch (t: Throwable) {
-                // Stop the player ticker before closing its engine, then release downloads, Connect, native
-                // integration threads (sleep inhibitor worker) and the shared HTTP client reference.
-                // runCatching: an interrupted caller must not skip the remaining cleanup below.
+                // Same ownership ordering as normal shutdown: close integration, stop sync, shut down player,
+                // downloads, Connect session, drain personalization, close engine once, release HTTP lease.
                 runCatching {
-                    runBlocking {
-                        withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) { runCatching { createdPlayer?.shutdown() } }
+                    runBlocking(Dispatchers.IO) {
+                        withContext(NonCancellable) {
+                            val integration = createdIntegration
+                            if (integration != null) {
+                                runCatching { integration.close() }
+                                val smtc = integration.mediaSession as? WindowsSmtcBridge
+                                if (smtc != null && !smtc.teardownComplete) {
+                                    xlog("desktop: media session teardown incomplete")
+                                }
+                            }
+                            val personalization = createdPersonalization
+                            if (personalization != null) runCatching { personalization.stopSync() }
+                            val player = createdPlayer
+                            if (player != null) {
+                                runCatching {
+                                    withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) { runCatching { player.shutdown() } }
+                                }
+                            }
+                            val downloads = createdDownloads
+                            if (downloads != null) {
+                                runCatching {
+                                    withTimeoutOrNull(DOWNLOADS_SHUTDOWN_TIMEOUT_MS) {
+                                        downloads.closeAndJoin(DOWNLOADS_SHUTDOWN_TIMEOUT_MS)
+                                    }
+                                }
+                            }
+                            val session = createdSession
+                            if (session != null) {
+                                runCatching {
+                                    withTimeoutOrNull(CONNECT_SHUTDOWN_TIMEOUT_MS) {
+                                        session.client.closeAndJoin(CONNECT_SHUTDOWN_TIMEOUT_MS)
+                                    }
+                                }
+                                runCatching { session.close() }
+                            }
+                            if (personalization != null) {
+                                runCatching { personalization.closeAndDrain() }
+                            }
+                            val engine = createdEngine
+                            if (engine != null) runCatching { engine.close() }
+                        }
                     }
                 }
-                runCatching { createdSession?.close() }
-                runCatching { createdDownloads?.close() }
-                runCatching { createdPersonalization?.close() }
-                runCatching { createdIntegration?.close() }
-                runCatching { createdEngine?.close() }
                 runCatching { releaseHttpClient() }
                 throw t
             }
@@ -846,6 +1083,53 @@ class DesktopGraph private constructor(
 }
 
 /**
+ * Periodic auto-save loop for the resume record. The task body runs as one non-cancellable unit so a shutdown
+ * cancel/join waits for an in-flight save to finish before the final serial save runs; the next delay observes
+ * cancellation and ends the loop.
+ */
+internal suspend fun runResumeSaveLoop(
+    delayMs: Long,
+    beforeSave: suspend () -> Unit = {},
+    save: suspend () -> Unit,
+) {
+    while (currentCoroutineContext().isActive) {
+        delay(delayMs)
+        withContext(NonCancellable) {
+            try {
+                beforeSave()
+                save()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                xlog("desktop: periodic resume save failed (${t::class.simpleName})")
+            }
+        }
+    }
+}
+
+/**
+ * Bounded fallback for an initially linked Connect session: waits until the first welcome resolves (ready) or the
+ * session unlinks. Only a genuine timeout while still linked and not ready invokes [restore] with
+ * `linkedAtStart = true`; a ready (even empty) welcome ends this attempt without a local restore.
+ */
+internal suspend fun awaitLinkedResumeFallback(
+    connectUi: StateFlow<ConnectUi>,
+    timeoutMs: Long,
+    restore: suspend (linkedAtStart: Boolean) -> Unit,
+): Boolean {
+    val resolved = withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
+        connectUi.first { it.ready || !it.linked }
+    }
+    if (resolved != null) return false
+    val current = connectUi.value
+    if (current.linked && !current.ready) {
+        restore(true)
+        return true
+    }
+    return false
+}
+
+/**
  * System-only context for personalization decisions on desktop: local time/date/season from the OS clock and
  * timezone. Device sensors (pose/light/motion/charging/DND) are unknown — we never fabricate sensor data.
  */
@@ -869,24 +1153,58 @@ internal fun desktopContextSnapshot(
 }
 
 /**
- * Honest `PERSONALIZATION_SYNC` state, mirroring the Android host: unavailable when the owner turned history off,
- * Ready("Connect CRDT") while the opt-in Connect session is ready, waiting for the server when linked but not ready,
- * and sign-in required otherwise (fresh desktop profile, Connect not configured or not paired yet).
+ * Honest `PERSONALIZATION_SYNC` state. Compatibility overload delegates to the full overload with
+ * `persistent = true, bound = true, pending = false`.
  */
-fun personalizationSyncState(historyEnabled: Boolean, connectUi: ConnectUi?): FeatureState = when {
+fun personalizationSyncState(historyEnabled: Boolean, connectUi: ConnectUi?): FeatureState =
+    personalizationSyncState(historyEnabled, connectUi, persistent = true, bound = true, pending = false)
+
+/**
+ * Honest `PERSONALIZATION_SYNC` state for the desktop slice:
+ * - durable storage failed -> `Unavailable(IO_ERROR)`;
+ * - history turned off -> `Unavailable(DISABLED_BY_USER)`;
+ * - Connect unlinked -> `Unavailable(SIGN_IN_REQUIRED)`;
+ * - linked but offline, unbound, active server retry or cleanup pending -> `Unavailable(SERVICE_UNAVAILABLE)`;
+ * - only then `Ready("Connect CRDT")` for a persistent, healthy store.
+ */
+fun personalizationSyncState(
+    historyEnabled: Boolean,
+    connectUi: ConnectUi?,
+    persistent: Boolean,
+    bound: Boolean,
+    pending: Boolean,
+): FeatureState = when {
+    !persistent -> FeatureState.Unavailable(
+        ReasonCode.IO_ERROR,
+        tr("Хранилище истории недоступно", "History storage unavailable"),
+    )
     !historyEnabled -> FeatureState.Unavailable(
         ReasonCode.DISABLED_BY_USER,
-        if (Lang.isRu) "История рекомендаций выключена" else "Recommendation history is off",
+        tr("История рекомендаций выключена", "Recommendation history is off"),
     )
-    connectUi?.ready == true -> FeatureState.Ready("Connect CRDT")
-    connectUi?.linked == true -> FeatureState.Unavailable(
-        ReasonCode.SERVICE_UNAVAILABLE,
-        if (Lang.isRu) "Синхронизация рекомендаций ждёт сервер Connect"
-        else "Recommendation sync is waiting for the Connect server",
-    )
-    else -> FeatureState.Unavailable(
+    connectUi?.linked != true -> FeatureState.Unavailable(
         ReasonCode.SIGN_IN_REQUIRED,
-        if (Lang.isRu) "Привяжите устройство к Connect для синхронизации рекомендаций"
-        else "Pair this device with Connect to sync recommendations",
+        tr(
+            "Привяжите устройство к Connect для синхронизации рекомендаций",
+            "Pair this device with Connect to sync recommendations",
+        ),
     )
+    connectUi.ready != true || !bound || pending -> FeatureState.Unavailable(
+        ReasonCode.SERVICE_UNAVAILABLE,
+        tr(
+            "Синхронизация рекомендаций ждёт сервер Connect",
+            "Recommendation sync is waiting for the Connect server",
+        ),
+    )
+    else -> FeatureState.Ready("Connect CRDT")
 }
+
+/** Maps committed W3 history status + live Connect UI to the honest PERSONALIZATION_SYNC capability state. */
+internal fun personalizationSyncStateFor(status: DesktopHistoryStatus, connectUi: ConnectUi?): FeatureState =
+    personalizationSyncState(
+        historyEnabled = status.enabled,
+        connectUi = connectUi,
+        persistent = status.persistent && !status.failed,
+        bound = status.bound && !status.failed,
+        pending = status.pending || status.cleanupPending,
+    )
