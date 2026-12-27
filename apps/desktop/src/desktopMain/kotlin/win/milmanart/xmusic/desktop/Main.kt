@@ -13,6 +13,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,26 +36,30 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import win.milmanart.xmusic.AppLanguage
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.player.PlayerUi
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.App
 import win.milmanart.xmusic.ui.BackupPasswordDialog
 import win.milmanart.xmusic.ui.DarkX
-import win.milmanart.xmusic.ui.ModelsDevCard
-import win.milmanart.xmusic.ui.Page
 import win.milmanart.xmusic.ui.IconBtn
 import win.milmanart.xmusic.ui.LightX
 import win.milmanart.xmusic.ui.LocalX
+import win.milmanart.xmusic.ui.ModelsDevCard
+import win.milmanart.xmusic.ui.Page
 import win.milmanart.xmusic.ui.PersonalizationSettingsCard
 import win.milmanart.xmusic.ui.WindowKeyDispatcher
 import win.milmanart.xmusic.ui.XIcons
@@ -63,17 +68,20 @@ import win.milmanart.xmusic.ui.glass
 import win.milmanart.xmusic.ui.t
 import java.awt.Color as AwtColor
 import java.awt.Dimension
+import java.awt.GraphicsEnvironment
 import java.awt.Toolkit
-import java.awt.Window as AwtWindow
+import androidx.compose.ui.awt.ComposeWindow
 import java.awt.datatransfer.StringSelection
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
-import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
 import javax.swing.JFileChooser
+import javax.swing.JOptionPane
 import javax.swing.SwingUtilities
 import kotlin.math.round
 import kotlin.math.roundToInt
@@ -109,16 +117,20 @@ object DesktopSmokeArgs {
     }
 }
 
+/** Budget used by Main's single cleanup path when waiting for the graph's independent shutdown job. */
+internal const val DESKTOP_CLEANUP_SHUTDOWN_TIMEOUT_MS = DesktopGraph.DEFAULT_SHUTDOWN_TIMEOUT_MS
+
 /**
  * Entry point `win.milmanart.xmusic.desktop.MainKt` of the unified desktop client.
  *
  * Default launch: guest catalog (no account, `updates = null`, no sign-in callbacks), durable offline downloads,
- * auto-save/resume of the queue, single-instance guard, Windows tray/Prev/tooltip + opt-in global hotkeys +
- * sleep inhibition + SMTC media session + suspend/resume handling, and durable local personalization (SQLite
- * history, Home recommendations, shadow models, encrypted backup export/import, action log export). Connect is
- * opt-in (profile settings or `XMUSIC_CONNECT_URL`, absent by default); personalization sync/analytics upload start
- * only when that session is ready, and no production broker or update endpoint is compiled in. Smoke mode disables
- * Connect, resume and OS integration, starts on an empty Search page and exits with one metrics line.
+ * auto-save/resume of the queue, single-instance guard on the resolved profile, Windows tray/Prev/tooltip +
+ * opt-in global hotkeys + sleep inhibition + SMTC media session + suspend/resume handling, and durable local
+ * personalization (SQLite history, Home recommendations, shadow models, encrypted backup export/import, action log
+ * export). Connect is opt-in (profile settings or `XMUSIC_CONNECT_URL`, absent by default); personalization sync/
+ * analytics upload start only when that session is ready, and no production broker or update endpoint is compiled
+ * in. Smoke mode opens its own disposable profile before anything else, disables Connect, resume and OS integration,
+ * starts on an empty Search page and exits with one metrics line.
  */
 fun main(args: Array<String>) {
     // Captured as early as possible for first-frame / uptime metrics.
@@ -128,377 +140,681 @@ fun main(args: Array<String>) {
     configureWindowsTrustStore()
 
     val smokeMs = DesktopSmokeArgs.parse(args)
-    val smokePrinted = AtomicBoolean(false)
-    var createdGraph: DesktopGraph? = null
-    // Production launches are single-instance per isolated profile; a second launch wakes the running window and
-    // exits without creating a second graph (smoke runs intentionally bypass this test-harness guard).
-    val instanceLock: SingleInstanceLock? = if (smokeMs == null) {
-        runCatching { SingleInstanceLock(DesktopProfile.resolveProfileDir()) }.getOrNull()
-    } else null
-    if (instanceLock != null && !instanceLock.tryAcquire()) {
-        return
+    val smoke = smokeMs != null
+    // Open the run profile before lock, AppLanguage, graph or Compose (smoke gets a disposable tree).
+    val runProfile: DesktopRunProfile = try {
+        DesktopRunProfile.open(smoke)
+    } catch (t: Throwable) {
+        System.err.println(tr("Не удалось подготовить профиль", "Could not prepare profile"))
+        System.err.flush()
+        exitProcess(1)
     }
-    val shutdownHook = Thread({ createdGraph?.shutdownBlocking() }, "xmusic-desktop-shutdown")
-    runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
+    val smokePrinted = AtomicBoolean(false)
+    val exitCode: Int = try {
+        if (smoke) {
+            withSmokeProfileOverride(runProfile) {
+                runDesktopApp(smokeMs, runProfile, startedAtNanos, smokePrinted)
+            }
+        } else {
+            runDesktopApp(smokeMs, runProfile, startedAtNanos, smokePrinted)
+        }
+    } catch (t: Throwable) {
+        System.err.println("xMusic: failed (${t::class.simpleName ?: "error"})")
+        System.err.flush()
+        1
+    }
+    System.out.flush()
+    System.err.flush()
+    exitProcess(exitCode)
+}
 
+/**
+ * Redirects `DesktopProfile.PROFILE_DIR_PROPERTY` (also read by [AppLanguage]) to the disposable smoke directory
+ * for the whole run and restores the previous value afterwards, on success and on thrown construction.
+ */
+internal fun <T> withSmokeProfileOverride(profile: DesktopRunProfile, block: () -> T): T {
+    val previous = System.getProperty(DesktopProfile.PROFILE_DIR_PROPERTY)
+    System.setProperty(DesktopProfile.PROFILE_DIR_PROPERTY, profile.dir.toString())
     try {
-        // exitProcessOnExit = false: we shut the graph down ourselves and exit with a deterministic code.
-        application(exitProcessOnExit = false) {
-            // Smoke runs never contact a Connect broker or register with the OS, even when the profile/environment
-            // configures them; production uses the real Windows tray/hotkeys/sleep-inhibitor adapters.
-            val graph = remember {
-                DesktopGraph.create(
-                    connectConfig = if (smokeMs != null) DesktopConnectConfig.Disabled else null,
-                    integrationFactory = { if (smokeMs != null) DesktopIntegration.noop() else DesktopIntegration.forCurrentOs() },
-                    restoreResume = smokeMs == null,
-                ).also { createdGraph = it }
-            }
-            val initialSize = remember(graph) {
-                val restored = DesktopWindowSize.restore(graph.prefs)
-                DpSize(restored.width.dp, restored.height.dp)
-            }
-            val windowState = rememberWindowState(size = initialSize)
-            val windowIcon = remember { loadWindowIcon() }
-            val keyDispatcher = remember { WindowKeyDispatcher() }
-            val scope = rememberCoroutineScope()
-            val closing = remember { AtomicBoolean(false) }
-            val awtWindowRef = remember { AtomicReference<AwtWindow?>(null) }
+        return block()
+    } finally {
+        if (previous == null) System.clearProperty(DesktopProfile.PROFILE_DIR_PROPERTY)
+        else System.setProperty(DesktopProfile.PROFILE_DIR_PROPERTY, previous)
+    }
+}
 
-            fun shutdownAndExit() {
-                if (!closing.compareAndSet(false, true)) return
-                // Window-size persistence and bounded shutdown both run off the EDT.
-                scope.launch {
-                    withContext(Dispatchers.IO) {
-                        saveWindowSizeFromDp(graph.prefs, windowState.size)
-                        graph.shutdownBlocking()
-                    }
-                    exitApplication()
-                }
-            }
+/** Builds the graph on the launch thread; if invoked from the EDT it runs on IO instead of blocking the UI thread. */
+internal fun <T> runOnLaunchThread(block: () -> T): T =
+    if (SwingUtilities.isEventDispatchThread()) runBlocking(Dispatchers.IO) { block() } else block()
 
-            fun requestClose() {
-                // Close-to-tray needs both the explicit user preference and a really installed tray icon;
-                // otherwise closing the window exits (and always performs the bounded shutdown).
-                val win = awtWindowRef.get()
-                val hideToTray = smokeMs == null &&
-                    graph.prefs.get("ui.closeToTray") == "1" &&
-                    graph.integration.tray.isInstalled &&
-                    win != null
-                if (hideToTray) {
-                    SwingUtilities.invokeLater { runCatching { win.isVisible = false } }
-                    return
-                }
-                shutdownAndExit()
+private fun runDesktopApp(
+    smokeMs: Long?,
+    runProfile: DesktopRunProfile,
+    startedAtNanos: Long,
+    smokePrinted: AtomicBoolean,
+): Int {
+    val smoke = smokeMs != null
+    val windowSizeRef = AtomicReference<DpSize?>(null)
+    var exitCode = 0
+    var instanceLock: SingleInstanceLock? = null
+    var graph: DesktopGraph? = null
+    var shutdownHook: Thread? = null
+    try {
+        // AppLanguage may read language.txt from the resolved profile (smoke override is already active).
+        AppLanguage.refresh()
+        var proceed = true
+        if (!smoke) {
+            // Production: single-instance guard on the same resolved profile directory. Only contention returns 0;
+            // acquisition/open errors are reported and exit non-zero without creating a graph.
+            val lock = try {
+                SingleInstanceLock(runProfile.dir)
+            } catch (t: Throwable) {
+                showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"))
+                exitCode = 1
+                null
             }
-
-            Window(
-                onCloseRequest = { requestClose() },
-                state = windowState,
-                title = "xMusic",
-                icon = windowIcon,
-                onPreviewKeyEvent = keyDispatcher::dispatch,
-            ) {
-                val composeWindow = window
-                DisposableEffect(composeWindow) {
-                    awtWindowRef.set(composeWindow)
-                    instanceLock?.setActivateHandler {
-                        SwingUtilities.invokeLater {
-                            runCatching {
-                                composeWindow.isVisible = true
-                                composeWindow.isMinimized = false
-                                composeWindow.toFront()
-                                composeWindow.requestFocus()
-                            }
-                        }
-                    }
-                    val focusListener = object : WindowAdapter() {
-                        override fun windowGainedFocus(e: WindowEvent?) { graph.onForeground() }
-                    }
-                    composeWindow.addWindowFocusListener(focusListener)
-                    onDispose {
-                        instanceLock?.setActivateHandler(null)
-                        composeWindow.removeWindowFocusListener(focusListener)
-                        if (awtWindowRef.get() === composeWindow) awtWindowRef.set(null)
-                    }
+            if (lock == null) {
+                proceed = false
+            } else {
+                val acquired: Boolean? = try {
+                    lock.tryAcquire()
+                } catch (t: Throwable) {
+                    null
                 }
-                // OS integration activation is skipped in smoke runs (nothing registered with the OS).
-                LaunchedEffect(composeWindow) {
-                    if (smokeMs != null) return@LaunchedEffect
-                    val integration = graph.integration
-                    if (integration.tray.isSupported) {
-                        integration.tray.install(
-                            onShow = {
-                                SwingUtilities.invokeLater {
-                                    runCatching {
-                                        composeWindow.isVisible = true
-                                        composeWindow.isMinimized = false
-                                        composeWindow.toFront()
-                                        composeWindow.requestFocus()
-                                    }
-                                }
-                            },
-                            onQuit = { SwingUtilities.invokeLater { shutdownAndExit() } },
-                            onTogglePlay = { graph.player.toggle() },
-                            onNext = { graph.player.next() },
-                            onPrev = { graph.player.prev() },
-                        )
+                when (acquired) {
+                    null -> {
+                        runCatching { lock.close() }
+                        showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"))
+                        exitCode = 1
+                        proceed = false
                     }
-                    if (integration.tray.isInstalled) {
-                        launch {
-                            graph.player.ui.map { ui ->
-                                val title = ui.current?.title?.trim().orEmpty()
-                                val state = when {
-                                    ui.remoteDevice != null -> " • ${ui.remoteDevice}"
-                                    ui.playing -> " • playing"
-                                    ui.current != null -> " • paused"
-                                    else -> ""
-                                }
-                                ("xMusic" + (if (title.isNotEmpty()) " — ${title.take(80)}" else "") + state).take(120)
-                            }.distinctUntilChanged().collect { tip -> integration.tray.setTooltip(tip) }
-                        }
+                    false -> {
+                        // Another instance owns the profile; it was signalled to restore its window and we exit.
+                        runCatching { lock.close() }
+                        proceed = false
                     }
-                    // Global hotkeys are opt-in (prefs.json: hotkeys.enabled=1) to avoid surprising system-wide grabs.
-                    // Registration waits on the message-loop thread, so keep it off the Compose/EDT thread.
-                    if (graph.prefs.get("hotkeys.enabled") == "1") {
-                        withContext(Dispatchers.IO) {
-                            integration.hotkeys.register(
-                                DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) },
-                            )
-                        }
-                    }
-                    graph.refreshIntegrationCapabilities()
-                }
-                val savedTheme = remember(graph) { graph.prefs.get("ui.theme") ?: "system" }
-                LaunchedEffect(composeWindow, savedTheme) {
-                    composeWindow.minimumSize = Dimension(DesktopWindowSize.MIN_WIDTH, DesktopWindowSize.MIN_HEIGHT)
-                    // Match AWT window background to the theme to eliminate white flash on launch/resize.
-                    val bgColor = if (savedTheme == "light") LightX.bg else DarkX.bg
-                    composeWindow.background = AwtColor(bgColor.toArgb(), true)
-                }
-                // Re-publish localized capability messages immediately when the user switches language in Settings.
-                LaunchedEffect(Lang.current) {
-                    graph.refreshCapabilitiesForLanguage()
-                }
-                // Persist user resizes (debounced); the initial size is not re-written on every launch.
-                LaunchedEffect(windowState) {
-                    snapshotFlow { windowState.size }
-                        .drop(1)
-                        .collectLatest { size ->
-                            delay(600)
-                            withContext(Dispatchers.IO) { saveWindowSizeFromDp(graph.prefs, size) }
-                        }
-                }
-                // First rendered frame: measures startup and drives the smoke-exit metrics line.
-                LaunchedEffect(Unit) {
-                    withFrameNanos { }
-                    val firstFrameMs = (System.nanoTime() - startedAtNanos) / 1_000_000L
-                    if (smokeMs != null) {
-                        delay(smokeMs)
-                        val json = buildSmokeJson(
-                            pid = ProcessHandle.current().pid(),
-                            firstFrameMs = firstFrameMs,
-                            smokeMs = smokeMs,
-                            startedAtNanos = startedAtNanos,
-                            graph = graph,
-                        )
-                        if (smokePrinted.compareAndSet(false, true)) {
-                            println(json)
-                            System.out.flush()
-                        }
-                        withContext(Dispatchers.IO) { graph.shutdownBlocking() }
-                        exitApplication()
-                    }
-                }
-                // Durable personalization state (Settings → Personalization card, shadow model summary, Home recs).
-                var passwordDialogMode by remember { mutableStateOf<String?>(null) }
-                var historyEnabled by remember { mutableStateOf(graph.personalization.historyEnabled()) }
-                var dataGen by remember { mutableStateOf(graph.personalization.dataGeneration()) }
-                val homeRec by graph.personalization.homeSession.ui.collectAsState()
-                val shadowMetrics by graph.personalization.homeSession.metrics.collectAsState()
-                val lastSnapshot by graph.personalization.homeSession.lastSnapshot.collectAsState()
-                passwordDialogMode?.let { mode ->
-                    BackupPasswordDialog(
-                        isExport = mode == "export",
-                        onDismiss = { passwordDialogMode = null },
-                        onConfirm = { pwText ->
-                            passwordDialogMode = null
-                            val pw = pwText.toCharArray()
-                            scope.launch {
-                                withContext(Dispatchers.IO) {
-                                    try {
-                                        if (mode == "export") {
-                                            val chosen = chooseSaveFile(
-                                                tr("Сохранить копию истории", "Save history backup"),
-                                                "xmusic-analytics.xmbk",
-                                            )
-                                            if (chosen != null) {
-                                                val bytes = graph.personalization.exportBackup(pw).getOrNull()
-                                                if (bytes == null) {
-                                                    graph.player.showToast(tr("Ошибка экспорта копии", "Backup export failed"))
-                                                } else {
-                                                    runCatching { Files.write(chosen, bytes) }
-                                                        .onSuccess {
-                                                            graph.player.showToast(
-                                                                tr("Копия истории сохранена", "History backup saved"),
-                                                            )
-                                                        }
-                                                        .onFailure {
-                                                            graph.player.showToast(
-                                                                tr("Ошибка экспорта копии", "Backup export failed"),
-                                                            )
-                                                        }
-                                                }
-                                            }
-                                        } else {
-                                            val chosen = chooseOpenFile(tr("Выбрать копию истории", "Choose history backup"))
-                                            if (chosen != null) {
-                                                val bytes = runCatching { Files.readAllBytes(chosen) }.getOrNull()
-                                                val res = bytes?.let { graph.personalization.importBackup(it, pw) }
-                                                val imported = res?.getOrNull()
-                                                if (imported == null) {
-                                                    graph.player.showToast(
-                                                        tr("Ошибка восстановления копии", "Backup restore failed"),
-                                                    )
-                                                } else {
-                                                    dataGen = graph.personalization.dataGeneration()
-                                                    graph.player.showToast(
-                                                        tr(
-                                                            "Импортировано: ${imported.added} (дублей: ${imported.skippedDuplicates})",
-                                                            "Imported: ${imported.added} (skipped: ${imported.skippedDuplicates})",
-                                                        ),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    } finally {
-                                        pw.fill('\u0000')
-                                    }
-                                }
-                            }
-                        },
-                    )
-                }
-                var bannerDismissed by remember { mutableStateOf(false) }
-                val engineReason = graph.audioEngineUnavailableReason
-                Column(Modifier.fillMaxSize()) {
-                    if (engineReason != null && !bannerDismissed) {
-                        XTheme(savedTheme) {
-                            AudioEngineUnavailableBanner(
-                                reason = engineReason,
-                                onDismiss = { bannerDismissed = true },
-                            )
-                        }
-                    }
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                        App(
-                            yt = graph.yt,
-                            player = graph.player,
-                            prefs = graph.prefs,
-                            version = DesktopGraph.APP_VERSION,
-                            updates = null,
-                            connect = graph.connect,
-                            onCopyText = ::copyToDesktopClipboard,
-                            // Honest capability snapshot: the UI hides/blocks features that are not usable in this slice.
-                            capabilities = graph.capabilities,
-                            windowKeyDispatcher = keyDispatcher,
-                            // Smoke runs open Search (empty query) so no catalog request fires on boot.
-                            initialPage = if (smokeMs != null) Page.SEARCH else Page.HOME,
-                            desktopSettingsCard = { DesktopSettingsCard(graph) },
-                            homeRec = homeRec,
-                            onRecImpression = { pid ->
-                                graph.personalization.launch { graph.personalization.homeSession.markImpression(pid) }
-                            },
-                            onMoodChipsVisible = { sid, items ->
-                                graph.personalization.recordMoodImpressions(sid, items)
-                            },
-                            onCuratedTracks = { moodId, playlistId, trackIds ->
-                                graph.personalization.recordCuratedTracks(moodId, playlistId, trackIds)
-                            },
-                            onCandidatesDiscovered = { items ->
-                                graph.personalization.launch {
-                                    graph.personalization.recordCandidates(items)
-                                    runCatching { graph.personalization.homeSession.refreshIfEmpty() }
-                                }
-                            },
-                            personalizationCard = {
-                                PersonalizationSettingsCard(
-                                    historyEnabled = historyEnabled,
-                                    onHistoryToggle = { on ->
-                                        historyEnabled = on
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                graph.personalization.setHistoryEnabled(on)
-                                                graph.refreshPersonalizationCapability()
-                                            }
-                                        }
-                                    },
-                                    onEraseHistory = {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                val gen = graph.personalization.eraseHistoryAndServer()
-                                                withContext(Dispatchers.Main) {
-                                                    dataGen = gen
-                                                    graph.player.showToast(tr("История очищена", "History erased"))
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onExportBackup = { passwordDialogMode = "export" },
-                                    onImportBackup = { passwordDialogMode = "import" },
-                                    onExportActionLog = {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                val chosen = chooseSaveFile(
-                                                    tr("Сохранить журнал действий", "Save action log"),
-                                                    "xmusic-action-log.jsonl",
-                                                )
-                                                if (chosen != null) {
-                                                    val result = runCatching {
-                                                        Files.newOutputStream(chosen).use { out ->
-                                                            graph.personalization.exportActionLog(out)
-                                                        }
-                                                    }
-                                                    result
-                                                        .onSuccess { n ->
-                                                            graph.player.showToast(
-                                                                tr("Логи экспортированы ($n)", "Action logs exported ($n)"),
-                                                            )
-                                                        }
-                                                        .onFailure {
-                                                            graph.player.showToast(
-                                                                tr("Ошибка экспорта логов", "Action log export failed"),
-                                                            )
-                                                        }
-                                                }
-                                            }
-                                        }
-                                    },
-                                )
-                            },
-                            modelsDevCard = {
-                                ModelsDevCard(
-                                    metrics = shadowMetrics,
-                                    dataGeneration = dataGen,
-                                    lastSnapshot = lastSnapshot,
-                                )
-                            },
-                        )
+                    true -> {
+                        instanceLock = lock
                     }
                 }
             }
         }
+        if (proceed) {
+            val created = try {
+                runOnLaunchThread {
+                    DesktopGraph.create(
+                        profileDir = runProfile.dir,
+                        connectConfig = if (smoke) DesktopConnectConfig.Disabled else null,
+                        integrationFactory = { if (smoke) DesktopIntegration.noop() else DesktopIntegration.forCurrentOs() },
+                        restoreResume = !smoke,
+                    )
+                }
+            } catch (t: Throwable) {
+                showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
+                exitCode = 1
+                null
+            }
+            if (created != null) {
+                graph = created
+                val hook = Thread({ created.shutdownBlocking() }, "xmusic-desktop-shutdown")
+                shutdownHook = hook
+                runCatching { Runtime.getRuntime().addShutdownHook(hook) }
+                try {
+                    // exitProcessOnExit = false: cleanup and exit code are owned by the guarded path below.
+                    application(exitProcessOnExit = false) {
+                        DesktopApplicationContent(
+                            graph = created,
+                            smokeMs = smokeMs,
+                            startedAtNanos = startedAtNanos,
+                            smokePrinted = smokePrinted,
+                            instanceLock = instanceLock,
+                            windowSizeRef = windowSizeRef,
+                            exitApp = { exitApplication() },
+                        )
+                    }
+                } catch (t: Throwable) {
+                    showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
+                    exitCode = 1
+                }
+            }
+        }
+    } catch (t: Throwable) {
+        if (exitCode == 0) exitCode = 1
+        showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
     } finally {
-        // Idempotent: normally shutdown already completed in requestClose/smoke; this covers crashes and
-        // early exits. Bounded so a stuck component cannot keep the process alive.
-        createdGraph?.shutdownBlocking()
-        runCatching { instanceLock?.close() }
-        runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+        // One guarded cleanup path for UI close, startup failure, hook and normal return.
+        val g = graph
+        var finished = true
+        var shutdownOk = true
+        var timedOut = false
+        if (g != null) {
+            val size = windowSizeRef.get()
+            if (size != null) {
+                runCatching { runBlocking(Dispatchers.IO) { saveWindowSizeFromDp(g.prefs, size) } }
+            }
+            val ok = try {
+                g.shutdownBlocking(DESKTOP_CLEANUP_SHUTDOWN_TIMEOUT_MS)
+            } catch (t: Throwable) {
+                false
+            }
+            finished = g.isShutdownFinished
+            timedOut = !finished
+            shutdownOk = ok && finished
+            if (!shutdownOk) {
+                exitCode = 1
+                if (timedOut) {
+                    System.err.println(tr("Работа не завершена корректно", "Shutdown incomplete"))
+                } else {
+                    System.err.println(tr("Работа завершена с ошибкой", "Shutdown failed"))
+                }
+                System.err.flush()
+            }
+        }
+        if (smoke) {
+            // Finish smoke only after teardown: successful shutdown deletes the disposable tree; construction
+            // failure after unwinding does too. A failed/expired shutdown leaves the live profile untouched.
+            val finishOk = try {
+                if (g == null) runProfile.finish(true) else runProfile.finish(shutdownOk)
+            } catch (t: Throwable) {
+                false
+            }
+            if (g != null && shutdownOk && !finishOk) {
+                exitCode = 1
+                System.err.println(tr("Не удалось удалить временный профиль", "Could not remove temporary profile"))
+                System.err.flush()
+            }
+        }
+        val lock = instanceLock
+        if (lock != null) {
+            val live = g != null && !finished
+            if (!live) {
+                runCatching { lock.close() }
+            }
+            // While resources are still live the production lock stays held (never delete a live profile).
+        }
+        shutdownHook?.let { hook -> runCatching { Runtime.getRuntime().removeShutdownHook(hook) } }
         System.out.flush()
         System.err.flush()
     }
-    // All cleanup is done and stdout is flushed; exit explicitly with code 0 so AWT/Swing helper threads
-    // can never keep the smoke process alive.
-    exitProcess(0)
+    return exitCode
+}
+
+private fun showStartupFailure(message: String) {
+    System.err.println(message)
+    System.err.flush()
+}
+
+/** Shared window visibility transition: samples `isVisible && !isMinimized` on the EDT. */
+internal fun sampleWindowVisibility(graph: DesktopGraph, win: ComposeWindow) {
+    val apply = Runnable {
+        val visible = runCatching { win.isVisible && !win.isMinimized }.getOrDefault(false)
+        if (visible) graph.onWindowVisible() else graph.onBackground()
+    }
+    if (SwingUtilities.isEventDispatchThread()) apply.run() else runCatching { SwingUtilities.invokeLater(apply) }
+}
+
+/** Tray Show / single-instance restore: restores the window and runs the shared visibility transition. */
+internal fun restoreMainWindow(graph: DesktopGraph, win: ComposeWindow) {
+    val apply = Runnable {
+        runCatching {
+            win.isVisible = true
+            win.isMinimized = false
+            win.toFront()
+            win.requestFocus()
+        }
+        sampleWindowVisibility(graph, win)
+    }
+    if (SwingUtilities.isEventDispatchThread()) apply.run() else runCatching { SwingUtilities.invokeLater(apply) }
+}
+
+/** Close-to-tray hide: hides the window and runs the shared visibility transition. */
+internal fun hideMainWindowToTray(graph: DesktopGraph, win: ComposeWindow) {
+    val apply = Runnable {
+        runCatching { win.isVisible = false }
+        sampleWindowVisibility(graph, win)
+    }
+    if (SwingUtilities.isEventDispatchThread()) apply.run() else runCatching { SwingUtilities.invokeLater(apply) }
+}
+
+@Composable
+private fun DesktopApplicationContent(
+    graph: DesktopGraph,
+    smokeMs: Long?,
+    startedAtNanos: Long,
+    smokePrinted: AtomicBoolean,
+    instanceLock: SingleInstanceLock?,
+    windowSizeRef: AtomicReference<DpSize?>,
+    exitApp: () -> Unit,
+) {
+    val smoke = smokeMs != null
+    val scope = rememberCoroutineScope()
+    val closing = remember { AtomicBoolean(false) }
+    fun exitOnce() {
+        if (closing.compareAndSet(false, true)) exitApp()
+    }
+
+    val initialSize = remember(graph) {
+        val restored = DesktopWindowSize.restore(graph.prefs)
+        DpSize(restored.width.dp, restored.height.dp)
+    }
+    val windowState = rememberWindowState(size = initialSize)
+    SideEffect { windowSizeRef.set(windowState.size) }
+    val windowIcon = remember { loadWindowIcon() }
+    val keyDispatcher = remember { WindowKeyDispatcher() }
+    val awtWindowRef = remember { AtomicReference<ComposeWindow?>(null) }
+
+    fun requestClose() {
+        // Close-to-tray needs both the explicit user preference and a really installed tray icon;
+        // otherwise closing the window exits (and always performs the bounded cleanup path).
+        val win = awtWindowRef.get()
+        val hideToTray = !smoke &&
+            graph.prefs.get("ui.closeToTray") == "1" &&
+            graph.integration.tray.isInstalled &&
+            win != null
+        if (hideToTray) {
+            hideMainWindowToTray(graph, win)
+            return
+        }
+        exitOnce()
+    }
+
+    Window(
+        onCloseRequest = { requestClose() },
+        state = windowState,
+        title = "xMusic",
+        icon = windowIcon,
+        onPreviewKeyEvent = keyDispatcher::dispatch,
+    ) {
+        val composeWindow = window
+        val composeWindowRef = composeWindow
+        DisposableEffect(composeWindowRef) {
+            awtWindowRef.set(composeWindowRef)
+            instanceLock?.setActivateHandler { runCatching { restoreMainWindow(graph, composeWindowRef) } }
+            val componentListener = object : ComponentAdapter() {
+                override fun componentShown(e: ComponentEvent?) { sampleWindowVisibility(graph, composeWindowRef) }
+                override fun componentHidden(e: ComponentEvent?) { sampleWindowVisibility(graph, composeWindowRef) }
+            }
+            val windowListener = object : WindowAdapter() {
+                override fun windowIconified(e: WindowEvent?) { sampleWindowVisibility(graph, composeWindowRef) }
+                override fun windowDeiconified(e: WindowEvent?) { sampleWindowVisibility(graph, composeWindowRef) }
+                // Ordinary focus gain refreshes network/Connect only; never starts a new Home session.
+                override fun windowGainedFocus(e: WindowEvent?) { graph.onForeground() }
+            }
+            composeWindowRef.addComponentListener(componentListener)
+            composeWindowRef.addWindowListener(windowListener)
+            onDispose {
+                instanceLock?.setActivateHandler(null)
+                composeWindowRef.removeComponentListener(componentListener)
+                composeWindowRef.removeWindowListener(windowListener)
+                if (awtWindowRef.get() === composeWindowRef) awtWindowRef.set(null)
+            }
+        }
+        // OS integration activation is skipped in smoke runs (nothing registered with the OS).
+        LaunchedEffect(composeWindowRef) {
+            if (smoke) return@LaunchedEffect
+            val integration = graph.integration
+            if (integration.tray.isSupported) {
+                integration.tray.install(
+                    onShow = { runCatching { restoreMainWindow(graph, composeWindowRef) } },
+                    onQuit = { SwingUtilities.invokeLater { exitOnce() } },
+                    onTogglePlay = { graph.player.toggle() },
+                    onNext = { graph.player.next() },
+                    onPrev = { graph.player.prev() },
+                )
+            }
+            if (integration.tray.isInstalled) {
+                launch {
+                    combine(graph.player.ui, snapshotFlow { Lang.current }) { ui, lang -> trayTooltip(ui, lang) }
+                        .distinctUntilChanged()
+                        .collect { tip -> runCatching { integration.tray.setTooltip(tip) } }
+                }
+            }
+            // Global hotkeys are opt-in (prefs.json: hotkeys.enabled=1) to avoid surprising system-wide grabs.
+            // Registration waits on the message-loop thread, so keep it off the Compose/EDT thread.
+            if (graph.prefs.get("hotkeys.enabled") == "1") {
+                withContext(Dispatchers.IO) {
+                    integration.hotkeys.register(
+                        DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) },
+                    )
+                }
+            }
+            graph.refreshIntegrationCapabilities()
+        }
+        val savedTheme = remember(graph) { graph.prefs.get("ui.theme") ?: "system" }
+        LaunchedEffect(composeWindowRef, savedTheme) {
+            composeWindowRef.minimumSize = Dimension(DesktopWindowSize.MIN_WIDTH, DesktopWindowSize.MIN_HEIGHT)
+            // Match AWT window background to the theme to eliminate white flash on launch/resize.
+            val bgColor = if (savedTheme == "light") LightX.bg else DarkX.bg
+            composeWindowRef.background = AwtColor(bgColor.toArgb(), true)
+        }
+        // Re-publish localized capability messages immediately when the user switches language in Settings.
+        LaunchedEffect(Lang.current) {
+            graph.refreshCapabilitiesForLanguage()
+        }
+        // Persist user resizes (debounced); the initial size is not re-written on every launch.
+        LaunchedEffect(windowState) {
+            snapshotFlow { windowState.size }
+                .drop(1)
+                .collectLatest { size ->
+                    delay(600)
+                    withContext(Dispatchers.IO) { saveWindowSizeFromDp(graph.prefs, size) }
+                }
+        }
+        // First rendered frame: measures startup and drives the smoke-exit metrics line.
+        LaunchedEffect(Unit) {
+            withFrameNanos { }
+            val firstFrameMs = (System.nanoTime() - startedAtNanos) / 1_000_000L
+            if (smokeMs != null) {
+                delay(smokeMs)
+                val json = buildSmokeJson(
+                    pid = ProcessHandle.current().pid(),
+                    firstFrameMs = firstFrameMs,
+                    smokeMs = smokeMs,
+                    startedAtNanos = startedAtNanos,
+                    graph = graph,
+                )
+                if (smokePrinted.compareAndSet(false, true)) {
+                    println(json)
+                    System.out.flush()
+                }
+                exitOnce()
+            }
+        }
+
+        // Durable personalization state (Settings -> Personalization card, shadow model summary, Home recs).
+        var passwordDialogMode by remember { mutableStateOf<String?>(null) }
+        val historyStatus by graph.personalization.status.collectAsState()
+        val confirmedErase by graph.personalization.confirmedErase.collectAsState()
+        val homeCoordinator by graph.personalization.home.collectAsState()
+        val currentHome = homeCoordinator
+        val generation = historyStatus.generation
+        // Key collection by coordinator instance + generation; a new coordinator immediately drops old card,
+        // metrics and snapshot instead of waiting for the first emission of the new flow.
+        val homeRecState = remember(currentHome, generation) { mutableStateOf(currentHome.ui.value) }
+        val shadowMetricsState = remember(currentHome, generation) { mutableStateOf(currentHome.metrics.value) }
+        val lastSnapshotState = remember(currentHome, generation) { mutableStateOf(currentHome.lastSnapshot.value) }
+        LaunchedEffect(currentHome, generation) {
+            currentHome.ui.collect { homeRecState.value = it }
+        }
+        LaunchedEffect(currentHome, generation) {
+            currentHome.metrics.collect { shadowMetricsState.value = it }
+        }
+        LaunchedEffect(currentHome, generation) {
+            currentHome.lastSnapshot.collect { lastSnapshotState.value = it }
+        }
+        val homeRec = homeRecState.value
+        val shadowMetrics = shadowMetricsState.value
+        val lastSnapshot = lastSnapshotState.value
+
+        var observedPendingGen by remember(historyStatus.generation) {
+            mutableStateOf(
+                historyStatus.generation.takeIf {
+                    historyStatus.persistent && !historyStatus.failed && historyStatus.pending
+                },
+            )
+        }
+        var locallyErasedGen by remember { mutableStateOf<Long?>(null) }
+        LaunchedEffect(historyStatus.generation, historyStatus.pending, historyStatus.persistent, historyStatus.failed, confirmedErase) {
+            if (historyStatus.persistent && !historyStatus.failed && historyStatus.pending) {
+                observedPendingGen = historyStatus.generation
+            }
+        }
+        val cardUi = desktopPersonalizationCard(
+            status = historyStatus,
+            confirmedErase = confirmedErase,
+            observedPendingGeneration = observedPendingGen,
+            locallyErasedGeneration = locallyErasedGen,
+            ru = Lang.isRu,
+        )
+        LaunchedEffect(cardUi.storageAvailable) {
+            if (!cardUi.storageAvailable) passwordDialogMode = null
+        }
+
+        if (passwordDialogMode != null && cardUi.storageAvailable) {
+            val mode = passwordDialogMode!!
+            BackupPasswordDialog(
+                isExport = mode == "export",
+                onDismiss = { passwordDialogMode = null },
+                onConfirm = { pwText ->
+                    passwordDialogMode = null
+                    val pw = pwText.toCharArray()
+                    val ru = Lang.isRu
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                if (mode == "export") {
+                                    val chosen = chooseSaveFile(
+                                        tr("Сохранить копию истории", "Save history backup"),
+                                        "xmusic-analytics.xmbk",
+                                    ) ?: return@withContext
+                                    val result = runCatching {
+                                        DesktopExportFiles.write(
+                                            profile = graph.profileDir,
+                                            destination = chosen,
+                                            confirm = { path -> confirmReplaceExistingFile(path) },
+                                            emit = { out ->
+                                                val bytes = graph.personalization.exportBackup(pw).getOrThrow()
+                                                out.write(bytes)
+                                                bytes.size
+                                            },
+                                        )
+                                    }
+                                    result
+                                        .onSuccess { written ->
+                                            if (written != null) {
+                                                graph.player.showToast(
+                                                    tr("Копия истории сохранена", "History backup saved"),
+                                                )
+                                            }
+                                        }
+                                        .onFailure { err ->
+                                            graph.player.showToast(backupExportErrorMessage(err, ru))
+                                        }
+                                } else {
+                                    val chosen = chooseOpenFile(
+                                        tr("Выбрать копию истории", "Choose history backup"),
+                                    ) ?: return@withContext
+                                    val result = runCatching {
+                                        val bytes = DesktopExportFiles.readBackup(chosen)
+                                        graph.personalization.importBackup(bytes, pw).getOrThrow()
+                                    }
+                                    result
+                                        .onSuccess { imported ->
+                                            graph.player.showToast(
+                                                tr(
+                                                    "Импортировано: ${imported.added} (дублей: ${imported.skippedDuplicates})",
+                                                    "Imported: ${imported.added} (skipped: ${imported.skippedDuplicates})",
+                                                ),
+                                            )
+                                        }
+                                        .onFailure { err ->
+                                            graph.player.showToast(backupImportErrorMessage(err, ru))
+                                        }
+                                }
+                            }
+                        } finally {
+                            pw.fill('\u0000')
+                        }
+                    }
+                },
+            )
+        }
+
+        var bannerDismissed by remember { mutableStateOf(false) }
+        val engineReason = graph.audioEngineUnavailableReason
+        Column(Modifier.fillMaxSize()) {
+            if (engineReason != null && !bannerDismissed) {
+                XTheme(savedTheme) {
+                    AudioEngineUnavailableBanner(
+                        reason = engineReason,
+                        onDismiss = { bannerDismissed = true },
+                    )
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                App(
+                    yt = graph.yt,
+                    player = graph.player,
+                    prefs = graph.prefs,
+                    version = DesktopGraph.APP_VERSION,
+                    updates = null,
+                    connect = graph.connect,
+                    onCopyText = ::copyToDesktopClipboard,
+                    // Honest capability snapshot: the UI hides/blocks features that are not usable in this slice.
+                    capabilities = graph.capabilities,
+                    windowKeyDispatcher = keyDispatcher,
+                    // Smoke runs open Search (empty query) so no catalog request fires on boot.
+                    initialPage = if (smoke) Page.SEARCH else Page.HOME,
+                    desktopSettingsCard = { DesktopSettingsCard(graph) },
+                    homeRec = homeRec,
+                    onRecImpression = { pid ->
+                        val target = currentHome
+                        val targetGen = generation
+                        val live = graph.personalization.home.value
+                        if (target === live &&
+                            graph.personalization.status.value.generation == targetGen &&
+                            live.ui.value.predictionId == pid
+                        ) {
+                            graph.personalization.launch {
+                                val now = graph.personalization.home.value
+                                if (now === target &&
+                                    graph.personalization.status.value.generation == targetGen &&
+                                    now.ui.value.predictionId == pid
+                                ) {
+                                    now.markImpression(pid)
+                                }
+                            }
+                        }
+                    },
+                    onMoodChipsVisible = { sid, items ->
+                        val target = currentHome
+                        val targetGen = generation
+                        val live = graph.personalization.home.value
+                        if (target === live &&
+                            graph.personalization.status.value.generation == targetGen &&
+                            live.ui.value.sessionId == sid
+                        ) {
+                            graph.personalization.launch {
+                                val now = graph.personalization.home.value
+                                if (now === target &&
+                                    graph.personalization.status.value.generation == targetGen &&
+                                    now.ui.value.sessionId == sid
+                                ) {
+                                    graph.personalization.recordMoodImpressions(sid, items)
+                                }
+                            }
+                        }
+                    },
+                    onCuratedTracks = { moodId, playlistId, trackIds ->
+                        graph.personalization.recordCuratedTracks(moodId, playlistId, trackIds)
+                    },
+                    onCandidatesDiscovered = { items ->
+                        graph.personalization.launch {
+                            graph.personalization.recordCandidates(items)
+                            runCatching { graph.personalization.home.value.refreshIfEmpty() }
+                        }
+                    },
+                    personalizationCard = {
+                        PersonalizationSettingsCard(
+                            historyEnabled = historyStatus.enabled,
+                            onHistoryToggle = { on ->
+                                val deferred = graph.personalization.requestHistory(on)
+                                scope.launch {
+                                    val result = deferred.await()
+                                    if (result.isFailure) {
+                                        graph.player.showToast(
+                                            tr("Хранилище истории недоступно", "History storage unavailable"),
+                                        )
+                                    }
+                                }
+                            },
+                            onEraseHistory = {
+                                val deferred = graph.personalization.requestErase()
+                                val ru = Lang.isRu
+                                scope.launch {
+                                    val result = deferred.await()
+                                    result.onSuccess { gen ->
+                                        locallyErasedGen = gen
+                                        val statusNow = graph.personalization.status.value
+                                        val cardNow = desktopPersonalizationCard(
+                                            status = statusNow,
+                                            confirmedErase = graph.personalization.confirmedErase.value,
+                                            observedPendingGeneration = observedPendingGen,
+                                            locallyErasedGeneration = gen,
+                                            ru = ru,
+                                        )
+                                        val text = if (!cardNow.storageAvailable) {
+                                            if (ru) "Хранилище истории недоступно" else "History storage unavailable"
+                                        } else {
+                                            cardNow.eraseLines.joinToString(" · ").ifBlank {
+                                                if (ru) "История удалена на этом устройстве"
+                                                else "History erased on this device"
+                                            }
+                                        }
+                                        graph.player.showToast(text)
+                                    }.onFailure {
+                                        graph.player.showToast(
+                                            if (ru) "Хранилище истории недоступно" else "History storage unavailable",
+                                        )
+                                    }
+                                }
+                            },
+                            onExportBackup = if (cardUi.storageAvailable) {
+                                { passwordDialogMode = "export" }
+                            } else null,
+                            onImportBackup = if (cardUi.storageAvailable) {
+                                { passwordDialogMode = "import" }
+                            } else null,
+                            onExportActionLog = if (cardUi.storageAvailable) {
+                                {
+                                    val ru = Lang.isRu
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            val chosen = chooseSaveFile(
+                                                tr("Сохранить журнал действий", "Save action log"),
+                                                "xmusic-action-log.jsonl",
+                                            ) ?: return@withContext
+                                            val result = runCatching {
+                                                DesktopExportFiles.write(
+                                                    profile = graph.profileDir,
+                                                    destination = chosen,
+                                                    confirm = { path -> confirmReplaceExistingFile(path) },
+                                                    emit = { out -> graph.personalization.exportActionLog(out) },
+                                                )
+                                            }
+                                            result
+                                                .onSuccess { n ->
+                                                    if (n != null) {
+                                                        graph.player.showToast(
+                                                            tr("Логи экспортированы ($n)", "Action logs exported ($n)"),
+                                                        )
+                                                    }
+                                                }
+                                                .onFailure {
+                                                    graph.player.showToast(
+                                                        if (ru) "Ошибка экспорта логов" else "Action log export failed",
+                                                    )
+                                                }
+                                        }
+                                    }
+                                }
+                            } else null,
+                            statusText = cardUi.statusText,
+                            storageAvailable = cardUi.storageAvailable,
+                            eraseDetail = cardUi.eraseDetail,
+                        )
+                    },
+                    modelsDevCard = {
+                        ModelsDevCard(
+                            metrics = shadowMetrics,
+                            dataGeneration = generation,
+                            lastSnapshot = lastSnapshot,
+                        )
+                    },
+                )
+            }
+        }
+    }
 }
 
 /** Copies plain text to the desktop system clipboard; safely returns false in headless environments. */
@@ -603,9 +919,111 @@ internal fun buildSmokeJson(
 
 private fun round1(value: Double): Double = round(value * 10.0) / 10.0
 
+/** Localized tray tooltip: xMusic + bounded title + remote/playing/paused state in the current language. */
+internal fun trayTooltip(ui: PlayerUi, lang: String): String {
+    val ru = lang == "ru"
+    val title = ui.current?.title?.trim().orEmpty()
+    val state = when {
+        ui.remoteDevice != null -> " • ${ui.remoteDevice}"
+        ui.playing -> " • " + if (ru) "воспроизводится" else "playing"
+        ui.current != null -> " • " + if (ru) "на паузе" else "paused"
+        else -> ""
+    }
+    return ("xMusic" + (if (title.isNotEmpty()) " — ${title.take(80)}" else "") + state).take(120)
+}
+
+/** Presentation model of the desktop Settings personalization card. */
+internal data class DesktopPersonalizationCardUi(
+    val statusText: String?,
+    val storageAvailable: Boolean,
+    val eraseDetail: String?,
+    val eraseLines: List<String> = emptyList(),
+)
+
+/**
+ * Derives the personalization card texts from the committed W3 status and tracked deletion confirmation.
+ * Storage failure shows only the reason. Server confirmation is shown only when `confirmedErase` matches the
+ * current generation and a pending state was observed for that same generation (or it followed our own local
+ * erase), never from a missing ticket or pending disappearing on a scope switch.
+ */
+internal fun desktopPersonalizationCard(
+    status: DesktopHistoryStatus,
+    confirmedErase: Long?,
+    observedPendingGeneration: Long?,
+    locallyErasedGeneration: Long?,
+    ru: Boolean,
+): DesktopPersonalizationCardUi {
+    fun msg(ruText: String, enText: String) = if (ru) ruText else enText
+    if (!status.persistent || status.failed) {
+        return DesktopPersonalizationCardUi(
+            statusText = msg("Хранилище истории недоступно", "History storage unavailable"),
+            storageAvailable = false,
+            eraseDetail = null,
+            eraseLines = emptyList(),
+        )
+    }
+    val lines = ArrayList<String>()
+    val confirmedNow = confirmedErase != null &&
+        confirmedErase == status.generation &&
+        !status.pending &&
+        (observedPendingGeneration == status.generation || locallyErasedGeneration == status.generation)
+    if (status.cleanupPending) {
+        lines += msg("Локальная очистка не завершена", "Local cleanup incomplete")
+    }
+    if (status.pending) {
+        lines += msg("На устройстве удалено. Ожидается подтверждение сервера", "Erased locally. Waiting for server confirmation")
+    }
+    if (status.pendingElsewhere) {
+        lines += msg("Остался запрос на удаление для прежнего подключения", "A deletion request remains for a previous connection")
+    }
+    if (confirmedNow) {
+        lines += msg("Сервер подтвердил удаление", "Server confirmed deletion")
+    } else if (!status.pending && !status.cleanupPending && locallyErasedGeneration == status.generation) {
+        lines += msg("История удалена на этом устройстве", "History erased on this device")
+    }
+    return DesktopPersonalizationCardUi(
+        statusText = null,
+        storageAvailable = true,
+        eraseDetail = lines.joinToString("\n").ifEmpty { null },
+        eraseLines = lines,
+    )
+}
+
+private fun backupExportErrorMessage(err: Throwable, ru: Boolean): String = if (err is BackupTooLargeException) {
+    if (ru) "Копия слишком большая" else "Backup too large"
+} else {
+    if (ru) "Ошибка экспорта копии" else "Backup export failed"
+}
+
+private fun backupImportErrorMessage(err: Throwable, ru: Boolean): String = if (err is BackupTooLargeException) {
+    if (ru) "Копия слишком большая" else "Backup too large"
+} else {
+    if (ru) "Ошибка восстановления копии" else "Backup restore failed"
+}
+
+/** Asks on the EDT whether an existing export destination may be replaced; only an explicit Yes confirms. */
+internal fun confirmReplaceExistingFile(path: Path): Boolean {
+    if (GraphicsEnvironment.isHeadless()) return false
+    var confirmed = false
+    val task = Runnable {
+        runCatching {
+            val answer = JOptionPane.showConfirmDialog(
+                null,
+                tr("Заменить существующий файл?", "Replace the existing file?"),
+                "xMusic",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE,
+            )
+            confirmed = answer == JOptionPane.YES_OPTION
+        }
+    }
+    if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
+    return confirmed
+}
+
 /** Shows a native save dialog on the EDT; returns null in headless environments or on cancel. */
 internal fun chooseSaveFile(title: String, defaultName: String): Path? {
-    if (java.awt.GraphicsEnvironment.isHeadless()) return null
+    if (GraphicsEnvironment.isHeadless()) return null
     var result: Path? = null
     val task = Runnable {
         runCatching {
@@ -623,7 +1041,7 @@ internal fun chooseSaveFile(title: String, defaultName: String): Path? {
 
 /** Shows a native open dialog on the EDT; returns null in headless environments or on cancel. */
 internal fun chooseOpenFile(title: String): Path? {
-    if (java.awt.GraphicsEnvironment.isHeadless()) return null
+    if (GraphicsEnvironment.isHeadless()) return null
     var result: Path? = null
     val task = Runnable {
         runCatching {
