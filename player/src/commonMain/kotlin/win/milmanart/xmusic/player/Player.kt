@@ -1432,6 +1432,36 @@ class Player(private val yt: InnerTube, private val http: HttpClient, private va
         return ResumePoint(u.queue, u.index.coerceIn(0, u.queue.lastIndex), posMs, u.wantPlay)
     }
 
+    /**
+     * Local snapshot of the queue and place for persistence: null while closed, without a current track or while
+     * another device owns playback. Runs on the serial dispatcher so the state is read together.
+     */
+    suspend fun localResumePoint(): ResumePoint? = withContext(serial) {
+        if (closed) return@withContext null
+        val u = _ui.value
+        if (u.current == null || u.remoteDevice != null || remoteMirror || isRemote()) return@withContext null
+        resumePoint()
+    }
+
+    /**
+     * Parks [point] paused only when the player is fully idle, local and [allowed] still permits it. The last
+     * eligibility check and [park] happen in one nonsuspending block on the serial dispatcher; any failed guard
+     * leaves playback, a competing open/selection and remote ownership untouched.
+     */
+    suspend fun parkIfIdle(point: ResumePoint, allowed: () -> Boolean): Boolean = withContext(serial) {
+        if (closed) return@withContext false
+        if (point.queue.isEmpty()) return@withContext false
+        val u = _ui.value
+        if (u.current != null || u.queue.isNotEmpty() || cur != null || opening?.isActive == true) return@withContext false
+        if (u.wantPlay || u.remoteDevice != null || remoteMirror || isRemote()) return@withContext false
+        if (serverResumeChecked) return@withContext false
+        if (!allowed()) return@withContext false
+        val index = point.index.coerceIn(0, point.queue.lastIndex)
+        val posMs = point.positionMs.coerceAtLeast(0L)
+        park(point.queue, index, posMs)
+        true
+    }
+
     /** Puts the saved queue back and starts it at the saved index and position ([ResumePoint.playing] decides autoplay). */
     fun restore(p: ResumePoint) {
         if (closed) return
