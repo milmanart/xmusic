@@ -94,6 +94,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.Tile
@@ -279,13 +280,20 @@ fun PlayBtn(playing: Boolean, size: Dp = 46.dp, onClick: () -> Unit) {
 
 /** `.btn.primary` / `.btn.tonal`: 40 dp pill, 600 weight. */
 @Composable
-fun Btn(text: String, icon: ImageVector?, primary: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+fun Btn(
+    text: String,
+    icon: ImageVector?,
+    primary: Boolean,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val x = LocalX.current
     val bg = if (primary) x.primary else x.tonalFill
     val fg = if (primary) x.onPrimary else x.onSecondaryContainer
     val pill = RoundedCornerShape(999.dp)
     Row(
-        Modifier.height(40.dp)
+        modifier.height(40.dp)
             .graphicsLayer { alpha = if (enabled) 1f else .5f }
             .clip(pill)
             .background(bg)
@@ -598,9 +606,25 @@ fun ArtistLine(
     }
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     var hoveredIdx by remember(song) { mutableIntStateOf(-1) }
+    var previewIdx by remember(song) { mutableIntStateOf(-1) }
+    val previewInteraction = remember { MutableInteractionSource() }
+    val previewHovered by previewInteraction.collectIsHoveredAsState()
     val openArtist by rememberUpdatedState(onOpenArtist)
     val copy by rememberUpdatedState(onCopy)
     val tap by rememberUpdatedState(onTap)
+    LaunchedEffect(hoveredIdx, spans, previewHovered) {
+        if (!isDesktopPlatform) {
+            previewIdx = -1
+        } else if (hoveredIdx in spans.indices) {
+            if (previewIdx != hoveredIdx) previewIdx = -1
+            delay(TRACK_HOVER_WARM_DELAY_MS)
+            previewIdx = hoveredIdx
+        } else if (previewIdx >= 0 && !previewHovered) {
+            // Short grace period lets the pointer travel from the underlined name to the preview action.
+            delay(800L)
+            if (hoveredIdx !in spans.indices && !previewHovered) previewIdx = -1
+        }
+    }
     val annotated = remember(line, spans, hoveredIdx) {
         buildAnnotatedString {
             append(line)
@@ -610,42 +634,79 @@ fun ArtistLine(
             }
         }
     }
-    Text(
-        annotated,
-        style = t(size, color = color),
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        onTextLayout = { layout = it },
-        modifier = modifier
-            .pointerHoverIcon(if (hoveredIdx >= 0) PointerIcon.Hand else PointerIcon.Default)
-            .onSecondaryClick(enabled = onCopy != null && line.isNotBlank()) { copy?.invoke(line) }
-            .pointerInput(song, spans) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        when (event.type) {
-                            PointerEventType.Move, PointerEventType.Enter -> {
-                                val pos = event.changes.firstOrNull()?.position
-                                val offset = if (pos != null) layout?.getOffsetForPosition(pos) ?: -1 else -1
-                                hoveredIdx = spans.indexOfFirst { offset >= it.start && offset < it.end }
+    Column {
+        Text(
+            annotated,
+            style = t(size, color = color),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { layout = it },
+            modifier = modifier
+                .pointerHoverIcon(if (hoveredIdx >= 0) PointerIcon.Hand else PointerIcon.Default)
+                .onSecondaryClick(enabled = onCopy != null && line.isNotBlank()) { copy?.invoke(line) }
+                .pointerInput(song, spans) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            when (event.type) {
+                                PointerEventType.Move, PointerEventType.Enter -> {
+                                    val pos = event.changes.firstOrNull()?.position
+                                    val offset = if (pos != null) layout?.getOffsetForPosition(pos) ?: -1 else -1
+                                    hoveredIdx = spans.indexOfFirst { offset >= it.start && offset < it.end }
+                                }
+                                PointerEventType.Exit -> hoveredIdx = -1
+                                else -> Unit
                             }
-                            PointerEventType.Exit -> hoveredIdx = -1
-                            else -> Unit
                         }
                     }
                 }
+                .pointerInput(song, spans) {
+                    detectTapGestures(
+                        onLongPress = { copy?.invoke(line) },
+                        onTap = { position ->
+                            val offset = layout?.getOffsetForPosition(position) ?: -1
+                            val span = spans.firstOrNull { offset >= it.start && offset < it.end }
+                            if (span != null) openArtist(span.id, span.name) else tap?.invoke()
+                        },
+                    )
+                },
+        )
+        if (isDesktopPlatform && previewIdx >= 0 && previewIdx == hoveredIdx) {
+            val span = spans.getOrNull(previewIdx)
+            if (span != null) {
+                val x = LocalX.current
+                val pill = RoundedCornerShape(999.dp)
+                Row(
+                    Modifier.padding(top = 3.dp).clip(pill)
+                        .glass(pill, x.glassFillStrong)
+                        .hoverable(previewInteraction)
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .testTag("artist-preview"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        span.name,
+                        style = t(12, FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text("·", style = t(12, color = x.onSurfaceVariant), maxLines = 1)
+                    Text(
+                        tr("Открыть исполнителя", "Open artist"),
+                        style = t(12, FontWeight.SemiBold, x.primary),
+                        maxLines = 1,
+                        modifier = Modifier.clip(pill).pressable(.96f, focusShape = pill) {
+                            previewIdx = -1
+                            hoveredIdx = -1
+                            onOpenArtist?.invoke(span.id, span.name)
+                        }.padding(horizontal = 4.dp, vertical = 2.dp)
+                            .testTag("artist-preview-action"),
+                    )
+                }
             }
-            .pointerInput(song, spans) {
-                detectTapGestures(
-                    onLongPress = { copy?.invoke(line) },
-                    onTap = { position ->
-                        val offset = layout?.getOffsetForPosition(position) ?: -1
-                        val span = spans.firstOrNull { offset >= it.start && offset < it.end }
-                        if (span != null) openArtist(span.id, span.name) else tap?.invoke()
-                    },
-                )
-            },
-    )
+        }
+    }
 }
 
 /**
@@ -662,6 +723,7 @@ fun TrackRow(
     onLongPress: (() -> Unit)? = null,
     compact: Boolean = false,
     trailing: (@Composable () -> Unit)? = null,
+    warmEnabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val x = LocalX.current
@@ -670,6 +732,23 @@ fun TrackRow(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val focused by interaction.collectIsFocusedAsState()
+    val interactions = LocalTrackInteractions.current
+    val likeState = interactions?.likeState(song.videoId)
+    val likeRevealed = interactions != null &&
+        (hovered || focused || likeState?.liked == true || likeState?.pending == true)
+    LaunchedEffect(interactions, song.videoId, hovered, warmEnabled, current) {
+        if (interactions != null && warmEnabled && hovered && !current && song.videoId.isNotBlank()) {
+            delay(TRACK_HOVER_WARM_DELAY_MS)
+            interactions.warmTrack(song.videoId)
+        }
+    }
+    LaunchedEffect(interactions, song.videoId, hovered, focused, warmEnabled) {
+        if (interactions != null && interactions.signedIn && warmEnabled && (hovered || focused) &&
+            likeState?.liked == null
+        ) {
+            interactions.requestLike(song.videoId)
+        }
+    }
     val shape = RoundedCornerShape(14.dp)
     val bg = when {
         current -> x.secondaryContainer
@@ -717,6 +796,9 @@ fun TrackRow(
                 modifier = Modifier.width(50.dp),
             )
         }
+        if (likeRevealed && interactions != null) {
+            TrackRowLikeButton(interactions, song.videoId, compact)
+        }
         trailing?.invoke()
     }
 }
@@ -734,10 +816,25 @@ fun TrackList(songs: List<Song>, currentId: String?, onOpenArtist: ((String, Str
 
 /** `.tile.glass.lift`: 172 px card, 12 px-rounded square art, title 600, subtitle 12. */
 @Composable
-fun TileCard(tile: Tile, width: Dp = 160.dp, onLongPress: (() -> Unit)? = null, onClick: () -> Unit) {
+fun TileCard(
+    tile: Tile,
+    width: Dp = 160.dp,
+    onLongPress: (() -> Unit)? = null,
+    warmEnabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     val x = LocalX.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val interactions = LocalTrackInteractions.current
+    LaunchedEffect(interactions, tile.kind, tile.id, hovered, warmEnabled) {
+        if (interactions != null && warmEnabled && hovered &&
+            tile.kind == Tile.Kind.SONG && tile.id.isNotBlank()
+        ) {
+            delay(TRACK_HOVER_WARM_DELAY_MS)
+            interactions.warmTrack(tile.id)
+        }
+    }
     val liftY by animateDpAsState(if (hovered) (-3).dp else 0.dp, soft())
     val overlayAlpha by animateFloatAsState(if (hovered) 1f else 0f, soft())
     val overlayScale by animateFloatAsState(if (hovered) 1f else 0.85f, lively())

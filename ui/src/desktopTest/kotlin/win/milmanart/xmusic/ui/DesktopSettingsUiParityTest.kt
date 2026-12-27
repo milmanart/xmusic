@@ -1,0 +1,556 @@
+package win.milmanart.xmusic.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.runDesktopComposeUiTest
+import androidx.compose.ui.text.font.FontFamily
+import io.ktor.client.HttpClient
+import win.milmanart.xmusic.Lang
+import win.milmanart.xmusic.audio.AudioEngine
+import win.milmanart.xmusic.audio.AudioOutputDevice
+import win.milmanart.xmusic.audio.AudioTrack
+import win.milmanart.xmusic.audio.EngineEvent
+import win.milmanart.xmusic.audio.EngineStatus
+import win.milmanart.xmusic.audio.PlayState
+import win.milmanart.xmusic.audio.dsp.EqPresets
+import win.milmanart.xmusic.audio.dsp.EqProfile
+import win.milmanart.xmusic.capability.CapabilitySnapshot
+import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.player.Player
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalTestApi::class)
+class DesktopSettingsUiParityTest {
+
+    @Test
+    fun hiddenTabFallsBackOnce() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            val reported = mutableListOf<SettingsTab>()
+            var tab by mutableStateOf(SettingsTab.HOTKEYS)
+            var hotkeys by mutableStateOf<DesktopKeysUi?>(null)
+            var capabilities by mutableStateOf<CapabilitySnapshot?>(
+                CapabilitySnapshot(
+                    mapOf(
+                        FeatureKey.OFFLINE_DOWNLOADS to FeatureState.Ready("local"),
+                    ),
+                ),
+            )
+            val chrome = ChromeState()
+            setContent {
+                SettingsParityTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides chrome,
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                        LocalUriHandler provides object : UriHandler {
+                            override fun openUri(uri: String) = Unit
+                        },
+                    ) {
+                        SettingsPage(
+                            theme = "dark",
+                            onTheme = {},
+                            quality = Quality.AUTO,
+                            onQuality = {},
+                            version = "test",
+                            developerMode = false,
+                            onDeveloperMode = {},
+                            tab = tab,
+                            onTab = {
+                                reported.add(it)
+                                tab = it
+                            },
+                            capabilities = capabilities,
+                            desktop = settingsBindings(hotkeys = hotkeys),
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+
+            // Saved HOTKEYS without a desktop hotkeys provider falls back to GENERAL exactly once; Downloads stays.
+            assertEquals(SettingsTab.GENERAL, tab)
+            assertEquals(listOf(SettingsTab.GENERAL), reported)
+            onNodeWithText("Горячие клавиши").assertDoesNotExist()
+            onNodeWithText("Загрузки").assertIsDisplayed()
+            onNodeWithText("Оформление").assertIsDisplayed()
+
+            // Saved DOWNLOADS with downloads hidden also falls back to GENERAL once; HOTKEYS is offered independently.
+            reported.clear()
+            runOnUiThread {
+                tab = SettingsTab.DOWNLOADS
+                capabilities = CapabilitySnapshot(
+                    mapOf(FeatureKey.OFFLINE_DOWNLOADS to FeatureState.Unavailable(ReasonCode.NOT_IMPLEMENTED)),
+                )
+                hotkeys = settingsKeys()
+            }
+            waitForIdle()
+            assertEquals(SettingsTab.GENERAL, tab)
+            assertEquals(listOf(SettingsTab.GENERAL), reported)
+            onNodeWithText("Загрузки").assertDoesNotExist()
+            onNodeWithText("Горячие клавиши").assertIsDisplayed()
+            onNodeWithText("Оформление").assertIsDisplayed()
+
+            // Clicking the fourth tab shows the editor and reports only that user selection.
+            reported.clear()
+            onNodeWithText("Горячие клавиши").performClick()
+            waitForIdle()
+            assertEquals(SettingsTab.HOTKEYS, tab)
+            assertEquals(listOf(SettingsTab.HOTKEYS), reported)
+            onNodeWithTag("hotkey-NEXT").assertIsDisplayed()
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun deviceDefaultIsNullAndDuplicateNamesStayDistinct() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            var refreshCalls = 0
+            val selected = mutableListOf<String?>()
+            val audioState = mutableStateOf(
+                DesktopAudioUi(
+                    outputDevices = listOf(
+                        AudioOutputDevice("dev-1", "Speakers", isDefault = true),
+                        AudioOutputDevice("dev-2", "Speakers", isDefault = false),
+                        AudioOutputDevice("", "No id"),
+                        AudioOutputDevice("dev-1", "Duplicate id"),
+                    ),
+                    selectedOutputDeviceId = null,
+                ),
+            )
+            fun currentAudio(): DesktopAudioUi = audioState.value.copy(
+                onRefreshDevices = { refreshCalls++ },
+                onSelectOutputDevice = { id ->
+                    selected.add(id)
+                    audioState.value = audioState.value.copy(selectedOutputDeviceId = id)
+                },
+            )
+            val capabilities = CapabilitySnapshot(
+                mapOf(
+                    FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                    FeatureKey.EQUALIZER to FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING),
+                ),
+            )
+            val chrome = ChromeState()
+            setContent {
+                SettingsParityTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides chrome,
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                        LocalUriHandler provides object : UriHandler {
+                            override fun openUri(uri: String) = Unit
+                        },
+                    ) {
+                        SettingsPage(
+                            theme = "dark",
+                            onTheme = {},
+                            quality = Quality.AUTO,
+                            onQuality = {},
+                            version = "test",
+                            developerMode = false,
+                            onDeveloperMode = {},
+                            tab = SettingsTab.PLAYBACK,
+                            onTab = {},
+                            capabilities = capabilities,
+                            desktop = settingsBindings(audio = currentAudio()),
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+
+            // Entering the tab refreshes once; blank ids and duplicate ids collapse to one row per stable id.
+            assertEquals(1, refreshCalls)
+            onAllNodesWithTag("desktop-device").assertCountEquals(3)
+            onAllNodesWithText("Speakers").assertCountEquals(2)
+            // The OS-default flag is marked separately from the selected id.
+            onNodeWithText("· По умолчанию в системе").assertExists()
+
+            val rows = onAllNodesWithTag("desktop-device")
+            rows[0].assertIsSelected()
+            rows[1].assertIsNotSelected()
+            rows[2].assertIsNotSelected()
+
+            // Selecting the second "Speakers" row passes its id, not the duplicate name or an index.
+            rows[2].performClick()
+            waitForIdle()
+            assertEquals(listOf<String?>("dev-2"), selected)
+            onAllNodesWithTag("desktop-device")[2].assertIsSelected()
+            onAllNodesWithTag("desktop-device")[0].assertIsNotSelected()
+            assertEquals(1, refreshCalls, "recomposition must not re-issue the tab-entry refresh")
+
+            // Default row maps to null.
+            onAllNodesWithTag("desktop-device")[0].performClick()
+            waitForIdle()
+            assertEquals(listOf<String?>("dev-2", null), selected)
+
+            // Busy blocks another selection until the host finishes applying.
+            runOnUiThread { audioState.value = audioState.value.copy(deviceBusy = true) }
+            waitForIdle()
+            onAllNodesWithTag("desktop-device")[1].assertIsNotEnabled()
+            runOnUiThread { audioState.value = audioState.value.copy(deviceBusy = false) }
+            waitForIdle()
+            onAllNodesWithTag("desktop-device")[1].assertIsEnabled()
+
+            // Empty device list explains itself, keeps refresh and still allows returning to system output.
+            runOnUiThread {
+                audioState.value = audioState.value.copy(
+                    outputDevices = emptyList(),
+                    selectedOutputDeviceId = null,
+                    deviceNotice = "device notice",
+                )
+            }
+            waitForIdle()
+            onNodeWithText("Устройства вывода не найдены").assertIsDisplayed()
+            onNodeWithText("device notice").assertIsDisplayed()
+            onAllNodesWithTag("desktop-device").assertCountEquals(1)
+            onNodeWithTag("desktop-device-refresh").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(2, refreshCalls)
+            onAllNodesWithTag("desktop-device")[0].assertIsSelected().performClick()
+            waitForIdle()
+            assertEquals(null, selected.last())
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun eqReadyOnlyAndBassEditKeepsNineBands() = runDesktopComposeUiTest(width = 900, height = 2400) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            var eqState by mutableStateOf<FeatureState>(FeatureState.Unknown)
+            var capabilities by mutableStateOf<CapabilitySnapshot?>(
+                CapabilitySnapshot(
+                    mapOf(
+                        FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                        FeatureKey.EQUALIZER to FeatureState.Unknown,
+                    ),
+                ),
+            )
+            var callbackEnabled by mutableStateOf(true)
+            var profile by mutableStateOf(EqProfile.preset(EqPresets.BASS))
+            val calls = mutableListOf<EqProfile>()
+            var retries = 0
+            var audio by mutableStateOf(
+                DesktopAudioUi(
+                    eqProfile = profile,
+                    onEqProfileChange = { next ->
+                        calls.add(next)
+                        profile = next
+                    },
+                    onRetryEq = { retries++ },
+                ),
+            )
+            fun rebuildAudio(cb: Boolean = callbackEnabled) {
+                audio = audio.copy(
+                    eqProfile = profile,
+                    onEqProfileChange = if (cb) {
+                        { next ->
+                            calls.add(next)
+                            profile = next
+                        }
+                    } else null,
+                    onRetryEq = { retries++ },
+                )
+            }
+            val chrome = ChromeState()
+            setContent {
+                SettingsParityTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides chrome,
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                        LocalUriHandler provides object : UriHandler {
+                            override fun openUri(uri: String) = Unit
+                        },
+                    ) {
+                        SettingsPage(
+                            theme = "dark",
+                            onTheme = {},
+                            quality = Quality.AUTO,
+                            onQuality = {},
+                            version = "test",
+                            developerMode = false,
+                            onDeveloperMode = {},
+                            tab = SettingsTab.PLAYBACK,
+                            onTab = {},
+                            capabilities = capabilities,
+                            desktop = settingsBindings(audio = audio),
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+
+            val notReady = listOf(
+                FeatureState.Unknown,
+                FeatureState.Probing,
+                FeatureState.Unavailable(ReasonCode.PROBE_FAILED, "probe broke"),
+                FeatureState.Degraded(ReasonCode.FALLBACK_ACTIVE, "fallback only"),
+            )
+            // Four non-ready states never show sliders; each keeps the tagged status row and explicit retry.
+            notReady.forEachIndexed { index, state ->
+                runOnUiThread {
+                    eqState = state
+                    capabilities = CapabilitySnapshot(
+                        mapOf(
+                            FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                            FeatureKey.EQUALIZER to state,
+                        ),
+                    )
+                }
+                waitForIdle()
+                onNodeWithTag("capability-EQUALIZER").assertExists()
+                onAllNodesWithTag("eq-band-0").assertCountEquals(0)
+                onNodeWithText("Повторить проверку").assertExists().performClick()
+                waitForIdle()
+                assertEquals(index + 1, retries)
+            }
+
+            // Ready but without a callback is still status-only (no dead sliders).
+            runOnUiThread {
+                eqState = FeatureState.Ready("xcore-fir-4096")
+                capabilities = CapabilitySnapshot(
+                    mapOf(
+                        FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                        FeatureKey.EQUALIZER to eqState,
+                    ),
+                )
+                callbackEnabled = false
+                rebuildAudio(cb = false)
+            }
+            waitForIdle()
+            onNodeWithTag("capability-EQUALIZER").assertExists()
+            onAllNodesWithTag("eq-band-0").assertCountEquals(0)
+
+            // A Ready state without a snapshot is also not enough for sliders.
+            runOnUiThread { capabilities = null }
+            waitForIdle()
+            onNodeWithTag("capability-EQUALIZER").assertExists()
+            onAllNodesWithTag("eq-band-0").assertCountEquals(0)
+
+            // Ready + snapshot + callback + working engine: seven presets, separate Custom, ten bands.
+            runOnUiThread {
+                capabilities = CapabilitySnapshot(
+                    mapOf(
+                        FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                        FeatureKey.EQUALIZER to FeatureState.Ready("xcore-fir-4096"),
+                    ),
+                )
+                callbackEnabled = true
+                profile = EqProfile.preset(EqPresets.BASS)
+                rebuildAudio(cb = true)
+            }
+            waitForIdle()
+            EqPresets.all.forEach { preset ->
+                onNodeWithText(preset.title(true)).assertExists()
+            }
+            onNodeWithText("Свой").assertExists()
+            assertEquals(8, EqPresets.all.size + 1)
+            for (i in 0 until 10) onNodeWithTag("eq-band-$i").assertExists()
+
+            // First move while Bass is active keeps the other nine bands of the preset.
+            runOnUiThread { calls.clear() }
+            onNodeWithTag("eq-band-0").performSemanticsAction(SemanticsActions.SetProgress) { it(7f) }
+            waitForIdle()
+            assertTrue(calls.isNotEmpty())
+            val edited = calls.last()
+            assertEquals(EqPresets.CUSTOM, edited.effectivePresetId)
+            val bass = EqPresets.bass.gains
+            assertEquals(7.0, edited.gainsDb[0])
+            assertEquals(bass.drop(1), edited.gainsDb.drop(1))
+            assertEquals(bass.drop(1), edited.customGains.drop(1))
+
+            // Reset goes to Flat but keeps the remembered Custom curve.
+            calls.clear()
+            onNodeWithTag("eq-reset").performClick()
+            waitForIdle()
+            val flat = calls.last()
+            assertEquals(EqPresets.FLAT, flat.effectivePresetId)
+            assertTrue(flat.isFlat)
+            assertEquals(edited.gainsDb, flat.withPreset(EqPresets.CUSTOM).gainsDb)
+
+            // Switching back to Custom restores the full edited curve.
+            calls.clear()
+            onNodeWithText("Свой").performClick()
+            waitForIdle()
+            val custom = calls.last()
+            assertEquals(EqPresets.CUSTOM, custom.effectivePresetId)
+            assertEquals(edited.gainsDb, custom.gainsDb)
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun settingsApplyQualityOnceWithoutStartupWrite() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val http = HttpClient().apply { close() }
+        val player = Player(InnerTube(http), http, SettingsTestEngine())
+        try {
+            val prefs = SettingsPrefs(
+                mutableMapOf(
+                    "ui.settings_tab" to "PLAYBACK",
+                    "audio.quality" to "HIGH",
+                ),
+            )
+            var quality by mutableStateOf(Quality.LOW)
+            val calls = mutableListOf<Quality>()
+            var accountLoading by mutableStateOf(false)
+            setContent {
+                App(
+                    yt = InnerTube(http),
+                    player = player,
+                    prefs = prefs,
+                    version = "0.3.test",
+                    initialPage = Page.SETTINGS,
+                    desktop = DesktopUiBindings(
+                        audio = DesktopAudioUi(),
+                        account = DesktopAccountUi(loading = accountLoading),
+                        hotkeys = null,
+                        quality = quality,
+                        onQualityChange = {
+                            calls.add(it)
+                            quality = it
+                        },
+                        onOpenExternalLink = {},
+                        onThemeChanged = {},
+                    ),
+                )
+            }
+            waitForIdle()
+
+            // No startup write from App/composition/Prefs: Player keeps its own default, prefs untouched.
+            assertEquals(emptyList(), calls)
+            assertEquals(Quality.AUTO, player.quality)
+            assertEquals("HIGH", prefs.get("audio.quality"))
+
+            onNodeWithText("Высокое").performClick()
+            waitForIdle()
+            assertEquals(listOf(Quality.HIGH), calls)
+            assertEquals(Quality.AUTO, player.quality, "desktop UI must not write player.quality from App")
+            assertEquals("HIGH", prefs.get("audio.quality"))
+
+            // Unrelated recomposition and clicking the already selected segment issue no extra command.
+            runOnUiThread { accountLoading = true }
+            waitForIdle()
+            runOnUiThread { accountLoading = false }
+            waitForIdle()
+            onNodeWithText("Высокое").performClick()
+            waitForIdle()
+            assertEquals(listOf(Quality.HIGH), calls)
+
+            // A host-side quality change (e.g. incoming Connect command) only re-renders the selection.
+            runOnUiThread { quality = Quality.AUTO }
+            waitForIdle()
+            assertEquals(listOf(Quality.HIGH), calls)
+
+            onNodeWithText("Экономия").performClick()
+            waitForIdle()
+            assertEquals(listOf(Quality.HIGH, Quality.LOW), calls)
+        } finally {
+            kotlinx.coroutines.runBlocking { player.shutdown() }
+            http.close()
+            Lang.set(previous)
+        }
+    }
+}
+
+private class SettingsTestEngine : AudioEngine {
+    override val version: String = "settings-test"
+    override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = error("no audio")
+    override fun setTrack(track: AudioTrack?, startSample: Long) = Unit
+    override fun setNext(track: AudioTrack?) = Unit
+    override fun play(fadeMs: Int) = Unit
+    override fun pause(fadeMs: Int) = Unit
+    override fun seek(sample: Long) = Unit
+    override fun setVolume(volume: Float) = Unit
+    override fun setVocalOff(on: Boolean) = Unit
+    override fun status() = EngineStatus(PlayState.STOPPED, false, 0, 0, 0, 48_000, 0, 0, 0)
+    override fun pollEvent(): EngineEvent? = null
+    override fun stopDevice() = Unit
+}
+
+private class SettingsPrefs(initial: MutableMap<String, String> = mutableMapOf()) : Prefs {
+    val values: MutableMap<String, String> = initial
+    override fun get(key: String): String? = values[key]
+    override fun put(key: String, value: String?) {
+        if (value == null) values.remove(key) else values[key] = value
+    }
+}
+
+private fun settingsKeys(): DesktopKeysUi = DesktopKeysUi(
+    enabled = false,
+    mediaKeys = false,
+    bindings = mapOf(KeyActionUi.NEXT to "Ctrl+Alt+Right"),
+    busy = false,
+    failedCombos = emptyList(),
+    keyName = { null },
+    onEnabled = {},
+    onMediaKeys = {},
+    onBind = { _, _ -> },
+    onReset = {},
+)
+
+private fun settingsBindings(
+    audio: DesktopAudioUi = DesktopAudioUi(),
+    account: DesktopAccountUi = DesktopAccountUi(),
+    hotkeys: DesktopKeysUi? = null,
+    quality: Quality = Quality.AUTO,
+    onQualityChange: (Quality) -> Unit = {},
+): DesktopUiBindings = DesktopUiBindings(
+    audio = audio,
+    account = account,
+    hotkeys = hotkeys,
+    quality = quality,
+    onQualityChange = onQualityChange,
+    onOpenExternalLink = {},
+    onThemeChanged = {},
+)
+
+@Composable
+private fun SettingsParityTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = darkColorScheme()) {
+        CompositionLocalProvider(
+            LocalX provides DarkX,
+            LocalFont provides FontFamily.Default,
+            content = content,
+        )
+    }
+}
