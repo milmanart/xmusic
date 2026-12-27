@@ -2,6 +2,8 @@ package win.milmanart.xmusic.desktop
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
@@ -359,7 +361,8 @@ class DesktopPersonalizationTest {
                 conn.createStatement().use { st ->
                     st.executeQuery("PRAGMA user_version").use { rs ->
                         assertTrue(rs.next())
-                        assertEquals(2, rs.getInt(1))
+                        assertEquals(DesktopPersonalizationStore.DB_VERSION, rs.getInt(1))
+                        assertEquals(3, rs.getInt(1))
                     }
                 }
             }
@@ -504,77 +507,119 @@ class DesktopPersonalizationTest {
     fun connectPrefsSyncUploadsAnalyticsAndClearsThroughLoopbackBroker() = runBlocking<Unit> {
         val dir = tempDir()
         DesktopTestBroker().use { broker ->
+            val prefs = FilePrefs(dir.resolve("prefs.json"))
+            // Obsolete pre-FilePrefs cursor must be removed only after a healthy open.
+            prefs.put(DesktopPersonalizationService.PREF_ANALYTICS_CURSOR, "1|legacy")
+            val url = broker.url()
+            val config = DesktopConnectConfig.Configured(url, DpapiSecretStore.endpointId(url))
+            val session = createDesktopConnectSession(
+                config = config,
+                profileDir = dir,
+                prefs = prefs,
+                version = "test",
+                capsProvider = { desktopDeviceCaps(false) },
+                attach = {},
+                secretsFactory = { _, _ -> InMemorySecretStore() },
+            )
+            val svc = DesktopPersonalizationService(dir, prefs) { session.client }
             try {
-                val url = broker.url()
-                val config = DesktopConnectConfig.Configured(url, DpapiSecretStore.endpointId(url))
-                val graph = DesktopGraph.create(
-                    profileDir = dir,
-                    audioEngineFactory = { PersonalizationFakeEngine() },
-                    connectConfig = config,
-                    connectSecretsFactory = { _, _ -> InMemorySecretStore() },
-                    restoreResume = false,
+                svc.configureEndpoint(config.endpointId)
+                svc.attachSession(session.client)
+                svc.start()
+                assertNull(prefs.get(DesktopPersonalizationService.PREF_ANALYTICS_CURSOR), "legacy cursor removed on healthy open")
+                val initial = assertIs<FeatureState.Unavailable>(
+                    personalizationSyncState(svc.historyEnabled(), session.client.ui.value),
                 )
-                try {
-                    val client = assertNotNull(graph.connect)
-                    val svc = graph.personalization
-                    val initial = assertIs<FeatureState.Unavailable>(graph.capabilities.get(FeatureKey.PERSONALIZATION_SYNC))
-                    assertEquals(ReasonCode.SIGN_IN_REQUIRED, initial.reasonCode)
+                assertEquals(ReasonCode.SIGN_IN_REQUIRED, initial.reasonCode)
 
-                    assertTrue(client.pair("123456").isSuccess, "pair must succeed against the loopback broker")
-                    assertTrue(
-                        awaitTrue(5_000) { graph.capabilities.get(FeatureKey.PERSONALIZATION_SYNC) is FeatureState.Ready },
-                        "PERSONALIZATION_SYNC must become Ready while Connect is ready: ${graph.capabilities.get(FeatureKey.PERSONALIZATION_SYNC)}",
-                    )
-                    assertEquals("Connect CRDT", assertIs<FeatureState.Ready>(graph.capabilities.get(FeatureKey.PERSONALIZATION_SYNC)).detail)
+                val client = session.client
+                assertTrue(client.pair("123456").isSuccess, "pair must succeed against the loopback broker")
+                val ticket = assertNotNull(
+                    run {
+                        assertTrue(awaitTrue(5_000) { client.syncSession.value != null && svc.status.value.bound }, "bind must commit")
+                        client.syncSession.value
+                    },
+                )
+                assertTrue(svc.status.value.bound)
+                val scope = assertNotNull(desktopScope(config.endpointId, ticket.accountId, ticket.deviceId))
+                assertEquals(scope, svc.sqliteStore!!.activeScope(), "store committed to the verified scope")
+                assertEquals(0L, svc.sqliteStore!!.cursor(scope))
 
-                    val now = Platform.nowMs()
-                    val gen = svc.dataGeneration()
-                    val s = snap("snap-1", now, hour = 10)
-                    svc.store.saveSnapshot(s, gen)
-                    svc.store.saveChoice(choice("ch-1", now - 60_000, mood = "focus", snapshotId = "snap-1"), gen)
-                    // A far-future timestamp keeps this event last in the upload cursor despite other lifecycle events.
-                    svc.store.appendEvent(event("ev-sync-1", now + 5_000_000L), gen)
-                    svc.flushTelemetry(2_000L)
+                val now = Platform.nowMs()
+                val gen = svc.dataGeneration()
+                val s = snap("snap-1", now, hour = 10)
+                svc.store.saveSnapshot(s, gen)
+                svc.store.saveChoice(choice("ch-1", now - 60_000, mood = "focus", snapshotId = "snap-1"), gen)
+                svc.store.appendEvent(event("ev-sync-1", now + 5_000_000L), gen)
+                svc.flushTelemetry(2_000L)
 
-                    // Pull + push: seq > remoteSeq (0) makes the client upload its local preference bucket.
-                    svc.syncPrefsOnce()
-                    assertTrue(broker.prefsGetCount.get() >= 1, "sync must call prefs.get")
-                    assertTrue(broker.prefsPutCount.get() >= 1, "sync must call prefs.put when local seq is newer")
-                    val bucket = assertNotNull(broker.lastPutBucket)
-                    assertTrue(bucket.toString().contains("focus"), "uploaded bucket must contain the focus mood weight: $bucket")
-                    val merged = svc.store.mergedPreferenceBuckets(now, "other-device")
-                    assertTrue(merged.containsKey("me"), "remote bucket from prefs.state must be applied: ${merged.keys}")
-                    assertTrue(merged["me"]!!.global.getOrElse("focus") { 0.0 } > 0.0)
+                // Pull + push: local seq > fetched self seq (0) uploads one merged desktop self bucket.
+                svc.syncPrefsOnce()
+                assertTrue(broker.prefsGetCount.get() >= 1, "sync must call prefs.get first")
+                assertTrue(broker.prefsPutCount.get() >= 1, "sync must call prefs.put when local seq is newer")
+                val bucket = assertNotNull(broker.lastPutBucket)
+                assertEquals("desktop", bucket["device_kind"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content })
+                assertTrue(bucket.toString().contains("focus"), "uploaded bucket must contain the focus mood weight: $bucket")
+                // The broker replies prefs.ack (no devices) on success; local self bucket is still merged locally.
+                val merged = svc.store.mergedPreferenceBuckets(now, ticket.deviceId)
+                assertTrue(merged.containsKey(ticket.deviceId), "local self bucket must be merged under the authenticated device: ${merged.keys}")
+                assertTrue(merged[ticket.deviceId]!!.global.getOrElse("focus") { 0.0 } > 0.0)
 
-                    // Second sync must not re-push the same seq (remoteSeq == local seq).
-                    val putsBefore = broker.prefsPutCount.get()
-                    svc.syncPrefsOnce()
-                    assertEquals(putsBefore, broker.prefsPutCount.get(), "unchanged bucket must not be re-uploaded")
+                // Second sync must not re-push the same seq (fetched self seq == local seq).
+                val putsBefore = broker.prefsPutCount.get()
+                svc.syncPrefsOnce()
+                assertEquals(putsBefore, broker.prefsPutCount.get(), "unchanged bucket must not be re-uploaded")
 
-                    // Analytics upload sends only new events and advances the persisted cursor.
-                    svc.uploadAnalyticsOnce()
-                    assertTrue(awaitTrue(3_000) { broker.analyticsEvents.get() >= 1 }, "analytics batch must reach the broker")
-                    val cursor = assertNotNull(graph.prefs.get(DesktopPersonalizationService.PREF_ANALYTICS_CURSOR))
-                    assertTrue(cursor.endsWith("|ev-sync-1"), "cursor must record the last uploaded event id: $cursor")
-                    val batchesAfterFirst = broker.analyticsBatches.get()
-                    svc.uploadAnalyticsOnce()
-                    delay(150)
-                    assertEquals(batchesAfterFirst, broker.analyticsBatches.get(), "cursor prevents duplicate uploads")
-
-                    // Owner erase: local history wiped, server analytics/prefs cleared, pending clear confirmed.
-                    val oldGen = svc.dataGeneration()
-                    val newGen = svc.eraseHistoryAndServer()
-                    assertTrue(newGen > oldGen, "erase bumps the generation")
-                    assertTrue(broker.analyticsClears.get() >= 1, "analytics.clear must reach the broker")
-                    assertTrue(broker.prefsClearCount.get() >= 1, "prefs.clear must reach the broker")
-                    assertEquals(0L, svc.store.pendingClearEpoch(), "server confirmation clears the pending epoch")
-                    assertTrue(svc.store.allEvents().isEmpty(), "local events are erased")
-                    assertTrue(svc.store.recentChoices().isEmpty(), "local choices are erased")
-                    assertNull(graph.prefs.get(DesktopPersonalizationService.PREF_ANALYTICS_CURSOR), "upload cursor is reset")
-                } finally {
-                    graph.shutdown()
+                // A distinct peer push is applied (no self echo), keeps the local self bucket and never echoes a put.
+                val peerBucket = buildJsonObject {
+                    put("schema_version", 1)
+                    put("seq", 1)
+                    put("erase_epoch", 0)
+                    put("device_kind", "mobile")
+                    put("ref_utc_ms", now)
+                    put("global", buildJsonObject { put("relax", 0.8) })
+                    put("hours", buildJsonObject {})
+                    put("months", buildJsonObject {})
+                    put("impressions", buildJsonObject {})
                 }
+                val putsBeforePush = broker.prefsPutCount.get()
+                broker.peerPut(ticket.accountId, "peer-1", peerBucket)
+                assertTrue(
+                    awaitTrue(4_000) { svc.store.mergedPreferenceBuckets(now, ticket.deviceId).containsKey("peer-1") },
+                    "peer push must be applied: ${svc.store.mergedPreferenceBuckets(now, ticket.deviceId).keys}",
+                )
+                val mergedWithPeer = svc.store.mergedPreferenceBuckets(now, ticket.deviceId)
+                assertEquals(setOf(ticket.deviceId, "peer-1"), mergedWithPeer.keys)
+                assertTrue(mergedWithPeer["peer-1"]!!.global.getOrElse("relax") { 0.0 } > 0.0)
+                svc.awaitIdle()
+                assertEquals(putsBeforePush, broker.prefsPutCount.get(), "peer push must not trigger an outgoing put")
+
+                // Analytics upload sends only new outbox rows and advances the per-scope W2 cursor.
+                svc.uploadAnalyticsOnce()
+                assertEquals(1, broker.analyticsBatches.get(), "one analytics batch reaches the broker")
+                assertTrue(broker.receivedIds(ticket.accountId, ticket.deviceId).contains("ev-sync-1"))
+                val cursor = svc.sqliteStore!!.cursor(scope)
+                assertTrue(cursor > 0L, "W2 outbox cursor advances: $cursor")
+                assertTrue(svc.sqliteStore!!.pendingRows(scope, 100).isEmpty(), "acked rows leave the pending outbox")
+                val batchesAfterFirst = broker.analyticsBatches.get()
+                svc.uploadAnalyticsOnce()
+                assertEquals(batchesAfterFirst, broker.analyticsBatches.get(), "cursor prevents duplicate uploads")
+
+                // Owner erase: local history wiped, server analytics/prefs cleared, pending clear confirmed.
+                val oldGen = svc.dataGeneration()
+                val newGen = svc.eraseHistoryAndServer()
+                assertTrue(newGen > oldGen, "erase bumps the generation")
+                assertTrue(broker.analyticsClears.get() >= 1, "analytics.clear must reach the broker")
+                assertTrue(broker.prefsClearCount.get() >= 1, "prefs.clear must reach the broker")
+                assertNull(svc.sqliteStore!!.pending(scope), "server confirmation clears the pending row")
+                assertFalse(svc.status.value.pending)
+                assertTrue(svc.store.allEvents().isEmpty(), "local events are erased")
+                assertTrue(svc.store.recentChoices().isEmpty(), "local choices are erased")
+                assertEquals(newGen, svc.confirmedErase.value)
+                assertTrue(svc.closeAndDrain(), "clean shutdown/drain")
             } finally {
+                runCatching { svc.closeAndDrain() }
+                session.close()
                 deleteRecursively(dir)
             }
         }
