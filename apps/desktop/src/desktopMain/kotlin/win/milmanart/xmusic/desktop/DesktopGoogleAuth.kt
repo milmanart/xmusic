@@ -1,0 +1,474 @@
+package win.milmanart.xmusic.desktop
+
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import win.milmanart.xmusic.tr
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.BindException
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/** Raised for every sign-in failure; [message] is already localized and never contains tokens. */
+class SignInError(message: String) : Exception(message)
+
+/** Public OAuth client configuration (`google_oauth.json`); no client secret is ever read or stored. */
+data class GoogleOAuthConfig(
+    val webClientId: String?,
+    val desktopClientId: String?,
+    val ports: List<Int>,
+) {
+    companion object {
+        const val RESOURCE = "/google_oauth.json"
+        val DEFAULT_PORTS: List<Int> = listOf(53682, 53683, 53684)
+
+        @Serializable
+        private data class Raw(
+            @SerialName("web_client_id") val webClientId: String? = null,
+            @SerialName("desktop_client_id") val desktopClientId: String? = null,
+            val ports: List<Int>? = null,
+        )
+
+        private val json = Json { ignoreUnknownKeys = true }
+
+        fun load(
+            resource: String = RESOURCE,
+            loader: ClassLoader? = GoogleOAuthConfig::class.java.classLoader,
+        ): GoogleOAuthConfig {
+            val text = runCatching {
+                val stream = GoogleOAuthConfig::class.java.getResourceAsStream(resource)
+                    ?: loader?.getResourceAsStream(resource.removePrefix("/"))
+                    ?: return GoogleOAuthConfig(null, null, DEFAULT_PORTS)
+                stream.use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()
+            val raw = text?.let { runCatching { json.decodeFromString(Raw.serializer(), it) }.getOrNull() }
+                ?: return GoogleOAuthConfig(null, null, DEFAULT_PORTS)
+            val ports = raw.ports
+                ?.filter { it in 1..65535 }
+                ?.takeIf { it.isNotEmpty() }
+                ?: DEFAULT_PORTS
+            return GoogleOAuthConfig(
+                webClientId = raw.webClientId?.trim()?.takeIf { it.isNotEmpty() },
+                desktopClientId = raw.desktopClientId?.trim()?.takeIf { it.isNotEmpty() },
+                ports = ports,
+            )
+        }
+    }
+}
+
+/** Opens a URL in the default system browser (returns false when no browser could be started). */
+fun openSystemBrowser(url: String): Boolean = runCatching {
+    if (java.awt.Desktop.isDesktopSupported() &&
+        java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)
+    ) {
+        java.awt.Desktop.getDesktop().browse(URI(url))
+        true
+    } else {
+        val os = System.getProperty("os.name").orEmpty()
+        val command = when {
+            os.contains("win", ignoreCase = true) -> listOf("rundll32", "url.dll,FileProtocolHandler", url)
+            os.contains("mac", ignoreCase = true) -> listOf("open", url)
+            else -> listOf("xdg-open", url)
+        }
+        ProcessBuilder(command).start()
+        true
+    }
+}.getOrDefault(false)
+
+/**
+ * Google OIDC loopback sign-in (RFC 8252) on `127.0.0.1`:
+ *
+ * - When `desktop_client_id` is configured: Authorization Code + PKCE (`S256`) with a local token exchange.
+ * - Otherwise: implicit `response_type=id_token`; the loopback page extracts `#id_token`/`state` and posts them
+ *   to `/done`.
+ *
+ * Both flows verify `state` in constant time, decode the JWT payload and require `aud == client_id` plus the
+ * expected `nonce`. The `id_token` is never logged. The one-shot [HttpServer] is always stopped in `finally`.
+ */
+class DesktopGoogleAuth(
+    private val config: GoogleOAuthConfig = GoogleOAuthConfig.load(),
+    private val authEndpoint: String = "https://accounts.google.com/o/oauth2/v2/auth",
+    private val tokenEndpoint: String = "https://oauth2.googleapis.com/token",
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun signIn(
+        nonce: String? = null,
+        timeoutMs: Long = 300_000L,
+        openBrowser: (String) -> Boolean = ::openSystemBrowser,
+    ): Result<String> {
+        val desktopId = config.desktopClientId?.trim()?.takeIf { it.isNotEmpty() }
+        val webId = config.webClientId?.trim()?.takeIf { it.isNotEmpty() }
+        val usePkce = desktopId != null
+        val clientId = desktopId ?: webId
+            ?: return Result.failure(SignInError(tr("OAuth не настроен", "Google sign-in is not configured")))
+        val expectedNonce = nonce?.trim()?.takeIf { it.isNotEmpty() } ?: randomToken(16)
+        val state = randomToken(16)
+        val verifier = if (usePkce) randomToken(32) else null
+        val challenge = verifier?.let { pkceChallenge(it) }
+
+        var server: HttpServer? = null
+        var executor: ExecutorService? = null
+        var boundPort = -1
+        try {
+            for (port in config.ports) {
+                try {
+                    val candidate = HttpServer.create(
+                        InetSocketAddress(InetAddress.getByName("127.0.0.1"), port),
+                        0,
+                    )
+                    server = candidate
+                    boundPort = port
+                    break
+                } catch (_: BindException) {
+                } catch (_: IOException) {
+                }
+            }
+            val srv = server
+            if (srv == null || boundPort <= 0) {
+                return Result.failure(
+                    SignInError(tr("Не удалось запустить локальный сервер входа", "Could not start the local sign-in server")),
+                )
+            }
+            val result = CompletableDeferred<Result<String>>()
+            val attempt = Attempt(
+                usePkce = usePkce,
+                clientId = clientId,
+                expectedNonce = expectedNonce,
+                state = state,
+                verifier = verifier,
+                challenge = challenge,
+                port = boundPort,
+                result = result,
+            )
+            val exec = Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "xmusic-google-auth").apply { isDaemon = true }
+            }
+            executor = exec
+            srv.executor = exec
+            srv.createContext("/") { exchange -> attempt.handle(exchange) }
+            srv.start()
+
+            val opened = withContext(Dispatchers.IO) {
+                runCatching { openBrowser(attempt.authUrl()) }.getOrDefault(false)
+            }
+            if (!opened) {
+                result.complete(Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled"))))
+            }
+            return try {
+                val awaited = withTimeoutOrNull(timeoutMs) { result.await() }
+                awaited ?: Result.failure(SignInError(tr("Время ожидания входа истекло", "Sign-in timed out")))
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(SignInError(tr("Время ожидания входа истекло", "Sign-in timed out")))
+            } catch (_: CancellationException) {
+                Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
+            }
+        } finally {
+            runCatching { server?.stop(0) }
+            executor?.shutdownNow()
+        }
+    }
+
+    private inner class Attempt(
+        private val usePkce: Boolean,
+        private val clientId: String,
+        private val expectedNonce: String,
+        private val state: String,
+        private val verifier: String?,
+        private val challenge: String?,
+        private val port: Int,
+        private val result: CompletableDeferred<Result<String>>,
+    ) {
+        private val redirectUri = "http://127.0.0.1:$port/"
+
+        fun authUrl(): String {
+            val params = LinkedHashMap<String, String>()
+            params["client_id"] = clientId
+            params["redirect_uri"] = redirectUri
+            params["response_type"] = if (usePkce) "code" else "id_token"
+            params["scope"] = "openid email profile"
+            params["state"] = state
+            params["nonce"] = expectedNonce
+            if (usePkce) {
+                params["code_challenge"] = challenge.orEmpty()
+                params["code_challenge_method"] = "S256"
+            }
+            val query = params.entries.joinToString("&") { (k, v) ->
+                "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+            }
+            val separator = if ('?' in authEndpoint) '&' else '?'
+            return "$authEndpoint$separator$query"
+        }
+
+        fun handle(exchange: HttpExchange) {
+            try {
+                val method = exchange.requestMethod.uppercase()
+                val path = exchange.requestURI.path ?: "/"
+                val query = parseQuery(exchange.requestURI.rawQuery)
+                when {
+                    method == "POST" && path == "/done" -> handleDone(exchange)
+                    method == "GET" && path == "/" && query.containsKey("code") -> handleCode(exchange, query)
+                    method == "GET" && path == "/" && query.containsKey("error") -> {
+                        respondHtml(exchange, errorPage())
+                        fail()
+                    }
+                    method == "GET" && path == "/" -> respondHtml(exchange, authPage())
+                    else -> respondHtml(exchange, errorPage(), 404)
+                }
+            } catch (_: Throwable) {
+                runCatching { respondHtml(exchange, errorPage(), 500) }
+                fail()
+            } finally {
+                runCatching { exchange.close() }
+            }
+        }
+
+        private fun handleCode(exchange: HttpExchange, query: Map<String, String>) {
+            val gotState = query["state"].orEmpty()
+            val code = query["code"].orEmpty()
+            if (code.isEmpty() || !constantTimeEquals(gotState, state)) {
+                respondHtml(exchange, errorPage())
+                fail()
+                return
+            }
+            respondHtml(exchange, successPage())
+            val v = verifier
+            if (v == null) {
+                fail()
+                return
+            }
+            val exchanged = exchangeCode(code, v)
+            if (!result.isCompleted) result.complete(exchanged)
+        }
+
+        private fun handleDone(exchange: HttpExchange) {
+            val body = try {
+                readLimited(exchange.requestBody, MAX_BODY_BYTES)
+            } catch (_: IOException) {
+                null
+            }
+            if (body == null) {
+                respondHtml(exchange, errorPage())
+                fail()
+                return
+            }
+            val form = parseQuery(body)
+            val gotState = form["state"].orEmpty()
+            val idToken = form["id_token"]?.trim().orEmpty()
+            if (idToken.isEmpty() || !constantTimeEquals(gotState, state) ||
+                !validateIdToken(idToken, clientId, expectedNonce)
+            ) {
+                respondHtml(exchange, errorPage())
+                fail()
+                return
+            }
+            if (result.isCompleted) {
+                respondHtml(exchange, errorPage())
+                return
+            }
+            result.complete(Result.success(idToken))
+            respondHtml(exchange, successPage())
+        }
+
+        private fun fail() {
+            if (!result.isCompleted) {
+                result.complete(Result.failure(SignInError(signInFailedMessage())))
+            }
+        }
+
+        private fun exchangeCode(code: String, codeVerifier: String): Result<String> {
+            return runCatching {
+                val form = listOf(
+                    "grant_type" to "authorization_code",
+                    "code" to code,
+                    "code_verifier" to codeVerifier,
+                    "client_id" to clientId,
+                    "redirect_uri" to redirectUri,
+                ).joinToString("&") { (k, v) -> "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}" }
+                val connection = (URI(tokenEndpoint).toURL().openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 15_000
+                    readTimeout = 15_000
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                    setRequestProperty("Accept", "application/json")
+                }
+                val status: Int
+                val text: String
+                try {
+                    connection.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
+                    status = connection.responseCode
+                    val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+                    text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                } finally {
+                    connection.disconnect()
+                }
+                if (status !in 200..299) throw IllegalStateException("token exchange HTTP $status")
+                val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                val idToken = (obj?.get("id_token") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                if (idToken.isEmpty() || !validateIdToken(idToken, clientId, expectedNonce)) {
+                    throw IllegalStateException("invalid id_token")
+                }
+                idToken
+            }.fold(
+                onSuccess = { Result.success(it) },
+                onFailure = { Result.failure(SignInError(signInFailedMessage())) },
+            )
+        }
+
+        private fun authPage(): String = """
+            <!doctype html>
+            <html><head><meta charset="utf-8"><title>xMusic</title></head>
+            <body><p id="status">...</p>
+            <script>
+            (function () {
+              var hash = location.hash ? location.hash.substring(1) : "";
+              var hp = new URLSearchParams(hash);
+              var qp = new URLSearchParams(location.search);
+              var idToken = hp.get("id_token");
+              var state = hp.get("state") || qp.get("state") || "";
+              var error = hp.get("error") || qp.get("error");
+              if (!idToken && !error) return;
+              fetch("/done", {
+                method: "POST",
+                headers: {"Content-Type": "application/x-www-form-urlencoded"},
+                body: new URLSearchParams({id_token: idToken || "", state: state, error: error || ""}).toString()
+              }).then(function (r) { return r.text(); }).then(function (t) {
+                var el = document.getElementById("status");
+                if (el) el.textContent = t;
+              });
+            })();
+            </script></body></html>
+        """.trimIndent()
+    }
+
+    private fun validateIdToken(idToken: String, expectedAud: String, expectedNonce: String): Boolean {
+        val parts = idToken.split('.')
+        if (parts.size < 2 || parts[0].isEmpty() || parts[1].isEmpty()) return false
+        val payload = decodeBase64Url(parts[1]) ?: return false
+        val obj = runCatching { json.parseToJsonElement(payload.toString(Charsets.UTF_8)) as? JsonObject }
+            .getOrNull() ?: return false
+        val audOk = when (val aud = obj["aud"]) {
+            is JsonPrimitive -> aud.contentOrNull == expectedAud
+            is JsonArray -> aud.any { it is JsonPrimitive && it.contentOrNull == expectedAud }
+            else -> false
+        }
+        if (!audOk) return false
+        val tokenNonce = (obj["nonce"] as? JsonPrimitive)?.contentOrNull ?: return false
+        if (!constantTimeEquals(tokenNonce, expectedNonce)) return false
+        val exp = (obj["exp"] as? JsonPrimitive)?.longOrNull
+        if (exp != null && exp + 60L < System.currentTimeMillis() / 1000L) return false
+        return true
+    }
+
+    private fun respondHtml(exchange: HttpExchange, html: String, status: Int = 200) {
+        val bytes = html.toByteArray(Charsets.UTF_8)
+        exchange.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
+        exchange.responseHeaders.set("Cache-Control", "no-store")
+        exchange.responseHeaders.set("Pragma", "no-cache")
+        exchange.responseHeaders.set("Referrer-Policy", "no-referrer")
+        exchange.responseHeaders.set("X-Content-Type-Options", "nosniff")
+        exchange.sendResponseHeaders(status, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+
+    private fun successPage(): String =
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>xMusic</title></head><body><p>" +
+            htmlEscape(tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")) +
+            "</p></body></html>"
+
+    private fun errorPage(): String =
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>xMusic</title></head><body><p>" +
+            htmlEscape(tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")) +
+            "</p></body></html>"
+
+    private fun signInFailedMessage(): String =
+        tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
+
+    private fun parseQuery(raw: String?): Map<String, String> {
+        if (raw.isNullOrEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (part in raw.split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            val k = URLDecoder.decode(if (eq < 0) part else part.substring(0, eq), "UTF-8")
+            val v = if (eq < 0) "" else URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+            out[k] = v
+        }
+        return out
+    }
+
+    private fun readLimited(input: InputStream, max: Int): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(4096)
+        var total = 0
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            total += n
+            if (total > max) throw IOException("request body too large")
+            out.write(buffer, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private fun randomToken(bytes: Int): String {
+        val data = ByteArray(bytes).also { SecureRandom().nextBytes(it) }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(data)
+    }
+
+    private fun pkceChallenge(verifier: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
+
+    private fun decodeBase64Url(raw: String): ByteArray? = runCatching {
+        val padded = raw + "=".repeat(((4 - raw.length % 4) % 4))
+        Base64.getUrlDecoder().decode(padded)
+    }.getOrNull()
+
+    private fun constantTimeEquals(a: String, b: String): Boolean = runCatching {
+        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+    }.getOrDefault(false)
+
+    private fun htmlEscape(s: String): String = buildString(s.length) {
+        for (c in s) {
+            when (c) {
+                '&' -> append("&amp;")
+                '<' -> append("&lt;")
+                '>' -> append("&gt;")
+                '"' -> append("&quot;")
+                '\'' -> append("&#39;")
+                else -> append(c)
+            }
+        }
+    }
+
+    private companion object {
+        const val MAX_BODY_BYTES = 64 * 1024
+    }
+}

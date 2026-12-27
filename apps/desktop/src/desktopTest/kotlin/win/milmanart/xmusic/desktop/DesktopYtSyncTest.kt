@@ -1,0 +1,454 @@
+package win.milmanart.xmusic.desktop
+
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.websocket.WebSockets
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.DeviceInfo
+import win.milmanart.xmusic.innertube.Prefs
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.thread
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+private fun writeTextFrame(output: OutputStream, text: String) {
+    val payload = text.toByteArray(Charsets.UTF_8)
+    output.write(0x81)
+    if (payload.size < 126) {
+        output.write(payload.size)
+    } else if (payload.size < 65536) {
+        output.write(126)
+        output.write((payload.size shr 8) and 0xFF)
+        output.write(payload.size and 0xFF)
+    } else {
+        output.write(127)
+        for (shift in 56 downTo 0 step 8) output.write(((payload.size.toLong() shr shift) and 0xFF).toInt())
+    }
+    output.write(payload)
+    output.flush()
+}
+
+class DesktopYtSyncTest {
+    private class MemoryPrefs : Prefs {
+        private val values = LinkedHashMap<String, String>()
+        @Synchronized override fun get(key: String): String? = values[key]
+        @Synchronized override fun put(key: String, value: String?) {
+            if (value == null) values.remove(key) else values[key] = value
+        }
+    }
+
+    /**
+     * Minimal RFC6455 loopback broker for the yt.sync tests: pairing + welcome, optional server-pushed frames and a
+     * response hook for `yt.sync.req`. Never touches a real broker or the network beyond loopback.
+     */
+    private class YtSyncTestBroker : AutoCloseable {
+        private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        private val running = AtomicBoolean(true)
+        private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+        private val received = Collections.synchronizedList(ArrayList<JsonObject>())
+        private val conns = Collections.synchronizedList(ArrayList<Conn>())
+        @Volatile var onYtSyncReq: ((JsonObject, Conn) -> Unit)? = null
+
+        class Conn internal constructor(private val output: OutputStream) {
+            private val writeLock = Any()
+            fun send(msg: JsonObject) {
+                synchronized(writeLock) { runCatching { writeTextFrame(output, msg.toString()) } }
+            }
+        }
+
+        val port: Int get() = server.localPort
+        fun url(): String = "ws://127.0.0.1:$port/v1/ws"
+
+        private val acceptThread = thread(isDaemon = true, name = "yt-sync-test-broker") {
+            while (running.get()) {
+                try {
+                    val socket = server.accept()
+                    thread(isDaemon = true, name = "yt-sync-test-conn") { handle(socket) }
+                } catch (_: Throwable) {
+                    if (!running.get()) break
+                }
+            }
+        }
+
+        fun framesOfType(type: String): List<JsonObject> =
+            synchronized(received) { received.filter { it["t"]?.jsonPrimitive?.contentOrNull == type } }
+
+        fun push(msg: JsonObject) {
+            val snapshot = synchronized(conns) { conns.toList() }
+            for (conn in snapshot) conn.send(msg)
+        }
+
+        private fun handle(socket: Socket) {
+            var conn: Conn? = null
+            try {
+                socket.tcpNoDelay = true
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+                val headers = readHeaders(input)
+                val keyLine = headers.lineSequence()
+                    .firstOrNull { it.lowercase().startsWith("sec-websocket-key:") } ?: return
+                val key = keyLine.substringAfter(':').trim()
+                val accept = Base64.getEncoder().encodeToString(
+                    MessageDigest.getInstance("SHA-1")
+                        .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII)),
+                )
+                output.write(
+                    ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: $accept\r\n\r\n").toByteArray(Charsets.US_ASCII),
+                )
+                output.flush()
+                val c = Conn(output)
+                conn = c
+                conns.add(c)
+                while (running.get()) {
+                    val text = readTextFrame(input) ?: break
+                    val msg = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: continue
+                    received.add(msg)
+                    val type = msg["t"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val id = msg["id"]?.jsonPrimitive?.intOrNull
+                    when (type) {
+                        "ping" -> Unit
+                        "auth.token", "auth.pair" -> c.send(buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", type)
+                            put("device_token", "tok-secret")
+                            put("account_id", "acc1")
+                            put("device_id", "pc1")
+                        })
+                        "hello" -> c.send(buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", "welcome")
+                            put("account_id", "acc1")
+                            put("device_id", "pc1")
+                            put("devices", JsonArray(emptyList()))
+                            put("config_ver", 0)
+                        })
+                        "time" -> c.send(buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", "time")
+                            put("c0", msg["c0"] ?: JsonPrimitive(0L))
+                            put("s1", System.currentTimeMillis())
+                            put("s2", System.currentTimeMillis())
+                        })
+                        "yt.sync.req" -> onYtSyncReq?.invoke(msg, c)
+                        else -> if (id != null) c.send(buildJsonObject {
+                            put("re", id)
+                            put("t", type.ifEmpty { "ok" })
+                        })
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                if (conn != null) conns.remove(conn)
+                runCatching { socket.close() }
+            }
+        }
+
+        private fun readHeaders(input: InputStream): String {
+            val bytes = ByteArrayOutputStream()
+            var matched = 0
+            val end = "\r\n\r\n".toByteArray(Charsets.US_ASCII)
+            while (matched < end.size) {
+                val b = input.read()
+                if (b < 0) break
+                bytes.write(b)
+                if (b.toByte() == end[matched]) matched++ else matched = if (b.toByte() == end[0]) 1 else 0
+            }
+            return bytes.toString(Charsets.US_ASCII.name())
+        }
+
+        private fun readFully(input: InputStream, n: Int): ByteArray {
+            val out = ByteArray(n)
+            var off = 0
+            while (off < n) {
+                val r = input.read(out, off, n - off)
+                if (r < 0) throw java.io.EOFException()
+                off += r
+            }
+            return out
+        }
+
+        private fun readTextFrame(input: InputStream): String? {
+            val b1 = input.read()
+            if (b1 < 0) return null
+            val b2 = input.read()
+            if (b2 < 0) return null
+            val opcode = b1 and 0x0F
+            if (opcode == 0x8) return null
+            var len = (b2 and 0x7F).toLong()
+            if (len == 126L) {
+                val ext = readFully(input, 2)
+                len = (((ext[0].toInt() and 0xFF) shl 8) or (ext[1].toInt() and 0xFF)).toLong()
+            } else if (len == 127L) {
+                val ext = readFully(input, 8)
+                var v = 0L
+                for (byte in ext) v = (v shl 8) or (byte.toLong() and 0xFF)
+                len = v
+            }
+            val masked = (b2 and 0x80) != 0
+            val mask = if (masked) readFully(input, 4) else ByteArray(4)
+            val payload = readFully(input, len.toInt())
+            if (masked) for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+            return if (opcode == 0x1) String(payload, Charsets.UTF_8) else null
+        }
+
+        override fun close() {
+            running.set(false)
+            runCatching { server.close() }
+            val snapshot = synchronized(conns) { conns.toList() }
+            conns.clear()
+            for (conn in snapshot) runCatching { conn.send(buildJsonObject { put("t", "bye") }) }
+            runCatching { acceptThread.join(500) }
+        }
+    }
+
+    private suspend fun awaitTrue(timeoutMs: Long = 5_000, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (condition()) return true
+            delay(20)
+        }
+        return condition()
+    }
+
+    private suspend fun connectPc(broker: YtSyncTestBroker): Pair<ConnectClient, HttpClient> {
+        val http = HttpClient { install(WebSockets) }
+        val client = ConnectClient(
+            http = http,
+            secrets = InMemorySecretStore(),
+            prefs = MemoryPrefs(),
+            device = { DeviceInfo("pc1", "windows", "model", "1.0") },
+            urlProvider = { broker.url() },
+            userAgent = "xMusic/test",
+        )
+        val paired = client.pair("123456")
+        assertTrue(paired.isSuccess, "pair failed: ${paired.exceptionOrNull()}")
+        assertTrue(
+            awaitTrue(5_000) { client.ui.value.ready && client.ui.value.deviceId == "pc1" },
+            "Connect session did not become ready: ${client.ui.value}",
+        )
+        return client to http
+    }
+
+    @Test
+    fun sealAndDecryptRoundTripMatchesAndroidAadContract() {
+        val key = ByteArray(32) { (it + 1).toByte() }
+        val cookie = "__Secure-3PAPISID=abc; SAPISID=def; PREF=f1=50000000"
+        val (nonce, ct) = sealYtSync(key, "sid-1", "pc", "phone", "challenge-1", cookie)
+        val decoder = Base64.getUrlDecoder()
+        assertEquals(12, decoder.decode(nonce).size)
+        assertFalse('=' in nonce || '=' in ct || '+' in nonce || '+' in ct || '/' in nonce || '/' in ct)
+        assertEquals(cookie, decryptYtSync(key, "sid-1", "pc", "phone", "challenge-1", nonce, ct))
+
+        // Seal output decrypts with a manual AES-256-GCM cipher using the exact Android AAD string.
+        val manual = Cipher.getInstance("AES/GCM/NoPadding")
+        manual.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, decoder.decode(nonce)))
+        manual.updateAAD("sid-1:pc:phone:challenge-1".toByteArray(Charsets.UTF_8))
+        assertEquals(cookie, String(manual.doFinal(decoder.decode(ct)), Charsets.UTF_8))
+
+        // Manual Android-compatible ciphertext decrypts through desktop decryptYtSync.
+        val nonce2 = ByteArray(12) { (it + 7).toByte() }
+        val androidCipher = Cipher.getInstance("AES/GCM/NoPadding")
+        androidCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce2))
+        androidCipher.updateAAD("sid-2:phone:pc:challenge-2".toByteArray(Charsets.UTF_8))
+        val ct2 = androidCipher.doFinal(cookie.toByteArray(Charsets.UTF_8))
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        assertEquals(
+            cookie,
+            decryptYtSync(
+                key, "sid-2", "phone", "pc", "challenge-2",
+                encoder.encodeToString(nonce2), encoder.encodeToString(ct2),
+            ),
+        )
+
+        // Any AAD field, key or ciphertext change must fail authentication.
+        assertFails { decryptYtSync(key, "sid-x", "pc", "phone", "challenge-1", nonce, ct) }
+        assertFails { decryptYtSync(key, "sid-1", "other", "phone", "challenge-1", nonce, ct) }
+        assertFails { decryptYtSync(key, "sid-1", "pc", "other", "challenge-1", nonce, ct) }
+        assertFails { decryptYtSync(key, "sid-1", "pc", "phone", "challenge-x", nonce, ct) }
+        val wrongKey = key.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+        assertFails { decryptYtSync(wrongKey, "sid-1", "pc", "phone", "challenge-1", nonce, ct) }
+        val ctBytes = decoder.decode(ct)
+        ctBytes[0] = (ctBytes[0].toInt() xor 1).toByte()
+        assertFails {
+            decryptYtSync(key, "sid-1", "pc", "phone", "challenge-1", nonce, encoder.encodeToString(ctBytes))
+        }
+
+        // QR offer URI round-trip and malformed rejects.
+        val offer = createYtSyncOffer("pc1")
+        val parsed = assertNotNull(parseYtSyncUri(offer.uri))
+        assertEquals("pc1", parsed.deviceId)
+        assertEquals(offer.sid, parsed.sid)
+        assertTrue(offer.key.contentEquals(parsed.key))
+        assertEquals(32, parsed.key.size)
+        assertNull(parseYtSyncUri("https://example.com"))
+        assertNull(parseYtSyncUri("xmusic://yt-sync?d=pc1&s=sid&k=short"))
+    }
+
+    @Test
+    fun hostOfferIsSingleUseAndWipesKeyOnCancel() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val cookies = "__Secure-3PAPISID=abc; SAPISID=def"
+                val host = DesktopYtSyncHost(client, scope, { cookies }, { true })
+                host.start()
+                host.show()
+                val shown = host.ui.value
+                val uri = assertNotNull(shown.uri, "expected an offer after show(): $shown")
+                val parsed = assertNotNull(parseYtSyncUri(uri))
+                assertEquals("pc1", parsed.deviceId)
+                assertTrue(shown.remainingSec in 179..180, "TTL should be ~180 s, got ${shown.remainingSec}")
+                assertFalse(shown.sent)
+
+                val challenge = "phone-challenge-1"
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.req")
+                    put("from", "phone1")
+                    put("id", 42)
+                    put("sid", parsed.sid)
+                    put("challenge", challenge)
+                })
+                assertTrue(awaitTrue(5_000) { broker.framesOfType("yt.sync.res").isNotEmpty() })
+                val res = broker.framesOfType("yt.sync.res").single()
+                assertEquals(42, res["re"]?.jsonPrimitive?.intOrNull)
+                assertEquals(parsed.sid, res["sid"]?.jsonPrimitive?.contentOrNull)
+                assertNull(res["error"]?.jsonPrimitive?.contentOrNull)
+                val nonce = res["nonce"]!!.jsonPrimitive.content
+                val ct = res["ct"]!!.jsonPrimitive.content
+                // The phone decrypts with sender=pc1 and receiver=phone1.
+                assertEquals(cookies, decryptYtSync(parsed.key, parsed.sid, "pc1", "phone1", challenge, nonce, ct))
+                assertTrue(awaitTrue(2_000) { host.ui.value.sent })
+
+                // One request per offer: the second attempt is answered with error=expired.
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.req")
+                    put("from", "phone1")
+                    put("id", 43)
+                    put("sid", parsed.sid)
+                    put("challenge", "phone-challenge-2")
+                })
+                assertTrue(awaitTrue(5_000) { broker.framesOfType("yt.sync.res").size >= 2 })
+                val second = broker.framesOfType("yt.sync.res")[1]
+                assertEquals(43, second["re"]?.jsonPrimitive?.intOrNull)
+                assertEquals("expired", second["error"]?.jsonPrimitive?.contentOrNull)
+
+                // Phone ack flips the sheet to done.
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.ack")
+                    put("from", "phone1")
+                    put("sid", parsed.sid)
+                    put("ok", true)
+                })
+                assertTrue(awaitTrue(2_000) { host.ui.value.done })
+
+                // Refresh then cancel wipes the one-time key material.
+                host.show()
+                val liveKey = assertNotNull(host.activeOfferKeyForTest())
+                assertTrue(liveKey.any { it != 0.toByte() })
+                host.cancel()
+                assertNull(host.ui.value.uri)
+                assertNull(host.activeOfferKeyForTest())
+                assertTrue(liveKey.all { it == 0.toByte() }, "cancel() must wipe the one-time key")
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun receiveFromUriRequestsDecryptsAndSendsAck() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val cookies = "__Secure-3PAPISID=phone-cookie; SAPISID=phone-sid"
+                val offer = createYtSyncOffer("phone1")
+                broker.onYtSyncReq = { msg, conn ->
+                    val id = msg["id"]?.jsonPrimitive?.intOrNull ?: 0
+                    val sid = msg["sid"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val challenge = msg["challenge"]?.jsonPrimitive?.contentOrNull ?: ""
+                    // In the real protocol the broker stamps `from` = requester (PC) before the phone answers;
+                    // here the broker plays the phone, so the receiver is this PC device id.
+                    val (nonce, ct) = sealYtSync(offer.key, sid, "phone1", "pc1", challenge, cookies)
+                    conn.send(buildJsonObject {
+                        put("re", id)
+                        put("t", "yt.sync.res")
+                        put("from", "phone1")
+                        put("sid", sid)
+                        put("nonce", nonce)
+                        put("ct", ct)
+                    })
+                }
+                var received: String? = null
+                val host = DesktopYtSyncHost(
+                    connect = client,
+                    scope = scope,
+                    cookiesProvider = { null },
+                    onCookiesReceived = { raw ->
+                        received = raw
+                        true
+                    },
+                )
+                val result = host.receiveFromUri(offer.uri)
+                assertTrue(result.isSuccess, "receiveFromUri failed: ${result.exceptionOrNull()?.message}")
+                assertEquals(cookies, result.getOrNull())
+                assertEquals(cookies, received)
+
+                val req = broker.framesOfType("yt.sync.req").single()
+                assertEquals("phone1", req["to"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(offer.sid, req["sid"]?.jsonPrimitive?.contentOrNull)
+                val challenge = req["challenge"]!!.jsonPrimitive.content
+                assertEquals(16, Base64.getUrlDecoder().decode(challenge).size)
+
+                assertTrue(awaitTrue(2_000) { broker.framesOfType("yt.sync.ack").isNotEmpty() })
+                val ack = broker.framesOfType("yt.sync.ack").single()
+                assertEquals("phone1", ack["to"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(offer.sid, ack["sid"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(true, ack["ok"]?.jsonPrimitive?.booleanOrNull)
+
+                // A non-QR string fails cleanly without touching Connect.
+                assertTrue(host.receiveFromUri("not-a-qr").isFailure)
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+}

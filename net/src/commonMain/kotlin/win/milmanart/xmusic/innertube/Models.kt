@@ -66,6 +66,15 @@ fun List<Song>.dedupeSongs(
     return out
 }
 
+/** Signed-in YouTube Music account header, shown separately from the Connect profile. */
+@Serializable
+data class YouTubeAccountInfo(
+    val name: String,
+    val email: String? = null,
+    val handle: String? = null,
+    val avatarUrl: String? = null,
+)
+
 data class TrackMedia(
     val clipId: String? = null,
     val year: String? = null,

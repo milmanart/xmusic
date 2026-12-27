@@ -13,7 +13,9 @@ import io.ktor.http.URLBuilder
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +31,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import kotlin.concurrent.Volatile
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
@@ -40,17 +43,32 @@ import win.milmanart.xmusic.xlog
  *   with SAPISIDHASH + `yt_dlp_ejs` V8 sig/n challenge solver -> unlocks itag `774` (Opus 256 kbps).
  * - Path B (signed-out / non-Premium / fallback): `VISIONOS` (+ `visitorData`) or `ANDROID_VR` -> Opus 251 (~160 kbps).
  */
-class InnerTube(
+open class InnerTube(
     private val http: HttpClient,
     private val prefs: Prefs? = null,
     private val jsSolver: JsChallengeSolver? = null,
 ) {
     private data class PlayerBundle(val fetchedMonoMs: Long, val playerUrl: String, val code: String, val sts: String)
+    private data class StreamCacheKey(val videoId: String, val quality: Quality, val tier: AudioTier)
+    private data class CachedStream(val info: StreamInfo, val expiresAtMs: Long, val epoch: Long)
 
     private val json = Json { ignoreUnknownKeys = true }
     private val visitorMutex = Mutex()
     private val playerMutex = Mutex()
     private val healthMutex = Mutex()
+    private val unauthorizedMutex = Mutex()
+    private val streamCacheMutex = Mutex()
+    private val streamCache = LinkedHashMap<StreamCacheKey, CachedStream>()
+    private val inflightStreams = mutableMapOf<StreamCacheKey, CompletableDeferred<StreamInfo>>()
+    @Volatile private var streamCacheEpoch = 0L
+    @Volatile private var lastUnauthorizedMonoMs = -1L
+    /** Injectables for deterministic tests (TTL/cache, debounce, cooldown). */
+    internal var nowMs: () -> Long = { Platform.nowMs() }
+    internal var monoMs: () -> Long = { Platform.monoMs() }
+    /** Called once (10 s debounce) when an authorized call gets HTTP 401. */
+    @Volatile var onUnauthorized: (() -> Unit)? = null
+    private val _premiumState = MutableStateFlow<Boolean?>(null)
+    val premiumState: StateFlow<Boolean?> = _premiumState.asStateFlow()
     // visitorData is what makes VISIONOS pass the "not a bot" check; it is reused across sessions (service data only).
     private var visitorData: String? = prefs?.get(KEY_VISITOR)
     private var playerBundle: PlayerBundle? = null
@@ -79,7 +97,7 @@ class InnerTube(
     }
 
     /** Attaches or clears YouTube Music web cookies for personalized Home/Search/Library and Premium 256 kbps. */
-    fun setCookie(raw: String?) {
+    open fun setCookie(raw: String?) {
         val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() }
         val map = LinkedHashMap<String, String>()
         if (trimmed != null) {
@@ -96,11 +114,60 @@ class InnerTube(
         _signedIn.value = newSignedIn
         clientFails.clear()
         clientDemotedUntil.clear()
+        clearStreamCache()
+        _premiumState.value = null
+        if (unauthorizedMutex.tryLock()) {
+            try {
+                lastUnauthorizedMonoMs = -1L
+            } finally {
+                unauthorizedMutex.unlock()
+            }
+        }
         if (prevSignedIn != newSignedIn) {
             visitorData = null
             prefs?.put(KEY_VISITOR, null)
             prefs?.put(KEY_VISITOR_TS, null)
         }
+    }
+
+    // ---- account / premium ----
+
+    /** Signed-in account header (`account/account_menu`), or null when signed out. */
+    open suspend fun accountInfo(): YouTubeAccountInfo? {
+        if (!_signedIn.value) return null
+        val r = remix("account/account_menu") {}
+        val header = r.findFirst("activeAccountHeaderRenderer") ?: return null
+        val name = header["accountName"].plainText() ?: return null
+        val email = header["email"].plainText()
+        val handle = header["channelHandle"].plainText()
+        val avatar = header["accountPhoto"].findFirst("thumbnails").list.lastOrNull()?.get("url").str
+            ?.takeIf { it.isNotBlank() }
+        return YouTubeAccountInfo(name = name, email = email, handle = handle, avatarUrl = avatar)
+    }
+
+    private fun JsonElement?.plainText(): String? =
+        text()?.takeIf { it.isNotBlank() } ?: str?.takeIf { it.isNotBlank() }
+
+    /**
+     * Independent Premium probe: resolves a probe track and checks for 256 kbps / high-bitrate Opus (`774` / `141`).
+     * Ordinary stream resolutions only ever raise [premiumState] to `true`, never drop it back to `false`.
+     */
+    open suspend fun probePremium(probeVideoId: String = "rrTMQweIUzs"): Boolean {
+        if (!_signedIn.value || jsSolver == null) return false
+        val premium = try {
+            val info = stream(probeVideoId, Quality.HIGH, AudioTier.HIGH)
+            isPremiumItag(info.itag)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        if (premium) {
+            _premiumState.value = true
+        } else if (_premiumState.value == null) {
+            _premiumState.value = false
+        }
+        return premium
     }
 
     // A getter: the language can change while the app runs (Settings → Язык / Language).
@@ -522,13 +589,120 @@ class InnerTube(
 
     // ---- streams ----
 
-    /** Resolves Opus in tier order. [skip] excludes URLs the CDN already refused for this track. */
+    private fun clearStreamCache() {
+        streamCacheEpoch += 1
+        if (streamCacheMutex.tryLock()) {
+            try {
+                streamCache.clear()
+                inflightStreams.clear()
+            } finally {
+                streamCacheMutex.unlock()
+            }
+        }
+    }
+
+    private fun validCachedLocked(key: StreamCacheKey, now: Long): StreamInfo? {
+        val epoch = streamCacheEpoch
+        val it = streamCache.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (entry.value.epoch != epoch || now >= entry.value.expiresAtMs) it.remove()
+        }
+        val hit = streamCache.remove(key) ?: return null
+        if (hit.epoch != epoch || now >= hit.expiresAtMs) return null
+        streamCache[key] = hit // most recently used goes to the tail
+        return hit.info
+    }
+
+    private fun putCachedLocked(key: StreamCacheKey, info: StreamInfo, now: Long) {
+        val ttl = if (_signedIn.value && key.tier == AudioTier.HIGH && !isPremiumItag(info.itag)) {
+            SIGNED_IN_FALLBACK_TTL_MS
+        } else {
+            STREAM_CACHE_TTL_MS
+        }
+        val expiresAtMs = minOf(now + ttl, info.expiresAtMs - CACHE_EXPIRY_MARGIN_MS)
+        streamCache.remove(key)
+        if (expiresAtMs <= now) return
+        streamCache[key] = CachedStream(info, expiresAtMs, streamCacheEpoch)
+        while (streamCache.size > STREAM_CACHE_MAX) {
+            val oldest = streamCache.entries.iterator().next()
+            streamCache.remove(oldest.key)
+        }
+    }
+
+    /**
+     * Resolves Opus in tier order. [skip] excludes URLs the CDN already refused for this track.
+     * Concurrent identical callers share one in-flight request; successful results are LRU-cached for 20 min
+     * (30 s for a signed-in HIGH fallback that is not Premium 774/141, so Premium can be retried promptly).
+     */
     suspend fun stream(
         videoId: String,
         quality: Quality,
         tier: AudioTier,
         skip: Set<String> = emptySet(),
         sameFileAs: StreamInfo? = null,
+    ): StreamInfo {
+        val cacheable = skip.isEmpty() && sameFileAs == null
+        if (!cacheable) return resolveStream(videoId, quality, tier, skip, sameFileAs)
+        val key = StreamCacheKey(videoId, quality, tier)
+        var cached: StreamInfo? = null
+        var waitFor: CompletableDeferred<StreamInfo>? = null
+        var created: CompletableDeferred<StreamInfo>? = null
+        var startEpoch = -1L
+        streamCacheMutex.withLock {
+            val epochNow = streamCacheEpoch
+            val hit = validCachedLocked(key, nowMs())
+            if (hit != null) {
+                cached = hit
+            } else {
+                val existing = inflightStreams[key]
+                if (existing != null) {
+                    waitFor = existing
+                } else {
+                    val fresh = CompletableDeferred<StreamInfo>()
+                    inflightStreams[key] = fresh
+                    created = fresh
+                    waitFor = fresh
+                    startEpoch = epochNow
+                }
+            }
+        }
+        cached?.let { return it }
+        val deferred = waitFor ?: error("stream cache state lost")
+        if (created == null) return deferred.await()
+        return try {
+            val info = resolveStream(videoId, quality, tier, skip, sameFileAs)
+            withContext(NonCancellable) {
+                streamCacheMutex.withLock {
+                    // Never cache a result resolved with cookies that were replaced while it was in flight.
+                    if (startEpoch == streamCacheEpoch) putCachedLocked(key, info, nowMs())
+                    if (inflightStreams[key] === deferred) inflightStreams.remove(key)
+                }
+            }
+            deferred.complete(info)
+            info
+        } catch (t: Throwable) {
+            withContext(NonCancellable) {
+                streamCacheMutex.withLock {
+                    if (inflightStreams[key] === deferred) inflightStreams.remove(key)
+                }
+            }
+            deferred.completeExceptionally(t)
+            throw t
+        }
+    }
+
+    /** Pre-resolves a stream on hover; failures are silent and never surface to the user. */
+    suspend fun warm(videoId: String, quality: Quality, tier: AudioTier) {
+        runCatching { stream(videoId, quality, tier) }
+    }
+
+    private suspend fun resolveStream(
+        videoId: String,
+        quality: Quality,
+        tier: AudioTier,
+        skip: Set<String>,
+        sameFileAs: StreamInfo?,
     ): StreamInfo = withContext(Dispatchers.Default) {
         var last: Exception? = null
         var fallback: StreamInfo? = null
@@ -541,20 +715,28 @@ class InnerTube(
         }
         playbackEvent("resolve quality=$quality tier=$tier auth=$auth refresh=${sameFileAs != null}")
         val authenticated = if (auth == "available") PlayerClient.AUTH else emptyList()
-        for (client in authenticated + PlayerClient.ALL) {
-            val usesAuth = client in authenticated
+        val allClients = authenticated + PlayerClient.ALL
+        val candidates = allClients.filter { it.name !in skip }
+        val unhealthy = healthMutex.withLock {
+            pruneHealthLocked()
+            clientDemotedUntil.keys.toSet()
+        }
+        // If every candidate is cooling down, still try them rather than leave the user without sound.
+        val tryAll = candidates.isNotEmpty() && candidates.all { it.name in unhealthy }
+        for (client in allClients) {
             if (client.name in skip) {
                 playbackEvent("${client.name}: skipped (previous_url_refused)")
                 continue
             }
-            if (usesAuth && tier != AudioTier.HIGH && sameFileAs == null && !isClientHealthy(client.name)) {
+            if (!tryAll && client.name in unhealthy) {
                 playbackEvent("${client.name}: skipped (cooldown)")
                 continue
             }
+            val usesAuth = client in authenticated
             try {
                 val visitor = if (usesAuth) null else ensureVisitor()
                 val s = player(client, videoId, visitor, order, sameFileAs)
-                if (usesAuth) recordClientOk(client.name)
+                recordClientOk(client.name)
                 playbackEvent("${client.name}: ready itag=${s.itag}")
                 if (sameFileAs != null || s.itag == order.first()) return@withContext s
                 val previous = fallback
@@ -564,10 +746,9 @@ class InnerTube(
             } catch (e: Exception) {
                 playbackFailure(client.name, e)
                 if (e is InnerTubeException && e.loginRequired) return@withContext fallback ?: throw e
-                // A track-specific refusal or missing format says nothing about the next track.
-                if (usesAuth && sameFileAs == null && (e !is InnerTubeException || !e.unplayable)) {
-                    recordClientFail(client.name)
-                }
+                // A track-specific playability refusal (geo/age/unplayable) says nothing about the client;
+                // transport and empty-format failures demote it on the third consecutive failure.
+                if (sameFileAs == null && countsForHealth(e)) recordClientFail(client.name)
                 last = e
                 xlog("yt: ${client.name} failed (${e.message})")
             }
@@ -576,15 +757,24 @@ class InnerTube(
             ?: throw last ?: InnerTubeException("no playable stream", unplayable = true)
     }
 
-    private suspend fun isClientHealthy(name: String): Boolean = healthMutex.withLock {
-        val until = clientDemotedUntil[name] ?: return@withLock true
-        if (Platform.monoMs() >= until) {
-            clientDemotedUntil.remove(name)
-            clientFails.remove(name)
-            true
-        } else {
-            false
+    private fun countsForHealth(e: Exception): Boolean =
+        e !is InnerTubeException || e.playabilityStatus == null
+
+    private fun pruneHealthLocked() {
+        val now = monoMs()
+        val it = clientDemotedUntil.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (now >= entry.value) {
+                clientFails.remove(entry.key)
+                it.remove()
+            }
         }
+    }
+
+    private suspend fun isClientHealthy(name: String): Boolean = healthMutex.withLock {
+        pruneHealthLocked()
+        name !in clientDemotedUntil
     }
 
     private suspend fun recordClientOk(name: String) = healthMutex.withLock {
@@ -593,10 +783,11 @@ class InnerTube(
     }
 
     private suspend fun recordClientFail(name: String) = healthMutex.withLock {
+        pruneHealthLocked()
         val n = (clientFails[name] ?: 0) + 1
         clientFails[name] = n
         if (n >= DEMOTE_THRESHOLD) {
-            clientDemotedUntil[name] = Platform.monoMs() + DEMOTE_COOLDOWN_MS
+            clientDemotedUntil[name] = monoMs() + DEMOTE_COOLDOWN_MS
             xlog("yt: client $name demoted for 30 min after $n failures")
         }
     }
@@ -729,9 +920,9 @@ class InnerTube(
         if (!isTrustedStreamUrl(resolvedUrl)) {
             throw InnerTubeException("${c.name}: untrusted stream host")
         }
-        val now = Platform.nowMs()
+        val now = nowMs()
         val expires = sd["expiresInSeconds"].long ?: 21600
-        return StreamInfo(
+        val info = StreamInfo(
             videoId = videoId,
             itag = best["itag"].long!!.toInt(),
             url = resolvedUrl,
@@ -745,6 +936,8 @@ class InnerTube(
             expiresAtMs = now + expires * 1000,
             loudnessDb = (best["loudnessDb"] as? JsonPrimitive)?.content?.toDoubleOrNull(),
         )
+        if (isPremiumItag(info.itag)) _premiumState.value = true
+        return info
     }
 
     private suspend fun resolveFormatUrl(clientName: String, format: JsonElement, bundle: PlayerBundle?): String {
@@ -793,8 +986,12 @@ class InnerTube(
         var seconds = 0.0
         val renderers = mutableListOf<JsonElement>()
         for (p in r["adPlacements"].list) {
-            if (p["adPlacementRenderer"]["config"]["adPlacementConfig"]["kind"].str == "AD_PLACEMENT_KIND_START")
-                renderers += p["adPlacementRenderer"]["renderer"].findAll("instreamVideoAdRenderer")
+            val placement = p["adPlacementRenderer"]
+            val config = placement["config"]
+            // Only an opening ad slot starting at offset 0 delays the content stream (same rule as resolver.py).
+            if (config["adPlacementConfig"]["kind"].str != "AD_PLACEMENT_KIND_START") continue
+            if (config["adTimeOffset"]["offsetStartMilliseconds"].long != 0L) continue
+            renderers += placement["renderer"].findAll("instreamVideoAdRenderer")
         }
         for (s in r["adSlots"].list) {
             if (s["adSlotRenderer"]["adSlotMetadata"]["triggerEvent"].str == "SLOT_TRIGGER_EVENT_BEFORE_CONTENT")
@@ -811,7 +1008,7 @@ class InnerTube(
                 else -> 0.0
             }
         }
-        return (seconds * 1000).toLong()
+        return minOf((seconds * 1000).toLong(), MAX_AD_WAIT_MS).coerceAtLeast(0L)
     }
 
     // ---- transport ----
@@ -870,6 +1067,9 @@ class InnerTube(
             }
             fill()
         }
+        val ck = cookie
+        val sid = sapisid
+        val authorizedCall = authenticated && ck != null && sid != null
         val resp = http.post("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false") {
             if (continuationToken != null) {
                 parameter("ctoken", continuationToken)
@@ -883,9 +1083,7 @@ class InnerTube(
                 header("X-YouTube-Client-Name", "67")
                 header("X-YouTube-Client-Version", REMIX_VERSION)
             }
-            val ck = cookie
-            val sid = sapisid
-            if (authenticated && ck != null && sid != null) {
+            if (authorizedCall) {
                 val ts = (Platform.nowMs() / 1000L).toString()
                 val hash = sha1Hex("$ts $sid https://music.youtube.com")
                 header("Cookie", ck)
@@ -898,14 +1096,31 @@ class InnerTube(
             requestVisitor?.let { header("X-Goog-Visitor-Id", it) }
             setBody(body.toString())
         }
+        if (resp.status.value == 401) {
+            if (authorizedCall) notifyUnauthorizedOnce()
+            throw InnerTubeException("$endpoint: HTTP 401")
+        }
         if (!resp.status.isSuccess()) throw InnerTubeException("$endpoint: HTTP ${resp.status.value}")
         val r = json.parseToJsonElement(resp.bodyAsText())
         if (visitorData == null) r["responseContext"]["visitorData"].str?.let {
             visitorData = it
             prefs?.put(KEY_VISITOR, it)
-            prefs?.put(KEY_VISITOR_TS, Platform.nowMs().toString())
+            prefs?.put(KEY_VISITOR_TS, nowMs().toString())
         }
         return r
+    }
+
+    private suspend fun notifyUnauthorizedOnce() {
+        val invoke = unauthorizedMutex.withLock {
+            val now = monoMs()
+            if (lastUnauthorizedMonoMs >= 0L && now - lastUnauthorizedMonoMs < UNAUTHORIZED_DEBOUNCE_MS) {
+                false
+            } else {
+                lastUnauthorizedMonoMs = now
+                true
+            }
+        }
+        if (invoke) onUnauthorized?.invoke()
     }
 
     // ---- parsing ----
@@ -1029,6 +1244,15 @@ class InnerTube(
         private const val PLAYER_TTL_MS = 6L * 3600L * 1000L
         private const val DEMOTE_THRESHOLD = 3
         private const val DEMOTE_COOLDOWN_MS = 30L * 60L * 1000L
+        private const val UNAUTHORIZED_DEBOUNCE_MS = 10_000L
+        private const val MAX_AD_WAIT_MS = 30_000L
+        private const val STREAM_CACHE_MAX = 40
+        private const val STREAM_CACHE_TTL_MS = 20L * 60L * 1000L
+        private const val SIGNED_IN_FALLBACK_TTL_MS = 30_000L
+        private const val CACHE_EXPIRY_MARGIN_MS = 60_000L
+        /** High-bitrate Opus itags that only a Premium-eligible authenticated session returns. */
+        val PREMIUM_ITAGS: Set<Int> = setOf(774, 141)
+        fun isPremiumItag(itag: Int): Boolean = itag == 774 || itag == 141
         private val PLAYER_ID_RE = Regex("""www\.youtube\.com\\?/s\\?/player\\?/([A-Za-z0-9_-]+)\\?/""")
         private val STS_RE = Regex("""signatureTimestamp\s*:\s*(\d+)""")
         private val PLAYER_VARIANTS = listOf("tv-player-ias.vflset/tv-player-ias.js", "player_ias.vflset/en_US/base.js")
