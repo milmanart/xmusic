@@ -49,24 +49,89 @@ internal object SmtcNative {
         canSeek: Boolean,
     ): Boolean
     external fun nativeClear(handle: Long)
-    external fun nativeDestroy(handle: Long)
+    external fun nativeDestroy(handle: Long): Boolean
     external fun nativeInvokeButtonForTest(handle: Long, code: Int, value: Long)
+    external fun nativeAppliedForTest(handle: Long): LongArray
+    external fun nativeLiveForTest(): LongArray
+    external fun nativeFaultForTest(stage: Int)
+    external fun nativeReleaseForTest()
+}
+
+/**
+ * Injectable seam over the native SMTC calls so the bridge lifetime/locking rules can be tested without the DLL.
+ */
+internal interface SmtcCalls {
+    fun create(callback: WindowsSmtcBridge): Long
+    fun update(handle: Long, state: MediaSessionState): Boolean
+    fun clear(handle: Long)
+    fun button(handle: Long, code: Int, value: Long)
+    fun destroy(handle: Long): Boolean
+}
+
+/** Production implementation forwarding to the JNI entry points in `win_smtc.dll`. */
+internal object SmtcJniCalls : SmtcCalls {
+    override fun create(callback: WindowsSmtcBridge): Long {
+        SmtcNative.ensureLoaded()
+        return SmtcNative.nativeCreate(callback)
+    }
+
+    override fun update(handle: Long, state: MediaSessionState): Boolean {
+        val artwork = state.artworkUrl
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            .orEmpty()
+        return SmtcNative.nativeUpdate(
+            handle = handle,
+            title = state.title.take(300),
+            artist = state.artist.take(300),
+            album = "",
+            artwork = artwork,
+            playing = state.playing,
+            positionMs = state.positionMs,
+            durationMs = state.durationMs,
+            canNext = true,
+            canPrev = true,
+            canSeek = state.durationMs > 0L,
+        )
+    }
+
+    override fun clear(handle: Long) {
+        SmtcNative.nativeClear(handle)
+    }
+
+    override fun button(handle: Long, code: Int, value: Long) {
+        SmtcNative.nativeInvokeButtonForTest(handle, code, value)
+    }
+
+    override fun destroy(handle: Long): Boolean = SmtcNative.nativeDestroy(handle)
 }
 
 /**
  * Windows System Media Transport Controls adapter (media flyout + hardware media keys).
  *
- * Construction creates the native WinRT session on its own STA thread (hidden window owned by that thread) and
- * subscribes to ButtonPressed / PlaybackPositionChangeRequested. [isSupported] is true only when that native session
- * really exists, so the capability registry never claims SMTC from a stub. [update]/[clear] only queue the latest
- * state to the STA thread; OS buttons call back into [onButton] on that thread and are forwarded to the handlers bound
- * by [bindButtons]. [close] tears the session down and joins the native thread.
+ * Construction creates the native WinRT session on its own STA worker thread (hidden window owned by that thread) and
+ * subscribes to ButtonPressed / PlaybackPositionChangeRequested. [isSupported] is true only while that native
+ * session really exists and has not failed, so the capability registry never claims SMTC from a stub.
+ *
+ * All handle reads, closed/unsupported checks and short non-blocking JNI enqueue/query calls run under the same
+ * monitor as [close]. [close] clears the handlers, takes and zeros the handle under that monitor, releases it, and
+ * calls the native destroy exactly once outside the monitor (bounded wait inside native code). A callback snapshots
+ * the handlers under the monitor and invokes them outside every lock. [update]/[clear] only queue the latest state
+ * to the native worker; OS buttons call back into [onButton] from a native thread and are forwarded to the handlers
+ * bound by [bindButtons].
  */
-class WindowsSmtcBridge : MediaSessionBridge, AutoCloseable {
+class WindowsSmtcBridge internal constructor(
+    private val calls: SmtcCalls,
+) : MediaSessionBridge, AutoCloseable {
+    constructor() : this(SmtcJniCalls)
+
     private val lock = Any()
-    @Volatile private var handle: Long = 0L
-    @Volatile private var closed = false
-    private val handlers = java.util.concurrent.atomic.AtomicReference<ButtonHandlers?>(null)
+    private var handle: Long = 0L
+    private var closed = false
+    private var failed = false
+    private var handlers: ButtonHandlers? = null
+    private var teardownFinished = false
+    private var teardownOk = true
+
     private data class ButtonHandlers(
         val onPlay: () -> Unit,
         val onPause: () -> Unit,
@@ -77,10 +142,7 @@ class WindowsSmtcBridge : MediaSessionBridge, AutoCloseable {
 
     init {
         if (DesktopOs.current() == DesktopOs.WINDOWS) {
-            val created = runCatching {
-                SmtcNative.ensureLoaded()
-                SmtcNative.nativeCreate(this)
-            }
+            val created = runCatching { calls.create(this) }
             val error = created.exceptionOrNull()
             if (error != null) {
                 xlog("desktop: SMTC native library unavailable (${error::class.simpleName})")
@@ -91,7 +153,14 @@ class WindowsSmtcBridge : MediaSessionBridge, AutoCloseable {
         }
     }
 
-    override val isSupported: Boolean get() = handle != 0L && !closed
+    override val isSupported: Boolean
+        get() = synchronized(lock) { handle != 0L && !closed && !failed }
+
+    /** True when no native session remains: never created, fully destroyed, or not yet closed with a live handle. */
+    internal val teardownComplete: Boolean
+        get() = synchronized(lock) {
+            if (closed) teardownFinished && teardownOk else handle == 0L
+        }
 
     override val label: String get() = "SMTC"
 
@@ -101,47 +170,48 @@ class WindowsSmtcBridge : MediaSessionBridge, AutoCloseable {
         onNext: () -> Unit,
         onPrev: () -> Unit,
         onSeek: (Long) -> Unit,
-    ): Boolean {
-        if (!isSupported) return false
-        handlers.set(ButtonHandlers(onPlay, onPause, onNext, onPrev, onSeek))
-        return true
+    ): Boolean = synchronized(lock) {
+        if (handle == 0L || closed || failed) return false
+        handlers = ButtonHandlers(onPlay, onPause, onNext, onPrev, onSeek)
+        true
     }
 
     override fun update(state: MediaSessionState) {
-        val h = handle
-        if (h == 0L || closed) return
         if (state.title.isBlank() && state.artist.isBlank()) {
             clear()
             return
         }
-        runCatching {
-            SmtcNative.nativeUpdate(
-                handle = h,
-                title = state.title.take(300),
-                artist = state.artist.take(300),
-                album = "",
-                artwork = state.artworkUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") }.orEmpty(),
-                playing = state.playing,
-                positionMs = state.positionMs,
-                durationMs = state.durationMs,
-                canNext = true,
-                canPrev = true,
-                canSeek = state.durationMs > 0L,
-            )
-        }.onFailure { xlog("desktop: SMTC update failed (${it::class.simpleName})") }
+        synchronized(lock) {
+            val h = handle
+            if (h == 0L || closed || failed) return
+            val result = runCatching { calls.update(h, state) }
+            result.onSuccess { ok ->
+                if (!ok) {
+                    failed = true
+                    xlog("desktop: SMTC update rejected")
+                }
+            }.onFailure { error ->
+                failed = true
+                xlog("desktop: SMTC update failed (${error::class.simpleName})")
+            }
+        }
     }
 
     override fun clear() {
-        val h = handle
-        if (h == 0L || closed) return
-        runCatching { SmtcNative.nativeClear(h) }
-            .onFailure { xlog("desktop: SMTC clear failed (${it::class.simpleName})") }
+        synchronized(lock) {
+            val h = handle
+            if (h == 0L || closed || failed) return
+            runCatching { calls.clear(h) }.onFailure { error ->
+                failed = true
+                xlog("desktop: SMTC clear failed (${error::class.simpleName})")
+            }
+        }
     }
 
-    /** Entry point for the native button handler (called on the SMTC STA thread). Codes: see win_smtc_jni.cpp. */
+    /** Entry point for the native button handler (called from a native worker/delegate thread). */
     @Suppress("unused")
     fun onButton(code: Int, value: Long) {
-        val h = handlers.get() ?: return
+        val h = synchronized(lock) { if (closed) null else handlers } ?: return
         runCatching {
             when (code) {
                 0 -> h.onPlay()
@@ -154,26 +224,45 @@ class WindowsSmtcBridge : MediaSessionBridge, AutoCloseable {
         }.onFailure { xlog("desktop: SMTC button handler failed (${it::class.simpleName})") }
     }
 
-    /** Test hook: invokes the native-to-Java button callback path synchronously with a synthetic button code. */
+    /** Test hook: enqueues a synthetic button code on the native worker FIFO (never invokes Java directly). */
     internal fun simulateButtonForTest(code: Int, value: Long = 0L) {
+        synchronized(lock) {
+            val h = handle
+            if (h == 0L || closed || failed) return
+            runCatching { calls.button(h, code, value) }.onFailure { error ->
+                failed = true
+                xlog("desktop: SMTC test button failed (${error::class.simpleName})")
+            }
+        }
+    }
+
+    /** Test hook: worker-side observations [successfulApplyCount, clearCount, enabled01, hasThumbnail01, callbackCount]. */
+    internal fun appliedForTest(): LongArray = synchronized(lock) {
         val h = handle
-        if (h == 0L || closed) return
-        runCatching { SmtcNative.nativeInvokeButtonForTest(h, code, value) }
-            .onFailure { xlog("desktop: SMTC test button failed (${it::class.simpleName})") }
+        if (h == 0L || closed || failed) LongArray(5)
+        else runCatching { SmtcNative.nativeAppliedForTest(h) }.getOrDefault(LongArray(5))
     }
 
     override fun close() {
         val h = synchronized(lock) {
             if (closed) return
             closed = true
-            handlers.set(null)
+            handlers = null
             val current = handle
             handle = 0L
             current
         }
+        var ok = true
         if (h != 0L) {
-            runCatching { SmtcNative.nativeDestroy(h) }
-                .onFailure { xlog("desktop: SMTC destroy failed (${it::class.simpleName})") }
+            ok = runCatching { calls.destroy(h) }.getOrElse { error ->
+                xlog("desktop: SMTC destroy failed (${error::class.simpleName})")
+                false
+            }
+            if (!ok) xlog("desktop: SMTC teardown timed out")
+        }
+        synchronized(lock) {
+            teardownOk = ok
+            teardownFinished = true
         }
     }
 }

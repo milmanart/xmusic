@@ -92,6 +92,11 @@ interface SleepInhibitor {
 
 /** Suspend/resume notifications (Windows power broadcasts, macOS NSWorkspace notifications). */
 interface PowerEventMonitor {
+    /**
+     * Running state of the monitor: true only while it is actually active after a successful [start], and false
+     * before [start], after [stop] or when the platform adapter cannot run. Callers must not use this as a
+     * readiness precondition for [start]; attempt [start] once and use its boolean result.
+     */
     val isSupported: Boolean
     fun start(onSuspend: () -> Unit, onResume: () -> Unit): Boolean
     fun stop()

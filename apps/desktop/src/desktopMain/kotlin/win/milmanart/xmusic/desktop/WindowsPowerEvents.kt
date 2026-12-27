@@ -17,12 +17,14 @@ import java.util.concurrent.atomic.AtomicReference
  * The window class, hidden window and message loop live on one dedicated thread (Win32 queues are per-thread).
  * Message-only windows (`HWND_MESSAGE`) do not receive broadcasts, so the window is a normal top-level window with
  * style 0 that is never shown. `PBT_APMSUSPEND` maps to `onSuspend`; `PBT_APMRESUMEAUTOMATIC`,
- * `PBT_APMRESUMESUSPEND` and `PBT_APMRESUMECRITICAL` map to `onResume`. Bursts of the same event kind within
- * [DEBOUNCE_MS] are collapsed (Windows commonly sends RESUME_AUTOMATIC followed by RESUME_SUSPEND). Callbacks run on
- * the message-loop thread and must not block; the graph handlers only enqueue player/Connect work.
+ * `PBT_APMRESUMESUSPEND` and `PBT_APMRESUMECRITICAL` map to `onResume`. Per-start debouncing collapses only
+ * consecutive equivalent events within [DEBOUNCE_MS] (Windows commonly sends RESUME_AUTOMATIC followed by
+ * RESUME_SUSPEND); an opposite event is always delivered and a restart starts with a fresh debounce state.
+ * Callbacks run on the message-loop thread and must not block; the graph handlers only enqueue player/Connect work.
  *
- * [isSupported] is true on Windows only after a hidden window was really created; [start] returns false when the
- * window/class could not be created or the loop did not become ready in time.
+ * [isSupported] is the running state: true on Windows only while the monitor loop is actually running after
+ * [start] succeeded, false before start, after [stop] and when the hidden window/class could not be created or the
+ * loop did not become ready in time. Callers attempt [start] once instead of preflighting [isSupported].
  */
 class WindowsPowerEvents(
     private val os: DesktopOs = DesktopOs.current(),
@@ -30,14 +32,14 @@ class WindowsPowerEvents(
     private val lock = Any()
     private val stateLock = Any()
     @Volatile private var running = false
-    @Volatile private var supported = false
     @Volatile private var windowHandle: WinDef.HWND? = null
     @Volatile private var threadId: Int = 0
     @Volatile private var thread: Thread? = null
     @Volatile private var workerCancel: AtomicBoolean? = null
     @Volatile private var generation: Long = 0L
 
-    override val isSupported: Boolean get() = supported
+    /** True only while the hidden window and message loop are running after a successful [start]. */
+    override val isSupported: Boolean get() = running
 
     override fun start(onSuspend: () -> Unit, onResume: () -> Unit): Boolean {
         if (os != DesktopOs.WINDOWS) return false
@@ -51,14 +53,14 @@ class WindowsPowerEvents(
             val id = instanceCounter.incrementAndGet()
             val className = "xMusicPowerEvents$id"
             val createdHwnd = AtomicReference<WinDef.HWND?>(null)
-            val lastSuspendAt = AtomicLong(Long.MIN_VALUE / 2)
-            val lastResumeAt = AtomicLong(Long.MIN_VALUE / 2)
+            // One debounce state per start: a restarted monitor accepts its first broadcast immediately.
+            val debounce = PowerDebounce()
             val worker = Thread({
                 val hInstance = Kernel32.INSTANCE.GetModuleHandle(null)
                 // Captured per worker: an old loop can never call callbacks of a newer start().
                 val proc = WinUser.WindowProc { hwnd, msg, wParam, lParam ->
                     try {
-                        onWindowMessage(hwnd, msg, wParam, lParam, onSuspend, onResume, lastSuspendAt, lastResumeAt)
+                        onWindowMessage(hwnd, msg, wParam, lParam, onSuspend, onResume, debounce)
                     } catch (_: Throwable) {
                         runCatching { User32.INSTANCE.DefWindowProc(hwnd, msg, wParam, lParam) }.getOrNull()
                             ?: WinDef.LRESULT(0)
@@ -138,7 +140,6 @@ class WindowsPowerEvents(
                             threadId = 0
                             thread = null
                             workerCancel = null
-                            supported = false
                         }
                     }
                 }
@@ -157,7 +158,6 @@ class WindowsPowerEvents(
             synchronized(stateLock) {
                 if (generation == gen && ok.get()) {
                     running = true
-                    supported = true
                     return true
                 }
             }
@@ -173,23 +173,18 @@ class WindowsPowerEvents(
         lParam: WinDef.LPARAM,
         onSuspend: () -> Unit,
         onResume: () -> Unit,
-        lastSuspendAt: AtomicLong,
-        lastResumeAt: AtomicLong,
+        debounce: PowerDebounce,
     ): WinDef.LRESULT =
         when (msg) {
             WM_POWERBROADCAST -> {
                 val event = wParam.toInt()
                 val now = System.nanoTime() / 1_000_000L
-                when (event) {
-                    PBT_APMSUSPEND -> {
-                        val prev = lastSuspendAt.getAndSet(now)
-                        if (now - prev >= DEBOUNCE_MS) runCatching { onSuspend() }
+                if (debounce.accept(event, now)) {
+                    when (event) {
+                        PBT_APMSUSPEND -> runCatching { onSuspend() }
+                        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMRESUMECRITICAL ->
+                            runCatching { onResume() }
                     }
-                    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMRESUMECRITICAL -> {
-                        val prev = lastResumeAt.getAndSet(now)
-                        if (now - prev >= DEBOUNCE_MS) runCatching { onResume() }
-                    }
-                    else -> Unit
                 }
                 WinDef.LRESULT(1)
             }
@@ -226,7 +221,6 @@ class WindowsPowerEvents(
             threadId = 0
             windowHandle = null
             running = false
-            supported = false
         }
         cancel?.set(true)
         if (worker != null && worker.isAlive) {
@@ -240,6 +234,33 @@ class WindowsPowerEvents(
             }
             if (worker.isAlive) runCatching { worker.join(700) }
             if (worker.isAlive) runCatching { worker.interrupt() }
+        }
+    }
+
+    /**
+     * Per-start debounce state evaluated on the window thread. Suspend and all three resume codes normalize to two
+     * kinds. Only consecutive equivalent events within [DEBOUNCE_MS] are collapsed: the first event, an opposite
+     * kind, or the same kind at least [DEBOUNCE_MS] after the last accepted event are accepted. Rejected events
+     * leave the kind and timestamp untouched; unknown codes are ignored.
+     */
+    internal class PowerDebounce {
+        private var lastKind: Int = KIND_NONE
+        private var lastAcceptedAt: Long = 0L
+
+        fun accept(code: Int, nowMs: Long): Boolean {
+            val kind = when (code) {
+                WindowsPowerEvents.PBT_APMSUSPEND -> KIND_SUSPEND
+                WindowsPowerEvents.PBT_APMRESUMEAUTOMATIC,
+                WindowsPowerEvents.PBT_APMRESUMESUSPEND,
+                WindowsPowerEvents.PBT_APMRESUMECRITICAL -> KIND_RESUME
+                else -> return false
+            }
+            if (lastKind == KIND_NONE || kind != lastKind || nowMs - lastAcceptedAt >= WindowsPowerEvents.DEBOUNCE_MS) {
+                lastKind = kind
+                lastAcceptedAt = nowMs
+                return true
+            }
+            return false
         }
     }
 
@@ -266,6 +287,12 @@ class WindowsPowerEvents(
         const val PBT_APMRESUMESUSPEND = 0x0007
         const val PBT_APMRESUMEAUTOMATIC = 0x0012
         const val DEBOUNCE_MS = 1_000L
+        private const val KIND_NONE = -1
+        private const val KIND_SUSPEND = 0
+        private const val KIND_RESUME = 1
         private val instanceCounter = AtomicLong(0L)
     }
 }
+
+/** Top-level alias so `PowerDebounce()` is also usable without the enclosing class qualifier. */
+internal typealias PowerDebounce = WindowsPowerEvents.PowerDebounce

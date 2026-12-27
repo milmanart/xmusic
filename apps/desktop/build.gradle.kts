@@ -1,4 +1,5 @@
 import org.gradle.api.tasks.Sync
+import org.gradle.api.tasks.testing.Test
 import org.gradle.jvm.tasks.Jar
 import java.io.File
 
@@ -74,6 +75,24 @@ val smtcDir: String? = run {
 
 val isWindowsHost: Boolean = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
 
+// Native SMTC is required for tests when -PsmtcDir was explicitly supplied or the default DLL exists.
+// Otherwise a genuinely absent optional DLL only skips the real-native tests.
+val smtcDirSupplied: Boolean = providers.gradleProperty("smtcDir").orNull != null
+val defaultSmtcDll: File = rootProject.file("native/win_smtc/build/windows-x64/win_smtc.dll")
+val smtcRequired: Boolean = smtcDirSupplied || defaultSmtcDll.isFile
+
+tasks.withType<Test>().configureEach {
+    systemProperty("xmusic.smtc.required", smtcRequired.toString())
+    // JVM-only test hook switch read by native test hooks (fault injection/release).
+    systemProperty("xmusic.smtc.tests", "true")
+    val smtcDll = smtcDir?.let { File(it, "win_smtc.dll") }
+    if (smtcDll != null && smtcDll.isFile) {
+        inputs.file(smtcDll)
+            .withPropertyName("winSmtcDll")
+            .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.NONE)
+    }
+}
+
 compose.desktop {
     application {
         mainClass = "win.milmanart.xmusic.desktop.MainKt"
@@ -127,9 +146,18 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
         desktopRuntimeClasspath.files.forEach { file -> if (file.isFile && file.name.endsWith(".jar")) ordered += file }
         val jars = ordered.toList()
         val classpath = jars.joinToString(File.pathSeparator) { File(libDir, it.name).absolutePath.replace('\\', '/') }
+
+        fun quotedRuntimeOption(name: String, rawPath: String): String {
+            val normalized = rawPath.replace('\\', '/')
+            require(normalized.none { it == '\r' || it == '\n' || it == '"' }) {
+                "stageDesktopRuntime: invalid character in -D$name path"
+            }
+            return "\"-D$name=$normalized\""
+        }
+
         val args = mutableListOf<String>()
-        if (xcoreDir != null) args += "-Dxmusic.xcore.dir=" + xcoreDir.replace('\\', '/')
-        if (smtcDir != null) args += "-Dxmusic.smtc.dir=" + smtcDir.replace('\\', '/')
+        if (xcoreDir != null) args += quotedRuntimeOption("xmusic.xcore.dir", xcoreDir)
+        if (smtcDir != null) args += quotedRuntimeOption("xmusic.smtc.dir", smtcDir)
         if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
         args += "-Dfile.encoding=UTF-8"
         args += "-cp"
@@ -150,5 +178,32 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
         logger.lifecycle(
             "stageDesktopRuntime: ${jars.size} jars in $libDir, launcher ${File(root, "xmusic.bat")}, args ${File(root, "jvmArgs.txt")}",
         )
+    }
+}
+
+val verifyDesktopArgfile by tasks.registering {
+    group = "verification"
+    description = "Checks that staged jvmArgs.txt carries each configured native directory option once as one fully quoted line."
+    dependsOn(stageDesktopRuntime)
+    doLast {
+        val argfile = layout.buildDirectory.dir("stage").get().asFile.resolve("jvmArgs.txt")
+        check(argfile.isFile) { "verifyDesktopArgfile: staged jvmArgs.txt is missing" }
+        val lines = argfile.readLines(Charsets.UTF_8)
+        fun verifyOption(name: String, rawPath: String) {
+            val normalized = rawPath.replace('\\', '/')
+            check(normalized.none { it == '\r' || it == '\n' || it == '"' }) {
+                "verifyDesktopArgfile: invalid character in -D$name path"
+            }
+            val expected = "\"-D$name=$normalized\""
+            val matches = lines.filter { line -> line.contains("-D$name=") }
+            check(matches.size == 1) {
+                "verifyDesktopArgfile: expected exactly one line containing -D$name, found ${matches.size}"
+            }
+            check(matches[0] == expected) {
+                "verifyDesktopArgfile: -D$name must appear as one fully quoted argument line"
+            }
+        }
+        if (xcoreDir != null) verifyOption("xmusic.xcore.dir", xcoreDir)
+        if (smtcDir != null) verifyOption("xmusic.smtc.dir", smtcDir)
     }
 }

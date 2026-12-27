@@ -13,8 +13,10 @@ import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
 import win.milmanart.xmusic.player.Progress
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -131,12 +133,14 @@ class DesktopIntegrationOsTest {
     }
 
     private class FakeEngine : AudioEngine {
+        val playCalls = AtomicInteger()
+        val pauseCalls = AtomicInteger()
         override val version: String = "fake"
         override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = error("no tracks")
         override fun setTrack(track: AudioTrack?, startSample: Long) = Unit
         override fun setNext(track: AudioTrack?) = Unit
-        override fun play(fadeMs: Int) = Unit
-        override fun pause(fadeMs: Int) = Unit
+        override fun play(fadeMs: Int) { playCalls.incrementAndGet() }
+        override fun pause(fadeMs: Int) { pauseCalls.incrementAndGet() }
         override fun seek(sample: Long) = Unit
         override fun setVolume(volume: Float) = Unit
         override fun setVocalOff(on: Boolean) = Unit
@@ -443,7 +447,9 @@ class DesktopIntegrationOsTest {
             override fun clear() { clears.incrementAndGet() }
         }
         val power = object : PowerEventMonitor {
-            override val isSupported: Boolean = true
+            // Real monitors report their running state, not platform support: false until start() succeeds.
+            @Volatile private var running = false
+            override val isSupported: Boolean get() = running
             var started = false
             var stopped = 0
             var onSuspend: (() -> Unit)? = null
@@ -452,9 +458,13 @@ class DesktopIntegrationOsTest {
                 this.onSuspend = onSuspend
                 this.onResume = onResume
                 started = true
+                running = true
                 return true
             }
-            override fun stop() { stopped++ }
+            override fun stop() {
+                stopped++
+                running = false
+            }
         }
         val graph = DesktopGraph.create(
             profileDir = dir,
@@ -527,43 +537,215 @@ class DesktopIntegrationOsTest {
         assertFalse(monitor.isSupported)
     }
 
+    private fun powerResumeCountOf(graph: DesktopGraph): Long? {
+        val cls = graph.javaClass
+        val getter = cls.declaredMethods.firstOrNull { it.name.startsWith("getPowerResumeCount") }
+        if (getter != null) {
+            runCatching { getter.isAccessible = true }
+            return (runCatching { getter.invoke(graph) }.getOrNull() as? Number)?.toLong()
+        }
+        val field = cls.declaredFields.firstOrNull { it.name == "powerResumeCount" }
+        if (field != null) {
+            runCatching { field.isAccessible = true }
+            return (runCatching { field.get(graph) }.getOrNull() as? Number)?.toLong()
+        }
+        return null
+    }
+
+    private fun awaitTrue(timeoutMs: Long, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (condition()) return true
+            Thread.sleep(10)
+        }
+        return condition()
+    }
+
+    @Test
+    fun windowsPowerEventsStartThroughDesktopGraph() {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        val dir = Files.createTempDirectory("xmusic-power-real-graph-test-")
+        val engine = FakeEngine()
+        val monitor = WindowsPowerEvents()
+        try {
+            assertFalse(monitor.isSupported, "monitor must be inactive before the graph starts it")
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { engine },
+                integrationFactory = { DesktopIntegration(powerEvents = monitor) },
+            )
+            try {
+                assertTrue(monitor.isSupported, "graph must start the real power monitor without a readiness precondition")
+                assertTrue(graph.powerEventsActive)
+                val resumeBefore = assertNotNull(
+                    powerResumeCountOf(graph),
+                    "DesktopGraph must expose powerResumeCount after W8 integration",
+                )
+
+                // Accepted suspend pauses local playback and never starts it.
+                assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMSUSPEND))
+                assertTrue(
+                    awaitTrue(2_000) { engine.pauseCalls.get() >= 1 && !graph.player.ui.value.wantPlay },
+                    "accepted suspend must pause local playback",
+                )
+                assertEquals(resumeBefore, powerResumeCountOf(graph), "suspend must not bump the resume counter")
+
+                // Accepted resume refreshes network/Connect and bumps the graph resume counter; playback stays paused.
+                assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMRESUMEAUTOMATIC))
+                assertTrue(
+                    awaitTrue(2_000) { (powerResumeCountOf(graph) ?: 0L) > resumeBefore },
+                    "accepted resume must reach the graph resume callback",
+                )
+                assertEquals(resumeBefore + 1L, powerResumeCountOf(graph))
+                assertEquals(0, engine.playCalls.get(), "resume must never auto-play")
+                assertFalse(graph.player.ui.value.wantPlay, "paused playback must stay paused across resume")
+            } finally {
+                graph.shutdownBlocking()
+            }
+            assertFalse(graph.powerEventsActive)
+            assertFalse(monitor.isSupported, "graph shutdown must stop the real power monitor")
+            assertFalse(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMSUSPEND))
+            monitor.stop() // idempotent
+        } finally {
+            runCatching { monitor.stop() }
+            Files.walk(dir).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } }
+        }
+    }
+
+    @Test
+    fun debounceOnlyCollapsesConsecutiveEquivalentEvents() {
+        val debounce = WindowsPowerEvents.PowerDebounce()
+        val t0 = 10_000L
+        assertFalse(debounce.accept(0x7777, t0), "unknown codes are ignored")
+        // S, S, Rauto, Rsuspend, Rcritical, S within 1 s -> S, R, S
+        assertTrue(debounce.accept(WindowsPowerEvents.PBT_APMSUSPEND, t0))
+        assertFalse(debounce.accept(WindowsPowerEvents.PBT_APMSUSPEND, t0 + 100))
+        assertTrue(debounce.accept(WindowsPowerEvents.PBT_APMRESUMEAUTOMATIC, t0 + 200))
+        assertFalse(debounce.accept(WindowsPowerEvents.PBT_APMRESUMESUSPEND, t0 + 300))
+        assertFalse(debounce.accept(WindowsPowerEvents.PBT_APMRESUMECRITICAL, t0 + 700))
+        assertTrue(debounce.accept(WindowsPowerEvents.PBT_APMSUSPEND, t0 + 800))
+
+        // Boundary: same kind accepted exactly at DEBOUNCE_MS since the last accepted event; rejected events do
+        // not advance the last accepted timestamp.
+        val lastAccepted = t0 + 800
+        assertFalse(debounce.accept(WindowsPowerEvents.PBT_APMSUSPEND, lastAccepted + WindowsPowerEvents.DEBOUNCE_MS - 1))
+        assertTrue(debounce.accept(WindowsPowerEvents.PBT_APMSUSPEND, lastAccepted + WindowsPowerEvents.DEBOUNCE_MS))
+        assertFalse(debounce.accept(WindowsPowerEvents.PBT_APMSUSPEND, lastAccepted + WindowsPowerEvents.DEBOUNCE_MS + 10))
+        assertTrue(
+            debounce.accept(
+                WindowsPowerEvents.PBT_APMSUSPEND,
+                lastAccepted + 2 * WindowsPowerEvents.DEBOUNCE_MS,
+            ),
+        )
+
+        // Restart: the per-start debounce state resets so a fresh start accepts its first event immediately.
+        val restarted = PowerDebounce()
+        assertTrue(restarted.accept(WindowsPowerEvents.PBT_APMSUSPEND, t0 + 1))
+
+        if (DesktopOs.current() == DesktopOs.WINDOWS) {
+            val monitor = WindowsPowerEvents()
+            val suspends = AtomicInteger()
+            try {
+                assertTrue(monitor.start({ suspends.incrementAndGet() }, {}))
+                assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMSUSPEND))
+                assertTrue(awaitTrue(2_000) { suspends.get() == 1 })
+                monitor.stop()
+                assertFalse(monitor.isSupported)
+                assertTrue(monitor.start({ suspends.incrementAndGet() }, {}))
+                assertTrue(monitor.postPowerBroadcastForTest(WindowsPowerEvents.PBT_APMSUSPEND))
+                assertTrue(
+                    awaitTrue(800) { suspends.get() == 2 },
+                    "restarted monitor must accept the first suspend immediately (fresh debounce)",
+                )
+                assertEquals(2, suspends.get())
+            } finally {
+                monitor.stop()
+            }
+        }
+    }
+
+    /**
+     * Guards the real-DLL tests: on non-Windows they are skipped; an explicitly required DLL (configured via
+     * -PsmtcDir or Gradle's default-location check) must exist and load; an optional genuinely absent DLL is skipped;
+     * a present/configured DLL that fails to load must fail the test.
+     */
+    private fun requireRealSmtcOrSkip(): Boolean {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return false
+        val required = System.getProperty("xmusic.smtc.required") == "true"
+        val dir = System.getProperty("xmusic.smtc.dir")?.trim()?.takeIf { it.isNotEmpty() }
+        val dll = dir?.let { File(it, "win_smtc.dll") }
+        val present = dll?.isFile == true
+        if (required) {
+            assertNotNull(dll, "xmusic.smtc.dir must be configured when native SMTC is required")
+            assertTrue(dll.isFile, "required win_smtc.dll is missing at ${dll.absolutePath}")
+        }
+        if (!present && !required) {
+            val loadable = runCatching { SmtcNative.ensureLoaded() }.isSuccess
+            if (!loadable) return false // genuinely absent optional DLL
+        }
+        val loaded = runCatching { SmtcNative.ensureLoaded() }
+        assertTrue(
+            loaded.isSuccess,
+            "win_smtc.dll must load when present/configured (${loaded.exceptionOrNull()?.let { it::class.simpleName }})",
+        )
+        return true
+    }
+
+    private fun awaitApplied(bridge: WindowsSmtcBridge, timeoutMs: Long = 4_000L, predicate: (LongArray) -> Boolean): LongArray {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        var last = bridge.appliedForTest()
+        while (!predicate(last) && System.nanoTime() < deadline) {
+            Thread.sleep(10)
+            last = bridge.appliedForTest()
+        }
+        assertTrue(predicate(last), "SMTC applied observation not reached: ${last.toList()}")
+        return last
+    }
+
     @Test
     fun windowsSmtcBridgeCreatesRealSessionUpdatesClearsAndDispatchesButtons() {
-        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        if (!requireRealSmtcOrSkip()) return
         val bridge = WindowsSmtcBridge()
         try {
-            if (!bridge.isSupported) {
-                // Honest degradation when win_smtc.dll was not built in this checkout: no crash, no fake Ready.
-                val integration = DesktopIntegration(mediaSession = bridge)
-                val state = assertIs<FeatureState.Unavailable>(integration.capabilityStates()[FeatureKey.MEDIA_SESSION])
-                assertEquals(ReasonCode.ADAPTER_NOT_WIRED, state.reasonCode)
-                assertFalse(bridge.bindButtons({}, {}, {}, {}, {}))
-                bridge.update(MediaSessionState(title = "x", artist = "y"))
-                bridge.clear()
-                return
-            }
+            assertTrue(bridge.isSupported, "SMTC native session must be created (load/init failure must fail the test)")
             assertEquals("SMTC", bridge.label)
-            val events = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val events = CopyOnWriteArrayList<String>()
+            val callbackThreads = CopyOnWriteArrayList<Thread>()
+            val caller = Thread.currentThread()
             assertTrue(
                 bridge.bindButtons(
-                    onPlay = { events += "play" },
-                    onPause = { events += "pause" },
-                    onNext = { events += "next" },
-                    onPrev = { events += "prev" },
-                    onSeek = { ms -> events += "seek:$ms" },
+                    onPlay = { callbackThreads += Thread.currentThread(); events += "play" },
+                    onPause = { callbackThreads += Thread.currentThread(); events += "pause" },
+                    onNext = { callbackThreads += Thread.currentThread(); events += "next" },
+                    onPrev = { callbackThreads += Thread.currentThread(); events += "prev" },
+                    onSeek = { ms -> callbackThreads += Thread.currentThread(); events += "seek:$ms" },
                 ),
             )
-            bridge.simulateButtonForTest(0)
-            bridge.simulateButtonForTest(1)
-            bridge.simulateButtonForTest(2)
-            bridge.simulateButtonForTest(3)
-            bridge.simulateButtonForTest(4)
-            bridge.simulateButtonForTest(5, 61_000L)
-            bridge.simulateButtonForTest(5, -5L) // negative seek ignored
-            bridge.simulateButtonForTest(99) // unknown code ignored
-            assertEquals(listOf("play", "pause", "pause", "next", "prev", "seek:61000"), events)
+            val syntheticButtons = listOf(
+                0 to 0L,
+                1 to 0L,
+                2 to 0L,
+                3 to 0L,
+                4 to 0L,
+                5 to 61_000L,
+                5 to -5L, // negative seek ignored by the Kotlin handler
+                99 to 0L, // unknown code ignored
+            )
+            var expectedCallbacks = 0L
+            for ((code, value) in syntheticButtons) {
+                bridge.simulateButtonForTest(code, value)
+                expectedCallbacks += 1
+                awaitApplied(bridge) { it[4] >= expectedCallbacks }
+            }
+            assertEquals(listOf("play", "pause", "pause", "next", "prev", "seek:61000"), events.toList())
+            assertTrue(callbackThreads.isNotEmpty(), "synthetic buttons must reach the Java callback")
+            assertTrue(
+                callbackThreads.all { it != caller },
+                "native button callbacks must run on a native thread, not the calling test thread",
+            )
 
-            // Real WinRT Update/Clear calls on the STA thread; must stay alive and not throw.
+            // Real WinRT Update/Clear calls on the STA worker; await each successful applied observation before
+            // issuing the next operation so coalescing cannot hide an operation.
             bridge.update(
                 MediaSessionState(
                     title = "Track",
@@ -574,10 +756,25 @@ class DesktopIntegrationOsTest {
                     artworkUrl = "https://example.test/thumb.jpg",
                 ),
             )
-            bridge.update(MediaSessionState(title = "Track", artist = "Artist", playing = false, positionMs = 62_000L, durationMs = 200_000L))
+            awaitApplied(bridge) { it[0] == 1L && it[2] == 1L }
+
+            bridge.update(
+                MediaSessionState(
+                    title = "Track",
+                    artist = "Artist",
+                    playing = false,
+                    positionMs = 62_000L,
+                    durationMs = 200_000L,
+                ),
+            )
+            awaitApplied(bridge) { it[0] == 2L && it[2] == 1L }
+
             bridge.update(MediaSessionState()) // empty metadata clears the session
+            awaitApplied(bridge) { it[1] == 1L && it[2] == 0L }
+
             bridge.clear()
-            Thread.sleep(300)
+            val cleared = awaitApplied(bridge) { it[1] == 2L && it[2] == 0L }
+            assertEquals(2L, cleared[0], "clear must not count as an apply")
             assertTrue(bridge.isSupported, "session must stay alive across updates")
 
             val integration = DesktopIntegration(mediaSession = bridge)
@@ -588,8 +785,95 @@ class DesktopIntegrationOsTest {
             bridge.close()
         }
         assertFalse(bridge.isSupported, "closed bridge no longer claims support")
+        assertTrue(bridge.teardownComplete, "close must complete native teardown")
         bridge.update(MediaSessionState(title = "x", artist = "y"))
         bridge.clear()
         bridge.close() // idempotent
+    }
+
+    @Test
+    fun artworkClearThenNoArtworkResetsThumbnail() {
+        if (!requireRealSmtcOrSkip()) return
+        val bridge = WindowsSmtcBridge()
+        try {
+            assertTrue(bridge.isSupported)
+            bridge.update(
+                MediaSessionState(
+                    title = "Art",
+                    artist = "Artist",
+                    playing = true,
+                    positionMs = 1_000L,
+                    durationMs = 10_000L,
+                    artworkUrl = "https://example.test/thumb.jpg",
+                ),
+            )
+            val withArt = awaitApplied(bridge) { it[0] == 1L && it[2] == 1L }
+            assertEquals(1L, withArt[3], "track with artwork must expose a non-null display thumbnail")
+
+            bridge.clear()
+            val afterClear = awaitApplied(bridge) { it[1] == 1L && it[2] == 0L && it[3] == 0L }
+            assertEquals(0L, afterClear[3], "clear must reset the display updater thumbnail")
+
+            bridge.update(
+                MediaSessionState(
+                    title = "NoArt",
+                    artist = "Artist",
+                    playing = true,
+                    positionMs = 2_000L,
+                    durationMs = 10_000L,
+                    artworkUrl = null,
+                ),
+            )
+            val noArt = awaitApplied(bridge) { it[0] == 2L && it[2] == 1L }
+            assertEquals(0L, noArt[3], "no-artwork update after clear must set the thumbnail to null")
+        } finally {
+            bridge.close()
+        }
+        assertTrue(bridge.teardownComplete)
+    }
+
+    @Test
+    fun absentSmtcLibraryReportsUnavailable() {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        val failingCalls = object : SmtcCalls {
+            override fun create(callback: WindowsSmtcBridge): Long =
+                throw UnsatisfiedLinkError("simulated absent win_smtc.dll")
+
+            override fun update(handle: Long, state: MediaSessionState): Boolean = error("must not be called")
+            override fun clear(handle: Long) = error("must not be called")
+            override fun button(handle: Long, code: Int, value: Long) = error("must not be called")
+            override fun destroy(handle: Long): Boolean = error("must not be called")
+        }
+        val bridge = WindowsSmtcBridge(failingCalls)
+        try {
+            assertFalse(bridge.isSupported)
+            assertTrue(bridge.teardownComplete)
+            val integration = DesktopIntegration(mediaSession = bridge)
+            val state = assertIs<FeatureState.Unavailable>(integration.capabilityStates()[FeatureKey.MEDIA_SESSION])
+            assertEquals(ReasonCode.ADAPTER_NOT_WIRED, state.reasonCode)
+            assertFalse(bridge.bindButtons({}, {}, {}, {}, {}))
+            bridge.update(MediaSessionState(title = "x", artist = "y"))
+            bridge.clear()
+            bridge.simulateButtonForTest(0)
+        } finally {
+            bridge.close()
+        }
+        assertTrue(bridge.teardownComplete)
+
+        // The injected failure must not have poisoned the process-wide native loader.
+        val required = System.getProperty("xmusic.smtc.required") == "true"
+        val dir = System.getProperty("xmusic.smtc.dir")?.trim()?.takeIf { it.isNotEmpty() }
+        val dllPresent = dir?.let { File(it, "win_smtc.dll").isFile } == true
+        if (required || dllPresent) {
+            val loaded = runCatching { SmtcNative.ensureLoaded() }
+            assertTrue(loaded.isSuccess, "injected failure must not poison SmtcNative.ensureLoaded")
+            val real = WindowsSmtcBridge()
+            try {
+                assertTrue(real.isSupported, "real native bridge must still create a session after the injected failure")
+            } finally {
+                real.close()
+            }
+            assertTrue(real.teardownComplete)
+        }
     }
 }
