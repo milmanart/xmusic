@@ -888,6 +888,20 @@ internal fun ytSyncOfferErrorText(error: String, langRu: Boolean): String {
             if (langRu) "Код истёк" else "Code expired"
         "not_xmusic", "invalid_qr", "bad_uri", "invalid_uri", "bad_qr" ->
             if (langRu) "Это не QR-код xMusic" else "This is not an xMusic QR code"
+        "not_linked", "unlinked" ->
+            if (langRu) "Устройство не привязано" else "This device is not linked"
+        "offline", "no_connection", "network", "service_unavailable" ->
+            if (langRu) "Нет связи с сервером — попробуйте ещё раз" else "No connection to the server — try again"
+        "not_signed_in", "signed_out", "no_session" ->
+            if (langRu) "Сначала войдите в YouTube Music" else "Sign in to YouTube Music first"
+        "save_failed", "receive_failed", "decrypt_failed", "failed" ->
+            if (langRu) {
+                "Не удалось получить сессию. Обновите код и повторите попытку"
+            } else {
+                "Could not receive the session. Refresh the code and try again"
+            }
+        "cancelled", "canceled" ->
+            if (langRu) "Отменено" else "Cancelled"
         else -> if (langRu) {
             "Не удалось получить сессию. Обновите код и повторите попытку"
         } else {

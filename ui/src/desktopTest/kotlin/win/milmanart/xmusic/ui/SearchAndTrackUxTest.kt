@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.MouseButton
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -297,6 +298,49 @@ class SearchAndTrackUxTest {
             .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
         waitForIdle()
         assertEquals(listOf("" to "Someone", "UC1" to "Ado"), opened)
+    }
+
+    @Test
+    fun artistHoverPreviewIsReachableByMouse() = runDesktopComposeUiTest(width = 800, height = 500) {
+        val opened = mutableListOf<Pair<String, String>>()
+        val song = Song("v", "Title", listOf("Ado", "Someone"), listOf("UC1", "UC2"))
+        setContent {
+            TestTheme {
+                Column(Modifier.fillMaxSize()) {
+                    ArtistLine(
+                        song = song,
+                        color = DarkX.onSurface,
+                        onOpenArtist = { id, name -> opened.add(id to name) },
+                        modifier = Modifier.testTag("artist-line"),
+                    )
+                }
+            }
+        }
+        waitForIdle()
+
+        // Hover the second artist and wait for the preview pill after the 230 ms delay.
+        onNodeWithTag("artist-line").performMouseInput { moveTo(center) }
+        waitUntil(timeoutMillis = 4_000) {
+            onAllNodesWithTag("artist-preview").fetchSemanticsNodes().isNotEmpty()
+        }
+        onNodeWithTag("artist-preview").assertIsDisplayed()
+
+        // The pointer leaves the text while travelling to the pill (hoveredIdx becomes -1):
+        // the pill must stay during the grace period instead of vanishing with the text exit.
+        onNodeWithTag("artist-line").performMouseInput { exit() }
+        waitForIdle()
+        onNodeWithTag("artist-preview").assertIsDisplayed()
+        onNodeWithTag("artist-preview-action").assertIsDisplayed()
+
+        // Real mouse press/release on the action opens the artist and dismisses the pill.
+        onNodeWithTag("artist-preview-action").performMouseInput {
+            moveTo(center)
+            press(MouseButton.Primary)
+            release(MouseButton.Primary)
+        }
+        waitForIdle()
+        onNodeWithTag("artist-preview").assertDoesNotExist()
+        assertEquals(listOf("UC2" to "Someone"), opened)
     }
 
     @Test

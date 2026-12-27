@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +18,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +44,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
@@ -130,8 +133,16 @@ internal class HotkeyRecorderState {
         }
     }
 
+    /** Safety net for a lost KeyUp (window focus loss, OS/global-hotkey interception): never stay stuck. */
+    internal fun timeoutRelease() {
+        if (awaitingRelease) finishRelease()
+    }
+
     internal fun isCaptureKey(key: Key): Boolean = capturedKey == null || capturedKey == key
 }
+
+/** Upper bound for waiting on a KeyUp after a recorded shortcut was submitted or rejected. */
+internal const val HOTKEY_RELEASE_TIMEOUT_MS = 1500L
 
 /** Provided by App at the root so the hotkey editor and the key dispatcher share one capture state. */
 internal val LocalHotkeyRecorder = staticCompositionLocalOf<HotkeyRecorderState?> { null }
@@ -156,7 +167,9 @@ private fun isModifierKey(key: Key): Boolean = when (key) {
 internal fun HotkeyRecorderState.handleKeyEvent(event: KeyEvent, keys: DesktopKeysUi): Boolean? {
     val action = target ?: return null
     if (event.type == KeyEventType.KeyUp) {
-        if (awaitingRelease && isCaptureKey(event.key)) finishRelease()
+        // Any key release ends the wait: Shift can be released before the character key, or a global combo
+        // can be intercepted so the matching KeyUp never arrives.
+        if (awaitingRelease) finishRelease()
         return true
     }
     if (event.type != KeyEventType.KeyDown) return true
@@ -164,7 +177,16 @@ internal fun HotkeyRecorderState.handleKeyEvent(event: KeyEvent, keys: DesktopKe
         cancel()
         return true
     }
-    if (awaitingRelease) return true
+    if (awaitingRelease) {
+        if (isModifierKey(event.key) || isCaptureKey(event.key)) return true
+        if (submitted) {
+            // Already bound: the missing KeyUp must not swallow every following key in the window.
+            finishRelease()
+            return true
+        }
+        // Rejected combo still recording: drop the old wait and treat this key as the next attempt.
+        finishRelease()
+    }
     if (keys.busy) return true
     if (isModifierKey(event.key)) return true
     clearInvalid()
@@ -203,6 +225,12 @@ internal fun DesktopHotkeyControls(keys: DesktopKeysUi, state: FeatureState) {
     var editorHadFocus by remember { mutableStateOf(false) }
     DisposableEffect(recorder) {
         onDispose { recorder?.cancel() }
+    }
+    LaunchedEffect(recorder?.awaitingRelease, recorder?.target, recorder?.submitted) {
+        if (recorder?.awaitingRelease == true) {
+            delay(HOTKEY_RELEASE_TIMEOUT_MS)
+            recorder.timeoutRelease()
+        }
     }
     Card(tr("Горячие клавиши", "Hotkeys")) {
         Column(
@@ -286,10 +314,10 @@ internal fun DesktopHotkeyControls(keys: DesktopKeysUi, state: FeatureState) {
                             modifier = Modifier.widthIn(max = 220.dp),
                         )
                     }
-                    Row(
+                    FlowRow(
                         Modifier.padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Btn(
                             text = tr("Нажмите сочетание", "Press a shortcut"),
@@ -391,8 +419,10 @@ internal fun DesktopHotkeyControls(keys: DesktopKeysUi, state: FeatureState) {
                                 .trackTextInputFocus("hotkey-text-${action.name}", shortcuts)
                                 .onFocusChanged { recorder?.setTextFieldFocus(action, it.isFocused) }
                                 .onPreviewKeyEvent { event ->
-                                    if (event.type == KeyEventType.KeyDown && event.key == Key.Enter) {
-                                        if (!keys.busy) {
+                                    if (event.type == KeyEventType.KeyDown &&
+                                        (event.key == Key.Enter || event.key == Key.NumPadEnter)
+                                    ) {
+                                        if (!keys.busy && text.isNotBlank()) {
                                             keys.onBind(action, text.trim())
                                             manual = false
                                         }

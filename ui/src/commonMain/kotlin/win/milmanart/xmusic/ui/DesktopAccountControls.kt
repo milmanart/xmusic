@@ -44,6 +44,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureState
@@ -54,6 +56,14 @@ import win.milmanart.xmusic.tr
 private const val RECEIVE_ERROR_NOT_XMUSIC = "not_xmusic"
 private const val RECEIVE_ERROR_FAILED = "receive_failed"
 private const val MAX_RECEIVE_URI_LENGTH = 2048
+
+private fun receiveErrorText(code: String): String = when (code) {
+    RECEIVE_ERROR_NOT_XMUSIC -> tr("Это не QR-код xMusic", "This is not an xMusic QR code")
+    else -> tr(
+        "Не удалось получить сессию. Обновите код и повторите попытку",
+        "Could not receive the session. Refresh the code and try again",
+    )
+}
 
 private fun isAllowedAvatarUrl(raw: String?): Boolean {
     val url = raw?.trim().orEmpty()
@@ -87,21 +97,26 @@ internal fun DesktopAccountControls(
     val scope = rememberCoroutineScope()
     val shortcuts = LocalShortcutState.current
     val latestAccount by rememberUpdatedState(account)
+    val latestConnect by rememberUpdatedState(connectUi)
+    val latestState by rememberUpdatedState(state)
     // Plain remember (not saveable): the one-time receive URI never persists across recreation.
     var showReceive by remember { mutableStateOf(false) }
     var uriText by remember { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
     var receiveError by remember { mutableStateOf<String?>(null) }
-    var signingOut by remember(account.sessionGeneration) { mutableStateOf(false) }
+    var receiveJob by remember { mutableStateOf<Job?>(null) }
+    // Not keyed by sessionGeneration: the button stays locked until the sign-out owner actually returns.
+    var signingOut by remember { mutableStateOf(false) }
 
     val checking = account.loading || state == FeatureState.Probing
-    val receiveCondition = !account.signedIn &&
-        !account.loading &&
-        connectUi.linked &&
+    val receiveHostReady = connectUi.linked &&
         connectUi.ready &&
         !connectUi.deviceId.isNullOrBlank() &&
         capabilityIsInteractive(state) &&
         account.onReceiveUri != null
+    val receiveCondition = !account.signedIn &&
+        !account.loading &&
+        receiveHostReady
     val sendCondition = account.signedIn &&
         connectUi.linked &&
         connectUi.ready &&
@@ -112,6 +127,28 @@ internal fun DesktopAccountControls(
         showReceive = false
         uriText = ""
         receiveError = null
+    }
+
+    fun cancelReceiveJob() {
+        receiveJob?.cancel()
+        receiveJob = null
+        submitting = false
+    }
+
+    fun cancelReceive() {
+        cancelReceiveJob()
+        closeReceive()
+    }
+
+    fun receiveStillAllowed(): Boolean {
+        val currentAccount = latestAccount
+        val currentConnect = latestConnect
+        return !currentAccount.signedIn &&
+            currentConnect.linked &&
+            currentConnect.ready &&
+            !currentConnect.deviceId.isNullOrBlank() &&
+            capabilityIsInteractive(latestState) &&
+            currentAccount.onReceiveUri != null
     }
 
     fun submitReceive() {
@@ -129,7 +166,7 @@ internal fun DesktopAccountControls(
         receiveError = null
         submitting = true
         // The coroutine lives in the controls' scope, not in the dialog/button that loading may hide.
-        scope.launch {
+        val job = scope.launch {
             val result = try {
                 callback(raw)
             } catch (e: CancellationException) {
@@ -137,27 +174,45 @@ internal fun DesktopAccountControls(
             } catch (t: Throwable) {
                 Result.failure(t)
             }
-            if (latestAccount.sessionGeneration != generation) return@launch
+            if (!isActive) return@launch
+            if (latestAccount.sessionGeneration != generation) {
+                submitting = false
+                receiveJob = null
+                return@launch
+            }
             submitting = false
+            receiveJob = null
             if (result.isSuccess) {
                 // Success notice is owned by the host (single owner); the dialog just closes and clears.
                 closeReceive()
-            } else if (showReceive) {
+            } else if (showReceive && receiveStillAllowed()) {
+                // Loading during applyCookies must not eat the failure: the dialog stays open with the error.
                 receiveError = RECEIVE_ERROR_FAILED
+            } else {
+                // The dialog is gone (e.g. the host already flipped to signed in): report the failure at least once.
+                closeReceive()
+                onToast(receiveErrorText(RECEIVE_ERROR_FAILED))
             }
         }
+        receiveJob = job.takeIf { it.isActive }
     }
 
     LaunchedEffect(account.sessionGeneration) {
+        cancelReceiveJob()
         closeReceive()
-        submitting = false
     }
-    LaunchedEffect(receiveCondition) {
-        if (!receiveCondition) closeReceive()
+    LaunchedEffect(receiveHostReady, account.signedIn, submitting) {
+        if (!receiveHostReady) {
+            cancelReceive()
+        } else if (account.signedIn && !submitting) {
+            closeReceive()
+        }
     }
     DisposableEffect(Unit) {
         onDispose {
             // No persistent state or coroutine tied to the field survives leaving the screen.
+            receiveJob?.cancel()
+            receiveJob = null
             uriText = ""
         }
     }
@@ -212,7 +267,6 @@ internal fun DesktopAccountControls(
                 StatusLine(tr("Данные аккаунта недоступны", "Account details unavailable"))
             }
         } else if (!checking) {
-            StatusLine(tr("Настроить вход", "Set up sign-in"))
             if (!connectUi.linked || !connectUi.ready) {
                 StatusLine(
                     tr(
@@ -284,17 +338,19 @@ internal fun DesktopAccountControls(
         }
     }
 
-    if (showReceive && receiveCondition) {
+    // The dialog stays open while submitting and after a failure even if the host sets loading = true
+    // (applyCookies does): it only closes on success, explicit cancel/Esc/unlink, or when the account becomes signed in.
+    if (showReceive && (submitting || receiveStillAllowed())) {
         val fieldFocus = remember { FocusRequester() }
         Dialog(
-            onDismissRequest = { closeReceive() },
+            onDismissRequest = { cancelReceive() },
         ) {
             LaunchedEffect(Unit) { runCatching { fieldFocus.requestFocus() } }
             Column(
                 Modifier.fillMaxWidth().widthIn(max = 460.dp)
                     .onPreviewKeyEvent { event ->
                         if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
-                            closeReceive()
+                            cancelReceive()
                             true
                         } else false
                     }
@@ -341,14 +397,7 @@ internal fun DesktopAccountControls(
                     )
                 }
                 receiveError?.let { code ->
-                    val message = when (code) {
-                        RECEIVE_ERROR_NOT_XMUSIC -> tr("Это не QR-код xMusic", "This is not an xMusic QR code")
-                        else -> tr(
-                            "Не удалось получить сессию. Обновите код и повторите попытку",
-                            "Could not receive the session. Refresh the code and try again",
-                        )
-                    }
-                    Text(message, style = t(12, color = x.err))
+                    Text(receiveErrorText(code), style = t(12, color = x.err))
                 }
                 Row(
                     Modifier.fillMaxWidth(),
@@ -360,7 +409,7 @@ internal fun DesktopAccountControls(
                         icon = null,
                         primary = false,
                         modifier = Modifier.testTag("yt-receive-cancel"),
-                    ) { closeReceive() }
+                    ) { cancelReceive() }
                     Btn(
                         text = tr("Подключить", "Connect"),
                         icon = null,

@@ -395,7 +395,8 @@ class DesktopAccountUiTest {
                 waitForIdle()
                 onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
 
-                // Loading hides the dialog but does not cancel the coroutine owned by the controls scope.
+                // Loading during submission (applyCookies sets loading = true) keeps the dialog open until the
+                // coroutine owned by the controls scope finishes; only success closes it and no toast is emitted.
                 deferred = CompletableDeferred()
                 onNodeWithTag("yt-receive").performClick()
                 waitForIdle()
@@ -406,11 +407,13 @@ class DesktopAccountUiTest {
                 assertEquals(2, received.size)
                 runOnUiThread { account = account.copy(loading = true) }
                 waitForIdle()
-                onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
+                onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
+                onNodeWithTag("yt-receive-connect").assertIsNotEnabled()
                 onNodeWithTag("yt-receive").assertDoesNotExist()
                 deferred.complete(Result.success(Unit))
                 waitForIdle()
                 assertEquals(2, received.size)
+                onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
                 assertTrue(toasts.isEmpty())
                 runOnUiThread { account = account.copy(loading = false) }
                 waitForIdle()
@@ -478,6 +481,19 @@ class DesktopAccountUiTest {
                 onNodeWithText("Это не QR-код xMusic").assertExists()
                 onAllNodesWithText("not_xmusic", substring = true).assertCountEquals(0)
 
+                runOnUiThread { offer = offer.copy(error = "not_linked", remainingSec = 60) }
+                waitForIdle()
+                onNodeWithText("Устройство не привязано").assertExists()
+                onAllNodesWithText("not_linked", substring = true).assertCountEquals(0)
+
+                runOnUiThread { offer = offer.copy(error = "offline", remainingSec = 60) }
+                waitForIdle()
+                onNodeWithText("Нет связи с сервером — попробуйте ещё раз").assertExists()
+
+                runOnUiThread { offer = offer.copy(error = "not_signed_in", remainingSec = 60) }
+                waitForIdle()
+                onNodeWithText("Сначала войдите в YouTube Music").assertExists()
+
                 runOnUiThread { offer = offer.copy(error = null, remainingSec = 0) }
                 waitForIdle()
                 onNodeWithTag("yt-qr", useUnmergedTree = true).assertDoesNotExist()
@@ -490,6 +506,147 @@ class DesktopAccountUiTest {
             } finally {
                 Lang.set(previous)
             }
+        }
+    }
+
+    @Test
+    fun ytSyncOfferErrorCodesMapToLocalizedMessages() {
+        val cases = listOf(
+            Triple("expired", "Код истёк", "Code expired"),
+            Triple("not_xmusic", "Это не QR-код xMusic", "This is not an xMusic QR code"),
+            Triple("not_linked", "Устройство не привязано", "This device is not linked"),
+            Triple("offline", "Нет связи с сервером — попробуйте ещё раз", "No connection to the server — try again"),
+            Triple("not_signed_in", "Сначала войдите в YouTube Music", "Sign in to YouTube Music first"),
+            Triple(
+                "save_failed",
+                "Не удалось получить сессию. Обновите код и повторите попытку",
+                "Could not receive the session. Refresh the code and try again",
+            ),
+            Triple("cancelled", "Отменено", "Cancelled"),
+        )
+        for ((code, ru, en) in cases) {
+            assertEquals(ru, ytSyncOfferErrorText(code, langRu = true), "RU mapping for $code")
+            assertEquals(en, ytSyncOfferErrorText(code, langRu = false), "EN mapping for $code")
+        }
+        // Unknown host text never lands raw in the UI and keeps the generic localized fallback.
+        assertEquals(
+            "Не удалось получить сессию. Обновите код и повторите попытку",
+            ytSyncOfferErrorText("some unexpected sentence", langRu = true),
+        )
+        assertEquals(
+            "Could not receive the session. Refresh the code and try again",
+            ytSyncOfferErrorText("some unexpected sentence", langRu = false),
+        )
+    }
+
+    @Test
+    fun receiveKeepsDialogOnLoadingShowsFailureAndCancelsJob() = runDesktopComposeUiTest(width = 900, height = 1400) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            var deferred = CompletableDeferred<Result<Unit>>()
+            var cancellations = 0
+            var account by mutableStateOf(
+                DesktopAccountUi(
+                    signedIn = false,
+                    loading = false,
+                    onReceiveUri = { _ ->
+                        try {
+                            deferred.await()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            cancellations++
+                            throw e
+                        }
+                    },
+                ),
+            )
+            val connectUi = ConnectUi(linked = true, ready = true, deviceId = "pc-1")
+            val toasts = mutableListOf<String>()
+            setContent {
+                AccountTestTheme {
+                    CompositionLocalProvider(LocalWindowLayout provides WindowLayout.EXPANDED) {
+                        DesktopAccountControls(
+                            account = account,
+                            connectUi = connectUi,
+                            state = FeatureState.Ready("youtube-auth"),
+                            onShowQr = null,
+                            onToast = { toasts.add(it) },
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            fun submit(uri: String) {
+                onNodeWithTag("yt-receive").performClick()
+                waitForIdle()
+                onNodeWithTag("yt-receive-field").performTextInput(uri)
+                waitForIdle()
+                onNodeWithTag("yt-receive-connect").performClick()
+                waitForIdle()
+            }
+            val failureText = "Не удалось получить сессию. Обновите код и повторите попытку"
+
+            // loading = true (applyCookies) + Result.failure: dialog stays open and shows the error inline.
+            submit("xmusic://yt-sync?d=first")
+            runOnUiThread { account = account.copy(loading = true) }
+            waitForIdle()
+            onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
+            runOnUiThread { deferred.complete(Result.failure(RuntimeException("boom-secret"))) }
+            waitForIdle()
+            onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
+            onNodeWithText(failureText).assertExists()
+            onAllNodesWithText("boom-secret", substring = true).assertCountEquals(0)
+            assertTrue(toasts.isEmpty())
+            // Closing the failed dialog afterwards does not cancel anything (the job already finished).
+            onNodeWithTag("yt-receive-cancel").performClick()
+            waitForIdle()
+            onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
+            assertEquals(0, cancellations)
+
+            // Host flips to signed in while submitting and the callback fails: dialog goes away, failure toast remains.
+            runOnUiThread {
+                account = account.copy(loading = false, signedIn = false)
+                deferred = CompletableDeferred()
+            }
+            waitForIdle()
+            submit("xmusic://yt-sync?d=second")
+            runOnUiThread { account = account.copy(signedIn = true, loading = true) }
+            waitForIdle()
+            onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
+            runOnUiThread { deferred.complete(Result.failure(RuntimeException("late"))) }
+            waitForIdle()
+            onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
+            assertEquals(listOf(failureText), toasts)
+
+            // Explicit Cancel cancels the running receive job and never reports a result afterwards.
+            toasts.clear()
+            runOnUiThread {
+                account = account.copy(signedIn = false, loading = false)
+                deferred = CompletableDeferred()
+            }
+            waitForIdle()
+            submit("xmusic://yt-sync?d=third")
+            onNodeWithTag("yt-receive-cancel").performClick()
+            waitForIdle()
+            onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
+            waitUntil(timeoutMillis = 2_000) { cancellations == 1 }
+            assertTrue(toasts.isEmpty())
+            runOnUiThread { deferred.complete(Result.success(Unit)) }
+            waitForIdle()
+            assertTrue(toasts.isEmpty())
+            onNodeWithTag("yt-receive").assertIsDisplayed()
+
+            // Esc during submit cancels the job the same way.
+            deferred = CompletableDeferred()
+            submit("xmusic://yt-sync?d=fourth")
+            onNodeWithTag("yt-receive-field").performClick()
+            onNodeWithTag("yt-receive-field").performKeyInput { pressKey(Key.Escape) }
+            waitForIdle()
+            onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
+            waitUntil(timeoutMillis = 2_000) { cancellations == 2 }
+            assertTrue(toasts.isEmpty())
+        } finally {
+            Lang.set(previous)
         }
     }
 
@@ -548,6 +705,11 @@ class DesktopAccountUiTest {
             assertEquals(0, legacySignOutCalls)
             onNodeWithText("Выйти из Connect и YouTube Music").assertIsNotEnabled()
             assertTrue(toasts.isEmpty(), "no success toast before the owner confirms")
+            // A session generation change while the owner is still working must not unlock the button early.
+            runOnUiThread { account = account.copy(sessionGeneration = account.sessionGeneration + 1) }
+            waitForIdle()
+            onNodeWithText("Выйти из Connect и YouTube Music").assertIsNotEnabled()
+            assertTrue(toasts.isEmpty())
 
             // Failure: failure toast only, owner was called once for this click.
             deferred.complete(Result.failure(RuntimeException("boom")))

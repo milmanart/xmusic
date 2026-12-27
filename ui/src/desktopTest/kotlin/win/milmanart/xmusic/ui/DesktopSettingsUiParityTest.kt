@@ -10,10 +10,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.MouseButton
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -25,6 +28,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.text.font.FontFamily
@@ -412,6 +416,142 @@ class DesktopSettingsUiParityTest {
             val custom = calls.last()
             assertEquals(EqPresets.CUSTOM, custom.effectivePresetId)
             assertEquals(edited.gainsDb, custom.gainsDb)
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun deviceRefreshRunsWhenEngineBecomesReady() = runDesktopComposeUiTest(width = 900, height = 1400) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            var refreshCalls = 0
+            var audio by mutableStateOf(
+                DesktopAudioUi(
+                    outputDevices = listOf(AudioOutputDevice("dev-1", "Speakers", isDefault = false)),
+                    onRefreshDevices = { refreshCalls++ },
+                ),
+            )
+            var capabilities by mutableStateOf(
+                CapabilitySnapshot(mapOf(FeatureKey.AUDIO_ENGINE to FeatureState.Probing)),
+            )
+            setContent {
+                SettingsParityTheme {
+                    Box(Modifier.fillMaxSize()) {
+                        DesktopPlaybackControls(audio = audio, capabilities = capabilities)
+                    }
+                }
+            }
+            waitForIdle()
+
+            // Probing on entry: no device refresh yet, only the engine status is shown.
+            assertEquals(0, refreshCalls)
+            onNodeWithTag("capability-AUDIO_ENGINE").assertExists()
+            onAllNodesWithTag("desktop-device").assertCountEquals(0)
+
+            // AUDIO_ENGINE becomes Ready: the pending initial refresh fires exactly once.
+            runOnUiThread {
+                capabilities = CapabilitySnapshot(
+                    mapOf(
+                        FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                        FeatureKey.EQUALIZER to FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING),
+                    ),
+                )
+            }
+            waitForIdle()
+            assertEquals(1, refreshCalls)
+            onAllNodesWithTag("desktop-device").assertCountEquals(2)
+
+            // Recomposition after devices arrive must not re-issue the tab-entry refresh.
+            runOnUiThread { audio = audio.copy(deviceNotice = "device notice") }
+            waitForIdle()
+            assertEquals(1, refreshCalls)
+            onNodeWithText("device notice").assertIsDisplayed()
+
+            // Explicit refresh still works.
+            onNodeWithTag("desktop-device-refresh").performClick()
+            waitForIdle()
+            assertEquals(2, refreshCalls)
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun eqDragIgnoresStaleProfileAndNoOpKeepsPreset() = runDesktopComposeUiTest(width = 900, height = 2400) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            val calls = mutableListOf<EqProfile>()
+            var audio by mutableStateOf(
+                DesktopAudioUi(
+                    eqProfile = EqProfile.preset(EqPresets.BASS),
+                    onEqProfileChange = { next -> calls.add(next) },
+                ),
+            )
+            val capabilities = CapabilitySnapshot(
+                mapOf(
+                    FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                    FeatureKey.EQUALIZER to FeatureState.Ready("xcore-fir-4096"),
+                ),
+            )
+            setContent {
+                SettingsParityTheme {
+                    Box(Modifier.fillMaxSize()) {
+                        DesktopPlaybackControls(audio = audio, capabilities = capabilities)
+                    }
+                }
+            }
+            waitForIdle()
+            fun progress(): Float =
+                onNodeWithTag("eq-band-0").fetchSemanticsNode()
+                    .config[SemanticsProperties.ProgressBarRangeInfo].current
+
+            assertEquals(6.0f, progress(), 0.001f)
+
+            // Contact at the already-current stepped value must not emit a change (preset stays Bass).
+            onNodeWithTag("eq-band-0").performSemanticsAction(SemanticsActions.SetProgress) { it(6f) }
+            waitForIdle()
+            assertTrue(calls.isEmpty(), "no-op slider contact must not turn the preset into Custom")
+            assertEquals(6.0f, progress(), 0.001f)
+
+            // Drag while the host coalesces (120 ms): a stale external profile must not pull the thumb back.
+            val slider = onNodeWithTag("eq-band-0")
+            slider.performMouseInput {
+                moveTo(center)
+                press(MouseButton.Primary)
+                moveTo(Offset(center.x + 120f, center.y))
+            }
+            waitForIdle()
+            assertTrue(calls.isNotEmpty(), "drag must report profile changes")
+            val dragged = calls.last()
+            assertEquals(EqPresets.CUSTOM, dragged.effectivePresetId)
+            val draggedGain = dragged.gainsDb[0]
+            assertTrue(draggedGain > 0.0 && draggedGain != 6.0, "dragged gain was $draggedGain")
+            // Only band 0 changed; the other nine bands still come from the active Bass preset.
+            assertEquals(EqPresets.bass.gains.drop(1), dragged.gainsDb.drop(1))
+            assertEquals(draggedGain.toFloat(), progress(), 0.06f)
+
+            // Host still emits the previous profile while the drag is in progress.
+            runOnUiThread { audio = audio.copy(eqProfile = EqProfile.preset(EqPresets.BASS)) }
+            waitForIdle()
+            assertEquals(draggedGain.toFloat(), progress(), 0.06f)
+
+            // Releasing ends the drag; the stale profile still must not revert the draft before the host echo.
+            slider.performMouseInput { release(MouseButton.Primary) }
+            waitForIdle()
+            assertEquals(draggedGain.toFloat(), progress(), 0.06f)
+
+            // Host echoes the coalesced profile: draft and host converge without a jump.
+            runOnUiThread { audio = audio.copy(eqProfile = dragged) }
+            waitForIdle()
+            assertEquals(draggedGain.toFloat(), progress(), 0.06f)
+
+            // A later external change (e.g. a Connect command) is accepted once no local write is pending.
+            runOnUiThread { audio = audio.copy(eqProfile = EqProfile.preset(EqPresets.FLAT)) }
+            waitForIdle()
+            assertEquals(0f, progress(), 0.001f)
         } finally {
             Lang.set(previous)
         }

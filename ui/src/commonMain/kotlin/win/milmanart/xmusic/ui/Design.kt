@@ -89,6 +89,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import coil3.compose.AsyncImage
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
@@ -605,6 +607,7 @@ fun ArtistLine(
         return
     }
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var lineHeightPx by remember(song) { mutableIntStateOf(0) }
     var hoveredIdx by remember(song) { mutableIntStateOf(-1) }
     var previewIdx by remember(song) { mutableIntStateOf(-1) }
     val previewInteraction = remember { MutableInteractionSource() }
@@ -642,6 +645,7 @@ fun ArtistLine(
             overflow = TextOverflow.Ellipsis,
             onTextLayout = { layout = it },
             modifier = modifier
+                .onSizeChanged { lineHeightPx = it.height }
                 .pointerHoverIcon(if (hoveredIdx >= 0) PointerIcon.Hand else PointerIcon.Default)
                 .onSecondaryClick(enabled = onCopy != null && line.isNotBlank()) { copy?.invoke(line) }
                 .pointerInput(song, spans) {
@@ -671,13 +675,21 @@ fun ArtistLine(
                     )
                 },
         )
-        if (isDesktopPlatform && previewIdx >= 0 && previewIdx == hoveredIdx) {
-            val span = spans.getOrNull(previewIdx)
-            if (span != null) {
-                val x = LocalX.current
-                val pill = RoundedCornerShape(999.dp)
+        // Keep the pill reachable while the pointer travels from the underlined name to the action:
+        // leaving the text sets hoveredIdx = -1, so only require a known preview span during the grace period.
+        // The pill lives in a Popup so it never changes the height of TrackRow / MiniPlayerBar.
+        if (isDesktopPlatform && previewIdx in spans.indices && (hoveredIdx < 0 || previewIdx == hoveredIdx)) {
+            val span = spans[previewIdx]
+            val x = LocalX.current
+            val pill = RoundedCornerShape(999.dp)
+            val gap = with(LocalDensity.current) { 3.dp.roundToPx() }
+            Popup(
+                alignment = Alignment.TopStart,
+                offset = IntOffset(0, lineHeightPx + gap),
+                properties = PopupProperties(focusable = false),
+            ) {
                 Row(
-                    Modifier.padding(top = 3.dp).clip(pill)
+                    Modifier.clip(pill)
                         .glass(pill, x.glassFillStrong)
                         .hoverable(previewInteraction)
                         .padding(horizontal = 10.dp, vertical = 4.dp)
