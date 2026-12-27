@@ -63,6 +63,26 @@ int64_t now_ms() {
         .count();
 }
 
+#if defined(_WIN32)
+// B2: the decoder thread polls the default output device (with auto-rerouting disabled) and owns serialized
+// reopen under mu_. Join the process MTA on that thread so the context's IMMDeviceEnumerator pointer is usable.
+struct DecoderThreadCom {
+    using CoInitExFn = HRESULT(WINAPI*)(LPVOID, DWORD);
+    using CoUninitFn = void(WINAPI*)();
+    CoUninitFn uninit = nullptr;
+    DecoderThreadCom() {
+        HMODULE ole = LoadLibraryA("ole32.dll");
+        if (!ole) return;
+        auto init = reinterpret_cast<CoInitExFn>(reinterpret_cast<void*>(GetProcAddress(ole, "CoInitializeEx")));
+        uninit = reinterpret_cast<CoUninitFn>(reinterpret_cast<void*>(GetProcAddress(ole, "CoUninitialize")));
+        if (init) init(nullptr, 0 /* COINIT_MULTITHREADED */);
+    }
+    ~DecoderThreadCom() {
+        if (uninit) uninit();
+    }
+};
+#endif
+
 bool test_no_device_enabled() {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     static const bool enabled = [] {
@@ -77,10 +97,16 @@ bool test_no_device_enabled() {
 
 void copy_cstr(char* dst, size_t cap, const char* src) {
     if (cap == 0) return;
-    const size_t n = src ? std::strlen(src) : 0;
-    const size_t c = std::min(n, cap - 1);
-    if (c > 0) std::memcpy(dst, src, c);
-    dst[c] = '\0';
+    const size_t len = src ? std::strlen(src) : 0;
+    size_t n = std::min(len, cap - 1);
+    if (n < len) {
+        // Do not split a multi-byte UTF-8 code point at the buffer edge: drop the partial trailing code point.
+        size_t cut = n;
+        while (cut > 0 && (static_cast<unsigned char>(src[cut]) & 0xC0) == 0x80) --cut;
+        n = cut;
+    }
+    if (n > 0) std::memcpy(dst, src, n);
+    dst[n] = '\0';
 }
 
 // Stable textual id for an enumerated miniaudio device id (P6.3).
@@ -129,6 +155,22 @@ void notif_cb(const ma_device_notification* n) {
 }
 }  // namespace
 
+int32_t wasapi_base_latency_ms(bool have_stream_latency, int64_t stream_latency_hns, uint32_t period_frames,
+                               uint32_t sample_rate, uint32_t periods) {
+    if (sample_rate == 0) sample_rate = 48000;
+    const int64_t period_ms = static_cast<int64_t>(period_frames) * 1000LL / static_cast<int64_t>(sample_rate);
+    int64_t base = 0;
+    if (have_stream_latency && stream_latency_hns > 0) {
+        // W1-A §3.2: GetStreamLatency reports the device's reported stream latency; the caller's buffer adds one
+        // internal period on top of it.
+        base = stream_latency_hns / 10000LL + period_ms;
+    }
+    if (base == 0) {
+        base = period_ms * static_cast<int64_t>(std::max<uint32_t>(1u, periods));
+    }
+    return static_cast<int32_t>(std::clamp<int64_t>(base, 0, 2000));
+}
+
 Engine::Engine(int32_t sample_rate, int32_t period_ms)
     : sh_(std::make_shared<Shared>()), sample_rate_(sample_rate > 0 ? sample_rate : 48000), period_ms_(period_ms) {
     eq_in_ring_ = std::make_unique<EqFrameRing>();
@@ -157,6 +199,19 @@ Engine::~Engine() {
         std::lock_guard<std::mutex> lk(eq_wait_mu_);
     }
     eq_cv_.notify_all();
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    {
+        std::lock_guard<std::mutex> gl(test_eq_block_mu_);
+        test_eq_block_mode_.store(0, std::memory_order_release);
+    }
+    test_eq_block_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> gl(test_gate_mu_);
+        test_gate_armed_ = false;
+        test_gate_open_ = true;
+    }
+    test_gate_cv_.notify_all();
+#endif
     if (dec_thread_.joinable()) dec_thread_.join();
     if (eq_thread_.joinable()) eq_thread_.join();
     std::lock_guard<std::mutex> lk(mu_);
@@ -182,9 +237,49 @@ bool Engine::ensure_context_locked() {
     return true;
 }
 
+void Engine::compute_latency_base_locked() {
+#if defined(_WIN32)
+    int32_t base = -1;
+    if (dev_inited_ && dev_.pContext && dev_.pContext->backend == ma_backend_wasapi &&
+        dev_.wasapi.pAudioClientPlayback) {
+        IAudioClient* client = reinterpret_cast<IAudioClient*>(dev_.wasapi.pAudioClientPlayback);
+        REFERENCE_TIME hns = 0;
+        const HRESULT hr = client->GetStreamLatency(&hns);
+        const bool have = SUCCEEDED(hr) && hns > 0;
+        const uint32_t sr = dev_.playback.internalSampleRate ? dev_.playback.internalSampleRate
+                                                             : static_cast<uint32_t>(sample_rate_);
+        base = wasapi_base_latency_ms(have, static_cast<int64_t>(hns), dev_.playback.internalPeriodSizeInFrames, sr,
+                                      dev_.playback.internalPeriods);
+    }
+    latency_base_ms_.store(base, std::memory_order_release);
+#else
+    latency_base_ms_.store(-1, std::memory_order_release);
+#endif
+}
+
+void Engine::watchdog_reset_locked() {
+    wd_last_gen_ = sh_->gen.load(std::memory_order_acquire);
+    wd_last_progress_ms_ = 0;
+    wd_reopens_ = 0;
+    wd_next_try_ms_ = 0;
+}
+
+void Engine::terminal_pause_locked(int err) {
+    // The output device is already stopped (exclusive cb_/event ownership): publish the terminal pause and exactly
+    // one DEVICE_ERROR event.
+    cb_.state = XC_PAUSED;
+    cb_.fade = 0.f;
+    cb_.fade_target = 0.f;
+    cb_.starving = false;
+    watchdog_reset_locked();
+    publish();
+    push_event(XC_EV_DEVICE_ERROR, err, pub_track_id_.load());
+}
+
 int Engine::start() {
     std::lock_guard<std::mutex> lk(mu_);
     user_stopped_ = false;
+    watchdog_reset_locked();
     return start_locked();
 }
 
@@ -194,10 +289,29 @@ int Engine::start_locked() {
     // render() is driven deterministically by hand instead of racing a real output-device callback. The watchdog
     // tests additionally install a fake running device that survives stop/start without touching miniaudio.
     if (test_fake_device_) {
+        if (running_.load() && dev_inited_) return XC_OK;
+        test_start_attempts_.fetch_add(1, std::memory_order_acq_rel);
+        if (test_fail_starts_ > 0) {
+            --test_fail_starts_;
+            running_.store(false, std::memory_order_release);
+            latency_base_ms_.store(-1, std::memory_order_release);
+            return XC_ERR_DEVICE;
+        }
+        if (!selected_device_id_.empty()) {
+            const bool found = std::find(test_fake_devices_.begin(), test_fake_devices_.end(), selected_device_id_) !=
+                               test_fake_devices_.end();
+            effective_device_id_ = found ? selected_device_id_ : std::string();
+            device_fallback_ = !found;
+            if (!found) XLOG("selected output device not found, falling back to the system default");
+        } else {
+            effective_device_id_.clear();
+            device_fallback_ = false;
+        }
         running_.store(true, std::memory_order_release);
         dev_inited_ = true;
         sh_->callback_idle.store(false);
         idle_since_ms_ = 0;
+        latency_base_ms_.store(test_fake_latency_base_ms_, std::memory_order_release);
         ++test_start_calls_;
         return XC_OK;
     }
@@ -220,33 +334,44 @@ int Engine::start_locked() {
         cfg.performanceProfile = ma_performance_profile_conservative;
         cfg.aaudio.usage = ma_aaudio_usage_media;
         cfg.aaudio.contentType = ma_aaudio_content_type_music;
+        // B2: backend auto-rerouting rewrites dev_.wasapi/period fields from miniaudio's notification thread outside
+        // mu_. Own the lifecycle instead: disable it, reopen only through the serialized stop/start path under mu_,
+        // and measure/cache device latency at open on this owning thread.
+        cfg.wasapi.noAutoStreamRouting = MA_TRUE;
         ma_device_id chosen_id{};
         const ma_device_id* chosen = nullptr;
-        if (!selected_device_id_.empty()) {
-            ma_device_info* playback = nullptr;
-            ma_uint32 count = 0;
-            if (ma_context_get_devices(&ctx_, &playback, &count, nullptr, nullptr) == MA_SUCCESS) {
-                for (ma_uint32 i = 0; i < count; ++i) {
-                    if (device_id_for(playback[i].id, ctx_.backend) == selected_device_id_) {
-                        chosen_id = playback[i].id;
-                        chosen = &chosen_id;
-                        break;
-                    }
+        bool explicit_found = false;
+        std::string default_id;
+        ma_device_info* playback = nullptr;
+        ma_uint32 count = 0;
+        if (ma_context_get_devices(&ctx_, &playback, &count, nullptr, nullptr) == MA_SUCCESS) {
+            for (ma_uint32 i = 0; i < count; ++i) {
+                if (playback[i].isDefault) default_id = device_id_for(playback[i].id, ctx_.backend);
+                if (!selected_device_id_.empty() &&
+                    device_id_for(playback[i].id, ctx_.backend) == selected_device_id_) {
+                    chosen_id = playback[i].id;
+                    chosen = &chosen_id;
+                    explicit_found = true;
                 }
             }
-            if (!chosen) {
-                XLOG("selected output device not found, falling back to the system default");
-            }
+        }
+        if (!selected_device_id_.empty() && !chosen) {
+            XLOG("selected output device not found, falling back to the system default");
         }
         cfg.playback.pDeviceID = chosen;
         ma_result r = ma_device_init(&ctx_, &cfg, &dev_);
         if (r != MA_SUCCESS) {
             XLOG("ma_device_init failed: %d", r);
+            latency_base_ms_.store(-1, std::memory_order_release);
             return XC_ERR_DEVICE;
         }
         dev_inited_ = true;
+        effective_device_id_ = explicit_found ? selected_device_id_ : std::string();
+        device_fallback_ = !selected_device_id_.empty() && !explicit_found;
+        opened_default_id_ = default_id;
         XLOG("device: %s, %u Hz, period %u frames", dev_.playback.name, dev_.playback.internalSampleRate,
              dev_.playback.internalPeriodSizeInFrames);
+        compute_latency_base_locked();
     }
     sh_->callback_idle.store(false);
     running_.store(true);
@@ -254,10 +379,13 @@ int Engine::start_locked() {
     if (r != MA_SUCCESS) {
         running_.store(false);
         sh_->callback_idle.store(true);
+        latency_base_ms_.store(-1, std::memory_order_release);
         XLOG("ma_device_start failed: %d", r);
         // A failed start leaves the device unusable: drop it so the next attempt opens a fresh one.
         ma_device_uninit(&dev_);
         dev_inited_ = false;
+        effective_device_id_.clear();
+        device_fallback_ = false;
         return XC_ERR_DEVICE;
     }
     idle_since_ms_ = 0;
@@ -275,14 +403,25 @@ void Engine::stop_locked() {
     // miniaudio may deliver the stopped notification during ma_device_uninit(); remember that this stop was
     // deliberate so on_notification does not report a hardware failure for a normal pause/idle shutdown.
     stopping_.store(true, std::memory_order_release);
+    latency_base_ms_.store(-1, std::memory_order_release);
+    latency_ms_.store(-1, std::memory_order_release);
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     if (test_fake_device_) {
-        // Fake device (watchdog tests): toggle the flags without touching miniaudio and keep the published
-        // playing state intact so the watchdog can observe all reopen attempts.
+        // Fake device: emulate ma_device_uninit() waiting for an in-flight callback to return before the control
+        // thread takes exclusive ownership of cb_ and the event rings.
+        if (test_render_inflight_.load(std::memory_order_acquire) > 0) {
+            test_fake_stop_waiting_.fetch_add(1, std::memory_order_acq_rel);
+            while (test_render_inflight_.load(std::memory_order_acquire) > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            test_fake_stop_waiting_.fetch_sub(1, std::memory_order_acq_rel);
+        }
         running_.store(false, std::memory_order_release);
         dev_inited_ = false;
         stopping_.store(false, std::memory_order_release);
         sh_->callback_idle.store(true);
+        effective_device_id_.clear();
+        device_fallback_ = false;
         return;
     }
 #endif
@@ -292,6 +431,8 @@ void Engine::stop_locked() {
     }
     running_.store(false, std::memory_order_release);
     stopping_.store(false, std::memory_order_release);
+    effective_device_id_.clear();
+    device_fallback_ = false;
     cb_.xf_left = 0;
     cb_.xf_track = nullptr;
     sh_->callback_idle.store(true);
@@ -319,10 +460,8 @@ int Engine::send_locked(const Command& c) {
                 if (cb_.state == XC_PLAYING) {
                     const int r = start_locked();
                     if (r != XC_OK) {
-                        cb_.state = XC_PAUSED;
-                        cb_.fade = 0.f;
-                        publish();
-                        push_event(XC_EV_DEVICE_ERROR, r, pub_track_id_.load());
+                        // Device is stopped here: exclusive ownership of cb_ and the event queue.
+                        terminal_pause_locked(r);
                         return r;
                     }
                 }
@@ -370,6 +509,9 @@ int Engine::set_next(const std::shared_ptr<Track>& t) {
 int Engine::play(int32_t fade_ms) {
     std::lock_guard<std::mutex> lk(mu_);
     user_stopped_ = false;
+    // Explicit user retry: a watchdog terminal pause leaves the device closed; play() reopens a fresh device and
+    // restores the full reopen budget.
+    watchdog_reset_locked();
     int r = start_locked();
     if (r != XC_OK) r = start_locked();  // one more try on a freshly opened device
     if (r != XC_OK) {
@@ -383,6 +525,7 @@ int Engine::play(int32_t fade_ms) {
 
 int Engine::pause(int32_t fade_ms) {
     std::lock_guard<std::mutex> lk(mu_);
+    watchdog_reset_locked();
     Command c{Command::Pause, nullptr, fade_ms};
     return send_locked(c);
 }
@@ -586,40 +729,61 @@ int32_t Engine::list_output_devices(xc_output_device* out, int32_t cap) {
 int Engine::set_output_device(const char* device_id) {
     const std::string wanted = device_id != nullptr ? std::string(device_id) : std::string();
     std::lock_guard<std::mutex> lk(mu_);
-    if (wanted == selected_device_id_) return XC_OK;
-    selected_device_id_ = wanted;
-    if (running_.load()) {
-        // Reopen with the new selection; the playhead and playback state stay in cb_.
-        stop_locked();
-        const int r = start_locked();
-        if (r != XC_OK) {
-            XLOG("set_output_device: reopen failed: %d", r);
-            return r;
-        }
+    // Selecting the same id is a no-op only when it is the verified effective selection. If it is merely an
+    // unverified fallback to the system default, retry so a reconnected device is picked up.
+    if (wanted == selected_device_id_ && !(running_.load() && device_fallback_)) return XC_OK;
+    if (!running_.load()) {
+        selected_device_id_ = wanted;
+        effective_device_id_.clear();
+        device_fallback_ = false;
+        return XC_OK;
     }
+    const std::string prev_selected = selected_device_id_;
+    selected_device_id_ = wanted;
+    stop_locked();
+    const int r = start_locked();
+    if (r != XC_OK) {
+        XLOG("set_output_device: reopen failed: %d; rolling back", r);
+        selected_device_id_ = prev_selected;
+        const int rr = start_locked();
+        if (rr != XC_OK) {
+            XLOG("set_output_device: rollback to previous device failed: %d", rr);
+            selected_device_id_ = prev_selected;
+            effective_device_id_.clear();
+            device_fallback_ = false;
+            terminal_pause_locked(rr != XC_OK ? rr : r);
+            return rr != XC_OK ? rr : r;
+        }
+        watchdog_reset_locked();
+        return r;  // previous working device restored; report the failed change
+    }
+    watchdog_reset_locked();
     return XC_OK;
 }
 
 int Engine::set_eq_ir(const float* taps, int32_t count) {
     if (count < 0) return XC_ERR_ARG;
     if (count > 0 && !EqFir::valid_ir(taps, count)) return XC_ERR_ARG;
-    if (count == 0 && !eq_enabled_.load(std::memory_order_acquire) && eq_bypass_ready_.load(std::memory_order_acquire)) {
+    if (count == 0 && !eq_want_active_.load(std::memory_order_acquire) &&
+        eq_bypass_ready_.load(std::memory_order_acquire)) {
         return XC_OK;
     }
+    // H4: the pending request, requested-active flag and bypass_ready transitions share eq_cfg_mu_ with the EQ
+    // worker, so a fade-to-bypass completion cannot overwrite a concurrent enable.
     {
         std::lock_guard<std::mutex> lk(eq_cfg_mu_);
         eq_pending_taps_.clear();
         if (count > 0) eq_pending_taps_.assign(taps, taps + count);
         eq_pending_sr_ = sample_rate_;
         eq_pending_dirty_ = true;
-    }
-    if (count > 0) {
-        // Make the audio callback route through the lock-free rings before the EQ thread starts working.
-        eq_bypass_ready_.store(false, std::memory_order_release);
-        eq_enabled_.store(true, std::memory_order_release);
-    } else {
-        // Keep routing until the EQ thread finishes the 50 ms fade to bypass (eq_bypass_ready_ stays false).
-        eq_enabled_.store(false, std::memory_order_release);
+        if (count > 0) {
+            eq_ramp_done_.store(false, std::memory_order_release);
+            eq_want_active_.store(true, std::memory_order_release);
+            eq_bypass_ready_.store(false, std::memory_order_release);
+        } else {
+            // Keep eq_bypass_ready_ false until the worker actually finishes the 50 ms fade to bypass.
+            eq_want_active_.store(false, std::memory_order_release);
+        }
     }
     {
         std::lock_guard<std::mutex> lk(eq_wait_mu_);
@@ -634,27 +798,32 @@ void Engine::eq_main() {
 #endif
     float in_block[kEqBlock * 2];
     float out_block[kEqBlock * 2];
-    uint64_t reset_seen = eq_reset_req_.load(std::memory_order_acquire);
-    while (!quit_.load(std::memory_order_acquire)) {
-        // Fully bypassed: sleep until an IR is installed.
-        if (!eq_enabled_.load(std::memory_order_acquire) && eq_bypass_ready_.load(std::memory_order_acquire)) {
-            std::unique_lock<std::mutex> lk(eq_wait_mu_);
-            eq_cv_.wait_for(lk, std::chrono::milliseconds(5), [this] {
-                return quit_.load(std::memory_order_acquire) || eq_enabled_.load(std::memory_order_acquire) ||
-                       !eq_bypass_ready_.load(std::memory_order_acquire);
-            });
-            lk.unlock();
-            if (quit_.load(std::memory_order_acquire)) break;
-            if (!eq_enabled_.load(std::memory_order_acquire) && eq_bypass_ready_.load(std::memory_order_acquire)) {
-                continue;  // timeout / spurious wake: still bypassed
-            }
-            // Leaving bypass: drop any leftover input and never reuse stale pre-bypass history as FIR tail.
-            eq_in_ring_->discard();
-            eq_fir_.reset();
-        }
-        if (quit_.load(std::memory_order_acquire)) break;
+    uint64_t proc_gen = eq_reset_req_.load(std::memory_order_acquire);
+    bool pushing = false;
+    uint64_t pushed_frames = 0;  // cumulative output frames pushed for proc_gen
 
-        // 1. Apply a pending impulse response (copied out under eq_cfg_mu_; never touched by the callback).
+    auto test_gate = [&](int mode) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        if (test_eq_block_mode_.load(std::memory_order_acquire) == mode) {
+            std::unique_lock<std::mutex> lk(test_eq_block_mu_);
+            test_eq_blocked_ = true;
+            test_eq_block_cv_.notify_all();
+            test_eq_block_cv_.wait(lk, [this, mode] {
+                return quit_.load(std::memory_order_acquire) ||
+                       test_eq_block_mode_.load(std::memory_order_acquire) != mode;
+            });
+            test_eq_blocked_ = false;
+            test_eq_block_cv_.notify_all();
+        }
+#else
+        (void)mode;
+#endif
+    };
+
+    while (!quit_.load(std::memory_order_acquire)) {
+        bool did_work = false;
+
+        // 1. Copy a pending impulse response out under eq_cfg_mu_ (never touched by the callback).
         bool have_cfg = false;
         std::vector<float> taps;
         int32_t cfg_sr = sample_rate_;
@@ -667,84 +836,361 @@ void Engine::eq_main() {
                 eq_pending_dirty_ = false;
             }
         }
+
+        // 2. Command generation (seek / track switch): reset FIR history at this exact boundary.
+        const uint64_t gen_now = eq_reset_req_.load(std::memory_order_acquire);
+        if (gen_now != proc_gen) {
+            proc_gen = gen_now;
+            eq_fir_.reset();
+            pushed_frames = 0;
+            eq_ramp_done_.store(false, std::memory_order_release);
+            eq_fir_active_.store(eq_fir_.active(), std::memory_order_release);
+        }
         if (have_cfg) {
             if (taps.empty()) {
                 eq_fir_.set_ir(nullptr, 0, cfg_sr);
             } else {
                 eq_fir_.set_ir(taps.data(), static_cast<int32_t>(taps.size()), cfg_sr);
             }
+            eq_fir_active_.store(eq_fir_.active(), std::memory_order_release);
+            did_work = true;
         }
 
-        // 2. Track switch / seek: drop stale buffered audio and reset the FIR tails.
-        const uint64_t req = eq_reset_req_.load(std::memory_order_acquire);
-        if (req != reset_seen) {
-            reset_seen = req;
-            eq_in_ring_->discard();
-            eq_fir_.reset();
+        const bool want = eq_want_active_.load(std::memory_order_acquire);
+        if (want) {
+            if (!pushing) {
+                pushing = true;
+                std::lock_guard<std::mutex> lk(eq_cfg_mu_);
+                eq_bypass_ready_.store(false, std::memory_order_release);
+            }
         }
 
-        // 3. Process every complete block currently available.
-        bool processed = false;
-        while (eq_in_ring_->readable() >= static_cast<size_t>(kEqBlock)) {
-            if (quit_.load(std::memory_order_acquire)) break;
+        // Disable requested while already inactive (e.g. enable + disable before any block): complete cleanly.
+        if (!want && pushing && !eq_fir_.active()) {
+            bool still_disabled = false;
+            {
+                std::lock_guard<std::mutex> lk(eq_cfg_mu_);
+                still_disabled = !eq_pending_dirty_ && !eq_want_active_.load(std::memory_order_acquire);
+                if (still_disabled) eq_bypass_ready_.store(true, std::memory_order_release);
+            }
+            if (still_disabled) {
+                eq_ramp_end_gen_.store(proc_gen, std::memory_order_release);
+                eq_ramp_end_count_.store(pushed_frames, std::memory_order_release);
+                eq_ramp_done_.store(true, std::memory_order_release);
+                pushing = false;
+                eq_latency_ms_.store(0, std::memory_order_release);
+            }
+        }
+
+        // 3. Process complete blocks of the current generation; dry blocks also prime EqFir history while bypassed.
+        while (!quit_.load(std::memory_order_acquire)) {
+            uint64_t fg = 0;
+            const size_t run = eq_in_ring_->front_run(&fg);
+            if (run == 0) break;
+            if (fg != proc_gen) {
+                if (fg < proc_gen) {
+                    // Stale pre-boundary input: discard exactly this prefix (already-tagged newer frames stay).
+                    eq_in_ring_->pop_discard(run);
+                    did_work = true;
+                    continue;
+                }
+                // Newer generation arrived: adopt it and reset history at that boundary.
+                proc_gen = fg;
+                eq_fir_.reset();
+                pushed_frames = 0;
+                eq_ramp_done_.store(false, std::memory_order_release);
+                eq_fir_active_.store(eq_fir_.active(), std::memory_order_release);
+                did_work = true;
+                continue;
+            }
+            if (run < static_cast<size_t>(kEqBlock)) break;
+            // M1: backpressure — never overrun the output ring or drop processed blocks.
+            if (pushing && eq_out_ring_->writable() < static_cast<size_t>(kEqBlock)) break;
+
             eq_in_ring_->pop(in_block, static_cast<size_t>(kEqBlock));
             eq_fir_.process_block(in_block, out_block);
-            eq_out_ring_->push(out_block, static_cast<size_t>(kEqBlock));
-            processed = true;
-            const int64_t avail = static_cast<int64_t>(eq_in_ring_->readable() + eq_out_ring_->readable());
-            const int64_t lat = (avail + eq_fir_.group_delay_frames()) * 1000 / sample_rate_;
-            eq_latency_ms_.store(static_cast<int32_t>(std::clamp<int64_t>(lat, 0, 2000)), std::memory_order_relaxed);
-            if (eq_reset_req_.load(std::memory_order_acquire) != reset_seen) break;
-            if (!eq_enabled_.load(std::memory_order_acquire) && !eq_fir_.active()) break;
+            did_work = true;
+            eq_fir_active_.store(eq_fir_.active(), std::memory_order_release);
+
+            if (!pushing) continue;  // bypass priming: history updated, no output produced
+
+            const bool want_now = eq_want_active_.load(std::memory_order_acquire);
+            bool fade_done = (!want_now && !eq_fir_.active());
+            if (fade_done) test_gate(2);  // H4 race window: between fade decision and bypass publication
+            bool ramp_published = false;
+            if (fade_done) {
+                std::lock_guard<std::mutex> lk(eq_cfg_mu_);
+                if (eq_pending_dirty_ || eq_want_active_.load(std::memory_order_acquire)) {
+                    fade_done = false;  // a new enable arrived: stay in the active pipeline and apply it next loop
+                } else {
+                    eq_ramp_end_gen_.store(proc_gen, std::memory_order_release);
+                    eq_ramp_end_count_.store(pushed_frames + static_cast<uint64_t>(kEqBlock),
+                                             std::memory_order_release);
+                    eq_ramp_done_.store(true, std::memory_order_release);
+                    ramp_published = true;
+                }
+            }
+            test_gate(1);  // H1 race window: processed block waiting to be published across a seek
+            while (!eq_out_ring_->push_full(out_block, static_cast<size_t>(kEqBlock), proc_gen)) {
+                if (quit_.load(std::memory_order_acquire)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            pushed_frames += static_cast<uint64_t>(kEqBlock);
+            const int64_t lat = (static_cast<int64_t>(eq_in_ring_->readable() + eq_out_ring_->readable()) +
+                                 eq_fir_.group_delay_frames()) * 1000 / sample_rate_;
+            eq_latency_ms_.store(static_cast<int32_t>(std::clamp<int64_t>(lat, 0, 2000)),
+                                 std::memory_order_relaxed);
+            if (ramp_published) {
+                bool still_disabled = false;
+                {
+                    std::lock_guard<std::mutex> lk(eq_cfg_mu_);
+                    still_disabled = !eq_pending_dirty_ && !eq_want_active_.load(std::memory_order_acquire);
+                    eq_bypass_ready_.store(still_disabled, std::memory_order_release);
+                }
+                if (still_disabled) {
+                    pushing = false;
+                    eq_latency_ms_.store(0, std::memory_order_release);
+                }
+            }
+            if (!want_now && !eq_fir_.active() && !ramp_published) {
+                // An enable was pending: keep pushing; the next loop applies it.
+            }
         }
 
-        // 4. Flat bypass after the crossfade finished: hand control back to the callback's direct path.
-        if (!eq_fir_.active()) {
-            eq_in_ring_->discard();
-            eq_latency_ms_.store(0, std::memory_order_relaxed);
-            eq_bypass_ready_.store(true, std::memory_order_release);
-            continue;
-        }
-        if (!processed) {
-            // No complete block yet (or waiting for the new IR to be applied): wait briefly for the callback.
+        if (quit_.load(std::memory_order_acquire)) break;
+        if (!did_work) {
+            // No complete block yet (or waiting for the callback/backpressure): wait briefly and retry.
             std::unique_lock<std::mutex> lk(eq_wait_mu_);
             eq_cv_.wait_for(lk, std::chrono::milliseconds(1));
         }
     }
 }
 
-// Audio callback entry point (P8): when the EQ is fully bypassed render_mixer writes straight to `out`
-// (zero extra latency); otherwise audio flows through the lock-free rings and the xcore-eq thread.
+// Audio callback entry point (P8): while fully bypassed render_mixer writes straight to `out` (zero extra
+// latency) and its dry output also primes the EQ input history; toggles hand off with a short crossfade.
 void Engine::render(float* out, uint32_t frames) {
-    if (!eq_enabled_.load(std::memory_order_acquire) && eq_bypass_ready_.load(std::memory_order_acquire)) {
-        eq_routed_ = false;
-        render_mixer(out, frames);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    struct GateGuard {
+        Engine* e;
+        explicit GateGuard(Engine* x) : e(x) { e->test_render_enter(); }
+        ~GateGuard() { e->test_render_leave(); }
+    } guard(this);
+#endif
+    render_pipeline(out, frames);
+}
+
+void Engine::render_pipeline(float* out, uint32_t frames) {
+    auto flush_carry = [&]() {
+        if (eq_carry_len_ == 0) return;
+        const size_t n = eq_in_ring_->push(eq_carry_, eq_carry_len_, eq_carry_gen_);
+        if (n > 0) {
+            if (n < eq_carry_len_) {
+                std::memmove(eq_carry_, eq_carry_ + n * 2, (eq_carry_len_ - n) * 2 * sizeof(float));
+            }
+            eq_carry_len_ -= n;
+        }
+    };
+    auto input_space = [&]() -> size_t {
+        flush_carry();
+        return eq_in_ring_->writable() + (kEqCarryFrames - eq_carry_len_);
+    };
+    auto push_input = [&](const float* src, size_t count, uint64_t gen) -> size_t {
+        if (gen != eq_carry_gen_ && eq_carry_len_ > 0) eq_carry_len_ = 0;  // obsolete pre-boundary carry
+        eq_carry_gen_ = gen;
+        flush_carry();
+        size_t accepted = 0;
+        if (eq_carry_len_ == 0) {
+            const size_t n = eq_in_ring_->push(src, count, gen);
+            accepted += n;
+            src += n * 2;
+            count -= n;
+        }
+        if (count > 0) {
+            const size_t room = kEqCarryFrames - eq_carry_len_;
+            const size_t take = std::min(count, room);
+            if (take > 0) {
+                std::memcpy(eq_carry_ + eq_carry_len_ * 2, src, take * 2 * sizeof(float));
+                eq_carry_len_ += take;
+                accepted += take;
+            }
+        }
+        return accepted;
+    };
+    auto direct_pass = [&](float* dst, uint32_t count) {
+        uint64_t g0 = eq_reset_req_.load(std::memory_order_acquire);
+        if (g0 != eq_cb_gen_) {
+            eq_out_ring_->discard();
+            eq_cb_gen_ = g0;
+            eq_cons_count_ = 0;
+            eq_handoff_pos_ = 0;
+            if (eq_carry_gen_ != g0) eq_carry_len_ = 0;
+        } else {
+            eq_cons_count_ += eq_out_ring_->discard_counting(g0);
+        }
+        render_mixer(dst, count);
+        const uint64_t gen = eq_reset_req_.load(std::memory_order_acquire);
+        if (gen != eq_cb_gen_) {
+            eq_out_ring_->discard();
+            eq_cb_gen_ = gen;
+            eq_cons_count_ = 0;
+            if (eq_carry_gen_ != gen) eq_carry_len_ = 0;
+        }
+        const size_t accepted = push_input(dst, count, gen);
+        if (accepted < count) {
+            // Worker stalled long enough to fill the whole input history while bypassed: restart the priming
+            // generation cleanly (direct output is unaffected) instead of feeding a silent history gap.
+            eq_input_overflows_.fetch_add(count - accepted, std::memory_order_relaxed);
+            eq_reset_req_.fetch_add(1, std::memory_order_acq_rel);
+            eq_carry_len_ = 0;
+            eq_cb_gen_ = eq_reset_req_.load(std::memory_order_acquire);
+            eq_cons_count_ = 0;
+            eq_out_ring_->discard();
+        }
+    };
+
+    bool want = eq_want_active_.load(std::memory_order_acquire);
+    if (eq_mode_ == kEqHandoffIn && !want) {
+        if (eq_handoff_pos_ == 0) eq_mode_ = kEqDirect;
+        else eq_mode_ = kEqRouted;
+    }
+    if (eq_mode_ == kEqDirect && !want) {
+        direct_pass(out, frames);
         return;
     }
-    if (!eq_routed_) {
-        eq_routed_ = true;
-        // Do not replay frames left over from an earlier routed period.
-        eq_out_ring_->discard();
+    if (eq_mode_ == kEqDirect) {
+        // Offered active: keep direct output flowing while the pipeline primes; crossfade once wet frames arrive.
+        eq_cons_count_ += eq_out_ring_->discard_counting(eq_cb_gen_);
+        eq_handoff_pos_ = 0;
+        eq_mode_ = kEqHandoffIn;
     }
-    const uint64_t req = eq_reset_req_.load(std::memory_order_acquire);
-    if (req != eq_reset_seen_) {
-        eq_reset_seen_ = req;
-        eq_out_ring_->discard();
-    }
+    if (eq_mode_ == kEqHandoffOut && want) eq_mode_ = kEqRouted;
+    if (eq_mode_ == kEqRouted && !want) eq_mode_ = kEqHandoffOut;
+
+    const int handoff_len = std::max(1, sample_rate_ / 100);  // 10 ms latency-aware handoff ramp
+    bool underrun_call = false;
     uint32_t pos = 0;
     while (pos < frames) {
-        const uint32_t n = std::min<uint32_t>(kChunk, frames - pos);
-        render_mixer(render_tmp_, n);
-        eq_in_ring_->push(render_tmp_, n);
-        pos += n;
-    }
-    const size_t got = eq_out_ring_->pop(out, frames);
-    if (got < frames) {
-        std::memset(out + got * 2, 0, static_cast<size_t>(frames - got) * 2 * sizeof(float));
-        if (pub_state_.load(std::memory_order_relaxed) == XC_PLAYING &&
-            !pub_buffering_.load(std::memory_order_relaxed)) {
-            underruns_.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t gen0 = eq_reset_req_.load(std::memory_order_acquire);
+        if (gen0 != eq_cb_gen_) {
+            eq_cb_gen_ = gen0;
+            eq_cons_count_ = 0;
+            eq_handoff_pos_ = 0;
+            if (eq_carry_gen_ != gen0) eq_carry_len_ = 0;
         }
+        const uint32_t want_n = std::min<uint32_t>(kChunk, frames - pos);
+        const size_t space = input_space();
+        if (space == 0) {
+            // Backpressure: cannot advance the mixer without dropping input; play available wet or count underrun.
+            const size_t got = eq_out_ring_->pop_matching(eq_cb_gen_, render_tmp_wet_, want_n);
+            eq_cons_count_ += got;
+            float* o = out + static_cast<size_t>(pos) * 2;
+            for (uint32_t i = 0; i < want_n; ++i) {
+                if (i < got) {
+                    o[2 * i] = render_tmp_wet_[2 * i];
+                    o[2 * i + 1] = render_tmp_wet_[2 * i + 1];
+                } else {
+                    o[2 * i] = 0.f;
+                    o[2 * i + 1] = 0.f;
+                }
+            }
+            if (got < want_n) underrun_call = true;
+            pos += want_n;
+            continue;
+        }
+        const uint32_t n = static_cast<uint32_t>(std::min<size_t>(want_n, space));
+        render_mixer(render_tmp_, n);
+        const uint64_t gen = eq_reset_req_.load(std::memory_order_acquire);
+        if (gen != eq_cb_gen_) {
+            eq_cb_gen_ = gen;
+            eq_cons_count_ = 0;
+            eq_handoff_pos_ = 0;
+        }
+        const size_t accepted = push_input(render_tmp_, n, gen);
+        if (accepted < n) {
+            eq_input_overflows_.fetch_add(n - accepted, std::memory_order_relaxed);
+            underrun_call = true;
+        }
+        // Enabling handoff waits for a small output prefill so block/consumer granularity (480 vs 2048) cannot
+        // underrun mid-callback once we switch away from the direct path.
+        const bool handoff_prefill_wait =
+            (eq_mode_ == kEqHandoffIn && eq_handoff_pos_ == 0 &&
+             eq_out_ring_->readable() < static_cast<size_t>(2 * kEqBlock));
+        const size_t got = handoff_prefill_wait ? 0 : eq_out_ring_->pop_matching(gen, render_tmp_wet_, n);
+        const uint64_t cons_before = eq_cons_count_;
+        eq_cons_count_ += got;
+        bool drain_end_known = false;
+        uint64_t end_count = 0;
+        if (eq_mode_ == kEqHandoffOut && eq_ramp_done_.load(std::memory_order_acquire) &&
+            eq_ramp_end_gen_.load(std::memory_order_acquire) == gen) {
+            drain_end_known = true;
+            end_count = eq_ramp_end_count_.load(std::memory_order_acquire);
+        }
+        const bool drain_out = (eq_mode_ == kEqHandoffOut && drain_end_known);
+        float* o = out + static_cast<size_t>(pos) * 2;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float lv = render_tmp_[2 * i];
+            const float lr = render_tmp_[2 * i + 1];
+            if (drain_out) {
+                const uint64_t idx = cons_before + i;
+                if (idx >= end_count) {
+                    // Drain endpoint reached inside this chunk: the rest is already the live direct signal.
+                    o[2 * i] = lv;
+                    o[2 * i + 1] = lr;
+                    continue;
+                }
+                if (i < got) {
+                    const float wl = render_tmp_wet_[2 * i];
+                    const float wr = render_tmp_wet_[2 * i + 1];
+                    const uint64_t rem = end_count - idx;
+                    float w = 1.f;
+                    if (rem <= 1) w = 0.f;
+                    else if (rem - 1 < static_cast<uint64_t>(handoff_len)) {
+                        w = static_cast<float>(rem - 1) / static_cast<float>(handoff_len);
+                    }
+                    o[2 * i] = wl * w + lv * (1.f - w);
+                    o[2 * i + 1] = wr * w + lr * (1.f - w);
+                } else {
+                    o[2 * i] = 0.f;
+                    o[2 * i + 1] = 0.f;
+                    underrun_call = true;
+                }
+            } else if (i < got) {
+                const float wl = render_tmp_wet_[2 * i];
+                const float wr = render_tmp_wet_[2 * i + 1];
+                if (eq_mode_ == kEqHandoffIn) {
+                    const float w = std::min(1.f, static_cast<float>(eq_handoff_pos_) /
+                                                       static_cast<float>(handoff_len));
+                    o[2 * i] = lv + (wl - lv) * w;
+                    o[2 * i + 1] = lr + (wr - lr) * w;
+                    if (eq_handoff_pos_ < handoff_len) ++eq_handoff_pos_;
+                } else {
+                    o[2 * i] = wl;
+                    o[2 * i + 1] = wr;
+                }
+            } else if (eq_mode_ == kEqHandoffIn) {
+                o[2 * i] = lv;
+                o[2 * i + 1] = lr;
+            } else {
+                o[2 * i] = 0.f;
+                o[2 * i + 1] = 0.f;
+                underrun_call = true;
+            }
+        }
+        if (eq_mode_ == kEqHandoffIn && eq_handoff_pos_ >= handoff_len) eq_mode_ = kEqRouted;
+        pos += n;
+        if (eq_mode_ == kEqHandoffOut && drain_end_known && eq_cons_count_ >= end_count) {
+            // The whole disable ramp (including its last fade block and all unread output) has been consumed.
+            eq_mode_ = kEqDirect;
+            if (pos < frames) {
+                direct_pass(out + static_cast<size_t>(pos) * 2, frames - pos);
+                pos = frames;
+            }
+            break;
+        }
+    }
+    if (underrun_call && pub_state_.load(std::memory_order_relaxed) == XC_PLAYING &&
+        !pub_buffering_.load(std::memory_order_relaxed)) {
+        underruns_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -854,6 +1300,8 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                     cb_.primed = false;
                     nx->role.store(kRoleCurrent);
                     nx->playhead.store(0);
+                    // A gapless track switch is a track boundary for the EQ pipeline too: reset FIR history/tails.
+                    eq_reset_req_.fetch_add(1, std::memory_order_acq_rel);
                     set_buffering(false, nx);
                     push_event(XC_EV_TRACK_CHANGED, 0, nx->id);
                     continue;
@@ -1009,12 +1457,23 @@ void Engine::render_mixer(float* out, uint32_t frames) {
 }
 
 void Engine::on_notification(const ma_device_notification* n) {
-    if (n->type == ma_device_notification_type_stopped && running_.load(std::memory_order_acquire) &&
-        !stopping_.load(std::memory_order_acquire)) {
-        // Not requested by us (stream lost); the decoder thread restarts it.
-        xc_event e{XC_EV_DEVICE_ERROR, 0, 0};
-        std::lock_guard<std::mutex> lk(ev_mu_);
-        events_.push_back(e);
+    if (n->type == ma_device_notification_type_rerouted) {
+        // B2: invalidate the cached latency immediately; never touch dev_ from the notification thread. A
+        // serialized reopen under mu_ (housekeeping) will restart the device and re-measure base latency.
+        latency_base_ms_.store(-1, std::memory_order_release);
+        latency_ms_.store(-1, std::memory_order_release);
+        reroute_requested_.store(true, std::memory_order_release);
+        return;
+    }
+    if (n->type == ma_device_notification_type_stopped) {
+        latency_base_ms_.store(-1, std::memory_order_release);
+        latency_ms_.store(-1, std::memory_order_release);
+        if (running_.load(std::memory_order_acquire) && !stopping_.load(std::memory_order_acquire)) {
+            // Not requested by us (stream lost); the decoder thread restarts it.
+            xc_event e{XC_EV_DEVICE_ERROR, 0, 0};
+            std::lock_guard<std::mutex> lk(ev_mu_);
+            events_.push_back(e);
+        }
     }
 }
 
@@ -1080,25 +1539,12 @@ int32_t Engine::output_latency_ms() {
     latency_ms_.store(ms, std::memory_order_relaxed);
     return ms;
 #elif defined(_WIN32)
-    // WASAPI: GetStreamLatency plus one internal period, plus the current EQ pipeline + group delay.
-    std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
-    if (!lk.owns_lock()) return latency_ms_.load(std::memory_order_relaxed);
+    // B2: never touch dev_ or call the borrowed WASAPI client from the polling thread. The device base latency
+    // was measured on the owning thread at open/reopen and published atomically; add the live EQ delay here.
+    const int32_t base = latency_base_ms_.load(std::memory_order_acquire);
     int32_t ms = -1;
-    if (dev_inited_ && running_.load() && dev_.pContext && dev_.pContext->backend == ma_backend_wasapi) {
-        int64_t base_ms = 0;
-        IAudioClient* client = reinterpret_cast<IAudioClient*>(dev_.wasapi.pAudioClientPlayback);
-        if (client != nullptr) {
-            REFERENCE_TIME hns = 0;
-            const HRESULT hr = client->GetStreamLatency(&hns);
-            if (SUCCEEDED(hr) && hns > 0) base_ms = static_cast<int64_t>(hns / 10000);
-        }
-        const int64_t sr = dev_.playback.internalSampleRate ? dev_.playback.internalSampleRate : sample_rate_;
-        const int64_t period_ms =
-            sr > 0 ? (static_cast<int64_t>(dev_.playback.internalPeriodSizeInFrames) * 1000LL) / sr : 0;
-        if (base_ms == 0) {
-            base_ms = period_ms * static_cast<int64_t>(std::max<uint32_t>(1u, dev_.playback.internalPeriods));
-        }
-        const int64_t total = base_ms + static_cast<int64_t>(eq_latency_ms_.load(std::memory_order_relaxed));
+    if (base >= 0) {
+        const int64_t total = static_cast<int64_t>(base) + eq_latency_ms_.load(std::memory_order_relaxed);
         ms = static_cast<int32_t>(std::clamp<int64_t>(total, 0, 2000));
     }
     latency_ms_.store(ms, std::memory_order_relaxed);
@@ -1135,6 +1581,56 @@ void Engine::housekeeping_locked_at(int64_t now) {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     fake_device = test_fake_device_;
 #endif
+    // B2: a reroute notification only flags a serialized reopen under mu_; latency is re-measured at open.
+    if (reroute_requested_.exchange(false, std::memory_order_acq_rel)) {
+        latency_base_ms_.store(-1, std::memory_order_release);
+        latency_ms_.store(-1, std::memory_order_release);
+        if (running_.load() && dev_inited_) {
+            XLOG("output reroute requested: reopening output device");
+            stop_locked();
+            const int r = start_locked();
+            if (r != XC_OK) {
+                XLOG("reroute reopen failed: %d", r);
+                terminal_pause_locked(r);
+                return;
+            }
+            watchdog_reset_locked();
+        }
+        return;
+    }
+#if defined(_WIN32)
+    // B2: auto-rerouting is disabled so miniaudio never mutates dev_ outside mu_; poll the system default
+    // playback device at most once a second and reopen through the serialized stop/start path when following it.
+    if (!fake_device && ctx_inited_ && running_.load() && dev_inited_ &&
+        (selected_device_id_.empty() || device_fallback_) && now >= reroute_check_ms_ + 1000) {
+        reroute_check_ms_ = now;
+        ma_device_info* playback = nullptr;
+        ma_uint32 count = 0;
+        if (ma_context_get_devices(&ctx_, &playback, &count, nullptr, nullptr) == MA_SUCCESS) {
+            std::string def;
+            for (ma_uint32 i = 0; i < count; ++i) {
+                if (playback[i].isDefault) {
+                    def = device_id_for(playback[i].id, ctx_.backend);
+                    break;
+                }
+            }
+            if (!def.empty() && !opened_default_id_.empty() && def != opened_default_id_) {
+                XLOG("default output device changed: reopening");
+                latency_base_ms_.store(-1, std::memory_order_release);
+                latency_ms_.store(-1, std::memory_order_release);
+                stop_locked();
+                const int r = start_locked();
+                if (r != XC_OK) {
+                    XLOG("default output reopen failed: %d", r);
+                    terminal_pause_locked(r);
+                    return;
+                }
+                watchdog_reset_locked();
+                return;
+            }
+        }
+    }
+#endif
     // Close the output stream after a while of silence (an open AAudio stream keeps the audio path awake).
     if (running_.load() && settled && pub_silent_.load()) {
         if (idle_since_ms_ == 0) idle_since_ms_ = now;
@@ -1151,14 +1647,12 @@ void Engine::housekeeping_locked_at(int64_t now) {
         stop_locked();
         const int r = start_locked();
         if (r != XC_OK) {
-            cb_.state = XC_PAUSED;
-            cb_.fade = 0.f;
-            publish();
-            push_event(XC_EV_DEVICE_ERROR, r, pub_track_id_.load());
+            terminal_pause_locked(r);
             return;
         }
         wd_last_gen_ = sh_->gen.load(std::memory_order_acquire);
         wd_last_progress_ms_ = now;
+        wd_reopens_ = 0;
         wd_next_try_ms_ = 0;
     }
     // Silent-callback watchdog (R2): the device is running and playing, but render() stopped advancing sh_->gen
@@ -1184,14 +1678,38 @@ void Engine::housekeeping_locked_at(int64_t now) {
             wd_next_try_ms_ = 0;
         } else if (now - wd_last_progress_ms_ >= kSilentWatchdogMs && now >= wd_next_try_ms_) {
             if (wd_reopens_ >= kMaxWatchdogReopens) {
-                XLOG("silent callback watchdog: giving up after %d reopens", wd_reopens_);
+                // B1: quiesce the device with the normal stop protocol (waits for the callback to leave data_cb and
+                // drains queued commands) before touching cb_ or the event queue from this thread.
+                const uint64_t gen_before_stop = gen;
+                stop_locked();
+                const uint64_t gen_after_stop = sh_->gen.load(std::memory_order_acquire);
+                const bool progressed = gen_after_stop != gen_before_stop;
+                const bool want_play = pub_state_.load(std::memory_order_relaxed) == XC_PLAYING;
                 wd_reopens_ = 0;
                 wd_next_try_ms_ = 0;
+                if (progressed) {
+                    // The callback actually resumed during quiesce: do not pause, reopen and keep playing.
+                    wd_last_gen_ = gen_after_stop;
+                    wd_last_progress_ms_ = now;
+                    if (want_play) {
+                        const int r = start_locked();
+                        if (r != XC_OK) {
+                            XLOG("silent callback watchdog: reopen after progress failed: %d", r);
+                            terminal_pause_locked(r);
+                        }
+                    }
+                    return;
+                }
+                if (!want_play) {
+                    // Playback intent changed while stopping (e.g. a queued pause/seek was applied): no error.
+                    wd_last_gen_ = gen_after_stop;
+                    wd_last_progress_ms_ = 0;
+                    return;
+                }
+                XLOG("silent callback watchdog: giving up after %d reopens", kMaxWatchdogReopens);
+                wd_last_gen_ = gen_after_stop;
                 wd_last_progress_ms_ = now;
-                cb_.state = XC_PAUSED;
-                cb_.fade = 0.f;
-                publish();
-                push_event(XC_EV_DEVICE_ERROR, XC_ERR_DEVICE, pub_track_id_.load());
+                terminal_pause_locked(XC_ERR_DEVICE);
                 return;
             }
             XLOG("silent callback watchdog: reopening output device (%d/%d)", wd_reopens_ + 1, kMaxWatchdogReopens);
@@ -1230,11 +1748,18 @@ void Engine::decoder_main() {
 #if defined(__ANDROID__) || defined(__linux__)
     pthread_setname_np(pthread_self(), "xcore-decoder");
 #endif
+#if defined(_WIN32)
+    DecoderThreadCom com;  // COM MTA for the throttled WASAPI default-device poll
+#endif
     while (!quit_.load()) {
         std::vector<std::shared_ptr<Track>> tracks;
         {
             std::lock_guard<std::mutex> lk(mu_);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (test_auto_housekeeping_.load(std::memory_order_acquire)) housekeeping_locked();
+#else
             housekeeping_locked();
+#endif
             tracks = held_;
         }
         std::stable_sort(tracks.begin(), tracks.end(),
@@ -1268,12 +1793,15 @@ void Engine::test_set_fake_device(bool on) {
     std::lock_guard<std::mutex> lk(mu_);
     test_fake_device_ = on;
     test_start_calls_ = 0;
+    test_start_attempts_.store(0, std::memory_order_release);
     if (on) {
         running_.store(true, std::memory_order_release);
         dev_inited_ = true;
+        latency_base_ms_.store(test_fake_latency_base_ms_, std::memory_order_release);
     } else {
         running_.store(false, std::memory_order_release);
         dev_inited_ = false;
+        latency_base_ms_.store(-1, std::memory_order_release);
     }
 }
 
@@ -1285,6 +1813,89 @@ void Engine::test_set_pub_playing(bool silent) {
 void Engine::test_run_housekeeping_at(int64_t fake_now_ms) {
     std::lock_guard<std::mutex> lk(mu_);
     housekeeping_locked_at(fake_now_ms);
+}
+
+void Engine::test_set_fake_latency_base_ms(int32_t ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    test_fake_latency_base_ms_ = ms;
+    if (test_fake_device_ && running_.load()) latency_base_ms_.store(ms, std::memory_order_release);
+}
+
+void Engine::test_set_render_gate(bool on) {
+    std::lock_guard<std::mutex> lk(test_gate_mu_);
+    test_gate_armed_ = on;
+    test_gate_entered_ = false;
+    test_gate_open_ = !on;
+    test_gate_cv_.notify_all();
+}
+
+bool Engine::test_wait_render_entered(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(test_gate_mu_);
+    return test_gate_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                  [this] { return test_gate_entered_ || quit_.load(); });
+}
+
+void Engine::test_release_render_gate() {
+    std::lock_guard<std::mutex> lk(test_gate_mu_);
+    test_gate_open_ = true;
+    test_gate_entered_ = false;
+    test_gate_cv_.notify_all();
+}
+
+void Engine::test_render_enter() {
+    test_render_inflight_.fetch_add(1, std::memory_order_acq_rel);
+    std::unique_lock<std::mutex> lk(test_gate_mu_);
+    if (test_gate_armed_) {
+        test_gate_entered_ = true;
+        test_gate_cv_.notify_all();
+        test_gate_cv_.wait(lk, [this] {
+            return !test_gate_armed_ || test_gate_open_ || quit_.load(std::memory_order_acquire);
+        });
+    }
+}
+
+void Engine::test_render_leave() { test_render_inflight_.fetch_sub(1, std::memory_order_acq_rel); }
+
+void Engine::test_eq_block_mode(int mode) {
+    std::lock_guard<std::mutex> lk(test_eq_block_mu_);
+    test_eq_block_mode_.store(mode, std::memory_order_release);
+    test_eq_block_cv_.notify_all();
+}
+
+bool Engine::test_eq_wait_blocked(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(test_eq_block_mu_);
+    const bool ok = test_eq_block_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                               [this] { return test_eq_blocked_ || quit_.load(); });
+    return ok && test_eq_blocked_;
+}
+
+void Engine::test_eq_release_block() {
+    std::lock_guard<std::mutex> lk(test_eq_block_mu_);
+    test_eq_block_mode_.store(0, std::memory_order_release);
+    test_eq_block_cv_.notify_all();
+}
+
+void Engine::test_fake_set_available(const char* id, bool available) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string s = id != nullptr ? std::string(id) : std::string();
+    auto it = std::find(test_fake_devices_.begin(), test_fake_devices_.end(), s);
+    if (available && it == test_fake_devices_.end()) test_fake_devices_.push_back(s);
+    if (!available && it != test_fake_devices_.end()) test_fake_devices_.erase(it);
+}
+
+void Engine::test_fake_fail_start(int count) {
+    std::lock_guard<std::mutex> lk(mu_);
+    test_fail_starts_ = count;
+}
+
+bool Engine::test_device_fallback() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return device_fallback_;
+}
+
+std::string Engine::test_effective_device_id() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return effective_device_id_;
 }
 #endif
 

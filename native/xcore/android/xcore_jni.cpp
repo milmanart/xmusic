@@ -1,6 +1,8 @@
 // JNI bridge: win.milmanart.xmusic.audio.XCoreNative <-> xcore C API. Handles are raw pointers in jlong.
 #include <jni.h>
 #include <android/log.h>
+#include <cstdint>
+#include <cstring>
 #include <new>
 #include <vector>
 
@@ -13,6 +15,51 @@ static inline xc_track* T(jlong h) { return reinterpret_cast<xc_track*>(h); }
 
 static inline bool has_longs(JNIEnv* env, jlongArray a, jsize need) {
     return a != nullptr && env->GetArrayLength(a) >= need;
+}
+
+// Device names are arbitrary UTF-8 (possibly 4-byte code points/emoji). NewStringUTF expects Modified UTF-8 and
+// aborts under CheckJNI on raw 4-byte sequences, so decode to UTF-16 and create a standard Java String.
+static jstring new_string_utf8(JNIEnv* env, const char* s) {
+    if (s == nullptr) s = "";
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
+    const unsigned char* end = p + std::strlen(s);
+    std::vector<jchar> out;
+    out.reserve(std::strlen(s));
+    while (p < end) {
+        uint32_t cp = 0xFFFD;
+        const unsigned char b0 = *p;
+        if (b0 < 0x80) {
+            cp = b0;
+            ++p;
+        } else if ((b0 & 0xE0) == 0xC0 && p + 1 < end && (p[1] & 0xC0) == 0x80) {
+            cp = ((static_cast<uint32_t>(b0) & 0x1F) << 6) | (static_cast<uint32_t>(p[1]) & 0x3F);
+            p += 2;
+            if (cp < 0x80) cp = 0xFFFD;
+        } else if ((b0 & 0xF0) == 0xE0 && p + 2 < end && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            cp = ((static_cast<uint32_t>(b0) & 0x0F) << 12) | ((static_cast<uint32_t>(p[1]) & 0x3F) << 6) |
+                 (static_cast<uint32_t>(p[2]) & 0x3F);
+            p += 3;
+            if (cp < 0x800) cp = 0xFFFD;
+        } else if ((b0 & 0xF8) == 0xF0 && p + 3 < end && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
+                   (p[3] & 0xC0) == 0x80) {
+            cp = ((static_cast<uint32_t>(b0) & 0x07) << 18) | ((static_cast<uint32_t>(p[1]) & 0x3F) << 12) |
+                 ((static_cast<uint32_t>(p[2]) & 0x3F) << 6) | (static_cast<uint32_t>(p[3]) & 0x3F);
+            p += 4;
+            if (cp < 0x10000 || cp > 0x10FFFF) cp = 0xFFFD;
+        } else {
+            ++p;  // invalid byte: replacement character
+        }
+        if (cp <= 0xFFFF) {
+            if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+            out.push_back(static_cast<jchar>(cp));
+        } else {
+            cp -= 0x10000;
+            out.push_back(static_cast<jchar>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<jchar>(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    if (out.empty()) return env->NewStringUTF("");
+    return env->NewString(out.data(), static_cast<jsize>(out.size()));
 }
 
 // A C++ exception must never cross the JNI boundary: it would abort the process. A call that throws returns the
@@ -133,8 +180,8 @@ JNIEXPORT jobjectArray JNICALL FN(engineListOutputDevices)(JNIEnv* env, jobject,
         for (int32_t i = 0; i < n; ++i) {
             const xc_output_device& d = devices[static_cast<size_t>(i)];
             const jint base = i * 3;
-            jstring id = env->NewStringUTF(d.id);
-            jstring name = env->NewStringUTF(d.name);
+            jstring id = new_string_utf8(env, d.id);
+            jstring name = new_string_utf8(env, d.name);
             jstring def = env->NewStringUTF(d.is_default ? "1" : "0");
             if (id == nullptr || name == nullptr || def == nullptr) return nullptr;
             env->SetObjectArrayElement(result, base, id);
@@ -164,6 +211,7 @@ JNIEXPORT jint JNICALL FN(engineSetEqIr)(JNIEnv* env, jobject, jlong e, jfloatAr
         if (taps == nullptr) return xc_engine_set_eq_ir(E(e), nullptr, 0);
         const jsize n = env->GetArrayLength(taps);
         if (n <= 0) return xc_engine_set_eq_ir(E(e), nullptr, 0);
+        if (n > 4096) return XC_ERR_ARG;  // reject before allocating (EqFir::kMaxTaps)
         std::vector<float> buf(static_cast<size_t>(n));
         env->GetFloatArrayRegion(taps, 0, n, buf.data());
         if (env->ExceptionCheck()) return XC_ERR_ARG;
