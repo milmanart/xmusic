@@ -1479,6 +1479,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  downloads: Downloads? = null,
                  personalizationCard: (@Composable () -> Unit)? = null,
                  modelsDevCard: (@Composable () -> Unit)? = null,
+                 desktopSettingsCard: (@Composable () -> Unit)? = null,
                  capabilities: CapabilitySnapshot? = null) {
     val x = LocalX.current
     val uriHandler = LocalUriHandler.current
@@ -1552,6 +1553,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                     StatusLine(guestModeStatusText(capabilities[FeatureKey.YOUTUBE_SIGN_IN], langRu))
                                 }
                             }
+                            desktopSettingsCard?.invoke()
                             Card(tr("Оформление", "Appearance")) {
                                 SetRow(tr("Тема", "Theme"), null) {
                                     Segment(listOf("system" to tr("Как в системе", "System"), "light" to tr("Светлая", "Light"),

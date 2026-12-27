@@ -1,15 +1,17 @@
-# xMusic Unified — Desktop (`:apps:desktop`)
+# xMusic Unified - Desktop (`:apps:desktop`)
 
-First runnable Windows/macOS JVM desktop slice of xMusic Unified on top of the shared KMP modules
-(`:base`, `:net`, `:audio`, `:player`, `:ui`, …). It is **guest-only**: it browses, searches and plays
-the public YouTube Music catalog without an account.
+Windows/macOS JVM desktop client of xMusic Unified on top of the shared KMP modules (`:base`, `:net`,
+`:audio`, `:connect`, `:player`, `:ui`, `:personalization`, `:offload`, `:ml`). Catalog browsing, search
+and streaming playback work as a guest. Connect device sync is **opt-in**, offline downloads are stored
+durably inside the isolated profile, and the Windows build wires real tray, global-hotkey and sleep-inhibitor
+adapters. Everything not genuinely implemented is reported as `Unavailable` in `CapabilityRegistry`.
 
 ## Requirements
 
 - JDK 21 (`JAVA_HOME`), Windows 10/11 x64 (or macOS with the matching `libxcore.dylib`).
 - Native audio core `xcore` built into `native/xcore/build/windows-x64` (or pass
-  `-PxcoreDir=<dir>` / `-Dxmusic.xcore.dir=<dir>`). The app starts without it — catalog browsing still
-  works and a non-blocking banner reports that the audio engine is unavailable; playback is not faked.
+  `-PxcoreDir=<dir>` / `-Dxmusic.xcore.dir=<dir>`). Without it catalog browsing still works, a non-blocking
+  banner reports the missing engine, and playback is never faked.
 - No Android SDK is needed for the desktop target.
 
 ## Run
@@ -29,36 +31,35 @@ $env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
 & 'C:\Program Files\Java\jdk-21.0.10\bin\java.exe' "@apps\desktop\build\stage\jvmArgs.txt"
 ```
 
-`stageDesktopRuntime` writes `build/stage/lib/*.jar` (app + runtime classpath), `build/stage/jvmArgs.txt`
-(`-Dxmusic.xcore.dir=...`, `-Djavax.net.ssl.trustStoreType=Windows-ROOT`, `-Dfile.encoding=UTF-8`,
-`-cp ...`, main class `win.milmanart.xmusic.desktop.MainKt`) and `build/stage/xmusic.bat` (uses
-`%JAVA_HOME%\bin\java.exe`, falls back to the JDK that built the stage).
+`stageDesktopRuntime` writes `build/stage/lib/*.jar` (app + runtime classpath, including JNA 5.18.1),
+`build/stage/jvmArgs.txt` (`-Dxmusic.xcore.dir=...`, `-Djavax.net.ssl.trustStoreType=Windows-ROOT`,
+`-Dfile.encoding=UTF-8`, `-cp ...`, main class `win.milmanart.xmusic.desktop.MainKt`) and
+`build/stage/xmusic.bat`.
 
 ### Smoke / metrics mode
 
 `--smoke-exit-ms=<N>` (or `-Dxmusic.smokeExitMs=<N>`) opens the real window, waits for the first rendered
-frame, keeps the window open for `N` ms (clamped to 250 ms … 600 000 ms; invalid values are ignored), prints
+frame, keeps the window open for `N` ms (clamped to 250 ms : 600 000 ms; invalid values are ignored), prints
 one JSON line to stdout, shuts the graph down and exits with code 0:
 
 ```powershell
 .\apps\desktop\build\stage\xmusic.bat --smoke-exit-ms=3000
-# or
-.\gradlew.bat :apps:desktop:run -PxcoreDir=native/xcore/build/windows-x64 --args="--smoke-exit-ms=3000"
 ```
 
 Example line:
 
 ```json
-{"event":"xmusic.desktop.smoke","pid":32352,"firstFrameMs":2228,"smokeMs":3000,"uptimeMs":5273,"heapUsedMiB":34.3,"heapMaxMiB":8124.0,"xcoreVersion":"xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)","audioEngine":"Ready","profileDir":"C:\\Users\\milma\\AppData\\Local\\xMusic-Unified"}
+{"event":"xmusic.desktop.smoke","pid":23052,"firstFrameMs":2862,"smokeMs":3000,"uptimeMs":6074,"heapUsedMiB":31.4,"heapMaxMiB":8124.0,"xcoreVersion":"xcore 0.1.0 (opus 1.6.1, miniaudio 0.11.26)","audioEngine":"Ready","profileDir":"C:\\Users\\milma\\AppData\\Local\\xMusic-Unified"}
 ```
 
-No secrets, cookies, tokens or URLs are written to the JSON or to the logs.
+Smoke runs force Connect off, use no-op OS integration (no tray/hotkey/sleep registrations), start on
+`Page.SEARCH` with an empty query so no catalog request fires at boot, and never touch a broker. No secrets,
+cookies, tokens or broker URLs are written to the JSON or logs.
 
 ### TLS trust store
 
-On Windows the app sets `javax.net.ssl.trustStoreType=Windows-ROOT` as the first action of `main()`
-(before any HTTP/TLS client exists) unless a value is already provided, and the Gradle launcher passes the
-same `-D` flag. This is required on machines with TLS interception (e.g. Norton) and harmless otherwise.
+On Windows the app sets `javax.net.ssl.trustStoreType=Windows-ROOT` as the first action of `main()` unless
+already provided (needed with TLS interception such as Norton; harmless otherwise).
 
 ## Profile and data isolation
 
@@ -70,65 +71,114 @@ same `-D` flag. This is required on machines with TLS interception (e.g. Norton)
 The unified client **never** reads or writes the existing Python client profiles
 (`%APPDATA%\xMusic`, `%LOCALAPPDATA%\xMusic`); the override is rejected if it points there.
 
-`prefs.json` is a flat JSON object of non-secret service preferences (`ui.theme`, `ui.window.w/h`,
-`audio.volume`, `audio.quality`, `yt.visitorData`, …), written atomically (temp file + fsync + move;
-`.corrupt-<ts>` quarantine on corruption), thread-safe, with an explicit `flush()` on exit. Keys that look
-like secrets (cookie/password/token/secret/credential/authorization) are rejected by `FilePrefs`.
+Profile layout:
 
-`AppLanguage` stores its `language.txt` under `%APPDATA%\xMusic-Unified` (separate from the Python
-`%APPDATA%\xMusic` profile).
+```text
+prefs.json                                  non-secret service preferences (atomic replace, corrupt quarantine)
+language.txt                                AppLanguage choice
+secrets/connect-<endpoint-id>.v1.dpapi      Connect device token, Windows DPAPI (current user), endpoint-scoped
+secrets/youtube.v1.dpapi                    reserved for a future YouTube session cookie (separate entropy)
+downloads/index.json                        versioned offline library index (atomic replace)
+downloads/<sha256(videoId)>.audio           validated WebM/Opus offline files
+downloads/<sha256(videoId)>.*.part          in-flight downloads (cleaned on failure/cancel/startup)
+```
 
-## Implemented in this slice
+`FilePrefs` is a flat JSON object of non-secret preferences (`ui.theme`, `ui.window.w/h`, `audio.volume`,
+`audio.quality`, `connect.enabled`, `connect.url`, `hotkeys.enabled`, `ui.closeToTray`, `connect.name`, ...),
+thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
+(cookie/password/token/secret/credential/authorization) are rejected.
 
-- Guest catalog browsing, search, artist/album/playlist pages, library-less browsing, queue and playback
-  through the shared `:ui` Compose UI (adaptive layout from W8) and `:player`/`:audio`/xcore at 48 kHz.
-- `DesktopGraph`: one dependency graph per process — `FilePrefs`, `CapabilityRegistry`, `Platform.httpClient()`
-  (OkHttp, no disk cache), guest `InnerTube(http, prefs, jsSolver = null)`, `createAudioEngine()` with honest
-  fallback to `UnavailableAudioEngine`, `Player(yt, http, engine)` with restored quality/volume, in-memory
-  `InMemoryPersonalizationStore` + `ChoiceTracker` attached (`downloads = null`, no offload/RTC,
-  no Connect broker, no sign-in/update callbacks, no telemetry upload), all-no-op `DesktopIntegration`.
-- Honest capability states passed to `App(..., capabilities = graph.capabilities)`; the UI hides or blocks
-  unavailable features instead of showing dead controls.
-- Deterministic bounded shutdown (`shutdown()` / `shutdownBlocking()`, idempotent, thread-safe):
-  `player.shutdown()` (≤ 3 s) → `integration.close()` → `engine.close()` exactly once (+
-  `shutdownAudioEngine()` safety net) → clear session secret store → `AUDIO_ENGINE = Unknown` →
-  `closeHttpClient()` (cancels OkHttp dispatcher/pool) → `prefs.flush()`. Window close, smoke exit, JVM
-  shutdown hook and a final explicit `exitProcess(0)` after cleanup.
-- Window size restored from `ui.window.w` / `ui.window.h` (default 900×640, clamped to 420×560 …
-  4096×2400), minimum window size 420×560, debounced save on resize and save on close.
-- `UnavailableAudioEngine`: `STOPPED` status, zero cursor, no events, no-op commands, `createTrack` throws;
-  a red top banner "Аудиоядро xcore недоступно: …" is shown while browsing still works.
-- `DesktopIntegration` interfaces (`TrayController`, `GlobalHotkeyManager`, `MediaSessionBridge`,
-  `SleepInhibitor`, `PowerEventMonitor`) with no-op implementations — seams for Windows tray /
-  `RegisterHotKey` / SMTC and macOS Now Playing later. In-window shortcuts are handled by `:ui`.
+## Implemented
+
+- **Catalog and playback**: guest InnerTube (no cookies, no JS solver), search/home/artist/album/playlist,
+  queue, adaptive UI, shared `:player`/`:audio`/xcore playback at 48 kHz.
+- **DesktopGraph**: `FilePrefs`, platform secret store, `CapabilityRegistry`, shared ref-counted OkHttp client,
+  `InnerTube`, `createAudioEngine()` with honest `UnavailableAudioEngine` fallback, one `Player` with restored
+  quality/volume, `DesktopDownloads` attached to `player.downloads`, in-memory personalization +
+  `ChoiceTracker`, optional opt-in Connect session, OS integration bridges. No telemetry upload, no offload/RTC.
+- **Windows DPAPI SecretStore** (`DpapiSecretStore`): current-user `CryptProtectData`/`CryptUnprotectData`
+  with `CRYPTPROTECT_UI_FORBIDDEN` via JNA `jna-platform`, purpose- and endpoint-specific entropy, unique
+  sibling temp + fsync + atomic rename, symlink/oversize/corruption rejection, `close()` keeps the credential
+  while `clear()` deletes it and surfaces errors. Non-Windows stays session-only (`InMemorySecretStore`) until
+  Keychain/Secret Service adapters exist; `isPersistent=false` makes that visible to callers.
+- **Opt-in Connect** (`DesktopConnectConfig`, `DesktopConnectSession`): disabled by default with no compiled
+  production URL. Enabled by `connect.enabled=1` + `connect.url` in `prefs.json` or the `XMUSIC_CONNECT_URL`
+  environment override. URLs must be `wss://` (plain `ws://` only for loopback development), without embedded
+  credentials, fragments, `..` path segments or sensitive query parameters. A fresh profile opens no socket;
+  the client is created only for a validated configuration, uses a separate WebSocket HTTP client, advertises
+  real capabilities (`playback` only when xcore works; never `gpu_host`/`host_available`/`npu`), attaches to
+  the player before `start()`, and stores its token in the endpoint-scoped DPAPI file. Pairing UI supports a
+  6-digit code entry (`pair`), inviting another device (`createPairCode` + code/QR/expiry panel), pair-confirm
+  dialogs, device rename/transfer/revoke, history and sign-out. Broker error text never reaches `ConnectUi.error`
+  or logs (protocol code/class only). Failed durable sign-out keeps `connect.signout.pending=1`, suppresses
+  auto-restore and retries the deletion, surfacing `signOutPending` in the UI.
+- **Offline downloads** (`DesktopDownloads`): single-lane IO worker; manual saves are pinned; smart mode keeps
+  tracks heard 4+ times in 30 days (1 play keeps existing smart tracks) and prunes expired ones/manual pins are
+  never evicted; 1 GB budget steps with 256 MiB headroom and 128 MiB per-track ceiling; temp file + fsync +
+  atomic rename; WebM/Opus audio-only header validation (EBML magic, `A_OPUS`, no `V_VP*`/`V_AV1`); startup
+  recovery of stale `.part`, missing/wrong-size entries, orphan `.audio` files, broken groups and corrupt index
+  (quarantined); positional `OfflineFile` reads with bounds checks; removal of an open track is deferred until
+  the last reader closes; interrupted transfers are cancelled and cleaned on shutdown. Contract-level playback
+  uses the existing `Player.open()` offline path (no streaming resolver when the file exists).
+- **OS integration** (`DesktopIntegration.forCurrentOs` on Windows; no-op elsewhere):
+  - `AwtTrayController`: AWT `SystemTray` icon with Open / Play-pause / Next / Quit menu (EDT-safe);
+    `SYSTEM_TRAY` is Ready only after the icon is really installed. Tray icon is installed at startup.
+  - `WindowsGlobalHotkeys`: JNA `RegisterHotKey` + `MOD_NOREPEAT` on a dedicated message-loop thread;
+    opt-in with `hotkeys.enabled=1`; default bindings `Ctrl+Alt+Space` (toggle), `Ctrl+Alt+Left/Right`
+    (prev/next); all-or-nothing registration with rollback and `PROBE_FAILED` reason on conflicts; clean
+    unregister via `PostThreadMessage(WM_QUIT)`.
+  - `WindowsSleepInhibitor`: JNA `SetThreadExecutionState` on one dedicated native thread (`ES_CONTINUOUS |
+    ES_SYSTEM_REQUIRED`, never display); native self-test during construction; graph acquires only while
+    local audio is actually playing without Connect mirror/device error/loading and releases on
+    pause/error/takeover/shutdown.
+  - Close-to-tray only when `ui.closeToTray=1` **and** the tray icon is installed; otherwise closing quits
+    with bounded shutdown. Window focus calls `graph.onForeground()` (network preload reset + Connect probe).
+  - SMTC (`MEDIA_SESSION`) and `WM_POWERBROADCAST` (`PowerEventMonitor`) intentionally remain honest no-ops
+    (`ADAPTER_NOT_WIRED`); a verified WinRT/COM bridge is future work.
+- **Desktop settings card** (`DesktopSettingsCard` inside shared Settings): Connect broker address save/disable
+  (applies after restart; environment override is surfaced), global-hotkeys switch with immediate
+  registration/rollback and status, close-to-tray switch only when the tray is installed, plus capability rows
+  that explain unavailable surfaces instead of showing dead controls.
+- **Capability registry**: every `FeatureKey` has an explicit state. `AUDIO_ENGINE`, `CONNECT_SYNC`,
+  `OFFLINE_DOWNLOADS`, `SYSTEM_TRAY`, `GLOBAL_HOTKEYS`, `SLEEP_INHIBIT` follow live runtime state; language
+  switches recompute localized messages without resetting dynamic states.
+- **Shutdown**: deterministic, bounded, idempotent, thread-safe (`shutdown()` / `shutdownBlocking()`):
+  stop player (<= 3 s) -> cancel/join downloads (<= 2.5 s) -> cancel capability observers -> release sleep
+  inhibitor -> join/close Connect (<= 2.5 s) -> release/close integration bridges -> close engine exactly once ->
+  close secret store session state -> `AUDIO_ENGINE = Unknown` -> release HTTP client -> flush prefs.
+- **Window**: restored size (`ui.window.w/h`, clamped 420x560 : 4096x2400), debounced save, theme-matched
+  background, `WindowKeyDispatcher` in-window shortcuts, tray hide/show.
 
 ## Deliberately not wired (reported as `Unavailable` in `CapabilityRegistry`)
 
-| Capability | Reason code | Why |
+| Capability | State / reason | Why |
 |---|---|---|
-| `FOCUS_LOCAL`, `FOCUS_NPU`, `FOCUS_GPU` | `adapter_not_wired` | Local Focus ML adapter is not wired in the unified desktop slice; the Python desktop separator remains the reference. |
-| `FOCUS_HOST` | `not_implemented` | Focus host over RTC/WebRTC is not implemented on desktop. |
-| `EQUALIZER` | `not_implemented` | EQ profile, presets and FIR design exist in `:audio`, but audible FIR DSP is not wired into xcore yet. |
-| `AUDIO_MOOD`, `AUDIO_FEATURES` | `adapter_not_wired` | Streaming mood analysis / audio feature extraction pipeline not wired on desktop. |
-| `PERSONALIZATION_SYNC` | `not_implemented` | Needs Connect; local personalization of this run is in-memory only. |
-| `CONNECT_SYNC` | `adapter_not_wired` | First slice runs without the broker (`connect = null`); existing Connect code is preserved. |
-| `YOUTUBE_SIGN_IN` | `adapter_not_wired` | Guest-only slice; existing login implementations (Android/Python) are untouched. |
-| `OFFLINE_DOWNLOADS` | `adapter_not_wired` | `player.downloads = null`. |
-| `TRACK_VIDEO`, `SUBTITLE_TRANSLATION` | `not_implemented` | Desktop actuals are not implemented (no video surface / ML Kit). |
-| `UPDATES` | `not_implemented` | No update feed or installer in this slice (no production update URLs). |
+| `CONNECT_SYNC` | `disabled_by_user` by default; `probe_failed` invalid config; `sign_in_required` configured/unlinked; `service_unavailable` linked but offline; `Ready("Connect proto 2")` after welcome | Opt-in only; no compiled production broker URL. |
+| `YOUTUBE_SIGN_IN` | `adapter_not_wired` | No desktop Google OAuth/YouTube cookie flow yet; catalog/search work as guest. |
+| `FOCUS_LOCAL`, `FOCUS_NPU`, `FOCUS_GPU`, `FOCUS_HOST` | `adapter_not_wired` / `not_implemented` | No desktop ML/ORT/DirectML bridge; offload/RTC not attached. Remote `set_vocal_off` and Focus state on takeover are refused/ignored without an offload path. |
+| `EQUALIZER` | `not_implemented` | EQ profile/presets/FIR design exist in `:audio`, audible C++ FIR DSP is not wired into xcore. |
+| `AUDIO_MOOD`, `AUDIO_FEATURES` | `adapter_not_wired` |Streaming mood/audio feature pipeline not wired on desktop. |
+| `PERSONALIZATION_SYNC` | `not_implemented` | Needs durable account-aware CRDT personalization; local store is still in-memory. |
+| `OFFLINE_DOWNLOADS` | `Probing` during scan; `Ready("Local WebM/Opus")` when storage initialized and xcore/device works; `io_error` / `runtime_missing` / `hardware_missing` otherwise | Desktop downloads are implemented, but only advertised Ready with a working playback engine. |
+| `TRACK_VIDEO`, `SUBTITLE_TRANSLATION` | `not_implemented` | Desktop actuals are stubs. |
+| `UPDATES` | `not_implemented` | No desktop update feed/installer; no production OTA URLs. |
 | `WIDGETS` | `not_implemented` | Not implemented. |
-| `SYSTEM_TRAY`, `GLOBAL_HOTKEYS`, `MEDIA_SESSION`, `SLEEP_INHIBIT` | `adapter_not_wired` | `DesktopIntegration` uses no-op bridges; nothing is registered with the OS. |
+| `SYSTEM_TRAY` | `Ready("tray")` after real installation; `adapter_not_wired` otherwise | AWT tray on Windows; other OSes no-op. |
+| `GLOBAL_HOTKEYS` | `Ready("global-hotkeys")` while registered; `disabled_by_user` when supported but off; `probe_failed` on conflict; `adapter_not_wired` unsupported | Opt-in `hotkeys.enabled=1`; Win32 `RegisterHotKey`. |
+| `MEDIA_SESSION` | `adapter_not_wired` | SMTC/WinRT bridge not implemented. |
+| `SLEEP_INHIBIT` | `Ready("sleep-inhibit")` after real native verification; `adapter_not_wired` otherwise | JNA `SetThreadExecutionState` on Windows. |
 
 `AUDIO_ENGINE` is `Ready(<xcore version>)` when native engine creation succeeds, otherwise
-`Unavailable(runtime_missing, "Аудиоядро xcore недоступно: …")`; after shutdown it becomes `Unknown`.
+`Unavailable(runtime_missing, ...)`; after shutdown it becomes `Unknown`.
 
-## Secrets
+## Secrets and Connect safety
 
-`DesktopSecretStore` (alias `InMemorySecretStore`) is a **session-only** `SecretStore`: values live in RAM
-only, are thread-safe and are cleared on shutdown. Nothing is written to disk. OS-backed encryption
-(Windows DPAPI / macOS Keychain) is intentionally deferred to a later slice. Because the desktop slice
-never signs in and never starts Connect, no production token is stored. `FilePrefs` refuses secret-like
-keys.
+- Secrets live only in `DpapiSecretStore` (Windows) or `InMemorySecretStore` (elsewhere); `prefs.json` rejects
+  secret-looking keys; logs contain only exception class names / protocol codes, never tokens, URLs or broker text.
+- The Connect credential is bound to a canonical broker endpoint fingerprint (SHA-256 of canonical URL) in both
+  file name and DPAPI entropy, so a token from one broker cannot be replayed against another.
+- A failed durable sign-out (`secrets.clear()` throwing) sets `connect.signout.pending=1`; the next start retries
+  deletion and refuses to restore the old token until it succeeds.
 
 ## Tests
 
@@ -136,30 +186,45 @@ keys.
 .\gradlew.bat :apps:desktop:compileKotlinDesktop :apps:desktop:desktopTest --rerun-tasks --console=plain
 ```
 
-- `FilePrefsTest` — get/put/delete, persistence, atomic replace, corrupt quarantine, non-string values,
-  write failure + flush retry, 8-thread concurrency, profile isolation, secret-key rejection.
-- `DesktopGraphLifecycleTest` — real xcore engine graph with temp profile, full capability table,
-  prefs restore, guest state, secrets, ticker stopped after shutdown, engine closed exactly once,
-  create/shutdown twice, fallback `UnavailableAudioEngine` on engine creation failure, concurrent shutdown.
-- `DesktopSupportTest` — OS detection, profile paths per OS, legacy Python profile guard, window size
-  clamping, session secret store thread safety, no-op integration capabilities, system-only context snapshot.
-- `SmokeArgsTest` — `--smoke-exit-ms` / `-Dxmusic.smokeExitMs` parsing, precedence, invalid values, clamping.
+- `FilePrefsTest`, `SmokeArgsTest`, `DesktopSupportTest` (OS detection, profile isolation, legacy guard, window
+  size, in-memory secret store, no-op integration capabilities, context snapshot).
+- `DpapiSecretStoreTest` - real Windows DPAPI round trip (ciphertext on disk, fresh instance decrypt, overwrite,
+  clear, wrong entropy/purpose, tamper/truncation/garbage rejected), endpoint-scoped files, non-Windows
+  session-only fallback, fake-protector atomicity/thread-safety/failed-protection-keeps-old-value.
+- `DesktopGraphLifecycleTest` - real xcore graph, full capability table (including `Connect` disabled and
+  `OFFLINE_DOWNLOADS` Ready after initialization), prefs restore, shutdown twice/concurrently, engine failure
+  fallback, device-error capability transitions.
+- `DesktopConnectTest` - disabled/invalid config never creates HTTP/client/secret store, URL validation,
+  capability states/localization, device info/caps, real loopback broker: opt-in graph opens no socket until
+  pairing, pairing flips capability to Ready, DPAPI token persists encrypted and auto-links after restart,
+  durable sign-out removes the file and returns to `SIGN_IN_REQUIRED`, invite code flow.
+- `DesktopDownloadsTest` - manual save/persist/restart, range reads and bounds, duplicate ids/groups,
+  invalid video/container/partial downloads rejected and cleaned, startup recovery (stale part, orphan audio,
+  wrong-size entry, broken group, corrupt index quarantine), smart retention/expiry/manual pinning, deferred
+  deletion of an open track, shutdown mid-transfer cancels/cleans, budget clamping, header validation, and
+  `Player` streaming exact saved bytes from the offline file into a recording engine without the stream resolver.
+- `DesktopIntegrationOsTest` - `shouldInhibitSleep` truth table, capability activation requirements/close
+  releases, graph refresh after install, real Windows `SetThreadExecutionState` acquire/release, hotkey parser,
+  real `RegisterHotKey` registration/callback dispatch/conflict rollback, real tray install/uninstall when a
+  desktop tray exists.
+- `:connect` tests: lifecycle/teardown/superseded auth/real loopback WebSocket (pair/create/approve/transfer/
+  rename/revoke/bad-code sanitization) and failed durable sign-out pending/auto-restore suppression.
 
-The tests make no network calls and create no GUI. Root build passes `xmusic.xcore.dir` to `desktopTest`
-when `native/xcore/build/windows-x64` exists (or `-PxcoreDir=...` is given).
+The tests make no production network calls; native Windows tests exercise real Win32 APIs and skip gracefully
+on non-Windows.
 
 ## Native xcore
 
 Build the Windows DLL with `native/xcore/scripts/build_windows.cmd` (MSVC/Ninja) so that
-`native/xcore/build/windows-x64/xcore.dll` exists, or pass `-PxcoreDir=<dir with xcore.dll>` to Gradle /
-`-Dxmusic.xcore.dir=<dir>` when launching `java` directly. Without the DLL the app still starts in
-catalog-only mode with the diagnostic banner; no fake playback is possible.
+`native/xcore/build/windows-x64/xcore.dll` exists, or pass `-PxcoreDir=<dir with xcore.dll>` / `-Dxmusic.xcore.dir`.
+Without the DLL the app starts in catalog-only mode with the diagnostic banner.
 
 ## Current limitations / next steps
 
-- macOS was not runtime-tested in this slice (JVM + Skiko code path is shared; `libxcore.dylib`,
-  Keychain and Now Playing are future adapters).
-- Connect, account sign-in, Focus, EQ DSP, downloads, video clips, subtitle translation, updates, tray,
-  global hotkeys, media session, sleep inhibition and persistence of personalization are not connected yet.
-- `DesktopSecretStore` is session-only (DPAPI/Keychain deferred).
-- Smoke runs measure first frame + fixed delay and exit; use the staged launcher for cold-start numbers.
+- macOS runtime is untested; Keychain, Now Playing and a macOS tray/status item adapter are future work.
+- SMTC (Windows media controls) and power-broadcast suspend/resume require a verified WinRT/COM adapter; both
+  remain unavailable. Real suspend/resume and long playback soak were not tested on physical hardware.
+- Still deferred: SQLite/durable account-aware personalization (currently in-memory), ORT/DirectML Focus
+  bridge, desktop WebRTC, C++ FIR DSP in xcore, updater/OTA and YouTube/Google sign-in + QR session exchange.
+- README deliberately does not claim a full parity with the Python desktop or Android host; `old/` remains the
+  behavioural reference.

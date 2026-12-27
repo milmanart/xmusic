@@ -229,6 +229,8 @@ fun App(
     windowKeyDispatcher: WindowKeyDispatcher? = null,
     // Optional initial page; desktop smoke runs start on SEARCH (empty query) so no catalog request is fired at boot.
     initialPage: Page = Page.HOME,
+    // Optional desktop-only settings card (Connect broker URL, global hotkeys, close-to-tray).
+    desktopSettingsCard: (@Composable () -> Unit)? = null,
 ) {
     setSingletonImageLoaderFactory { ctx ->
         ImageLoader.Builder(ctx)
@@ -894,6 +896,7 @@ fun App(
                                     downloads = player.downloads,
                                     personalizationCard = personalizationCard,
                                     modelsDevCard = modelsDevCard,
+                                    desktopSettingsCard = desktopSettingsCard,
                                     capabilities = capSnapshot,
                                 )
                                 Page.COLLECTION -> {

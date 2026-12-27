@@ -245,6 +245,10 @@ class DesktopIntegrationOsTest {
         assertEquals(null, parseHotkey("Ctrl+Alt+F25"))
         assertEquals(null, parseHotkey(""))
         assertEquals(null, parseHotkey("Ctrl"))
+
+        for (combo in DESKTOP_HOTKEYS.keys) {
+            assertNotNull(parseHotkey(combo), "default desktop hotkey must parse: $combo")
+        }
     }
 
     @Test

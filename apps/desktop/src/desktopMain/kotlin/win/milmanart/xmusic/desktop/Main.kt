@@ -162,8 +162,8 @@ fun main(args: Array<String>) {
                     graph.prefs.get("ui.closeToTray") == "1" &&
                     graph.integration.tray.isInstalled &&
                     win != null
-                if (hideToTray && win != null) {
-                    SwingUtilities.invokeLater { runCatching { win.isVisible = false } }
+                if (hideToTray) {
+                    SwingUtilities.invokeLater { runCatching { win?.isVisible = false } }
                     return
                 }
                 shutdownAndExit()
@@ -212,11 +212,7 @@ fun main(args: Array<String>) {
                     // Global hotkeys are opt-in (prefs.json: hotkeys.enabled=1) to avoid surprising system-wide grabs.
                     if (graph.prefs.get("hotkeys.enabled") == "1") {
                         integration.hotkeys.register(
-                            mapOf(
-                                "Ctrl+Alt+Space" to { graph.player.toggle() },
-                                "Ctrl+Alt+Right" to { graph.player.next() },
-                                "Ctrl+Alt+Left" to { graph.player.prev() },
-                            ),
+                            DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) },
                         )
                     }
                     graph.refreshIntegrationCapabilities()
@@ -287,6 +283,7 @@ fun main(args: Array<String>) {
                             windowKeyDispatcher = keyDispatcher,
                             // Smoke runs open Search (empty query) so no catalog request fires on boot.
                             initialPage = if (smokeMs != null) Page.SEARCH else Page.HOME,
+                            desktopSettingsCard = { DesktopSettingsCard(graph) },
                         )
                     }
                 }
