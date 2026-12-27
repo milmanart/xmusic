@@ -23,6 +23,7 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.innertube.StreamInfo
 import win.milmanart.xmusic.platformLocked
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -118,7 +119,7 @@ class PlayerRequalityNowTest {
         override val version = "fake"
     }
 
-    private class NowDownloads : Downloads {
+    private class NowDownloads(private val offline: Boolean = false) : Downloads {
         override val state = MutableStateFlow(DownloadState())
         override fun refreshStorage() = Unit
         override fun smart(enabled: Boolean) = Unit
@@ -126,12 +127,27 @@ class PlayerRequalityNowTest {
         override fun save(songs: List<Song>, group: String, title: String) = Unit
         override fun remove(id: String) = Unit
         override fun heard(song: Song) = Unit
-        override fun open(id: String): OfflineFile = object : OfflineFile {
+        override fun open(id: String): OfflineFile? = if (!offline) null else object : OfflineFile {
             override val length: Long = 16L
             override fun read(offset: Long, buffer: ByteArray, count: Int) = Unit
             override fun close() = Unit
         }
     }
+
+    private fun onlineStream(videoId: String): StreamInfo = StreamInfo(
+        videoId = videoId,
+        itag = 251,
+        url = "https://example.invalid/stream",
+        contentLength = 16L,
+        kbps = 160,
+        durationMs = 180_000L,
+        indexEnd = 0L,
+        client = "visionos",
+        userAgent = "xMusic/test",
+        availableAtMs = 0L,
+        expiresAtMs = Long.MAX_VALUE,
+        loudnessDb = null,
+    )
 
     private fun newConnectClient(http: HttpClient, prefs: Prefs): ConnectClient = ConnectClient(
         http = http,
@@ -147,7 +163,7 @@ class PlayerRequalityNowTest {
         val http = HttpClient()
         val engine = NowEngine()
         val player = Player(InnerTube(http), http, engine)
-        player.downloads = NowDownloads()
+        player.streamResolver = { videoId, _, _ -> onlineStream(videoId) }
         player.radioProvider = { emptyList() }
         val qualities = ArrayList<Quality>()
         player.onQualityChanged = { qualities.add(it) }
@@ -179,11 +195,69 @@ class PlayerRequalityNowTest {
     }
 
     @Test
+    fun setQualityApplyNowSkipsSameQualityUnlessForced() = runBlocking {
+        val http = HttpClient()
+        val engine = NowEngine()
+        val player = Player(InnerTube(http), http, engine)
+        player.streamResolver = { videoId, _, _ -> onlineStream(videoId) }
+        player.radioProvider = { emptyList() }
+        try {
+            val song = Song("sssssssssss", "Song", durationMs = 180_000)
+            player.playQueue(listOf(song), 0)
+            awaitNow { engine.createdCount() == 1 && player.ui.value.load == Load.Idle }
+            player.setQuality(Quality.HIGH, applyNow = true)
+            awaitNow { engine.createdCount() == 2 && player.ui.value.load == Load.Idle }
+            val created = engine.createdCount()
+            val setTracks = engine.setTrackSnapshot().size
+
+            player.setQuality(Quality.HIGH, applyNow = true)
+            delay(400)
+            assertEquals(created, engine.createdCount(), "same quality must not reopen the stream")
+            assertEquals(setTracks, engine.setTrackSnapshot().size, "same quality must not call setTrack")
+
+            player.setQuality(Quality.HIGH, applyNow = true, force = true)
+            awaitNow { engine.createdCount() > created }
+            awaitNow { player.ui.value.load == Load.Idle }
+        } finally {
+            player.shutdown()
+            http.close()
+        }
+    }
+
+    @Test
+    fun setQualityApplyNowSkipsOfflineStream() = runBlocking {
+        val http = HttpClient()
+        val engine = NowEngine()
+        val player = Player(InnerTube(http), http, engine)
+        player.downloads = NowDownloads(offline = true)
+        player.radioProvider = { emptyList() }
+        val qualities = ArrayList<Quality>()
+        player.onQualityChanged = { qualities.add(it) }
+        try {
+            val song = Song("sssssssssss", "Song", durationMs = 180_000)
+            player.playQueue(listOf(song), 0)
+            awaitNow { engine.createdCount() == 1 && player.ui.value.load == Load.Idle && player.ui.value.playing }
+            val created = engine.createdCount()
+            val setTracks = engine.setTrackSnapshot().size
+            player.setQuality(Quality.HIGH, applyNow = true)
+            assertEquals(Quality.HIGH, player.quality)
+            delay(400)
+            assertEquals(created, engine.createdCount(), "offline stream must not be reopened on quality change")
+            assertEquals(setTracks, engine.setTrackSnapshot().size)
+            assertEquals(song.videoId, player.ui.value.current?.videoId)
+            assertEquals(listOf(Quality.HIGH), qualities)
+        } finally {
+            player.shutdown()
+            http.close()
+        }
+    }
+
+    @Test
     fun twoBufferingStallsInvokeAudioNetworkStall() = runBlocking {
         val http = HttpClient()
         val engine = NowEngine()
         val player = Player(InnerTube(http), http, engine)
-        player.downloads = NowDownloads()
+        player.downloads = NowDownloads(offline = true)
         player.radioProvider = { emptyList() }
         try {
             player.playQueue(listOf(Song("sssssssssss", "Song", durationMs = 180_000)), 0)

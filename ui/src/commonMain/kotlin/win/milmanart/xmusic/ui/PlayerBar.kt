@@ -1043,10 +1043,13 @@ internal fun AudioDeviceErrorLine(ui: PlayerUi, onRetry: () -> Unit, modifier: M
     }
 }
 
-/** Whether the Next button can move to another track: repeat-all/one and shuffle keep it alive on the last track. */
+/**
+ * Whether the Next button can move to another track: repeat-all wraps on the last track and shuffle can pick another
+ * track; repeat-one does not keep Next alive on its own (matching Player.nextNow, which only advances when a next track exists).
+ */
 fun canGoNext(ui: PlayerUi): Boolean {
     if (ui.queue.isEmpty()) return false
-    if (ui.repeat == "all" || ui.repeat == "one") return true
+    if (ui.repeat == "all") return true
     if (ui.shuffle && ui.queue.size > 1) return true
     return ui.index + 1 < ui.queue.size
 }

@@ -14,6 +14,7 @@ import win.milmanart.xmusic.audio.EngineStatus
 import win.milmanart.xmusic.audio.PlayState
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.platformLocked
 import kotlin.concurrent.Volatile
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -125,5 +126,29 @@ class PlayerShutdownTest {
         assertFalse(job.isActive)
         player.shutdown()  // idempotent after cancelled first call
         assertTrue(engine.trackCleared)
+    }
+
+    @Test
+    fun warmTrackDoesNotStartWarmerAfterShutdown() = runBlocking {
+        val http = HttpClient()
+        val engine = RecordingEngine()
+        val player = Player(InnerTube(http), http, engine)
+        val lock = Any()
+        val calls = ArrayList<String>()
+        player.streamWarmer = { id, _, _ -> platformLocked(lock) { calls.add(id) } }
+        try {
+            player.warmTrack("vid1")
+            val deadline = Platform.monoMs() + 2_000
+            while (platformLocked(lock) { calls.isEmpty() } && Platform.monoMs() < deadline) delay(20)
+            assertEquals(listOf("vid1"), platformLocked(lock) { calls.toList() })
+
+            player.shutdown()
+            player.warmTrack("vid2")
+            delay(200)
+            assertEquals(listOf("vid1"), platformLocked(lock) { calls.toList() }, "warmTrack after shutdown must be ignored")
+        } finally {
+            player.shutdown()
+            http.close()
+        }
     }
 }
