@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import win.milmanart.xmusic.personalization.FeatureSchemas
 import win.milmanart.xmusic.personalization.ModelArtifact
 import win.milmanart.xmusic.personalization.ModelRegistry
+import win.milmanart.xmusic.xlog
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -94,10 +95,32 @@ class DesktopModelRegistry(baseDir: Path) : ModelRegistry {
     @Synchronized
     override fun clearAll() {
         lists.clear()
-        runCatching {
-            if (Files.isDirectory(dir)) {
-                Files.list(dir).use { stream -> stream.forEach { runCatching { Files.deleteIfExists(it) } } }
-            }
+        runCatching { deleteAllFilesLocked() }
+    }
+
+    /**
+     * Clears in-memory and persisted model artifacts and reports whether every persisted artifact could be
+     * removed. In-memory state is cleared even on failure so stale artifacts are not served; the caller keeps
+     * its cleanup marker until this returns true.
+     */
+    @Synchronized
+    fun clearAllChecked(): Boolean {
+        lists.clear()
+        return try {
+            deleteAllFilesLocked()
+            true
+        } catch (t: Throwable) {
+            xlog("desktop: model registry clear failed (${t::class.simpleName})")
+            false
+        }
+    }
+
+    private fun deleteAllFilesLocked() {
+        if (!Files.exists(dir)) return
+        if (!Files.isDirectory(dir)) throw java.io.IOException("model registry path is not a directory")
+        val files = Files.list(dir).use { stream -> stream.toList() }
+        for (file in files) {
+            Files.deleteIfExists(file)
         }
     }
 
