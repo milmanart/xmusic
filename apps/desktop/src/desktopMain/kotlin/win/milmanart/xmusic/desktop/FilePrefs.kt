@@ -61,6 +61,30 @@ class FilePrefs(val file: Path) : Prefs {
     }
 
     /**
+     * Applies all [changes] under one lock and persists once when at least one value changed. Every key goes
+     * through the same secret-key validation as [put]. Returns true when the file on disk reflects the updated
+     * in-memory state (or nothing needed writing); a failed write leaves [dirty] set so [flush] retries it.
+     */
+    internal fun putBatch(changes: Map<String, String?>): Boolean {
+        for (key in changes.keys) {
+            require(!looksLikeSecretKey(key)) {
+                "FilePrefs stores plaintext service preferences only; key '$key' looks like a secret. " +
+                    "Use a SecretStore implementation instead."
+            }
+        }
+        synchronized(lock) {
+            var changed = false
+            for ((key, value) in changes) {
+                val previous = if (value == null) values.remove(key) else values.put(key, value)
+                if (previous != value) changed = true
+            }
+            if (!changed) return !dirty
+            dirty = true
+            return persistLocked()
+        }
+    }
+
+    /**
      * Writes the current preferences to disk if there are unsaved changes or the file does not exist yet.
      * Returns true when the file on disk matches the in-memory state afterwards.
      */
