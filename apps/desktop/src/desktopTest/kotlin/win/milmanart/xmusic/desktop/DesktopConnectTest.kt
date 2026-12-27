@@ -2,7 +2,12 @@ package win.milmanart.xmusic.desktop
 
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.websocket.WebSockets
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -23,6 +28,7 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.CONNECT_SIGNOUT_PENDING_KEY_PREFIX
 import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectException
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.innertube.Prefs
@@ -37,6 +43,8 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -51,10 +59,61 @@ import kotlin.test.assertTrue
 class DesktopConnectTest {
     private class MemoryPrefs(initial: Map<String, String> = emptyMap()) : Prefs {
         private val map = LinkedHashMap(initial)
-        override fun get(key: String): String? = map[key]
-        override fun put(key: String, value: String?) {
+        @Synchronized override fun get(key: String): String? = map[key]
+        @Synchronized override fun put(key: String, value: String?) {
             if (value == null) map.remove(key) else map[key] = value
         }
+        @Synchronized fun snapshot(): Map<String, String> = LinkedHashMap(map)
+    }
+
+    private class EphemeralSigner {
+        private val pair = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val publicHex: String = pair.public.encoded.takeLast(32).toByteArray().joinToString("") { "%02x".format(it) }
+
+        fun sign(body: String): String {
+            val signer = java.security.Signature.getInstance("Ed25519")
+            signer.initSign(pair.private)
+            signer.update(("xmusic-config-v1\n" + body).toByteArray(Charsets.UTF_8))
+            return signer.sign().joinToString("") { "%02x".format(it) }
+        }
+    }
+
+    private fun newBrokerClient(broker: DesktopTestBroker, prefs: MemoryPrefs = MemoryPrefs()): ConnectClient =
+        ConnectClient(
+            http = HttpClient { install(WebSockets) },
+            secrets = InMemorySecretStore(),
+            prefs = prefs,
+            device = { DeviceInfo("pc", "windows", "model", "1.0") },
+            urlProvider = { broker.url() },
+            userAgent = "xMusic/test",
+        )
+
+    private suspend fun awaitSyncSession(client: ConnectClient, timeoutMs: Long = 5_000): ConnectClient.SyncSession {
+        val ok = awaitTrue(timeoutMs) {
+            val t = client.syncSession.value
+            t != null && client.isCurrent(t) && client.ui.value.ready
+        }
+        assertTrue(ok, "sync session ticket was not published (ui=${client.ui.value})")
+        return assertNotNull(client.syncSession.value)
+    }
+
+    private fun analyticsEvent(id: String): JsonObject = buildJsonObject {
+        put("eventId", id)
+        put("sessionId", "s1")
+        put("createdUtcMs", 1_000L)
+        put("type", "impression")
+    }
+
+    private fun prefsBucket(seq: Long, epoch: Long): JsonObject = buildJsonObject {
+        put("schema_version", 1)
+        put("seq", seq)
+        put("erase_epoch", epoch)
+        put("device_kind", "desktop")
+        put("ref_utc_ms", 1_700_000_000_000L)
+        put("global", buildJsonObject { put("rock", 0.5) })
+        put("hours", buildJsonObject {})
+        put("months", buildJsonObject {})
+        put("impressions", buildJsonObject {})
     }
 
     private class FakeEngine : AudioEngine {
@@ -540,6 +599,390 @@ class DesktopConnectTest {
                     }
                 } finally {
                     second.shutdown()
+                }
+            } finally {
+                deleteRecursively(dir)
+            }
+        }
+    }
+
+    // ---- scoped session tickets, transport and reference broker semantics ----
+
+    @Test
+    fun scopedRpcRejectsOldSocketEvenAfterSameIdentityReconnect() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = newBrokerClient(broker)
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                val first = awaitSyncSession(client)
+                assertEquals("a1", first.accountId)
+                assertEquals("me", first.deviceId)
+                assertTrue(client.isCurrent(first))
+
+                // Reconnect with the same broker identity: old ticket is rejected before anything is sent.
+                broker.disconnectAll()
+                val changed = awaitTrue(8_000) {
+                    val cur = client.syncSession.value
+                    cur != null && cur !== first && client.isCurrent(cur) && client.ui.value.ready
+                }
+                assertTrue(changed, "client should publish a fresh ticket after reconnect")
+                val second = assertNotNull(client.syncSession.value)
+                assertEquals(first.accountId, second.accountId)
+                assertEquals(first.deviceId, second.deviceId)
+                assertFalse(client.isCurrent(first), "old ticket must not survive an identical-identity reconnect")
+
+                val prefGetsBefore = broker.trace().count { it == "prefs.get" }
+                val getsBefore = broker.prefsGetCount.get()
+                val staleEx = assertIs<ConnectException>(runCatching { client.getPrefs(first) }.exceptionOrNull())
+                assertEquals("stale_session", staleEx.code)
+                assertEquals("Session changed", staleEx.message)
+                assertEquals(
+                    prefGetsBefore,
+                    broker.trace().count { it == "prefs.get" },
+                    "stale ticket must fail before registration/send",
+                )
+                assertEquals(getsBefore, broker.prefsGetCount.get())
+
+                val fresh = client.getPrefs(second)
+                assertEquals("prefs.state", fresh["t"]?.jsonPrimitive?.content)
+                assertEquals(getsBefore + 1, broker.prefsGetCount.get())
+
+                // Barrier before the old socket's reply; switch A -> B. The stale operation must not succeed and
+                // no A payload may be attributed to B.
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                broker.beforeReply("analytics") {
+                    entered.countDown()
+                    release.await()
+                }
+                val oldCall = async(Dispatchers.Default) {
+                    runCatching { client.uploadAnalytics(second, listOf(analyticsEvent("old-A-payload"))) }
+                }
+                assertTrue(entered.await(5, TimeUnit.SECONDS), "broker should reach the reply barrier")
+                broker.nextIdentity("a2", "dev2")
+                broker.disconnectAll()
+                val switched = awaitTrue(8_000) {
+                    val cur = client.syncSession.value
+                    cur != null && cur !== second && cur.accountId == "a2" && cur.deviceId == "dev2" &&
+                        client.isCurrent(cur) && client.ui.value.ready
+                }
+                assertTrue(switched, "client should reconnect under the new identity")
+                val third = assertNotNull(client.syncSession.value)
+                assertFalse(client.isCurrent(first))
+                assertFalse(client.isCurrent(second), "old A ticket must not be current after switching to B")
+                release.countDown()
+                val oldResult = oldCall.await()
+                assertTrue(oldResult.isFailure, "stale ticket operation must not report success")
+                assertIs<ConnectException>(oldResult.exceptionOrNull())
+                assertEquals(emptyList(), broker.receivedIds("a2", "dev2"), "no A payload may reach B")
+                assertEquals(listOf("old-A-payload"), broker.receivedIds("a1", "me"))
+                val after = client.getPrefs(third)
+                assertEquals("prefs.state", after["t"]?.jsonPrimitive?.content)
+                assertTrue(client.isCurrent(third))
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun latePrefsReplyIsNotAPeerPush() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = newBrokerClient(broker)
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                val ticket = awaitSyncSession(client)
+                val pushes = Collections.synchronizedList(ArrayList<Pair<ConnectClient.SyncSession, JsonObject>>())
+                val legacyPushes = Collections.synchronizedList(ArrayList<JsonObject>())
+                client.onSessionPrefsState = { s, msg -> pushes.add(s to msg) }
+
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                broker.beforeReply("prefs.get") {
+                    entered.countDown()
+                    release.await()
+                }
+                val blocked = launch(Dispatchers.Default) {
+                    try {
+                        client.getPrefs(ticket)
+                    } catch (_: Throwable) {
+                    }
+                }
+                assertTrue(entered.await(5, TimeUnit.SECONDS), "broker should reach the prefs.get reply barrier")
+                blocked.cancelAndJoin()
+                release.countDown()
+                // Frame order on the same socket guarantees the late reply is read before this reply.
+                val next = client.getPrefs(ticket)
+                assertEquals("prefs.state", next["t"]?.jsonPrimitive?.content)
+                delay(150)
+                assertTrue(pushes.isEmpty(), "late correlated prefs.state must be dropped, not delivered as a push")
+
+                // A genuine uncorrelated peer update is delivered exactly once with the reader ticket.
+                broker.peerPut("a1", "peer-pc", prefsBucket(seq = 1, epoch = 0))
+                assertTrue(awaitTrue(5_000) { pushes.size == 1 }, "uncorrelated peer update should be delivered once")
+                delay(150)
+                assertEquals(1, pushes.size, "peer update must be delivered exactly once")
+                val (pushTicket, pushMsg) = pushes[0]
+                assertTrue(pushTicket === ticket, "push must carry the reader's exact session ticket")
+                assertEquals("prefs.state", pushMsg["t"]?.jsonPrimitive?.content)
+                assertNull(pushMsg["re"], "uncorrelated push must not carry re")
+                assertEquals("0", pushMsg["erase_epoch"]?.jsonPrimitive?.content)
+                assertNotNull((pushMsg["devices"] as? JsonObject)?.get("peer-pc"))
+
+                // Original unscoped Android push path still works independently.
+                client.onSessionPrefsState = null
+                client.onPrefsState = { msg -> legacyPushes.add(msg) }
+                broker.peerPut("a1", "peer-pc", prefsBucket(seq = 2, epoch = 0))
+                assertTrue(awaitTrue(5_000) { legacyPushes.size == 1 }, "legacy unscoped prefs.state path must deliver")
+                delay(150)
+                assertEquals(1, legacyPushes.size)
+                assertEquals(1, pushes.size, "scoped callback was detached")
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun brokerPutAcknowledgesOnlyMatchingEpochAndAdvancingSequence() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            broker.nextIdentity("a1", "me")
+            val client1 = newBrokerClient(broker)
+            val client2 = newBrokerClient(broker)
+            try {
+                assertTrue(client1.pair("123456").isSuccess)
+                val t1 = awaitSyncSession(client1)
+                broker.nextIdentity("a1", "peer")
+                assertTrue(client2.pair("123456").isSuccess)
+                val t2 = awaitSyncSession(client2)
+                assertEquals("a1", t1.accountId)
+                assertEquals("me", t1.deviceId)
+                assertEquals("a1", t2.accountId)
+                assertEquals("peer", t2.deviceId)
+
+                val selfPushes = Collections.synchronizedList(ArrayList<JsonObject>())
+                val peerPushes = Collections.synchronizedList(ArrayList<Pair<ConnectClient.SyncSession, JsonObject>>())
+                client1.onSessionPrefsState = { _, msg -> selfPushes.add(msg) }
+                client2.onSessionPrefsState = { s, msg -> peerPushes.add(s to msg) }
+
+                // Future epoch: correlated state, no mutation, no push.
+                val futureReply = client1.putPrefs(t1, prefsBucket(seq = 1, epoch = 1))
+                assertEquals("prefs.state", futureReply["t"]?.jsonPrimitive?.content)
+                assertNotNull(futureReply["re"], "mismatch reply must be correlated")
+                assertEquals("1", futureReply["schema_version"]?.jsonPrimitive?.content)
+                assertEquals("0", futureReply["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("0", futureReply["state_rev"]?.jsonPrimitive?.content)
+                assertTrue((futureReply["devices"] as JsonObject).isEmpty())
+                delay(150)
+                assertTrue(selfPushes.isEmpty() && peerPushes.isEmpty())
+
+                // First sequence: ack with stored seq/new rev, exactly one peer push, no self echo.
+                val firstAck = client1.putPrefs(t1, prefsBucket(seq = 1, epoch = 0))
+                assertEquals("prefs.ack", firstAck["t"]?.jsonPrimitive?.content)
+                assertEquals("1", firstAck["seq"]?.jsonPrimitive?.content)
+                assertEquals("0", firstAck["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("1", firstAck["state_rev"]?.jsonPrimitive?.content)
+                assertNull(firstAck["devices"], "prefs.ack must not carry devices")
+                assertTrue(awaitTrue(5_000) { peerPushes.size == 1 }, "updated put must push to the other ready device")
+                delay(150)
+                assertEquals(1, peerPushes.size)
+                assertTrue(selfPushes.isEmpty(), "no self echo to the uploading device")
+                assertTrue(peerPushes[0].first === t2)
+                val pushMsg = peerPushes[0].second
+                assertNull(pushMsg["re"], "push must not carry re")
+                assertEquals("1", pushMsg["schema_version"]?.jsonPrimitive?.content)
+                assertEquals("0", pushMsg["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("1", pushMsg["state_rev"]?.jsonPrimitive?.content)
+                val pushedMe = (pushMsg["devices"] as JsonObject)["me"] as JsonObject
+                assertEquals("1", pushedMe["seq"]?.jsonPrimitive?.content)
+
+                // Duplicate and lower sequence: ack unchanged with stored seq/rev, no push.
+                val dupAck = client1.putPrefs(t1, prefsBucket(seq = 1, epoch = 0))
+                assertEquals("prefs.ack", dupAck["t"]?.jsonPrimitive?.content)
+                assertEquals("1", dupAck["seq"]?.jsonPrimitive?.content)
+                assertEquals("0", dupAck["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("1", dupAck["state_rev"]?.jsonPrimitive?.content)
+                val lowerAck = client1.putPrefs(t1, prefsBucket(seq = 0, epoch = 0))
+                assertEquals("prefs.ack", lowerAck["t"]?.jsonPrimitive?.content)
+                assertEquals("1", lowerAck["seq"]?.jsonPrimitive?.content)
+                assertEquals("0", lowerAck["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("1", lowerAck["state_rev"]?.jsonPrimitive?.content)
+                delay(150)
+                assertEquals(1, peerPushes.size, "unchanged puts must not push")
+                assertTrue(selfPushes.isEmpty())
+
+                // Clear twice with the same requested target increments epoch and rev twice.
+                val clear1 = client1.clearPrefs(t1, 1L)
+                assertEquals("prefs.cleared", clear1["t"]?.jsonPrimitive?.content)
+                assertEquals("1", clear1["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("2", clear1["state_rev"]?.jsonPrimitive?.content)
+                assertTrue(awaitTrue(5_000) { peerPushes.size == 2 })
+                val clearPush1 = peerPushes[1].second
+                assertNull(clearPush1["re"])
+                assertEquals("1", clearPush1["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("2", clearPush1["state_rev"]?.jsonPrimitive?.content)
+                assertTrue((clearPush1["devices"] as JsonObject).isEmpty())
+
+                val clear2 = client1.clearPrefs(t1, 1L)
+                assertEquals("prefs.cleared", clear2["t"]?.jsonPrimitive?.content)
+                assertEquals("2", clear2["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("3", clear2["state_rev"]?.jsonPrimitive?.content)
+                assertTrue(awaitTrue(5_000) { peerPushes.size == 3 })
+                val clearPush2 = peerPushes[2].second
+                assertNull(clearPush2["re"])
+                assertEquals("2", clearPush2["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("3", clearPush2["state_rev"]?.jsonPrimitive?.content)
+                assertTrue((clearPush2["devices"] as JsonObject).isEmpty())
+                assertEquals(2L, broker.prefsEraseEpoch)
+                assertTrue(broker.prefsDevices.isEmpty())
+                delay(150)
+                assertTrue(selfPushes.isEmpty(), "clear must not echo to the clearing device")
+
+                // Stale epoch: correlated current state, no mutation, no push.
+                val staleReply = client1.putPrefs(t1, prefsBucket(seq = 5, epoch = 1))
+                assertEquals("prefs.state", staleReply["t"]?.jsonPrimitive?.content)
+                assertNotNull(staleReply["re"])
+                assertEquals("2", staleReply["erase_epoch"]?.jsonPrimitive?.content)
+                assertEquals("3", staleReply["state_rev"]?.jsonPrimitive?.content)
+                assertTrue((staleReply["devices"] as JsonObject).isEmpty())
+                delay(150)
+                assertEquals(3, peerPushes.size)
+                assertTrue(selfPushes.isEmpty())
+            } finally {
+                client1.close()
+                client2.close()
+            }
+        }
+    }
+
+    @Test
+    fun verifiedConfigIsStoredOnly() = runBlocking<Unit> {
+        val signer = EphemeralSigner()
+        val now = Platform.nowMs()
+        // Fixed storage-only log line: exact wording, count only, never payload values or keys.
+        val logLine = verifiedConfigStorageLogLine(3)
+        assertEquals("desktop: received 3 verified Connect config values for storage only", logLine)
+        for (secret in listOf("2.20260101", "19.01.1", "19.01.2", "unknown_value", "innertube_")) {
+            assertFalse(logLine.contains(secret), "log line must not contain payload values or keys: $secret")
+        }
+
+        DesktopTestBroker().use { broker ->
+            val dir = tempDir()
+            fun sessionFor(prefs: MemoryPrefs): DesktopConnectSession {
+                val url = broker.url()
+                return createDesktopConnectSession(
+                    config = DesktopConnectConfig.Configured(url, DpapiSecretStore.endpointId(url)),
+                    profileDir = dir,
+                    prefs = prefs,
+                    version = "1.0",
+                    capsProvider = { desktopDeviceCaps(false) },
+                    attach = { client ->
+                        // Ephemeral test key installed through the existing pre-start attach hook.
+                        client.verifyConfigSignature = { body, sigHex ->
+                            verifyBrokerConfigSignature(body, sigHex, signer.publicHex)
+                        }
+                    },
+                    httpFactory = { HttpClient { install(WebSockets) } },
+                    secretsFactory = { _, _ -> InMemorySecretStore() },
+                )
+            }
+            try {
+                // Valid signed config: three allowlisted keys stored, unknown key ignored.
+                val prefs = MemoryPrefs()
+                val validBody = """{"ver":3,"expires_ts":${now + 600_000L},"innertube_web_version":"2.20260101","innertube_android_version":"19.01.1","innertube_ios_version":"19.01.2","unknown_key":"unknown_value"}"""
+                broker.signedConfig(3, validBody, signer.sign(validBody))
+                val validSession = sessionFor(prefs)
+                try {
+                    val client = validSession.client
+                    assertTrue(client.pair("123456").isSuccess)
+                    awaitSyncSession(client)
+                    assertTrue(
+                        awaitTrue(5_000) {
+                            prefs.get("connect.config.ver") == "3" &&
+                                prefs.get("config.innertube_web_version") == "2.20260101"
+                        },
+                        "verified config should be stored: ${prefs.snapshot()}",
+                    )
+                    assertEquals("19.01.1", prefs.get("config.innertube_android_version"))
+                    assertEquals("19.01.2", prefs.get("config.innertube_ios_version"))
+                    assertNull(prefs.get("config.unknown_key"))
+                    val configKeys = prefs.snapshot().keys.filter { it.startsWith("config.") }.sorted()
+                    assertEquals(
+                        listOf(
+                            "config.innertube_android_version",
+                            "config.innertube_ios_version",
+                            "config.innertube_web_version",
+                        ),
+                        configKeys,
+                    )
+
+                    // No override in the next captured hello / device.update.
+                    val hellosBefore = broker.receivedMessages("hello").size
+                    broker.disconnectAll()
+                    assertTrue(
+                        awaitTrue(8_000) {
+                            broker.receivedMessages("hello").size > hellosBefore &&
+                                client.ui.value.ready &&
+                                client.syncSession.value?.let(client::isCurrent) == true
+                        },
+                        "client should reconnect with a fresh hello",
+                    )
+                    val hello = broker.receivedMessages("hello").last().toString()
+                    for (forbidden in listOf("innertube_", "2.20260101", "19.01.1", "19.01.2")) {
+                        assertFalse(hello.contains(forbidden), "hello must not carry stored config ($forbidden): $hello")
+                    }
+                    client.updateCaps()
+                    assertTrue(
+                        awaitTrue(5_000) { broker.receivedMessages("device.update").isNotEmpty() },
+                        "device.update should be captured",
+                    )
+                    val deviceUpdate = broker.receivedMessages("device.update").last().toString()
+                    for (forbidden in listOf("innertube_", "2.20260101", "19.01.1", "19.01.2")) {
+                        assertFalse(deviceUpdate.contains(forbidden), "device.update must not carry stored config ($forbidden): $deviceUpdate")
+                    }
+                } finally {
+                    validSession.close()
+                }
+
+                // Expired signed config (valid signature) is ignored.
+                val prefsExpired = MemoryPrefs()
+                val expiredBody = """{"ver":4,"expires_ts":${now - 1_000L},"innertube_web_version":"9.9.9"}"""
+                broker.signedConfig(4, expiredBody, signer.sign(expiredBody))
+                val configGetsBeforeExpired = broker.receivedMessages("config.get").size
+                val expiredSession = sessionFor(prefsExpired)
+                try {
+                    assertTrue(expiredSession.client.pair("123456").isSuccess)
+                    awaitSyncSession(expiredSession.client)
+                    assertTrue(
+                        awaitTrue(5_000) { broker.receivedMessages("config.get").size > configGetsBeforeExpired },
+                        "expired config should be fetched then rejected",
+                    )
+                    delay(200)
+                    assertNull(prefsExpired.get("connect.config.ver"))
+                    assertTrue(prefsExpired.snapshot().keys.none { it.startsWith("config.") }, "expired config must not be stored")
+                } finally {
+                    expiredSession.close()
+                }
+
+                // Tampered signed config (signature valid for different bytes) is ignored.
+                val prefsTampered = MemoryPrefs()
+                val tamperedBody = """{"ver":5,"expires_ts":${now + 600_000L},"innertube_web_version":"8.8.8"}"""
+                val otherBody = """{"ver":5,"expires_ts":${now + 600_000L},"innertube_web_version":"7.7.7"}"""
+                broker.signedConfig(5, tamperedBody, signer.sign(otherBody))
+                val configGetsBeforeTampered = broker.receivedMessages("config.get").size
+                val tamperedSession = sessionFor(prefsTampered)
+                try {
+                    assertTrue(tamperedSession.client.pair("123456").isSuccess)
+                    awaitSyncSession(tamperedSession.client)
+                    assertTrue(
+                        awaitTrue(5_000) { broker.receivedMessages("config.get").size > configGetsBeforeTampered },
+                        "tampered config should be fetched then rejected",
+                    )
+                    delay(200)
+                    assertNull(prefsTampered.get("connect.config.ver"))
+                    assertTrue(prefsTampered.snapshot().keys.none { it.startsWith("config.") }, "tampered config must not be stored")
+                } finally {
+                    tamperedSession.close()
                 }
             } finally {
                 deleteRecursively(dir)

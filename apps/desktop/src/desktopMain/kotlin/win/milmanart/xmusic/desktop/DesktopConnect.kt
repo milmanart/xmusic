@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.desktop
 
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -34,6 +35,9 @@ class DesktopConnectSession(
     private val closed = AtomicBoolean(false)
 
     val isPersistent: Boolean get() = secrets.isPersistent
+
+    /** Ticket of the live authenticated broker session; consumers pin RPCs and pushes to it. */
+    val syncSession: StateFlow<ConnectClient.SyncSession?> get() = client.syncSession
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -84,11 +88,12 @@ fun createDesktopConnectSession(
             },
         )
         client = created
-        // Verify broker-served signed config with the shared Ed25519 public key; apply only allowlisted values.
+        // Verify broker-served signed config with the shared Ed25519 public key; store only allowlisted values.
+        // Storage only: no request path consumes these keys yet.
         created.verifyConfigSignature = { body, sigHex -> verifyBrokerConfigSignature(body, sigHex) }
         created.onConfigApplied = { params ->
             params.forEach { (k, v) -> prefs.put("config.$k", v) }
-            xlog("desktop: applied ${params.size} signed Connect config overrides")
+            xlog(verifiedConfigStorageLogLine(params.size))
         }
         // Must be in place before the first hello; no offload/RTC/Focus host exists on desktop, so those caps are false.
         created.capsProvider = capsProvider
@@ -102,6 +107,10 @@ fun createDesktopConnectSession(
         throw t
     }
 }
+
+/** Fixed storage-only log line for verified broker config: count only, never keys, values or identifiers. */
+internal fun verifiedConfigStorageLogLine(count: Int): String =
+    "desktop: received $count verified Connect config values for storage only"
 
 private fun desktopPlatformTag(os: DesktopOs): String = when (os) {
     DesktopOs.WINDOWS -> "windows"
