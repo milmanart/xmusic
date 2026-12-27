@@ -1,24 +1,47 @@
 package win.milmanart.xmusic.desktop
 
+import com.sun.jna.platform.win32.Crypt32Util
 import win.milmanart.xmusic.connect.SecretStore
+import win.milmanart.xmusic.xlog
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileSystemException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
 
 /**
- * Session-only, thread-safe [SecretStore] for the unified desktop slice.
+ * Desktop-side [SecretStore] with explicit lifetime and persistence semantics.
  *
- * Nothing is written to disk: the secret lives in memory for the lifetime of the process and is cleared
- * by [clear] (called from `DesktopGraph.shutdown`) or when the process exits. The desktop slice never
- * signs in and never starts the Connect broker (`connect = null`), so no production token is ever stored.
- *
- * **Deferred:** OS-backed encryption (Windows DPAPI / macOS Keychain) is intentionally not implemented in
- * this slice — adding JNA/DPAPI or Keychain bindings is a separate change. Callers must not assume the
- * secret survives a restart.
+ * - [isPersistent] is true only when values are encrypted and stored on disk (Windows DPAPI); false for RAM-only
+ *   stores. Callers must never assume a login survives a restart unless this is true.
+ * - [close] releases the store's session state. For RAM-only stores it wipes the value; for persistent stores it
+ *   only drops any in-memory copy and **keeps** the encrypted credential on disk (sign-out calls [clear]).
  */
-class DesktopSecretStore : SecretStore {
+interface DesktopSecretStore : SecretStore, AutoCloseable {
+    val isPersistent: Boolean
+    override fun close()
+}
+
+/**
+ * Session-only, thread-safe [SecretStore] for the unified desktop client.
+ *
+ * Nothing is written to disk: the value lives in memory for the lifetime of the process and is wiped by
+ * [close] (called from `DesktopGraph` shutdown) or [clear]. Used on macOS/Linux until Keychain / Secret Service
+ * adapters exist, and as the fallback when Windows DPAPI is unavailable.
+ */
+class InMemorySecretStore : DesktopSecretStore {
     private val lock = Any()
     private var value: String? = null
 
     /** Always false: this store never persists secrets across process restarts. */
-    val isPersistent: Boolean get() = false
+    override val isPersistent: Boolean get() = false
 
     override fun get(): String? = synchronized(lock) { value }
 
@@ -29,7 +52,272 @@ class DesktopSecretStore : SecretStore {
     override fun clear() {
         synchronized(lock) { value = null }
     }
+
+    override fun close() = clear()
 }
 
-/** Alias matching the architecture documents: the desktop secret store is currently an in-memory store. */
-typealias InMemorySecretStore = DesktopSecretStore
+/**
+ * Pluggable byte-level protector behind [DpapiSecretStore]. Production uses [DpapiSecretProtector]; tests
+ * substitute a deterministic fake to exercise file/atomicity/error paths without touching OS key material.
+ */
+interface SecretProtector {
+    /** Encrypts [plain] for the current OS user. Must return a self-contained blob (no external key file). */
+    fun protect(plain: ByteArray, entropy: ByteArray, description: String): ByteArray
+
+    /** Decrypts a blob produced by [protect] with the same user and [entropy]. Throws on tamper/wrong user. */
+    fun unprotect(blob: ByteArray, entropy: ByteArray): ByteArray
+}
+
+/**
+ * Windows DPAPI protector for the current Windows user (`CryptProtectData` / `CryptUnprotectData` with
+ * `CRYPTPROTECT_UI_FORBIDDEN`). Current-user scope only (never `CRYPTPROTECT_LOCAL_MACHINE`), so a copied file is
+ * useless on another Windows account or machine, and no key material is stored next to it.
+ * Only load/call on Windows.
+ */
+object DpapiSecretProtector : SecretProtector {
+    private const val CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+    override fun protect(plain: ByteArray, entropy: ByteArray, description: String): ByteArray =
+        Crypt32Util.cryptProtectData(plain, entropy, CRYPTPROTECT_UI_FORBIDDEN, description, null)
+
+    override fun unprotect(blob: ByteArray, entropy: ByteArray): ByteArray =
+        Crypt32Util.cryptUnprotectData(blob, entropy, CRYPTPROTECT_UI_FORBIDDEN, null)
+}
+
+/**
+ * DPAPI-encrypted secret file for the unified desktop profile.
+ *
+ * Guarantees:
+ * - **At rest:** the file holds only the DPAPI blob (binary), never plaintext JSON; a different Windows user or
+ *   machine cannot decrypt it. The DPAPI entropy is purpose-specific (and endpoint-specific for Connect), so the
+ *   Connect token, another broker's token and the YouTube session cannot be substituted for each other.
+ * - **Durability:** writes go to a unique sibling temp file, are fsynced, then atomically renamed over the target
+ *   (with short retries for transient Windows sharing violations). If atomic replacement is not supported the
+ *   write fails and the previous credential stays intact; a crash leaves either the old or the new complete blob.
+ *   `clear()` deletes the persisted blob and surfaces deletion errors.
+ * - **Failure handling:** [get] returns null for a missing, empty, redirected (symlink), oversized, truncated,
+ *   tampered or foreign blob (the next successful sign-in overwrites it); it never throws. [put] propagates
+ *   protection/write errors and encrypts before touching the file, so a protector failure keeps the old value.
+ * - **Thread safety:** one lock serialises all operations, so concurrent `put`/`get`/`clear` never interleave the
+ *   temp-file rename.
+ *
+ * Secrets are capped at [MAX_PLAIN_BYTES] to keep a corrupt/hostile caller from writing unbounded files.
+ */
+class DpapiSecretStore(
+    file: Path,
+    private val purpose: String,
+    private val protector: SecretProtector = DpapiSecretProtector,
+    private val description: String = DEFAULT_DESCRIPTION,
+) : DesktopSecretStore {
+    private val lock = Any()
+    private val target: Path = file.toAbsolutePath().normalize()
+    private val entropy: ByteArray = buildEntropy(purpose)
+
+    override val isPersistent: Boolean get() = true
+
+    /** Persistent values live on disk; closing only forgets any session state (there is none to forget). */
+    override fun close() = Unit
+
+    override fun get(): String? = synchronized(lock) {
+        if (Files.isSymbolicLink(target)) return null
+        if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) return null
+        val blob = try {
+            if (Files.size(target) > MAX_BLOB_BYTES) return null
+            Files.readAllBytes(target)
+        } catch (_: IOException) {
+            return null
+        }
+        if (blob.isEmpty()) return null
+        val plain = try {
+            protector.unprotect(blob, entropy)
+        } catch (_: Throwable) {
+            return null
+        }
+        if (plain.isEmpty() || plain.size > MAX_PLAIN_BYTES) return null
+        runCatching { String(plain, Charsets.UTF_8) }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+    }
+
+    override fun put(json: String) {
+        val plain = json.toByteArray(Charsets.UTF_8)
+        try {
+            require(plain.isNotEmpty()) { "secret must not be empty" }
+            require(plain.size <= MAX_PLAIN_BYTES) { "secret is too large (${plain.size} bytes)" }
+            // Encrypt before touching the file: a protection failure must leave the previous credential intact.
+            val blob = protector.protect(plain, entropy, description)
+            check(blob.isNotEmpty()) { "protector returned an empty blob" }
+            synchronized(lock) {
+                if (Files.isSymbolicLink(target)) throw IOException("refusing to write through a symbolic link")
+                val parent = target.parent
+                if (parent != null) {
+                    if (Files.exists(parent, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(parent)) {
+                        throw IOException("secret directory is not a directory: $parent")
+                    }
+                    Files.createDirectories(parent)
+                }
+                val tmp = target.resolveSibling(
+                    "${target.fileName}.${ProcessHandle.current().pid()}.${Thread.currentThread().id}.${System.nanoTime()}.tmp",
+                )
+                try {
+                    FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { channel ->
+                        val buf = ByteBuffer.wrap(blob)
+                        while (buf.hasRemaining()) channel.write(buf)
+                        channel.force(true)
+                    }
+                    restrictPermissions(tmp)
+                    moveReplacingAtomically(tmp, target)
+                } finally {
+                    runCatching { Files.deleteIfExists(tmp) }
+                }
+            }
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    override fun clear() {
+        synchronized(lock) {
+            // clear() deletes the file; a symlink is removed itself, never its target's contents.
+            Files.deleteIfExists(target)
+        }
+    }
+
+    /** True when this store can protect/unprotect with the OS protection (no file is written). */
+    fun selfTest(): Boolean = runCatching {
+        val probe = "dpapi-self-test".toByteArray(Charsets.UTF_8)
+        try {
+            val blob = protector.protect(probe, entropy, description)
+            blob.isNotEmpty() && protector.unprotect(blob, entropy).contentEquals(probe)
+        } finally {
+            probe.fill(0)
+        }
+    }.getOrDefault(false)
+
+    private fun restrictPermissions(path: Path) {
+        // Best effort: on POSIX also require owner-only bits; on Windows DPAPI is the protection and ACLs follow
+        // the user profile, so this is a no-op when POSIX views are unavailable.
+        runCatching {
+            if (path.fileSystem.supportedFileAttributeViews().contains("posix")) {
+                Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"))
+            }
+        }
+    }
+
+    private fun moveReplacingAtomically(from: Path, to: Path) {
+        var lastError: IOException? = null
+        for (attempt in 0 until 10) {
+            try {
+                Files.move(from, to, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                return
+            } catch (e: AtomicMoveNotSupportedException) {
+                // Never fall back to a non-atomic copy: the previous credential must survive any failure.
+                throw IOException("atomic replacement is not supported for $to", e)
+            } catch (e: FileSystemException) {
+                // A Windows reader can hold the destination without FILE_SHARE_DELETE for a few milliseconds.
+                lastError = e
+                if (attempt == 9) break
+                runCatching { Thread.sleep(20L) }
+            }
+        }
+        throw lastError ?: IOException("could not replace $to")
+    }
+
+    companion object {
+        const val SECRETS_DIR_NAME = "secrets"
+        const val CONNECT_PREFIX = "connect-"
+        const val YOUTUBE_SECRET_FILE = "youtube.v1.dpapi"
+        const val SECRET_SUFFIX = ".v1.dpapi"
+
+        /** File format/entropy version; bump when the secret envelope changes. */
+        const val ENTROPY_VERSION = "v1"
+        const val ENTROPY_PREFIX = "win.milmanart.xmusic.unified"
+
+        const val MAX_PLAIN_BYTES = 64 * 1024
+        const val MAX_BLOB_BYTES = 128 * 1024
+
+        const val DEFAULT_DESCRIPTION = "xMusic Unified secret"
+        val ENDPOINT_ID_PATTERN = Regex("""[0-9a-f]{16,64}""")
+        private val PURPOSE_PATTERN = Regex("""[a-z0-9/_-]{1,96}""")
+
+        private fun buildEntropy(purpose: String): ByteArray {
+            require(PURPOSE_PATTERN.matches(purpose)) { "invalid secret purpose" }
+            return "$ENTROPY_PREFIX/$purpose/$ENTROPY_VERSION".toByteArray(Charsets.UTF_8)
+        }
+
+        /**
+         * Stable endpoint fingerprint used in the Connect credential file name and entropy: a digest of the
+         * canonical broker URL ([canonicalBrokerUrl]). A credential obtained from one broker therefore can never be
+         * replayed against another even if the URL changes.
+         */
+        fun endpointId(brokerUrl: String): String {
+            val canonical = canonicalBrokerUrl(brokerUrl)
+            val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+            return digest.take(16).joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * Canonical form for endpoint identity: trimmed, scheme/host lower-cased, default port removed, no trailing
+         * slash or fragment. The caller is responsible for validating the URL before connecting to it.
+         */
+        fun canonicalBrokerUrl(raw: String): String {
+            val trimmed = raw.trim().trimEnd('/')
+            val schemeEnd = trimmed.indexOf("://")
+            if (schemeEnd <= 0) return trimmed
+            val scheme = trimmed.substring(0, schemeEnd).lowercase()
+            val rest = trimmed.substring(schemeEnd + 3)
+            val cut = rest.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) rest.length else it }
+            var authority = rest.substring(0, cut)
+            val tail = rest.substring(cut).substringBefore('#')
+            authority = authority.lowercase()
+            val defaultPort = when (scheme) {
+                "wss", "https" -> ":443"
+                "ws", "http" -> ":80"
+                else -> null
+            }
+            if (defaultPort != null && authority.endsWith(defaultPort)) {
+                authority = authority.removeSuffix(defaultPort)
+            }
+            return "$scheme://$authority$tail"
+        }
+    }
+}
+
+/**
+ * Platform-honest secret store factory for the desktop profile.
+ *
+ * Layout under the isolated `xMusic-Unified` profile:
+ * ```
+ * secrets/connect-<endpoint-id>.v1.dpapi   Connect device token for one broker endpoint
+ * secrets/youtube.v1.dpapi                 future YouTube web-session cookie (separate purpose/entropy)
+ * ```
+ * Windows uses current-user DPAPI after a startup self-test. If DPAPI is unusable, the factory logs the failure and
+ * returns a session-only [InMemorySecretStore] (`isPersistent == false`) - never plaintext, and callers can see that
+ * persistence is not promised. Other OSes stay session-only until Keychain / Secret Service adapters exist.
+ */
+object DesktopSecretStores {
+    fun connectToken(
+        profileDir: Path,
+        endpointId: String,
+        os: DesktopOs = DesktopOs.current(),
+    ): DesktopSecretStore {
+        require(DpapiSecretStore.ENDPOINT_ID_PATTERN.matches(endpointId)) { "invalid endpoint id" }
+        val file = profileDir.resolve(DpapiSecretStore.SECRETS_DIR_NAME)
+            .resolve("${DpapiSecretStore.CONNECT_PREFIX}$endpointId${DpapiSecretStore.SECRET_SUFFIX}")
+        return persistentOrSession(os) { DpapiSecretStore(file, purpose = "connect/$endpointId") }
+    }
+
+    fun youtubeSession(profileDir: Path, os: DesktopOs = DesktopOs.current()): DesktopSecretStore {
+        val file = profileDir.resolve(DpapiSecretStore.SECRETS_DIR_NAME)
+            .resolve(DpapiSecretStore.YOUTUBE_SECRET_FILE)
+        return persistentOrSession(os) { DpapiSecretStore(file, purpose = "youtube") }
+    }
+
+    private fun persistentOrSession(os: DesktopOs, dpapi: () -> DpapiSecretStore): DesktopSecretStore {
+        if (os != DesktopOs.WINDOWS) return InMemorySecretStore()
+        val store = dpapi()
+        if (store.selfTest()) return store
+        xlog("desktop: DPAPI self-test failed; Connect/YouTube credentials stay session-only")
+        return InMemorySecretStore()
+    }
+}

@@ -7,6 +7,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import win.milmanart.xmusic.offload.LinkState
 import win.milmanart.xmusic.offload.XaFrame
+import kotlin.concurrent.Volatile
 
 /**
  * Fake [HostSource] for the protocol tests: the PCM of sample `i` is a deterministic function of `i` and the bytes
@@ -105,6 +106,16 @@ class HostTestLink : HostLink {
     val closed = MutableStateFlow(false)
     private val buffered = MutableStateFlow(0L)
 
+    /**
+     * Optional test clock: when set, every control message is stamped at the moment the host actually sends it.
+     * Timing tests must not use the polling loop's observation time, which drifts under CPU load.
+     */
+    @Volatile
+    var stampClock: (() -> Long)? = null
+
+    /** Control messages with their real send timestamps (populated only when [stampClock] is set). */
+    val stampedCtrl = MutableStateFlow<List<Pair<Long, JsonObject>>>(emptyList())
+
     override val xaBuffered: Long get() = buffered.value
 
     fun setBuffered(bytes: Long) {
@@ -119,7 +130,9 @@ class HostTestLink : HostLink {
 
     override fun sendXc(text: String): Boolean {
         if (closed.value) return false
-        ctrl.value = ctrl.value + (Json.parseToJsonElement(text) as? JsonObject ?: return false)
+        val obj = Json.parseToJsonElement(text) as? JsonObject ?: return false
+        stampClock?.let { clock -> stampedCtrl.value = stampedCtrl.value + (clock() to obj) }
+        ctrl.value = ctrl.value + obj
         return true
     }
 

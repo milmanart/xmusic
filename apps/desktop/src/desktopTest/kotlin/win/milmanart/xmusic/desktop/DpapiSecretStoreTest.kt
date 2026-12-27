@@ -1,0 +1,336 @@
+package win.milmanart.xmusic.desktop
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class DpapiSecretStoreTest {
+    private fun tempDir(): Path = Files.createTempDirectory("xmusic-dpapi-store-test-")
+
+    private fun deleteRecursively(dir: Path) {
+        if (!Files.exists(dir)) return
+        Files.walk(dir).use { stream ->
+            stream.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } }
+        }
+    }
+
+    private val isWindows: Boolean get() = DesktopOs.current() == DesktopOs.WINDOWS
+
+    private val endpointA: String = DpapiSecretStore.endpointId("wss://broker.example.test/v1/ws")
+    private val endpointB: String = DpapiSecretStore.endpointId("wss://other.example.test/v1/ws")
+
+    /** Deterministic fake protector for file/thread tests: marker + XOR; throws on anything it did not produce. */
+    private class FakeProtector : SecretProtector {
+        val failProtect = AtomicBoolean(false)
+        var protectCalls = 0
+
+        override fun protect(plain: ByteArray, entropy: ByteArray, description: String): ByteArray {
+            protectCalls++
+            if (failProtect.get()) throw IllegalStateException("simulated protector failure")
+            val key = key(entropy)
+            val out = ByteArray(MAGIC.size + plain.size + TAG)
+            MAGIC.copyInto(out)
+            for (i in plain.indices) out[MAGIC.size + i] = (plain[i].toInt() xor key[i % key.size].toInt()).toByte()
+            val sum = tag(plain)
+            for (i in 0 until TAG) out[MAGIC.size + plain.size + i] = (sum shr (8 * i)).toByte()
+            return out
+        }
+
+        override fun unprotect(blob: ByteArray, entropy: ByteArray): ByteArray {
+            if (blob.size < MAGIC.size + TAG || !blob.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) {
+                throw IllegalArgumentException("bad blob")
+            }
+            val key = key(entropy)
+            val plainSize = blob.size - MAGIC.size - TAG
+            val body = blob.copyOfRange(MAGIC.size, MAGIC.size + plainSize)
+            for (i in body.indices) body[i] = (body[i].toInt() xor key[i % key.size].toInt()).toByte()
+            val expected = tag(body)
+            var actual = 0
+            for (i in 0 until TAG) actual = actual or ((blob[MAGIC.size + plainSize + i].toInt() and 0xFF) shl (8 * i))
+            if (actual != expected) throw IllegalArgumentException("wrong purpose or tampered blob")
+            return body
+        }
+
+        private fun key(entropy: ByteArray): ByteArray =
+            java.security.MessageDigest.getInstance("SHA-256").digest(entropy)
+
+        private fun tag(plain: ByteArray): Int {
+            var h = 0x1F123BB5
+            for (b in plain) h = (h * 31) xor (b.toInt() and 0xFF)
+            return h
+        }
+
+        companion object {
+            private val MAGIC = "FAKE1".toByteArray(Charsets.US_ASCII)
+            private const val TAG = 4
+        }
+    }
+
+    // ---- real Windows DPAPI ----
+
+    @Test
+    fun dpapiRoundTripPersistsCiphertextAndSurvivesNewStoreInstance() {
+        if (!isWindows) return
+        val dir = tempDir()
+        try {
+            val store = DesktopSecretStores.connectToken(dir, endpointA, DesktopOs.WINDOWS)
+            assertIs<DpapiSecretStore>(store)
+            assertTrue(store.isPersistent)
+            assertTrue(store.selfTest(), "DPAPI self-test must pass for the current Windows user")
+            assertNull(store.get(), "no secret before the first put")
+
+            val secret = """{"account_id":"acc-1","device_id":"dev-1","device_token":"SUPER-SECRET-TOKEN-123"}"""
+            store.put(secret)
+            assertEquals(secret, store.get())
+
+            val file = dir.resolve(DpapiSecretStore.SECRETS_DIR_NAME)
+                .resolve("connect-$endpointA.v1.dpapi")
+            assertTrue(Files.isRegularFile(file), "endpoint-scoped secret file must exist: $file")
+            val raw = Files.readAllBytes(file)
+            assertTrue(raw.size > 16)
+            val rawText = String(raw, Charsets.ISO_8859_1)
+            assertFalse(rawText.contains("SUPER-SECRET-TOKEN-123"), "plaintext token must not be on disk")
+            assertFalse(rawText.contains("device_token"), "plaintext JSON keys must not be on disk")
+            assertFalse(rawText.contains("account_id"), "plaintext JSON keys must not be on disk")
+
+            // A fresh store instance (after an app restart) decrypts the same value through DPAPI.
+            val reopened = DesktopSecretStores.connectToken(dir, endpointA, DesktopOs.WINDOWS)
+            assertIs<DpapiSecretStore>(reopened)
+            assertEquals(secret, reopened.get())
+
+            // Overwrite atomically: new value wins, old value is gone.
+            val updated = """{"account_id":"acc-1","device_id":"dev-1","device_token":"SECOND-TOKEN-456"}"""
+            reopened.put(updated)
+            assertEquals(updated, store.get())
+            assertFalse(String(Files.readAllBytes(file), Charsets.ISO_8859_1).contains("SECOND-TOKEN-456"))
+
+            // No temp files leak next to the secret.
+            val leftovers = Files.list(file.parent).use { s -> s.filter { it.fileName.toString().endsWith(".tmp") }.count() }
+            assertEquals(0L, leftovers, "atomic write must not leave temp files behind")
+
+            // close() keeps the persistent credential (the app keeps the login across restarts).
+            store.close()
+            assertEquals(updated, reopened.get())
+
+            store.clear()
+            assertNull(store.get())
+            assertFalse(Files.exists(file))
+            store.clear() // idempotent on missing file
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun dpapiRejectsWrongEntropyTamperingTruncationAndGarbage() {
+        if (!isWindows) return
+        val dir = tempDir()
+        try {
+            val store = DpapiSecretStore(
+                file = dir.resolve("secret.bin"),
+                purpose = "connect/$endpointA",
+            )
+            val secret = """{"device_token":"tok-abc"}"""
+            store.put(secret)
+            val file = dir.resolve("secret.bin")
+            val blob = Files.readAllBytes(file)
+
+            // Different purpose/entropy -> DPAPI refuses (get returns null, never throws).
+            val wrongPurpose = DpapiSecretStore(file = file, purpose = "connect/$endpointB")
+            assertNull(wrongPurpose.get())
+
+            // Copied Connect blob is rejected by the YouTube store at another path (purpose-separated entropy).
+            val youtube = DesktopSecretStores.youtubeSession(dir, DesktopOs.WINDOWS)
+            assertIs<DpapiSecretStore>(youtube)
+            val ytFile = dir.resolve(DpapiSecretStore.SECRETS_DIR_NAME).resolve(DpapiSecretStore.YOUTUBE_SECRET_FILE)
+            Files.createDirectories(ytFile.parent)
+            Files.write(ytFile, blob)
+            assertNull(youtube.get(), "Connect blob must not be accepted by the YouTube store")
+
+            // Tampered bit -> null.
+            val tampered = blob.copyOf()
+            tampered[tampered.size / 2] = (tampered[tampered.size / 2].toInt() xor 0x01).toByte()
+            Files.write(file, tampered)
+            assertNull(store.get())
+
+            // Truncated / empty / random garbage -> null.
+            Files.write(file, blob.copyOf(blob.size / 2))
+            assertNull(store.get())
+            Files.write(file, ByteArray(0))
+            assertNull(store.get())
+            Files.write(file, "not an encrypted secret".toByteArray(Charsets.UTF_8))
+            assertNull(store.get())
+
+            // After all that the store still recovers with a fresh put.
+            store.put(secret)
+            assertEquals(secret, store.get())
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun endpointScopedStoresAreIndependentAndCanonicalized() {
+        val dir = tempDir()
+        try {
+            // Canonical URL identity: case, trailing slash, default port and fragment do not open a new credential.
+            assertEquals(endpointA, DpapiSecretStore.endpointId("WSS://Broker.Example.Test:443/v1/ws/"))
+            assertEquals(endpointA, DpapiSecretStore.endpointId("wss://broker.example.test/v1/ws#frag"))
+            assertNotEquals(endpointA, endpointB)
+            assertNotEquals(endpointA, DpapiSecretStore.endpointId("wss://broker.example.test/v1/ws2"))
+            assertNotEquals(endpointA, DpapiSecretStore.endpointId("ws://broker.example.test/v1/ws"))
+            assertEquals(32, endpointA.length)
+            assertTrue(DpapiSecretStore.ENDPOINT_ID_PATTERN.matches(endpointA))
+
+            // Non-Windows selection stays session-only and creates no files.
+            val macConnect = DesktopSecretStores.connectToken(dir, endpointA, DesktopOs.MACOS)
+            assertIs<InMemorySecretStore>(macConnect)
+            assertFalse(macConnect.isPersistent)
+            assertFalse(Files.exists(dir.resolve(DpapiSecretStore.SECRETS_DIR_NAME)))
+
+            // Windows selection returns persistent DPAPI stores; an invalid endpoint id is rejected.
+            if (isWindows) {
+                val a = DesktopSecretStores.connectToken(dir, endpointA, DesktopOs.WINDOWS)
+                val b = DesktopSecretStores.connectToken(dir, endpointB, DesktopOs.WINDOWS)
+                assertIs<DpapiSecretStore>(a)
+                assertIs<DpapiSecretStore>(b)
+                a.put("""{"device_token":"a-token"}""")
+                b.put("""{"device_token":"b-token"}""")
+                assertEquals("""{"device_token":"a-token"}""", a.get())
+                assertEquals("""{"device_token":"b-token"}""", b.get())
+                // Credentials from one broker endpoint cannot be read by the other's store (distinct files/entropy).
+                a.clear()
+                assertNull(a.get())
+                assertEquals("""{"device_token":"b-token"}""", b.get())
+                assertFailsWith<IllegalArgumentException> {
+                    DesktopSecretStores.connectToken(dir, "../../escape", DesktopOs.WINDOWS)
+                }
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    // ---- file store mechanics with a fake protector (OS independent) ----
+
+    @Test
+    fun fileStoreIsAtomicThreadSafeAndValidatesInputs() {
+        val dir = tempDir()
+        try {
+            val file = dir.resolve("nested").resolve("secret.bin")
+            val store = DpapiSecretStore(file = file, purpose = "test", protector = FakeProtector(), description = "test")
+            assertTrue(store.isPersistent)
+            assertTrue(store.selfTest())
+            assertNull(store.get(), "missing file -> null")
+            store.clear() // missing file -> no-op
+
+            // Plaintext is NOT stored: the fake protector XORs the bytes.
+            val value = """{"device_token":"visible-in-plaintext-xyz"}"""
+            store.put(value)
+            assertEquals(value, store.get())
+            val raw = String(Files.readAllBytes(file), Charsets.ISO_8859_1)
+            assertFalse(raw.contains("visible-in-plaintext-xyz"))
+
+            // Input validation.
+            assertFailsWith<IllegalArgumentException> { store.put("") }
+            assertFailsWith<IllegalArgumentException> { store.put("x".repeat(DpapiSecretStore.MAX_PLAIN_BYTES + 1)) }
+            assertFailsWith<IllegalArgumentException> { DpapiSecretStore(file, purpose = "Bad Purpose!") }
+
+            // Tampered/garbage file -> null, never throws.
+            Files.write(file, "garbage".toByteArray(Charsets.UTF_8))
+            assertNull(store.get())
+            Files.write(file, ByteArray(0))
+            assertNull(store.get())
+            Files.write(file, ByteArray(5))
+            assertNull(store.get())
+
+            // A protector failure during put leaves the previous on-disk credential intact.
+            val good = "previous-credential"
+            store.put(good)
+            val failing = FakeProtector().also { it.failProtect.set(true) }
+            val failingStore = DpapiSecretStore(file = file, purpose = "test", protector = failing)
+            assertFailsWith<IllegalStateException> { failingStore.put("new-credential") }
+            assertEquals(good, store.get())
+            assertEquals(0L, Files.list(file.parent).use { s -> s.filter { it.fileName.toString().endsWith(".tmp") }.count() })
+
+            // Concurrent put/get/clear: every observed value must be a complete value written by some thread.
+            val threads = 6
+            val perThread = 25
+            val start = CountDownLatch(1)
+            val done = CountDownLatch(threads)
+            val failures = AtomicInteger()
+            repeat(threads) { t ->
+                Thread({
+                    try {
+                        start.await(5, TimeUnit.SECONDS)
+                        for (i in 0 until perThread) {
+                            val v = "worker-$t-value-$i-" + "z".repeat((t * 7 + i) % 200)
+                            store.put(v)
+                            val seen = store.get()
+                            // Any worker may have written the current value; it must still be one complete value.
+                            if (seen != null && !WORKER_VALUE.matches(seen)) failures.incrementAndGet()
+                            if (i % 9 == 0) store.clear()
+                        }
+                    } catch (_: Throwable) {
+                        failures.incrementAndGet()
+                    } finally {
+                        done.countDown()
+                    }
+                }, "dpapi-test-worker-$t").start()
+            }
+            start.countDown()
+            assertTrue(done.await(20, TimeUnit.SECONDS), "workers must finish")
+            assertEquals(0, failures.get(), "concurrent secret access must never throw or corrupt")
+            val leftovers = Files.list(file.parent).use { s -> s.filter { it.fileName.toString().endsWith(".tmp") }.count() }
+            assertEquals(0L, leftovers, "no temp files after concurrent writes")
+
+            store.put("final")
+            assertEquals("final", store.get())
+            store.clear()
+            assertNull(store.get())
+            assertFalse(Files.exists(file))
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun fakeProtectorReversibleAndPurposeSeparated() {
+        val dir = tempDir()
+        try {
+            val protector = FakeProtector()
+            val entropy = "abc".toByteArray(Charsets.UTF_8)
+            val blob = protector.protect("hello".toByteArray(Charsets.UTF_8), entropy, "d")
+            assertNotEquals("hello", String(blob, Charsets.UTF_8))
+            assertContentEquals("hello".toByteArray(Charsets.UTF_8), protector.unprotect(blob, entropy))
+
+            val file = dir.resolve("p.bin")
+            val connect = DpapiSecretStore(file, purpose = "connect/$endpointA", protector = protector)
+            connect.put("""{"device_token":"one"}""")
+            val blobOnDisk = Files.readAllBytes(file)
+            // Same protector, different purpose -> different entropy, so the file does not decrypt.
+            val other = DpapiSecretStore(file, purpose = "connect/$endpointB", protector = protector)
+            assertNull(other.get())
+            assertEquals("""{"device_token":"one"}""", connect.get())
+            assertFalse(String(blobOnDisk, Charsets.ISO_8859_1).contains("device_token"))
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    private companion object {
+        val WORKER_VALUE = Regex("""worker-\d+-value-\d+-z*""")
+    }
+}

@@ -57,7 +57,7 @@ class DesktopGraph private constructor(
     val profileDir: Path,
     /** Thread-safe, atomically written `prefs.json` (service data only, never secrets). */
     val prefs: FilePrefs,
-    /** Session-only secret store; DPAPI/Keychain is deferred, nothing is persisted. */
+    /** Secret store of the graph; RAM-only until an endpoint-scoped DPAPI store is wired. */
     val secrets: DesktopSecretStore,
     /** Honest capability snapshot for the whole UI. */
     val capabilities: CapabilityRegistry,
@@ -196,8 +196,9 @@ class DesktopGraph private constructor(
                 .onFailure { xlog("desktop: audio engine close failed (${it::class.simpleName})") }
         }
 
-        // Session-only secret: drop it when the app stops (nothing is persisted to the profile).
-        runCatching { secrets.clear() }
+        // Closes the store's session state: RAM-only values are wiped; a persistent (DPAPI) store keeps its
+        // encrypted credential on disk until explicit sign-out calls clear().
+        runCatching { secrets.close() }
 
         // The engine is closed: do not keep claiming AUDIO_ENGINE is ready.
         runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, FeatureState.Unknown) }
@@ -269,7 +270,7 @@ class DesktopGraph private constructor(
                 .onFailure { xlog("desktop: cannot create profile directory (${it::class.simpleName})") }
 
             val prefs = FilePrefs(DesktopProfile.prefsFile(dir))
-            val secrets = DesktopSecretStore()
+            val secrets: DesktopSecretStore = InMemorySecretStore()
             val capabilities = CapabilityRegistry()
 
             // Shared OkHttp client (no disk cache) with owner reference counting; released on shutdown.

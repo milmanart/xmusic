@@ -169,11 +169,11 @@ class DesktopSupportTest {
         }
     }
 
-    // ---- DesktopSecretStore ----
+    // ---- InMemorySecretStore ----
 
     @Test
     fun secretStoreIsSessionOnlyAndThreadSafe() {
-        val store = DesktopSecretStore()
+        val store = InMemorySecretStore()
         assertFalse(store.isPersistent)
         assertNull(store.get())
 

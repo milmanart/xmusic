@@ -323,12 +323,11 @@ class FocusHostCoreTest {
             h.awaitLoop()
             h.feed(to = gapEnd)
 
-            val seen = mutableListOf<Pair<Long, JsonObject>>()
-            waitUntil(what = "three job.need") {
-                val needs = h.messages("job.need")
-                for (i in seen.size until needs.size) seen.add(h.now() to needs[i])
-                needs.size >= 3
-            }
+            h.link.stampClock = { h.now() }
+            waitUntil(what = "three job.need") { h.messages("job.need").size >= 3 }
+            // Real send timestamps, not polling-observation time (which can lag under parallel Gradle load).
+            val seen = h.link.stampedCtrl.value.filter { it.second.strOf("t") == "job.need" }
+            assertTrue(seen.size >= 3, "expected at least three stamped job.need messages, got ${seen.size}")
             for (i in 1 until seen.size) {
                 assertTrue(
                     seen[i].first - seen[i - 1].first >= FAST.needRepeatMs,
