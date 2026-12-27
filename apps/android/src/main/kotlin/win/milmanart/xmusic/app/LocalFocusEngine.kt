@@ -232,6 +232,16 @@ class LocalFocusEngine(
     /** True once the ONNX session can run (the host caps must not promise a model that is not loaded yet). */
     val hostModelReady: Boolean get() = sessionReady
 
+    /** True when the Focus pack model file is present and passes FocusPack size/hash checks. */
+    val isFocusModelInstalled: Boolean
+        get() = runCatching {
+            val model = pack.model ?: return false
+            pack.missing(listOf(model)).isEmpty()
+        }.getOrDefault(false)
+
+    /** True while the user enabled the account Focus host role on this phone. */
+    val isHostEnabled: Boolean get() = hostEnabled
+
     // Reusable work buffers kept off-GC between chunks inside the single worker coroutine.
     private var pcm48Buf: ShortArray? = null
     private var readBuf: ShortArray? = null

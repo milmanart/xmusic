@@ -71,6 +71,8 @@ class DesktopSettingsCardTest {
                 onNodeWithTag("desktop-connect-url").performTextInput("wss://example.test/v1/ws")
                 waitForIdle()
                 assertTrue(shortcuts.textInputFocused, "typing in the URL field keeps shortcuts suppressed")
+                onNodeWithTag("desktop-capability-MEDIA_SESSION").assertExists()
+                onNodeWithTag("desktop-capability-SLEEP_INHIBIT").assertExists()
             }
         } finally {
             graph.shutdownBlocking()

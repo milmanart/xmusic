@@ -35,7 +35,9 @@ import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
@@ -104,9 +106,10 @@ object DesktopSmokeArgs {
  * Entry point `win.milmanart.xmusic.desktop.MainKt` of the unified desktop client.
  *
  * Default launch: guest catalog (no account, `updates = null`, no sign-in callbacks), durable offline downloads,
- * Windows tray + opt-in global hotkeys + sleep inhibition. Connect is opt-in (profile settings or
- * `XMUSIC_CONNECT_URL`, absent by default); no production broker or update endpoint is compiled in. Smoke mode
- * disables Connect and all OS integration, starts on an empty Search page and exits with one metrics line.
+ * auto-save/resume of the queue, single-instance guard, Windows tray/Prev/tooltip + opt-in global hotkeys +
+ * sleep inhibition. Connect is opt-in (profile settings or `XMUSIC_CONNECT_URL`, absent by default); no production
+ * broker or update endpoint is compiled in. Smoke mode disables Connect, resume and OS integration, starts on an
+ * empty Search page and exits with one metrics line.
  */
 fun main(args: Array<String>) {
     // Captured as early as possible for first-frame / uptime metrics.
@@ -118,6 +121,14 @@ fun main(args: Array<String>) {
     val smokeMs = DesktopSmokeArgs.parse(args)
     val smokePrinted = AtomicBoolean(false)
     var createdGraph: DesktopGraph? = null
+    // Production launches are single-instance per isolated profile; a second launch wakes the running window and
+    // exits without creating a second graph (smoke runs intentionally bypass this test-harness guard).
+    val instanceLock: SingleInstanceLock? = if (smokeMs == null) {
+        runCatching { SingleInstanceLock(DesktopProfile.resolveProfileDir()) }.getOrNull()
+    } else null
+    if (instanceLock != null && !instanceLock.tryAcquire()) {
+        return
+    }
     val shutdownHook = Thread({ createdGraph?.shutdownBlocking() }, "xmusic-desktop-shutdown")
     runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
 
@@ -130,6 +141,7 @@ fun main(args: Array<String>) {
                 DesktopGraph.create(
                     connectConfig = if (smokeMs != null) DesktopConnectConfig.Disabled else null,
                     integrationFactory = { if (smokeMs != null) DesktopIntegration.noop() else DesktopIntegration.forCurrentOs() },
+                    restoreResume = smokeMs == null,
                 ).also { createdGraph = it }
             }
             val initialSize = remember(graph) {
@@ -180,11 +192,22 @@ fun main(args: Array<String>) {
                 val composeWindow = window
                 DisposableEffect(composeWindow) {
                     awtWindowRef.set(composeWindow)
+                    instanceLock?.setActivateHandler {
+                        SwingUtilities.invokeLater {
+                            runCatching {
+                                composeWindow.isVisible = true
+                                composeWindow.isMinimized = false
+                                composeWindow.toFront()
+                                composeWindow.requestFocus()
+                            }
+                        }
+                    }
                     val focusListener = object : WindowAdapter() {
                         override fun windowGainedFocus(e: WindowEvent?) { graph.onForeground() }
                     }
                     composeWindow.addWindowFocusListener(focusListener)
                     onDispose {
+                        instanceLock?.setActivateHandler(null)
                         composeWindow.removeWindowFocusListener(focusListener)
                         if (awtWindowRef.get() === composeWindow) awtWindowRef.set(null)
                     }
@@ -208,7 +231,22 @@ fun main(args: Array<String>) {
                             onQuit = { SwingUtilities.invokeLater { shutdownAndExit() } },
                             onTogglePlay = { graph.player.toggle() },
                             onNext = { graph.player.next() },
+                            onPrev = { graph.player.prev() },
                         )
+                    }
+                    if (integration.tray.isInstalled) {
+                        launch {
+                            graph.player.ui.map { ui ->
+                                val title = ui.current?.title?.trim().orEmpty()
+                                val state = when {
+                                    ui.remoteDevice != null -> " • ${ui.remoteDevice}"
+                                    ui.playing -> " • playing"
+                                    ui.current != null -> " • paused"
+                                    else -> ""
+                                }
+                                ("xMusic" + (if (title.isNotEmpty()) " — ${title.take(80)}" else "") + state).take(120)
+                            }.distinctUntilChanged().collect { tip -> integration.tray.setTooltip(tip) }
+                        }
                     }
                     // Global hotkeys are opt-in (prefs.json: hotkeys.enabled=1) to avoid surprising system-wide grabs.
                     // Registration waits on the message-loop thread, so keep it off the Compose/EDT thread.
@@ -297,6 +335,7 @@ fun main(args: Array<String>) {
         // Idempotent: normally shutdown already completed in requestClose/smoke; this covers crashes and
         // early exits. Bounded so a stuck component cannot keep the process alive.
         createdGraph?.shutdownBlocking()
+        runCatching { instanceLock?.close() }
         runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
         System.out.flush()
         System.err.flush()

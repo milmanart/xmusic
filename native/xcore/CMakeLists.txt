@@ -43,6 +43,9 @@ function(xcore_configure_target tgt)
     endif()
     # miniaudio loads the Windows system libraries (ole32, winmm, avrt) at run time with LoadLibrary,
     # so no extra link libraries are needed on Windows.
+    if(APPLE)
+        target_link_libraries(${tgt} PUBLIC "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")
+    endif()
 endfunction()
 
 if(XCORE_ANDROID_JNI)

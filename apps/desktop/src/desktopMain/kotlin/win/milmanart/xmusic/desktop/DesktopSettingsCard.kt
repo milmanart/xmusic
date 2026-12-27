@@ -257,6 +257,17 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
                 testTag = "desktop-capability-SYSTEM_TRAY",
             )
         }
+        Spacer(Modifier.height(6.dp))
+        CapabilityStatusRow(
+            tr("Медиасессия ОС (SMTC)", "OS media session (SMTC)"),
+            snapshot[FeatureKey.MEDIA_SESSION],
+            testTag = "desktop-capability-MEDIA_SESSION",
+        )
+        CapabilityStatusRow(
+            tr("Удержание сна при воспроизведении", "Sleep inhibition during playback"),
+            snapshot[FeatureKey.SLEEP_INHIBIT],
+            testTag = "desktop-capability-SLEEP_INHIBIT",
+        )
     }
 }
 

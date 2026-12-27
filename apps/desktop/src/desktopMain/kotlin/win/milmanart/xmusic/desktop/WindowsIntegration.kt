@@ -46,6 +46,7 @@ class AwtTrayController(
         onQuit: () -> Unit,
         onTogglePlay: (() -> Unit)?,
         onNext: (() -> Unit)?,
+        onPrev: (() -> Unit)?,
     ): Boolean {
         if (!isSupported) return false
         val task = Runnable {
@@ -71,6 +72,11 @@ class AwtTrayController(
                     item.addActionListener { runCatching { onTogglePlay() } }
                     menu.add(item)
                 }
+                if (onPrev != null) {
+                    val item = MenuItem(tr("Предыдущий трек", "Previous track"))
+                    item.addActionListener { runCatching { onPrev() } }
+                    menu.add(item)
+                }
                 if (onNext != null) {
                     val item = MenuItem(tr("Следующий трек", "Next track"))
                     item.addActionListener { runCatching { onNext() } }
@@ -92,6 +98,12 @@ class AwtTrayController(
         }
         if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
         return icon != null && !closed
+    }
+
+    override fun setTooltip(text: String) {
+        val clean = text.trim().take(120)
+        val task = Runnable { runCatching { icon?.toolTip = clean.ifEmpty { "xMusic" } } }
+        if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
     }
 
     override fun uninstall() {

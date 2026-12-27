@@ -7,7 +7,7 @@
 
 - macOS: нет Mac, нет `libxcore.dylib`, не проверены Skiko Metal, Keychain, tray/Now Playing, подпись/нотаризация.
 - iOS: нет Xcode/Apple SDK; `iosMain` в `old/xmusic-mobile/shared` и модулях основного репозитория — заглушки (`createAudioEngine()` бросает `UnsupportedOperationException`, `RtcLink.ios` — `UnsupportedRtcLink`/`UnsupportedRtcAnswerer`, `trackVideoAvailable=false`, пустой `SubtitleTranslator`); компиляция `iosArm64`/`iosSimulatorArm64` не выполнялась.
-- Android: `apps/android` (Android host unified) ещё не создан; `adb devices` пуст; QNN HTP/Hexagon, MediaTek LiteRT NPU, thermal/saver, энергопотребление, underruns за час, 60-мин soak и задержки Focus не измерены.
+- Android: `apps/android` (Android host unified) перенесён и собирает debug APK; `adb devices` пуст (доступен только AVD); QNN HTP/Hexagon, MediaTek LiteRT NPU, thermal/saver, энергопотребление, underruns за час, 60-мин soak и задержки Focus не измерены на физических устройствах.
 - Общее: энергия/RAM/underruns/ML-латентность не измерялись ни на одной платформе (см. `02-baseline-metrics.md` §4).
 
 ---
@@ -35,11 +35,11 @@
     -DXCORE_BUILD_TESTS=ON -DJAVA_HOME="$(/usr/libexec/java_home -v 21)"
   cmake --build native/xcore/build/xcore-macos --target xcore xcore_tests --parallel
   ```
-- [ ] **Проверить линковку Apple-framework'ов:** в текущем `CMakeLists.txt` нет явной линковки CoreAudio/AudioToolbox/CoreFoundation (для Windows `miniaudio_impl.c` включает WASAPI/DSound/WinMM; для Apple путь CoreAudio в `miniaudio_impl.c` уже есть, но miniaudio на Apple обычно требует `-framework CoreAudio -framework AudioToolbox -framework CoreFoundation`, если не dlopen). Если линковка падает — добавить Apple-фреймворки в CMake-ветку (`if(APPLE)`) и повторить; зафиксировать правку.
+- [ ] **Проверить линковку Apple-framework'ов:** в `CMakeLists.txt` добавлена ветка `if(APPLE)` с `-framework CoreAudio -framework AudioToolbox -framework CoreFoundation` (для Windows `miniaudio_impl.c` использует LoadLibrary WASAPI/DSound/WinMM). На Mac проверить сборку и `otool -L`.
 - [ ] Проверить символы: `nm -gU native/xcore/build/xcore-macos/libxcore.dylib | grep XCoreNative | wc -l` → ожидается **36** имён `Java_win_milmanart_xmusic_audio_XCoreNative_*`; `otool -L native/xcore/build/xcore-macos/libxcore.dylib` — системные фреймворки и libc++/libSystem, без неожиданных зависимостей.
 - [ ] Запустить `./native/xcore/build/xcore-macos/xcore_tests` — ожидается `OK (0 failures)`: тестовое ядро собирается с `XCORE_ENABLE_TEST_NO_DEVICE`, `test_host_handoff` уже учитывает 1.0-с ramp, `test_tap_capture` и остальные группы должны пройти; дополнительно прогнать 3 раза на CoreAudio-устройстве Mac (флак `test_xf_track_lifetime`).
 - [ ] `XCoreLoader` на macOS: проверить приоритеты загрузки — `-Dxmusic.xcore.path=<...>/libxcore.dylib`, `-Dxmusic.xcore.dir=<dir>`, env `XMUSIC_XCORE_DIR`, каталог приложения, fallback `System.loadLibrary("xcore")`; убедиться, что ищется именно `libxcore.dylib` и что ошибка без dylib контролируемая (не `UnsatisfiedLinkError` в UI-потоке).
-- [ ] `./gradlew :audio:jniSmoke -PxcoreDir=native/xcore/build/xcore-macos` (из корня репозитория) с `-Xcheck:jni`: загрузка `libxcore.dylib`, `version()`, lifecycle, стресс `status()`/`close()`, `mdxForward`/`mdxInverse`; сейчас `XCoreJniSmokeTest` жёстко ищет `xcore.dll` — на macOS поправить выбор имени библиотеки на `libxcore.dylib`/`libxcore.jnilib`.
+- [ ] `./gradlew :audio:jniSmoke -PxcoreDir=native/xcore/build/xcore-macos` (из корня репозитория) с `-Xcheck:jni`: загрузка `libxcore.dylib`, `version()`, lifecycle, стресс `status()`/`close()`, `mdxForward`/`mdxInverse`; `XCoreJniSmokeTest` уже выбирает имя библиотеки по ОС (`xcore.dll` / `libxcore.dylib` / `libxcore.so`).
 - [ ] Живой звук: CoreAudio-вывод (miniaudio), 48 кГц Opus/WebM; проверить паузу/seek/gapless/переключение устройства вывода (наушники ↔ динамики), поведение при отсутствии устройства (не падать).
 
 ### 1.3. Skiko Metal и рендеринг

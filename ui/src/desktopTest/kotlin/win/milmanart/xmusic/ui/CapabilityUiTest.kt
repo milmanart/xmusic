@@ -203,6 +203,16 @@ class CapabilityUiTest {
     }
 
     @Test
+    fun focus_host_toggle_is_clickable_when_only_disabled_by_user() {
+        assertTrue(capabilityAllowsFocusHostToggle(FeatureState.Ready("NPU (QNN)")))
+        assertTrue(capabilityAllowsFocusHostToggle(FeatureState.Degraded(ReasonCode.PLACEMENT_UNVERIFIED, "unverified")))
+        assertTrue(capabilityAllowsFocusHostToggle(FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER, "off")))
+        assertFalse(capabilityAllowsFocusHostToggle(FeatureState.Unavailable(ReasonCode.NOT_IMPLEMENTED, "desktop")))
+        assertFalse(capabilityAllowsFocusHostToggle(FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING, "no rtc")))
+        assertFalse(capabilityAllowsFocusHostToggle(FeatureState.Unknown))
+    }
+
+    @Test
     fun connect_error_text_never_echoes_raw_broker_messages() {
         val badCode = ConnectException("bad_code", "bad_code <raw broker text>")
         assertEquals("bad_code", connectErrorTag(badCode))

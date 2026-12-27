@@ -24,11 +24,17 @@ class XCoreJniSmokeTest {
                 "xmusic.xcore.dir is not set: run from unified/ with " +
                     "`-PxcoreDir=native/xcore/build/windows-x64` (the root build forwards it to desktopTest)",
             )
-        val file = File(rawDir, "xcore.dll")
+        val os = System.getProperty("os.name").orEmpty()
+        val libName = when {
+            os.contains("Mac", ignoreCase = true) || os.contains("Darwin", ignoreCase = true) -> "libxcore.dylib"
+            os.contains("Win", ignoreCase = true) -> "xcore.dll"
+            else -> "libxcore.so"
+        }
+        val file = File(rawDir, libName)
         assertTrue(
             file.isFile,
             "xcore native library is missing at ${file.absolutePath}; build it with " +
-                "native/xcore/scripts/build_windows.cmd or pass -PxcoreDir=<dir containing xcore.dll>",
+                "native/xcore/scripts/build_windows.cmd or pass -PxcoreDir=<dir containing $libName>",
         )
     }
 

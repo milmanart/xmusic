@@ -519,7 +519,7 @@ fun ConnectSettingsCard(
             // With a capability snapshot the host role is shown with its real state: the switch exists only when
             // FOCUS_HOST is usable/actionable, the device really supports hosting, and a toggle callback is wired.
             val hostState = capSnapshot[FeatureKey.FOCUS_HOST]
-            val canToggle = capabilityIsInteractive(hostState) &&
+            val canToggle = capabilityAllowsFocusHostToggle(hostState) &&
                 (focusHost.supported || developerMode) && onFocusHostToggle != null
             if (canToggle) {
                 val other = focusHost.otherHostName

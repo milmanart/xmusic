@@ -66,6 +66,15 @@ fun capabilityAllowsConnectUi(snapshot: CapabilitySnapshot?): Boolean =
     snapshot == null || capabilityAllowsConnectUi(snapshot[FeatureKey.CONNECT_SYNC])
 
 /**
+ * The Focus-host switch must stay clickable when the platform bridge reports host sharing as
+ * `Unavailable(DISABLED_BY_USER)`: that is the state the switch itself changes. Unsupported/not-implemented
+ * hosts stay status-only.
+ */
+fun capabilityAllowsFocusHostToggle(state: FeatureState): Boolean =
+    capabilityIsInteractive(state) ||
+        (state is FeatureState.Unavailable && state.reasonCode == ReasonCode.DISABLED_BY_USER)
+
+/**
  * Decides between an interactive control, a read-only status row and hiding the row.
  *
  * With a snapshot, an unavailable/probing/unknown feature is STATUS_ONLY even when it used to be shown; a

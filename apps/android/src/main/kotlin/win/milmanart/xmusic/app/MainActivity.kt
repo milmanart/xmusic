@@ -374,6 +374,7 @@ class MainActivity : ComponentActivity() {
                             lastSnapshot = lastSnapshot,
                         )
                     },
+                    capabilities = app.capabilities,
                 )
         }
 

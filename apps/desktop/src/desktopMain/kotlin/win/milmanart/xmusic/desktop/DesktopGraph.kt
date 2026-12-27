@@ -100,6 +100,7 @@ class DesktopGraph private constructor(
     val connect: ConnectClient?,
     private val connectSession: DesktopConnectSession?,
     private val capsPlayback: AtomicBoolean,
+    private val resumeEnabled: Boolean,
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
     val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
@@ -119,10 +120,32 @@ class DesktopGraph private constructor(
     private var connectObserver: Job? = null
     private var downloadsObserver: Job? = null
     private var sleepObserver: Job? = null
+    private var resumeSaveJob: Job? = null
     private val sleepHeld = AtomicBoolean(false)
 
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
+        // Auto-save the queue/position (paused) every 30 s, and restore a fresh local save on start unless an
+        // opt-in Connect session is linked (then the server resume wins; local save is a bounded fallback).
+        if (resumeEnabled) {
+            resumeSaveJob = backgroundScope.launch {
+                while (true) {
+                    delay(DesktopResume.AUTO_SAVE_INTERVAL_MS)
+                    runCatching { DesktopResume.saveCurrent(prefs, player) }
+                }
+            }
+            val linked = connect?.ui?.value?.linked == true
+            if (!linked) {
+                runCatching { DesktopResume.restoreIfIdle(prefs, player) }
+            } else {
+                backgroundScope.launch {
+                    delay(RESUME_FALLBACK_MS)
+                    if (player.ui.value.current == null) {
+                        runCatching { DesktopResume.restoreIfIdle(prefs, player) }
+                    }
+                }
+            }
+        }
         // OFFLINE_DOWNLOADS follows storage initialization and real playback availability.
         downloadsObserver = backgroundScope.launch {
             downloads.initState.collect {
@@ -285,6 +308,9 @@ class DesktopGraph private constructor(
     }
 
     private suspend fun runCleanup() {
+        resumeSaveJob?.cancel()
+        resumeSaveJob = null
+        if (resumeEnabled) runCatching { DesktopResume.saveCurrent(prefs, player) }
         val playerResult = withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) {
             runCatching { player.shutdown() }
         }
@@ -373,6 +399,9 @@ class DesktopGraph private constructor(
         /** Upper bound for waiting on `player.shutdown()` before continuing with the rest of cleanup. */
         const val PLAYER_SHUTDOWN_TIMEOUT_MS = 3_000L
 
+        /** Fallback delay before restoring a local queue/position when the account server did not answer. */
+        const val RESUME_FALLBACK_MS = 15_000L
+
         /** Upper bound for joining the Connect client's background coroutines during shutdown. */
         const val CONNECT_SHUTDOWN_TIMEOUT_MS = 2_500L
 
@@ -408,6 +437,7 @@ class DesktopGraph private constructor(
                 DesktopSecretStores.connectToken(dir, endpointId)
             },
             integrationFactory: () -> DesktopIntegration = { DesktopIntegration.noop() },
+            restoreResume: Boolean = true,
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -537,6 +567,7 @@ class DesktopGraph private constructor(
                     connect = session?.client,
                     connectSession = session,
                     capsPlayback = capsPlayback,
+                    resumeEnabled = restoreResume,
                 )
             } catch (t: Throwable) {
                 // Stop the player ticker before closing its engine, then release downloads, Connect, native

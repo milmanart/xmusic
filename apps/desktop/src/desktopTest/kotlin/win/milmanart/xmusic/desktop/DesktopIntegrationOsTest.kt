@@ -64,12 +64,15 @@ class DesktopIntegrationOsTest {
         var onQuit: (() -> Unit)? = null
         var onTogglePlay: (() -> Unit)? = null
         var onNext: (() -> Unit)? = null
+        var onPrev: (() -> Unit)? = null
+        var tooltipText: String? = null
 
         override fun install(
             onShow: () -> Unit,
             onQuit: () -> Unit,
             onTogglePlay: (() -> Unit)?,
             onNext: (() -> Unit)?,
+            onPrev: (() -> Unit)?,
         ): Boolean {
             if (!isSupported) return false
             installs++
@@ -77,9 +80,12 @@ class DesktopIntegrationOsTest {
             this.onQuit = onQuit
             this.onTogglePlay = onTogglePlay
             this.onNext = onNext
+            this.onPrev = onPrev
             isInstalled = true
             return true
         }
+
+        override fun setTooltip(text: String) { tooltipText = text }
 
         override fun uninstall() { isInstalled = false }
         override fun close() { closed = true }

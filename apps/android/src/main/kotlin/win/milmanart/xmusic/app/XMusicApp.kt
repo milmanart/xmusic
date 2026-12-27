@@ -24,7 +24,14 @@ import win.milmanart.xmusic.app.personalization.AndroidContextProbe
 import win.milmanart.xmusic.app.personalization.FileModelRegistry
 import win.milmanart.xmusic.app.personalization.SqlitePersonalizationStore
 import win.milmanart.xmusic.app.update.Resume
+import kotlinx.coroutines.flow.collect
+import win.milmanart.xmusic.BuildConfig
+import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.createAudioEngine
+import win.milmanart.xmusic.capability.CapabilityRegistry
+import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.connect.KeystoreSecretStore
@@ -44,8 +51,12 @@ import win.milmanart.xmusic.personalization.telemetryJson
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import win.milmanart.xmusic.ml.AndroidFocusBridge
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.app.update.Updater
+import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.ui.FocusHostUi
+import win.milmanart.xmusic.ui.SubtitleTranslator
 
 /** Service data only (theme, quality, YouTube visitorData); audio never goes here. */
 class SharedPrefs(c: Context) : Prefs {
@@ -111,6 +122,16 @@ class XMusicApp : Application() {
 
     /** On-device neural vocal remover (M4 fallback when no PC GPU host is connected). */
     val localFocus: LocalFocusEngine by lazy { LocalFocusEngine(this, Platform.httpClient(), prefs) }
+
+    /** Honest capability registry shared with the Compose UI (replaces the legacy null-capabilities mode). */
+    val capabilities = CapabilityRegistry()
+    val audioEngine: AudioEngine by lazy { createAudioEngine() }
+    private val capabilityScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("capabilities"))
+    @Volatile private var focusHostUiCache: FocusHostUi? = null
+    private val focusAdapter by lazy {
+        LocalFocusEngineAdapter(localFocus) { focusHostUiCache?.otherHostName }
+    }
+    private val focusBridge by lazy { AndroidFocusBridge(focusAdapter) }
 
     // Serializes all Home-session generation/retrain/erase mutations (sensor burst + SQLite) on one worker lane.
     val personalizationDispatcher = Dispatchers.Default.limitedParallelism(1)
@@ -182,7 +203,7 @@ class XMusicApp : Application() {
         DeviceDownloads(this, yt, Platform.httpClient(), { player.quality }) { player.showToast(it) }
     }
     val player: Player by lazy {
-        Player(yt, Platform.httpClient(), createAudioEngine()).also { p ->
+        Player(yt, Platform.httpClient(), audioEngine).also { p ->
             p.downloads = downloads
             p.attachOffload(offload)
             p.attachChoiceTracker(choiceTracker)
@@ -261,6 +282,7 @@ class XMusicApp : Application() {
         connect.onPrefsState = { msg -> applyRemotePrefs(msg) }
         startPrefsSyncLoop()
         audioMood.start()
+        startCapabilityPublishing()
         Telemetry.log(
             "app_start",
             source = "LIFECYCLE",
@@ -271,6 +293,103 @@ class XMusicApp : Application() {
                 put("dataGeneration", personalizationStore.dataGeneration())
             },
         )
+    }
+
+    /**
+     * Recomputes every capability from real runtime state and publishes one atomic snapshot. Focus states come from
+     * the pure [AndroidFocusBridge] mapping; Connect/personalization follow the live Connect session.
+     */
+    private fun publishCapabilities() {
+        val connectUi = connect.ui.value
+        val history = personalizationStore.historyEnabled()
+        val states = LinkedHashMap<FeatureKey, FeatureState>()
+        states[FeatureKey.AUDIO_ENGINE] = runCatching { FeatureState.Ready(audioEngine.version) }
+            .getOrElse {
+                FeatureState.Unavailable(
+                    ReasonCode.RUNTIME_MISSING,
+                    tr("Аудиодвижок недоступен", "Audio engine unavailable"),
+                )
+            }
+        states[FeatureKey.AUDIO_FEATURES] = FeatureState.Ready("DSP/mel96")
+        states[FeatureKey.EQUALIZER] = FeatureState.Unavailable(
+            ReasonCode.NOT_IMPLEMENTED,
+            tr("Обработка эквалайзера ещё не подключена", "Equalizer DSP is not wired yet"),
+        )
+        states.putAll(focusBridge.capabilityStates())
+        states[FeatureKey.AUDIO_MOOD] = FeatureState.Ready("Streaming DSP")
+        states[FeatureKey.PERSONALIZATION_SYNC] = when {
+            !history -> FeatureState.Unavailable(
+                ReasonCode.DISABLED_BY_USER,
+                tr("История рекомендаций выключена", "Recommendation history is off"),
+            )
+            connectUi.ready -> FeatureState.Ready("Connect CRDT")
+            connectUi.linked -> FeatureState.Unavailable(
+                ReasonCode.SERVICE_UNAVAILABLE,
+                tr("Синхронизация рекомендаций ждёт сервер", "Recommendation sync is waiting for the server"),
+            )
+            else -> FeatureState.Unavailable(
+                ReasonCode.SIGN_IN_REQUIRED,
+                tr("Привяжите устройство к Connect для синхронизации рекомендаций", "Pair this device with Connect to sync recommendations"),
+            )
+        }
+        states[FeatureKey.CONNECT_SYNC] = when {
+            connectUi.ready && connectUi.linked -> FeatureState.Ready("Connect proto 2")
+            connectUi.linked -> FeatureState.Unavailable(
+                ReasonCode.SERVICE_UNAVAILABLE,
+                tr("Сервер Connect недоступен; переподключение", "Connect broker is unreachable; reconnecting"),
+            )
+            else -> FeatureState.Unavailable(
+                ReasonCode.SIGN_IN_REQUIRED,
+                tr("Привяжите это устройство, введя 6-значный код с другого устройства", "Pair this device using a 6-digit code from your other device"),
+            )
+        }
+        states[FeatureKey.YOUTUBE_SIGN_IN] = FeatureState.Ready("Google / YouTube")
+        states[FeatureKey.OFFLINE_DOWNLOADS] = FeatureState.Ready("Local WebM/Opus")
+        states[FeatureKey.TRACK_VIDEO] = FeatureState.Ready("MediaPlayer")
+        states[FeatureKey.SUBTITLE_TRANSLATION] = if (SubtitleTranslator.languages.isNotEmpty()) {
+            FeatureState.Ready("ML Kit")
+        } else {
+            FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                tr("Перевод субтитров недоступен на устройстве", "On-device subtitle translation is unavailable"),
+            )
+        }
+        states[FeatureKey.UPDATES] = if (BuildConfig.DEBUG) {
+            FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                tr("Обновления отключены в debug-сборке", "Updates are disabled in debug builds"),
+            )
+        } else {
+            FeatureState.Ready("Signed in-app updates")
+        }
+        states[FeatureKey.SYSTEM_TRAY] = FeatureState.Unavailable(
+            ReasonCode.PLATFORM_UNSUPPORTED,
+            tr("Системный трей не поддерживается на Android", "System tray is not supported on Android"),
+        )
+        states[FeatureKey.GLOBAL_HOTKEYS] = FeatureState.Unavailable(
+            ReasonCode.PLATFORM_UNSUPPORTED,
+            tr("Глобальные горячие клавиши не поддерживаются на Android", "Global hotkeys are not supported on Android"),
+        )
+        states[FeatureKey.MEDIA_SESSION] = FeatureState.Ready("MediaSessionCompat")
+        states[FeatureKey.SLEEP_INHIBIT] = FeatureState.Unavailable(
+            ReasonCode.ADAPTER_NOT_WIRED,
+            tr("Удержание сна во время воспроизведения не подключено", "Sleep inhibition during playback is not wired"),
+        )
+        states[FeatureKey.WIDGETS] = FeatureState.Ready("AppWidget")
+        capabilities.setAll(states)
+    }
+
+    private fun startCapabilityPublishing() {
+        publishCapabilities()
+        capabilityScope.launch { localFocus.state.collect { publishCapabilities() } }
+        capabilityScope.launch { localFocus.npuAvailableFlow.collect { publishCapabilities() } }
+        capabilityScope.launch {
+            focusHost.ui.collect { ui ->
+                focusHostUiCache = ui
+                publishCapabilities()
+            }
+        }
+        capabilityScope.launch { connect.ui.collect { publishCapabilities() } }
     }
 
     /** Waits until every event queued before this call is written to SQLite. */

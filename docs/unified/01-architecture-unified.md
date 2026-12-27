@@ -1,5 +1,7 @@
 # 01 — Архитектура unified xMusic (KMP + Compose Multiplatform)
 
+> **Актуальное состояние (27.12.2026):** проект перенесён из `unified/` в корень ветки `main`; Android host — в `apps/android`; desktop P0–P4 (DPAPI SecretStore, опциональный Connect, DesktopDownloads, Windows tray/hotkeys/sleep inhibit, DesktopSettingsCard) и последующие фазы — см. `05-session-report.md` и `06-review-and-verification.md`. Разделы ниже — исторический снимок архитектуры на 26.12.2026.
+
 Статус: рабочий документ от 26.12.2026, ветка `feat/unified-multiplatform`, аддитивная сборка `unified/`.
 Источники: `docs/unified/00-audit-matrix.md` (аудит платформ), `docs/unified/02-baseline-metrics.md` (baseline и пороги приёмки),
 `docs/unified/brain/2026-12-26-astra-6.3-plan.md` (план) и `docs/unified/brain/2026-12-26-neon-xhigh-review.md` (ревью и уточнения).

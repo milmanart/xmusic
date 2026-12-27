@@ -1,5 +1,7 @@
 # 03 — Architecture Decision Records (unified xMusic)
 
+> **Актуальное состояние (27.12.2026):** см. `05-session-report.md` §5 и `06-review-and-verification.md` §6. ADR-008 (AAC/MP4 fallback) — решение владельца: primary WebM/Opus, AAC/MP4 fallback; статус реализации фиксируется в отчётах.
+
 Дата всех записей: **2026-12-26**. Статусы: **Принято** (зафиксировано владельцем/планом) или **Предложено** (требует подтверждения/проверки).
 Контекст решений: `docs/unified/00-audit-matrix.md`, `docs/unified/02-baseline-metrics.md`, `docs/unified/brain/2026-12-26-astra-6.3-plan.md`, `docs/unified/brain/2026-12-26-neon-xhigh-review.md`.
 Архитектура целиком — в `01-architecture-unified.md`. Фактические результаты прогонов — только в `05-session-report.md`.

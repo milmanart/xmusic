@@ -35,7 +35,7 @@ kotlin {
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.ktor.client.core)
             implementation(libs.ktor.client.okhttp)
-            // Windows DPAPI (SecretStore) and future native OS integration adapters (tray hotkeys, sleep inhibit).
+            // JNA: Windows DPAPI secret store and Win32 OS integration adapters (tray, hotkeys, sleep inhibit, power events).
             implementation(libs.jna.platform)
             implementation(libs.lifecycle.runtime.compose)
             implementation(libs.coil.compose)

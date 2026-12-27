@@ -26,8 +26,8 @@ import java.util.TreeMap
  * - A corrupt/unreadable file is never fatal: it is renamed to `<name>.corrupt-<timestamp>` (best effort,
  *   logged) and the store starts empty. Non-string JSON values are ignored with a log line.
  * - Keys that look like secrets (cookie/password/secret/token/credential/authorization) are rejected:
- *   this file is plaintext JSON; secrets belong in a platform secret store (session-only
- *   [DesktopSecretStore] in this slice, DPAPI/Keychain later).
+ *   this file is plaintext JSON; secrets belong in a platform secret store ([DpapiSecretStore] on Windows,
+ *   session-only [InMemorySecretStore] elsewhere until Keychain/Secret Service adapters exist).
  *
  * @param file absolute or relative path of the JSON file (the parent directory is created on first write).
  */

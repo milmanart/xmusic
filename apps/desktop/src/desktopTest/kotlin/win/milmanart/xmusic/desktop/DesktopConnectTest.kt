@@ -525,6 +525,51 @@ class DesktopConnectTest {
         assertEquals("false", noPlayback["host_available"]?.jsonPrimitive?.content)
         assertEquals("false", noPlayback["npu"]?.jsonPrimitive?.content)
         assertEquals("0.0", noPlayback["host_load"]?.jsonPrimitive?.content)
+
+        // Non-Windows identity must not hardcode Windows platform/name; macOS uses HOSTNAME and the macos tag.
+        val mac = desktopDeviceInfo(
+            prefs = MemoryPrefs(),
+            version = "1.2.3",
+            env = mapOf("HOSTNAME" to "Studio-Mac", "COMPUTERNAME" to "WRONG-WINDOWS-NAME"),
+            osName = "Mac OS X",
+            osVersion = "15.0",
+            arch = "aarch64",
+            os = DesktopOs.MACOS,
+        )
+        assertEquals("Studio-Mac", mac.name)
+        assertEquals("macos", mac.platform)
+        assertEquals("Mac OS X 15.0 (aarch64)", mac.model)
+        assertEquals("xMusic/1.2.3 (macos)", desktopUserAgent("1.2.3", DesktopOs.MACOS))
+        assertEquals("xMusic/1.2.3 (windows)", desktopUserAgent("1.2.3", DesktopOs.WINDOWS))
+        assertEquals("xMusic/1.2.3 (linux)", desktopUserAgent("1.2.3", DesktopOs.OTHER))
+        val macDefault = desktopDeviceInfo(MemoryPrefs(), "1.0", env = emptyMap(), os = DesktopOs.MACOS)
+        assertEquals("Mac", macDefault.name)
+        assertEquals("macos", macDefault.platform)
+    }
+
+    @Test
+    fun ed25519ConfigSignatureVerificationAcceptsValidAndRejectsBrokenSignatures() {
+        val kpg = java.security.KeyPairGenerator.getInstance("Ed25519")
+        val pair = kpg.generateKeyPair()
+        val publicKey = pair.public.encoded.takeLast(32).toByteArray() // X.509 SPKI ends with the raw 32-byte key
+        val publicHex = publicKey.joinToString("") { "%02x".format(it) }
+        val payload = "xmusic-config-v1\n{\"ver\":3,\"innertube_web_version\":\"2.20260101\"}".toByteArray(Charsets.UTF_8)
+        val signer = java.security.Signature.getInstance("Ed25519")
+        signer.initSign(pair.private)
+        signer.update(payload)
+        val signature = signer.sign()
+        val sigHex = signature.joinToString("") { "%02x".format(it) }
+
+        assertTrue(verifyBrokerConfigSignature(payload, sigHex, publicHex))
+        assertFalse(verifyBrokerConfigSignature(payload, sigHex, BROKER_CONFIG_PUBLIC_KEY_HEX), "wrong public key must fail")
+        val tampered = payload.copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 1).toByte() }
+        assertFalse(verifyBrokerConfigSignature(tampered, sigHex, publicHex))
+        assertFalse(verifyBrokerConfigSignature(payload, "not-hex", publicHex))
+        assertFalse(verifyBrokerConfigSignature(payload, "", publicHex))
+        assertFalse(verifyBrokerConfigSignature(payload, sigHex.take(10), publicHex))
+        // Production key is a valid 32-byte Ed25519 key; random signatures are rejected without throwing.
+        assertFalse(verifyBrokerConfigSignature(payload, sigHex))
+        assertEquals(32, BROKER_CONFIG_PUBLIC_KEY_HEX.chunked(2).map { it.toInt(16).toByte() }.size)
     }
 
     // ---- graph wiring ----

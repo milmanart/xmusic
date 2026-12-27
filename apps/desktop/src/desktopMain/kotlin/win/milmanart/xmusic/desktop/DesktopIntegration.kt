@@ -32,7 +32,10 @@ interface TrayController {
         onQuit: () -> Unit,
         onTogglePlay: (() -> Unit)? = null,
         onNext: (() -> Unit)? = null,
+        onPrev: (() -> Unit)? = null,
     ): Boolean
+    /** Updates the tray tooltip with the current track/playback state (no-op when unsupported). */
+    fun setTooltip(text: String) = Unit
     fun uninstall()
 }
 
@@ -84,6 +87,7 @@ object NoopTrayController : TrayController {
         onQuit: () -> Unit,
         onTogglePlay: (() -> Unit)?,
         onNext: (() -> Unit)?,
+        onPrev: (() -> Unit)?,
     ): Boolean = false
     override fun uninstall() = Unit
 }

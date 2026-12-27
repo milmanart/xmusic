@@ -76,7 +76,7 @@ fun createDesktopConnectSession(
             prefs = prefs,
             device = { desktopDeviceInfo(prefs, version) },
             urlProvider = { config.url },
-            userAgent = "xMusic/$version (windows)",
+            userAgent = desktopUserAgent(version),
             // A failed durable sign-out is scoped to this broker endpoint, never to another configured endpoint.
             signOutPendingKey = "$CONNECT_SIGNOUT_PENDING_KEY_PREFIX.${config.endpointId}",
             secretStoreFailureListener = { op, error ->
@@ -84,6 +84,12 @@ fun createDesktopConnectSession(
             },
         )
         client = created
+        // Verify broker-served signed config with the shared Ed25519 public key; apply only allowlisted values.
+        created.verifyConfigSignature = { body, sigHex -> verifyBrokerConfigSignature(body, sigHex) }
+        created.onConfigApplied = { params ->
+            params.forEach { (k, v) -> prefs.put("config.$k", v) }
+            xlog("desktop: applied ${params.size} signed Connect config overrides")
+        }
         // Must be in place before the first hello; no offload/RTC/Focus host exists on desktop, so those caps are false.
         created.capsProvider = capsProvider
         attach(created)
@@ -97,6 +103,16 @@ fun createDesktopConnectSession(
     }
 }
 
+private fun desktopPlatformTag(os: DesktopOs): String = when (os) {
+    DesktopOs.WINDOWS -> "windows"
+    DesktopOs.MACOS -> "macos"
+    DesktopOs.OTHER -> "linux"
+}
+
+/** User agent for the Connect broker WebSocket: `xMusic/<version> (<platform>)` like Android/old desktop. */
+fun desktopUserAgent(version: String, os: DesktopOs = DesktopOs.current()): String =
+    "xMusic/$version (${desktopPlatformTag(os)})"
+
 /** Device identity shown to account peers: user-edited `connect.name`, else the computer name, never a secret. */
 fun desktopDeviceInfo(
     prefs: Prefs,
@@ -105,21 +121,57 @@ fun desktopDeviceInfo(
     osName: String = System.getProperty("os.name").orEmpty(),
     osVersion: String = System.getProperty("os.version").orEmpty(),
     arch: String = System.getProperty("os.arch").orEmpty(),
+    os: DesktopOs = DesktopOs.current(),
 ): DeviceInfo {
+    val envName = if (os == DesktopOs.WINDOWS) env["COMPUTERNAME"] else env["HOSTNAME"]
+    val fallbackName = when (os) {
+        DesktopOs.WINDOWS -> "Windows PC"
+        DesktopOs.MACOS -> "Mac"
+        DesktopOs.OTHER -> "Desktop"
+    }
     val name = prefs.get(PREF_DEVICE_NAME)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: env["COMPUTERNAME"]?.trim()?.takeIf { it.isNotEmpty() }
-        ?: "Windows PC"
+        ?: envName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: fallbackName
     val model = buildString {
-        append(osName.ifBlank { "Windows" })
+        append(osName.ifBlank { fallbackName })
         if (osVersion.isNotBlank()) append(' ').append(osVersion)
         if (arch.isNotBlank()) append(" (").append(arch).append(')')
     }.take(80)
     return DeviceInfo(
         name = name.take(64),
-        platform = PLATFORM_WINDOWS,
+        platform = desktopPlatformTag(os),
         model = model,
         appVersion = version,
     )
+}
+
+/**
+ * Public Ed25519 key used by the broker to sign `config.get` payloads (`xmusic-config-v1\n` + body), the same key
+ * as the Android host and the old Python desktop's update/config config.
+ */
+internal const val BROKER_CONFIG_PUBLIC_KEY_HEX =
+    "937a2a4a0086e3065dd197e9a7e91f88c8e116217147328d9abaf5c6306263dd"
+
+private fun decodeHex(hex: String): ByteArray? {
+    val clean = hex.trim()
+    if (clean.length % 2 != 0 || clean.isEmpty()) return null
+    return runCatching {
+        ByteArray(clean.length / 2) { i -> clean.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+    }.getOrNull()
+}
+
+/**
+ * Verifies a signed broker config payload ([signedPayload] already includes the `"xmusic-config-v1\n"` prefix as
+ * passed by [ConnectClient.verifyConfigSignature]). Broken hex/lengths return false and never throw.
+ */
+internal fun verifyBrokerConfigSignature(
+    signedPayload: ByteArray,
+    signatureHex: String,
+    publicKeyHex: String = BROKER_CONFIG_PUBLIC_KEY_HEX,
+): Boolean {
+    val publicKey = decodeHex(publicKeyHex) ?: return false
+    val signature = decodeHex(signatureHex) ?: return false
+    return Ed25519.verify(publicKey, signedPayload, signature)
 }
 
 /** Capabilities advertised to the broker: playback only when the real engine can play; never Focus host/NPU/GPU. */
@@ -203,4 +255,3 @@ private fun connectProblemText(problem: DesktopConnectConfig.Problem, ru: Boolea
 }
 
 private const val PREF_DEVICE_NAME = "connect.name"
-private const val PLATFORM_WINDOWS = "windows"

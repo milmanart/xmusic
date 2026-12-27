@@ -96,7 +96,7 @@ int xc_engine_play(xc_engine* e, int32_t fade_ms);
 int xc_engine_pause(xc_engine* e, int32_t fade_ms);
 int xc_engine_seek(xc_engine* e, int64_t sample);
 void xc_engine_set_volume(xc_engine* e, float volume);       /* 0..1, smoothed over 20 ms */
-void xc_engine_set_vocal_off(xc_engine* e, int32_t on);      /* instrumental when ready, 25 ms ramp */
+void xc_engine_set_vocal_off(xc_engine* e, int32_t on);      /* instrumental when ready, 1000 ms vocal ramp */
 /* Debug capture of the next `frames` output frames (6 floats each: outL outR origL origR g host_mix). */
 void xc_engine_tap_start(xc_engine* e, int64_t frames);
 /* Copies the capture once full and returns its frames; while filling returns minus the frames so far. */
