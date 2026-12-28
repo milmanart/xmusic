@@ -174,6 +174,11 @@ struct Command {
 int32_t wasapi_base_latency_ms(bool have_stream_latency, int64_t stream_latency_hns, uint32_t period_frames,
                                uint32_t sample_rate, uint32_t periods);
 
+// Bumped whenever Engine's layout changes; xc_engine_create cross-checks it with sizeof(Engine) in xcore.cpp so a
+// stale object file fails safely instead of corrupting the heap.
+#define XCORE_ENGINE_ABI_VERSION 2u
+uint64_t engine_abi_signature();
+
 class Engine {
 public:
     Engine(int32_t sample_rate, int32_t period_ms);

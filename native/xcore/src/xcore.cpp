@@ -27,6 +27,9 @@ extern "C" {
 
 xc_engine* xc_engine_create(int32_t sample_rate, int32_t period_ms) {
     try {
+        const uint64_t local_sig = (static_cast<uint64_t>(XCORE_ENGINE_ABI_VERSION) << 56) ^
+                                   (static_cast<uint64_t>(sizeof(xc::Engine)) & 0x00FFFFFFFFFFFFFFull);
+        if (local_sig != xc::engine_abi_signature()) return nullptr;  // stale object / mismatched layout
         auto h = std::make_unique<xc_engine>();
         h->e = std::make_unique<xc::Engine>(sample_rate, period_ms);
         return h.release();

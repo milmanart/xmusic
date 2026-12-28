@@ -155,6 +155,11 @@ void notif_cb(const ma_device_notification* n) {
 }
 }  // namespace
 
+uint64_t engine_abi_signature() {
+    return (static_cast<uint64_t>(XCORE_ENGINE_ABI_VERSION) << 56) ^
+           (static_cast<uint64_t>(sizeof(Engine)) & 0x00FFFFFFFFFFFFFFull);
+}
+
 int32_t wasapi_base_latency_ms(bool have_stream_latency, int64_t stream_latency_hns, uint32_t period_frames,
                                uint32_t sample_rate, uint32_t periods) {
     if (sample_rate == 0) sample_rate = 48000;

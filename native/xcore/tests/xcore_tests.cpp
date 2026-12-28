@@ -1481,6 +1481,31 @@ static void test_output_device_change_rollback() {
     CHECK(st.state == XC_PLAYING);
 }
 
+// Engine construction/destruction lifecycle regression: sequential engines in one process must never leave stale
+// thread/context state or mismatched layout (the JNI crash/hang came from a stale xcore.cpp allocating an old
+// sizeof(Engine) while engine.cpp wrote the new layout).
+static void test_engine_create_destroy_repeated() {
+    std::vector<float> taps(64, 0.f);
+    taps[0] = 1.f;
+    for (int i = 0; i < 40; ++i) {
+        xc_engine* e = xc_engine_create(48000, 0);
+        CHECK(e != nullptr);
+        if (!e) break;
+        if (i % 3 == 0) {
+            CHECK(xc_engine_set_eq_ir(e, taps.data(), 64) == XC_OK);
+            CHECK(xc_engine_set_eq_ir(e, nullptr, 0) == XC_OK);
+        } else if (i % 3 == 1) {
+            CHECK(xc_engine_set_output_device(e, "non-existent-device-id") == XC_OK);
+            CHECK(xc_engine_set_output_device(e, nullptr) == XC_OK);
+        } else {
+            xc_output_device devs[4];
+            const int32_t n = xc_engine_list_output_devices(e, devs, 4);
+            CHECK(n >= 0);
+        }
+        xc_engine_destroy(e);
+    }
+}
+
 int main() {
     // Keep test renders deterministic: Engine::play() must not open a real output device whose callback would race
     // the manual render() calls in test_xf_track_lifetime / test_mixer_rules / test_host_handoff.
@@ -1514,6 +1539,7 @@ int main() {
     test_eq_live_toggle_handoff();
     test_eq_rapid_toggle_race();
     test_output_device_change_rollback();
+    test_engine_create_destroy_repeated();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }
