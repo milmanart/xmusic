@@ -27,6 +27,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -70,24 +71,49 @@ open class InnerTube(
         val support: StreamSupport = StreamSupport(),
         val supportRevision: Long = 0L,
     )
+    private data class ResponseTiming(
+        val valid: Boolean,
+        val receivedAtMs: Long,
+        val expiresAtMs: Long,
+        val availableAtMs: Long,
+    )
     private data class ObservedResponse(
+        val responseIndex: Int,
         val client: PlayerClient,
         val response: JsonElement,
         val offers: List<AudioOffer>,
         val bundle: PlayerBundle?,
+        val timing: ResponseTiming,
     )
+    private sealed class OfferOutcome {
+        data class Resolved(val info: StreamInfo) : OfferOutcome()
+        data class Failed(val error: Exception) : OfferOutcome()
+    }
+    private data class OfferOutcomeKey(
+        val responseIndex: Int,
+        val clientName: String,
+        val offer: AudioOffer,
+    )
+    private class ResolutionLedger {
+        private val outcomes = mutableMapOf<OfferOutcomeKey, OfferOutcome>()
+        fun get(entry: ObservedResponse, offer: AudioOffer): OfferOutcome? =
+            outcomes[OfferOutcomeKey(entry.responseIndex, entry.client.name, offer)]
+        fun put(entry: ObservedResponse, offer: AudioOffer, outcome: OfferOutcome) {
+            outcomes[OfferOutcomeKey(entry.responseIndex, entry.client.name, offer)] = outcome
+        }
+    }
     private data class PanelPrimary(
         val renderer: JsonElement,
         val counterpartId: String?,
         val unplayable: Boolean,
     )
-    private data class BestCandidate(
-        val offer: AudioOffer,
-        val client: PlayerClient,
-        val bundle: PlayerBundle?,
-        val bitrate: Long,
-        val isOpus: Boolean,
-    )
+    private class StreamFlight(val key: StreamCacheKey) {
+        val deferred = CompletableDeferred<StreamInfo>()
+        @Volatile var revoked: Boolean = false
+        var ownerDone: Boolean = false
+        var waiters: Int = 0
+    }
+    private data class RetainedFallback(val rank: Int, val info: StreamInfo)
 
     /** Serializes credential/premium state changes; never held across HTTP or user callbacks. */
     private val sessionLock = Any()
@@ -103,8 +129,8 @@ open class InnerTube(
     private val unauthorizedLock = Any()
     private val streamCacheLock = Any()
     private val streamCache = LinkedHashMap<StreamCacheKey, CachedStream>()
-    private val inflightStreams = mutableMapOf<StreamCacheKey, CompletableDeferred<StreamInfo>>()
-    private val streamKeyEpochs = mutableMapOf<StreamCacheKey, Long>()
+    private val inflightStreams = mutableMapOf<StreamCacheKey, StreamFlight>()
+    private val activeFlights = mutableSetOf<StreamFlight>()
     @Volatile private var streamCacheEpoch = 0L
     private var healthSessionGeneration = 0L
     private var healthSupportRevision = 0L
@@ -118,6 +144,8 @@ open class InnerTube(
     val premiumState: StateFlow<Boolean?> = _premiumState.asStateFlow()
     /** Current catalog/account generation, including guest sessions. */
     val catalogGeneration: Long get() = platformLocked(sessionLock) { sessionGeneration }
+    /** Monotonic decoder-support revision; callers use it to reject stale delayed results. Not part of FileIdentity. */
+    val streamSupportRevision: Long get() = platformLocked(sessionLock) { supportRevision }
     // visitorData is what makes VISIONOS pass the "not a bot" check; it is reused across sessions (service data only).
     private var visitorData: String? = prefs?.get(KEY_VISITOR)
     private var playerBundle: PlayerBundle? = null
@@ -155,7 +183,8 @@ open class InnerTube(
                 if (eq > 0) map[part.substring(0, eq).trim()] = part.substring(eq + 1).trim()
             }
         }
-        val sid = map["__Secure-3PAPISID"] ?: map["SAPISID"] ?: map["__Secure-1PAPISID"]
+        val sid = listOf("__Secure-3PAPISID", "SAPISID", "__Secure-1PAPISID")
+            .firstNotNullOfOrNull { key -> map[key]?.takeIf { it.isNotBlank() } }
         val newSignedIn = sid != null
         val (prevSignedIn, generation) = platformLocked(sessionLock) {
             val previous = _signedIn.value
@@ -168,9 +197,12 @@ open class InnerTube(
             previous to sessionGeneration
         }
         platformLocked(healthLock) {
-            clientFails.clear()
-            clientDemotedUntil.clear()
-            healthSessionGeneration = generation
+            // Health stamps advance monotonically so overlapping setters cannot overwrite a newer stamp.
+            if (generation > healthSessionGeneration) {
+                clientFails.clear()
+                clientDemotedUntil.clear()
+                healthSessionGeneration = generation
+            }
         }
         clearStreamCache()
         platformLocked(unauthorizedLock) {
@@ -186,6 +218,27 @@ open class InnerTube(
     /** One consistent snapshot of the session credentials taken before issuing HTTP. */
     private fun sessionSnapshot(): SessionSnapshot = platformLocked(sessionLock) {
         SessionSnapshot(sessionGeneration, cookie, sapisid, _signedIn.value, streamSupport, supportRevision)
+    }
+
+    /**
+     * Captures the session snapshot for a bound metadata request. A mismatched expected generation fails
+     * before any HTTP is issued, so an old-epoch caller never reuses new credentials or a stale result.
+     */
+    private fun captureCatalogSession(expectedGeneration: Long?): SessionSnapshot? {
+        if (expectedGeneration == null) return null
+        val snapshot = sessionSnapshot()
+        if (snapshot.generation != expectedGeneration) {
+            throw CatalogStaleException(expectedGeneration, snapshot.generation)
+        }
+        return snapshot
+    }
+
+    private fun ensureCatalogGeneration(expectedGeneration: Long?) {
+        if (expectedGeneration == null) return
+        val actual = catalogGeneration
+        if (actual != expectedGeneration) {
+            throw CatalogStaleException(expectedGeneration, actual)
+        }
     }
 
     private fun isSessionGenerationCurrent(generation: Long): Boolean = platformLocked(sessionLock) {
@@ -215,7 +268,9 @@ open class InnerTube(
         }
         if (!changed) return
         platformLocked(healthLock) {
-            healthSupportRevision = revision
+            if (revision > healthSupportRevision) {
+                healthSupportRevision = revision
+            }
         }
         clearStreamCache()
     }
@@ -265,7 +320,7 @@ open class InnerTube(
      */
     open suspend fun probePremium(probeVideoId: String = "rrTMQweIUzs"): Boolean {
         val snapshot = sessionSnapshot()
-        if (!snapshot.signedIn || snapshot.cookie == null || snapshot.sapisid == null || jsSolver == null) return false
+        if (!snapshot.signedIn || snapshot.cookie.isNullOrBlank() || snapshot.sapisid.isNullOrBlank() || jsSolver == null) return false
         val authClients = PlayerClient.AUTH
         var conclusiveNegatives = 0
         var inconclusive = false
@@ -281,17 +336,23 @@ open class InnerTube(
                     inconclusive = true
                     continue
                 }
-                val returnedId = response["videoDetails"]["videoId"].str
-                if (returnedId != null && returnedId != probeVideoId) {
+                if (!responseVideoIdMatches(response, probeVideoId)) {
+                    inconclusive = true
+                    continue
+                }
+                val receivedAt = nowMs()
+                val timing = responseTiming(response, receivedAt)
+                if (!timing.valid) {
                     inconclusive = true
                     continue
                 }
                 val offers = parseAudioOffers(response, probeVideoId)
-                if (offers.any { it.format.premium }) {
+                val liveOffers = offers.filter { isOfferLiveAt(it, timing, receivedAt) }
+                if (liveOffers.any { it.format.premium }) {
                     premiumFound = true
                     break
                 }
-                if (offers.isEmpty()) {
+                if (liveOffers.isEmpty()) {
                     inconclusive = true
                 } else {
                     conclusiveNegatives += 1
@@ -315,6 +376,14 @@ open class InnerTube(
 
     // A getter: the language can change while the app runs (Settings → Язык / Language).
     private val hl get() = Platform.language().let { if (it in SUPPORTED_HL) it else "en" }
+
+    /** Explicit metadata language binds the request body instead of re-reading the live language after a dispatcher hop. */
+    private fun requestHl(language: String?): String {
+        if (language == null) return hl
+        val normalized = language.trim().lowercase()
+        return if (normalized in SUPPORTED_HL) normalized else "en"
+    }
+
     private val gl = Platform.region().ifBlank { "US" }
 
     // ---- catalog ----
@@ -538,7 +607,11 @@ open class InnerTube(
     }
 
     /** Shared request shape for the persistent audio-only "next" panel used by trackMedia and lookupTrack. */
-    private suspend fun nextPanel(videoId: String): JsonElement = remix("next") {
+    private suspend fun nextPanel(
+        videoId: String,
+        session: SessionSnapshot? = null,
+        language: String? = null,
+    ): JsonElement = remix("next", session = session, language = language) {
         put("videoId", videoId)
         put("isAudioOnly", true)
         put("enablePersistentPlaylistPanel", true)
@@ -581,48 +654,72 @@ open class InnerTube(
      * Looks up metadata for one exact catalog video id from the persistent audio-only panel.
      * Only the exact primary renderer (wrapped or plain) is accepted; no dedupe, suggestions or fallback track.
      */
-    suspend fun lookupTrack(videoId: String): Song? = withContext(Dispatchers.Default) {
+    suspend fun lookupTrack(
+        videoId: String,
+        expectedGeneration: Long? = null,
+        language: String? = null,
+    ): Song? = withContext(Dispatchers.Default) {
+        val snapshot = captureCatalogSession(expectedGeneration)
         if (!videoIdPattern.matches(videoId)) return@withContext null
-        val response = nextPanel(videoId)
+        val response = nextPanel(videoId, snapshot, language)
+        ensureCatalogGeneration(expectedGeneration)
         val primary = findPanelPrimary(response, videoId) ?: return@withContext null
         if (primary.unplayable) return@withContext null
         val renderer = primary.renderer
         if (renderer["videoId"].str != videoId) return@withContext null
-        val navVideoId = renderer["navigationEndpoint"]["watchEndpoint"]["videoId"].str
-        if (navVideoId != null && navVideoId != videoId) return@withContext null
+        val watch = renderer["navigationEndpoint"]["watchEndpoint"]
+        if (watch != null && watch !is JsonNull) {
+            if (watch !is JsonObject) return@withContext null
+            if (watch.containsKey("videoId")) {
+                val navVideoId = watch["videoId"]
+                if (navVideoId !is JsonPrimitive || !navVideoId.isString || navVideoId.content != videoId) {
+                    return@withContext null
+                }
+            }
+        }
         val parsed = parsePanelItem(renderer, primary.counterpartId) ?: return@withContext null
-        sanitizeLookupSong(parsed, videoId)
+        val sanitized = sanitizeLookupSong(parsed, videoId)
+        ensureCatalogGeneration(expectedGeneration)
+        sanitized
     }
 
-    private fun findPanelPrimary(element: JsonElement?, videoId: String): PanelPrimary? {
-        when (element) {
-            is JsonObject -> {
-                val wrapper = element["playlistPanelVideoWrapperRenderer"]
-                if (wrapper != null) {
-                    val primary = wrapper["primaryRenderer"]["playlistPanelVideoRenderer"]
-                    if (primary != null && primary["videoId"].str == videoId) {
-                        val counterpartId = wrapper["counterpart"].findFirst("playlistPanelVideoRenderer")["videoId"].str
-                        val unplayable = primary["unplayableText"].isPresent() || wrapper["unplayableText"].isPresent()
-                        return PanelPrimary(primary, counterpartId, unplayable)
-                    }
+    private fun panelEntries(response: JsonElement): List<JsonElement> {
+        val root = response as? JsonObject ?: return emptyList()
+        val rootContents = root["contents"]
+        if (rootContents is JsonArray) return rootContents
+        val continuation = root["continuationContents"]["playlistPanelContinuation"]
+        if (continuation != null) return continuation["contents"].list
+        val panel = root["playlistPanelRenderer"] ?: root.findFirst("playlistPanelRenderer") ?: return emptyList()
+        return panel["contents"].list
+    }
+
+    private fun findPanelPrimary(response: JsonElement, videoId: String): PanelPrimary? {
+        for (entry in panelEntries(response)) {
+            if (entry !is JsonObject) continue
+            val wrapper = entry["playlistPanelVideoWrapperRenderer"]
+            if (wrapper != null) {
+                val primary = wrapper["primaryRenderer"]["playlistPanelVideoRenderer"]
+                if (primary != null && primary["videoId"].str == videoId) {
+                    val counterpartId = wrapper["counterpart"].findFirst("playlistPanelVideoRenderer")["videoId"].str
+                    val unplayable = primary["unplayableText"].isPresent() ||
+                        wrapper["unplayableText"].isPresent() ||
+                        primary["isPlayable"].isExplicitFalse() ||
+                        wrapper["isPlayable"].isExplicitFalse()
+                    return PanelPrimary(primary, counterpartId, unplayable)
                 }
-                val plain = element["playlistPanelVideoRenderer"]
-                if (plain != null && plain["videoId"].str == videoId) {
-                    val unplayable = plain["unplayableText"].isPresent()
-                    return PanelPrimary(plain, null, unplayable)
-                }
-                for ((key, value) in element) {
-                    if (key == "counterpart" || key == "counterpartRenderer") continue
-                    findPanelPrimary(value, videoId)?.let { return it }
-                }
-                return null
             }
-            is kotlinx.serialization.json.JsonArray -> {
-                for (value in element) findPanelPrimary(value, videoId)?.let { return it }
-                return null
+            val plain = entry["playlistPanelVideoRenderer"]
+            if (plain != null && plain["videoId"].str == videoId) {
+                val unplayable = plain["unplayableText"].isPresent() || plain["isPlayable"].isExplicitFalse()
+                return PanelPrimary(plain, null, unplayable)
             }
-            else -> return null
         }
+        return null
+    }
+
+    private fun JsonElement?.isExplicitFalse(): Boolean {
+        if (this !is JsonPrimitive) return false
+        return !isString && content == "false"
     }
 
     private fun sanitizeLookupSong(song: Song, requestedId: String): Song? {
@@ -635,7 +732,8 @@ open class InnerTube(
             val name = boundText(song.artists[i], MAX_ARTIST_CHARS)
             if (name.isEmpty()) continue
             artists += name
-            artistIds += boundText(song.artistIds.getOrNull(i).orEmpty(), MAX_ARTIST_ID_CHARS)
+            val rawId = song.artistIds.getOrNull(i)?.trim().orEmpty()
+            artistIds += if (rawId.isNotEmpty() && rawId.length <= MAX_ARTIST_ID_CHARS) rawId else ""
             if (artists.size >= MAX_ARTISTS) break
         }
         val album = song.album?.let { boundText(it, MAX_ALBUM_CHARS) }?.takeIf { it.isNotEmpty() }
@@ -699,16 +797,62 @@ open class InnerTube(
         }
     }
 
-    suspend fun findTrackArtist(name: String): String? = withContext(Dispatchers.Default) {
-        val response = remix("search", query = name, params = PARAMS_ARTISTS)
-        return@withContext parseTiles(response).firstOrNull {
-            it.kind == Tile.Kind.ARTIST && it.title.equals(name, ignoreCase = true)
-        }?.id
+    private fun normalizeArtistSearchName(raw: String): String {
+        val out = StringBuilder()
+        var pendingSpace = false
+        for (ch in raw) {
+            val code = ch.code
+            val control = code < 0x20 || code == 0x7F || code in 0x80..0x9F ||
+                ch == '\u2028' || ch == '\u2029'
+            if (control || ch.isWhitespace()) {
+                if (out.isNotEmpty()) pendingSpace = true
+                continue
+            }
+            if (pendingSpace) {
+                out.append(' ')
+                pendingSpace = false
+            }
+            out.append(ch)
+            if (out.length >= 512) break
+        }
+        return out.toString().trim().lowercase()
     }
 
-    suspend fun trackArtist(artistId: String): TrackArtist = withContext(Dispatchers.Default) {
-        val response = remix("browse") { put("browseId", artistId) }
-        parseArtist(response, artistId)
+    suspend fun findTrackArtist(
+        name: String,
+        expectedGeneration: Long? = null,
+        language: String? = null,
+    ): String? = withContext(Dispatchers.Default) {
+        val snapshot = captureCatalogSession(expectedGeneration)
+        val response = remix("search", session = snapshot, language = language) {
+            put("query", name)
+            put("params", PARAMS_ARTISTS)
+        }
+        ensureCatalogGeneration(expectedGeneration)
+        val normalized = normalizeArtistSearchName(name)
+        if (normalized.isEmpty()) return@withContext null
+        val ids = parseTiles(response)
+            .filter { it.kind == Tile.Kind.ARTIST && normalizeArtistSearchName(it.title) == normalized }
+            .map { it.id.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        ensureCatalogGeneration(expectedGeneration)
+        ids.singleOrNull()
+    }
+
+    suspend fun trackArtist(
+        artistId: String,
+        expectedGeneration: Long? = null,
+        language: String? = null,
+    ): TrackArtist = withContext(Dispatchers.Default) {
+        val snapshot = captureCatalogSession(expectedGeneration)
+        val response = remix("browse", session = snapshot, language = language) {
+            put("browseId", artistId)
+        }
+        ensureCatalogGeneration(expectedGeneration)
+        val parsed = parseArtist(response, artistId)
+        ensureCatalogGeneration(expectedGeneration)
+        parsed
     }
 
     fun parseArtist(response: JsonElement, artistId: String): TrackArtist {
@@ -844,13 +988,19 @@ open class InnerTube(
             streamCacheEpoch += 1
             streamCache.clear()
             inflightStreams.clear()
-            streamKeyEpochs.clear()
+            activeFlights.forEach { it.revoked = true }
         }
     }
 
+    private fun matchesInvalidationScope(key: StreamCacheKey, session: SessionSnapshot, videoId: String): Boolean =
+        key.videoId == videoId &&
+            key.sessionGeneration == session.generation &&
+            key.support == session.support &&
+            key.supportRevision == session.supportRevision
+
     /**
      * Drops cached streams for one exact representation in the current session/support scope and prevents
-     * an already in-flight resolution from reinserting a refused representation afterwards.
+     * an already in-flight resolution from reinserting or returning a refused representation afterwards.
      */
     suspend fun invalidateStream(identity: FileIdentity) {
         val session = sessionSnapshot()
@@ -859,10 +1009,7 @@ open class InnerTube(
             while (cached.hasNext()) {
                 val entry = cached.next()
                 val key = entry.key
-                if (key.videoId == identity.videoId &&
-                    key.sessionGeneration == session.generation &&
-                    key.support == session.support &&
-                    key.supportRevision == session.supportRevision &&
+                if (matchesInvalidationScope(key, session, identity.videoId) &&
                     entry.value.info.identity == identity
                 ) {
                     cached.remove()
@@ -871,14 +1018,15 @@ open class InnerTube(
             val inflight = inflightStreams.entries.iterator()
             while (inflight.hasNext()) {
                 val entry = inflight.next()
-                val key = entry.key
-                if (key.videoId == identity.videoId &&
-                    key.sessionGeneration == session.generation &&
-                    key.support == session.support &&
-                    key.supportRevision == session.supportRevision
-                ) {
-                    streamKeyEpochs[key] = (streamKeyEpochs[key] ?: 0L) + 1L
+                if (matchesInvalidationScope(entry.key, session, identity.videoId)) {
+                    entry.value.revoked = true
                     inflight.remove()
+                }
+            }
+            // Completed-but-undelivered flights stay reachable until every joined waiter has consumed them.
+            for (flight in activeFlights) {
+                if (matchesInvalidationScope(flight.key, session, identity.videoId)) {
+                    flight.revoked = true
                 }
             }
         }
@@ -903,7 +1051,13 @@ open class InnerTube(
         } else {
             STREAM_CACHE_TTL_MS
         }
-        val expiresAtMs = minOf(now + ttl, info.expiresAtMs - CACHE_EXPIRY_MARGIN_MS)
+        val ttlExpiry = checkedAddMs(now, ttl) ?: Long.MAX_VALUE
+        val marginExpiry = if (info.expiresAtMs <= Long.MIN_VALUE + CACHE_EXPIRY_MARGIN_MS) {
+            Long.MIN_VALUE
+        } else {
+            info.expiresAtMs - CACHE_EXPIRY_MARGIN_MS
+        }
+        val expiresAtMs = minOf(ttlExpiry, marginExpiry)
         streamCache.remove(key)
         if (expiresAtMs <= now) return
         streamCache[key] = CachedStream(info, expiresAtMs, streamCacheEpoch)
@@ -911,6 +1065,25 @@ open class InnerTube(
             val oldest = streamCache.entries.iterator().next()
             streamCache.remove(oldest.key)
         }
+    }
+
+    private suspend fun releaseWaiter(flight: StreamFlight) {
+        platformLocked(streamCacheLock) {
+            if (flight.waiters > 0) flight.waiters -= 1
+            if (flight.ownerDone && flight.waiters == 0) activeFlights.remove(flight)
+        }
+    }
+
+    private fun consumeWaiter(flight: StreamFlight, session: SessionSnapshot): Boolean = platformLocked(streamCacheLock) {
+        if (flight.waiters > 0) flight.waiters -= 1
+        if (flight.ownerDone && flight.waiters == 0) activeFlights.remove(flight)
+        flight.revoked || !isSnapshotCurrent(session)
+    }
+
+    private fun finishOwnerLocked(owner: StreamFlight) {
+        if (inflightStreams[owner.key] === owner) inflightStreams.remove(owner.key)
+        owner.ownerDone = true
+        if (owner.waiters == 0) activeFlights.remove(owner)
     }
 
     /**
@@ -929,7 +1102,13 @@ open class InnerTube(
     ): StreamInfo {
         val cacheable = skip.isEmpty() && sameFileAs == null && exclude.isEmpty() && !bypassCache
         if (!cacheable) {
-            return resolveStream(videoId, quality, tier, skip, sameFileAs, exclude, sessionSnapshot())
+            return try {
+                resolveStream(videoId, quality, tier, skip, sameFileAs, exclude, sessionSnapshot(), null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw sanitizeResolutionException(e)
+            }
         }
         var attempts = 0
         var staleRetries = 0
@@ -944,42 +1123,36 @@ open class InnerTube(
                 supportRevision = session.supportRevision,
             )
             var cached: StreamInfo? = null
-            var waitFor: CompletableDeferred<StreamInfo>? = null
-            var created: CompletableDeferred<StreamInfo>? = null
-            var startEpoch = -1L
-            var startKeyEpoch = 0L
+            var flight: StreamFlight? = null
+            var created: StreamFlight? = null
+            var createdEpoch = 0L
             platformLocked(streamCacheLock) {
-                val epochNow = streamCacheEpoch
-                startKeyEpoch = streamKeyEpochs[key] ?: 0L
                 val hit = validCachedLocked(key, nowMs())
                 if (hit != null) {
                     cached = hit
                 } else {
                     val existing = inflightStreams[key]
-                    if (existing != null) {
-                        waitFor = existing
+                    if (existing != null && !existing.revoked) {
+                        existing.waiters += 1
+                        flight = existing
                     } else {
-                        val fresh = CompletableDeferred<StreamInfo>()
+                        val fresh = StreamFlight(key)
                         inflightStreams[key] = fresh
+                        activeFlights += fresh
                         created = fresh
-                        waitFor = fresh
-                        startEpoch = epochNow
+                        createdEpoch = streamCacheEpoch
+                        flight = fresh
                     }
                 }
             }
             cached?.let { return it }
-            val deferred = waitFor ?: error("stream cache state lost")
+            val current: StreamFlight = flight ?: error("stream cache state lost")
             if (created == null) {
+                val info: StreamInfo
                 try {
-                    val info = deferred.await()
-                    // Never hand a delayed result from an old session/support or an invalidated key to a newer caller.
-                    val currentKeyEpoch = platformLocked(streamCacheLock) { streamKeyEpochs[key] ?: 0L }
-                    if (!isSnapshotCurrent(session) || currentKeyEpoch != startKeyEpoch) {
-                        staleRetries += 1
-                        if (staleRetries <= 2) continue
-                    }
-                    return info
+                    info = current.deferred.await()
                 } catch (e: CancellationException) {
+                    releaseWaiter(current)
                     // Own cancellation propagates immediately and never starts a retry.
                     if (!currentCoroutineContext().isActive) throw e
                     // The owner was cancelled (for example a hover warm-up). An active foreground caller re-checks
@@ -987,33 +1160,49 @@ open class InnerTube(
                     attempts += 1
                     if (attempts > 1) throw e
                     continue
+                } catch (t: Throwable) {
+                    val stale = consumeWaiter(current, session)
+                    if (stale) {
+                        staleRetries += 1
+                        if (staleRetries > MAX_STALE_RETRIES) throw StreamStaleException()
+                        continue
+                    }
+                    throw sanitizeResolutionThrowable(t)
                 }
+                // Never hand a delayed result from an old session/support or an invalidated flight to a newer caller.
+                val stale = consumeWaiter(current, session)
+                if (stale) {
+                    staleRetries += 1
+                    if (staleRetries > MAX_STALE_RETRIES) throw StreamStaleException()
+                    continue
+                }
+                return info
             }
-            val owner = created ?: error("stream owner lost")
+            val owner: StreamFlight = created
             return try {
-                val info = resolveStream(videoId, quality, tier, skip, sameFileAs, emptySet(), session)
+                val info = resolveStream(videoId, quality, tier, skip, sameFileAs, emptySet(), session, owner)
                 val snapshotCurrent = isSnapshotCurrent(session)
                 withContext(NonCancellable) {
                     platformLocked(streamCacheLock) {
-                        // Never cache a result resolved with a session/support/key epoch that was replaced or invalidated.
-                        val keyCurrent = (streamKeyEpochs[key] ?: 0L) == startKeyEpoch
-                        if (snapshotCurrent && startEpoch == streamCacheEpoch && keyCurrent) {
+                        // Never cache a result resolved with a session/support cache epoch that was replaced or revoked.
+                        if (snapshotCurrent && !owner.revoked && createdEpoch == streamCacheEpoch) {
                             putCachedLocked(key, info, nowMs(), session.signedIn)
                         }
-                        if (inflightStreams[key] === owner) inflightStreams.remove(key)
+                        finishOwnerLocked(owner)
+                        owner.deferred.complete(info)
                     }
-                    owner.complete(info)
                 }
                 info
             } catch (t: Throwable) {
+                val exposed = sanitizeResolutionThrowable(t)
                 withContext(NonCancellable) {
                     platformLocked(streamCacheLock) {
-                        if (inflightStreams[key] === owner) inflightStreams.remove(key)
+                        finishOwnerLocked(owner)
+                        // Waiters validate revocation/session staleness and retry; cancelled waiters just stop.
+                        owner.deferred.completeExceptionally(exposed)
                     }
-                    // Waiters that are still active retry with the current key; cancelled waiters just stop.
-                    owner.completeExceptionally(t)
                 }
-                throw t
+                throw exposed
             }
         }
     }
@@ -1037,13 +1226,15 @@ open class InnerTube(
         sameFileAs: StreamInfo?,
         exclude: Set<FileIdentity>,
         session: SessionSnapshot,
+        flight: StreamFlight?,
     ): StreamInfo = withContext(Dispatchers.Default) {
         var last: Exception? = null
-        var fallback: StreamInfo? = null
-        var fallbackRank = Int.MAX_VALUE
+        val fallbacks = mutableListOf<RetainedFallback>()
         var selected: StreamInfo? = null
         var stop = false
         val observed = mutableListOf<ObservedResponse>()
+        val ledger = ResolutionLedger()
+        var responseIndex = 0
         val support = session.support
         val baseOrder = tier.audioOrder(quality, support)
         val webmGroup = baseOrder.filter { it in WEBM_ITAG_SET }
@@ -1060,8 +1251,11 @@ open class InnerTube(
         val recovery = aacEnabled && failedWebm.size >= 2
         val order = if (recovery) aacGroup + webmGroup else baseOrder
 
+        val hasCredentials = session.signedIn &&
+            !session.cookie.isNullOrBlank() &&
+            !session.sapisid.isNullOrBlank()
         val auth = when {
-            !session.signedIn -> "no_session"
+            !hasCredentials -> "no_session"
             quality == Quality.LOW && sameFileAs == null -> "low_quality_mode"
             jsSolver == null -> "resolver_unavailable"
             else -> "available"
@@ -1088,23 +1282,26 @@ open class InnerTube(
             }
             val usesAuth = client in authenticated &&
                 client.supportsCookies &&
-                session.cookie != null &&
-                session.sapisid != null
+                !session.cookie.isNullOrBlank() &&
+                !session.sapisid.isNullOrBlank()
             try {
                 val visitor = if (usesAuth) null else ensureVisitor()
                 val (response, bundle) = playerResponse(client, videoId, visitor, session)
-                val offers = parseAudioOffers(response, videoId)
+                val receivedAt = nowMs()
+                val timing = responseTiming(response, receivedAt)
+                val offers = if (timing.valid) parseAudioOffers(response, videoId) else emptyList()
                 val responseOk = response["playabilityStatus"]["status"].str == "OK"
-                val returnedId = response["videoDetails"]["videoId"].str
-                val idMatches = returnedId == null || returnedId == videoId
-                if (!idMatches) {
+                if (!responseVideoIdMatches(response, videoId)) {
                     playbackEvent("${client.name}: response video mismatch")
                     last = InnerTubeException("${client.name}: response mismatch", unplayable = true)
                     continue
                 }
-                observed += ObservedResponse(client, response, offers, bundle)
+                val entry = ObservedResponse(responseIndex++, client, response, offers, bundle, timing)
+                observed += entry
                 // Positive-only Premium evidence from an authenticated response is read before filtering or solving.
-                if (usesAuth && responseOk && offers.any { it.format.premium }) {
+                if (usesAuth && responseOk && timing.valid &&
+                    offers.any { it.format.premium && isOfferLiveAt(it, timing, receivedAt) }
+                ) {
                     publishPremium(premium = true, generation = session.generation, probe = false)
                 }
                 val ranked = when {
@@ -1124,7 +1321,7 @@ open class InnerTube(
                     } else {
                         val e = InnerTubeException("${client.name}: no playable audio", unplayable = true)
                         playbackFailure(client.name, e)
-                        if (sameFileAs == null && countsForHealth(e)) recordClientFail(client.name, session)
+                        if (sameFileAs == null && countsForHealth(e)) recordClientFail(client.name, session, flight)
                         last = e
                         xlog("yt: ${client.name} failed (${failureStatus(e)})")
                     }
@@ -1133,21 +1330,38 @@ open class InnerTube(
                 var resolved: StreamInfo? = null
                 var candidateError: Exception? = null
                 for (offer in ranked) {
+                    when (val prior = ledger.get(entry, offer)) {
+                        is OfferOutcome.Resolved -> {
+                            resolved = prior.info
+                            break
+                        }
+                        is OfferOutcome.Failed -> continue
+                        null -> Unit
+                    }
                     try {
-                        val resolvedUrl = resolveFormatUrl(client.name, offer.raw, bundle)
+                        val resolvedUrl = resolveFormatUrl(client.name, offer, bundle)
                         if (!isTrustedStreamUrl(resolvedUrl)) {
                             throw InnerTubeException("${client.name}: untrusted stream host")
                         }
-                        resolved = buildStreamInfo(videoId, client, offer, response, resolvedUrl)
+                        val checkedAt = nowMs()
+                        val expiresAt = offerExpiresAtMs(offer, timing)
+                            ?: throw InnerTubeException("${client.name}: invalid stream deadline", unplayable = true)
+                        if (expiresAt <= maxOf(checkedAt, timing.availableAtMs)) {
+                            throw InnerTubeException("${client.name}: expired stream", unplayable = true)
+                        }
+                        val info = buildStreamInfo(videoId, client, offer, response, resolvedUrl, timing, expiresAt)
+                        ledger.put(entry, offer, OfferOutcome.Resolved(info))
+                        resolved = info
                         break
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        ledger.put(entry, offer, OfferOutcome.Failed(e))
                         candidateError = e
                     }
                 }
                 if (resolved != null) {
-                    recordClientOk(client.name, session)
+                    recordClientOk(client.name, session, flight)
                     playbackEvent("${client.name}: ready itag=${resolved.itag}")
                     if (sameFileAs != null || resolved.itag == order.firstOrNull()) {
                         selected = resolved
@@ -1155,14 +1369,11 @@ open class InnerTube(
                         break
                     }
                     val rank = order.indexOf(resolved.itag)
-                    if (rank >= 0 && (fallback == null || rank < fallbackRank)) {
-                        fallback = resolved
-                        fallbackRank = rank
-                    }
+                    if (rank >= 0) fallbacks += RetainedFallback(rank, resolved)
                 } else {
                     val e = candidateError ?: InnerTubeException("${client.name}: no playable audio", unplayable = true)
                     playbackFailure(client.name, e)
-                    if (sameFileAs == null && countsForHealth(e)) recordClientFail(client.name, session)
+                    if (sameFileAs == null && countsForHealth(e)) recordClientFail(client.name, session, flight)
                     last = e
                     xlog("yt: ${client.name} failed (${failureStatus(e)})")
                 }
@@ -1171,29 +1382,48 @@ open class InnerTube(
             } catch (e: Exception) {
                 playbackFailure(client.name, e)
                 if (e is InnerTubeException && e.loginRequired) {
-                    if (fallback == null) {
+                    val liveFallback = pickLiveFallback(null, fallbacks)
+                    if (liveFallback == null) {
                         last = e
-                        stop = true
-                        break
+                    } else {
+                        selected = liveFallback
                     }
-                    selected = fallback
                     stop = true
                     break
                 }
                 // A track-specific playability refusal (geo/age/unplayable) says nothing about the client;
                 // transport and empty-format failures demote it on the third consecutive failure.
-                if (sameFileAs == null && countsForHealth(e)) recordClientFail(client.name, session)
+                if (sameFileAs == null && countsForHealth(e)) recordClientFail(client.name, session, flight)
                 last = e
                 xlog("yt: ${client.name} failed (${failureStatus(e)})")
             }
         }
-        val chosen = selected ?: fallback
+        fun pickLiveCandidate(): StreamInfo? = pickLiveFallback(selected, fallbacks)
+        val chosen = pickLiveCandidate()
         if (chosen == null) throw last ?: InnerTubeException("no playable stream", unplayable = true)
-        val bestFormat = computeBest(observed, chosen, support, exclude, videoId)
-        val finalInfo = chosen.copy(best = bestFormat)
+        val bestFormat = computeBest(observed, chosen, support, exclude, videoId, ledger)
+        val finalChosen = pickLiveCandidate() ?: throw (last ?: InnerTubeException("no playable stream", unplayable = true))
+        val finalBest = if (finalChosen === chosen) {
+            bestFormat
+        } else {
+            computeBest(observed, finalChosen, support, exclude, videoId, ledger)
+        }
+        val finalInfo = finalChosen.copy(best = finalBest)
         if (selected == null) playbackEvent("selected fallback itag=${finalInfo.itag}")
         finalInfo
     }
+
+    private fun pickLiveFallback(selected: StreamInfo?, fallbacks: List<RetainedFallback>): StreamInfo? {
+        val now = nowMs()
+        selected?.let { if (isInfoLiveNow(it, now)) return it }
+        for (candidate in fallbacks.sortedBy { it.rank }) {
+            if (isInfoLiveNow(candidate.info, now)) return candidate.info
+        }
+        return null
+    }
+
+    private fun isInfoLiveNow(info: StreamInfo, now: Long): Boolean =
+        info.expiresAtMs > maxOf(now, info.availableAtMs)
 
     private fun countsForHealth(e: Exception): Boolean =
         e !is InnerTubeException || e.playabilityStatus == null
@@ -1215,14 +1445,16 @@ open class InnerTube(
         name !in clientDemotedUntil
     }
 
-    private fun recordClientOk(name: String, session: SessionSnapshot) = platformLocked(healthLock) {
+    private fun recordClientOk(name: String, session: SessionSnapshot, flight: StreamFlight?) = platformLocked(healthLock) {
+        if (flight?.revoked == true) return@platformLocked
         if (healthSessionGeneration == session.generation && healthSupportRevision == session.supportRevision) {
             clientFails.remove(name)
             clientDemotedUntil.remove(name)
         }
     }
 
-    private fun recordClientFail(name: String, session: SessionSnapshot) = platformLocked(healthLock) {
+    private fun recordClientFail(name: String, session: SessionSnapshot, flight: StreamFlight?) = platformLocked(healthLock) {
+        if (flight?.revoked == true) return@platformLocked
         if (healthSessionGeneration == session.generation && healthSupportRevision == session.supportRevision) {
             pruneHealthLocked()
             val n = (clientFails[name] ?: 0) + 1
@@ -1234,8 +1466,28 @@ open class InnerTube(
         }
     }
 
-    private fun failureStatus(e: Exception): String =
+    private fun failureStatus(e: Exception): String = safeFailureCode(e)
+
+    private fun safeFailureCode(e: Exception): String =
         (e as? InnerTubeException)?.playabilityStatus?.takeIf { it in diagnosticStatuses } ?: "resolution_failed"
+
+    private fun sanitizeResolutionException(e: Exception): Exception {
+        if (e is CancellationException || e is StreamStaleException) return e
+        val status = (e as? InnerTubeException)?.playabilityStatus?.takeIf { it in diagnosticStatuses }
+        val code = status ?: "resolution_failed"
+        val unplayable = status == "LOGIN_REQUIRED" || (e as? InnerTubeException)?.unplayable == true
+        return InnerTubeException(
+            message = code,
+            unplayable = unplayable,
+            playabilityStatus = status,
+        )
+    }
+
+    private fun sanitizeResolutionThrowable(t: Throwable): Throwable = when (t) {
+        is CancellationException, is StreamStaleException, is Error -> t
+        is Exception -> sanitizeResolutionException(t)
+        else -> InnerTubeException("resolution_failed", unplayable = true)
+    }
 
     private suspend fun getPlayerBundle(ua: String): PlayerBundle {
         val cached = playerBundle
@@ -1257,7 +1509,6 @@ open class InnerTube(
                 ?: throw InnerTubeException("player id missing in iframe_api")
             var playerUrl = ""
             var code: String? = null
-            var lastErr: Throwable? = null
             for (variant in PLAYER_VARIANTS) {
                 val u = "https://www.youtube.com/s/player/$pid/$variant"
                 try {
@@ -1268,11 +1519,11 @@ open class InnerTube(
                     break
                 } catch (e: CancellationException) {
                     throw e
-                } catch (t: Throwable) {
-                    lastErr = t
+                } catch (_: Throwable) {
+                    // Try the next player variant; raw errors never escape the resolver boundary.
                 }
             }
-            val jsCode = code ?: throw InnerTubeException("player JS fetch failed: ${lastErr?.message}")
+            val jsCode = code ?: throw InnerTubeException("player_bundle_unavailable")
             val sts = STS_RE.find(jsCode)?.groupValues?.getOrNull(1).orEmpty()
             PlayerBundle(Platform.monoMs(), playerUrl, jsCode, sts).also { playerBundle = it }
         }
@@ -1284,8 +1535,8 @@ open class InnerTube(
         visitor: String?,
         session: SessionSnapshot,
     ): Pair<JsonElement, PlayerBundle?> {
-        val ck = if (c.supportsCookies) session.cookie else null
-        val sid = if (c.supportsCookies) session.sapisid else null
+        val ck = if (c.supportsCookies) session.cookie?.takeIf { it.isNotBlank() } else null
+        val sid = if (c.supportsCookies) session.sapisid?.takeIf { it.isNotBlank() } else null
         val useAuth = ck != null && sid != null
         val origin = "https://${c.host}"
         val bundle = if (c.requiresJs) getPlayerBundle(c.userAgent) else null
@@ -1329,13 +1580,105 @@ open class InnerTube(
             setBody(body.toString())
         }
         if (!resp.status.isSuccess()) throw InnerTubeException("${c.name}: HTTP ${resp.status.value}")
-        val r = json.parseToJsonElement(resp.bodyAsText())
+        val r = try {
+            json.parseToJsonElement(resp.bodyAsText())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            throw InnerTubeException("invalid_response")
+        }
         val status = r["playabilityStatus"]["status"].str
         if (status != "OK" && status != "CONTENT_CHECK_REQUIRED") {
-            val reason = r["playabilityStatus"]["reason"].str ?: ""
-            throw InnerTubeException("${c.name}: $status $reason".trim(), unplayable = true, playabilityStatus = status)
+            val safeStatus = status?.let { raw ->
+                if (raw in diagnosticStatuses) raw else "UNPLAYABLE"
+            }
+            throw InnerTubeException(safeStatus ?: "resolution_failed", unplayable = true, playabilityStatus = safeStatus)
         }
         return r to bundle
+    }
+
+    private sealed class StringField {
+        object Absent : StringField()
+        data class Value(val value: String) : StringField()
+        object Invalid : StringField()
+    }
+
+    private fun readStringField(obj: JsonObject, key: String): StringField {
+        if (!obj.containsKey(key)) return StringField.Absent
+        return when (val value = obj[key]) {
+            null -> StringField.Absent
+            is JsonNull -> StringField.Absent
+            is JsonPrimitive -> if (value.isString) StringField.Value(value.content) else StringField.Invalid
+            else -> StringField.Invalid
+        }
+    }
+
+    private fun normalizeStreamSource(element: JsonElement): AudioOfferSource? {
+        val obj = element as? JsonObject ?: return null
+        val directUrl = when (val direct = readStringField(obj, "url")) {
+            StringField.Invalid -> return null
+            StringField.Absent -> null
+            is StringField.Value -> direct.value.trim().takeIf { it.isNotEmpty() }
+        }
+        if (directUrl != null) {
+            if (!isTrustedStreamUrl(directUrl)) return null
+            return AudioOfferSource.Direct(directUrl)
+        }
+        val signatureField = readStringField(obj, "signatureCipher")
+        val cipherField = readStringField(obj, "cipher")
+        if (signatureField is StringField.Invalid || cipherField is StringField.Invalid) return null
+        val cipherText = when {
+            signatureField is StringField.Value && signatureField.value.isNotBlank() -> signatureField.value
+            cipherField is StringField.Value && cipherField.value.isNotBlank() -> cipherField.value
+            else -> return null
+        }
+        val parsed = parseCipherParams(cipherText)
+        val embeddedUrl = parsed["url"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (!isTrustedStreamUrl(embeddedUrl)) return null
+        val signature = if (parsed.containsKey("s")) {
+            val s = parsed["s"] ?: return null
+            if (s.isBlank()) return null
+            s
+        } else {
+            null
+        }
+        val sp = if (parsed.containsKey("sp")) {
+            val value = parsed["sp"] ?: return null
+            if (value.isBlank()) return null
+            value.trim()
+        } else {
+            "signature"
+        }
+        return AudioOfferSource.Cipher(embeddedUrl, sp, signature)
+    }
+
+    private data class UrlDeadlineRead(val valid: Boolean, val expiresAtMs: Long?)
+
+    private fun parseUrlDeadline(url: String): UrlDeadlineRead {
+        val raw = queryParam(url, "expire") ?: return UrlDeadlineRead(true, null)
+        val seconds = raw.trim().toLongOrNull()
+        if (raw.isBlank() || seconds == null || seconds <= 0L) return UrlDeadlineRead(false, null)
+        if (seconds > Long.MAX_VALUE / 1000L) return UrlDeadlineRead(false, null)
+        return UrlDeadlineRead(true, seconds * 1000L)
+    }
+
+    private fun hasProtectionSignal(element: JsonObject): Boolean {
+        for (key in DRM_KEYS) {
+            val value = element[key] ?: continue
+            if (value is JsonNull) continue
+            when (key) {
+                "encrypted" -> {
+                    if (value is JsonPrimitive && !value.isString && value.content == "false") continue
+                    return true
+                }
+                "drmFamilies" -> {
+                    if (value is JsonArray && value.isEmpty()) continue
+                    return true
+                }
+                else -> return true
+            }
+        }
+        return false
     }
 
     private fun parseAudioOffers(response: JsonElement, videoId: String): List<AudioOffer> =
@@ -1343,10 +1686,7 @@ open class InnerTube(
 
     private fun parseAudioOffer(element: JsonElement, videoId: String): AudioOffer? {
         if (element !is JsonObject) return null
-        for (key in DRM_KEYS) {
-            val value = element[key]
-            if (value != null && value !is JsonNull) return null
-        }
+        if (hasProtectionSignal(element)) return null
         val mime = element["mimeType"].str?.trim() ?: return null
         val parts = mime.split(';')
         val mimeType = parts[0].trim().lowercase()
@@ -1410,8 +1750,14 @@ open class InnerTube(
         val indexEnd: Long = if (indexRangeEl == null || indexRangeEl is JsonNull) {
             0L
         } else {
+            if (indexRangeEl !is JsonObject) return null
             val end = indexRangeEl["end"].long ?: return null
             if (end < 0L || end == Long.MAX_VALUE) return null
+            val startEl = indexRangeEl["start"]
+            if (startEl != null && startEl !is JsonNull) {
+                val start = startEl.long ?: return null
+                if (start < 0L || start > end) return null
+            }
             val exclusive = end + 1L
             if (exclusive > contentLength) return null
             exclusive
@@ -1446,6 +1792,14 @@ open class InnerTube(
             if (value < 0L || value > MAX_SAMPLE_RATE_HZ) return null
             value.toInt()
         }
+        if (codec == "aac" && sampleRateHz > 0) {
+            val inEnvelope = when (profile) {
+                "lc" -> sampleRateHz == 44_100 || sampleRateHz == 48_000
+                "he" -> sampleRateHz in 8_000..48_000
+                else -> false
+            }
+            if (!inEnvelope) return null
+        }
         val lastModifiedEl = element["lastModified"]
         val lastModified: String? = if (lastModifiedEl == null || lastModifiedEl is JsonNull) {
             null
@@ -1456,22 +1810,16 @@ open class InnerTube(
             } else {
                 lastModifiedEl.content.takeIf { it.toLongOrNull() != null } ?: return null
             }
-            text.trim().takeIf { it.isNotEmpty() }
+            text.trim().takeIf { it.isNotEmpty() } ?: return null
         }
         val durationEl = element["approxDurationMs"]
         if (durationEl != null && durationEl !is JsonNull) {
             val duration = durationEl.long ?: return null
             if (duration < 0L || duration > MAX_DURATION_MS) return null
         }
-        val rawUrl = element["url"].str?.trim()?.takeIf { it.isNotEmpty() }
-        val cipherText = element["signatureCipher"].str?.takeIf { it.isNotBlank() }
-            ?: element["cipher"].str?.takeIf { it.isNotBlank() }
-        val embeddedUrl = when {
-            rawUrl != null -> rawUrl
-            cipherText != null -> parseCipherParams(cipherText)["url"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            else -> return null
-        }
-        if (!isTrustedStreamUrl(embeddedUrl)) return null
+        val source = normalizeStreamSource(element) ?: return null
+        val urlDeadline = parseUrlDeadline(source.url)
+        if (!urlDeadline.valid) return null
         val format = AudioFormat(
             codec = codec,
             container = container,
@@ -1490,7 +1838,7 @@ open class InnerTube(
             indexEnd = indexEnd,
             lastModified = lastModified,
         )
-        return AudioOffer(format, identity, element)
+        return AudioOffer(format, identity, element, source, urlDeadline.expiresAtMs)
     }
 
     private fun isSupportedOffer(format: AudioFormat, support: StreamSupport): Boolean = when {
@@ -1501,6 +1849,54 @@ open class InnerTube(
             else -> false
         }
         else -> false
+    }
+
+    private fun checkedAddMs(base: Long, delta: Long): Long? {
+        if (delta < 0L || base > Long.MAX_VALUE - delta) return null
+        return base + delta
+    }
+
+    private fun checkedAddSeconds(base: Long, seconds: Long): Long? {
+        if (seconds < 0L) return null
+        if (seconds > Long.MAX_VALUE / 1000L) return null
+        return checkedAddMs(base, seconds * 1000L)
+    }
+
+    private fun responseTiming(response: JsonElement, receivedAt: Long): ResponseTiming {
+        val expiresEl = response["streamingData"]["expiresInSeconds"]
+        val seconds: Long = if (expiresEl == null || expiresEl is JsonNull) {
+            DEFAULT_RESPONSE_EXPIRES_SECONDS
+        } else {
+            val value = expiresEl.long
+            if (value == null || value < 0L) return ResponseTiming(false, receivedAt, 0L, 0L)
+            value
+        }
+        val expiresAt = checkedAddSeconds(receivedAt, seconds)
+            ?: return ResponseTiming(false, receivedAt, 0L, 0L)
+        val availableAt = checkedAddMs(receivedAt, adWaitMs(response))
+            ?: return ResponseTiming(false, receivedAt, 0L, 0L)
+        return ResponseTiming(true, receivedAt, expiresAt, availableAt)
+    }
+
+    private fun responseVideoIdMatches(response: JsonElement, expected: String): Boolean {
+        val root = response as? JsonObject ?: return true
+        if (!root.containsKey("videoDetails")) return true
+        val details = root["videoDetails"]
+        if (details is JsonNull) return true
+        if (details !is JsonObject) return false
+        if (!details.containsKey("videoId")) return true
+        val raw = details["videoId"]
+        return raw is JsonPrimitive && raw.isString && raw.content.isNotBlank() && raw.content == expected
+    }
+
+    private fun offerExpiresAtMs(offer: AudioOffer, timing: ResponseTiming): Long? {
+        if (!timing.valid) return null
+        return offer.urlExpiresAtMs?.let { minOf(it, timing.expiresAtMs) } ?: timing.expiresAtMs
+    }
+
+    private fun isOfferLiveAt(offer: AudioOffer, timing: ResponseTiming, now: Long): Boolean {
+        val expiresAt = offerExpiresAtMs(offer, timing) ?: return false
+        return expiresAt > maxOf(now, timing.availableAtMs)
     }
 
     private fun responseDurationMs(response: JsonElement): Long {
@@ -1515,9 +1911,9 @@ open class InnerTube(
         offer: AudioOffer,
         response: JsonElement,
         resolvedUrl: String,
+        timing: ResponseTiming,
+        expiresAtMs: Long,
     ): StreamInfo {
-        val now = nowMs()
-        val expires = response["streamingData"]["expiresInSeconds"].long ?: 21600L
         val durationMs = offer.raw["approxDurationMs"].long ?: responseDurationMs(response)
         return StreamInfo(
             videoId = videoId,
@@ -1529,8 +1925,8 @@ open class InnerTube(
             indexEnd = offer.identity.indexEnd,
             client = client.name,
             userAgent = client.userAgent,
-            availableAtMs = now + adWaitMs(response),
-            expiresAtMs = now + expires * 1000L,
+            availableAtMs = timing.availableAtMs,
+            expiresAtMs = expiresAtMs,
             loudnessDb = (offer.raw["loudnessDb"] as? JsonPrimitive)?.content?.toDoubleOrNull(),
             codec = offer.format.codec,
             container = offer.format.container,
@@ -1549,19 +1945,10 @@ open class InnerTube(
         return 0L
     }
 
-    private fun rawNeedsChallengeSolve(raw: JsonElement): Boolean {
-        val rawUrl = raw["url"].str?.trim()?.takeIf { it.isNotEmpty() }
-        var baseUrl: String
-        var sigParam: String? = null
-        if (rawUrl != null) {
-            baseUrl = rawUrl
-        } else {
-            val cipher = raw["signatureCipher"].str ?: raw["cipher"].str ?: return false
-            val parsed = parseCipherParams(cipher)
-            baseUrl = parsed["url"] ?: return false
-            sigParam = parsed["s"]?.ifBlank { null }
-        }
-        return sigParam != null || queryParam(baseUrl, "n") != null
+    private fun rawNeedsChallengeSolve(raw: JsonElement): Boolean = when (val source = normalizeStreamSource(raw)) {
+        null -> false
+        is AudioOfferSource.Direct -> queryParam(source.url, "n") != null
+        is AudioOfferSource.Cipher -> source.signature != null || queryParam(source.url, "n") != null
     }
 
     private suspend fun computeBest(
@@ -1570,17 +1957,24 @@ open class InnerTube(
         support: StreamSupport,
         exclude: Set<FileIdentity>,
         videoId: String,
+        ledger: ResolutionLedger,
     ): AudioFormat {
+        data class BestCandidate(
+            val entry: ObservedResponse,
+            val offer: AudioOffer,
+            val bitrate: Long,
+            val isOpus: Boolean,
+        )
         val candidates = mutableListOf<BestCandidate>()
         for (entry in observed) {
+            if (!entry.timing.valid) continue
             for (offer in entry.offers) {
                 if (offer.identity.videoId != videoId) continue
                 if (offer.identity in exclude) continue
                 if (!isSupportedOffer(offer.format, support)) continue
                 candidates += BestCandidate(
+                    entry = entry,
                     offer = offer,
-                    client = entry.client,
-                    bundle = entry.bundle,
                     bitrate = rawBitrate(offer.raw),
                     isOpus = offer.format.isWebmOpus(),
                 )
@@ -1592,61 +1986,97 @@ open class InnerTube(
         )
         var solvesLeft = MAX_BEST_SOLVES
         for (candidate in candidates) {
-            if (candidate.offer.identity == selected.identity) return candidate.offer.format
+            when (val prior = ledger.get(candidate.entry, candidate.offer)) {
+                is OfferOutcome.Resolved -> {
+                    if (isInfoLiveNow(prior.info, nowMs())) return prior.info.format
+                    continue
+                }
+                is OfferOutcome.Failed -> continue
+                null -> Unit
+            }
+            if (!isOfferLiveAt(candidate.offer, candidate.entry.timing, nowMs())) continue
             val needsSolver = jsSolver != null && rawNeedsChallengeSolve(candidate.offer.raw)
             if (needsSolver) {
                 if (solvesLeft <= 0) continue
                 solvesLeft -= 1
             }
             try {
-                val url = resolveFormatUrl(candidate.client.name, candidate.offer.raw, candidate.bundle)
-                if (!isTrustedStreamUrl(url)) continue
-                return candidate.offer.format
+                val url = resolveFormatUrl(candidate.entry.client.name, candidate.offer, candidate.entry.bundle)
+                if (!isTrustedStreamUrl(url)) {
+                    throw InnerTubeException("${candidate.entry.client.name}: untrusted stream host")
+                }
+                val checkedAt = nowMs()
+                val expiresAt = offerExpiresAtMs(candidate.offer, candidate.entry.timing)
+                    ?: throw InnerTubeException("${candidate.entry.client.name}: invalid stream deadline", unplayable = true)
+                if (expiresAt <= maxOf(checkedAt, candidate.entry.timing.availableAtMs)) {
+                    throw InnerTubeException("${candidate.entry.client.name}: expired stream", unplayable = true)
+                }
+                val info = buildStreamInfo(
+                    videoId = videoId,
+                    client = candidate.entry.client,
+                    offer = candidate.offer,
+                    response = candidate.entry.response,
+                    resolvedUrl = url,
+                    timing = candidate.entry.timing,
+                    expiresAtMs = expiresAt,
+                )
+                ledger.put(candidate.entry, candidate.offer, OfferOutcome.Resolved(info))
+                return info.format
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                ledger.put(candidate.entry, candidate.offer, OfferOutcome.Failed(e))
                 // A prospective winner with an unusable URL is not a usable best candidate.
             }
         }
         return selected.format
     }
 
-    private suspend fun resolveFormatUrl(clientName: String, format: JsonElement, bundle: PlayerBundle?): String {
-        val rawUrl = format["url"].str
-        var baseUrl: String
-        var sp = "signature"
-        var sigParam: String? = null
-        if (rawUrl != null) {
-            baseUrl = rawUrl
-        } else {
-            val cipher = format["signatureCipher"].str ?: format["cipher"].str
-                ?: throw InnerTubeException("$clientName: missing stream URL", unplayable = true)
-            val parsed = parseCipherParams(cipher)
-            baseUrl = parsed["url"] ?: throw InnerTubeException("$clientName: missing cipher url", unplayable = true)
-            sp = parsed["sp"]?.ifBlank { null } ?: "signature"
-            sigParam = parsed["s"]?.ifBlank { null }
-        }
+    private suspend fun resolveFormatUrl(clientName: String, offer: AudioOffer, bundle: PlayerBundle?): String =
+        resolveSourceUrl(clientName, offer.source, bundle)
 
+    private suspend fun resolveFormatUrl(clientName: String, format: JsonElement, bundle: PlayerBundle?): String {
+        val source = normalizeStreamSource(format)
+            ?: throw InnerTubeException("$clientName: missing or malformed stream URL", unplayable = true)
+        return resolveSourceUrl(clientName, source, bundle)
+    }
+
+    private suspend fun resolveSourceUrl(clientName: String, source: AudioOfferSource, bundle: PlayerBundle?): String {
+        val baseUrl = source.url
+        val cipher = source as? AudioOfferSource.Cipher
+        val sigParam = cipher?.signature
+        val sp = cipher?.sp ?: "signature"
         val nParam = queryParam(baseUrl, "n")
         if (sigParam == null && nParam == null) return baseUrl
-        val solver = jsSolver ?: return baseUrl
-        val pb = bundle ?: throw InnerTubeException("$clientName: challenge present without player bundle")
-
+        if (sigParam == null) {
+            val challenge = nParam ?: return baseUrl
+            val solver = jsSolver ?: return baseUrl
+            val pb = bundle ?: throw InnerTubeException("$clientName: challenge present without player bundle", unplayable = true)
+            val (nMap, _) = solver.solve(
+                playerKey = pb.playerUrl,
+                getPlayerJs = { pb.code },
+                nChallenges = listOf(challenge),
+                sigChallenges = emptyList(),
+            )
+            val solvedN = nMap[challenge]?.takeIf { value -> value.isNotBlank() } ?: return baseUrl
+            return replaceQueryParams(baseUrl, mapOf("n" to solvedN))
+        }
+        val solver = jsSolver ?: throw InnerTubeException("$clientName: signature solver unavailable", unplayable = true)
+        val pb = bundle ?: throw InnerTubeException("$clientName: challenge present without player bundle", unplayable = true)
         val (nMap, sigMap) = solver.solve(
             playerKey = pb.playerUrl,
             getPlayerJs = { pb.code },
             nChallenges = listOfNotNull(nParam),
             sigChallenges = listOfNotNull(sigParam),
         )
+        val solvedSig = sigMap[sigParam]?.takeIf { value -> value.isNotBlank() }
+            ?: throw InnerTubeException("$clientName: sig solve failed", unplayable = true)
         val updates = LinkedHashMap<String, String>()
-        if (sigParam != null) {
-            val solved = sigMap[sigParam] ?: throw InnerTubeException("$clientName: sig solve failed")
-            updates[sp] = solved
-        }
+        updates[sp] = solvedSig
         if (nParam != null) {
-            nMap[nParam]?.let { updates["n"] = it }
+            nMap[nParam]?.takeIf { value -> value.isNotBlank() }?.let { updates["n"] = it }
         }
-        return if (updates.isEmpty()) baseUrl else replaceQueryParams(baseUrl, updates)
+        return replaceQueryParams(baseUrl, updates)
     }
 
     /**
@@ -1725,6 +2155,7 @@ open class InnerTube(
         mobileLyrics: Boolean = false,
         continuationToken: String? = null,
         session: SessionSnapshot? = null,
+        language: String? = null,
         fill: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit,
     ): JsonElement {
         val snapshot = session ?: sessionSnapshot()
@@ -1733,15 +2164,15 @@ open class InnerTube(
                 putJsonObject("client") {
                     put("clientName", if (mobileLyrics) "ANDROID_MUSIC" else "WEB_REMIX")
                     put("clientVersion", if (mobileLyrics) "7.21.50" else REMIX_VERSION)
-                    put("hl", hl)
+                    put("hl", requestHl(language))
                     put("gl", gl)
                     requestVisitor?.let { put("visitorData", it) }
                 }
             }
             fill()
         }
-        val ck = snapshot.cookie
-        val sid = snapshot.sapisid
+        val ck = snapshot.cookie?.takeIf { it.isNotBlank() }
+        val sid = snapshot.sapisid?.takeIf { it.isNotBlank() }
         val authorizedCall = authenticated && ck != null && sid != null
         val resp = http.post("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false") {
             if (continuationToken != null) {
@@ -1933,6 +2364,8 @@ open class InnerTube(
         private const val MAX_SAMPLE_RATE_HZ = 384_000L
         private const val MAX_DURATION_MS = 24L * 60L * 60L * 1000L
         private const val MAX_BEST_SOLVES = 2
+        private const val MAX_STALE_RETRIES = 2
+        private const val DEFAULT_RESPONSE_EXPIRES_SECONDS = 21600L
         private const val MAX_TITLE_CHARS = 512
         private const val MAX_ARTIST_CHARS = 256
         private const val MAX_ARTISTS = 16
@@ -1940,7 +2373,15 @@ open class InnerTube(
         private const val MAX_ARTIST_ID_CHARS = 128
         private const val MAX_ARTWORK_URL_CHARS = 2048
         private val WEBM_ITAG_SET = setOf(774, 251, 250, 249)
-        private val DRM_KEYS = listOf("drm", "drmParams", "licenseInfos", "licenseInfo", "contentProtection", "encrypted")
+        private val DRM_KEYS = listOf(
+            "drm",
+            "drmParams",
+            "drmFamilies",
+            "licenseInfos",
+            "licenseInfo",
+            "contentProtection",
+            "encrypted",
+        )
         /** High-bitrate Opus itags that only a Premium-eligible authenticated session returns. */
         val PREMIUM_ITAGS: Set<Int> = setOf(774, 141)
         fun isPremiumItag(itag: Int): Boolean = itag == 774 || itag == 141
@@ -1989,7 +2430,10 @@ open class InnerTube(
                     }
                 }
             }
-            if (artists.isEmpty()) it["shortBylineText"].text()?.let { a -> artists += a }
+            if (artists.isEmpty()) it["shortBylineText"].text()?.let { a ->
+                artists += a
+                artistIds += ""
+            }
             val dur = it["lengthText"].text()?.trim()?.takeIf { d -> DURATION.matches(d) }?.let { d -> parseDuration(d) } ?: 0
             return Song(
                 videoId, title, artists, artistIds, dur,

@@ -5,16 +5,30 @@ import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import win.milmanart.xmusic.Lang
 
 class InnerTubeTrackLookupTest {
     private fun jsonHeaders() = headersOf(HttpHeaders.ContentType, "application/json")
+
+    private data class RecordedRequest(val method: String, val path: String, val body: String)
 
     private fun renderer(
         videoId: String? = "vidLookup01",
@@ -26,6 +40,7 @@ class InnerTubeTrackLookupTest {
         length: String? = "3:45",
         thumb: String? = "https://lh3.googleusercontent.com/art=w60-h60",
         unplayable: Boolean = false,
+        playable: Boolean? = null,
         navVideoId: String? = videoId,
     ): String {
         val fields = mutableListOf<String>()
@@ -44,6 +59,7 @@ class InnerTubeTrackLookupTest {
         if (length != null) fields += "\"lengthText\": {\"simpleText\": \"$length\"}"
         if (thumb != null) fields += "\"thumbnail\": {\"thumbnails\": [{\"url\": \"$thumb\", \"width\": 60, \"height\": 60}]}"
         if (unplayable) fields += "\"unplayableText\": {\"runs\": [{\"text\": \"Unavailable\"}]}"
+        if (playable != null) fields += "\"isPlayable\": $playable"
         if (navVideoId != null) fields += "\"navigationEndpoint\": {\"watchEndpoint\": {\"videoId\": \"$navVideoId\"}}"
         return "{${fields.joinToString(", ")}}"
     }
@@ -65,20 +81,58 @@ class InnerTubeTrackLookupTest {
     private fun playlistJson(vararg entries: String): String =
         """{"playlistPanelRenderer": {"contents": [${entries.joinToString(", ")}]}}"""
 
-    private fun nextEngine(response: String, requests: MutableList<String>? = null): MockEngine =
+    private fun nextEngine(response: String, requests: MutableList<RecordedRequest>? = null): MockEngine =
         MockEngine { request ->
             val path = request.url.encodedPath
-            if (path == "/youtubei/v1/next") {
-                requests?.add("${request.method.value} $path")
-                respond(response, HttpStatusCode.OK, jsonHeaders())
-            } else {
-                respond("{}", HttpStatusCode.OK, jsonHeaders())
+            val body = (request.body as? TextContent)?.text.orEmpty()
+            requests?.add(RecordedRequest(request.method.value, path, body))
+            if (request.method.value != "POST" || path != "/youtubei/v1/next") {
+                throw AssertionError("unexpected request: ${request.method.value} $path")
             }
+            respond(response, HttpStatusCode.OK, jsonHeaders())
         }
+
+    private fun catalogEngine(
+        responses: Map<String, String>,
+        requests: MutableList<RecordedRequest>? = null,
+        onRequest: suspend (RecordedRequest) -> Unit = {},
+    ): MockEngine = MockEngine { request ->
+        val path = request.url.encodedPath
+        val body = (request.body as? TextContent)?.text.orEmpty()
+        val recorded = RecordedRequest(request.method.value, path, body)
+        requests?.add(recorded)
+        if (request.method.value != "POST") throw AssertionError("unexpected method: ${request.method.value}")
+        onRequest(recorded)
+        val content = responses[path] ?: throw AssertionError("unexpected request: ${request.method.value} $path")
+        respond(content, HttpStatusCode.OK, jsonHeaders())
+    }
+
+    private fun bodyHl(body: String): String? {
+        val client = Json.parseToJsonElement(body).jsonObject["context"]?.jsonObject?.get("client")?.jsonObject
+        return (client?.get("hl") as? JsonPrimitive)?.content
+    }
+
+    private fun artistSearchRow(id: String, name: String): String =
+        """{"musicResponsiveListItemRenderer":{"navigationEndpoint":{"browseEndpoint":{"browseId":"$id","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_ARTIST"}}}},"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"$name"}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[]}}}]}}"""
+
+    private fun searchResponse(vararg rows: String): String = """{"contents":[${rows.joinToString(",")}]}"""
+
+    private val artistBrowseResponse =
+        """{"header":{"musicResponsiveHeaderRenderer":{"title":{"runs":[{"text":"Artist"}]}}},"contents":[]}"""
+
+    private fun assertLookupRequest(request: RecordedRequest, videoId: String) {
+        assertEquals("POST", request.method)
+        assertEquals("/youtubei/v1/next", request.path)
+        val body = Json.parseToJsonElement(request.body).jsonObject
+        assertEquals(videoId, (body["videoId"] as? JsonPrimitive)?.content)
+        assertEquals(true, (body["isAudioOnly"] as? JsonPrimitive)?.boolean)
+        assertEquals(true, (body["enablePersistentPlaylistPanel"] as? JsonPrimitive)?.boolean)
+        assertEquals("AUTOMIX_SETTING_NORMAL", (body["tunerSettingValue"] as? JsonPrimitive)?.content)
+    }
 
     @Test
     fun wrappedPrimarySelectionReturnsCounterpartAndAlignedFields() = runBlocking {
-        val requests = mutableListOf<String>()
+        val requests = mutableListOf<RecordedRequest>()
         val response = panelJson(
             wrapped(
                 renderer(
@@ -108,7 +162,8 @@ class InnerTubeTrackLookupTest {
             assertEquals("MPREone", song.albumId)
             assertEquals("vidCounter1", song.counterpartId)
             assertEquals("https://lh3.googleusercontent.com/art=w544-h544", song.thumb)
-            assertEquals(listOf("POST /youtubei/v1/next"), requests)
+            assertEquals(1, requests.size)
+            assertLookupRequest(requests.single(), "vidLookup01")
         } finally {
             http.close()
         }
@@ -116,6 +171,7 @@ class InnerTubeTrackLookupTest {
 
     @Test
     fun plainPrimarySelectionWorksUnderPlaylistPanelRenderer() = runBlocking {
+        val requests = mutableListOf<RecordedRequest>()
         val response = playlistJson(
             plain(
                 renderer(
@@ -130,7 +186,7 @@ class InnerTubeTrackLookupTest {
                 ),
             ),
         )
-        val http = HttpClient(nextEngine(response))
+        val http = HttpClient(nextEngine(response, requests))
         try {
             val yt = InnerTube(http)
             val song = yt.lookupTrack("vidPlain001")
@@ -143,19 +199,22 @@ class InnerTubeTrackLookupTest {
             assertNull(song.albumId)
             assertNull(song.counterpartId)
             assertEquals("https://i.ytimg.com/vi/plain/hqdefault.jpg", song.thumb)
+            assertEquals(1, requests.size)
+            assertLookupRequest(requests.single(), "vidPlain001")
         } finally {
             http.close()
         }
     }
 
     @Test
-    fun duplicateTitlePicksExactVideoIdBeforeDedupeAndNoFallbackToAnotherTrack() = runBlocking {
+    fun duplicateTitleAndArtistPicksExactVideoIdBeforeDedupeAndNoFallbackToAnotherTrack() = runBlocking {
+        val requests = mutableListOf<RecordedRequest>()
         val response = panelJson(
             wrapped(
                 renderer(
                     videoId = "vidOther001",
                     title = "Exact Song",
-                    artistName = "Wrong Artist",
+                    artistName = "Shared Artist",
                     artistId = "UCwrong",
                     albumName = "Wrong Album",
                     albumId = "MPREwrong",
@@ -165,24 +224,31 @@ class InnerTubeTrackLookupTest {
                 renderer(
                     videoId = "vidLookup01",
                     title = "Exact Song",
-                    artistName = "Target Artist",
+                    artistName = "Shared Artist",
                     artistId = "UCtarget",
                     albumName = "Target Album",
                     albumId = "MPREtarget",
                 ),
             ),
         )
-        val http = HttpClient(nextEngine(response))
+        val http = HttpClient(nextEngine(response, requests))
         try {
             val yt = InnerTube(http)
             val exact = yt.lookupTrack("vidLookup01")
             assertNotNull(exact)
-            assertEquals("Target Artist", exact.artists.single())
+            assertEquals("vidLookup01", exact.videoId)
+            assertEquals("Exact Song", exact.title)
+            assertEquals(listOf("Shared Artist"), exact.artists)
             assertEquals(listOf("UCtarget"), exact.artistIds)
             assertEquals("Target Album", exact.album)
             assertEquals("MPREtarget", exact.albumId)
+            assertEquals(1, requests.size)
+            assertLookupRequest(requests.single(), "vidLookup01")
 
-            assertNull(yt.lookupTrack("vidMissing01"), "an absent id must never fall back to another track with the same title")
+            assertNull(yt.lookupTrack("vidAbsent01"), "an absent valid 11-character id must never fall back to another track")
+            assertEquals(2, requests.size, "the absent id lookup must still issue its own panel request")
+            assertLookupRequest(requests[0], "vidLookup01")
+            assertLookupRequest(requests[1], "vidAbsent01")
         } finally {
             http.close()
         }
@@ -214,17 +280,134 @@ class InnerTubeTrackLookupTest {
     }
 
     @Test
+    fun sameIdDecoyOutsidePanelAndNestedEntriesAreIgnored() = runBlocking {
+        val decoy = plain(
+            renderer(
+                videoId = "vidLookup01",
+                title = "Decoy Song",
+                artistName = "Decoy Artist",
+                artistId = "UCdecoy",
+                albumName = "Decoy Album",
+                albumId = "MPREdecoy",
+            ),
+        )
+        val target = plain(
+            renderer(
+                videoId = "vidLookup01",
+                title = "Panel Song",
+                artistName = "Panel Artist",
+                artistId = "UCpanel",
+                albumName = "Panel Album",
+                albumId = "MPREpanel",
+            ),
+        )
+        val nestedDecoy = """{"musicResponsiveListItemRenderer": ${plain(
+            renderer(
+                videoId = "vidLookup01",
+                title = "Nested Decoy",
+                artistName = "Nested Artist",
+                albumName = "Nested Album",
+            ),
+        )}}"""
+        val response = """{"decoy": $decoy, "contents": [$nestedDecoy, $target]}"""
+        val http = HttpClient(nextEngine(response))
+        try {
+            val song = InnerTube(http).lookupTrack("vidLookup01")
+            assertNotNull(song)
+            assertEquals("Panel Song", song.title)
+            assertEquals("Panel Album", song.album)
+            assertEquals("MPREpanel", song.albumId)
+            assertEquals("UCpanel", song.artistIds.single())
+        } finally {
+            http.close()
+        }
+
+        val playlistResponse = """{"decoy": $decoy, "playlistPanelRenderer": {"contents": [$target]}}"""
+        val httpPlaylist = HttpClient(nextEngine(playlistResponse))
+        try {
+            val song = InnerTube(httpPlaylist).lookupTrack("vidLookup01")
+            assertNotNull(song)
+            assertEquals("Panel Song", song.title)
+        } finally {
+            httpPlaylist.close()
+        }
+    }
+
+    @Test
+    fun explicitIsPlayableFalseRefusesRowEvenWithoutUnplayableText() = runBlocking {
+        val disabled = plain(
+            renderer(
+                videoId = "vidLookup01",
+                title = "Disabled Song",
+                playable = false,
+            ),
+        )
+        val enabled = plain(
+            renderer(
+                videoId = "vidLookup01",
+                title = "Enabled Song",
+            ),
+        )
+        val http = HttpClient(nextEngine(panelJson(disabled, enabled)))
+        try {
+            assertNull(InnerTube(http).lookupTrack("vidLookup01"), "an explicit isPlayable=false row is refused")
+        } finally {
+            http.close()
+        }
+
+        val disabledWrapped = panelJson(
+            wrapped(
+                renderer(videoId = "vidLookup01", title = "Disabled Wrapped", playable = false),
+            ),
+        )
+        val httpWrapped = HttpClient(nextEngine(disabledWrapped))
+        try {
+            assertNull(InnerTube(httpWrapped).lookupTrack("vidLookup01"))
+        } finally {
+            httpWrapped.close()
+        }
+    }
+
+    @Test
+    fun conflictingOrMalformedNavigationIdIsRejected() = runBlocking {
+        val conflicting = panelJson(
+            plain(renderer(videoId = "vidLookup01", title = "Exact Song", navVideoId = "vidOther001")),
+        )
+        val httpConflict = HttpClient(nextEngine(conflicting))
+        try {
+            assertNull(InnerTube(httpConflict).lookupTrack("vidLookup01"))
+        } finally {
+            httpConflict.close()
+        }
+
+        val numericNav = panelJson(
+            plain(
+                """{"videoId": "vidLookup01", "title": {"runs": [{"text": "Exact Song"}]}, "longBylineText": {"runs": []}, "navigationEndpoint": {"watchEndpoint": {"videoId": 12345}}}""",
+            ),
+        )
+        val httpNumeric = HttpClient(nextEngine(numericNav))
+        try {
+            assertNull(InnerTube(httpNumeric).lookupTrack("vidLookup01"))
+        } finally {
+            httpNumeric.close()
+        }
+    }
+
+    @Test
     fun invalidIdsUnplayableAndUntrustedArtworkAreRejected() = runBlocking {
-        val requests = mutableListOf<String>()
+        val requests = mutableListOf<RecordedRequest>()
         val response = panelJson(plain(renderer(videoId = "vidLookup01", unplayable = true)))
         val http = HttpClient(nextEngine(response, requests))
         try {
             val yt = InnerTube(http)
             assertNull(yt.lookupTrack("bad"), "invalid ids are rejected before any request")
             assertNull(yt.lookupTrack("also-bad"), "invalid ids are rejected before any request")
+            assertNull(yt.lookupTrack("vidAbsent011"), "12-character ids are rejected before any request")
             assertTrue(requests.isEmpty(), "invalid lookup ids must not issue HTTP")
 
             assertNull(yt.lookupTrack("vidLookup01"), "unplayable primary entries are rejected")
+            assertEquals(1, requests.size)
+            assertLookupRequest(requests.single(), "vidLookup01")
         } finally {
             http.close()
         }
@@ -255,24 +438,224 @@ class InnerTubeTrackLookupTest {
     }
 
     @Test
-    fun artistNameAndIdPositionsStayAlignedAndTextIsBounded() = runBlocking {
+    fun shortBylineOnlyGetsAnAlignedEmptyArtistId() = runBlocking {
+        val raw = """{"videoId": "vidLookup01", "title": {"runs": [{"text": "Short Song"}]},
+            "shortBylineText": {"runs": [{"text": "Short Artist"}]},
+            "lengthText": {"simpleText": "3:00"}}"""
+        val http = HttpClient(nextEngine(panelJson(plain(raw))))
+        try {
+            val song = InnerTube(http).lookupTrack("vidLookup01")
+            assertNotNull(song)
+            assertEquals(listOf("Short Artist"), song.artists)
+            assertEquals(listOf(""), song.artistIds)
+            assertEquals(song.artists.size, song.artistIds.size)
+            assertEquals(180_000L, song.durationMs)
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun artistNameAndIdPositionsStayAlignedAndOverlongIdsBecomeEmptyPlaceholders() = runBlocking {
         val longTitle = "x".repeat(700)
+        val longId = "UC" + "x".repeat(130)
         val aligned = """{"videoId": "vidLookup01", "title": {"runs": [{"text": "$longTitle"}]}, "longBylineText": {"runs": [
             {"text": "Artist One", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCone", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}},
-            {"text": "Artist Two", "navigationEndpoint": {"browseEndpoint": {"browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}
+            {"text": "Artist Two", "navigationEndpoint": {"browseEndpoint": {"browseId": "$longId", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}},
+            {"text": "Artist Three", "navigationEndpoint": {"browseEndpoint": {"browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}
         ]}, "lengthText": {"simpleText": "4:05"}, "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/x/hqdefault=w60-h60.jpg", "width": 60, "height": 60}]}}"""
         val http = HttpClient(nextEngine(panelJson(plain(aligned))))
         try {
             val song = InnerTube(http).lookupTrack("vidLookup01")
             assertNotNull(song)
-            assertEquals(listOf("Artist One", "Artist Two"), song.artists)
-            assertEquals(listOf("UCone", ""), song.artistIds)
+            assertEquals(listOf("Artist One", "Artist Two", "Artist Three"), song.artists)
+            assertEquals(listOf("UCone", "", ""), song.artistIds)
             assertEquals(song.artists.size, song.artistIds.size)
+            assertFalse(song.artistIds.any { it.length > 128 }, "overlong ids must not be truncated into another identifier")
             assertEquals(245_000L, song.durationMs)
             assertTrue(song.title.length <= 512, "returned title must be bounded")
             assertEquals("https://i.ytimg.com/vi/x/hqdefault=w544-h544.jpg", song.thumb)
         } finally {
             http.close()
+        }
+    }
+
+    @Test
+    fun findTrackArtistReturnsNullForMultipleDistinctExactNormalizedIds() = runBlocking {
+        suspend fun runSearch(vararg rows: String): String? {
+            val requests = mutableListOf<RecordedRequest>()
+            val http = HttpClient(
+                catalogEngine(mapOf("/youtubei/v1/search" to searchResponse(*rows)), requests),
+            )
+            try {
+                val result = InnerTube(http).findTrackArtist("Alex")
+                assertEquals(1, requests.size)
+                assertEquals("/youtubei/v1/search", requests.single().path)
+                return result
+            } finally {
+                http.close()
+            }
+        }
+
+        assertNull(
+            runSearch(artistSearchRow("UCone", "Alex"), artistSearchRow("UCtwo", "  alex  ")),
+            "multiple distinct exact normalized-name artist ids are ambiguous",
+        )
+        assertEquals(
+            "UCone",
+            runSearch(artistSearchRow("UCone", "Alex"), artistSearchRow("UCone", "ALEX")),
+            "one distinct id repeated is unambiguous",
+        )
+        assertEquals(
+            "UCtwo",
+            runSearch(artistSearchRow("UCother", "Alex Band"), artistSearchRow("UCtwo", "  alex ")),
+            "non-exact titles do not participate in ambiguity",
+        )
+        assertNull(runSearch(artistSearchRow("UCother", "Alex Band")))
+        assertNull(runSearch())
+    }
+
+    @Test
+    fun catalogMetadataBindsExpectedGenerationAndExplicitLanguage() = runBlocking {
+        val previousLang = Lang.current
+        val requests = mutableListOf<RecordedRequest>()
+        val panelResponse = panelJson(
+            plain(renderer(videoId = "vidLookup01", title = "Exact Song")),
+        )
+        val searchBody = searchResponse(artistSearchRow("UCone", "Alex"))
+        val engine = catalogEngine(
+            mapOf(
+                "/youtubei/v1/next" to panelResponse,
+                "/youtubei/v1/browse" to artistBrowseResponse,
+                "/youtubei/v1/search" to searchBody,
+            ),
+            requests,
+        )
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http)
+            Lang.set("en")
+            val expected = yt.catalogGeneration
+            val song = yt.lookupTrack("vidLookup01", expectedGeneration = expected, language = "ru")
+            assertNotNull(song)
+            assertEquals("/youtubei/v1/next", requests.last().path)
+            assertEquals("ru", bodyHl(requests.last().body), "explicit RU must bind body hl despite live EN")
+
+            Lang.set("ru")
+            val artist = yt.trackArtist("UCone", expectedGeneration = expected, language = "en")
+            assertEquals("Artist", artist.name)
+            assertEquals("/youtubei/v1/browse", requests.last().path)
+            assertEquals("en", bodyHl(requests.last().body), "trackArtist must send explicit language")
+
+            assertEquals("UCone", yt.findTrackArtist("Alex", expectedGeneration = expected, language = "ru"))
+            assertEquals("/youtubei/v1/search", requests.last().path)
+            assertEquals("ru", bodyHl(requests.last().body), "findTrackArtist must send explicit language")
+
+            // Same-value and absent parameters preserve normal behavior.
+            Lang.set("en")
+            assertNotNull(yt.lookupTrack("vidLookup01"))
+            assertEquals("en", bodyHl(requests.last().body), "absent language uses the live language")
+            assertNotNull(yt.lookupTrack("vidLookup01", expectedGeneration = yt.catalogGeneration))
+            assertEquals("en", bodyHl(requests.last().body), "absent language with current generation uses live hl")
+            val boundArtist = yt.trackArtist("UCone", expectedGeneration = yt.catalogGeneration, language = "en")
+            assertEquals("Artist", boundArtist.name)
+            assertEquals("en", bodyHl(requests.last().body))
+
+            Lang.set("ru")
+            assertNotNull(yt.lookupTrack("vidLookup01"))
+            assertEquals("ru", bodyHl(requests.last().body), "absent language tracks the live language change")
+            assertNotNull(yt.lookupTrack("vidLookup01", expectedGeneration = yt.catalogGeneration, language = "en"))
+            assertEquals("en", bodyHl(requests.last().body), "explicit language stays bound while live language is RU")
+        } finally {
+            Lang.set(previousLang)
+            http.close()
+        }
+    }
+
+    @Test
+    fun catalogMetadataRejectsStaleExpectedGenerationBeforeHttp() = runBlocking {
+        val requests = mutableListOf<RecordedRequest>()
+        val panelResponse = panelJson(
+            plain(renderer(videoId = "vidLookup01", title = "Exact Song")),
+        )
+        val engine = catalogEngine(
+            mapOf(
+                "/youtubei/v1/next" to panelResponse,
+                "/youtubei/v1/browse" to artistBrowseResponse,
+                "/youtubei/v1/search" to searchResponse(artistSearchRow("UCone", "Alex")),
+            ),
+            requests,
+        )
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http)
+            val staleGeneration = yt.catalogGeneration
+            yt.setCookie(null)
+            assertEquals(staleGeneration + 1L, yt.catalogGeneration)
+
+            val lookupError = assertFailsWith<CatalogStaleException> {
+                yt.lookupTrack("vidLookup01", expectedGeneration = staleGeneration, language = "en")
+            }
+            assertEquals(staleGeneration, lookupError.expectedGeneration)
+            assertEquals(staleGeneration + 1L, lookupError.actualGeneration)
+            assertFailsWith<CatalogStaleException> {
+                yt.trackArtist("UCone", expectedGeneration = staleGeneration, language = "en")
+            }
+            assertFailsWith<CatalogStaleException> {
+                yt.findTrackArtist("Alex", expectedGeneration = staleGeneration, language = "en")
+            }
+            assertTrue(requests.isEmpty(), "stale expected generation must fail before any HTTP")
+
+            // Current generation and absent expectedGeneration work normally.
+            assertNotNull(yt.lookupTrack("vidLookup01", expectedGeneration = yt.catalogGeneration, language = "en"))
+            assertNotNull(yt.lookupTrack("vidLookup01"))
+            assertEquals(2, requests.size)
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun catalogMetadataRejectsRotationDuringHttpForAllThreeMethods() = runBlocking {
+        val panelResponse = panelJson(
+            plain(renderer(videoId = "vidLookup01", title = "Exact Song")),
+        )
+        // Hold the HTTP response, rotate the session, then assert stale failure.
+        suspend fun verify(path: String, response: String, call: suspend (InnerTube, Long) -> Any?) {
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val requests = mutableListOf<RecordedRequest>()
+            val engine = catalogEngine(mapOf(path to response), requests) {
+                started.complete(Unit)
+                release.await()
+            }
+            val http = HttpClient(engine)
+            try {
+                val yt = InnerTube(http)
+                val expected = yt.catalogGeneration
+                val deferred = async {
+                    runCatching { call(yt, expected) }
+                }
+                withTimeout(2_000) { started.await() }
+                assertEquals(1, requests.size)
+                yt.setCookie(null)
+                release.complete(Unit)
+                val outcome = withTimeout(2_000) { deferred.await() }
+                assertTrue(outcome.isFailure)
+                assertIs<CatalogStaleException>(outcome.exceptionOrNull())
+                assertEquals(1, requests.size, "no second HTTP request may be sent after rotation")
+            } finally {
+                http.close()
+            }
+        }
+        verify("/youtubei/v1/next", panelResponse) { yt, gen ->
+            yt.lookupTrack("vidLookup01", expectedGeneration = gen, language = "en")
+        }
+        verify("/youtubei/v1/browse", artistBrowseResponse) { yt, gen ->
+            yt.trackArtist("UCone", expectedGeneration = gen, language = "en")
+        }
+        verify("/youtubei/v1/search", searchResponse(artistSearchRow("UCone", "Alex"))) { yt, gen ->
+            yt.findTrackArtist("Alex", expectedGeneration = gen, language = "en")
         }
     }
 }

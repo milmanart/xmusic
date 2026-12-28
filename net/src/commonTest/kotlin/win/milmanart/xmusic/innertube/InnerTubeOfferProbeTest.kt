@@ -228,6 +228,113 @@ class InnerTubeOfferProbeTest {
             )
         }
         assertEquals(false to false, validNegative, "malformed 141 cannot count as a Premium offer")
+
+        // CONTENT_CHECK_REQUIRED accepts the response but proves nothing.
+        val contentCheck = outcome {
+            """{"playabilityStatus":{"status":"CONTENT_CHECK_REQUIRED"},"streamingData":{"expiresInSeconds":"21600","adaptiveFormats":[${aacOffer(141, 256_000)}]},"videoDetails":{"lengthSeconds":"60"}}"""
+        }
+        assertEquals(false to null, contentCheck, "CONTENT_CHECK_REQUIRED is inconclusive")
+
+        // Malformed returned video id forms are not treated as an omitted id.
+        val numericId = outcome {
+            """{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"21600","adaptiveFormats":[${aacOffer(141, 256_000)}]},"videoDetails":{"lengthSeconds":"60","videoId":12345}}"""
+        }
+        assertEquals(false to null, numericId, "a numeric video id is malformed, not absent")
+        val objectId = outcome {
+            """{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"21600","adaptiveFormats":[${aacOffer(141, 256_000)}]},"videoDetails":{"lengthSeconds":"60","videoId":{"id":"vidInconcl01"}}}"""
+        }
+        assertEquals(false to null, objectId, "an object video id is malformed, not absent")
+
+        // Explicitly empty cipher signature and blank cipher fields are malformed before evidence collection.
+        val emptySignature = outcome {
+            """{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"21600","adaptiveFormats":[{"itag":141,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","signatureCipher":"sp=sig&s=&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D141","contentLength":"1000","averageBitrate":256000,"audioSampleRate":"44100","audioChannels":2,"approxDurationMs":"60000"}]},"videoDetails":{"lengthSeconds":"60"}}"""
+        }
+        assertEquals(false to null, emptySignature, "an explicitly empty cipher signature is malformed")
+        val blankCipher = outcome {
+            """{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"21600","adaptiveFormats":[{"itag":141,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","signatureCipher":"   ","contentLength":"1000","averageBitrate":256000,"audioSampleRate":"44100","audioChannels":2,"approxDurationMs":"60000"}]},"videoDetails":{"lengthSeconds":"60"}}"""
+        }
+        assertEquals(false to null, blankCipher, "a blank cipher without a direct URL is not a valid offer")
+
+        val malformedJson = outcome { "{not json sentinel" }
+        assertEquals(false to null, malformedJson, "malformed JSON is inconclusive")
+    }
+
+    @Test
+    fun blankCredentialsAreNotAcceptedAsAuthenticatedEvidence() = runBlocking {
+        var requests = 0
+        val engine = signedInEngine { requests++; playerJson(aacOffer(141, 256_000)) }
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http, null, FakeSolver())
+            yt.setCookie("__Secure-3PAPISID=; SAPISID=   ; __Secure-1PAPISID=")
+            assertFalse(yt.signedIn.value, "blank credentials must not sign in")
+            assertFalse(yt.probePremium("vidBlankCred"))
+            assertNull(yt.premiumState.value)
+            assertEquals(0, requests, "blank credentials must not issue authenticated evidence requests")
+
+            // An empty higher-priority SID falls back to the next nonblank credential.
+            yt.setCookie("__Secure-3PAPISID=; SAPISID=valid-sid")
+            assertTrue(yt.signedIn.value)
+            assertTrue(yt.probePremium("vidBlankCred"))
+            assertTrue(requests > 0)
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun malformedPremiumEntriesAndContentCheckNeverProvePremiumDuringResolution() = runBlocking {
+        val badPremium = listOf(
+            """{"itag":141,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","url":"https://rr1.googlevideo.com/videoplayback?itag=141&b=1","contentLength":"1000","averageBitrate":256000,"audioSampleRate":"96000","audioChannels":2,"approxDurationMs":"60000"}""",
+            """{"itag":141,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","url":"https://rr1.googlevideo.com/videoplayback?itag=141&b=2","contentLength":"1000","averageBitrate":256000,"audioSampleRate":"44100","audioChannels":2,"indexRange":{"start":"500","end":"99"},"approxDurationMs":"60000"}""",
+            """{"itag":141,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","url":"https://rr1.googlevideo.com/videoplayback?itag=141&b=3","contentLength":"1000","averageBitrate":256000,"audioSampleRate":"44100","audioChannels":2,"drmFamilies":["com.widevine.alpha"],"approxDurationMs":"60000"}""",
+            """{"itag":141,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","url":"https://rr1.googlevideo.com/videoplayback?itag=141&b=4","contentLength":"1000","averageBitrate":256000,"audioSampleRate":"44100","audioChannels":2,"lastModified":"","approxDurationMs":"60000"}""",
+            """{"itag":141,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","signatureCipher":"sp=sig&s=&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D141%26b%3D5","contentLength":"1000","averageBitrate":256000,"audioSampleRate":"44100","audioChannels":2,"approxDurationMs":"60000"}""",
+            """{"itag":774,"mimeType":"audio/webm; codecs=\"opus\"","url":"https://rr1.googlevideo.com/videoplayback?itag=774&b=6","contentLength":"1000","averageBitrate":256000,"audioChannels":2,"encrypted":"false","approxDurationMs":"60000"}""",
+        )
+        for ((index, bad) in badPremium.withIndex()) {
+            val body = playerJson(bad, opusOffer(251, 160_000))
+            val http = HttpClient(signedInEngine { body })
+            try {
+                val yt = InnerTube(http, null, FakeSolver())
+                yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+                val info = yt.stream("vidBadPrem0$index", Quality.HIGH, AudioTier.HIGH)
+                assertEquals(251, info.itag, "malformed premium offer $index must not win or block 251")
+                assertNull(yt.premiumState.value, "malformed premium offer $index must not prove Premium")
+            } finally {
+                http.close()
+            }
+        }
+
+        // CONTENT_CHECK_REQUIRED responses do not prove Premium even when offers are present.
+        val contentCheckBody = """{"playabilityStatus":{"status":"CONTENT_CHECK_REQUIRED"},"streamingData":{"expiresInSeconds":"21600","adaptiveFormats":[${opusOffer(251, 160_000)},${aacOffer(141, 256_000)}]},"videoDetails":{"lengthSeconds":"60"}}"""
+        val httpCheck = HttpClient(signedInEngine { contentCheckBody })
+        try {
+            val yt = InnerTube(httpCheck, null, FakeSolver())
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            val info = yt.stream("vidCheckReq01", Quality.HIGH, AudioTier.HIGH)
+            assertEquals(251, info.itag)
+            assertNull(yt.premiumState.value, "CONTENT_CHECK_REQUIRED must not publish Premium")
+        } finally {
+            httpCheck.close()
+        }
+    }
+
+    @Test
+    fun conclusiveNegativeProbeAfterTruePreservesEstablishedPositive() = runBlocking {
+        var body = playerJson(aacOffer(141, 256_000))
+        val http = HttpClient(signedInEngine { body })
+        try {
+            val yt = InnerTube(http, null, FakeSolver())
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            assertTrue(yt.probePremium("vidNegAfter1"))
+            assertEquals(true, yt.premiumState.value)
+            body = playerJson(opusOffer(251, 160_000))
+            assertFalse(yt.probePremium("vidNegAfter1"))
+            assertEquals(true, yt.premiumState.value, "a later negative probe within the live generation must not erase true")
+        } finally {
+            http.close()
+        }
     }
 
     @Test
