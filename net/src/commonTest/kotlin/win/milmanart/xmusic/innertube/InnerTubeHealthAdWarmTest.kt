@@ -6,9 +6,14 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -312,6 +317,60 @@ class InnerTubeHealthAdWarmTest {
             yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
             yt.stream("vidCookie001", Quality.AUTO, AudioTier.NORMAL)
             assertEquals(3, playerRequests, "any setCookie call must clear the stream cache")
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun concurrentSetCookieAndResolveDoNotCorruptHealthOrCache() = runBlocking {
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            when {
+                path.endsWith("/music/get_search_suggestions") -> visitorResponse()
+                path.endsWith("/player") && clientId(request) == "101" -> respond(
+                    content = "",
+                    status = HttpStatusCode.InternalServerError,
+                )
+                path.endsWith("/player") -> respond(
+                    content = playerJson(251),
+                    status = HttpStatusCode.OK,
+                    headers = jsonHeaders(),
+                )
+                else -> respond(content = "{}", status = HttpStatusCode.OK, headers = jsonHeaders())
+            }
+        }
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http)
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            val errors = mutableListOf<Throwable>()
+            val errorsLock = Mutex()
+            val streams = (0 until 5).map { worker ->
+                launch(Dispatchers.Default) {
+                    repeat(5) { i ->
+                        val videoId = ("vidC$worker$i").padEnd(11, 'x')
+                        try {
+                            yt.stream(videoId, Quality.AUTO, AudioTier.NORMAL)
+                        } catch (t: Throwable) {
+                            errorsLock.withLock { errors += t }
+                        }
+                    }
+                }
+            }
+            val cookies = launch(Dispatchers.Default) {
+                repeat(150) { i ->
+                    yt.setCookie(if (i % 2 == 0) null else "SAPISID=s$i; __Secure-3PAPISID=p$i")
+                }
+            }
+            withTimeout(20_000) {
+                streams.forEach { it.join() }
+                cookies.join()
+            }
+            assertTrue(
+                errors.isEmpty(),
+                "concurrent cookie replacement corrupted health/cache maps or failed streams: ${errors.map { it::class.simpleName to it.message }}",
+            )
         } finally {
             http.close()
         }

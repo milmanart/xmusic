@@ -1,5 +1,9 @@
 package win.milmanart.xmusic.desktop
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -43,6 +47,7 @@ class DesktopJsSolverTest {
         @Volatile var alive = true
         @Volatile var forciblyDestroyed = false
         @Volatile var destroyed = false
+        @Volatile var bulkReadCalls = 0
 
         val requests: List<String> get() = synchronized(requestLog) { requestLog.toList() }
 
@@ -59,6 +64,15 @@ class DesktopJsSolverTest {
                     current = item as ByteArray
                     pos = 0
                 }
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len == 0) return 0
+                val first = read()
+                if (first < 0) return -1
+                bulkReadCalls++
+                b[off] = first.toByte()
+                return 1
             }
 
             override fun close() {
@@ -222,6 +236,7 @@ class DesktopJsSolverTest {
             assertEquals(mapOf("s1" to "S:s1"), first.second)
             assertEquals(1, jsCalls)
             assertEquals(1, processesA.size)
+            assertTrue(processesA[0].bulkReadCalls > 0, "stdout reader must use a BufferedInputStream")
             val req1 = parse(processesA[0].requests.single())
             assertEquals("playerA", req1["key"]?.jsonPrimitive?.contentOrNull)
             assertEquals("js-A", req1["js"]?.jsonPrimitive?.contentOrNull)
@@ -338,5 +353,90 @@ class DesktopJsSolverTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun closeDuringBlockedSolveLeavesNoOrphanProcess() = runBlocking {
+        val processes = Collections.synchronizedList(ArrayList<FakeWorkerProcess>())
+        val requestSeen = CompletableDeferred<Unit>()
+        val factory: (List<String>) -> Process = { _ ->
+            FakeWorkerProcess { _, _ -> requestSeen.complete(Unit) }.also { processes.add(it) }
+        }
+        val solver = DesktopJsSolver(
+            denoPath = "fake-deno",
+            timeoutMs = 10_000,
+            processFactory = factory,
+            workerScriptOverride = "// fake worker",
+        )
+        val pending = async(Dispatchers.Default) {
+            runCatching { solver.solve("playerClose", { "js" }, listOf("n"), emptyList()) }
+        }
+        withTimeout(3_000) { requestSeen.await() }
+        assertFalse(pending.isCompleted)
+        solver.close()
+        val outcome = withTimeout(3_000) { pending.await() }
+        assertTrue(outcome.isFailure, "solve interrupted by close must fail")
+        val failure = outcome.exceptionOrNull()
+        assertTrue(failure is IllegalStateException, "unexpected failure: $failure")
+        assertTrue(
+            failure.message.orEmpty().contains("closed", ignoreCase = true),
+            "unexpected close failure: ${failure.message}",
+        )
+        assertEquals(1, processes.size, "close must not leave an orphan worker spawn")
+        assertFalse(processes[0].alive)
+        assertTrue(processes[0].forciblyDestroyed)
+        // Give any erroneous restart coroutine time to spawn before re-checking and calling solve again.
+        delay(150)
+        assertEquals(1, processes.size, "no background restart may spawn after close")
+        val after = runCatching { solver.solve("playerClose", { "js" }, listOf("n2"), emptyList()) }
+        assertTrue(after.isFailure, "solve after close must fail")
+        assertEquals(1, processes.size, "solve after close must not spawn a new worker")
+    }
+
+    @Test
+    fun mismatchedResponseIdIsRejected() = runBlocking {
+        val processes = Collections.synchronizedList(ArrayList<FakeWorkerProcess>())
+        val factory: (List<String>) -> Process = { _ ->
+            FakeWorkerProcess { p, line ->
+                val req = parse(line)
+                val wrong = buildJsonObject {
+                    put("id", idOf(req) + 1)
+                    putJsonObject("n") {}
+                    putJsonObject("sig") {}
+                }.toString()
+                p.respond(wrong)
+            }.also { processes.add(it) }
+        }
+        val solver = DesktopJsSolver(
+            denoPath = "fake-deno",
+            timeoutMs = 2_000,
+            processFactory = factory,
+            workerScriptOverride = "// fake worker",
+        )
+        try {
+            val failure = withTimeout(3_000) {
+                runCatching { solver.solve("playerIdMismatch", { "js" }, listOf("n1"), emptyList()) }.exceptionOrNull()
+            }
+            assertTrue(failure is IllegalStateException, "unexpected failure: $failure")
+            assertTrue(
+                failure.message.orEmpty().contains("different request", ignoreCase = true),
+                "unexpected mismatch error: ${failure.message}",
+            )
+            assertEquals(1, processes.size)
+            assertFalse(processes[0].alive, "mismatched response must kill the offending worker")
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun workerScriptRedirectsConsoleLogToStderr() {
+        val stream = DesktopJsSolver::class.java.getResourceAsStream(DesktopJsSolver.WORKER_RESOURCE)
+            ?: DesktopJsSolver::class.java.classLoader?.getResourceAsStream(DesktopJsSolver.WORKER_RESOURCE.removePrefix("/"))
+        val text = assertNotNull(stream, "bundled worker resource missing").use { it.readBytes().toString(Charsets.UTF_8) }
+        val redirect = text.indexOf("console.log = console.error")
+        assertTrue(redirect >= 0, "worker must redirect console.log to stderr")
+        val send = text.indexOf("function send(obj)")
+        assertTrue(send > redirect, "console.log redirect must precede any fallback send() output")
     }
 }

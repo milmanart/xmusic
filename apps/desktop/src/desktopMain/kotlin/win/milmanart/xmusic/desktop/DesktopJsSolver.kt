@@ -11,10 +11,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.innertube.JsChallengeSolver
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -137,11 +139,14 @@ class DesktopJsSolver(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val mutex = Mutex()
+    /** Serializes worker spawning/killing/file lifecycle between [solve] and [close]; never held across requests. */
+    private val workerLock = Any()
     private val playerJsCache = LinkedHashMap<String, String>()
+    /** Only accessed while [mutex] is held (inside solve); never cleared from [close] without it. */
     private val workerKeys = LinkedHashSet<String>()
     private var nextRequestId = 1
     private var worker: Worker? = null
-    @Volatile private var workerFile: Path? = null
+    private var workerFile: Path? = null
     @Volatile private var closed = false
 
     /** True when a usable Deno binary (or injected test process factory) is present. */
@@ -165,14 +170,16 @@ class DesktopJsSolver(
             var restarts = 0
             var jsRetries = 0
             while (true) {
+                if (closed) throw IllegalStateException("JS solver is closed")
                 val w = ensureWorker()
                 val jsToSend: String? = if (playerKey in workerKeys) {
                     null
                 } else {
                     getPlayerJsCached(playerKey, getPlayerJs)
                 }
+                val requestId = nextRequestId++
                 val request = buildJsonObject {
-                    put("id", nextRequestId++)
+                    put("id", requestId)
                     put("key", playerKey)
                     if (jsToSend != null) put("js", jsToSend)
                     put("n", JsonArray(nChallenges.map { JsonPrimitive(it) }))
@@ -193,6 +200,7 @@ class DesktopJsSolver(
                     throw e
                 } catch (e: Exception) {
                     killWorker(w)
+                    if (closed) throw IllegalStateException("JS solver is closed")
                     if (restarts < MAX_RESTARTS) {
                         restarts++
                         xlog("yt_solver: worker failed (${e::class.simpleName}); restarting once")
@@ -205,6 +213,11 @@ class DesktopJsSolver(
                 if (obj == null) {
                     killWorker(w)
                     throw IllegalStateException("JS solver returned a malformed response")
+                }
+                val responseId = (obj["id"] as? JsonPrimitive)?.intOrNull
+                if (responseId != requestId) {
+                    killWorker(w)
+                    throw IllegalStateException("JS solver returned a response for a different request")
                 }
                 val error = (obj["error"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                 if (error != null) {
@@ -226,12 +239,15 @@ class DesktopJsSolver(
     }
 
     override fun close() {
-        closed = true
-        val w = worker
-        worker = null
-        killWorker(w)
-        workerFile?.let { file -> runCatching { Files.deleteIfExists(file) } }
-        workerFile = null
+        synchronized(workerLock) {
+            closed = true
+            val w = worker
+            worker = null
+            killWorkerLocked(w)
+            val file = workerFile
+            workerFile = null
+            file?.let { runCatching { Files.deleteIfExists(it) } }
+        }
     }
 
     private fun readStringMap(element: Any?): Map<String, String> {
@@ -267,33 +283,46 @@ class DesktopJsSolver(
     }
 
     private fun ensureWorker(): Worker {
-        val current = worker
-        if (current != null && !current.closed.get() && current.process.isAlive) return current
-        killWorker(current)
-        val script = workerScriptFile()
-        val command = buildList {
-            add(denoPath ?: "deno")
-            // Deno defaults to denying all permissions; no --allow-* flags on purpose. The worker is self-contained.
-            addAll(listOf("run", "--no-prompt", "--no-remote", "--no-lock", "--node-modules-dir=none", "--no-config", "--no-npm"))
-            add(script.toString())
+        synchronized(workerLock) {
+            if (closed) throw IllegalStateException("JS solver is closed")
+            val current = worker
+            if (current != null && !current.closed.get() && current.process.isAlive) return current
+            killWorkerLocked(current)
+            val script = workerScriptFile()
+            val command = buildList {
+                add(denoPath ?: "deno")
+                // Deno defaults to denying all permissions; no --allow-* flags on purpose. The worker is self-contained.
+                addAll(listOf("run", "--no-prompt", "--no-remote", "--no-lock", "--node-modules-dir=none", "--no-config", "--no-npm"))
+                add(script.toString())
+            }
+            val process = try {
+                processFactory?.invoke(command) ?: ProcessBuilder(command).redirectErrorStream(false).start()
+            } catch (e: IOException) {
+                throw IllegalStateException("Could not start Deno JS solver: ${e.message}", e)
+            }
+            // Re-check after the process was created while still under the worker lock: close() cannot slip in between.
+            if (closed) {
+                runCatching { process.outputStream.close() }
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
+                runCatching { process.destroy() }
+                runCatching { process.destroyForcibly() }
+                throw IllegalStateException("JS solver is closed")
+            }
+            val fresh = Worker(process)
+            worker = fresh
+            // Safe: ensureWorker is only called from solve(), which holds the coroutine mutex.
+            workerKeys.clear()
+            startReader(fresh)
+            startStderrDrain(fresh)
+            return fresh
         }
-        val process = try {
-            processFactory?.invoke(command) ?: ProcessBuilder(command).redirectErrorStream(false).start()
-        } catch (e: IOException) {
-            throw IllegalStateException("Could not start Deno JS solver: ${e.message}", e)
-        }
-        val fresh = Worker(process)
-        worker = fresh
-        workerKeys.clear()
-        startReader(fresh)
-        startStderrDrain(fresh)
-        return fresh
     }
 
     private fun startReader(w: Worker) {
         val thread = Thread({
+            val input = BufferedInputStream(w.process.inputStream)
             try {
-                val input = w.process.inputStream
                 val buffer = ByteArrayOutputStream()
                 while (true) {
                     val b = input.read()
@@ -317,7 +346,7 @@ class DesktopJsSolver(
             } catch (e: IOException) {
                 w.failPending(IOException("JS solver worker exited: ${e.message}", e))
             } finally {
-                runCatching { w.process.inputStream.close() }
+                runCatching { input.close() }
             }
         }, "xmusic-js-solver-out")
         thread.isDaemon = true
@@ -344,6 +373,10 @@ class DesktopJsSolver(
     }
 
     private fun killWorker(w: Worker?) {
+        synchronized(workerLock) { killWorkerLocked(w) }
+    }
+
+    private fun killWorkerLocked(w: Worker?) {
         if (w == null) return
         w.closed.set(true)
         w.failPending(IOException("JS solver worker stopped"))
@@ -353,9 +386,9 @@ class DesktopJsSolver(
         runCatching { w.process.destroy() }
         runCatching { w.process.destroyForcibly() }
         if (worker === w) worker = null
-        workerKeys.clear()
     }
 
+    /** Caller must hold [workerLock]. */
     private fun workerScriptFile(): Path {
         workerFile?.takeIf { Files.isRegularFile(it) }?.let { return it }
         val script = workerScriptOverride ?: readWorkerResource()

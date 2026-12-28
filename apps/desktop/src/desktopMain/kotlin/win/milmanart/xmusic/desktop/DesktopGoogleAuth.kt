@@ -2,10 +2,8 @@ package win.milmanart.xmusic.desktop
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
@@ -177,18 +175,14 @@ class DesktopGoogleAuth(
                 runCatching { openBrowser(attempt.authUrl()) }.getOrDefault(false)
             }
             if (!opened) {
-                result.complete(Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled"))))
+                result.complete(Result.failure(SignInError(tr("Не удалось открыть браузер", "Could not open the browser"))))
             }
-            return try {
-                val awaited = withTimeoutOrNull(timeoutMs) { result.await() }
-                awaited ?: Result.failure(SignInError(tr("Время ожидания входа истекло", "Sign-in timed out")))
-            } catch (e: TimeoutCancellationException) {
-                Result.failure(SignInError(tr("Время ожидания входа истекло", "Sign-in timed out")))
-            } catch (_: CancellationException) {
-                Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
-            }
+            // CancellationException intentionally propagates: sign-in cancellation follows structured concurrency.
+            return withTimeoutOrNull(timeoutMs) { result.await() }
+                ?: Result.failure(SignInError(tr("Время ожидания входа истекло", "Sign-in timed out")))
         } finally {
-            runCatching { server?.stop(0) }
+            // A short grace lets an already-written HTTP response drain after the exchange was closed explicitly.
+            runCatching { server?.stop(1) }
             executor?.shutdownNow()
         }
     }
@@ -233,36 +227,60 @@ class DesktopGoogleAuth(
                     method == "POST" && path == "/done" -> handleDone(exchange)
                     method == "GET" && path == "/" && query.containsKey("code") -> handleCode(exchange, query)
                     method == "GET" && path == "/" && query.containsKey("error") -> {
+                        // Only an error explicitly tied to this attempt's state fails the active sign-in.
+                        val matches = constantTimeEquals(query["state"].orEmpty(), state)
                         respondHtml(exchange, errorPage())
-                        fail()
+                        closeExchange(exchange)
+                        if (matches) fail()
                     }
                     method == "GET" && path == "/" -> respondHtml(exchange, authPage())
                     else -> respondHtml(exchange, errorPage(), 404)
                 }
             } catch (_: Throwable) {
                 runCatching { respondHtml(exchange, errorPage(), 500) }
+                runCatching { exchange.close() }
                 fail()
             } finally {
-                runCatching { exchange.close() }
+                closeExchange(exchange)
             }
+        }
+
+        private fun closeExchange(exchange: HttpExchange) {
+            runCatching { exchange.close() }
         }
 
         private fun handleCode(exchange: HttpExchange, query: Map<String, String>) {
             val gotState = query["state"].orEmpty()
             val code = query["code"].orEmpty()
-            if (code.isEmpty() || !constantTimeEquals(gotState, state)) {
+            if (!constantTimeEquals(gotState, state)) {
+                // A stray request with a foreign state must not kill the active sign-in.
                 respondHtml(exchange, errorPage())
-                fail()
+                closeExchange(exchange)
                 return
             }
-            respondHtml(exchange, successPage())
             val v = verifier
-            if (v == null) {
+            if (!usePkce || v == null || code.isEmpty()) {
+                // /?code=... is only valid in the PKCE code flow; reject it explicitly.
+                respondHtml(exchange, errorPage())
+                closeExchange(exchange)
                 fail()
                 return
             }
+            if (result.isCompleted) {
+                respondHtml(exchange, errorPage())
+                closeExchange(exchange)
+                return
+            }
+            // Exchange and validate before telling the browser that sign-in succeeded.
             val exchanged = exchangeCode(code, v)
-            if (!result.isCompleted) result.complete(exchanged)
+            if (result.isCompleted) {
+                respondHtml(exchange, errorPage())
+                closeExchange(exchange)
+                return
+            }
+            respondHtml(exchange, if (exchanged.isSuccess) successPage() else errorPage())
+            closeExchange(exchange)
+            result.complete(exchanged)
         }
 
         private fun handleDone(exchange: HttpExchange) {
@@ -272,26 +290,35 @@ class DesktopGoogleAuth(
                 null
             }
             if (body == null) {
-                respondHtml(exchange, errorPage())
+                respondText(exchange, signInFailedMessage())
+                closeExchange(exchange)
                 fail()
                 return
             }
             val form = parseQuery(body)
             val gotState = form["state"].orEmpty()
             val idToken = form["id_token"]?.trim().orEmpty()
-            if (idToken.isEmpty() || !constantTimeEquals(gotState, state) ||
-                !validateIdToken(idToken, clientId, expectedNonce)
-            ) {
-                respondHtml(exchange, errorPage())
+            if (!constantTimeEquals(gotState, state)) {
+                // Stray/bogus POSTs (wrong state) get a plain-text error and never cancel the active sign-in.
+                respondText(exchange, signInFailedMessage())
+                closeExchange(exchange)
+                return
+            }
+            if (idToken.isEmpty() || !validateIdToken(idToken, clientId, expectedNonce)) {
+                respondText(exchange, signInFailedMessage())
+                closeExchange(exchange)
                 fail()
                 return
             }
             if (result.isCompleted) {
-                respondHtml(exchange, errorPage())
+                respondText(exchange, signInFailedMessage())
+                closeExchange(exchange)
                 return
             }
+            // The page inserts this short text into textContent, so respond with text/plain (not HTML).
+            respondText(exchange, tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab"))
+            closeExchange(exchange)
             result.complete(Result.success(idToken))
-            respondHtml(exchange, successPage())
         }
 
         private fun fail() {
@@ -386,8 +413,16 @@ class DesktopGoogleAuth(
     }
 
     private fun respondHtml(exchange: HttpExchange, html: String, status: Int = 200) {
-        val bytes = html.toByteArray(Charsets.UTF_8)
-        exchange.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
+        respond(exchange, "text/html; charset=utf-8", html, status)
+    }
+
+    private fun respondText(exchange: HttpExchange, text: String, status: Int = 200) {
+        respond(exchange, "text/plain; charset=utf-8", text, status)
+    }
+
+    private fun respond(exchange: HttpExchange, contentType: String, body: String, status: Int) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        exchange.responseHeaders.set("Content-Type", contentType)
         exchange.responseHeaders.set("Cache-Control", "no-store")
         exchange.responseHeaders.set("Pragma", "no-cache")
         exchange.responseHeaders.set("Referrer-Policy", "no-referrer")

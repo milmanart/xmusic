@@ -85,6 +85,8 @@ class DesktopYouTubeAuth(
     private val stateLock = Any()
     private var opSeq = 0L
     private var activeApplyOp: Long? = null
+    /** Last cookie header this owner applied to [yt] (guarded by [stateLock]); used to roll back to the prior session. */
+    private var appliedCookie: String? = null
 
     /** Monotonic session boundary: increases on every started/cleared YouTube session. */
     @Volatile
@@ -142,6 +144,7 @@ class DesktopYouTubeAuth(
                     clearPendingMarkerLocked()
                 } else {
                     invalidateOpsLocked()
+                    appliedCookie = null
                     yt.setCookie(null)
                     _state.value = YouTubeAuthState()
                     return
@@ -152,6 +155,7 @@ class DesktopYouTubeAuth(
             if (sanitized == null || !hasSapisidCookie(sanitized)) {
                 if (stored != null) runCatching { secrets.clear() }
                 invalidateOpsLocked()
+                appliedCookie = null
                 yt.setCookie(null)
                 _state.value = YouTubeAuthState()
                 return
@@ -161,7 +165,9 @@ class DesktopYouTubeAuth(
             val op = nextOpLocked()
             launchOp = op
             sessionEpoch += 1
+            appliedCookie = sanitized
             yt.setCookie(sanitized)
+            // Resetting to a fresh state drops any stale account/premium from a previous session.
             _state.value = YouTubeAuthState(signedIn = true, loading = true, sessionExpiredNotice = false)
         }
         val op = launchOp ?: return
@@ -231,16 +237,22 @@ class DesktopYouTubeAuth(
             )
         }
         val op: Long
+        var previousCookie: String? = null
+        var previousState = YouTubeAuthState()
         synchronized(stateLock) {
             if (_state.value.signedIn || activeApplyOp != null) {
+                // Never overwrite an active/valid session with a new unverified cookie.
                 return Result.failure(
                     IllegalStateException(
                         tr("Уже выполнен вход в YouTube Music", "YouTube Music is already signed in"),
                     ),
                 )
             }
+            previousCookie = appliedCookie
+            previousState = _state.value
             op = nextOpLocked()
             activeApplyOp = op
+            appliedCookie = sanitized
             _state.value = YouTubeAuthState(loading = true, sessionExpiredNotice = false)
             yt.setCookie(sanitized)
         }
@@ -248,23 +260,24 @@ class DesktopYouTubeAuth(
             val info = try {
                 yt.accountInfo()
             } catch (e: CancellationException) {
-                cleanupApply(op)
+                cleanupApply(op, previousCookie, previousState)
                 throw e
             } catch (_: Exception) {
                 null
             }
             if (info == null) {
-                cleanupApply(op)
+                cleanupApply(op, previousCookie, previousState)
                 return Result.failure(IllegalStateException(couldNotConfirmMessage()))
             }
             if (!synchronized(stateLock) { isApplyCurrentLocked(op) }) {
-                cleanupApply(op)
+                cleanupApply(op, previousCookie, previousState)
                 return Result.failure(IllegalStateException(tr("Вход отменён", "Sign-in cancelled")))
             }
             val premium = try {
                 yt.probePremium()
             } catch (e: CancellationException) {
-                cleanupApply(op)
+                // Cancellation during the probe must release loading and roll back to the previous session.
+                cleanupApply(op, previousCookie, previousState)
                 throw e
             } catch (_: Exception) {
                 false
@@ -279,11 +292,13 @@ class DesktopYouTubeAuth(
                         putError = persisted.exceptionOrNull()
                         activeApplyOp = null
                         opSeq += 1
-                        yt.setCookie(null)
-                        _state.value = YouTubeAuthState(sessionExpiredNotice = _state.value.sessionExpiredNotice)
+                        appliedCookie = previousCookie
+                        yt.setCookie(previousCookie)
+                        _state.value = previousState.copy(loading = false)
                         false
                     } else {
                         activeApplyOp = null
+                        appliedCookie = sanitized
                         sessionEpoch += 1
                         _state.value = YouTubeAuthState(
                             signedIn = true,
@@ -297,29 +312,29 @@ class DesktopYouTubeAuth(
                 }
             }
             if (!committed) {
-                cleanupApply(op)
+                cleanupApply(op, previousCookie, previousState)
                 return Result.failure(putError ?: IllegalStateException(couldNotConfirmMessage()))
             }
             publishNotice(tr("YouTube Music синхронизирован", "YouTube Music synced"))
             return Result.success(info)
         } catch (e: CancellationException) {
-            cleanupApply(op)
+            cleanupApply(op, previousCookie, previousState)
             throw e
         } catch (t: Throwable) {
-            cleanupApply(op)
+            cleanupApply(op, previousCookie, previousState)
             return Result.failure(t)
         }
     }
 
-    /** Rolls back only this attempt; an invalidated op (401/sign-out/newer session) is never touched. */
-    private fun cleanupApply(op: Long) {
+    /** Rolls back only this attempt to the previous cookie/state; an invalidated op (401/sign-out/newer session) is untouched. */
+    private fun cleanupApply(op: Long, previousCookie: String?, previousState: YouTubeAuthState) {
         synchronized(stateLock) {
             if (!isApplyCurrentLocked(op)) return
             activeApplyOp = null
             opSeq += 1
-            yt.setCookie(null)
-            val expired = _state.value.sessionExpiredNotice
-            _state.value = YouTubeAuthState(loading = false, sessionExpiredNotice = expired)
+            appliedCookie = previousCookie
+            yt.setCookie(previousCookie)
+            _state.value = previousState.copy(loading = false)
         }
     }
 
@@ -336,6 +351,7 @@ class DesktopYouTubeAuth(
         var clearFailed = false
         synchronized(stateLock) {
             invalidateOpsLocked()
+            appliedCookie = null
             yt.setCookie(null)
             sessionEpoch += 1
             _state.value = YouTubeAuthState(sessionExpiredNotice = notice)
@@ -356,10 +372,8 @@ class DesktopYouTubeAuth(
         }
     }
 
-    /** Clears only the YouTube Music session; Connect (if any) stays linked. */
-    suspend fun signOut() {
-        clearYoutubeSession(notice = false)
-    }
+    /** Clears only the YouTube Music session; Connect (if any) stays linked. Returns the checked clear result. */
+    suspend fun signOut(): Result<Unit> = clearYoutubeSession(notice = false)
 
     /**
      * Full sign-out with an honest result: clears YouTube (marking a failed deletion for the next start) and
@@ -393,10 +407,8 @@ class DesktopYouTubeAuth(
         }
     }
 
-    /** Compatibility wrapper: attempts the full sign-out once and ignores the boolean result. */
-    suspend fun signOutAll() {
-        signOutAllChecked()
-    }
+    /** Public compatibility entry point that reports the real outcome of the one sign-out attempt. */
+    suspend fun signOutAll(): Result<Unit> = signOutAllChecked()
 
     /**
      * Called from `yt.onUnauthorized` (HTTP 401 on an authorized call): clears only YouTube cookies and raises a
@@ -405,6 +417,7 @@ class DesktopYouTubeAuth(
     fun onSessionUnauthorized() {
         synchronized(stateLock) {
             invalidateOpsLocked()
+            appliedCookie = null
             yt.setCookie(null)
             sessionEpoch += 1
             _state.value = YouTubeAuthState(sessionExpiredNotice = true)

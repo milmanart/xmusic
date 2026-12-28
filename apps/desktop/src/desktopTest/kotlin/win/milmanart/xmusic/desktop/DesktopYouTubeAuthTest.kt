@@ -1,13 +1,20 @@
 package win.milmanart.xmusic.desktop
 
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.YouTubeAccountInfo
 import win.milmanart.xmusic.tr
 import java.nio.file.Files
@@ -28,17 +35,46 @@ class DesktopYouTubeAuthTest {
             YouTubeAccountInfo("Test User", "user@example.com", "@testuser", "https://example.com/avatar.jpg")
         var premium = true
         var probeCalls = 0
+        var accountGate: CompletableDeferred<Unit>? = null
+        var probeGate: CompletableDeferred<Unit>? = null
+        var probeEntered: CompletableDeferred<Unit>? = null
 
         override fun setCookie(raw: String?) {
             cookieHeader = raw
             setCookieCalls++
         }
 
-        override suspend fun accountInfo(): YouTubeAccountInfo? = if (cookieHeader == null) null else info
+        override suspend fun accountInfo(): YouTubeAccountInfo? {
+            accountGate?.await()
+            return if (cookieHeader == null) null else info
+        }
 
         override suspend fun probePremium(probeVideoId: String): Boolean {
             probeCalls++
+            probeEntered?.complete(Unit)
+            probeGate?.await()
             return premium
+        }
+    }
+
+    private class FailingClearStore(initial: String? = null) : DesktopSecretStore {
+        override val isPersistent: Boolean = true
+        var stored: String? = initial
+        var failClear = true
+        override fun get(): String? = stored
+        override fun put(json: String) { stored = json }
+        override fun clear() {
+            if (failClear) throw IllegalStateException("simulated clear failure")
+            stored = null
+        }
+        override fun close() = Unit
+    }
+
+    private class MemoryPrefs : Prefs {
+        private val values = LinkedHashMap<String, String>()
+        @Synchronized override fun get(key: String): String? = values[key]
+        @Synchronized override fun put(key: String, value: String?) {
+            if (value == null) values.remove(key) else values[key] = value
         }
     }
 
@@ -208,10 +244,189 @@ class DesktopYouTubeAuthTest {
 
             // Full sign-out clears the YouTube session as well (Connect is null here).
             assertTrue(auth.applyCookies("SAPISID=sid2; __Secure-3PAPISID=psid2").isSuccess)
-            auth.signOutAll()
+            val signedOut = auth.signOutAll()
+            assertTrue(signedOut.isSuccess, "full sign-out without Connect should succeed")
             assertNull(store.get())
             assertNull(yt.cookieHeader)
             assertEquals(YouTubeAuthState(), auth.state.value)
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun failedNewCookiesKeepsExistingValidSession() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val store = InMemorySecretStore()
+        val yt = FakeInnerTube()
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope)
+            val oldCookie = "SAPISID=old-sid; __Secure-3PAPISID=old-psid; PREF=f1=1"
+            val oldResult = auth.applyCookies(oldCookie)
+            assertTrue(oldResult.isSuccess, "initial apply failed: ${oldResult.exceptionOrNull()?.message}")
+            val oldInfo = auth.state.value.account
+            val oldCalls = yt.setCookieCalls
+
+            // New cookies while a valid session exists must be refused without touching the old session.
+            val replacement = auth.applyCookies("SAPISID=new-sid; __Secure-3PAPISID=new-psid")
+            assertTrue(replacement.isFailure, "a second session must not overwrite the active one")
+            assertEquals(oldCookie, store.get(), "stored session must remain intact")
+            assertEquals(oldCookie, yt.cookieHeader, "InnerTube session must remain intact")
+            assertEquals(oldCalls, yt.setCookieCalls, "rejected apply must not mutate InnerTube cookies")
+            val state = auth.state.value
+            assertTrue(state.signedIn)
+            assertEquals(oldInfo, state.account)
+            assertTrue(state.premium)
+            assertFalse(state.loading)
+            assertNull(auth.notice.value?.takeIf { it != tr("YouTube Music синхронизирован", "YouTube Music synced") })
+
+            // Signed-out failure still rolls back cleanly and clears loading.
+            val rejectYt = FakeInnerTube().apply { info = null }
+            val rejectStore = InMemorySecretStore()
+            val rejectAuth = DesktopYouTubeAuth(rejectYt, rejectStore, solver, scope)
+            assertTrue(rejectAuth.applyCookies("SAPISID=bad; __Secure-3PAPISID=bad-psid").isFailure)
+            assertNull(rejectStore.get())
+            assertNull(rejectYt.cookieHeader)
+            assertFalse(rejectAuth.state.value.signedIn)
+            assertFalse(rejectAuth.state.value.loading)
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun signOutDuringProbeCannotResurrectSession() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = InMemorySecretStore()
+        val yt = FakeInnerTube().apply { premium = true }
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope)
+            val entered = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            yt.probeEntered = entered
+            yt.probeGate = gate
+            val attempt = async(Dispatchers.Default) {
+                runCatching { auth.applyCookies("SAPISID=new; __Secure-3PAPISID=new-psid") }
+            }
+            withTimeout(3_000) { entered.await() }
+            assertTrue(auth.state.value.loading, "probe should be in progress")
+            val out = auth.signOut()
+            assertTrue(out.isSuccess, "sign-out should succeed")
+            gate.complete(Unit)
+            val result = withTimeout(3_000) { attempt.await() }.getOrThrow()
+            assertTrue(result.isFailure, "invalidated apply must not report success")
+            val state = auth.state.value
+            assertFalse(state.signedIn, "late probe must not resurrect signedIn")
+            assertFalse(state.loading)
+            assertNull(state.account)
+            assertNull(store.get(), "cancelled/401 session must not be persisted")
+            assertNull(yt.cookieHeader, "InnerTube cookies must stay cleared")
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun cancelledProbeRollsBackAndClearsLoading() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = InMemorySecretStore()
+        val yt = FakeInnerTube()
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope)
+            val entered = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            yt.probeEntered = entered
+            yt.probeGate = gate
+            val attempt = async(Dispatchers.Default) {
+                try {
+                    auth.applyCookies("SAPISID=new; __Secure-3PAPISID=new-psid")
+                } catch (ce: CancellationException) {
+                    throw ce
+                }
+            }
+            withTimeout(3_000) { entered.await() }
+            assertTrue(auth.state.value.loading)
+            attempt.cancelAndJoin()
+            gate.complete(Unit)
+            val state = auth.state.value
+            assertFalse(state.loading, "cancelled probe must clear loading")
+            assertFalse(state.signedIn)
+            assertNull(state.account)
+            assertNull(store.get(), "cancelled probe must not persist cookies")
+            assertNull(yt.cookieHeader, "cancelled probe must roll back InnerTube cookies")
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun restoreResetsStaleAccountAndPremium() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val store = InMemorySecretStore()
+        val yt = FakeInnerTube()
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope)
+            assertTrue(auth.applyCookies("SAPISID=old; __Secure-3PAPISID=old-psid").isSuccess)
+            assertEquals("Test User", auth.state.value.account?.name)
+            assertTrue(auth.state.value.premium)
+
+            // The next restore starts loading with no stale account/premium until the service answers.
+            val newInfo = YouTubeAccountInfo("Fresh User", "fresh@example.com", "@fresh", null)
+            yt.info = newInfo
+            yt.premium = false
+            val accountGate = CompletableDeferred<Unit>()
+            val probeEntered = CompletableDeferred<Unit>()
+            val probeGate = CompletableDeferred<Unit>()
+            yt.accountGate = accountGate
+            yt.probeEntered = probeEntered
+            yt.probeGate = probeGate
+            auth.restore()
+            val loadingState = auth.state.value
+            assertTrue(loadingState.signedIn)
+            assertTrue(loadingState.loading)
+            assertNull(loadingState.account, "restore must drop stale account while loading")
+            assertFalse(loadingState.premium, "restore must drop stale premium while loading")
+            accountGate.complete(Unit)
+            withTimeout(3_000) { probeEntered.await() }
+            probeGate.complete(Unit)
+            withTimeout(3_000) {
+                while (auth.state.value.loading) delay(10)
+            }
+            val finalState = auth.state.value
+            assertTrue(finalState.signedIn)
+            assertEquals(newInfo, finalState.account)
+            assertFalse(finalState.premium, "probe false must not keep stale premium=true")
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun signOutAllFailureSurfaces() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val store = FailingClearStore()
+        val prefs = MemoryPrefs()
+        val yt = FakeInnerTube()
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
+            assertTrue(auth.applyCookies("SAPISID=sid; __Secure-3PAPISID=psid").isSuccess)
+            assertTrue(auth.state.value.signedIn)
+            val result = auth.signOutAll()
+            assertTrue(result.isFailure, "failed secret deletion must surface as failure")
+            assertTrue(result.exceptionOrNull() is IllegalStateException)
+            assertFalse(auth.state.value.signedIn)
+            assertNull(yt.cookieHeader)
+            assertTrue(store.stored != null, "failed clear leaves the old blob for retry")
+            assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING), "pending-clear marker must be saved")
+            // The public single-session sign-out reports the same failure.
+            assertTrue(auth.applyCookies("SAPISID=sid2; __Secure-3PAPISID=psid2").isSuccess)
+            val single = auth.signOut()
+            assertTrue(single.isFailure, "failed YouTube-only sign-out must surface as failure")
         } finally {
             solver.close()
         }

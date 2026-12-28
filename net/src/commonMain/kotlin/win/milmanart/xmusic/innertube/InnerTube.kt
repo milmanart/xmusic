@@ -73,9 +73,10 @@ open class InnerTube(
     private val json = Json { ignoreUnknownKeys = true }
     private val visitorMutex = Mutex()
     private val playerMutex = Mutex()
-    private val healthMutex = Mutex()
-    private val unauthorizedMutex = Mutex()
-    private val streamCacheMutex = Mutex()
+    /** Synchronous locks: every critical section is non-suspending, so [setCookie] can clear state deterministically. */
+    private val healthLock = Any()
+    private val unauthorizedLock = Any()
+    private val streamCacheLock = Any()
     private val streamCache = LinkedHashMap<StreamCacheKey, CachedStream>()
     private val inflightStreams = mutableMapOf<StreamCacheKey, CompletableDeferred<StreamInfo>>()
     @Volatile private var streamCacheEpoch = 0L
@@ -136,15 +137,13 @@ open class InnerTube(
             _premiumState.value = null
             previous
         }
-        clientFails.clear()
-        clientDemotedUntil.clear()
+        platformLocked(healthLock) {
+            clientFails.clear()
+            clientDemotedUntil.clear()
+        }
         clearStreamCache()
-        if (unauthorizedMutex.tryLock()) {
-            try {
-                lastUnauthorizedMonoMs = -1L
-            } finally {
-                unauthorizedMutex.unlock()
-            }
+        platformLocked(unauthorizedLock) {
+            lastUnauthorizedMonoMs = -1L
         }
         if (prevSignedIn != newSignedIn) {
             visitorData = null
@@ -645,16 +644,12 @@ open class InnerTube(
     // ---- streams ----
 
     private fun clearStreamCache() {
-        streamCacheEpoch += 1
-        // Generation-scoped keys make every old entry and in-flight request unreachable immediately; the physical
-        // purge is best-effort and never blocks setCookie on a busy cache.
-        if (streamCacheMutex.tryLock()) {
-            try {
-                streamCache.clear()
-                inflightStreams.clear()
-            } finally {
-                streamCacheMutex.unlock()
-            }
+        // All cache/in-flight critical sections are non-suspending; clearing under the synchronous lock is
+        // deterministic and generation-scoped keys still protect any owner that was already resolving.
+        platformLocked(streamCacheLock) {
+            streamCacheEpoch += 1
+            streamCache.clear()
+            inflightStreams.clear()
         }
     }
 
@@ -709,7 +704,7 @@ open class InnerTube(
             var waitFor: CompletableDeferred<StreamInfo>? = null
             var created: CompletableDeferred<StreamInfo>? = null
             var startEpoch = -1L
-            streamCacheMutex.withLock {
+            platformLocked(streamCacheLock) {
                 val epochNow = streamCacheEpoch
                 val hit = validCachedLocked(key, nowMs())
                 if (hit != null) {
@@ -742,11 +737,11 @@ open class InnerTube(
                     continue
                 }
             }
-            val owner = created!!
+            val owner = created ?: error("stream owner lost")
             return try {
                 val info = resolveStream(videoId, quality, tier, skip, sameFileAs, session)
                 withContext(NonCancellable) {
-                    streamCacheMutex.withLock {
+                    platformLocked(streamCacheLock) {
                         // Never cache a result resolved with a session that was replaced while it was in flight.
                         if (startEpoch == streamCacheEpoch) putCachedLocked(key, info, nowMs(), session.signedIn)
                         if (inflightStreams[key] === owner) inflightStreams.remove(key)
@@ -756,9 +751,10 @@ open class InnerTube(
                 info
             } catch (t: Throwable) {
                 withContext(NonCancellable) {
-                    streamCacheMutex.withLock {
+                    platformLocked(streamCacheLock) {
                         if (inflightStreams[key] === owner) inflightStreams.remove(key)
                     }
+                    // Waiters that are still active retry with the current key; cancelled waiters just stop.
                     owner.completeExceptionally(t)
                 }
                 throw t
@@ -768,7 +764,13 @@ open class InnerTube(
 
     /** Pre-resolves a stream on hover; failures are silent and never surface to the user. */
     suspend fun warm(videoId: String, quality: Quality, tier: AudioTier) {
-        runCatching { stream(videoId, quality, tier) }
+        try {
+            stream(videoId, quality, tier)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Hover warm-up is best effort.
+        }
     }
 
     private suspend fun resolveStream(
@@ -792,7 +794,7 @@ open class InnerTube(
         val authenticated = if (auth == "available") PlayerClient.AUTH else emptyList()
         val allClients = authenticated + PlayerClient.ALL
         val candidates = allClients.filter { it.name !in skip }
-        val unhealthy = healthMutex.withLock {
+        val unhealthy = platformLocked(healthLock) {
             pruneHealthLocked()
             clientDemotedUntil.keys.toSet()
         }
@@ -847,17 +849,17 @@ open class InnerTube(
         }
     }
 
-    private suspend fun isClientHealthy(name: String): Boolean = healthMutex.withLock {
+    private fun isClientHealthy(name: String): Boolean = platformLocked(healthLock) {
         pruneHealthLocked()
         name !in clientDemotedUntil
     }
 
-    private suspend fun recordClientOk(name: String) = healthMutex.withLock {
+    private fun recordClientOk(name: String) = platformLocked(healthLock) {
         clientFails.remove(name)
         clientDemotedUntil.remove(name)
     }
 
-    private suspend fun recordClientFail(name: String) = healthMutex.withLock {
+    private fun recordClientFail(name: String) = platformLocked(healthLock) {
         pruneHealthLocked()
         val n = (clientFails[name] ?: 0) + 1
         clientFails[name] = n
@@ -1191,16 +1193,19 @@ open class InnerTube(
         return r
     }
 
-    private suspend fun notifyUnauthorizedOnce(generation: Long) {
-        val invoke = unauthorizedMutex.withLock {
+    private fun notifyUnauthorizedOnce(generation: Long) {
+        val invoke = platformLocked(unauthorizedLock) {
             // A late 401 from a replaced session must be ignored before consuming the new generation's debounce.
-            if (!isSessionGenerationCurrent(generation)) return@withLock false
-            val now = monoMs()
-            if (lastUnauthorizedMonoMs >= 0L && now - lastUnauthorizedMonoMs < UNAUTHORIZED_DEBOUNCE_MS) {
+            if (!isSessionGenerationCurrent(generation)) {
                 false
             } else {
-                lastUnauthorizedMonoMs = now
-                true
+                val now = monoMs()
+                if (lastUnauthorizedMonoMs >= 0L && now - lastUnauthorizedMonoMs < UNAUTHORIZED_DEBOUNCE_MS) {
+                    false
+                } else {
+                    lastUnauthorizedMonoMs = now
+                    true
+                }
             }
         }
         if (invoke && isSessionGenerationCurrent(generation)) onUnauthorized?.invoke()
