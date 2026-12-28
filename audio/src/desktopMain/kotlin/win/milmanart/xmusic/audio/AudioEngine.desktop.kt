@@ -4,11 +4,16 @@ import win.milmanart.xmusic.xlog
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
+/** Internal state check used by the desktop-only decoder/probe adapter (not part of the common API). */
+internal interface XCoreEngineHandle {
+    fun isOpen(): Boolean
+}
+
 /**
  * Desktop xcore engine. Every native engine call holds [lock], and [close] swaps the handle to 0 under that same
  * lock and destroys the native engine before releasing it, so no native call can reach a destroyed pointer.
  */
-private class XCoreEngine : AudioEngine {
+private class XCoreEngine : AudioEngine, XCoreEngineHandle {
     private val lock = Any()
     private var ptr: Long = XCoreNative.engineCreate(48000, 0).also { check(it != 0L) { "xcore engine" } }
     private val st = LongArray(10)
@@ -20,6 +25,8 @@ private class XCoreEngine : AudioEngine {
     }
 
     override val version: String = XCoreNative.version()
+
+    override fun isOpen(): Boolean = synchronized(lock) { ptr != 0L }
 
     override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = synchronized(lock) {
         val h = ptr

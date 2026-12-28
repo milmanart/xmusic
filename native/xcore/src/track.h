@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "bytestore.h"
+#include "mp4_demux.h"
 #include "pcmstore.h"
 #include "webm.h"
 #include "xcore.h"
@@ -17,6 +18,8 @@
 struct OpusDecoder;
 
 namespace xc {
+
+class DecoderContext;
 
 // State shared by an engine and its tracks (tracks may outlive the engine through API handles).
 struct Shared {
@@ -46,12 +49,15 @@ public:
     static constexpr int64_t kSampleRate = 48000;
     static constexpr int64_t kPreroll = 3840;  // 80 ms of decoder pre-roll after a reset (RFC 7845)
 
-    Track(int64_t id, std::shared_ptr<Shared> sh, int64_t content_length, int64_t index_end);
+    Track(int64_t id, std::shared_ptr<Shared> sh, int64_t content_length, int64_t index_end,
+          bool allow_mp4 = false);
     ~Track();
     Track(const Track&) = delete;
     Track& operator=(const Track&) = delete;
 
     const int64_t id;
+    // True once an ISO-BMFF/AAC track header has been accepted (engine-created tracks only).
+    bool is_mp4() const { return kind_.load(std::memory_order_acquire) == kKindMp4; }
 
     // ---- network / control side (any thread) ----
     int feed(int64_t offset, const uint8_t* data, size_t len);
@@ -68,7 +74,9 @@ public:
 
     // ---- decoder thread ----
     // Decodes up to max_packets toward having [from, to) ready. Returns true if it did any work.
-    bool decode_some(int64_t from, int64_t to, int max_packets);
+    // The original WebM path uses the null-context default; AAC/MP4 requires the per-track context
+    // owned by Engine::decoder_main (Track never stores a COM pointer).
+    bool decode_some(int64_t from, int64_t to, int max_packets, DecoderContext* ctx = nullptr);
     void evict(int64_t cursor);
 
     // ---- Focus host: no engine and no audio callback ----
@@ -91,7 +99,15 @@ public:
     std::atomic<bool> host_inst_selected{false};
 
 private:
+    static constexpr int kKindUnknown = 0;
+    static constexpr int kKindWebm = 1;
+    static constexpr int kKindMp4 = 2;
+
     void try_header_locked();
+    bool try_header_mp4_locked();
+    bool next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to);
+    bool decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx);
+    void publish_aac_end_locked(int64_t exact);
     size_t cluster_for_sample_locked(int64_t s) const;
     int64_t cluster_start_locked(size_t i) const;
     bool ensure_parsed_locked(size_t i);
@@ -99,8 +115,11 @@ private:
     std::shared_ptr<Shared> sh_;
     ByteStore bytes_;
     const int64_t index_end_;
+    const bool allow_mp4_;
     mutable std::mutex mu_;
+    std::atomic<int> kind_{kKindUnknown};
     WebmHeader h_;
+    Mp4Index mp4_;
     std::atomic<bool> header_done_{false};
     bool error_ = false;
     std::string error_msg_;
@@ -111,6 +130,18 @@ private:
     std::mutex inst_mu_;
     uint32_t inst_epoch_ = 1;
     uint32_t host_inst_epoch_ = 1;
+
+    // MP4/AAC state (decoder thread, under mu_)
+    int64_t mp4_need_from_ = 0;
+    int64_t mp4_need_to_ = 0;
+    bool aac_dec_valid_ = false;
+    bool aac_stream_done_ = false;
+    bool aac_pending_au_ = false;
+    AccessUnit aac_au_;
+    int64_t aac_next_out48_ = -1;   // next track-timeline frame after the last decoder output chunk
+    int64_t aac_discard_below_ = 0; // preroll discard boundary on the track timeline
+    std::vector<uint8_t> aac_au_bytes_;
+    std::vector<int16_t> aac_pcm_chunk_;
 
     // decoder state (decoder thread, under mu_)
     OpusDecoder* dec_ = nullptr;
