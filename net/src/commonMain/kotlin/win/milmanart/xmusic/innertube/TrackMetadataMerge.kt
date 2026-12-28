@@ -16,23 +16,43 @@ private val PLACEHOLDER_ARTISTS = setOf(
     "неизвестно",
 )
 
-/** YouTube count rows ("Likes: 12K", «Отметок "Нравится": 77 тыс.») are not artists. */
-private val STATS_ROW = Regex(
-    """(?:\b(?:likes?|views?|отметок|нравится|просмотр\w*|j['’]aime|me gusta|mi piace|いいね|再生回数|좋아요|조회수)\b.*\d|\d[\d\s\u00a0.,]*\s*(?:тыс|млн|млрд|k|m|b)\b)""",
+/** Only actual list separators, never punctuation-only artist names such as `!!!`. */
+private val SEPARATOR_ONLY = Regex("""[,，、&＆/／|｜;；:：·•・･~～\-–—]+""")
+
+private const val COUNT_LABEL =
+    """(?:likes?|views?|отметок(?:\s*["«]?нравится["»]?)?|нравится|просмотр\w*|j['’]aime|me gusta|mi piace|いいね|再生回数|좋아요|조회수)"""
+private const val COUNT_TOKEN =
+    """\d[\d\s\u00a0.,]*?[kKmMbB]?(?:\s*(?:тыс\.?|тысяч[аи]?|млн|миллион\w*|млрд|million|billion))?"""
+
+/** Whole YouTube count rows ("Likes: 12K", "12 likes", «Отметок "Нравится": 77 тыс.»), never `10K.Caash`. */
+private val COUNT_ROW = Regex(
+    """^(?:(?:$COUNT_LABEL)\s*[:：\-–—]?\s*$COUNT_TOKEN|$COUNT_TOKEN\s*$COUNT_LABEL)[\s.!?;:…]*$""",
     RegexOption.IGNORE_CASE,
 )
 
-private data class ArtistPair(val name: String, val id: String)
+private val ARTWORK_HOST_SUFFIXES = listOf(
+    "googleusercontent.com",
+    "ggpht.com",
+    "ytimg.com",
+    "youtube.com",
+)
 
-/** Cleans untrusted display text: strips controls, collapses whitespace, trims and bounds length. */
+private fun isControl(ch: Char): Boolean {
+    val code = ch.code
+    return code < 0x20 || code == 0x7F || code in 0x80..0x9F || ch == '\u2028' || ch == '\u2029'
+}
+
+private data class ArtistPair(val name: String, val key: String, val id: String)
+
+/**
+ * Cleans untrusted display text: strips controls, collapses whitespace, trims and bounds length.
+ */
 private fun cleanText(raw: String?, max: Int): String? {
     if (raw == null || max <= 0) return null
     val out = StringBuilder(minOf(raw.length, max))
     var pendingSpace = false
     for (ch in raw) {
-        val code = ch.code
-        val control = code < 0x20 || code == 0x7F || code in 0x80..0x9F || ch == '\u2028' || ch == '\u2029'
-        if (control || ch.isWhitespace()) {
+        if (isControl(ch) || ch.isWhitespace()) {
             if (out.isNotEmpty()) pendingSpace = true
             continue
         }
@@ -50,34 +70,105 @@ private fun cleanText(raw: String?, max: Int): String? {
     return text.ifEmpty { null }
 }
 
-private fun cleanId(raw: String?, max: Int = MAX_ID_CHARS): String? = cleanText(raw, max)
+/** Strips controls, collapses whitespace and trims without a display length cap. */
+private fun cleanUnboundedText(raw: String?): String? {
+    if (raw == null) return null
+    val out = StringBuilder(minOf(raw.length, 512))
+    var pendingSpace = false
+    for (ch in raw) {
+        if (isControl(ch) || ch.isWhitespace()) {
+            if (out.isNotEmpty()) pendingSpace = true
+            continue
+        }
+        if (pendingSpace) {
+            out.append(' ')
+            pendingSpace = false
+        }
+        out.append(ch)
+    }
+    if (out.isEmpty()) return null
+    return out.toString()
+}
 
-private fun normalizedName(raw: String): String? =
-    cleanText(raw, MAX_ARTIST_CHARS)?.lowercase()
+/**
+ * Full normalized match key: strips controls, collapses whitespace, trims and lowercases
+ * without display truncation, so names differing after the display limit never collide.
+ */
+fun normalizeCatalogMatchKey(raw: String?): String? = cleanUnboundedText(raw)?.lowercase()
 
-private fun normalizedAlbum(raw: String): String? =
-    cleanText(raw, MAX_ALBUM_CHARS)?.lowercase()
+/** Validates an identifier; blank, control-containing, malformed or oversized IDs are rejected, never shortened. */
+fun validCatalogId(raw: String?, max: Int = MAX_ID_CHARS): String? {
+    if (raw == null || max <= 0) return null
+    val text = raw.trim()
+    if (text.isEmpty() || text.length > max) return null
+    for (ch in text) {
+        if (isControl(ch) || ch.isWhitespace()) return null
+        if (!(ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-')) return null
+    }
+    return text
+}
 
-private fun isPlaceholderArtist(raw: String?): Boolean {
+/** Catalog artwork allowlist: https URLs on trusted host suffixes with a real path, no local paths or truncation. */
+fun cleanCatalogArtworkUrl(raw: String?, max: Int = MAX_THUMB_CHARS): String? {
+    if (raw == null || max <= 0) return null
+    val text = raw.trim()
+    if (text.isEmpty() || text.length > max) return null
+    if (text.any { isControl(it) || it.isWhitespace() || it == '\\' }) return null
+    if (!text.startsWith("https://", ignoreCase = true)) return null
+    val rest = text.substring(8)
+    if (rest.isEmpty()) return null
+    val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+    if (authorityEnd <= 0) return null
+    val authority = rest.substring(0, authorityEnd)
+    if (authority.any { it == '@' || it == ':' || it == '[' || it == ']' }) return null
+    val host = authority.lowercase()
+    if (host.isEmpty() || host.startsWith('.') || host.endsWith('.') || host.contains("..")) return null
+    if (!host.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }) return null
+    if (host.split('.').any { it.isEmpty() || it.startsWith('-') || it.endsWith('-') }) return null
+    if (ARTWORK_HOST_SUFFIXES.none { host == it || host.endsWith(".$it") }) return null
+    val tail = rest.substring(authorityEnd)
+    if (!tail.startsWith("/")) return null
+    val pathEnd = tail.indexOfFirst { it == '?' || it == '#' }.let { if (it < 0) tail.length else it }
+    val path = tail.substring(0, pathEnd)
+    if (path.length <= 1 || path.none { it.isLetterOrDigit() }) return null
+    if (path.contains("..")) return null
+    return text
+}
+
+/** Shared across merge, preview and fallback: empty, separator-only, placeholder and whole count rows are not artists. */
+fun isPlaceholderArtistName(raw: String?): Boolean {
     val text = cleanText(raw, MAX_ARTIST_CHARS) ?: return true
-    if (text.all { !it.isLetterOrDigit() }) return true
+    if (SEPARATOR_ONLY.matches(text)) return true
     if (text.lowercase() in PLACEHOLDER_ARTISTS) return true
-    if (STATS_ROW.containsMatchIn(text)) return true
+    if (COUNT_ROW.matches(text)) return true
     return false
 }
 
 /**
- * Cleans a positional artist/name list. Empty, separator-only, placeholder and count-row tokens are
- * dropped together with the ID at their own position, so an ID can never shift onto another artist.
+ * Parses positional artist names/IDs into display pairs plus full normalized match keys.
+ * Unaligned nonempty ID lists are untrusted: every ID becomes blank instead of shifting or padding.
+ * Placeholder/separator tokens are dropped together with the ID at their own index.
+ * [maxCount] applies only to incoming/candidate data; own pairs keep every valid entry.
  */
-private fun cleanArtistPairs(rawNames: List<String>, rawIds: List<String>): List<ArtistPair> {
-    val out = ArrayList<ArtistPair>(minOf(rawNames.size, MAX_ARTIST_COUNT))
+private fun cleanArtistPairs(
+    rawNames: List<String>,
+    rawIds: List<String>,
+    maxCount: Int?,
+): List<ArtistPair> {
+    val alignedIds = rawIds.isNotEmpty() && rawIds.size == rawNames.size
+    val out = ArrayList<ArtistPair>(minOf(rawNames.size, maxCount ?: rawNames.size))
     for (i in rawNames.indices) {
-        if (out.size >= MAX_ARTIST_COUNT) break
-        val name = cleanText(rawNames[i], MAX_ARTIST_CHARS) ?: continue
-        if (isPlaceholderArtist(name)) continue
-        val id = cleanId(rawIds.getOrNull(i)).orEmpty()
-        out += ArtistPair(name, id)
+        if (maxCount != null && out.size >= maxCount) break
+        val rawName = rawNames[i]
+        val name = if (maxCount == null) {
+            cleanUnboundedText(rawName)
+        } else {
+            cleanText(rawName, MAX_ARTIST_CHARS)
+        } ?: continue
+        if (isPlaceholderArtistName(rawName)) continue
+        val key = normalizeCatalogMatchKey(rawName) ?: continue
+        val id = if (alignedIds) validCatalogId(rawIds[i]) ?: "" else ""
+        out += ArtistPair(name, key, id)
     }
     return out
 }
@@ -89,19 +180,31 @@ private fun List<ArtistPair>.toIds(): List<String> =
     if (any { it.id.isNotEmpty() }) map { it.id } else emptyList()
 
 private fun candidateIdsByName(pairs: List<ArtistPair>): Map<String, String> {
-    val ids = HashMap<String, String>()
-    val conflicts = HashSet<String>()
+    val grouped = HashMap<String, MutableList<String>>()
     for (pair in pairs) {
-        if (pair.id.isEmpty()) continue
-        val key = pair.name.lowercase()
-        val existing = ids[key]
-        when {
-            existing == null -> ids[key] = pair.id
-            existing != pair.id -> conflicts += key
-        }
+        grouped.getOrPut(pair.key) { ArrayList() }.add(pair.id)
     }
-    for (key in conflicts) ids.remove(key)
-    return ids
+    val out = HashMap<String, String>()
+    for ((key, ids) in grouped) {
+        val nonEmpty = ids.filter { it.isNotEmpty() }.distinct()
+        if (nonEmpty.size != 1) continue
+        // A name repeated with a blank/conflicting slot is ambiguous; only identical nonempty IDs are safe.
+        if (ids.size > 1 && ids.any { it.isEmpty() }) continue
+        out[key] = nonEmpty[0]
+    }
+    return out
+}
+
+private fun ownArtistPairsNeedRepair(rawNames: List<String>, rawIds: List<String>): Boolean {
+    val pairs = cleanArtistPairs(rawNames, rawIds, null)
+    if (pairs.isEmpty()) return true
+    if (pairs.size != rawNames.size) return true
+    if (rawIds.isEmpty()) return true
+    if (rawIds.size != rawNames.size) return true
+    for (i in rawNames.indices) {
+        if (validCatalogId(rawIds[i]) == null) return true
+    }
+    return false
 }
 
 /**
@@ -115,54 +218,49 @@ fun Song.needsRepair(): Boolean {
     val cleanedTitle = cleanText(title, MAX_TITLE_CHARS)
     if (cleanedTitle == null || cleanedTitle == trimmedId) return true
 
-    val pairs = cleanArtistPairs(artists, artistIds)
-    if (pairs.isEmpty()) return true
-    if (pairs.size != artists.size) return true
-    if (artistIds.size != artists.size) return true
-    for (i in artists.indices) {
-        if (cleanId(artistIds.getOrNull(i)).isNullOrEmpty()) return true
-    }
+    if (ownArtistPairsNeedRepair(artists, artistIds)) return true
 
     if (cleanText(thumb, MAX_THUMB_CHARS) == null) return true
     if (durationMs <= 0) return true
     if (cleanText(album, MAX_ALBUM_CHARS) == null) return true
-    if (cleanId(albumId) == null) return true
+    if (validCatalogId(albumId) == null) return true
     return false
 }
 
 /**
  * Fills holes in this song from [candidate] (same nonblank videoId required). Existing good fields
- * are preserved, artist lists stay aligned by exact normalised name, and nothing is changed unless
- * a field is actually filled/cleaned; a no-op returns the original instance.
+ * are preserved, artist lists stay aligned by exact full normalized name, and nothing is changed
+ * unless a field is actually filled/cleaned; a no-op returns the original instance.
  */
 fun Song.mergeMissing(candidate: Song): Song {
-    val selfId = videoId.trim()
-    val candidateId = candidate.videoId.trim()
-    if (selfId.isEmpty() || candidateId.isEmpty() || selfId != candidateId) return this
+    val selfId = validCatalogId(videoId, MAX_ID_CHARS) ?: return this
+    val candidateId = validCatalogId(candidate.videoId, MAX_ID_CHARS) ?: return this
+    if (selfId != candidateId) return this
 
-    val ownTitle = cleanText(title, MAX_TITLE_CHARS)?.takeIf { it != selfId }
+    val ownTitle = cleanUnboundedText(title)?.takeIf { it != selfId }
     val candidateTitle = cleanText(candidate.title, MAX_TITLE_CHARS)?.takeIf { it != candidateId }
-    val newTitle = ownTitle ?: candidateTitle ?: title
+    val titleFilled = ownTitle == null && candidateTitle != null
+    val newTitle = ownTitle ?: candidateTitle ?: ""
 
-    val ownArtists = cleanArtistPairs(artists, artistIds)
-    val candidateArtists = cleanArtistPairs(candidate.artists, candidate.artistIds)
-    val mergedArtists: List<ArtistPair> = when {
-        ownArtists.isEmpty() -> candidateArtists
-        else -> {
-            val candidateIds = candidateIdsByName(candidateArtists)
-            ownArtists.map { pair ->
-                if (pair.id.isNotEmpty()) pair
-                else {
-                    val filled = candidateIds[pair.name.lowercase()]
-                    if (filled != null) ArtistPair(pair.name, filled) else pair
-                }
+    val ownPairs = cleanArtistPairs(artists, artistIds, null)
+    val candidatePairs = cleanArtistPairs(candidate.artists, candidate.artistIds, MAX_ARTIST_COUNT)
+    val mergedPairs: List<ArtistPair> = if (ownPairs.isEmpty()) {
+        candidatePairs
+    } else {
+        val candidateIds = candidateIdsByName(candidatePairs)
+        val ownKeyCounts = ownPairs.groupingBy { it.key }.eachCount()
+        ownPairs.map { pair ->
+            if (pair.id.isNotEmpty()) pair
+            else {
+                val filled = if ((ownKeyCounts[pair.key] ?: 0) == 1) candidateIds[pair.key] else null
+                if (filled != null) ArtistPair(pair.name, pair.key, filled) else pair
             }
         }
     }
-    val newArtists = mergedArtists.toNames()
-    val newArtistIds = mergedArtists.toIds()
+    val newArtists = mergedPairs.toNames()
+    val newArtistIds = mergedPairs.toIds()
 
-    val ownThumb = cleanText(thumb, MAX_THUMB_CHARS)
+    val ownThumb = cleanUnboundedText(thumb)
     val newThumb = ownThumb ?: cleanText(candidate.thumb, MAX_THUMB_CHARS)
 
     val newDuration = when {
@@ -171,37 +269,60 @@ fun Song.mergeMissing(candidate: Song): Song {
         else -> durationMs
     }
 
-    val ownAlbum = cleanText(album, MAX_ALBUM_CHARS)
+    val ownAlbum = cleanUnboundedText(album)
     val candidateAlbum = cleanText(candidate.album, MAX_ALBUM_CHARS)
-    val ownAlbumId = cleanId(albumId)
-    val candidateAlbumId = cleanId(candidate.albumId)
+    val ownAlbumId = validCatalogId(albumId)
+    val candidateAlbumId = validCatalogId(candidate.albumId)
+    val ownAlbumKey = normalizeCatalogMatchKey(album)
+    val candidateAlbumKey = normalizeCatalogMatchKey(candidate.album)
     val newAlbum: String?
     val newAlbumId: String?
-    if (ownAlbum == null) {
-        newAlbum = candidateAlbum
-        newAlbumId = ownAlbumId ?: if (candidateAlbum != null) candidateAlbumId else null
-    } else {
-        newAlbum = ownAlbum
-        val sameAlbum = candidateAlbum != null &&
-            normalizedAlbum(candidateAlbum) == normalizedAlbum(ownAlbum)
-        newAlbumId = ownAlbumId ?: if (sameAlbum) candidateAlbumId else null
+    when {
+        ownAlbum != null && ownAlbumId != null -> {
+            newAlbum = ownAlbum
+            newAlbumId = ownAlbumId
+        }
+        ownAlbum == null && ownAlbumId == null -> {
+            newAlbum = candidateAlbum
+            newAlbumId = if (candidateAlbum != null) candidateAlbumId else null
+        }
+        ownAlbum == null -> {
+            // Existing ID is preserved; a candidate name is accepted only when its ID matches.
+            newAlbumId = ownAlbumId
+            newAlbum = if (candidateAlbum != null && candidateAlbumId != null && candidateAlbumId == ownAlbumId) {
+                candidateAlbum
+            } else {
+                null
+            }
+        }
+        else -> {
+            // Existing name is preserved; an ID is accepted only from an equal full normalized name.
+            newAlbum = ownAlbum
+            newAlbumId = if (
+                candidateAlbum != null && candidateAlbumId != null &&
+                ownAlbumKey != null && candidateAlbumKey == ownAlbumKey
+            ) {
+                candidateAlbumId
+            } else {
+                null
+            }
+        }
     }
 
-    val ownCounterpart = cleanId(counterpartId)
-    val candidateCounterpart = cleanId(candidate.counterpartId)?.takeIf { it != candidateId }
+    val ownCounterpart = validCatalogId(counterpartId)
+    val candidateCounterpart = validCatalogId(candidate.counterpartId)?.takeIf { it != candidateId }
     val newCounterpart = ownCounterpart ?: candidateCounterpart
 
-    if (newTitle == title &&
-        newArtists == artists &&
-        newArtistIds == artistIds &&
-        newDuration == durationMs &&
-        newThumb == thumb &&
-        newAlbum == album &&
-        newAlbumId == albumId &&
-        newCounterpart == counterpartId
-    ) {
-        return this
-    }
+    val titleChanged = newTitle != title
+    val otherChanged = newArtists != artists ||
+        newArtistIds != artistIds ||
+        newDuration != durationMs ||
+        newThumb != thumb ||
+        newAlbum != album ||
+        newAlbumId != albumId ||
+        newCounterpart != counterpartId
+    if (!otherChanged && !titleFilled && (!titleChanged || ownTitle == null)) return this
+    if (!titleChanged && !otherChanged) return this
     return Song(
         videoId = videoId,
         title = newTitle,
