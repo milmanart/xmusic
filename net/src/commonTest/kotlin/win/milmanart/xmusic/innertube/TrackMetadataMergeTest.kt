@@ -56,7 +56,7 @@ class TrackMetadataMergeTest {
             artists = listOf("Other"),
             artistIds = listOf("UC_other"),
             durationMs = 999_000,
-            thumb = "https://example.org/other",
+            thumb = "https://lh3.googleusercontent.com/other",
             album = "Other album",
             albumId = "MPREb_other",
             counterpartId = "cp-other",
@@ -155,7 +155,7 @@ class TrackMetadataMergeTest {
         val song = Song("vid00000001", "T", listOf("Alpha", "Beta"), listOf("UC_a", ""), 1000)
         val candidate = Song(
             "vid00000001", "", listOf("Beta", "Gamma"), listOf("UC_b", "UC_g"), 0,
-            thumb = "https://img", album = "Al", albumId = "MPREb_al",
+            thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
         )
         val merged = song.mergeMissing(candidate)
         assertEquals(listOf("Alpha", "Beta"), merged.artists)
@@ -187,7 +187,7 @@ class TrackMetadataMergeTest {
         assertTrue(compact.needsRepair())
         val alignedCatalog = Song(
             "vid00000001", "T", listOf("A", "B", "C"), listOf("a", "b", "c"), 1000,
-            thumb = "https://img", album = "Al", albumId = "MPREb_al",
+            thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
         )
         val repaired = compact.mergeMissing(alignedCatalog)
         assertEquals(listOf("A", "B", "C"), repaired.artists)
@@ -197,11 +197,11 @@ class TrackMetadataMergeTest {
         // Opposite direction: the candidate's short ID list is untrusted and never pads onto B.
         val own = Song(
             "vid00000001", "T", listOf("A", "B", "C"), listOf("a", "", "c"), 1000,
-            thumb = "https://img", album = "Al", albumId = "MPREb_al",
+            thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
         )
         val shortCandidate = Song(
             "vid00000001", "T", listOf("A", "B", "C"), listOf("a", "c"), 1000,
-            thumb = "https://img", album = "Al", albumId = "MPREb_al",
+            thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
         )
         val untouched = own.mergeMissing(shortCandidate)
         assertSame(own, untouched)
@@ -212,7 +212,7 @@ class TrackMetadataMergeTest {
         val filledByCatalog = surplusOwn.mergeMissing(
             Song(
                 "vid00000001", "", listOf("A", "B"), listOf("a", "b"), 0,
-                thumb = "https://img", album = "Al", albumId = "MPREb_al",
+                thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
             ),
         )
         assertEquals(listOf("a", "b"), filledByCatalog.artistIds)
@@ -231,11 +231,11 @@ class TrackMetadataMergeTest {
     fun explicitMissingIdIsFilledAgainstReversedCandidateNames() {
         val own = Song(
             "vid00000001", "T", listOf("A", "B", "C"), listOf("a", "", "c"), 1000,
-            thumb = "https://img", album = "Al", albumId = "MPREb_al",
+            thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
         )
         val reversed = Song(
             "vid00000001", "", listOf("C", "B", "A"), listOf("c", "b", "a"), 0,
-            thumb = "https://img", album = "Al", albumId = "MPREb_al",
+            thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
         )
         val merged = own.mergeMissing(reversed)
         assertEquals(listOf("A", "B", "C"), merged.artists)
@@ -247,7 +247,7 @@ class TrackMetadataMergeTest {
         val emptyArtists = Song("vid00000001", "T", emptyList(), emptyList(), 1000)
         val candidate = Song(
             "vid00000001", "", listOf("One", "Two"), listOf("UC_one", ""), 0,
-            thumb = "https://img", album = "Al", albumId = "MPREb_al",
+            thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
         )
         val merged = emptyArtists.mergeMissing(candidate)
         assertEquals(listOf("One", "Two"), merged.artists)
@@ -256,7 +256,7 @@ class TrackMetadataMergeTest {
         // A misaligned incoming pair list copies its names but no uncertain IDs.
         val misaligned = Song(
             "vid00000001", "", listOf("One", "Two", "Three"), listOf("UC_one", "UC_two"), 0,
-            thumb = "https://img", album = "Al", albumId = "MPREb_al",
+            thumb = "https://lh3.googleusercontent.com/img", album = "Al", albumId = "MPREb_al",
         )
         val adopted = emptyArtists.mergeMissing(misaligned)
         assertEquals(listOf("One", "Two", "Three"), adopted.artists)
@@ -278,7 +278,7 @@ class TrackMetadataMergeTest {
             title = "",
             artists = listOf("Beta"),
             artistIds = listOf("UC_b"),
-            thumb = "https://img",
+            thumb = "https://lh3.googleusercontent.com/img",
             album = "Al",
             albumId = "MPREb_al",
         )
@@ -310,7 +310,7 @@ class TrackMetadataMergeTest {
         )
         assertTrue(mixed.needsRepair())
         val merged = mixed.mergeMissing(
-            Song("vid00000001", "T", emptyList(), emptyList(), 1000, thumb = "https://img"),
+            Song("vid00000001", "T", emptyList(), emptyList(), 1000, thumb = "https://lh3.googleusercontent.com/img"),
         )
         assertEquals(listOf("!!!", "10K.Caash"), merged.artists)
         assertEquals(listOf("UC_bang", "UC_10k"), merged.artistIds)
@@ -339,7 +339,7 @@ class TrackMetadataMergeTest {
 
     @Test
     fun mismatchingAlbumNeverReceivesTheCandidateAlbumId() {
-        val song = Song("vid00000001", "T", listOf("Artist"), listOf("UC_a"), 1000, "https://img", "Album A", null)
+        val song = Song("vid00000001", "T", listOf("Artist"), listOf("UC_a"), 1000, "https://lh3.googleusercontent.com/img", "Album A", null)
         assertTrue(song.needsRepair())
         val wrongAlbum = Song("vid00000001", "", listOf("Artist"), listOf("UC_a"), 0, null, "Album B", "MPREb_B")
         val rejected = song.mergeMissing(wrongAlbum)
@@ -350,12 +350,12 @@ class TrackMetadataMergeTest {
         assertEquals("Album A", filled.album)
         assertEquals("MPREb_A", filled.albumId)
 
-        val blankAlbum = Song("vid00000001", "T", listOf("Artist"), listOf("UC_a"), 1000, "https://img", " ", null)
+        val blankAlbum = Song("vid00000001", "T", listOf("Artist"), listOf("UC_a"), 1000, "https://lh3.googleusercontent.com/img", " ", null)
         val adopted = blankAlbum.mergeMissing(wrongAlbum)
         assertEquals("Album B", adopted.album)
         assertEquals("MPREb_B", adopted.albumId)
 
-        val knownAlbumWithOrphanId = Song("vid00000001", "T", listOf("Artist"), listOf("UC_a"), 1000, "https://img", "Album A", null)
+        val knownAlbumWithOrphanId = Song("vid00000001", "T", listOf("Artist"), listOf("UC_a"), 1000, "https://lh3.googleusercontent.com/img", "Album A", null)
         val orphan = Song("vid00000001", "", listOf("Artist"), listOf("UC_a"), 0, null, null, "MPREb_X")
         val untouched = knownAlbumWithOrphanId.mergeMissing(orphan)
         assertSame(knownAlbumWithOrphanId, untouched)
@@ -442,10 +442,10 @@ class TrackMetadataMergeTest {
     @Test
     fun durationIsPreservedWhenKnownAndFilledOnlyWhenUnknown() {
         val known = Song("vid00000001", "T", listOf("Artist"), listOf("UC_a"), 206_000, null, null, null)
-        val candidate = Song("vid00000001", "", listOf("Artist"), listOf("UC_a"), 300_000, "https://img", "Al", "MPREb_al")
+        val candidate = Song("vid00000001", "", listOf("Artist"), listOf("UC_a"), 300_000, "https://lh3.googleusercontent.com/img", "Al", "MPREb_al")
         val mergedKnown = known.mergeMissing(candidate)
         assertEquals(206_000, mergedKnown.durationMs)
-        assertEquals("https://img", mergedKnown.thumb)
+        assertEquals("https://lh3.googleusercontent.com/img", mergedKnown.thumb)
 
         val unknown = known.copy(durationMs = 0)
         val mergedUnknown = unknown.mergeMissing(candidate)
@@ -470,16 +470,16 @@ class TrackMetadataMergeTest {
             albumId = "MPREb_" + "a".repeat(200),
         )
         val merged = song.mergeMissing(candidate)
-        val thumb = merged.thumb!!
         val album = merged.album!!
+        // Incoming artwork must also pass the catalog allowlist; arbitrary noisy text is not artwork.
+        assertNull(merged.thumb)
         assertTrue(merged.title.length <= 300)
         assertTrue(merged.artists.single().length <= 200)
-        assertTrue(thumb.length <= 1000)
         assertTrue(album.length <= 300)
         // Oversized identifiers are rejected instead of shortened.
         assertTrue(merged.artistIds.isEmpty())
         assertNull(merged.albumId)
-        val allText = listOf(merged.title, merged.artists.single(), thumb, album)
+        val allText = listOf(merged.title, merged.artists.single(), album)
         for (text in allText) {
             assertTrue(text.none { ch ->
                 val code = ch.code
@@ -487,6 +487,86 @@ class TrackMetadataMergeTest {
             }, "control character in <$text>")
         }
         assertTrue(merged.title.startsWith("A B C"))
+    }
+
+    @Test
+    fun cyrillicViewCountRowsAndSpacedSeparatorsAreDropped() {
+        assertTrue(completeSong(artists = listOf("12 просмотров"), artistIds = listOf("UC_views")).needsRepair())
+        assertTrue(
+            completeSong(
+                artists = listOf("Отметок \"Нравится\": 77 тыс."),
+                artistIds = listOf("UC_likes"),
+            ).needsRepair(),
+        )
+        assertTrue(isPlaceholderArtistName("12 просмотров"))
+        val song = Song(
+            videoId = "vid00000001",
+            title = "T",
+            artists = listOf("Alpha", ", &", "Beta"),
+            artistIds = listOf("UC_a", "UC_bad_sep", "UC_b"),
+            durationMs = 1000,
+        )
+        assertTrue(song.needsRepair())
+        val candidate = Song(
+            videoId = "vid00000001",
+            title = "T",
+            artists = emptyList(),
+            artistIds = emptyList(),
+            durationMs = 1000,
+            thumb = "https://lh3.googleusercontent.com/new",
+            album = "Al",
+            albumId = "MPREb_al",
+        )
+        val merged = song.mergeMissing(candidate)
+        assertEquals(listOf("Alpha", "Beta"), merged.artists)
+        assertEquals(listOf("UC_a", "UC_b"), merged.artistIds)
+        assertFalse(merged.needsRepair())
+    }
+
+    @Test
+    fun artistCapCannotHideDuplicateNamesBeyondTheRetainedTwelfthPosition() {
+        val names = listOf("Alex") + (1..11).map { "Artist $it" } + listOf("Alex")
+        val ids = listOf("UC_x") + (1..11).map { "UC_$it" } + listOf("UC_y")
+        val thumb = "https://lh3.googleusercontent.com/img"
+        val own = Song(
+            "vid00000001", "T", listOf("Alex"), emptyList(), 1000,
+            thumb = thumb, album = "Al", albumId = "MPREb_al",
+        )
+        val candidate = Song("vid00000001", "T", names, ids, 1000, thumb = thumb)
+        val merged = own.mergeMissing(candidate)
+        assertSame(own, merged)
+        assertTrue(merged.artistIds.isEmpty())
+
+        // First Alex ID blank, thirteenth Alex has an ID: still ambiguous across the whole input.
+        val blankFirst = candidate.copy(artistIds = listOf("") + (1..11).map { "UC_$it" } + listOf("UC_y"))
+        assertTrue(own.mergeMissing(blankFirst).artistIds.isEmpty())
+
+        // Adoption preserves nonambiguous IDs but never attaches the ambiguous/duplicated name's ID.
+        val empty = Song("vid00000002", "vid00000002", emptyList(), emptyList(), 0)
+        val adopted = empty.mergeMissing(candidate.copy(videoId = "vid00000002", title = "T"))
+        assertEquals(names.take(12), adopted.artists)
+        assertFalse(adopted.artistIds.contains("UC_x"))
+        assertFalse(adopted.artistIds.contains("UC_y"))
+        assertEquals("", adopted.artistIds.first())
+    }
+
+    @Test
+    fun directMergeAppliesTheArtworkAllowlistToIncomingThumbnails() {
+        val base = Song("vid00000001", "T", listOf("Artist"), listOf("UC_a"), 1000, null, null, null)
+        val invalidPath = Song(
+            "vid00000001", "T", emptyList(), emptyList(), 0,
+            thumb = "C:\\Users\\me\\x.jpg", album = "Al", albumId = "MPREb_al",
+        )
+        val mergedPath = base.mergeMissing(invalidPath)
+        assertNull(mergedPath.thumb)
+        assertEquals("Al", mergedPath.album)
+        assertEquals("MPREb_al", mergedPath.albumId)
+
+        val malformed = invalidPath.copy(thumb = "https://i.ytimg.com/a%ZZ")
+        assertNull(base.mergeMissing(malformed).thumb)
+
+        val valid = invalidPath.copy(thumb = "https://i.ytimg.com/vi/x/hq.jpg")
+        assertEquals("https://i.ytimg.com/vi/x/hq.jpg", base.mergeMissing(valid).thumb)
     }
 
     @Test
@@ -507,5 +587,9 @@ class TrackMetadataMergeTest {
         assertNull(cleanCatalogArtworkUrl("https://lh3.googleusercontent.com/"))
         assertNull(cleanCatalogArtworkUrl("https://lh3.googleusercontent.com/" + "a".repeat(1200)))
         assertNull(cleanCatalogArtworkUrl("https://user@lh3.googleusercontent.com/thumb"))
+        assertNull(cleanCatalogArtworkUrl("https://i.ytimg.com/a%ZZ"))
+        assertNull(cleanCatalogArtworkUrl("https://i.ytimg.com/a%2"))
+        assertNull(cleanCatalogArtworkUrl("https://i.ytimg.com/a%G0"))
+        assertTrue(cleanCatalogArtworkUrl("https://i.ytimg.com/a%20b") != null)
     }
 }

@@ -16,11 +16,10 @@ private val PLACEHOLDER_ARTISTS = setOf(
     "неизвестно",
 )
 
-/** Only actual list separators, never punctuation-only artist names such as `!!!`. */
-private val SEPARATOR_ONLY = Regex("""[,，、&＆/／|｜;；:：·•・･~～\-–—]+""")
+private const val SEPARATOR_CHARS = ",，、&＆/／|｜;；:：·•・･~～-–—"
 
 private const val COUNT_LABEL =
-    """(?:likes?|views?|отметок(?:\s*["«]?нравится["»]?)?|нравится|просмотр\w*|j['’]aime|me gusta|mi piace|いいね|再生回数|좋아요|조회수)"""
+    """(?:likes?|views?|отметок(?:\s*["«]?нравится["»]?)?|нравится|просмотр(?:ов|ам|ами|ах|ы|а|у|ом|е)?|лайк(?:ов|ам|ами|ах|и|а|у|ом|е)?|j['’]aime|me gusta|mi piace|いいね|再生回数|좋아요|조회수)"""
 private const val COUNT_TOKEN =
     """\d[\d\s\u00a0.,]*?[kKmMbB]?(?:\s*(?:тыс\.?|тысяч[аи]?|млн|миллион\w*|млрд|million|billion))?"""
 
@@ -114,6 +113,15 @@ fun cleanCatalogArtworkUrl(raw: String?, max: Int = MAX_THUMB_CHARS): String? {
     val text = raw.trim()
     if (text.isEmpty() || text.length > max) return null
     if (text.any { isControl(it) || it.isWhitespace() || it == '\\' }) return null
+    for (ch in text) {
+        val legal = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' ||
+            ch in "-._~:/?#[]@!$&'()*+,;=%"
+        if (!legal) return null
+    }
+    for (i in text.indices) {
+        if (text[i] != '%') continue
+        if (i + 2 >= text.length || !isHexDigit(text[i + 1]) || !isHexDigit(text[i + 2])) return null
+    }
     if (!text.startsWith("https://", ignoreCase = true)) return null
     val rest = text.substring(8)
     if (rest.isEmpty()) return null
@@ -135,13 +143,32 @@ fun cleanCatalogArtworkUrl(raw: String?, max: Int = MAX_THUMB_CHARS): String? {
     return text
 }
 
+private fun isHexDigit(ch: Char): Boolean =
+    ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+
+private fun isSeparatorOnly(text: String): Boolean =
+    text.all { ch -> ch.isWhitespace() || SEPARATOR_CHARS.indexOf(ch) >= 0 }
+
 /** Shared across merge, preview and fallback: empty, separator-only, placeholder and whole count rows are not artists. */
 fun isPlaceholderArtistName(raw: String?): Boolean {
     val text = cleanText(raw, MAX_ARTIST_CHARS) ?: return true
-    if (SEPARATOR_ONLY.matches(text)) return true
+    if (isSeparatorOnly(text)) return true
     if (text.lowercase() in PLACEHOLDER_ARTISTS) return true
     if (COUNT_ROW.matches(text)) return true
     return false
+}
+
+/** Names repeated anywhere in the input are ambiguous, including beyond the display cap. */
+private fun ambiguousArtistKeys(rawNames: List<String>): Set<String> {
+    val counts = HashMap<String, Int>()
+    for (rawName in rawNames) {
+        if (isPlaceholderArtistName(rawName)) continue
+        val key = normalizeCatalogMatchKey(rawName) ?: continue
+        counts[key] = (counts[key] ?: 0) + 1
+    }
+    val out = HashSet<String>()
+    for ((key, count) in counts) if (count > 1) out += key
+    return out
 }
 
 /**
@@ -149,11 +176,13 @@ fun isPlaceholderArtistName(raw: String?): Boolean {
  * Unaligned nonempty ID lists are untrusted: every ID becomes blank instead of shifting or padding.
  * Placeholder/separator tokens are dropped together with the ID at their own index.
  * [maxCount] applies only to incoming/candidate data; own pairs keep every valid entry.
+ * Candidate names whose full key is ambiguous anywhere in the full input never carry an ID.
  */
 private fun cleanArtistPairs(
     rawNames: List<String>,
     rawIds: List<String>,
     maxCount: Int?,
+    ambiguousKeys: Set<String> = emptySet(),
 ): List<ArtistPair> {
     val alignedIds = rawIds.isNotEmpty() && rawIds.size == rawNames.size
     val out = ArrayList<ArtistPair>(minOf(rawNames.size, maxCount ?: rawNames.size))
@@ -167,7 +196,7 @@ private fun cleanArtistPairs(
         } ?: continue
         if (isPlaceholderArtistName(rawName)) continue
         val key = normalizeCatalogMatchKey(rawName) ?: continue
-        val id = if (alignedIds) validCatalogId(rawIds[i]) ?: "" else ""
+        val id = if (alignedIds && key !in ambiguousKeys) validCatalogId(rawIds[i]) ?: "" else ""
         out += ArtistPair(name, key, id)
     }
     return out
@@ -179,13 +208,17 @@ private fun List<ArtistPair>.toNames(): List<String> = map { it.name }
 private fun List<ArtistPair>.toIds(): List<String> =
     if (any { it.id.isNotEmpty() }) map { it.id } else emptyList()
 
-private fun candidateIdsByName(pairs: List<ArtistPair>): Map<String, String> {
+private fun candidateIdsByName(
+    pairs: List<ArtistPair>,
+    ambiguousKeys: Set<String>,
+): Map<String, String> {
     val grouped = HashMap<String, MutableList<String>>()
     for (pair in pairs) {
         grouped.getOrPut(pair.key) { ArrayList() }.add(pair.id)
     }
     val out = HashMap<String, String>()
     for ((key, ids) in grouped) {
+        if (key in ambiguousKeys) continue
         val nonEmpty = ids.filter { it.isNotEmpty() }.distinct()
         if (nonEmpty.size != 1) continue
         // A name repeated with a blank/conflicting slot is ambiguous; only identical nonempty IDs are safe.
@@ -243,11 +276,20 @@ fun Song.mergeMissing(candidate: Song): Song {
     val newTitle = ownTitle ?: candidateTitle ?: ""
 
     val ownPairs = cleanArtistPairs(artists, artistIds, null)
-    val candidatePairs = cleanArtistPairs(candidate.artists, candidate.artistIds, MAX_ARTIST_COUNT)
+    val candidateAmbiguous = ambiguousArtistKeys(candidate.artists)
+    val candidatePairs = cleanArtistPairs(
+        candidate.artists,
+        candidate.artistIds,
+        MAX_ARTIST_COUNT,
+        candidateAmbiguous,
+    )
     val mergedPairs: List<ArtistPair> = if (ownPairs.isEmpty()) {
-        candidatePairs
+        // Adopted display names are bounded; clipped names cannot keep an ID for their truncated display text.
+        candidatePairs.map { pair ->
+            if (pair.key.length >= MAX_ARTIST_CHARS) pair.copy(id = "") else pair
+        }
     } else {
-        val candidateIds = candidateIdsByName(candidatePairs)
+        val candidateIds = candidateIdsByName(candidatePairs, candidateAmbiguous)
         val ownKeyCounts = ownPairs.groupingBy { it.key }.eachCount()
         ownPairs.map { pair ->
             if (pair.id.isNotEmpty()) pair
@@ -261,7 +303,7 @@ fun Song.mergeMissing(candidate: Song): Song {
     val newArtistIds = mergedPairs.toIds()
 
     val ownThumb = cleanUnboundedText(thumb)
-    val newThumb = ownThumb ?: cleanText(candidate.thumb, MAX_THUMB_CHARS)
+    val newThumb = ownThumb ?: cleanCatalogArtworkUrl(candidate.thumb, MAX_THUMB_CHARS)
 
     val newDuration = when {
         durationMs > 0 -> durationMs

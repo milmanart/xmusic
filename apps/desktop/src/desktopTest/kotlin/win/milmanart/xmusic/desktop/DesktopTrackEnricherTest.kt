@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.desktop
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -11,6 +12,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -18,8 +20,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import win.milmanart.xmusic.innertube.Shelf
@@ -88,6 +92,12 @@ class DesktopTrackEnricherTest {
             return (field.get(enricher) as Map<*, *>).size
         }
         return size("songInflight") + size("artistInflight") + size("searchInflight")
+    }
+
+    private fun pendingWaiters(enricher: DesktopTrackEnricher): Int {
+        val field = DesktopTrackEnricher::class.java.getDeclaredField("slotWaiters")
+        field.isAccessible = true
+        return (field.get(enricher) as Collection<*>).size
     }
 
     @Test
@@ -356,6 +366,7 @@ class DesktopTrackEnricherTest {
             val calls = AtomicInteger()
             val gates = ConcurrentHashMap<Int, CompletableDeferred<TrackArtist?>>()
             val entered = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
+            val oldJobDone = CompletableDeferred<Unit>()
             val enricher = DesktopTrackEnricher(
                 scope = scope,
                 generation = { 1L },
@@ -363,6 +374,9 @@ class DesktopTrackEnricherTest {
                 lookup = { null },
                 artist = {
                     val call = calls.incrementAndGet()
+                    if (call == 1) {
+                        currentCoroutineContext()[Job]?.invokeOnCompletion { oldJobDone.complete(Unit) }
+                    }
                     entered.getValue(call).complete(Unit)
                     // Non-cooperative producer: ignores cancellation and returns only when the test releases its gate.
                     withContext(NonCancellable) { gates.getValue(call).await() }
@@ -384,6 +398,7 @@ class DesktopTrackEnricherTest {
             val newResult = async(Dispatchers.Default) { enricher.preview("UC1") }
             withTimeout(3_000) { entered.getValue(2).await() }
             gates.getValue(1).complete(TrackArtist(allowed("stale"), null, name = "STALE"))
+            withTimeout(3_000) { oldJobDone.await() }
             assertFalse(newResult.isCompleted, "late old completion must not resolve the reselected id")
 
             gates.getValue(2).complete(TrackArtist(allowed("new"), null, name = "NEW"))
@@ -407,7 +422,7 @@ class DesktopTrackEnricherTest {
             val calls = AtomicInteger()
             val gates = ConcurrentHashMap<Int, CompletableDeferred<TrackArtist?>>()
             val entered = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
-            val oldReturned = CompletableDeferred<Unit>()
+            val oldJobDone = CompletableDeferred<Unit>()
             val enricher = DesktopTrackEnricher(
                 scope = scope,
                 generation = { 1L },
@@ -415,12 +430,11 @@ class DesktopTrackEnricherTest {
                 lookup = { null },
                 artist = {
                     val call = calls.incrementAndGet()
-                    entered.getValue(call).complete(Unit)
-                    withContext(NonCancellable) {
-                        val result = gates.getValue(call).await()
-                        if (call == 1) oldReturned.complete(Unit)
-                        result
+                    if (call == 1) {
+                        currentCoroutineContext()[Job]?.invokeOnCompletion { oldJobDone.complete(Unit) }
                     }
+                    entered.getValue(call).complete(Unit)
+                    withContext(NonCancellable) { gates.getValue(call).await() }
                 },
                 findArtist = { null },
                 nowMs = { 1_000L },
@@ -443,7 +457,7 @@ class DesktopTrackEnricherTest {
             assertEquals(2, calls.get())
 
             gates.getValue(1).complete(TrackArtist(allowed("old"), null, name = "OLD"))
-            withTimeout(3_000) { oldReturned.await() }
+            withTimeout(3_000) { oldJobDone.await() }
             assertFalse(third.isCompleted, "old detached producer must never settle the new owner")
 
             gates.getValue(2).complete(TrackArtist(allowed("new"), null, name = "NEW"))
@@ -598,37 +612,102 @@ class DesktopTrackEnricherTest {
     }
 
     @Test
-    fun closeAndJoinIsBoundedEvenWithBlockedCancellationHandler() = runBlocking {
+    fun closeAndJoinIsBoundedEvenWithBlockedSynchronousCancellationHandler() = runBlocking {
         val scope = scope()
-        val release = CompletableDeferred<Unit>()
+        val releaseLatch = CountDownLatch(1)
         try {
-            val entered = CompletableDeferred<Unit>()
+            val entered = AtomicInteger()
+            val bothEntered = CompletableDeferred<Unit>()
+            val calls = AtomicInteger()
             val enricher = DesktopTrackEnricher(
                 scope = scope,
                 generation = { 1L },
                 language = { "en" },
                 lookup = { null },
                 artist = {
-                    entered.complete(Unit)
-                    try {
+                    val call = calls.incrementAndGet()
+                    if (entered.incrementAndGet() == 2) bothEntered.complete(Unit)
+                    if (call == 1) {
+                        suspendCancellableCoroutine<Nothing> { continuation ->
+                            // Synchronous cancellation callback: blocks the thread that cancels this job.
+                            continuation.invokeOnCancellation {
+                                try {
+                                    releaseLatch.await()
+                                } catch (_: InterruptedException) {
+                                }
+                            }
+                        }
+                    } else {
                         awaitCancellation()
-                    } finally {
-                        withContext(NonCancellable) { release.await() }
                     }
                 },
                 findArtist = { null },
                 nowMs = { 1_000L },
             )
-            val pending = async(Dispatchers.Default) { enricher.preview("UC1") }
-            withTimeout(3_000) { entered.await() }
+            val pending1 = async(Dispatchers.Default) { enricher.preview("UC1") }
+            val pending2 = async(Dispatchers.Default) { enricher.preview("UC2") }
+            withTimeout(3_000) { bothEntered.await() }
             val startedNs = System.nanoTime()
             withTimeout(4_000) { enricher.closeAndJoin() }
             val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
             assertTrue(elapsedMs < 3_500, "closeAndJoin must be deadline-bounded, elapsed=$elapsedMs")
-            assertNull(withTimeout(1_000) { pending.await() })
-            release.complete(Unit)
+            assertNull(withTimeout(1_000) { pending1.await() })
+            assertNull(withTimeout(1_000) { pending2.await() })
+            assertEquals(2, calls.get())
+            releaseLatch.countDown()
         } finally {
-            release.complete(Unit)
+            releaseLatch.countDown()
+            scope.cancel()
+        }
+        Unit
+    }
+
+    @Test
+    fun synchronousCancellationHandlerDoesNotBlockOtherWaitersOrInvalidation() = runBlocking {
+        val scope = scope()
+        val releaseLatch = CountDownLatch(1)
+        try {
+            val entered = AtomicInteger()
+            val bothEntered = CompletableDeferred<Unit>()
+            val calls = AtomicInteger()
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { 1L },
+                language = { "en" },
+                lookup = { null },
+                artist = {
+                    val call = calls.incrementAndGet()
+                    if (entered.incrementAndGet() == 2) bothEntered.complete(Unit)
+                    if (call == 1) {
+                        suspendCancellableCoroutine<Nothing> { continuation ->
+                            continuation.invokeOnCancellation {
+                                try {
+                                    releaseLatch.await()
+                                } catch (_: InterruptedException) {
+                                }
+                            }
+                        }
+                    } else {
+                        awaitCancellation()
+                    }
+                },
+                findArtist = { null },
+                nowMs = { 1_000L },
+            )
+            val pending1 = async(Dispatchers.Default) { enricher.preview("UC1") }
+            val pending2 = async(Dispatchers.Default) { enricher.preview("UC2") }
+            withTimeout(3_000) { bothEntered.await() }
+            val startedNs = System.nanoTime()
+            enricher.invalidate()
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
+            assertTrue(elapsedMs < 1_000, "invalidation must not block on a callback, elapsed=$elapsedMs")
+            assertNull(withTimeout(1_000) { pending1.await() })
+            assertNull(withTimeout(1_000) { pending2.await() })
+            assertEquals(2, calls.get())
+            releaseLatch.countDown()
+            withTimeout(3_000) { enricher.closeAndJoin() }
+        } finally {
+            releaseLatch.countDown()
             scope.cancel()
         }
         Unit
@@ -1464,12 +1543,13 @@ class DesktopTrackEnricherTest {
             val queued = async(start = CoroutineStart.UNDISPATCHED) { enricher.preview("UC_target") }
             language = "ru"
             holdGate.complete(Unit)
-            assertNull(withTimeout(3_000) { queued.await() })
+            // The held requests finish under RU and retire the queued EN request; restore EN before awaiting it.
             assertNull(withTimeout(3_000) { hold1.await() })
             assertNull(withTimeout(3_000) { hold2.await() })
+            language = "en"
+            assertNull(withTimeout(3_000) { queued.await() })
             assertEquals(0, targetCalls.get(), "EN request must not dispatch while language is RU")
 
-            language = "en"
             val fresh = withTimeout(3_000) { enricher.preview("UC_target") }
             assertEquals("Artist-UC_target-en", fresh?.name)
             assertEquals(listOf("en"), targetLanguages)
@@ -1712,18 +1792,611 @@ class DesktopTrackEnricherTest {
             val hold2 = async(Dispatchers.Default) { enricher.preview("UC_hold2") }
             withTimeout(3_000) { holdsEntered.await() }
 
-            // UNDISPATCHED admits each burst waiter synchronously; beyond the bound callers wait for a slot.
+            // UNDISPATCHED admits each burst waiter synchronously: 14 fill inflight, 16 wait, 10 are rejected.
             val burst = (1..40).map { i ->
                 async(start = CoroutineStart.UNDISPATCHED) { enricher.preview("UC_burst_$i") }
             }
-            assertTrue(pendingRequests(enricher) in 1..16, "distinct queued owners must be bounded")
+            assertEquals(16, pendingRequests(enricher), "distinct queued owners must be bounded")
+            assertEquals(16, pendingWaiters(enricher), "admission wait queue must be bounded")
             assertEquals(2, calls.get(), "held permits prevent burst fetches from starting")
+            assertEquals(10, burst.count { it.isCompleted }, "overflow beyond the bounded wait queue is rejected")
+
+            // Same-key callers still join the existing owner even while admission slots are full.
+            val duplicateHold = async(start = CoroutineStart.UNDISPATCHED) { enricher.preview("UC_hold1") }
+            assertEquals(16, pendingRequests(enricher))
+            assertEquals(2, calls.get())
 
             holdGate.complete(Unit)
-            val all = withTimeout(15_000) { (listOf(hold1, hold2) + burst).awaitAll() }
-            assertTrue(all.all { it != null })
-            assertEquals(42, calls.get())
+            val all = withTimeout(15_000) {
+                (listOf(hold1, hold2, duplicateHold) + burst).awaitAll()
+            }
+            assertEquals(33, all.count { it != null })
+            assertEquals(10, all.count { it == null })
+            assertEquals(32, calls.get())
             assertTrue(maxActive.get() <= 2)
+            withTimeout(1_000) { enricher.closeAndJoin() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun queuedSeventeenthPreviewDoesNotRetryUnderNewSessionBeforeFreshCall() = runBlocking {
+        for (rotate in listOf(false, true)) {
+            val scope = scope()
+            try {
+                var generation = 1L
+                val holdGate = CompletableDeferred<Unit>()
+                val holdsEntered = CompletableDeferred<Unit>()
+                val holdsActive = AtomicInteger()
+                val targetCalls = AtomicInteger()
+                val enricher = DesktopTrackEnricher(
+                    scope = scope,
+                    generation = { generation },
+                    language = { "en" },
+                    lookup = { null },
+                    artist = { id ->
+                        if (id.startsWith("UC_hold")) {
+                            val active = holdsActive.incrementAndGet()
+                            if (active == 2) holdsEntered.complete(Unit)
+                            try {
+                                holdGate.await()
+                                TrackArtist(allowed("portrait/$id"), null, name = "Hold-$id")
+                            } finally {
+                                holdsActive.decrementAndGet()
+                            }
+                        } else {
+                            targetCalls.incrementAndGet()
+                            TrackArtist(allowed("portrait/$id"), null, name = "Target")
+                        }
+                    },
+                    findArtist = { null },
+                    nowMs = { 1_000L },
+                )
+                val hold1 = async(Dispatchers.Default) { enricher.preview("UC_hold1") }
+                val hold2 = async(Dispatchers.Default) { enricher.preview("UC_hold2") }
+                withTimeout(3_000) { holdsEntered.await() }
+                val fill = (1..14).map { i ->
+                    async(start = CoroutineStart.UNDISPATCHED) { enricher.preview("UC_fill_$i") }
+                }
+                assertEquals(16, pendingRequests(enricher))
+                val queued = async(start = CoroutineStart.UNDISPATCHED) { enricher.preview("UC_target") }
+                assertEquals(1, pendingWaiters(enricher))
+
+                if (rotate) generation = 2L else enricher.invalidate()
+                holdGate.complete(Unit)
+                assertNull(withTimeout(3_000) { queued.await() })
+                assertEquals(0, targetCalls.get(), "queued 17th preview must not retry under the new session")
+
+                val fresh = withTimeout(3_000) { enricher.preview("UC_target") }
+                assertEquals("Target", fresh?.name)
+                assertEquals(1, targetCalls.get(), "rotate=$rotate")
+                val settlement = withTimeout(3_000) { (listOf(hold1, hold2) + fill).awaitAll() }
+                assertTrue(settlement.all { it == null }, "old-session owners must settle without values")
+                withTimeout(1_000) { enricher.closeAndJoin() }
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun cancellationAfterRegistrationDetachesQueuedRequestBeforeDispatchOrCache() = runBlocking {
+        val scope = scope()
+        try {
+            val holdGate = CompletableDeferred<Unit>()
+            val holdsEntered = CompletableDeferred<Unit>()
+            val holdsActive = AtomicInteger()
+            val targetCalls = AtomicInteger()
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { 1L },
+                language = { "en" },
+                lookup = { null },
+                artist = { id ->
+                    if (id.startsWith("UC_hold")) {
+                        val active = holdsActive.incrementAndGet()
+                        if (active == 2) holdsEntered.complete(Unit)
+                        try {
+                            holdGate.await()
+                            TrackArtist(allowed("portrait/$id"), null, name = "Hold")
+                        } finally {
+                            holdsActive.decrementAndGet()
+                        }
+                    } else {
+                        targetCalls.incrementAndGet()
+                        TrackArtist(allowed("portrait/$id"), null, name = "Target")
+                    }
+                },
+                findArtist = { null },
+                nowMs = { 1_000L },
+            )
+            val hold1 = async(Dispatchers.Default) { enricher.preview("UC_hold1") }
+            val hold2 = async(Dispatchers.Default) { enricher.preview("UC_hold2") }
+            withTimeout(3_000) { holdsEntered.await() }
+
+            // Request is registered in the inflight map and queued behind both permits, then its caller cancels.
+            val third = async(start = CoroutineStart.UNDISPATCHED) { enricher.preview("UC_target") }
+            assertEquals(3, pendingRequests(enricher))
+            third.cancelAndJoin()
+            assertEquals(2, pendingRequests(enricher))
+
+            holdGate.complete(Unit)
+            assertNotNull(withTimeout(3_000) { hold1.await() })
+            assertNotNull(withTimeout(3_000) { hold2.await() })
+            assertEquals(0, targetCalls.get(), "cancelled queued request must not dispatch")
+            val fresh = withTimeout(3_000) { enricher.preview("UC_target") }
+            assertEquals("Target", fresh?.name)
+            assertEquals(1, targetCalls.get())
+            withTimeout(1_000) { enricher.closeAndJoin() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun duplicateThirteenthArtistIsAmbiguousThroughCacheAndNeutralPatch() = runBlocking {
+        val scope = scope()
+        try {
+            val names = listOf("Alex") + (1..11).map { "Artist $it" } + listOf("Alex")
+            val idsFirst = listOf("UC_x") + (1..11).map { "UC_$it" } + listOf("UC_y")
+            val idsBlankFirst = listOf("") + (1..11).map { "UC_$it" } + listOf("UC_y")
+            val lookupCalls = AtomicInteger()
+            val findCalls = AtomicInteger()
+            val artistCalls = AtomicInteger()
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { 1L },
+                language = { "en" },
+                lookup = { id ->
+                    lookupCalls.incrementAndGet()
+                    Song(
+                        videoId = id,
+                        title = "Catalog title",
+                        artists = names,
+                        artistIds = if (id == "vid00000002") idsBlankFirst else idsFirst,
+                        durationMs = 200_000,
+                        thumb = allowed("catalog"),
+                        album = "Catalog album",
+                        albumId = "MPREb_catalog",
+                    )
+                },
+                artist = {
+                    artistCalls.incrementAndGet()
+                    TrackArtist(allowed("portrait"), null, name = "Alex")
+                },
+                findArtist = {
+                    findCalls.incrementAndGet()
+                    "UC_search_pick"
+                },
+                nowMs = { 1_000L },
+            )
+            val song = Song("vid00000001", "vid00000001", listOf("Alex"), emptyList(), 0)
+            val merged = withTimeout(3_000) { enricher.enrich(song) }
+            assertNotNull(merged)
+            assertEquals("Catalog title", merged.title)
+            assertEquals(listOf("Alex"), merged.artists)
+            assertTrue(merged.artistIds.isEmpty())
+            assertEquals(0, findCalls.get(), "ambiguous retained name must suppress fallback search")
+            assertEquals(0, artistCalls.get())
+
+            // Cached raw entry still carries ambiguity on a repeat call.
+            val repeated = withTimeout(3_000) { enricher.enrich(song) }
+            assertNotNull(repeated)
+            assertTrue(repeated.artistIds.isEmpty())
+            assertEquals(1, lookupCalls.get())
+            assertEquals(0, findCalls.get())
+
+            // Neutral patch also withholds both ambiguous IDs and never searches.
+            val patch = withTimeout(3_000) { enricher.enrich(Song("vid00000001", "vid00000001")) }
+            assertNotNull(patch)
+            assertEquals("Alex", patch.artists.first())
+            assertFalse(patch.artistIds.contains("UC_x"))
+            assertFalse(patch.artistIds.contains("UC_y"))
+            assertEquals(0, findCalls.get())
+
+            // Blank first ID with the 13th duplicate also suppresses the later ID and search.
+            val blankFirstMerged = withTimeout(3_000) {
+                enricher.enrich(Song("vid00000002", "vid00000002", listOf("Alex"), emptyList(), 0))
+            }
+            assertNotNull(blankFirstMerged)
+            assertTrue(blankFirstMerged.artistIds.isEmpty())
+            assertEquals(0, findCalls.get())
+            assertEquals(0, artistCalls.get())
+            assertEquals(2, lookupCalls.get())
+            withTimeout(1_000) { enricher.closeAndJoin() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun warmClippedProfileNameAndSplitSurrogateNeverVerify() = runBlocking {
+        val scope = scope()
+        try {
+            val p = "A".repeat(199)
+            val profiles = ConcurrentHashMap<String, TrackArtist>()
+            profiles["UC_clipped"] = TrackArtist(allowed("clipped"), null, name = p + " X")
+            profiles["UC_plain"] = TrackArtist(allowed("plain"), null, name = p)
+            profiles["UC_surrogate"] = TrackArtist(allowed("surrogate"), null, name = p + "\uD83D")
+            val artistCalls = AtomicInteger()
+            val findCalls = AtomicInteger()
+            var foundId = "UC_clipped"
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { 1L },
+                language = { "en" },
+                lookup = { null },
+                artist = { id ->
+                    artistCalls.incrementAndGet()
+                    profiles[id]
+                },
+                findArtist = {
+                    findCalls.incrementAndGet()
+                    foundId
+                },
+                nowMs = { 1_000L },
+            )
+            // Warm preview caches the clipped profile under its ID with raw-name comparison evidence.
+            val clippedPreview = withTimeout(3_000) { enricher.preview("UC_clipped") }
+            assertEquals(p, clippedPreview?.name)
+            val clippedSong = Song(
+                "vid00000001", "Title", listOf(p), emptyList(), 1000,
+                allowed("img"), "Al", "MPRE1",
+            )
+            assertNull(withTimeout(3_000) { enricher.enrich(clippedSong) })
+            assertEquals(1, findCalls.get())
+            assertEquals(1, artistCalls.get(), "warm preview cache is reused without refetching")
+
+            // Opposite direction: local clipped name (P + " X") must not verify a warm plain P profile.
+            val plainPreview = withTimeout(3_000) { enricher.preview("UC_plain") }
+            assertEquals(p, plainPreview?.name)
+            foundId = "UC_plain"
+            val localClippedSong = Song(
+                "vid00000002", "Title", listOf(p + " X"), emptyList(), 1000,
+                allowed("img"), "Al", "MPRE2",
+            )
+            assertNull(withTimeout(3_000) { enricher.enrich(localClippedSong) })
+            assertEquals(1, findCalls.get(), "clipped local name is ineligible before fallback search")
+            assertEquals(2, artistCalls.get())
+
+            // Trailing split surrogate clips the profile raw name to P; warm cache must still reject it.
+            val surrogatePreview = withTimeout(3_000) { enricher.preview("UC_surrogate") }
+            assertEquals(p, surrogatePreview?.name)
+            foundId = "UC_surrogate"
+            val surrogateSong = Song(
+                "vid00000003", "Title", listOf(p), emptyList(), 1000,
+                allowed("img"), "Al", "MPRE3",
+            )
+            assertNull(withTimeout(3_000) { enricher.enrich(surrogateSong) })
+            assertEquals(2, findCalls.get())
+            assertEquals(3, artistCalls.get(), "all profile resolutions came from warm preview cache")
+            withTimeout(1_000) { enricher.closeAndJoin() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun failedLookupArtistVerificationCleansChangedRowAndNoOpKeepsIdentity() = runBlocking {
+        val scope = scope()
+        try {
+            val findCalls = AtomicInteger()
+            val artistCalls = AtomicInteger()
+            var profileName = "Artist"
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { 1L },
+                language = { "en" },
+                lookup = { throw IllegalStateException("network unavailable") },
+                artist = {
+                    artistCalls.incrementAndGet()
+                    TrackArtist(allowed("portrait"), null, name = profileName)
+                },
+                findArtist = {
+                    val call = findCalls.incrementAndGet()
+                    "UC_found_$call"
+                },
+                nowMs = { 1_000L },
+            )
+            val dirty = Song(
+                videoId = "vid00000001",
+                title = "\u0007\u0000",
+                artists = listOf("Artist", "12 likes"),
+                artistIds = listOf("", "UC_bad"),
+                durationMs = 1000,
+                thumb = allowed("img"),
+                album = "Al",
+                albumId = "MPREb_al",
+            )
+            assertTrue(dirty.needsRepair())
+            val repaired = withTimeout(3_000) { enricher.enrich(dirty) }
+            assertNotNull(repaired)
+            assertEquals("", repaired.title, "control-only title must be sanitized on fallback repair")
+            assertEquals(listOf("Artist"), repaired.artists, "placeholder credit is dropped with its ID")
+            assertEquals(listOf("UC_found_1"), repaired.artistIds)
+            assertEquals("Al", repaired.album)
+            assertEquals("MPREb_al", repaired.albumId)
+            assertEquals(1, findCalls.get())
+            assertEquals(1, artistCalls.get())
+
+            // Verification failure returns null and leaves the original row untouched (no copy).
+            profileName = "Wrong Name"
+            val dirty2 = dirty.copy(videoId = "vid00000002")
+            assertNull(withTimeout(3_000) { enricher.enrich(dirty2) })
+            assertEquals(2, findCalls.get())
+            assertEquals(2, artistCalls.get())
+            assertTrue(dirty2.title.any { it.code < 0x20 })
+            assertEquals(listOf("Artist", "12 likes"), dirty2.artists)
+            assertEquals(listOf("", "UC_bad"), dirty2.artistIds)
+            withTimeout(1_000) { enricher.closeAndJoin() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun previewRejectsPlaceholderProfileNameAndSpacedSeparatorCredits() = runBlocking {
+        val scope = scope()
+        try {
+            val calls = AtomicInteger()
+            val song = Song(
+                videoId = "vid00000001",
+                title = "Song title",
+                artists = listOf("Alpha", ", &", "12 просмотров", "Beta"),
+                artistIds = listOf("UC_a", "UC_bad_sep", "UC_views", "UC_b"),
+                durationMs = 1000,
+                thumb = allowed("thumb"),
+                album = "Album",
+                albumId = "MPREb_al",
+            )
+            val raw = TrackArtist(
+                portrait = allowed("portrait"),
+                description = "Desc",
+                name = "12 likes",
+                audience = "1M listeners",
+                songs = listOf(song),
+            )
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { 1L },
+                language = { "en" },
+                lookup = { null },
+                artist = {
+                    calls.incrementAndGet()
+                    raw
+                },
+                findArtist = { null },
+                nowMs = { 1_000L },
+            )
+            val preview = withTimeout(3_000) { enricher.preview("UC_artist") }
+            assertNotNull(preview)
+            assertNull(preview.name, "placeholder/count profile name must be rejected")
+            assertEquals("Desc", preview.description)
+            assertEquals("1M listeners", preview.audience)
+            val cleanSong = preview.songs.single()
+            assertEquals(listOf("Alpha", "Beta"), cleanSong.artists)
+            assertEquals(listOf("UC_a", "UC_b"), cleanSong.artistIds)
+            assertEquals(1, calls.get())
+            withTimeout(1_000) { enricher.closeAndJoin() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun boundCallbacksReceiveCapturedSessionAcrossUnseenLanguageAwayAndBack() = runBlocking {
+        val scope = scope()
+        try {
+            var language = "en"
+            var generation = 1L
+            val gate = CompletableDeferred<String?>()
+            val entered = CompletableDeferred<Unit>()
+            val legacyCalls = AtomicInteger()
+            val boundCalls = ArrayList<Triple<String, Long, String>>()
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { generation },
+                language = { language },
+                lookup = { legacyCalls.incrementAndGet(); null },
+                artist = { legacyCalls.incrementAndGet(); null },
+                findArtist = { legacyCalls.incrementAndGet(); null },
+                nowMs = { 1_000L },
+                boundArtist = { id, gen, lang ->
+                    boundCalls += Triple(id, gen, lang)
+                    entered.complete(Unit)
+                    TrackArtist(allowed("portrait"), null, name = gate.await())
+                },
+            )
+            val pending = async(Dispatchers.Default) { enricher.preview("UC_bound") }
+            withTimeout(3_000) { entered.await() }
+            // Language changes away and back without any C call observing RU while the bound fetch is held.
+            language = "ru"
+            language = "en"
+            gate.complete("Profile-en")
+            val result = withTimeout(3_000) { pending.await() }
+            assertEquals("Profile-en", result?.name)
+            assertEquals(listOf(Triple("UC_bound", 1L, "en")), boundCalls)
+            assertEquals(0, legacyCalls.get())
+            val cached = withTimeout(3_000) { enricher.preview("UC_bound") }
+            assertEquals("Profile-en", cached?.name)
+            assertEquals(1, boundCalls.size)
+            withTimeout(1_000) { enricher.closeAndJoin() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun boundCallbacksForQueuedRequestDoNotDispatchAfterLanguageChange() = runBlocking {
+        val scope = scope()
+        try {
+            var language = "en"
+            val holdGate = CompletableDeferred<Unit>()
+            val holdsEntered = CompletableDeferred<Unit>()
+            val holdsActive = AtomicInteger()
+            val targetCalls = AtomicInteger()
+            val boundCalls = java.util.Collections.synchronizedList(ArrayList<Triple<String, Long, String>>())
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { 1L },
+                language = { language },
+                lookup = { null },
+                artist = { null },
+                findArtist = { null },
+                nowMs = { 1_000L },
+                boundArtist = { id, gen, lang ->
+                    boundCalls += Triple(id, gen, lang)
+                    if (id.startsWith("UC_hold")) {
+                        val active = holdsActive.incrementAndGet()
+                        if (active == 2) holdsEntered.complete(Unit)
+                        try {
+                            holdGate.await()
+                            TrackArtist(allowed("portrait/$id"), null, name = "Hold-$lang")
+                        } finally {
+                            holdsActive.decrementAndGet()
+                        }
+                    } else {
+                        targetCalls.incrementAndGet()
+                        TrackArtist(allowed("portrait/$id"), null, name = "Target-$lang")
+                    }
+                },
+            )
+            val hold1 = async(Dispatchers.Default) { enricher.preview("UC_hold1") }
+            val hold2 = async(Dispatchers.Default) { enricher.preview("UC_hold2") }
+            withTimeout(3_000) { holdsEntered.await() }
+            val queued = async(start = CoroutineStart.UNDISPATCHED) { enricher.preview("UC_target") }
+            language = "ru"
+            holdGate.complete(Unit)
+            assertNull(withTimeout(3_000) { hold1.await() })
+            assertNull(withTimeout(3_000) { hold2.await() })
+            assertNull(withTimeout(3_000) { queued.await() })
+            assertEquals(0, targetCalls.get(), "queued request must not dispatch through bound callback under RU")
+            assertTrue(boundCalls.none { it.first == "UC_target" })
+            language = "en"
+            val fresh = withTimeout(3_000) { enricher.preview("UC_target") }
+            assertEquals("Target-en", fresh?.name)
+            assertEquals(listOf(Triple("UC_target", 1L, "en")), boundCalls.filter { it.first == "UC_target" })
+            withTimeout(1_000) { enricher.closeAndJoin() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun boundCallbackStaleRotationAndCatalogStaleFailureAreNotDeliveredOrCached() = runBlocking {
+        val scope = scope()
+        try {
+            var generation = 1L
+            val gate = CompletableDeferred<String?>()
+            val entered = CompletableDeferred<Unit>()
+            val calls = ArrayList<Triple<String, Long, String>>()
+            val legacyCalls = AtomicInteger()
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { generation },
+                language = { "en" },
+                lookup = { legacyCalls.incrementAndGet(); null },
+                artist = { legacyCalls.incrementAndGet(); null },
+                findArtist = { legacyCalls.incrementAndGet(); null },
+                nowMs = { 1_000L },
+                boundArtist = { id, gen, lang ->
+                    calls += Triple(id, gen, lang)
+                    if (calls.size == 1) {
+                        entered.complete(Unit)
+                        TrackArtist(allowed("portrait"), null, name = gate.await())
+                    } else {
+                        TrackArtist(allowed("portrait"), null, name = "Fresh-$gen-$lang")
+                    }
+                },
+            )
+            val stale = async(Dispatchers.Default) { enricher.preview("UC_rot") }
+            withTimeout(3_000) { entered.await() }
+            generation = 2L
+            gate.complete("STALE")
+            assertNull(withTimeout(3_000) { stale.await() })
+            val fresh = withTimeout(3_000) { enricher.preview("UC_rot") }
+            assertEquals("Fresh-2-en", fresh?.name)
+            assertEquals(listOf(Triple("UC_rot", 1L, "en"), Triple("UC_rot", 2L, "en")), calls)
+            assertEquals(0, legacyCalls.get())
+            withTimeout(1_000) { enricher.closeAndJoin() }
+
+            val scope2 = scope()
+            try {
+                val attempts = AtomicInteger()
+                val enricher2 = DesktopTrackEnricher(
+                    scope = scope2,
+                    generation = { 1L },
+                    language = { "en" },
+                    lookup = { null },
+                    artist = { null },
+                    findArtist = { null },
+                    nowMs = { 1_000L },
+                    boundArtist = { _, _, _ ->
+                        if (attempts.incrementAndGet() == 1) {
+                            throw IllegalStateException("catalog_stale")
+                        }
+                        TrackArtist(allowed("portrait"), null, name = "Recovered")
+                    },
+                )
+                assertNull(withTimeout(3_000) { enricher2.preview("UC_stale") })
+                val recovered = withTimeout(3_000) { enricher2.preview("UC_stale") }
+                assertEquals("Recovered", recovered?.name)
+                assertEquals(2, attempts.get(), "stale failure must not be negative-cached")
+                withTimeout(1_000) { enricher2.closeAndJoin() }
+            } finally {
+                scope2.cancel()
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun boundLookupAndSearchCallbacksReceiveCapturedSession() = runBlocking {
+        val scope = scope()
+        try {
+            val legacyCalls = AtomicInteger()
+            val lookupArgs = ArrayList<Triple<String, Long, String>>()
+            val searchArgs = ArrayList<Triple<String, Long, String>>()
+            val artistArgs = ArrayList<Triple<String, Long, String>>()
+            val enricher = DesktopTrackEnricher(
+                scope = scope,
+                generation = { 1L },
+                language = { "en" },
+                lookup = { legacyCalls.incrementAndGet(); null },
+                artist = { legacyCalls.incrementAndGet(); null },
+                findArtist = { legacyCalls.incrementAndGet(); null },
+                nowMs = { 1_000L },
+                boundLookup = { id, gen, lang ->
+                    lookupArgs += Triple(id, gen, lang)
+                    catalogCandidate(
+                        videoId = id,
+                        title = "Catalog title",
+                        artists = listOf("Artist"),
+                        artistIds = emptyList(),
+                        album = "Catalog album",
+                        albumId = "MPREb_catalog",
+                    )
+                },
+                boundFindArtist = { name, gen, lang ->
+                    searchArgs += Triple(name, gen, lang)
+                    "UC_found"
+                },
+                boundArtist = { id, gen, lang ->
+                    artistArgs += Triple(id, gen, lang)
+                    TrackArtist(allowed("portrait"), null, name = "Artist")
+                },
+            )
+            val song = Song("vid00000001", "vid00000001", listOf("Artist"), emptyList(), 0)
+            val merged = withTimeout(3_000) { enricher.enrich(song) }
+            assertNotNull(merged)
+            assertEquals("Catalog title", merged.title)
+            assertEquals(listOf("UC_found"), merged.artistIds)
+            assertEquals(listOf(Triple("vid00000001", 1L, "en")), lookupArgs)
+            assertEquals(listOf(Triple("Artist", 1L, "en")), searchArgs)
+            assertEquals(listOf(Triple("UC_found", 1L, "en")), artistArgs)
+            assertEquals(0, legacyCalls.get())
             withTimeout(1_000) { enricher.closeAndJoin() }
         } finally {
             scope.cancel()
