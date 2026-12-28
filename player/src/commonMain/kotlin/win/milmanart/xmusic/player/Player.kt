@@ -3,6 +3,7 @@ package win.milmanart.xmusic.player
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -51,14 +52,22 @@ import win.milmanart.xmusic.connect.RemoteQueue
 import win.milmanart.xmusic.connect.remoteTrackIndex
 import win.milmanart.xmusic.connect.RemoteState
 import win.milmanart.xmusic.crashLogger
+import win.milmanart.xmusic.innertube.AudioFormat
 import win.milmanart.xmusic.innertube.AudioNetworkSpeed
 import win.milmanart.xmusic.innertube.AudioTier
+import win.milmanart.xmusic.innertube.FileIdentity
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.InnerTubeException
+import win.milmanart.xmusic.innertube.PlaybackDetails
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.StreamInfo
+import win.milmanart.xmusic.innertube.TrackMetadataEnricher
 import win.milmanart.xmusic.innertube.dedupeSongs
+import win.milmanart.xmusic.innertube.displayCodec
+import win.milmanart.xmusic.innertube.isWebmOpus
+import win.milmanart.xmusic.innertube.mergeMissing
+import win.milmanart.xmusic.innertube.needsRepair
 import win.milmanart.xmusic.offload.OffloadClient
 import win.milmanart.xmusic.offload.OffloadNow
 import win.milmanart.xmusic.personalization.ChoiceOrigin
@@ -113,8 +122,56 @@ data class PlayerUi(
     val volumeHud: String? = null,
     /** Last audio output device error code from the engine, or null when playback output is healthy. */
     val audioDeviceError: Int? = null,
+    /** Actual (and best observed) representation of the installed current stream; null while unresolved/parked. */
+    val details: PlaybackDetails? = null,
+    /** Queue context: `radio`, `downloads`, a safe opaque catalog context, or null for a regular list. */
+    val queueContext: String? = null,
 ) {
     val current: Song? get() = queue.getOrNull(index)
+}
+
+private val QUEUE_CONTEXT_PATTERN = Regex("[A-Za-z0-9_-]{1,32}")
+
+/** Keeps known and safe opaque catalog contexts; anything unknown/malformed falls back to a regular list. */
+internal fun normalizeQueueContext(raw: String?): String? {
+    if (raw == null || raw.isEmpty() || raw.length > 32) return null
+    return if (QUEUE_CONTEXT_PATTERN.matches(raw)) raw else null
+}
+
+/** Local Connect summary: only the existing codec display name, kbps and stream premium flag. */
+internal fun connectPlaybackStream(details: PlaybackDetails?): PlaybackStream? {
+    val actual = details?.takeIf { !it.remote }?.actual ?: return null
+    return PlaybackStream(actual.displayCodec, actual.kbps, actual.premium)
+}
+
+/** Mirror context: shared queue context only when its revision can be associated with [state]. */
+internal fun remoteQueueContextFor(
+    state: RemoteState,
+    queue: RemoteQueue,
+    usingShared: Boolean,
+    shownContext: String?,
+): String? {
+    if (!usingShared) return shownContext
+    val associated = state.queueVer <= 0 || queue.ver <= 0 || state.queueVer == queue.ver
+    return if (associated) normalizeQueueContext(queue.context) else null
+}
+
+/** Remote mirror summary: wire codec/kbps only; never infers itag, rate, local best, plan or account. */
+internal fun remotePlaybackDetails(stream: PlaybackStream?): PlaybackDetails? {
+    if (stream == null) return null
+    return PlaybackDetails(
+        actual = AudioFormat(
+            codec = stream.codec.trim().lowercase(),
+            container = "",
+            itag = 0,
+            kbps = stream.kbps,
+            sampleRateHz = 0,
+            profile = "",
+        ),
+        best = null,
+        offline = false,
+        remote = true,
+    )
 }
 
 data class Progress(
@@ -135,6 +192,7 @@ data class ResumePoint(
     val index: Int,
     val positionMs: Long,
     val playing: Boolean,
+    val context: String? = null,
 )
 
 /**
@@ -180,6 +238,8 @@ class Player(
             opening = null
             preloading?.cancel()
             preloading = null
+            invalidatePcRadio()
+            cancelMetadataRepair()
             remoteVolumeJob?.cancel()
             remoteVolumeJob = null
             volumeHudJob?.cancel()
@@ -189,7 +249,7 @@ class Player(
             val oldWarm = platformLocked(warmLock) {
                 val j = warmJob
                 warmJob = null
-                warmVideoId = null
+                warmKey = null
                 warmAtMs = 0L
                 j
             }
@@ -215,7 +275,7 @@ class Player(
                 it.copy(
                     playing = false, wantPlay = false, load = Load.Idle, vocalReady = false,
                     focusBadge = null, vocalDownloadPct = null, vocalPreparing = false,
-                    audioDeviceError = null,
+                    audioDeviceError = null, badge = null, premium = false, details = null,
                 )
             }
             if (hadError) runCatching { onAudioDeviceError?.invoke(null) }
@@ -230,27 +290,87 @@ class Player(
 
     /** Optional resolver cache warmer (wired to InnerTube.warm in the host): best-effort, cancelled/replaced per track. */
     var streamWarmer: (suspend (videoId: String, quality: Quality, tier: AudioTier) -> Unit)? = null
+    private data class WarmKey(val videoId: String, val quality: Quality, val tier: AudioTier, val session: Long)
     private val warmLock = Any()
     private var warmJob: Job? = null
-    private var warmVideoId: String? = null
+    private var warmKey: WarmKey? = null
     private var warmAtMs = 0L
 
-    /** Warms the stream cache for [videoId] in the background; the same id within 30 s is ignored, a new one cancels the old. */
+    private fun clearWarm() {
+        val old = platformLocked(warmLock) {
+            val j = warmJob
+            warmJob = null
+            warmKey = null
+            warmAtMs = 0L
+            j
+        }
+        old?.cancel()
+    }
+
+    /**
+     * Warms the stream cache for [videoId] in the background. The key includes quality, tier and catalog
+     * session; the same key within 30 s is ignored, a new one cancels the old. Downloads playback never warms.
+     */
     fun warmTrack(videoId: String) {
         if (closed) return
         val id = videoId.trim()
         if (id.isEmpty()) return
+        if (isPc && _ui.value.queueContext == "downloads") return
         val warmer = streamWarmer ?: return
         val now = Platform.monoMs()
         val q = quality
+        val tier = audioNetwork.tier(q)
+        val session = yt.catalogGeneration
+        val key = WarmKey(id, q, tier, session)
         platformLocked(warmLock) {
             if (closed) return@platformLocked
-            if (id == warmVideoId && now - warmAtMs < 30_000L) return@platformLocked
+            if (key == warmKey && now - warmAtMs < 30_000L) return@platformLocked
             warmJob?.cancel()
-            warmVideoId = id
+            warmKey = key
             warmAtMs = now
             warmJob = ioScope.launch {
-                runCatching { warmer(id, q, audioNetwork.tier(q)) }
+                runCatching { warmer(id, q, tier) }
+            }
+        }
+    }
+
+    /** Metadata repair is best-effort and only receives a neutral catalog patch. */
+    var metadataEnricher: TrackMetadataEnricher? = null
+
+    /** Called when an AAC representation fails at the decoder/container level; host may re-probe. */
+    var onDecoderFailure: ((AudioFormat) -> Unit)? = null
+
+    @Volatile private var sessionEpoch = 0L
+
+    /**
+     * Account/session transition: retire pending opens, warms, radio and repair work while keeping the
+     * already-open local track (cached PCM) playing untouched.
+     */
+    fun onCatalogSessionChanged() {
+        if (closed) return
+        sessionEpoch += 1
+        platformLocked(intentLock) { selectionIntent += 1 }
+        bumpRadioGeneration()
+        invalidatePcRadio()
+        clearWarm()
+        cancelMetadataRepair()
+        scope.launch {
+            if (closed) return@launch
+            opening?.cancel()
+            opening = null
+            preloading?.cancel()
+            preloading = null
+            runCatching { dropNext() }
+            val slot = cur
+            if (slot != null && slot.occurrence == currentOccurrence &&
+                _ui.value.current?.videoId == slot.song.videoId && _ui.value.load == Load.Resolving
+            ) {
+                _ui.update {
+                    it.copy(load = Load.Idle, badge = slot.stream.label, premium = slot.format.premium,
+                        details = slot.playbackDetails())
+                }
+            } else {
+                _ui.update { if (it.load == Load.Resolving) it.copy(load = Load.Idle) else it }
             }
         }
     }
@@ -451,26 +571,60 @@ class Player(
         }
 
     private class Slot(
-        val song: Song,
+        @Volatile var song: Song,
         val stream: StreamInfo,
         val track: AudioTrack,
         val loader: StreamLoader,
         val quality: Quality,
         /** Target index in the queue when this slot was created (gapless switch lands here, not at old index + 1). */
         var queueIndex: Int,
+        var occurrence: Long,
+        var queueGeneration: Long,
+        var openToken: Long,
+        val format: AudioFormat,
+        val source: String,
+        val isLocal: Boolean,
+        val sessionGeneration: Long,
+        val supportRevision: Long,
+        val best: AudioFormat?,
+        val offline: Boolean,
+        val sessionEpoch: Long,
+        var selectionToken: Long,
     ) {
+        private val terminalLock = Any()
+        private var terminalHandled = false
+
+        fun claimTerminal(): Boolean = platformLocked(terminalLock) {
+            if (terminalHandled) false else {
+                terminalHandled = true
+                true
+            }
+        }
+
+        fun playbackDetails(): PlaybackDetails =
+            PlaybackDetails(actual = format, best = best, offline = offline, remote = false)
+
+        /** Transport/Focus only carries real WebM/Opus data, never folder copies or decoded local formats. */
+        fun transportEligible(): Boolean =
+            source != "folder" && format.isWebmOpus()
+
         fun close() {
             loader.cancel()
             track.release()  // the engine keeps its own reference while it still plays it
         }
     }
 
+    private val isPc: Boolean get() = hostDeviceKind == HostDeviceKind.PC
+
     // Read from the offload client's own thread too (§7), so the slots are published, not copied.
     @Volatile private var cur: Slot? = null
     @Volatile private var nxt: Slot? = null
     private var preloading: Job? = null
     private var preloadDeniedSongId: String? = null
+    /** Bounded preload failure denial: (occurrence, songId) that must not be retried by ticks. */
+    @Volatile private var preloadFailureDenial: Pair<Long, String>? = null
     private var opening: Job? = null
+    private var openToken = 0L
     @Volatile private var radioFor: String? = null
     private val radioGenerationLock = Any()
     private var radioGeneration = 0L
@@ -483,12 +637,72 @@ class Player(
     private fun pickNextIndex(size: Int, index: Int, repeatMode: String, shuffleOn: Boolean): Int? =
         nextIndexFor(size, index, repeatMode, shuffleOn, shufflePick ?: { Random.nextInt(it) })
     @Volatile private var failedInRow = 0
+    private var lastFailureOccurrence = -1L
     private var stallsInTrack = 0
     private var lastStallCountedMs = 0L
     /** Test seam for radio results; when null the real InnerTube.radio is used. */
     internal var radioProvider: (suspend (videoId: String) -> List<Song>)? = null
     /** Test seam for stream resolution; when null (and no offline file/replacement) the real InnerTube.stream is used. */
     internal var streamResolver: (suspend (videoId: String, quality: Quality, tier: AudioTier) -> StreamInfo)? = null
+    /** Test-only monotonic clock override for tick/listen timing (defaults to Platform.monoMs()). */
+    internal var monoMsOverride: (() -> Long)? = null
+    private fun monoNow(): Long = monoMsOverride?.invoke() ?: Platform.monoMs()
+    /** Full resolver seam used by recovery/tests: receives skip, sameFileAs, exclude and bypassCache. */
+    internal var streamResolverDetailed: (
+        suspend (videoId: String, quality: Quality, tier: AudioTier, skip: Set<String>, sameFileAs: StreamInfo?, exclude: Set<FileIdentity>, bypassCache: Boolean) -> StreamInfo
+    )? = null
+
+    // Queue context/occurrence and per-selection recovery state (serial except the synchronized intent counter).
+    private val intentLock = Any()
+    private var selectionIntent = 0L
+    private var queueGeneration = 0L
+    private var occurrenceCounter = 0L
+    private var currentOccurrence = 0L
+    private var recovery = RecoveryState()
+
+    private data class RadioRequest(
+        val generation: Long,
+        val seed: String,
+        val occurrence: Long,
+        val session: Long,
+    )
+    private val pcRadioLock = Any()
+    private var pcRadioRequest: RadioRequest? = null
+    private var pcRadioRequestContext: String? = null
+    private var pcRadioAttemptedOccurrence: Long = -1L
+    private var pcRadioJob: Job? = null
+
+    private fun invalidatePcRadio() {
+        val job = platformLocked(pcRadioLock) {
+            pcRadioRequest = null
+            pcRadioRequestContext = null
+            val j = pcRadioJob
+            pcRadioJob = null
+            j
+        }
+        job?.cancel()
+    }
+
+    private data class MetadataRepairKey(
+        val queueGeneration: Long,
+        val occurrence: Long,
+        val nativeTrackId: Long,
+        val videoId: String,
+        val catalogGeneration: Long,
+    )
+    private val repairLock = Any()
+    private var repairJob: Job? = null
+    private var repairKey: MetadataRepairKey? = null
+
+    private fun cancelMetadataRepair() {
+        val job = platformLocked(repairLock) {
+            val j = repairJob
+            repairJob = null
+            repairKey = null
+            j
+        }
+        job?.cancel()
+    }
 
     // Connect (phase M2): the link itself is in ConnectClient; here only the player side of it.
     private val connectJson = Json { encodeDefaults = true; explicitNulls = false }
@@ -498,8 +712,6 @@ class Player(
     @Volatile private var takeOverKeepsFocus = false
     @Volatile private var takeOverInFlight = false
     private var localSnapshot: Pair<PlayerUi, Progress>? = null
-    private var publishedQueueIds: List<String> = emptyList()
-    private var publishedContext: String? = null
     private var publishedWindowStart = 0
     /** The account's saved place is taken at most once per process: a reconnect's `welcome` never moves the player. */
     private var serverResumeChecked = false
@@ -531,10 +743,12 @@ class Player(
         if (c != null && c.ui.value.remoteActive) {
             c.sendCmd("set_quality", buildJsonObject { put("quality", q.name.lowercase()) })
             quality = q
+            clearWarm()
             onQualityChanged?.invoke(q)
             return
         }
         quality = q
+        clearWarm()
         onQualityChanged?.invoke(q)
         if (!applyNow) return
         scope.launch {
@@ -545,7 +759,8 @@ class Player(
             if (slot.stream.client == "offline") return@launch
             if (!force && slot.quality == q) return@launch
             val pos = currentPositionMs()
-            startAt(u.index, pos, autoplay = u.wantPlay)
+            if (closed || quality != q) return@launch
+            startAt(u.index, pos, autoplay = u.wantPlay, sameOccurrence = true)
         }
     }
 
@@ -626,8 +841,7 @@ class Player(
                 if (remoteMirror) {
                     tickRemote(c)
                 } else if (presence.ready && !wasReady && _ui.value.wantPlay && _ui.value.current != null) {
-                    publishedQueueIds = emptyList()
-                    publishedContext = null
+                    publishLedger.reset()
                     val pendingTs = offlineActionTs
                     offlineActionTs = 0L
                     val force = pendingTs > c.state.value.lastActionTs
@@ -660,11 +874,12 @@ class Player(
     /** What the offload client needs to know about the current track, or null while nothing is open. */
     private fun offloadNow(): OffloadNow? {
         val slot = cur ?: return null
+        if (!slot.transportEligible()) return null
         val st = engine.status()
         if (st.trackId != slot.track.id) return null
         val info = slot.track.info()
         if (!info.headerReady) return null
-        val pre = nxt?.takeIf { it.track.info().headerReady }
+        val pre = nxt?.takeIf { it.transportEligible() && it.track.info().headerReady }
         return OffloadNow(
             track = slot.track,
             trackId = slot.song.videoId,
@@ -729,9 +944,7 @@ class Player(
     }
 
     private fun playbackMetadata(ui: PlayerUi): PlaybackMetadata? {
-        val stream = cur?.takeIf { it.song.videoId == ui.current?.videoId && ui.badge != null }?.stream?.let {
-            PlaybackStream("Opus", it.kbps, it.itag == 774)
-        }
+        val stream = if (ui.badge != null) connectPlaybackStream(ui.details) else null
         val focus = ui.focusBadge?.takeIf { vocalOff }?.let { PlaybackFocus(it, ui.vocalReady) }
         val duration = _progress.value.durationMs.takeIf { it > 0 && ui.current != null }
         return if (stream == null && focus == null && duration == null) null else PlaybackMetadata(stream, focus, duration)
@@ -759,7 +972,8 @@ class Player(
         val playing = playingOverride ?: (st.state == PlayState.PLAYING)
         val buffering = playing && (st.buffering || u.load == Load.Resolving || u.load is Load.Ad)
         val metadata = if (c.supportsPlaybackMetadata) playbackMetadata(u) else null
-        val window = connectQueueWindow(u.queue, u.index, publishedWindowStart)
+        val context = remoteQueueContext()
+        val window = connectQueueWindow(u.queue, u.index, publishedWindowStart, context)
         val patch = buildJsonObject {
             put("track_id", u.current?.videoId)
             put("index", u.index - window.start)
@@ -777,12 +991,12 @@ class Player(
             }
         }
         val ids = window.items.map { it.videoId }
-        val context = remoteQueueContext()
-        val queue = if (ids == publishedQueueIds && context == publishedContext) {
+        val windowKey = connectQueueJson
+            .encodeToJsonElement(ListSerializer(Song.serializer()), window.items).toString()
+        val queueRevision = publishLedger.nextRevision(ids, context, windowKey, window.start)
+        val queue = if (queueRevision == null) {
             null
         } else {
-            publishedQueueIds = ids
-            publishedContext = context
             publishedWindowStart = window.start
             RemoteQueue(context = context, items = window.items)
         }
@@ -791,13 +1005,8 @@ class Player(
             queue,
             actionTs = actionTs,
             forceLastAction = forceLastAction,
-            onResult = if (queue != null) {
-                { ok ->
-                    if (!ok && publishedQueueIds == ids && publishedContext == context) {
-                        publishedQueueIds = emptyList()
-                        publishedContext = null
-                    }
-                }
+            onResult = if (queue != null && queueRevision != null) {
+                { ok -> if (!ok) publishLedger.failed(queueRevision) }
             } else null,
         )
         lastPublishedBuffering = buffering
@@ -805,8 +1014,10 @@ class Player(
         lastPublishAt = Platform.monoMs()
     }
 
-    /** Shared queue context: "radio" while this host is playing a song's radio, otherwise null. */
-    internal fun remoteQueueContext(): String? = if (radioFor != null) "radio" else null
+    /** Shared queue context: the normalized context installed with the queue (`radio`, `downloads`, opaque or null). */
+    internal fun remoteQueueContext(): String? = _ui.value.queueContext
+
+    private val publishLedger = QueuePublishLedger()
 
     /** Current radio request generation (bumped by playSong/playQueue/setQueue); stale responses are dropped. */
     internal fun radioGenerationNow(): Long = radioGenNow()
@@ -838,10 +1049,9 @@ class Player(
         scope.launch {
             takeOverKeepsFocus = true
             try {
-                c.transfer(me, play = true).onFailure { e ->
+                c.transfer(me, play = true).onFailure {
                     takeOverKeepsFocus = false
-                    val msg = e.message ?: tr("Не удалось перевести воспроизведение", "Could not transfer playback")
-                    _toasts.tryEmit(msg)
+                    _toasts.tryEmit(tr("Не удалось перевести воспроизведение", "Could not transfer playback"))
                 }
             } finally {
                 takeOverInFlight = false
@@ -859,15 +1069,17 @@ class Player(
         onUnavailable: () -> Unit,
     ) {
         if (items.isEmpty()) return
+        val normalizedContext = normalizeQueueContext(context)
         val at = index.coerceIn(0, items.lastIndex)
-        val window = connectQueueWindow(items, at, prevStart = null)
+        val window = connectQueueWindow(items, at, prevStart = null, context = normalizedContext)
+        if (window.items.isEmpty()) return
         c.sendCmd(
             "set_queue",
             buildJsonObject {
                 put(
                     "queue",
                     buildJsonObject {
-                        if (context != null) put("context", context)
+                        if (normalizedContext != null) put("context", normalizedContext)
                         put("items", connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), window.items))
                     },
                 )
@@ -881,10 +1093,17 @@ class Player(
 
     // ---- commands (any thread) ----
 
+    private fun nextSelectionIntent(): Long = platformLocked(intentLock) { ++selectionIntent }
+    private fun currentSelectionIntent(): Long = platformLocked(intentLock) { selectionIntent }
+    private fun isIntentCurrent(token: Long): Boolean = platformLocked(intentLock) { token == selectionIntent }
+
     /** Plays [song] and continues with YouTube Music's radio for it. */
     fun playSong(song: Song, selection: SelectionMeta = SelectionMeta(source = ChoiceSource.SEARCH)) {
         if (closed) return
+        val intent = nextSelectionIntent()
         bumpRadioGeneration()
+        invalidatePcRadio()
+        cancelMetadataRepair()
         failedInRow = 0
         val remoteActive = connect?.ui?.value?.remoteActive == true
         Telemetry.log(
@@ -913,15 +1132,20 @@ class Player(
         )
         val playHere: (Boolean) -> Unit = { recordChoice ->
             scope.launch {
+                if (!isIntentCurrent(intent)) return@launch
                 syncRemoteMirror()
                 if (!remoteMirror) {
+                    if (!isIntentCurrent(intent)) return@launch
                     if (recordChoice) {
                         choiceTracker?.onChoice(song.videoId, song.title, song.durationMs, localOrigin(), selection)
                     }
                     failedInRow = 0
-                    setQueue(listOf(song), 0)
-                    radioFor = song.videoId
-                    launchRadio(song.videoId, radioGenNow())
+                    radioFor = if (isPc) null else song.videoId
+                    setQueue(listOf(song), 0, context = "radio", intentToken = intent)
+                    if (!isPc && isIntentCurrent(intent)) {
+                        radioFor = song.videoId
+                        launchRadio(song.videoId, radioGenNow())
+                    }
                 }
             }
         }
@@ -940,10 +1164,15 @@ class Player(
         songs: List<Song>,
         index: Int,
         selection: SelectionMeta = SelectionMeta(source = ChoiceSource.PLAYLIST),
+        context: String? = null,
     ) {
         if (closed) return
+        val intent = nextSelectionIntent()
         bumpRadioGeneration()
+        invalidatePcRadio()
+        cancelMetadataRepair()
         failedInRow = 0
+        val normalizedContext = normalizeQueueContext(context)
         val chosen = songs.getOrNull(index)
         Telemetry.log(
             "play_queue",
@@ -972,14 +1201,16 @@ class Player(
         )
         val playHere: (Boolean) -> Unit = { recordChoice ->
             scope.launch {
+                if (!isIntentCurrent(intent)) return@launch
                 syncRemoteMirror()
                 if (!remoteMirror) {
+                    if (!isIntentCurrent(intent)) return@launch
                     if (recordChoice && chosen != null) {
                         choiceTracker?.onChoice(chosen.videoId, chosen.title, chosen.durationMs, localOrigin(), selection)
                     }
                     failedInRow = 0
                     radioFor = null
-                    setQueue(songs, index)
+                    setQueue(songs, index, context = normalizedContext, intentToken = intent)
                 }
             }
         }
@@ -990,7 +1221,7 @@ class Player(
                     chosen.videoId, chosen.title, chosen.durationMs, ChoiceOrigin.PHONE_TO_PC, selection, remoteConfirmed = false,
                 )
             }
-            sendSetQueue(c, songs, index, 0, play = true, context = null, onUnavailable = { playHere(true) })
+            sendSetQueue(c, songs, index, 0, play = true, context = normalizedContext, onUnavailable = { playHere(true) })
         } else {
             playHere(true)
         }
@@ -1107,6 +1338,14 @@ class Player(
 
     fun next() {
         if (closed) return
+        val c0 = connect
+        if (c0 != null && c0.ui.value.remoteActive) {
+            c0.sendCmd("next")
+            return
+        }
+        val intent = nextSelectionIntent()
+        invalidatePcRadio()
+        cancelMetadataRepair()
         failedInRow = 0
         Telemetry.log(
             "skip_next",
@@ -1123,16 +1362,19 @@ class Player(
                 put("remoteActive", connect?.ui?.value?.remoteActive == true)
             },
         )
-        val c = connect
-        if (c != null && c.ui.value.remoteActive) {
-            c.sendCmd("next")
-            return
-        }
-        scope.launch { nextNow() }
+        scope.launch { if (isIntentCurrent(intent)) nextNow() }
     }
 
     fun prev() {
         if (closed) return
+        val c0 = connect
+        if (c0 != null && c0.ui.value.remoteActive) {
+            c0.sendCmd("prev")
+            return
+        }
+        val intent = nextSelectionIntent()
+        invalidatePcRadio()
+        cancelMetadataRepair()
         failedInRow = 0
         Telemetry.log(
             "skip_prev",
@@ -1147,16 +1389,22 @@ class Player(
                 put("remoteActive", connect?.ui?.value?.remoteActive == true)
             },
         )
-        val c = connect
-        if (c != null && c.ui.value.remoteActive) {
-            c.sendCmd("prev")
-            return
-        }
-        scope.launch { prevNow() }
+        scope.launch { if (isIntentCurrent(intent)) prevNow() }
     }
 
     fun jump(index: Int) {
         if (closed) return
+        val c0 = connect
+        if (c0 != null && c0.ui.value.remoteActive) {
+            c0.sendCmd("jump", buildJsonObject {
+                put("index", index)
+                put("queue_ver", c0.queue.value.ver)
+            })
+            return
+        }
+        val intent = nextSelectionIntent()
+        invalidatePcRadio()
+        cancelMetadataRepair()
         failedInRow = 0
         Telemetry.log(
             "queue_jump",
@@ -1171,16 +1419,8 @@ class Player(
                 put("remoteActive", connect?.ui?.value?.remoteActive == true)
             },
         )
-        val c = connect
-        if (c != null && c.ui.value.remoteActive) {
-            c.sendCmd("jump", buildJsonObject {
-                put("index", index)
-                put("queue_ver", c.queue.value.ver)
-            })
-            return
-        }
         noteOfflineAction()
-        scope.launch { jumpNow(index) }
+        scope.launch { if (isIntentCurrent(intent)) jumpNow(index) }
     }
 
     fun enqueue(song: Song) {
@@ -1206,9 +1446,11 @@ class Player(
         noteOfflineAction()
         scope.launch {
             val u = _ui.value
-            if (u.queue.isEmpty()) setQueue(listOf(song), 0)
+            if (u.queue.isEmpty()) setQueue(listOf(song), 0, context = u.queueContext)
             else {
-                _ui.update { it.copy(queue = it.queue + song) }
+                val q = u.queue + song
+                _ui.update { it.copy(queue = q) }
+                invalidateObsoletePreload(q, u.index)
                 publishState()
             }
         }
@@ -1250,7 +1492,7 @@ class Player(
     private fun insertPlayNextLocal(song: Song) {
         val u = _ui.value
         if (u.queue.isEmpty()) {
-            setQueue(listOf(song), 0)
+            setQueue(listOf(song), 0, context = u.queueContext)
             return
         }
         val trackId = u.current?.videoId
@@ -1571,7 +1813,10 @@ class Player(
         if (u.queue.isEmpty()) return null
         // A parked track (shown, not loaded) has no engine cursor: its place is the displayed position.
         val posMs = if (cur != null) (engine.status().cursor / 48).coerceAtLeast(0) else _progress.value.positionMs
-        return ResumePoint(u.queue, u.index.coerceIn(0, u.queue.lastIndex), posMs, u.wantPlay)
+        return ResumePoint(
+            u.queue, u.index.coerceIn(0, u.queue.lastIndex), posMs, u.wantPlay,
+            normalizeQueueContext(u.queueContext),
+        )
     }
 
     /**
@@ -1600,7 +1845,7 @@ class Player(
         if (!allowed()) return@withContext false
         val index = point.index.coerceIn(0, point.queue.lastIndex)
         val posMs = point.positionMs.coerceAtLeast(0L)
-        park(point.queue, index, posMs)
+        park(point.queue, index, posMs, point.context)
         true
     }
 
@@ -1622,15 +1867,20 @@ class Player(
                 put("title", p.queue.getOrNull(index)?.title)
             },
         )
+        val intent = nextSelectionIntent()
         bumpRadioGeneration()
+        invalidatePcRadio()
+        cancelMetadataRepair()
+        val context = normalizeQueueContext(p.context)
         scope.launch {
+            if (!isIntentCurrent(intent)) return@launch
             radioFor = null
             if (!p.playing) {
                 // Paused: shown at its place, nothing downloaded or published until «play».
-                park(p.queue, index, p.positionMs.coerceAtLeast(0))
+                park(p.queue, index, p.positionMs.coerceAtLeast(0), context)
                 return@launch
             }
-            setQueue(p.queue, index, p.positionMs.coerceAtLeast(0), p.playing)
+            setQueue(p.queue, index, p.positionMs.coerceAtLeast(0), p.playing, context, intent)
         }
     }
 
@@ -1646,33 +1896,44 @@ class Player(
         if (!serverResumeAllowed()) return
         val presence = c.ui.value
         val online = presence.devices.filter { it.online }.map { it.deviceId }.toSet()
-        val plan = serverResumePlan(c.state.value, c.queue.value.items, presence.deviceId, online) ?: return
+        // One consistent queue snapshot for items, version and context; a mismatched revision context is stale.
+        val st = c.state.value
+        val q = c.queue.value
+        val context = q.context.takeIf { st.queueVer <= 0 || q.ver <= 0 || st.queueVer == q.ver }
+        val plan = serverResumePlan(st, q.items, presence.deviceId, online, context) ?: return
         xlog("resume: track ${plan.index + 1} of ${plan.items.size} at ${plan.positionMs} ms from the account (paused)")
-        park(plan.items, plan.index, plan.positionMs)
+        park(plan.items, plan.index, plan.positionMs, plan.context)
     }
 
     /**
      * Shows [songs] at [index] and [posMs] without loading the stream: «play» opens it there ([playNow] with no slot),
      * next/prev/jump work on this queue as usual. Nothing goes to Connect from here.
      */
-    private fun park(songs: List<Song>, index: Int, posMs: Long) {
+    private fun park(songs: List<Song>, index: Int, posMs: Long, context: String? = null) {
         if (songs.isEmpty()) return
+        val normalizedContext = normalizeQueueContext(context)
         opening?.cancel()
         opening = null
         val old = cur
         cur = null
         dropNext()
+        preloadFailureDenial = null
         if (old != null) {
             engine.setTrack(null, 0)
             old.close()
             offload?.onTrackClosed()
         }
         bumpRadioGeneration()
+        invalidatePcRadio()
+        cancelMetadataRepair()
         radioFor = null
+        queueGeneration += 1
+        recovery = RecoveryState()
+        if (normalizedContext == "downloads") clearWarm()
         val i = index.coerceIn(0, songs.lastIndex)
         _ui.update {
-            it.copy(queue = songs, index = i, wantPlay = false, playing = false, load = Load.Idle, badge = null,
-                premium = false, focusBadge = null, vocalReady = false)
+            it.copy(queue = songs, index = i, queueContext = normalizedContext, wantPlay = false, playing = false,
+                load = Load.Idle, badge = null, premium = false, details = null, focusBadge = null, vocalReady = false)
         }
         _progress.update {
             Progress(positionMs = posMs, durationMs = songs[i].durationMs, seekRevision = it.seekRevision + 1,
@@ -1682,9 +1943,39 @@ class Player(
 
     // ---- internals (serial dispatcher) ----
 
-    private fun setQueue(songs: List<Song>, index: Int, posMs: Long = 0, autoplay: Boolean = true) {
+    private fun setQueue(
+        songs: List<Song>,
+        index: Int,
+        posMs: Long = 0,
+        autoplay: Boolean = true,
+        context: String? = null,
+        intentToken: Long? = null,
+    ) {
+        if (closed) return
+        if (intentToken != null && !isIntentCurrent(intentToken)) return
+        if (songs.isEmpty()) {
+            opening?.cancel()
+            opening = null
+            preloading?.cancel()
+            preloading = null
+            bumpRadioGeneration()
+            invalidatePcRadio()
+            cancelMetadataRepair()
+            clearWarm()
+            queueGeneration += 1
+            recovery = RecoveryState()
+            preloadFailureDenial = null
+            _ui.update {
+                it.copy(queue = emptyList(), index = -1, queueContext = null, wantPlay = false, playing = false,
+                    load = Load.Idle, badge = null, premium = false, details = null)
+            }
+            dropNext()
+            return
+        }
+        val normalizedContext = normalizeQueueContext(context)
         bumpRadioGeneration()
-        _ui.update { it.copy(queue = songs, index = index) }
+        if (normalizedContext == "downloads") clearWarm()
+        _ui.update { it.copy(queue = songs, index = index, queueContext = normalizedContext) }
         dropNext()
         startAt(index, posMs, autoplay)
     }
@@ -1741,7 +2032,10 @@ class Player(
             u.index + 1 < n -> u.index + 1
             repeatMode == "all" -> 0
             else -> null
-        } ?: return
+        } ?: run {
+            cur?.selectionToken = currentSelectionIntent()
+            return
+        }
         plannedShuffleNext = null
         choiceTracker?.onUserSkip()
         startAt(nextIdx, 0)
@@ -1752,6 +2046,7 @@ class Player(
         val u = _ui.value
         if (_progress.value.positionMs > 3000 || u.index <= 0) {
             seekNow(0)
+            cur?.selectionToken = currentSelectionIntent()
         } else {
             startAt(u.index - 1, 0)
         }
@@ -1760,6 +2055,7 @@ class Player(
     private fun jumpNow(index: Int) {
         failedInRow = 0
         if (index in _ui.value.queue.indices) startAt(index, 0)
+        else cur?.selectionToken = currentSelectionIntent()
     }
 
     private fun playNow() {
@@ -1820,10 +2116,21 @@ class Player(
 
     private fun startAt(
         index: Int, posMs: Long, autoplay: Boolean = true, replacement: StreamInfo? = null,
-        automatic: Boolean = false,
+        automatic: Boolean = false, sameOccurrence: Boolean = false, skipLocal: Boolean = false,
+        expectedGeneration: Long? = null, expectedSupportRevision: Long? = null,
+        forcedQuality: Quality? = null,
     ) {
         if (closed) return
         val song = _ui.value.queue.getOrNull(index) ?: return
+        val startQuality = forcedQuality ?: quality
+        val startSelectionToken = currentSelectionIntent()
+        if (!sameOccurrence) {
+            occurrenceCounter += 1
+            currentOccurrence = occurrenceCounter
+            queueGeneration += 1
+            recovery = RecoveryState()
+            preloadFailureDenial = null
+        }
         Telemetry.log(
             if (automatic) "autoplay_start" else "track_start",
             source = "PLAYER",
@@ -1847,6 +2154,11 @@ class Player(
             },
         )
         opening?.cancel()
+        cancelMetadataRepair()
+        val myOpen = ++openToken
+        val myOccurrence = currentOccurrence
+        val myQueueGen = queueGeneration
+        val mySelectionToken = startSelectionToken
         openedAt = Platform.monoMs()
         seekTarget = -1
         seekApplied = true
@@ -1854,7 +2166,7 @@ class Player(
         stallsInTrack = 0
         xlog("open ${song.videoId} \"${song.title}\" at $posMs ms")
         _ui.update { it.copy(index = index, load = Load.Resolving, wantPlay = autoplay, badge = null,
-            premium = false, focusBadge = null, vocalReady = false) }
+            premium = false, details = null, focusBadge = null, vocalReady = false) }
         _progress.value = Progress(posMs, song.durationMs, 0f)
         if (automatic && preloadDeniedSongId == song.videoId) {
             stopForYouTubeSignIn()
@@ -1867,53 +2179,118 @@ class Player(
             )
         }
         publishState(positionMs = posMs, playingOverride = autoplay)
-        val pre = nxt?.takeIf { replacement == null && it.song.videoId == song.videoId && it.quality == quality }
+        val pre = nxt?.takeIf {
+            replacement == null && it.song.videoId == song.videoId && it.quality == startQuality &&
+                it.sessionEpoch == sessionEpoch && it.sessionGeneration == yt.catalogGeneration &&
+                it.supportRevision == yt.streamSupportRevision
+        }
         if (pre != null) {
             nxt = null
             pre.queueIndex = index
+            pre.occurrence = myOccurrence
+            pre.queueGeneration = myQueueGen
+            pre.openToken = myOpen
+            pre.selectionToken = startSelectionToken
             install(pre, posMs)
             return
         }
         dropNext()
+        val stampEpoch = sessionEpoch
+        val stampGen = yt.catalogGeneration
+        val stampRev = yt.streamSupportRevision
         opening = scope.launch {
             try {
-                val slot = open(song, fetchLimitMs = 0, replacement, queueIndex = index)
+                val slot = open(
+                    song, fetchLimitMs = 0, replacement = replacement, queueIndex = index,
+                    occurrence = myOccurrence, queueGen = myQueueGen, openTokenValue = myOpen,
+                    skipLocal = skipLocal || recovery.localBypassed,
+                    expectedGeneration = expectedGeneration, expectedSupportRevision = expectedSupportRevision,
+                    forcedQuality = startQuality, selectionToken = mySelectionToken,
+                )
+                if (closed || myOpen != openToken || myOccurrence != currentOccurrence ||
+                    myQueueGen != queueGeneration || mySelectionToken != currentSelectionIntent()
+                ) {
+                    slot.close()
+                    return@launch
+                }
+                if (slot.sessionEpoch != sessionEpoch || slot.sessionGeneration != yt.catalogGeneration ||
+                    slot.supportRevision != yt.streamSupportRevision
+                ) {
+                    slot.close()
+                    rejectStaleOpen(myOpen)
+                    return@launch
+                }
                 install(slot, _progress.value.positionMs)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (e is CancellationException) throw e
+                if (e is StaleOpenException) {
+                    rejectStaleOpen(myOpen)
+                    return@launch
+                }
+                if (sessionEpoch != stampEpoch || yt.catalogGeneration != stampGen ||
+                    yt.streamSupportRevision != stampRev
+                ) {
+                    rejectStaleOpen(myOpen)
+                    return@launch
+                }
+                if (closed || myOpen != openToken || myOccurrence != currentOccurrence ||
+                    myQueueGen != queueGeneration || mySelectionToken != currentSelectionIntent()
+                ) {
+                    return@launch
+                }
+                if (_ui.value.index != index) return@launch
                 if (e is InnerTubeException && e.loginRequired) {
                     stopForYouTubeSignIn()
                     return@launch
                 }
-                if (closed || _ui.value.index != index) return@launch
-                val msg = e.message ?: e.toString()
-                Telemetry.log(
-                    "track_error",
-                    source = "PLAYER",
-                    choiceId = choiceTracker?.currentChoiceId(),
-                    payload = buildJsonObject {
-                        put("videoId", song.videoId)
-                        put("title", song.title)
-                        put("index", index)
-                        put("positionMs", _progress.value.positionMs)
-                        put("errorType", e::class.simpleName)
-                        if (Telemetry.isDetailed()) put("message", msg.take(300))
-                    },
-                )
-                failedInRow++
-                _ui.update { it.copy(load = Load.Error(msg)) }
-                _toasts.tryEmit(msg)
-                val auto = _ui.value.wantPlay
-                val nextIdx = failureNextIndex(index)
-                if (auto && failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
-                    delay(2500)
-                    if (!closed && _ui.value.index == index) {
-                        if (_ui.value.wantPlay) startAt(nextIdx, 0, autoplay = true, automatic = true)
-                        else stopAfterTrackFailure(msg)
-                    }
-                } else {
-                    stopAfterTrackFailure(msg)
+                if (e is LocalCopyMissingException) {
+                    val msg = localizedPlaybackError(e)
+                    xlog("stream_fatal ${song.videoId}: local_copy_missing")
+                    registerExhaustedFailure(song, index, myOccurrence, msg, "local_copy_missing", advanceDelayMs = 2500)
+                    return@launch
                 }
+                if (e is LocalOpenFailedException || e is StreamFailure.LocalPlayback || e is StreamFailure.LocalRead) {
+                    val downloadsContext = _ui.value.queueContext == "downloads"
+                    if (!downloadsContext && isPc && !recovery.localBypassed) {
+                        recovery = recovery.copy(localBypassed = true)
+                        val u = _ui.value
+                        val position = recoveryPosition(u, engine.status(), song.durationMs)
+                        startAt(
+                            u.index, position, autoplay = u.wantPlay, sameOccurrence = true, skipLocal = true,
+                            forcedQuality = startQuality,
+                        )
+                        return@launch
+                    }
+                    val msg = localizedPlaybackError(e)
+                    val code = safeStreamCode(e)
+                    xlog("stream_fatal ${song.videoId}: $code")
+                    registerExhaustedFailure(song, index, myOccurrence, msg, code, advanceDelayMs = 2500)
+                    return@launch
+                }
+                val code = safeOpenErrorCode(e, localOpen = false)
+                val msg = localizedPlaybackError(e)
+                xlog("stream_fatal ${song.videoId}: $code")
+                registerExhaustedFailure(song, index, myOccurrence, msg, code, advanceDelayMs = 2500)
+            }
+        }
+        maybeRequestPcRadio()
+    }
+
+    private fun rejectStaleOpen(myOpen: Long) {
+        if (closed || myOpen != openToken) return
+        val slot = cur
+        if (slot != null && slot.occurrence == currentOccurrence &&
+            _ui.value.current?.videoId == slot.song.videoId
+        ) {
+            _ui.update {
+                it.copy(load = Load.Idle, badge = slot.stream.label, premium = slot.format.premium,
+                    details = slot.playbackDetails())
+            }
+        } else {
+            _ui.update {
+                if (it.load == Load.Resolving) it.copy(load = Load.Idle, wantPlay = false, badge = null,
+                    premium = false, details = null) else it
             }
         }
     }
@@ -1925,12 +2302,16 @@ class Player(
     private fun stopAfterTrackFailure(msg: String) {
         engine.pause(60)
         dropNext()
+        cancelMetadataRepair()
+        invalidatePcRadio()
         val old = cur
         cur = null
         engine.setTrack(null, 0)
         old?.close()
         offload?.onTrackClosed()
-        _ui.update { it.copy(wantPlay = false, load = Load.Error(msg)) }
+        _ui.update {
+            it.copy(wantPlay = false, load = Load.Error(msg), badge = null, premium = false, details = null)
+        }
         if (failedInRow >= MAX_FAILED_IN_ROW) {
             _toasts.tryEmit(tr(
                 "Воспроизведение остановлено после нескольких ошибок подряд",
@@ -1963,11 +2344,16 @@ class Player(
         )
         cur = null
         dropNext()
+        cancelMetadataRepair()
+        invalidatePcRadio()
         engine.setTrack(null, 0)
         old?.close()
         offload?.onTrackClosed()
         yt.playbackEvent("playback paused: LOGIN_REQUIRED")
-        _ui.update { it.copy(load = Load.YouTubeSignInRequired, wantPlay = false, playing = false, badge = null, premium = false) }
+        _ui.update {
+            it.copy(load = Load.YouTubeSignInRequired, wantPlay = false, playing = false, badge = null,
+                premium = false, details = null)
+        }
         publishState(positionMs = _progress.value.positionMs, playingOverride = false)
     }
 
@@ -1976,19 +2362,59 @@ class Player(
             slot.close()
             return
         }
+        if (slot.openToken != openToken || slot.occurrence != currentOccurrence ||
+            slot.queueGeneration != queueGeneration || slot.selectionToken != currentSelectionIntent() ||
+            slot.sessionEpoch != sessionEpoch || slot.sessionGeneration != yt.catalogGeneration ||
+            slot.supportRevision != yt.streamSupportRevision
+        ) {
+            slot.close()
+            return
+        }
+        val liveSong = _ui.value.queue.getOrNull(slot.queueIndex)
+            ?.takeIf { it.videoId == slot.song.videoId }
+        if (liveSong != null) slot.song = liveSong
         xlog("stream ${slot.song.videoId}: client=${slot.stream.client} itag=${slot.stream.itag} " +
             "${slot.stream.kbps} kbps len=${slot.stream.contentLength} resolved in ${Platform.monoMs() - openedAt} ms")
         val old = cur
         cur = slot
         slot.track.setFetchLimitMs(0)
-        slot.loader.kick()
         engine.setTrack(slot.track, posMs * 48)
         engine.setNext(null)
+        slot.loader.kick()
+        slot.loader.start()
         if (_ui.value.wantPlay) engine.play(15)
         if (old !== slot) old?.close()
-        _ui.update { it.copy(load = Load.Waiting, badge = slot.stream.label, premium = slot.stream.itag == 774) }
+        _ui.update {
+            it.copy(load = Load.Waiting, badge = slot.stream.label, premium = slot.format.premium,
+                details = slot.playbackDetails())
+        }
         if (slot.stream.durationMs > 0) _progress.update { it.copy(durationMs = slot.stream.durationMs) }
         offload?.onTrackClosed()  // the offload client reopens a job for the new track on its next tick
+        maybeRepairMetadata(slot)
+        maybeRequestPcRadio()
+    }
+
+    private suspend fun resolveStreamInfo(
+        videoId: String,
+        requestedQuality: Quality,
+        tier: AudioTier,
+        skip: Set<String> = emptySet(),
+        sameFileAs: StreamInfo? = null,
+        exclude: Set<FileIdentity> = emptySet(),
+        bypassCache: Boolean = false,
+    ): StreamInfo {
+        streamResolverDetailed?.let { return it(videoId, requestedQuality, tier, skip, sameFileAs, exclude, bypassCache) }
+        streamResolver?.let { return it(videoId, requestedQuality, tier) }
+        return yt.stream(
+            videoId, requestedQuality, tier,
+            skip = skip, sameFileAs = sameFileAs, exclude = exclude, bypassCache = bypassCache,
+        )
+    }
+
+    private fun recoveryPosition(u: PlayerUi, st: EngineStatus, durationMs: Long): Long {
+        val raw = transportPosition(u, st)
+        val maxPosition = if (durationMs > 0) durationMs - 1 else Long.MAX_VALUE
+        return raw.coerceIn(0, maxPosition)
     }
 
     private suspend fun open(
@@ -1996,78 +2422,508 @@ class Player(
         fetchLimitMs: Long,
         replacement: StreamInfo? = null,
         queueIndex: Int = -1,
+        occurrence: Long = currentOccurrence,
+        queueGen: Long = queueGeneration,
+        openTokenValue: Long = openToken,
+        skipLocal: Boolean = false,
+        expectedGeneration: Long? = null,
+        expectedSupportRevision: Long? = null,
+        forcedQuality: Quality? = null,
+        selectionToken: Long = currentSelectionIntent(),
     ): Slot {
         if (closed) throw CancellationException("player shut down")
-        val requestedQuality = quality
-        val local = if (replacement == null) downloads?.open(song.videoId) else null
-        val s = if (local != null) StreamInfo(song.videoId, 0, "", local.length, 0, song.durationMs,
-            0, "offline", "", 0, Long.MAX_VALUE, null)
-        else replacement ?: streamResolver?.invoke(song.videoId, requestedQuality, audioNetwork.tier(requestedQuality))
-            ?: yt.stream(song.videoId, requestedQuality, audioNetwork.tier(requestedQuality))
-        val t = try { engine.createTrack(s.contentLength, s.indexEnd) } catch (e: Throwable) {
-            local?.close()
+        val requestedQuality = forcedQuality ?: quality
+        val epochAtStart = sessionEpoch
+        val genAtStart = expectedGeneration ?: yt.catalogGeneration
+        val revAtStart = expectedSupportRevision ?: yt.streamSupportRevision
+        if (yt.catalogGeneration != genAtStart || yt.streamSupportRevision != revAtStart) throw StaleOpenException()
+        val context = _ui.value.queueContext
+        val downloadsContext = context == "downloads"
+        val tryLocal = replacement == null && !skipLocal && !recovery.localBypassed
+        var local: OfflineFile? = null
+        var localClosed = false
+        fun closeLocalOnce() {
+            if (!localClosed) {
+                localClosed = true
+                runCatching { local?.close() }
+            }
+        }
+        try {
+            if (tryLocal) {
+                local = try {
+                    downloads?.open(song.videoId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw LocalOpenFailedException(if (!isPc) boundedSafeToken(e.message) else null, e)
+                }
+                if (local == null && downloadsContext) throw LocalCopyMissingException()
+            }
+            val stream: StreamInfo
+            var isLocal = false
+            var source = "network"
+            if (local != null) {
+                isLocal = true
+                source = local.source
+                val fmt = local.format ?: AudioFormat()
+                stream = StreamInfo(
+                    videoId = song.videoId,
+                    itag = fmt.itag,
+                    url = "",
+                    contentLength = local.length,
+                    kbps = fmt.kbps,
+                    durationMs = song.durationMs,
+                    indexEnd = 0L,
+                    client = "offline",
+                    userAgent = "",
+                    availableAtMs = 0L,
+                    expiresAtMs = Long.MAX_VALUE,
+                    loudnessDb = null,
+                    codec = fmt.codec,
+                    container = fmt.container,
+                    sampleRateHz = fmt.sampleRateHz,
+                    profile = fmt.profile,
+                    best = null,
+                    lastModified = null,
+                )
+            } else if (replacement != null) {
+                stream = replacement
+            } else {
+                if (downloadsContext && isPc) throw LocalCopyMissingException()
+                val resolved = try {
+                    resolveStreamInfo(song.videoId, requestedQuality, audioNetwork.tier(requestedQuality))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (sessionEpoch != epochAtStart || yt.catalogGeneration != genAtStart ||
+                        yt.streamSupportRevision != revAtStart
+                    ) throw StaleOpenException()
+                    throw e
+                }
+                if (sessionEpoch != epochAtStart || yt.catalogGeneration != genAtStart ||
+                    yt.streamSupportRevision != revAtStart
+                ) throw StaleOpenException()
+                stream = resolved
+            }
+            if (!isLocal && (sessionEpoch != epochAtStart || yt.catalogGeneration != genAtStart ||
+                    yt.streamSupportRevision != revAtStart)
+            ) throw StaleOpenException()
+            if (closed || openTokenValue != openToken || occurrence != currentOccurrence ||
+                queueGen != queueGeneration || sessionEpoch != epochAtStart ||
+                selectionToken != currentSelectionIntent()
+            ) throw StaleOpenException()
+            if (yt.catalogGeneration != genAtStart || yt.streamSupportRevision != revAtStart) {
+                throw StaleOpenException()
+            }
+            val format = stream.format
+            val offline = isLocal || stream.client == "offline"
+            val track: AudioTrack = try {
+                if (local != null) {
+                    local.createLocalTrack(engine) ?: engine.createTrack(stream.contentLength, stream.indexEnd)
+                } else {
+                    engine.createTrack(stream.contentLength, stream.indexEnd)
+                }
+            } catch (e: CancellationException) {
+                closeLocalOnce()
+                throw e
+            } catch (e: Throwable) {
+                closeLocalOnce()
+                if (local != null) throw StreamFailure.LocalPlayback(e)
+                throw e
+            }
+            if (fetchLimitMs > 0) track.setFetchLimitMs(fetchLimitMs)
+            val expectedGen = if (isLocal) -1L else genAtStart
+            val expectedRev = if (isLocal) -1L else revAtStart
+            val loader = StreamLoader(
+                http, yt, stream, track, ioScope, requestedQuality, audioNetwork,
+                onFatal = { e ->
+                    scope.launch { handleLoaderFailureByTrack(track.id, e) }
+                },
+                onReplacement = { fresh ->
+                    scope.launch { handleStreamReplacementByTrack(track.id, fresh) }
+                },
+                local = local,
+                refresh = { skip, sameFileAs ->
+                    resolveStreamInfo(
+                        sameFileAs.videoId, requestedQuality, audioNetwork.tier(requestedQuality),
+                        skip = skip, sameFileAs = sameFileAs,
+                    )
+                },
+                expectedGeneration = expectedGen,
+                expectedSupportRevision = expectedRev,
+            )
+            return Slot(
+                song = song,
+                stream = stream,
+                track = track,
+                loader = loader,
+                quality = requestedQuality,
+                queueIndex = queueIndex,
+                occurrence = occurrence,
+                queueGeneration = queueGen,
+                openToken = openTokenValue,
+                format = format,
+                source = source,
+                isLocal = isLocal,
+                sessionGeneration = genAtStart,
+                supportRevision = revAtStart,
+                best = stream.best,
+                offline = offline,
+                sessionEpoch = epochAtStart,
+                selectionToken = selectionToken,
+            )
+        } catch (e: Throwable) {
+            closeLocalOnce()
             throw e
         }
-        if (fetchLimitMs > 0) t.setFetchLimitMs(fetchLimitMs)
-        val loader = StreamLoader(
-            http, yt, s, t, ioScope, requestedQuality, audioNetwork,
-            local = local,
-            onFatal = { e ->
-                if (e is InnerTubeException && e.loginRequired) {
-                    scope.launch {
-                        if (cur?.track === t && !remoteMirror && opening?.isActive != true) {
-                            stopForYouTubeSignIn()
-                        } else if (nxt?.track === t) {
-                            dropNext()
-                            preloadDeniedSongId = song.videoId
-                        }
-                    }
-                } else {
-                    scope.launch {
-                        if (nxt?.track === t) {
-                            dropNext()
-                        } else if (cur?.track === t && !remoteMirror && opening?.isActive != true) {
-                            val msg = e.message ?: e.toString()
-                            xlog("stream_fatal ${song.videoId}: $msg")
-                            _ui.update { it.copy(load = Load.Error(msg)) }
-                            _toasts.tryEmit(msg)
-                            failedInRow++
-                            val auto = _ui.value.wantPlay
-                            val nextIdx = failureNextIndex(_ui.value.index)
-                            if (auto && failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
-                                startAt(nextIdx, 0, autoplay = true, automatic = true)
-                            } else {
-                                stopAfterTrackFailure(msg)
-                            }
-                        }
-                    }
-                }
-            },
-            onReplacement = { fresh ->
-                scope.launch {
-                    val u = _ui.value
-                    val current = engine.status()
-                    if (cur?.track === t && !remoteMirror && opening?.isActive != true &&
-                        u.current?.videoId == song.videoId) {
-                        val raw = if (current.trackId == t.id) current.cursor / 48 else _progress.value.positionMs
-                        val maxPosition = if (fresh.durationMs > 0) fresh.durationMs - 1 else Long.MAX_VALUE
-                        val position = raw.coerceIn(0, maxPosition)
-                        xlog("stream representation changed: itag ${s.itag} → ${fresh.itag}; reopening at ${position}ms")
-                        startAt(u.index, position, u.wantPlay, fresh)
-                    } else if (nxt?.track === t) {
-                        dropNext()
-                    }
-                }
+    }
+
+    private fun scoreFailure(e: Throwable): String = when (e) {
+        is InnerTubeException -> when (e.playabilityStatus) {
+            "LOGIN_REQUIRED", "UNPLAYABLE", "ERROR", "LIVE_STREAM_OFFLINE", "AGE_CHECK_REQUIRED" -> e.playabilityStatus!!
+            else -> "resolution_failed"
+        }
+        is StreamFailure.InvalidRepresentation -> boundedSafeToken(e.message) ?: "invalid_representation"
+        is StreamFailure.TransportExhausted -> "transport_exhausted"
+        is StreamFailure.RefreshExhausted -> "refresh_exhausted"
+        is StreamFailure.StaleResult -> "stale_result"
+        is StreamFailure.LocalRead -> "local_read_failed"
+        is StreamFailure.LocalPlayback -> "local_playback_failed"
+        is LocalCopyMissingException -> "local_copy_missing"
+        is LocalOpenFailedException -> "local_open_failed"
+        is StaleOpenException -> "stale_open"
+        else -> "playback_error"
+    }
+
+    private fun safeStreamCode(e: Throwable): String = scoreFailure(e)
+
+    private fun safeOpenErrorCode(e: Throwable, localOpen: Boolean): String = when (e) {
+        is LocalOpenFailedException -> if (!isPc && e.safeToken != null) e.safeToken else "local_open_failed"
+        is InnerTubeException -> scoreFailure(e)
+        else -> if (localOpen) "local_open_failed" else "playback_error"
+    }
+
+    private fun localizedPlaybackError(e: Throwable): String = when (e) {
+        is LocalCopyMissingException -> tr("Нет локальной копии", "No local copy")
+        is LocalOpenFailedException -> {
+            val base = tr("Не удалось открыть локальную копию", "Could not open the local copy")
+            val token = if (!isPc) e.safeToken else null
+            if (token != null) "$base · $token" else base
+        }
+        is StreamFailure.InvalidRepresentation -> tr(
+            "Нет поддерживаемого аудиопотока · Файл повреждён или формат не поддерживается",
+            "No supported audio stream · File is corrupt or unsupported",
+        )
+        is StreamFailure.LocalRead, is StreamFailure.LocalPlayback ->
+            tr("Не удалось открыть локальную копию", "Could not open the local copy")
+        is InnerTubeException -> tr("Не удалось воспроизвести трек", "Could not play this track")
+        else -> tr("Не удалось воспроизвести трек", "Could not play this track")
+    }
+
+    private fun notifyDecoderFailureIfAac(slot: Slot) {
+        val fmt = slot.format
+        if (fmt.codec.equals("aac", ignoreCase = true)) {
+            runCatching { onDecoderFailure?.invoke(fmt) }
+        }
+    }
+
+    private suspend fun registerExhaustedFailure(
+        song: Song,
+        index: Int,
+        occurrence: Long,
+        msg: String,
+        code: String,
+        advanceDelayMs: Long,
+    ) {
+        if (closed) return
+        if (occurrence == lastFailureOccurrence) return
+        lastFailureOccurrence = occurrence
+        failedInRow++
+        Telemetry.log(
+            "track_error",
+            source = "PLAYER",
+            choiceId = choiceTracker?.currentChoiceId(),
+            payload = buildJsonObject {
+                put("videoId", song.videoId)
+                put("title", song.title)
+                put("index", index)
+                put("positionMs", _progress.value.positionMs)
+                put("errorCode", code)
             },
         )
-        loader.start()
-        return Slot(song, s, t, loader, requestedQuality, queueIndex)
+        _ui.update {
+            it.copy(load = Load.Error(msg), badge = null, premium = false, details = null)
+        }
+        _toasts.tryEmit(msg)
+        val auto = _ui.value.wantPlay
+        val nextIdx = failureNextIndex(index)
+        if (auto && failedInRow < MAX_FAILED_IN_ROW && nextIdx != null) {
+            if (advanceDelayMs > 0) delay(advanceDelayMs)
+            if (!closed && _ui.value.index == index && currentOccurrence == occurrence) {
+                if (_ui.value.wantPlay) startAt(nextIdx, 0, autoplay = true, automatic = true)
+                else stopAfterTrackFailure(msg)
+            }
+        } else {
+            stopAfterTrackFailure(msg)
+        }
+    }
+
+    private suspend fun handleLoaderFailureByTrack(trackId: Long, e: Throwable) {
+        if (closed) return
+        if (e is CancellationException) return
+        val curSlot = cur?.takeIf { it.track.id == trackId }
+        if (curSlot != null) {
+            handleCurrentSlotFailure(curSlot, e)
+            return
+        }
+        val nextSlot = nxt?.takeIf { it.track.id == trackId }
+        if (nextSlot != null) handlePreloadFailure(nextSlot, e)
+    }
+
+    private fun handlePreloadFailure(slot: Slot, e: Throwable) {
+        if (closed) return
+        if (nxt?.track?.id != slot.track.id) return
+        if (!slot.claimTerminal()) return
+        val songId = slot.song.videoId
+        val login = e is InnerTubeException && e.loginRequired
+        if (!login) notifyDecoderFailureIfAac(slot)
+        preloadFailureDenial = currentOccurrence to songId
+        dropNext()
+        preloadFailureDenial = currentOccurrence to songId
+        if (login) preloadDeniedSongId = songId
+    }
+
+    private fun isSlotActive(
+        slot: Slot,
+        occurrence: Long,
+        queueGen: Long,
+        epoch: Long,
+        sessionGen: Long,
+        supportRev: Long,
+        context: String?,
+    ): Boolean {
+        if (closed) return false
+        if (remoteMirror || isRemote() || _ui.value.remoteDevice != null) return false
+        if (slot.occurrence != occurrence || currentOccurrence != occurrence) return false
+        if (slot.queueGeneration != queueGen || queueGeneration != queueGen) return false
+        if (slot.openToken != openToken) return false
+        if (slot.selectionToken != currentSelectionIntent()) return false
+        if (cur?.track?.id != slot.track.id) return false
+        if (_ui.value.current?.videoId != slot.song.videoId) return false
+        if (_ui.value.queueContext != context) return false
+        if (sessionEpoch != epoch) return false
+        if (yt.catalogGeneration != sessionGen || yt.streamSupportRevision != supportRev) return false
+        return true
+    }
+
+    private suspend fun exhaustCurrentSlot(slot: Slot, e: Throwable) {
+        if (closed) return
+        if (slot.occurrence != currentOccurrence || cur?.track?.id != slot.track.id) return
+        val code = safeStreamCode(e)
+        val msg = localizedPlaybackError(e)
+        xlog("stream_fatal ${slot.song.videoId}: $code")
+        registerExhaustedFailure(slot.song, _ui.value.index, slot.occurrence, msg, code, advanceDelayMs = 0)
+    }
+
+    private fun rejectStaleCurrentSlot(slot: Slot) {
+        if (closed) return
+        if (cur?.track?.id != slot.track.id) return
+        val info = slot.track.info()
+        // Cached PCM from an already-open local track is retained across session/support changes.
+        if (info.decodedUntil > 0L || info.pcmBytes > 0L) return
+        if (slot.occurrence != currentOccurrence || slot.openToken != openToken) return
+        cur = null
+        engine.pause(60)
+        engine.setTrack(null, 0)
+        slot.close()
+        offload?.onTrackClosed()
+        _ui.update {
+            it.copy(load = Load.Idle, wantPlay = false, playing = false, badge = null, premium = false,
+                details = null)
+        }
+        publishState(playingOverride = false)
+    }
+
+    private suspend fun handleCurrentSlotFailure(slot: Slot, e: Throwable) {
+        if (closed) return
+        if (!slot.claimTerminal()) return
+        if (e is StreamFailure.StaleResult || e is StaleOpenException) {
+            rejectStaleCurrentSlot(slot)
+            return
+        }
+        if (e is InnerTubeException && e.loginRequired) {
+            if (slot.occurrence == currentOccurrence && cur?.track?.id == slot.track.id) stopForYouTubeSignIn()
+            return
+        }
+        val occurrence = slot.occurrence
+        val queueGen = slot.queueGeneration
+        val epoch = slot.sessionEpoch
+        val sessionGen = slot.sessionGeneration
+        val supportRev = slot.supportRevision
+        val context = _ui.value.queueContext
+        if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return
+        notifyDecoderFailureIfAac(slot)
+        _ui.update { it.copy(badge = null, premium = false, details = null) }
+        val downloadsContext = context == "downloads"
+        if (slot.isLocal) {
+            if (!downloadsContext && isPc && !recovery.localBypassed) {
+                recovery = recovery.copy(localBypassed = true)
+                val u = _ui.value
+                val position = recoveryPosition(u, engine.status(), slot.song.durationMs)
+                startAt(
+                    u.index, position, autoplay = u.wantPlay, sameOccurrence = true, skipLocal = true,
+                    forcedQuality = slot.quality,
+                )
+                return
+            }
+            if (downloadsContext || !isPc) {
+                exhaustCurrentSlot(slot, e)
+                return
+            }
+        }
+        if (!downloadsContext && recovery.switched < MAX_RECOVERY_SWITCHES) {
+            recoverToNewRepresentation(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)
+            return
+        }
+        exhaustCurrentSlot(slot, e)
+    }
+
+    private fun recoverToNewRepresentation(
+        slot: Slot,
+        occurrence: Long,
+        queueGen: Long,
+        epoch: Long,
+        sessionGen: Long,
+        supportRev: Long,
+        context: String?,
+    ) {
+        val failedIdentity = slot.stream.identity
+        val newTried = recovery.tried + failedIdentity
+        val newSwitched = recovery.switched + 1
+        if (newSwitched > MAX_RECOVERY_SWITCHES) {
+            scope.launch { exhaustCurrentSlot(slot, StreamFailure.RefreshExhausted(failedIdentity)) }
+            return
+        }
+        recovery = recovery.copy(tried = newTried, switched = newSwitched)
+        val qualityUsed = slot.quality
+        val song = slot.song
+        scope.launch {
+            try {
+                yt.invalidateStream(failedIdentity)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+            if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return@launch
+            val fresh = try {
+                resolveStreamInfo(
+                    song.videoId, qualityUsed, audioNetwork.tier(qualityUsed),
+                    skip = emptySet(), sameFileAs = null, exclude = newTried, bypassCache = true,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (closed) return@launch
+                if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return@launch
+                if (e is InnerTubeException && e.loginRequired) {
+                    stopForYouTubeSignIn()
+                    return@launch
+                }
+                exhaustCurrentSlot(slot, e)
+                return@launch
+            }
+            if (closed) return@launch
+            if (yt.catalogGeneration != sessionGen || yt.streamSupportRevision != supportRev ||
+                sessionEpoch != epoch
+            ) return@launch
+            if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return@launch
+            val wait = fresh.availableAtMs - Platform.nowMs()
+            if (wait > 0) {
+                delay(wait)
+                if (closed) return@launch
+                if (yt.catalogGeneration != sessionGen || yt.streamSupportRevision != supportRev ||
+                    sessionEpoch != epoch
+                ) return@launch
+                if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return@launch
+            }
+            if (fresh.identity in newTried) {
+                exhaustCurrentSlot(slot, StreamFailure.RefreshExhausted(fresh.identity))
+                return@launch
+            }
+            if (yt.catalogGeneration != sessionGen || yt.streamSupportRevision != supportRev ||
+                sessionEpoch != epoch
+            ) return@launch
+            if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return@launch
+            if (slot.quality != qualityUsed || cur?.track?.id != slot.track.id) return@launch
+            val u = _ui.value
+            val position = recoveryPosition(u, engine.status(), fresh.durationMs)
+            xlog("stream representation changed: itag ${slot.stream.itag} -> ${fresh.itag}; reopening at ${position}ms")
+            startAt(
+                u.index, position, autoplay = u.wantPlay, replacement = fresh, sameOccurrence = true,
+                expectedGeneration = sessionGen, expectedSupportRevision = supportRev,
+                forcedQuality = qualityUsed,
+            )
+        }
+    }
+
+    private suspend fun handleStreamReplacementByTrack(trackId: Long, fresh: StreamInfo) {
+        if (closed) return
+        val slot = cur?.takeIf { it.track.id == trackId }
+        if (slot == null) {
+            val next = nxt?.takeIf { it.track.id == trackId }
+            if (next != null) {
+                if (next.claimTerminal()) {
+                    preloadFailureDenial = currentOccurrence to next.song.videoId
+                    dropNext()
+                    preloadFailureDenial = currentOccurrence to next.song.videoId
+                }
+            }
+            return
+        }
+        if (!slot.claimTerminal()) return
+        val occurrence = slot.occurrence
+        val queueGen = slot.queueGeneration
+        val epoch = slot.sessionEpoch
+        val sessionGen = slot.sessionGeneration
+        val supportRev = slot.supportRevision
+        val context = _ui.value.queueContext
+        if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return
+        if (fresh.identity == slot.stream.identity) return
+        _ui.update { it.copy(badge = null, premium = false, details = null) }
+        val failedIdentity = slot.stream.identity
+        if (context == "downloads") {
+            exhaustCurrentSlot(slot, StreamFailure.RefreshExhausted(failedIdentity))
+            return
+        }
+        val newSwitched = recovery.switched + 1
+        if (newSwitched > MAX_RECOVERY_SWITCHES) {
+            exhaustCurrentSlot(slot, StreamFailure.RefreshExhausted(failedIdentity))
+            return
+        }
+        recovery = recovery.copy(tried = recovery.tried + failedIdentity, switched = newSwitched)
+        try {
+            yt.invalidateStream(failedIdentity)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+        if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return
+        if (yt.catalogGeneration != sessionGen || yt.streamSupportRevision != supportRev || sessionEpoch != epoch) return
+        val u = _ui.value
+        val position = recoveryPosition(u, engine.status(), fresh.durationMs)
+        xlog("stream representation changed: itag ${slot.stream.itag} -> ${fresh.itag}; reopening at ${position}ms")
+        startAt(
+            u.index, position, autoplay = u.wantPlay, replacement = fresh, sameOccurrence = true,
+            expectedGeneration = sessionGen, expectedSupportRevision = supportRev,
+            forcedQuality = slot.quality,
+        )
     }
 
     private fun dropNext() {
         preloading?.cancel()
         preloading = null
         preloadDeniedSongId = null
+        preloadFailureDenial = null
         plannedShuffleNext = null
         nxt?.close()
         nxt = null
@@ -2090,21 +2946,47 @@ class Player(
             else -> null
         } ?: return
         val nextSong = u.queue.getOrNull(nextIdx) ?: return
-        if (nextSong.videoId == preloadDeniedSongId || durMs <= 0 || durMs - posMs > 30_000) return
+        if (nextSong.videoId == preloadDeniedSongId) return
+        if (preloadFailureDenial == (currentOccurrence to nextSong.videoId)) return
+        if (durMs <= 0 || durMs - posMs > 30_000) return
+        val occ = currentOccurrence
+        val qgen = queueGeneration
+        val selToken = currentSelectionIntent()
         preloading = scope.launch {
             try {
-                val s = open(nextSong, fetchLimitMs = 30_000, queueIndex = nextIdx)
-                if (_ui.value.queue.getOrNull(nextIdx)?.videoId == nextSong.videoId &&
-                    cur === slot && s.quality == quality && nxt == null
+                val s = open(
+                    nextSong, fetchLimitMs = 30_000, queueIndex = nextIdx,
+                    occurrence = occ, queueGen = qgen, openTokenValue = openToken,
+                    selectionToken = selToken,
+                )
+                val liveSong = _ui.value.queue.getOrNull(nextIdx)?.takeIf { it.videoId == nextSong.videoId }
+                if (liveSong != null && cur === slot && s.quality == quality && nxt == null &&
+                    currentOccurrence == occ && queueGeneration == qgen && !closed &&
+                    selToken == currentSelectionIntent()
                 ) {
+                    if (liveSong !== s.song) s.song = liveSong
                     nxt = s
+                    s.occurrence = occ
+                    s.queueGeneration = qgen
+                    s.openToken = openToken
+                    s.selectionToken = selToken
                     engine.setNext(s.track)
+                    s.loader.kick()
+                    s.loader.start()
                 } else {
                     s.close()
+                    if (currentOccurrence == occ && cur === slot) {
+                        preloadFailureDenial = currentOccurrence to nextSong.videoId
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (e is CancellationException) throw e
+                if (closed) return@launch
                 if (e is InnerTubeException && e.loginRequired) preloadDeniedSongId = nextSong.videoId
+                if (currentOccurrence == occ && cur === slot) {
+                    preloadFailureDenial = currentOccurrence to nextSong.videoId
+                }
             }
         }
     }
@@ -2113,9 +2995,13 @@ class Player(
         if (closed) return
         val provider = radioProvider
         ioScope.launch {
-            val more = runCatching {
+            val more = try {
                 if (provider != null) provider(videoId) else yt.radio(videoId)
-            }.getOrDefault(emptyList())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                emptyList()
+            }
             scope.launch { applyRadioResult(videoId, gen, more) }
         }
     }
@@ -2125,16 +3011,42 @@ class Player(
         if (closed) return@withContext
         if (gen != radioGenNow()) return@withContext
         if (radioFor != videoId && _ui.value.queue.lastOrNull()?.videoId != videoId) return@withContext
-        val add = more.dedupeSongs(existing = _ui.value.queue)
-        if (add.isNotEmpty()) {
-            // One atomic change: a radio appends forever, so the played tail is dropped in the same update.
-            val old = _ui.value
-            val (queue, index) = trimPlayed(old.queue + add, old.index, RADIO_KEEP_PLAYED)
-            val drop = old.index - index
-            if (drop > 0) shiftPreloadForTrim(drop)
-            _ui.update { it.copy(queue = queue, index = index) }
-            if (_ui.value.current != null) publishState()
+        val old = _ui.value
+        val add = more.dedupeSongs(existing = old.queue)
+        if (add.isNotEmpty()) appendRadioSongs(old, add)
+    }
+
+    /** Appends deduped radio additions in one serialized update, preserving existing duplicates and trimming once. */
+    private fun appendRadioSongs(old: PlayerUi, add: List<Song>) {
+        if (add.isEmpty()) return
+        if (old.index !in old.queue.indices) return
+        val combined = old.queue + add
+        val (queue, index) = trimPlayed(combined, old.index, RADIO_KEEP_PLAYED)
+        val drop = old.index - index
+        if (drop > 0) {
+            shiftPreloadForTrim(drop)
+            nextInsertAt = nextInsertAt?.let { pos -> (pos - drop).takeIf { it >= 0 } }
         }
+        _ui.update { it.copy(queue = queue, index = index) }
+        invalidateObsoletePreload(queue, index)
+        if (_ui.value.current != null) publishState()
+        if (cur != null) maybePreload(engine.status().cursor / 48, _progress.value.durationMs)
+    }
+
+    private fun invalidateObsoletePreload(queue: List<Song>, index: Int) {
+        val slot = nxt ?: return
+        if (slot.queueIndex !in queue.indices || queue[slot.queueIndex].videoId != slot.song.videoId) {
+            dropNext()
+            return
+        }
+        val expected = when {
+            repeatMode == "one" -> index
+            shuffleOn -> plannedShuffleNext
+            index + 1 < queue.size -> index + 1
+            repeatMode == "all" -> 0
+            else -> null
+        }
+        if (expected != slot.queueIndex) dropNext()
     }
 
     /**
@@ -2152,22 +3064,227 @@ class Player(
         plannedShuffleNext = plannedShuffleNext?.let { if (it >= drop) it - drop else null }
     }
 
+    // ---- PC radio (separate from published context) ----
+
+    private fun maybeRequestPcRadio() {
+        if (!isPc || closed) return
+        if (remoteMirror || isRemote()) return
+        val u = _ui.value
+        if (u.remoteDevice != null) return
+        if (!u.wantPlay) return
+        if (u.queueContext == "downloads") return
+        val idx = u.index
+        if (idx !in u.queue.indices) return
+        if (u.queue.size - idx > 3) return
+        val seed = u.queue[idx].videoId
+        if (seed.isBlank()) return
+        val occ = currentOccurrence
+        val gen = radioGenNow()
+        val context = u.queueContext
+        val session = yt.catalogGeneration
+        val request = RadioRequest(gen, seed, occ, session)
+        val token = platformLocked(intentLock) { selectionIntent }
+        val allowed = platformLocked(pcRadioLock) {
+            if (closed || pcRadioAttemptedOccurrence == occ || pcRadioRequest != null) {
+                false
+            } else {
+                pcRadioAttemptedOccurrence = occ
+                pcRadioRequest = request
+                pcRadioRequestContext = context
+                true
+            }
+        }
+        if (!allowed) return
+        val provider = radioProvider
+        val job = ioScope.launch(start = CoroutineStart.LAZY) {
+            val more = try {
+                if (provider != null) provider(seed) else yt.radio(seed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            withContext(serial) { applyPcRadioResult(request, token, context, more) }
+        }
+        val armed = platformLocked(pcRadioLock) {
+            if (pcRadioRequest == request) {
+                pcRadioJob = job
+                true
+            } else false
+        }
+        if (armed) job.start() else job.cancel()
+    }
+
+    private suspend fun applyPcRadioResult(
+        request: RadioRequest,
+        token: Long,
+        context: String?,
+        more: List<Song>,
+    ) {
+        withContext(serial) {
+            if (closed) return@withContext
+            val matchedRequest = platformLocked(pcRadioLock) {
+                if (pcRadioRequest == request && pcRadioRequestContext == context) {
+                    pcRadioRequest = null
+                    pcRadioRequestContext = null
+                    pcRadioJob = null
+                    true
+                } else false
+            }
+            if (!matchedRequest) return@withContext
+            if (!isIntentCurrent(token)) return@withContext
+            if (request.generation != radioGenNow() || request.occurrence != currentOccurrence) return@withContext
+            if (request.session != yt.catalogGeneration) return@withContext
+            if (remoteMirror || isRemote()) return@withContext
+            val u = _ui.value
+            if (u.remoteDevice != null) return@withContext
+            if (u.queueContext != context || u.queueContext == "downloads") return@withContext
+            if (!u.wantPlay) return@withContext
+            val idx = u.index
+            if (idx !in u.queue.indices) return@withContext
+            if (u.queue[idx].videoId != request.seed) return@withContext
+            if (cur != null && cur?.song?.videoId != request.seed) return@withContext
+            if (cur == null && opening?.isActive != true) return@withContext
+            val add = more.dedupeSongs(existing = u.queue)
+            if (add.isEmpty()) return@withContext
+            appendRadioSongs(u, add)
+        }
+    }
+
+    // ---- best-effort metadata repair (neutral catalog patch) ----
+
+    private fun maybeRepairMetadata(slot: Slot) {
+        if (closed || !isPc) return
+        val enricher = metadataEnricher ?: return
+        if (remoteMirror || isRemote() || _ui.value.remoteDevice != null) return
+        val u = _ui.value
+        if (u.queueContext == "downloads") return
+        val idx = u.index
+        if (idx !in u.queue.indices) return
+        if (u.queue[idx].videoId != slot.song.videoId) return
+        val videoId = slot.song.videoId
+        if (videoId.isBlank()) return
+        val needsAny = u.queue.any { it.videoId == videoId && it.needsRepair() } || slot.song.needsRepair()
+        if (!needsAny) return
+        val catalogGen = yt.catalogGeneration
+        val key = MetadataRepairKey(
+            queueGeneration = slot.queueGeneration,
+            occurrence = slot.occurrence,
+            nativeTrackId = slot.track.id,
+            videoId = videoId,
+            catalogGeneration = catalogGen,
+        )
+        val context = u.queueContext
+        val epoch = sessionEpoch
+        val job: Job? = platformLocked(repairLock) {
+            if (closed) {
+                null
+            } else if (repairKey == key && repairJob?.isActive == true) {
+                null
+            } else {
+                repairJob?.cancel()
+                repairKey = key
+                val j = ioScope.launch(start = CoroutineStart.LAZY) {
+                    val patch = try {
+                        enricher.enrich(Song(videoId = videoId, title = videoId))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (patch != null) {
+                        withContext(serial) { applyMetadataRepair(key, patch, context, epoch) }
+                    }
+                }
+                repairJob = j
+                j
+            }
+        }
+        job?.start()
+    }
+
+    private fun applyMetadataRepair(key: MetadataRepairKey, patch: Song, context: String?, epoch: Long) {
+        if (closed) return
+        if (!platformLocked(repairLock) { repairKey == key }) return
+        if (sessionEpoch != epoch) return
+        if (key.queueGeneration != queueGeneration || key.occurrence != currentOccurrence) return
+        if (yt.catalogGeneration != key.catalogGeneration) return
+        if (remoteMirror || isRemote() || _ui.value.remoteDevice != null) return
+        val slot = cur ?: return
+        if (slot.track.id != key.nativeTrackId || slot.song.videoId != key.videoId) return
+        val u = _ui.value
+        if (u.queueContext == "downloads" || u.queueContext != context) return
+        val idx = u.index
+        if (idx !in u.queue.indices || u.queue[idx].videoId != key.videoId) return
+        var changed = false
+        val newQueue = u.queue.map { row ->
+            if (row.videoId == key.videoId && row.needsRepair()) {
+                val merged = row.mergeMissing(patch)
+                if (merged !== row) {
+                    changed = true
+                    merged
+                } else row
+            } else row
+        }
+        val curRow = newQueue.getOrNull(idx)
+        var slotChanged = false
+        if (curRow != null && curRow.videoId == slot.song.videoId && curRow !== slot.song) {
+            slot.song = curRow
+            slotChanged = true
+        } else if (slot.song.videoId == key.videoId && slot.song.needsRepair()) {
+            val merged = slot.song.mergeMissing(patch)
+            if (merged !== slot.song) {
+                slot.song = merged
+                slotChanged = true
+            }
+        }
+        nxt?.let { n ->
+            val row = newQueue.getOrNull(n.queueIndex)
+            if (row != null && row.videoId == n.song.videoId) {
+                if (row !== n.song) n.song = row
+            } else if (n.song.videoId == key.videoId && n.song.needsRepair()) {
+                val merged = n.song.mergeMissing(patch)
+                if (merged !== n.song) n.song = merged
+            }
+        }
+        if (!changed && !slotChanged) return
+        if (changed) _ui.update { it.copy(queue = newQueue) }
+        val info = slot.track.info()
+        val engineDuration = if (info.headerReady && info.durationSamples > 0) info.durationSamples / 48 else 0L
+        if (engineDuration <= 0L && _progress.value.durationMs <= 0L) {
+            val repairedDuration = curRow?.durationMs ?: 0L
+            if (repairedDuration > 0L) _progress.update { it.copy(durationMs = repairedDuration) }
+        }
+        platformLocked(repairLock) {
+            if (repairKey == key) {
+                repairJob = null
+                repairKey = null
+            }
+        }
+        publishState()
+    }
+
     // ---- Connect queue window (AC34) ----
 
-    /** The slice of the queue that goes to Connect: at most 200 items, halved while its JSON is over the broker cap. */
-    private fun connectQueueWindow(queue: List<Song>, index: Int, prevStart: Int?): QueueWindow {
-        val (start, items) = fitConnectWindow(
+    /**
+     * The slice of the queue that goes to Connect: at most 200 items and 200,000 UTF-8 bytes including
+     * the context and envelope allowance, shrunk/centred as before, with an oversized singleton repaired.
+     */
+    private fun connectQueueWindow(
+        queue: List<Song>,
+        index: Int,
+        prevStart: Int?,
+        context: String? = null,
+    ): QueueWindow {
+        val window = fitConnectSongWindow(
             queue = queue,
             index = index,
             prevStart = prevStart,
+            context = context,
             maxItems = CONNECT_QUEUE_ITEMS,
             maxBytes = CONNECT_QUEUE_MAX_BYTES,
-            measureBytes = { list ->
-                connectJson.encodeToJsonElement(ListSerializer(Song.serializer()), list)
-                    .toString().encodeToByteArray().size
-            },
-        )
-        return QueueWindow(start, items)
+        ) ?: return QueueWindow(0, emptyList())
+        return QueueWindow(window.start, window.items)
     }
 
     // ---- Connect: handler hooks (the active device executes remote commands) ----
@@ -2247,9 +3364,12 @@ class Player(
                 val items = parseItems(qobj)
                 if (items.isEmpty()) return@withContext false
                 val idx = (args.optInt("index") ?: 0).coerceIn(0, items.lastIndex)
-                val ctx = qobj?.optString("context")
-                radioFor = if (ctx == "radio") items.lastOrNull()?.videoId else null
-                setQueue(items, idx, (args.optLong("position_ms") ?: 0).coerceAtLeast(0), args.optBool("play") ?: true)
+                val ctx = normalizeQueueContext(qobj?.optString("context"))
+                radioFor = if (!isPc && ctx == "radio") items.lastOrNull()?.videoId else null
+                setQueue(
+                    items, idx, (args.optLong("position_ms") ?: 0).coerceAtLeast(0),
+                    args.optBool("play") ?: true, context = ctx,
+                )
                 true
             }
             "enqueue" -> insertConnectItem(args["item"], asNext = false)
@@ -2336,7 +3456,7 @@ class Player(
         }
         val u = _ui.value
         if (u.queue.isEmpty()) {
-            setQueue(listOf(song), 0)
+            setQueue(listOf(song), 0, context = u.queueContext)
             return true
         }
         val q = u.queue.toMutableList()
@@ -2344,6 +3464,7 @@ class Player(
         q.add(at, song)
         _ui.update { it.copy(queue = q) }
         if (at == u.index + 1) dropNext()
+        invalidateObsoletePreload(q, u.index)
         publishState()
         return true
     }
@@ -2366,8 +3487,11 @@ class Player(
         val u = _ui.value
         val song = u.current ?: return@withContext buildJsonObject { }
         val pos = transportPosition(u, engine.status())
-        val window = connectQueueWindow(u.queue, u.index, publishedWindowStart)
+        val context = remoteQueueContext()
+        val window = connectQueueWindow(u.queue, u.index, publishedWindowStart, context)
         if (!remoteMirror) localSnapshot = u to _progress.value.copy(positionMs = pos)
+        invalidatePcRadio()
+        cancelMetadataRepair()
         opening?.cancel()
         _ui.update { it.copy(wantPlay = false, playing = false, load = Load.Idle) }
         _progress.update { it.copy(positionMs = pos) }
@@ -2406,20 +3530,27 @@ class Player(
     private suspend fun handleConnectTake(state: RemoteState, queue: RemoteQueue, play: Boolean): Boolean = withContext(serial) {
         if (closed) return@withContext false
         val shared = queue.items
+        val queueVer = queue.ver
+        val rawQueueContext = queue.context
         val current = _ui.value.queue
+        val localContext = normalizeQueueContext(_ui.value.queueContext)
         val sharedIdx = shared.remoteTrackIndex(state)
         val currentIdx = current.remoteTrackIndex(state)
         val frozenTrackId = state.trackId
         val items: List<Song>
         val idx: Int
+        val context: String?
         when {
             sharedIdx >= 0 -> {
                 items = shared
                 idx = sharedIdx
+                val associated = state.queueVer <= 0 || queueVer <= 0 || state.queueVer == queueVer
+                context = if (associated) normalizeQueueContext(rawQueueContext) else null
             }
             currentIdx >= 0 -> {
                 items = current
                 idx = currentIdx
+                context = localContext
             }
             frozenTrackId != null -> {
                 // The queue did not carry the frozen track: synthesise a one-track queue so the take-over still works.
@@ -2427,6 +3558,8 @@ class Player(
                     Song(videoId = frozenTrackId, title = frozenTrackId, durationMs = state.playbackMeta?.durationMs ?: 0L),
                 )
                 idx = 0
+                // Synthetic rows lack catalog metadata; keep their playback local-only to avoid unwanted networking.
+                context = "downloads"
             }
             else -> return@withContext false
         }
@@ -2438,8 +3571,7 @@ class Player(
         val pos = (state.positionMs + elapsed).coerceAtLeast(0)
         remoteMirror = false
         localSnapshot = null
-        publishedQueueIds = emptyList()
-        publishedContext = null
+        publishLedger.reset()
         pendingRemoteDeviceId = null
         resetRemoteVolumeState()
         volumeHudJob?.cancel()
@@ -2456,13 +3588,16 @@ class Player(
         val keepFocus = takeOverKeepsFocus
         takeOverKeepsFocus = false
         val focusOn = if (offload == null) false else if (keepFocus) vocalOff else state.vocalOff
-        _ui.update { it.copy(queue = items, index = idx, remoteDevice = null, badge = null, premium = false,
-            focusBadge = null, vocalOff = focusOn, vocalReady = false, repeat = rep, shuffle = state.shuffle,
-            volume = volume) }
+        _ui.update { it.copy(queue = items, index = idx, queueContext = context, remoteDevice = null, badge = null,
+            premium = false, details = null, focusBadge = null, vocalOff = focusOn, vocalReady = false,
+            repeat = rep, shuffle = state.shuffle, volume = volume) }
         if (!keepFocus) setVocalMode(focusOn, publish = false)
         dropNext()
+        cancelMetadataRepair()
         bumpRadioGeneration()
-        radioFor = if (queue.context == "radio") items.firstOrNull()?.videoId else null
+        invalidatePcRadio()
+        if (context == "downloads") clearWarm()
+        radioFor = if (!isPc && context == "radio") items.firstOrNull()?.videoId else null
         choiceTracker?.onTransfer(localOrigin())
         startAt(idx, pos, play)
         true
@@ -2486,11 +3621,26 @@ class Player(
                         val old = cur
                         cur = n
                         nxt = null
+                        occurrenceCounter += 1
+                        currentOccurrence = occurrenceCounter
+                        queueGeneration += 1
+                        recovery = RecoveryState()
+                        preloadFailureDenial = null
+                        val myOpen = ++openToken
+                        n.occurrence = currentOccurrence
+                        n.queueGeneration = queueGeneration
+                        n.openToken = myOpen
+                        n.selectionToken = currentSelectionIntent()
                         seekTarget = -1
                         seekApplied = true
                         n.track.setFetchLimitMs(0)
                         n.loader.kick()
+                        n.loader.start()
                         old?.close()
+                        val landing = landingIndexFor(_ui.value.queue, n.queueIndex, n.song.videoId, _ui.value.index)
+                        val liveSong = _ui.value.queue.getOrNull(landing)
+                            ?.takeIf { it.videoId == n.song.videoId }
+                        if (liveSong != null) n.song = liveSong
                         offload?.onTrackChanged(n.track.id)
                         choiceTracker?.onChoice(
                             n.song.videoId, n.song.title, n.stream.durationMs,
@@ -2500,11 +3650,18 @@ class Player(
                         failedInRow = 0
                         stallsInTrack = 0
                         _ui.update { state ->
-                            val landing = landingIndexFor(state.queue, n.queueIndex, n.song.videoId, state.index)
-                            state.copy(index = landing, badge = n.stream.label, premium = n.stream.itag == 774)
+                            state.copy(
+                                index = landing,
+                                badge = n.stream.label,
+                                premium = n.format.premium,
+                                details = n.playbackDetails(),
+                            )
                         }
                         _progress.value = Progress(0, n.stream.durationMs, 0f)
                         publishState(positionMs = 0, playingOverride = true)
+                        cancelMetadataRepair()
+                        maybeRepairMetadata(n)
+                        maybeRequestPcRadio()
                     }
                 }
                 is EngineEvent.TrackEnded -> {
@@ -2530,7 +3687,8 @@ class Player(
                     if (cur?.track?.id == ev.trackId && opening?.isActive != true && u.wantPlay) {
                         val n = u.queue.size
                         when {
-                            repeatMode == "one" && u.index in 0 until n -> startAt(u.index, 0, automatic = true)
+                            repeatMode == "one" && u.index in 0 until n ->
+                                startAt(u.index, 0, automatic = true, sameOccurrence = true)
                             shuffleOn && n > 1 -> {
                                 val nextIdx = plannedShuffleNext?.takeIf { it in u.queue.indices && it != u.index }
                                     ?: pickNextIndex(n, u.index, repeatMode, true)
@@ -2575,11 +3733,16 @@ class Player(
         }
         if (st.state == PlayState.PLAYING && !st.buffering) setAudioDeviceError(null)
         val info = slot.track.info()
-        val now = Platform.monoMs()
+        val now = monoNow()
         val audible = st.state == PlayState.PLAYING && !st.buffering
+        val engineDurationMs = if (info.headerReady && info.durationSamples > 0) info.durationSamples / 48 else 0L
         downloads?.let { library ->
-            if (listens.sample(slot.track.id, now, st.cursor / 48, slot.song.durationMs,
-                    audible && library.state.value.smart)) library.heard(slot.song)
+            val meterDuration = if (engineDurationMs > 0) engineDurationMs else slot.song.durationMs
+            val downloadsOnly = isPc && _ui.value.queueContext == "downloads"
+            if (listens.sample(currentOccurrence, now, st.cursor / 48, meterDuration,
+                    audible && library.state.value.smart)) {
+                library.heard(slot.song, allowNetwork = !downloadsOnly)
+            }
         }
         if (firstAudioPending && audible && st.framesPlayed > 0) {
             firstAudioPending = false
@@ -2665,11 +3828,15 @@ class Player(
             }
         }
         maybePreload(st.cursor / 48, durMs)
-        val u = _ui.value
-        if (radioFor != null && u.index >= u.queue.size - 3) {
-            u.queue.lastOrNull()?.videoId?.takeIf { it != radioFor }?.let {
-                radioFor = it
-                launchRadio(it, radioGenNow())
+        if (isPc) {
+            maybeRequestPcRadio()
+        } else {
+            val u = _ui.value
+            if (radioFor != null && u.index >= u.queue.size - 3) {
+                u.queue.lastOrNull()?.videoId?.takeIf { it != radioFor }?.let {
+                    radioFor = it
+                    launchRadio(it, radioGenNow())
+                }
             }
         }
     }
@@ -2703,9 +3870,13 @@ class Player(
         remoteMirror = remote
         remoteSeek = null
         remoteRevision = -1
+        invalidatePcRadio()
+        cancelMetadataRepair()
         if (remote) {
             if (localSnapshot == null) localSnapshot = _ui.value to _progress.value
             opening?.cancel()
+            preloading?.cancel()
+            preloading = null
             engine.pause(120)
             pendingRemoteDeviceId = null
             resetRemoteVolumeState()
@@ -2729,8 +3900,7 @@ class Player(
                 volume = volume, volumeHud = null,
             )
             _progress.value = progress
-            publishedQueueIds = emptyList()
-            publishedContext = null
+            publishLedger.reset()
         }
     }
 
@@ -2747,8 +3917,10 @@ class Player(
             if (_ui.value.volumeHud != null) _ui.update { it.copy(volumeHud = null) }
         }
         val shown = _ui.value
-        val shared = c.queue.value.items
-        val items = shared.takeIf { it.remoteTrackIndex(st) >= 0 } ?: shown.queue
+        val remoteQueue = c.queue.value
+        val shared = remoteQueue.items
+        val usingShared = shared.remoteTrackIndex(st) >= 0
+        val items = if (usingShared) shared else shown.queue
         val idx = items.remoteTrackIndex(st)
         if (idx < 0) {
             // The state and its queue arrive separately. Keep the last track and its clock until they agree.
@@ -2760,6 +3932,8 @@ class Player(
             ?: _progress.value.durationMs.takeIf { shown.current?.videoId == song.videoId } ?: 0
         val stream = st.playbackMeta?.stream
         val focus = st.playbackMeta?.focus?.takeIf { st.vocalOff }
+        val remoteDetails = remotePlaybackDetails(stream)
+        val remoteContext = remoteQueueContextFor(st, remoteQueue, usingShared, shown.queueContext)
         val incomingVolume = st.volume.toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: shown.volume
         val shownVolume = pendingVolume?.let { pending ->
             // Android rounds STREAM_MUSIC to its own step count (7/10/15 steps: up to ~±0.071 on 7 steps),
@@ -2776,12 +3950,14 @@ class Player(
         val next = shown.copy(
             queue = items,
             index = idx,
+            queueContext = remoteContext,
             playing = st.isPlaying,
             wantPlay = st.isPlaying,
             remoteDevice = c.ui.value.remoteDeviceName,
             load = if (st.isBuffering) Load.Waiting else Load.Idle,
             badge = stream?.label,
             premium = stream?.premium == true,
+            details = remoteDetails,
             vocalOff = st.vocalOff,
             vocalReady = focus?.ready == true,
             vocalDownloadPct = null,
@@ -2861,7 +4037,6 @@ private class QueueWindow(val start: Int, val items: List<Song>)
 
 /** Connect carries at most this many queue items; the broker refuses a `state.put` whose queue JSON is over the cap. */
 private const val CONNECT_QUEUE_ITEMS = 200
-private const val CONNECT_QUEUE_MAX_BYTES = 200_000
 /** Consecutive resolve/stream failures after which automatic skipping stops and playback pauses. */
 private const val MAX_FAILED_IN_ROW = 3
 /** Played tracks kept behind the current one when a radio grows the queue. */

@@ -5,7 +5,12 @@ import win.milmanart.xmusic.connect.remoteTrackIndex
 import win.milmanart.xmusic.innertube.Song
 
 /** Where a cold start continues from the account's shared state: the queue, the track in it and the exact position. */
-class ServerResumePlan(val items: List<Song>, val index: Int, val positionMs: Long)
+class ServerResumePlan(
+    val items: List<Song>,
+    val index: Int,
+    val positionMs: Long,
+    val context: String? = null,
+)
 
 /**
  * The shared state the broker hands over in `welcome`, as a place to continue from — or null when there is nothing to
@@ -19,6 +24,7 @@ fun serverResumePlan(
     queue: List<Song>,
     selfId: String?,
     onlineIds: Set<String>,
+    context: String? = null,
 ): ServerResumePlan? {
     if (state.trackId == null || queue.isEmpty()) return null
     val active = state.activeDeviceId
@@ -28,5 +34,5 @@ fun serverResumePlan(
     val duration = queue[index].durationMs
     var position = state.positionMs.coerceAtLeast(0)
     if (duration > 0) position = position.coerceAtMost((duration - 1).coerceAtLeast(0))
-    return ServerResumePlan(queue, index, position)
+    return ServerResumePlan(queue, index, position, normalizeQueueContext(context))
 }
