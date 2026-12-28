@@ -1,0 +1,32 @@
+{
+  "id": "xmusicOnlyPresence",
+  "pluginName": "XMusicOnlyPresence",
+  "version": "0.1.0",
+  "description": "Shows only xMusic Listening activity and optional Custom Status in Discord local activity stores.",
+  "files": [
+    "index.ts",
+    "policy.js",
+    "policy.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "sha256": {
+    "index.ts": "9e4a76f7ad702febffa467ec2e4d988f672fd47b5375879e6cd15c1371ec0f8e",
+    "policy.js": "27bfe72f43f2627bdc272ef8567447f8b2b51e78607c889adbede738f105969f",
+    "policy.d.ts": "f08434cba240a2f8675106737658fc1fa21ade3104b1ad6332c02cd8e3b992a3",
+    "README.md": "386904fb45931dab82d8f189e3d0e3ed7dc6b0fd64880e5dc750d5bb0fd21312",
+    "LICENSE": "58e62d1ac8cd98a45f8c78e4be0ebde60d8dca226357eb7ca454d6440dec8da5"
+  },
+  "compatibility": {
+    "vencord": "source-build-userplugin",
+    "discord": [
+      "ELECTRON_STABLE",
+      "ELECTRON_PTB",
+      "ELECTRON_CANARY"
+    ],
+    "unsupported": [
+      "PHOENIX_NATIVE_PREBUILT"
+    ]
+  },
+  "policyVectors": "spec/activity-filter-vectors.v1.json"
+}
