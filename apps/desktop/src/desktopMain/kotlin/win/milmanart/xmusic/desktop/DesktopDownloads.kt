@@ -138,6 +138,8 @@ class DesktopDownloads(
     maskProvider: () -> Int = { WEBM_OPUS },
     private val cachedProbe: ((Path, Long) -> CachedAudioProbe)? = null,
     private val onDecoderRuntimeFailure: ((AudioFormat) -> Unit)? = null,
+    /** Legacy/test-double seam: validate synthetic cached files with the header-only WebM/Opus check. */
+    private val legacyWebmOnly: Boolean = false,
 ) : Downloads, AutoCloseable {
     val directory: Path = profileDir.toAbsolutePath().normalize().resolve(DOWNLOADS_DIR_NAME)
     private val indexFile: Path = directory.resolve(INDEX_FILE_NAME)
@@ -159,7 +161,7 @@ class DesktopDownloads(
     private val validatedRows = HashMap<String, String>()
     private var rowGenerationCounter = 0L
     @Volatile private var activeMask: Int = runCatching { maskProvider() }.getOrDefault(WEBM_OPUS)
-    private val useLegacyWebmValidation: Boolean = downloadDetailed == null && cachedProbe == null
+    private val useLegacyWebmValidation: Boolean = legacyWebmOnly || (downloadDetailed == null && cachedProbe == null)
     @Volatile private var closed = false
     private var db = DesktopDownloadIndex()
 
@@ -1503,6 +1505,7 @@ class DesktopDownloads(
             maskProvider: () -> Int = { WEBM_OPUS },
             probe: ((Path, Long) -> CachedAudioProbe)? = null,
             onDecoderRuntimeFailure: ((AudioFormat) -> Unit)? = null,
+            legacyWebmOnly: Boolean = false,
         ): DesktopDownloads = DesktopDownloads(
             profileDir = profileDir,
             downloadAudio = { videoId, quality, maxBytes, write ->
@@ -1517,6 +1520,7 @@ class DesktopDownloads(
             maskProvider = maskProvider,
             cachedProbe = probe,
             onDecoderRuntimeFailure = onDecoderRuntimeFailure,
+            legacyWebmOnly = legacyWebmOnly,
         )
     }
 }

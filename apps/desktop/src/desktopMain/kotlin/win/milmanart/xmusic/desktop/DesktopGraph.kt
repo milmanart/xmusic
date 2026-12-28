@@ -1304,6 +1304,9 @@ class DesktopGraph private constructor(
                     toast = { message -> createdPlayer?.showToast(message) },
                     maskProvider = { decoderMaskFlow.value },
                     onDecoderRuntimeFailure = { format -> graphForDecoderFailures?.requestDecoderReprobe(format) },
+                    // Unknown/test-double and smoke hosts keep the legacy WebM-only validation seam;
+                    // the real native adapter validates cached files through the worker-probed mask.
+                    legacyWebmOnly = !adapterAvailable && engine !is UnavailableAudioEngine,
                 )
                 createdDownloads = downloads
 
