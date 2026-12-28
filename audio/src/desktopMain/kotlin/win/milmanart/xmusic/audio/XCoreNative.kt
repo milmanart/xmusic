@@ -87,6 +87,8 @@ internal object XCoreNative {
     external fun hostTrackCreate(contentLength: Long, indexEnd: Long): Long
     external fun hostTrackDecode(t: Long, from: Long, to: Long): Long
     external fun hostTrackEvict(t: Long, keepFrom: Long, keepTo: Long)
+    external fun decoderMask(): Int
+    external fun probeCachedAudio(path: String, expectedBytes: Long, out: LongArray): Int
     external fun mdxForward(pcm48: ShortArray, n48: Int, specOut: FloatArray): Boolean
     external fun mdxInverse(specIn: FloatArray, compensate: Float, pcm48Out: ShortArray, n48Out: Int): Boolean
 }

@@ -27,6 +27,10 @@ set(XCORE_SOURCES
     src/track.cpp
     src/eq_fir.cpp
     src/engine.cpp
+    src/mp4_demux.cpp
+    src/pcm_convert.cpp
+    src/aac_mf_decoder.cpp
+    src/media_probe.cpp
     src/miniaudio_impl.c
 )
 
@@ -43,10 +47,14 @@ set(XCORE_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/intervals.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/webm.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mdx_stft.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/mp4_demux.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/pcm_convert.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/aac_mf_decoder.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/media_probe.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio/miniaudio.h"
 )
 set_source_files_properties(${XCORE_SOURCES} PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS}")
-set_source_files_properties(tests/xcore_tests.cpp PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS}")
+set_source_files_properties(tests/xcore_tests.cpp PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS};${CMAKE_CURRENT_SOURCE_DIR}/tests/aac_fixtures.h;${CMAKE_CURRENT_SOURCE_DIR}/tests/mp4_cases.h")
 
 # Shared target setup for the core library (used by xcore and, with desktop JNI, by the static test core).
 function(xcore_configure_target tgt)
@@ -61,7 +69,11 @@ function(xcore_configure_target tgt)
             $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Wno-unused-parameter>)
     endif()
     # miniaudio loads the Windows system libraries (ole32, winmm, avrt) at run time with LoadLibrary,
-    # so no extra link libraries are needed on Windows.
+    # so no extra link libraries are needed on Windows. The AAC path uses only GUID/COM support libraries
+    # (mfuuid, wmcodecdspuuid, ole32, uuid); mfplat.dll is loaded dynamically at run time.
+    if(WIN32)
+        target_link_libraries(${tgt} PUBLIC mfuuid wmcodecdspuuid ole32 uuid)
+    endif()
     if(APPLE)
         target_link_libraries(${tgt} PUBLIC "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")
     endif()

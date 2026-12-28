@@ -82,6 +82,31 @@ static jstring new_string_utf8(JNIEnv* env, const char* s) {
 /** Guard for everything else: handles/ids/counts 0, JNI_FALSE, nullptr, or `(void)0` for a void function. */
 #define XC_GUARD(fail, ...) XC_GUARD_IMPL(fail, fail, __VA_ARGS__)
 
+static int probe_cached_audio_jni(const wchar_t* path, int64_t expected_bytes, xc_media_probe* out) {
+#if defined(_WIN32)
+    return xc_probe_cached_audio(path, expected_bytes, out);
+#else
+    (void)path;
+    (void)expected_bytes;
+    if (out) {
+        out->kind = 0;
+        out->rate = 0;
+        out->channels = 0;
+        out->frames48 = 0;
+    }
+    return 3;
+#endif
+}
+
+static int probe_cached_audio_chars(const jchar* chars, int64_t expected_bytes, xc_media_probe* out) {
+#if defined(_WIN32)
+    return probe_cached_audio_jni(reinterpret_cast<const wchar_t*>(chars), expected_bytes, out);
+#else
+    (void)chars;
+    return probe_cached_audio_jni(nullptr, expected_bytes, out);
+#endif
+}
+
 extern "C" {
 
 JNIEXPORT jstring JNICALL FN(version)(JNIEnv* env, jobject) {
@@ -342,6 +367,56 @@ JNIEXPORT jlong JNICALL FN(hostTrackDecode)(JNIEnv*, jobject, jlong t, jlong fro
 
 JNIEXPORT void JNICALL FN(hostTrackEvict)(JNIEnv*, jobject, jlong t, jlong keepFrom, jlong keepTo) {
     XC_GUARD((void)0, xc_host_track_evict(T(t), keepFrom, keepTo);)
+}
+
+JNIEXPORT jint JNICALL FN(decoderMask)(JNIEnv*, jobject) {
+    XC_GUARD(0, return static_cast<jint>(xc_decoder_mask());)
+}
+
+// path UTF-16; expectedBytes exact regular-file size; out: [kind, rate, channels, frames48].
+// Returns 0 ok or 1 invalid, 2 unsupported, 3 runtime missing, 4 I/O. No borrowed JNI string pointer is kept
+// across allocations; pending JVM exceptions are cleared and reported as invalid instead of escaping (L1).
+JNIEXPORT jint JNICALL FN(probeCachedAudio)(JNIEnv* env, jobject, jstring path, jlong expectedBytes, jlongArray out) {
+    XC_GUARD(1, {
+        if (!path || !has_longs(env, out, 4)) return 1;
+        jlong zeros[4] = {0, 0, 0, 0};
+        env->SetLongArrayRegion(out, 0, 4, zeros);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 1;
+        }
+        if (expectedBytes <= 0 || expectedBytes > (8LL << 30)) return 1;
+        const jsize len = env->GetStringLength(path);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 1;
+        }
+        if (len <= 0 || len > 32767) return 1;
+        std::vector<jchar> chars(static_cast<size_t>(len) + 1, 0);
+        env->GetStringRegion(path, 0, len, chars.data());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 1;
+        }
+        chars[static_cast<size_t>(len)] = 0;
+        bool embedded_nul = false;
+        for (jsize i = 0; i < len; ++i) {
+            if (chars[static_cast<size_t>(i)] == 0) {
+                embedded_nul = true;
+                break;
+            }
+        }
+        if (embedded_nul) return 1;
+        xc_media_probe probe{};
+        const int rc = probe_cached_audio_chars(chars.data(), static_cast<int64_t>(expectedBytes), &probe);
+        jlong v[4] = {probe.kind, probe.rate, probe.channels, probe.frames48};
+        env->SetLongArrayRegion(out, 0, 4, v);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 1;
+        }
+        return rc;
+    })
 }
 
 JNIEXPORT jboolean JNICALL FN(mdxForward)(JNIEnv* env, jobject, jshortArray pcm48, jint n48, jfloatArray specOut) {

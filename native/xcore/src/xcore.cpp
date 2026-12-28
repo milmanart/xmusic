@@ -44,11 +44,13 @@ int xc_engine_stop(xc_engine* e) { return e ? e->e->stop() : XC_ERR_ARG; }
 
 int xc_engine_set_track(xc_engine* e, xc_track* t, int64_t start_sample) {
     if (!e) return XC_ERR_ARG;
+    if (t && t->owner != e) return XC_ERR_ARG;  // reject foreign-engine tracks (per-engine id collision)
     return e->e->set_track(t ? t->t : nullptr, start_sample);
 }
 
 int xc_engine_set_next(xc_engine* e, xc_track* t) {
     if (!e) return XC_ERR_ARG;
+    if (t && t->owner != e) return XC_ERR_ARG;
     return e->e->set_next(t ? t->t : nullptr);
 }
 
@@ -89,10 +91,17 @@ int xc_engine_set_eq_ir(xc_engine* e, const float* taps, int32_t count) {
 }
 
 xc_track* xc_track_create(xc_engine* e, int64_t content_length, int64_t index_end) {
-    if (!e || content_length <= 0) return nullptr;
+    // C2: enforce the 8 GiB addressable-resource cap at the public MP4-enabled entry BEFORE constructing
+    // ByteStore/page tables; exactly 8 GiB is accepted, +1 and Long.MAX_VALUE are rejected without allocation.
+    if (!e || content_length <= 0 || content_length > (8ll << 30)) return nullptr;
     try {
         auto h = std::make_unique<xc_track>();
-        h->t = std::make_shared<xc::Track>(e->e->next_track_id(), e->e->shared(), content_length, index_end);
+#if defined(_WIN32)
+        constexpr bool allow_mp4 = true;
+#else
+        constexpr bool allow_mp4 = false;  // H17: MP4 routing is Windows-only; portable builds keep WebM only.
+#endif
+        h->t = std::make_shared<xc::Track>(e->e->next_track_id(), e->e->shared(), content_length, index_end, allow_mp4);
         h->owner = e;
         return h.release();
     } catch (...) {
@@ -162,7 +171,9 @@ int xc_mdx_inverse(const float* spec_in, float compensate, int16_t* pcm48_out, s
 }
 
 xc_track* xc_host_track_create(int64_t content_length, int64_t index_end) {
-    if (content_length <= 0) return nullptr;
+    // Host WebM tracks keep their existing semantics; only reject lengths that would overflow ByteStore's
+    // length + page - 1 page-table arithmetic.
+    if (content_length <= 0 || content_length > INT64_MAX - (262144 - 1)) return nullptr;
     try {
         auto h = std::make_unique<xc_track>();
         // Its own Shared: callback_idle stays true and wake() is a no-op (no engine, no decoder worker).
