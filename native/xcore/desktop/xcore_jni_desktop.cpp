@@ -107,6 +107,20 @@ static int probe_cached_audio_chars(const jchar* chars, int64_t expected_bytes, 
 #endif
 }
 
+static jlong track_create_cached_chars(jlong e, const jchar* chars, jlong expected_bytes, jint kind) {
+#if defined(_WIN32)
+    return reinterpret_cast<jlong>(xc_track_create_cached(
+        reinterpret_cast<xc_engine*>(e), reinterpret_cast<const wchar_t*>(chars),
+        static_cast<int64_t>(expected_bytes), static_cast<uint32_t>(kind)));
+#else
+    (void)e;
+    (void)chars;
+    (void)expected_bytes;
+    (void)kind;
+    return 0;
+#endif
+}
+
 extern "C" {
 
 JNIEXPORT jstring JNICALL FN(version)(JNIEnv* env, jobject) {
@@ -246,6 +260,31 @@ JNIEXPORT jint JNICALL FN(engineSetEqIr)(JNIEnv* env, jobject, jlong e, jfloatAr
 
 JNIEXPORT jlong JNICALL FN(trackCreate)(JNIEnv*, jobject, jlong e, jlong len, jlong index_end) {
     XC_GUARD(0, return reinterpret_cast<jlong>(xc_track_create(E(e), len, index_end));)
+}
+// Local cached private-file track: path UTF-16 private cache path, exact expected size and one kind bit.
+// Returns 0 for invalid arguments/unsupported kinds or a missing old-DLL symbol (LinkageError surfaces to Kotlin).
+JNIEXPORT jlong JNICALL FN(trackCreateCached)(JNIEnv* env, jobject, jlong e, jstring path, jlong expectedBytes,
+                                             jint kind) {
+    XC_GUARD(0, {
+        if (!path || expectedBytes <= 0 || expectedBytes > (128LL << 20) || kind <= 0) return 0;
+        const jsize len = env->GetStringLength(path);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 0;
+        }
+        if (len <= 0 || len > 32767) return 0;
+        std::vector<jchar> chars(static_cast<size_t>(len) + 1, 0);
+        env->GetStringRegion(path, 0, len, chars.data());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 0;
+        }
+        for (jsize i = 0; i < len; ++i) {
+            if (chars[static_cast<size_t>(i)] == 0) return 0;
+        }
+        chars[static_cast<size_t>(len)] = 0;
+        return track_create_cached_chars(e, chars.data(), expectedBytes, kind);
+    })
 }
 JNIEXPORT void JNICALL FN(trackRelease)(JNIEnv*, jobject, jlong t) {
     XC_GUARD((void)0, xc_track_release(T(t));)

@@ -37,6 +37,9 @@ static int failures = 0;
         }                                                                \
     } while (0)
 
+#include "local_fixtures.h"
+#include "local_cases.h"
+
 static void test_intervals() {
     xc::IntervalSet s;
     s.add(10, 20);
@@ -3930,16 +3933,29 @@ static void test_mf_unavailable() {
         }
     }
     {
+        // W3-G: local WAV/FLAC/MP3/Ogg-Opus (and compiled Vorbis) do not depend on MF and stay advertised;
+        // MP4_LC/ADTS_LC/HE must clear while the AAC factory is unavailable.
+        auto mf_off_ok = [](uint32_t m) {
+            if ((m & static_cast<uint32_t>(kDecoderMp4Lc | kDecoderAdtsLc | kDecoderMp4He)) != 0) return false;
+            if ((m & static_cast<uint32_t>(kDecoderWebmOpus)) == 0) return false;
+#if defined(_WIN32)
+            const uint32_t local = static_cast<uint32_t>(kDecoderWav | kDecoderFlac | kDecoderMp3 | kDecoderOggOpus);
+            if ((m & local) != local) return false;
+#else
+            if (m != static_cast<uint32_t>(kDecoderWebmOpus)) return false;
+#endif
+            return true;
+        };
         uint32_t m = xc_decoder_mask();
-        CHECK(m == static_cast<uint32_t>(kDecoderWebmOpus));
+        CHECK(mf_off_ok(m));
         // Concurrent calls coalesce on the single in-flight verification and see the same result.
         std::atomic<uint32_t> a{0}, b{0};
         std::thread t1([&] { a.store(xc_decoder_mask()); });
         std::thread t2([&] { b.store(xc_decoder_mask()); });
         t1.join();
         t2.join();
-        CHECK(a.load() == static_cast<uint32_t>(kDecoderWebmOpus));
-        CHECK(b.load() == static_cast<uint32_t>(kDecoderWebmOpus));
+        CHECK(mf_off_ok(a.load()));
+        CHECK(mf_off_ok(b.load()));
     }
     // WebM still decodes while the AAC factory is unavailable.
     {
@@ -6678,6 +6694,29 @@ static bool write_test_media_dir(const std::wstring& dir) {
     }
     if (!write_fixture_file(dir, L"video_opus.webm", probe_webm(true, false, false))) return false;
     if (!write_fixture_file(dir, L"tone_48_stereo.webm", tone_webm())) return false;
+    // W3-G local decoder fixtures (deterministic, synthetic; available without MF).
+    {
+        auto wav_pcm = localmedia::gen_pcm(1, 44100, 44100);
+        if (!write_fixture_file(dir, L"tone_44_mono.wav",
+                                localmedia::build_wav(wav_pcm.data(), 1, 44100, 44100, 16, 1)))
+            return false;
+        auto flac_pcm = localmedia::gen_pcm(1, 44100, 44100);
+        if (!write_fixture_file(dir, L"tone_44_mono_24.flac",
+                                localmedia::build_flac(flac_pcm.data(), 1, 44100, 44100, 24)))
+            return false;
+        localmedia::Mp3Fixture mp3 = localmedia::build_mp3(1, 44100, 44100, true, true, false, 0, 0, 0);
+        if (!write_fixture_file(dir, L"tone_44_mono.mp3", mp3.bytes)) return false;
+        std::vector<std::vector<uint8_t>> adts_aus(16, testmedia::silent_lc_stereo_au());
+        if (!write_fixture_file(dir, L"silent_44_stereo.aac",
+                                localmedia::build_adts(adts_aus, 44100, 2, false)))
+            return false;
+        localmedia::OpusFixture opus =
+            localmedia::build_ogg_opus(2, 312, 0, 20, 1, 0, false, 0x61626364u, 96000.0);
+        if (opus.bytes.empty() || !write_fixture_file(dir, L"tone_48_stereo.ogg", opus.bytes)) return false;
+        if (!write_fixture_file(dir, L"silent_48_mono.ogg",
+                                localmedia::build_ogg_vorbis(1, 48000, 9, 1024)))
+            return false;
+    }
     // R19 stale-legacy regression fixtures: delayed first packet, header-valid damaged payload, silent valid.
     if (!write_fixture_file(dir, L"delayed_opus.webm", probe_webm_extra(0))) return false;
     if (!write_fixture_file(dir, L"header_damaged_opus.webm", probe_webm_extra(1))) return false;
@@ -6775,6 +6814,11 @@ int main() {
     test_aac_mf_protocol();
     test_opus_aac_handoff();
     test_mf_lifecycle_50();
+    test_local_wav_flac_mp3();
+    test_local_adts_index();
+    test_ogg_opus_timeline();
+    test_ogg_vorbis_gate();
+    test_local_handoff_and_delete();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }

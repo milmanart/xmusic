@@ -27,6 +27,13 @@ enum ProbeError : int {
     kProbeIo = 4,
 };
 
+#if defined(_WIN32)
+// Opens a private cached file for the local decoders: validates path form/drive/parent-chain/identity,
+// regular-file attributes, link count and exact expected size, opens read-only with delete sharing and
+// write sharing denied. On success transfers an owned OS HANDLE through *out_handle. Returns ProbeError.
+int probe_open_private_readonly(const wchar_t* path, int64_t expected_bytes, void** out_handle);
+#endif
+
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 // Test-only counters for probe peak compressed-store residency and work bound. Never compiled into
 // the JNI shared library.

@@ -134,6 +134,15 @@ int xc_engine_set_eq_ir(xc_engine* e, const float* taps, int32_t count);
 /* content_length: exact byte size of the stream; index_end: end (exclusive) of the WebM Cues if known
  * (InnerTube indexRange.end + 1), else 0. The engine keeps its own reference while the track is current/next. */
 xc_track* xc_track_create(xc_engine* e, int64_t content_length, int64_t index_end);
+#if defined(_WIN32)
+/* Creates a local cached private-file track (Windows local decoders). `path` is a UTF-16 absolute private
+ * cache path and `expected_bytes` its exact size (<= 128 MiB). Accepted `kind` bits: ADTS_LC (8), WAV (16),
+ * FLAC (32), MP3 (64), OGG_OPUS (128), OGG_VORBIS (256 when compiled/proven). WebM/MP4 private copies use the
+ * sparse range loader (xc_track_create). File opening, validation, indexing and handle ownership run on a
+ * native preparation worker; typed failures surface through xc_track_info.error. Returns NULL for invalid
+ * arguments or unsupported kinds. */
+xc_track* xc_track_create_cached(xc_engine* e, const wchar_t* path, int64_t expected_bytes, uint32_t kind);
+#endif
 void xc_track_release(xc_track* t);
 
 /* Bytes from the network, any offset, any order. Returns XC_OK or an error. */

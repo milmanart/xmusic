@@ -29,7 +29,50 @@ const val PROBE_RUNTIME_MISSING: Int = 3
 const val PROBE_IO: Int = 4
 
 private const val PROBE_MAX_BYTES: Long = 8L * 1024 * 1024 * 1024
+private const val LOCAL_TRACK_MAX_BYTES: Long = 128L * 1024 * 1024
 private const val PROBE_SYMBOL_MISSING: Int = -1
+
+/** Typed local cached-playback failure (mandatory local decoder unavailable, invalid file or unsupported kind). */
+class LocalDecoderException(message: String) : Exception(message)
+
+/**
+ * Seam over the JNI `trackCreateCached` symbol. A stale DLL that lacks the symbol throws LinkageError; the
+ * missing-symbol latch disables local cached-track creation for the process without crashing and reports null.
+ */
+internal object LocalTrackCreateSeam {
+    private val nativeFn: (Long, String, Long, Int) -> Long = { e, path, bytes, kind ->
+        XCoreNative.trackCreateCached(e, path, bytes, kind)
+    }
+
+    @Volatile
+    var fn: (Long, String, Long, Int) -> Long = nativeFn
+
+    @Volatile
+    var symbolMissing: Boolean = false
+        private set
+
+    private val logged = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun create(e: Long, path: String, expectedBytes: Long, kind: Int): Long {
+        if (symbolMissing) return 0L
+        return try {
+            fn(e, path, expectedBytes, kind)
+        } catch (t: LinkageError) {
+            symbolMissing = true
+            if (logged.compareAndSet(false, true)) {
+                xlog("xcore: local cached-track symbol missing (${t::class.simpleName}); " +
+                    "local decoder playback disabled")
+            }
+            0L
+        }
+    }
+
+    internal fun reset() {
+        fn = nativeFn
+        symbolMissing = false
+        logged.set(false)
+    }
+}
 
 /**
  * Result of probing an already staged private cached audio file. [kind] is exactly one bit on success and zero
@@ -120,6 +163,29 @@ internal fun probeDesktopDecoders(engine: AudioEngine?, backend: DecoderProbeBac
 /** Probes an already staged regular private file; never opens URLs or touches a playback device. */
 fun probeCachedAudio(file: Path, expectedBytes: Long): CachedAudioProbe =
     probeCachedAudio(file, expectedBytes, NativeDecoderBackend)
+
+/**
+ * Creates a local cached-file track for WAV/FLAC/MP3/ADTS-LC/Ogg-Opus/Ogg-Vorbis through the existing private
+ * [XCoreEngine] native handle under its lock. Only a derived private cache [file] is accepted (never a source
+ * library path). Returns the engine's usual track handle; throws [LocalDecoderException] when mandatory local
+ * playback cannot be provided (unsupported kind/argument, closed/unknown engine, missing old-DLL symbol or
+ * rejected source). File validation/indexing runs on the native preparation worker and surfaces as
+ * TrackInfo.error after header polling.
+ */
+fun createCachedAudioTrack(engine: AudioEngine, file: Path, expectedBytes: Long, kind: Int): AudioTrack {
+    if (kind != ADTS_LC && kind != WAV && kind != FLAC && kind != MP3 && kind != OGG_OPUS && kind != OGG_VORBIS) {
+        throw LocalDecoderException("unsupported local audio kind")
+    }
+    if (expectedBytes <= 0L || expectedBytes > LOCAL_TRACK_MAX_BYTES) {
+        throw LocalDecoderException("invalid local audio size")
+    }
+    val rawPath = normalizePrivatePath(file) ?: throw LocalDecoderException("invalid local audio path")
+    if (engine !is XCoreEngineHandle || !engine.isOpen()) {
+        throw LocalDecoderException("local audio engine unavailable")
+    }
+    return engine.createCachedTrack(rawPath, expectedBytes, kind)
+        ?: throw LocalDecoderException("local decoder unavailable")
+}
 
 private fun isReservedComponent(comp: String): Boolean {
     if (comp.isEmpty()) return true

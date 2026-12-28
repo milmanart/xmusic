@@ -1,5 +1,10 @@
-/* miniaudio: playback devices only (AAudio/OpenSL ES on Android, Core Audio on iOS, WASAPI/DirectSound/WinMM on Windows). */
+/* miniaudio: playback devices only on portable hosts (AAudio/OpenSL ES on Android, Core Audio on iOS,
+ * WASAPI/DirectSound/WinMM on Windows). On Windows the built-in WAV/FLAC/MP3 decoders of the single
+ * implementation translation unit are compiled for the private cached-file local decoder; every other
+ * platform keeps MA_NO_DECODING. Encoding/generation/resource-manager/node-graph/engine stay disabled. */
+#if !defined(_WIN32)
 #define MA_NO_DECODING
+#endif
 #define MA_NO_ENCODING
 #define MA_NO_GENERATION
 #define MA_NO_RESOURCE_MANAGER

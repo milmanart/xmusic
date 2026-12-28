@@ -103,13 +103,17 @@ void AbsolutePcmResampler::uninit() {
 
 bool AbsolutePcmResampler::configure(int in_rate) {
     uninit();
-    if (in_rate <= 0 || in_rate > 48000) return false;
+    // Local decoders accept 8..192 kHz. For rates above 48 kHz the kernel cutoff is lowered to the output
+    // Nyquist (ratio 48000/in_rate) so downsampling does not alias; rates <= 48 kHz keep the exact original
+    // upsampling kernel (cutoff at the input Nyquist).
+    if (in_rate <= 0 || in_rate > 192000) return false;
     in_rate_ = in_rate;
     if (in_rate == 48000) {
         direct_ = true;
         return true;
     }
     direct_ = false;
+    const double cutoff = in_rate > 48000 ? 48000.0 / static_cast<double>(in_rate) : 1.0;
     const int64_t g = gcd_i64(in_rate, 48000);
     phases_ = static_cast<int>(48000 / g);
     if (phases_ <= 0 || phases_ > 1024) {
@@ -124,12 +128,13 @@ bool AbsolutePcmResampler::configure(int in_rate) {
         for (int t = 0; t < kTaps; ++t) {
             const double x = static_cast<double>(t - (kHalfTaps - 1)) - frac;
             double h;
-            if (std::fabs(x) < 1e-12) {
+            const double y = cutoff * x;
+            if (std::fabs(y) < 1e-12) {
                 h = 1.0;
             } else if (std::fabs(x) >= kHalfTaps) {
                 h = 0.0;
             } else {
-                const double pix = M_PI * x;
+                const double pix = M_PI * y;
                 h = (std::sin(pix) / pix) * window_kaiser(x, kHalfTaps, 10.0);
             }
             k[t] = static_cast<float>(h);
@@ -176,13 +181,15 @@ bool AbsolutePcmResampler::frame(int64_t f, double origin_src, const int16_t* sr
         kernel = &kernels_[static_cast<size_t>(phase) * kTaps];
     } else {
         double sum = 0.0;
+        const double cutoff = in_rate_ > 48000 ? 48000.0 / static_cast<double>(in_rate_) : 1.0;
         for (int t = 0; t < kTaps; ++t) {
             const double x = static_cast<double>(t - (kHalfTaps - 1)) - frac;
             double h;
-            if (std::fabs(x) < 1e-12) h = 1.0;
+            const double y = cutoff * x;
+            if (std::fabs(y) < 1e-12) h = 1.0;
             else if (std::fabs(x) >= kHalfTaps) h = 0.0;
             else {
-                const double pix = M_PI * x;
+                const double pix = M_PI * y;
                 h = (std::sin(pix) / pix) * window_kaiser(x, kHalfTaps, 10.0);
             }
             stack_kernel[t] = static_cast<float>(h);

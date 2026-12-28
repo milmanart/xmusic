@@ -1797,9 +1797,10 @@ void Engine::decoder_main() {
                 // ordering), so selecting the kind/context afterwards cannot race header publication.
                 if (!t->ready.load(std::memory_order_acquire)) continue;
                 const int role = t->role.load();
-                const bool mp4 = t->is_mp4();
+                // AAC context is needed by MP4/AAC tracks and by local cached ADTS-LC tracks (raw MF path).
+                const bool aac = t->needs_aac_context();
                 DecoderContext* ctx = nullptr;
-                if (mp4 && !worker_failed && !t->has_error()) {
+                if (aac && !worker_failed && !t->has_error()) {
                     try {
                         auto& slot = aac_ctxs[t->id];
                         if (!slot) slot.reset(new DecoderContext());
@@ -1825,7 +1826,7 @@ void Engine::decoder_main() {
                         t->evict(0);
                     }
                     // L-A: release the MFT/MF lease as soon as a track enters a terminal error state.
-                    if (mp4 && t->has_error()) aac_ctxs.erase(t->id);
+                    if (aac && t->has_error()) aac_ctxs.erase(t->id);
                 } catch (...) {
                     // H3: no exception may escape the worker loop; fail this worker's AAC capability and
                     // keep WebM tracks usable.

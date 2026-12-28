@@ -7,6 +7,9 @@ import java.util.concurrent.ConcurrentHashMap
 /** Internal state check used by the desktop-only decoder/probe adapter (not part of the common API). */
 internal interface XCoreEngineHandle {
     fun isOpen(): Boolean
+
+    /** Creates a local cached-file track through this engine's native handle under its lock (null on failure). */
+    fun createCachedTrack(path: String, expectedBytes: Long, kind: Int): AudioTrack?
 }
 
 /**
@@ -34,6 +37,13 @@ private class XCoreEngine : AudioEngine, XCoreEngineHandle {
         val t = XCoreNative.trackCreate(h, contentLength, indexEnd)
         check(t != 0L) { "xcore track" }
         XCoreTrack(t)
+    }
+
+    override fun createCachedTrack(path: String, expectedBytes: Long, kind: Int): AudioTrack? = synchronized(lock) {
+        val h = ptr
+        if (h == 0L) return null
+        val t = LocalTrackCreateSeam.create(h, path, expectedBytes, kind)
+        if (t == 0L) null else XCoreTrack(t)
     }
 
     override fun setTrack(track: AudioTrack?, startSample: Long) {
