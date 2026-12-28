@@ -92,7 +92,7 @@ xc_track* xc_track_create(xc_engine* e, int64_t content_length, int64_t index_en
     if (!e || content_length <= 0) return nullptr;
     try {
         auto h = std::make_unique<xc_track>();
-        h->t = std::make_shared<xc::Track>(e->e->next_track_id(), e->e->shared(), content_length, index_end);
+        h->t = std::make_shared<xc::Track>(e->e->next_track_id(), e->e->shared(), content_length, index_end, true);
         h->owner = e;
         return h.release();
     } catch (...) {

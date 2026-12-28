@@ -18,6 +18,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include <wchar.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -180,6 +183,28 @@ xc_track* xc_host_track_create(int64_t content_length, int64_t index_end);
 int64_t xc_host_track_decode(xc_track* t, int64_t from, int64_t to);
 /* Frees decoded PCM outside [keep_from, keep_to) immediately (no audio callback can hold it). */
 void xc_host_track_evict(xc_track* t, int64_t keep_from, int64_t keep_to);
+
+/* ---- local / desktop decoder capability and cached-file probe ---- */
+
+/* Decoder capability mask: WEBM_OPUS=1, MP4_LC=2, MP4_HE=4, ADTS_LC=8, WAV=16, FLAC=32, MP3=64,
+ * OGG_OPUS=128, OGG_VORBIS=256. Portable builds report WEBM_OPUS only. MP4_HE is never set without a
+ * separately verified HE fixture. */
+typedef struct xc_media_probe {
+    int32_t kind;       /* exactly one bit on success, 0 on failure */
+    int32_t rate;       /* source sample rate */
+    int32_t channels;   /* source channel count */
+    int64_t frames48;   /* presentation frames at 48 kHz */
+} xc_media_probe;
+
+uint32_t xc_decoder_mask(void);
+
+#if defined(_WIN32)
+/* Probes an already staged regular private file at `path` (UTF-16) with exact size `expected_bytes`:
+ * validates the container/sample map and decodes first and last audio blocks in a private context.
+ * Never opens a URL or touches any playback device. Releases every file handle before returning.
+ * Returns 0 (ok) or 1 invalid, 2 unsupported, 3 runtime missing, 4 I/O. `out` is zeroed on failure. */
+int xc_probe_cached_audio(const wchar_t* path, int64_t expected_bytes, xc_media_probe* out);
+#endif
 
 const char* xc_version(void);
 

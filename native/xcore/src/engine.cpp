@@ -1,9 +1,11 @@
 #include "engine.h"
+#include "aac_mf_decoder.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1756,6 +1758,9 @@ void Engine::decoder_main() {
 #if defined(_WIN32)
     DecoderThreadCom com;  // COM MTA for the throttled WASAPI default-device poll
 #endif
+    // Per-track AAC MFT sessions live only on the decoder thread and are destroyed before the thread's COM
+    // apartment is torn down (declared after DecoderThreadCom, so destroyed first).
+    std::map<int64_t, std::unique_ptr<DecoderContext>> aac_ctxs;
     while (!quit_.load()) {
         std::vector<std::shared_ptr<Track>> tracks;
         {
@@ -1767,6 +1772,18 @@ void Engine::decoder_main() {
 #endif
             tracks = held_;
         }
+        // Prune decoder sessions for tracks that left the held snapshot.
+        for (auto it = aac_ctxs.begin(); it != aac_ctxs.end();) {
+            bool present = false;
+            for (const auto& t : tracks) {
+                if (t->id == it->first) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) it = aac_ctxs.erase(it);
+            else ++it;
+        }
         std::stable_sort(tracks.begin(), tracks.end(),
                          [](const std::shared_ptr<Track>& a, const std::shared_ptr<Track>& b) {
                              return a->role.load() == kRoleCurrent && b->role.load() != kRoleCurrent;
@@ -1774,12 +1791,18 @@ void Engine::decoder_main() {
         bool worked = false;
         for (auto& t : tracks) {
             const int role = t->role.load();
+            DecoderContext* ctx = nullptr;
+            if (t->is_mp4()) {
+                auto& slot = aac_ctxs[t->id];
+                if (!slot) slot.reset(new DecoderContext());
+                ctx = slot.get();
+            }
             if (role == kRoleCurrent) {
                 const int64_t p = t->playhead.load(std::memory_order_relaxed);
-                worked |= t->decode_some(p, p + kLookahead, 50);
+                worked |= t->decode_some(p, p + kLookahead, 50, ctx);
                 t->evict(p);
             } else if (role == kRoleNext && !worked) {
-                worked |= t->decode_some(0, kNextHead, 25);
+                worked |= t->decode_some(0, kNextHead, 25, ctx);
                 t->evict(0);
             }
         }
@@ -1791,6 +1814,8 @@ void Engine::decoder_main() {
             dec_wake_ = false;
         }
     }
+    // Destroy all AAC sessions (MFT + MF lease + COM) before DecoderThreadCom leaves its apartment.
+    aac_ctxs.clear();
 }
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE

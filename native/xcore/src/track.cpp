@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "opus.h"
+#include "aac_mf_decoder.h"
 
 namespace xc {
 
@@ -22,8 +23,8 @@ constexpr int64_t kLongWindowAhead = 300 * 48000;
 constexpr int kMaxFrame = 5760;                      // 120 ms at 48 kHz
 }  // namespace
 
-Track::Track(int64_t id_, std::shared_ptr<Shared> sh, int64_t content_length, int64_t index_end)
-    : id(id_), sh_(std::move(sh)), bytes_(content_length), index_end_(index_end) {
+Track::Track(int64_t id_, std::shared_ptr<Shared> sh, int64_t content_length, int64_t index_end, bool allow_mp4)
+    : id(id_), sh_(std::move(sh)), bytes_(content_length), index_end_(index_end), allow_mp4_(allow_mp4) {
     need_from_ = 0;
     need_to_ = std::min(bytes_.length(), std::max(index_end_, kHeaderGuess));
     pcm_.resize(kMaxFrame * 2);
@@ -36,16 +37,61 @@ Track::~Track() {
 int Track::feed(int64_t offset, const uint8_t* data, size_t len) {
     if (offset < 0 || !data) return XC_ERR_ARG;
     bytes_.write(offset, data, len);
-    if (!header_done_.load(std::memory_order_acquire)) {
+    int rc = XC_OK;
+    {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!error_) try_header_locked();
+        if (!header_done_.load(std::memory_order_acquire) && !error_) try_header_locked();
+        rc = error_ ? XC_ERR_FORMAT : XC_OK;
     }
     sh_->wake();
-    return error_ ? XC_ERR_FORMAT : XC_OK;
+    return rc;
 }
 
 void Track::try_header_locked() {
     if (header_done_.load(std::memory_order_relaxed)) return;
+    const int64_t L = bytes_.length();
+    if (L < 4) {
+        error_ = true;
+        error_msg_ = "stream too short";
+        return;
+    }
+    if (!bytes_.has(0, 4)) {
+        need_from_ = 0;
+        need_to_ = std::min(L, std::max<int64_t>(index_end_, kHeaderGuess));
+        if (need_to_ <= 0) need_to_ = L;
+        return;
+    }
+    uint8_t magic[4];
+    if (!bytes_.read(0, magic, 4)) {
+        need_from_ = 0;
+        need_to_ = std::min(L, std::max<int64_t>(index_end_, kHeaderGuess));
+        return;
+    }
+    const bool ebml = magic[0] == 0x1A && magic[1] == 0x45 && magic[2] == 0xDF && magic[3] == 0xA3;
+    if (!ebml && allow_mp4_) {
+        Need sn;
+        int s = Mp4Index::sniff(bytes_, sn);
+        if (s < 0) {
+            if (sn.valid()) {
+                need_from_ = sn.from;
+                need_to_ = sn.to;
+            } else {
+                error_ = true;
+                error_msg_ = "mp4 sniff";
+            }
+            return;
+        }
+        if (s == 0) {
+            error_ = true;
+            error_msg_ = "not WebM or MP4";
+            return;
+        }
+        kind_.store(kKindMp4, std::memory_order_release);
+        try_header_mp4_locked();
+        return;
+    }
+    // WebM path (also used for host-only tracks where MP4 is disabled).
+    kind_.store(kKindWebm, std::memory_order_release);
     WebmHeader h;
     int64_t nf = 0, nt = 0;
     std::string err;
@@ -83,6 +129,54 @@ void Track::try_header_locked() {
     end_samples.store(std::max<int64_t>(est, 1), std::memory_order_release);
     header_done_.store(true, std::memory_order_release);
     ready.store(true, std::memory_order_release);
+}
+
+bool Track::try_header_mp4_locked() {
+    Need need;
+    for (;;) {
+        ReadResult r = mp4_.parse(bytes_, need);
+        if (r == ReadResult::NeedBytes) {
+            if (!need.valid()) {
+                error_ = true;
+                error_msg_ = "mp4 need";
+                return false;
+            }
+            need_from_ = need.from;
+            need_to_ = need.to;
+            return false;
+        }
+        if (r == ReadResult::Ready) break;
+        error_ = true;
+        error_msg_ = (r == ReadResult::Unsupported) ? "unsupported MP4 audio" : "invalid MP4 audio";
+        return false;
+    }
+    const Mp4Info& mi = mp4_.info();
+    if (mi.object_type != 2 || mi.sample_rate < 8000 || mi.sample_rate > 48000 ||
+        (mi.channels != 1 && mi.channels != 2) || mi.asc_len < 2 || mi.asc_len > 256 || mi.timescale == 0) {
+        error_ = true;
+        error_msg_ = "unsupported AAC configuration";
+        return false;
+    }
+    const int64_t est_frames = mp4_.total_frames48();
+    const int64_t max_cap = 24ll * 3600 * 48000;
+    int64_t cap = 0;
+    if (est_frames > 0) {
+        cap = est_frames + 10 * 48000;
+    } else {
+        cap = bytes_.length() * 8 / 24000 * 48000 + 48000;
+    }
+    if (cap > max_cap) cap = max_cap;
+    if (cap < PcmStore::kBlock * 2) cap = PcmStore::kBlock * 2;
+    orig.init(cap);
+    inst.init(cap);
+    host_inst.init(cap);
+    int64_t est = est_frames > 0 ? est_frames : cap;
+    if (est > cap) est = cap;
+    if (est > 0) est = (est + 959) / 960 * 960;
+    end_samples.store(std::max<int64_t>(est, 1), std::memory_order_release);
+    header_done_.store(true, std::memory_order_release);
+    ready.store(true, std::memory_order_release);
+    return true;
 }
 
 int64_t Track::cluster_start_locked(size_t i) const {
@@ -134,6 +228,73 @@ bool Track::ensure_parsed_locked(size_t i) {
     return true;
 }
 
+bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
+    const int64_t L = bytes_.length();
+    const int64_t maxl = max_len > 0 ? max_len : 256 * 1024;
+    auto emit_gap = [&](int64_t a, int64_t b) -> bool {
+        if (a < 0 || b > L || a >= b) return false;
+        auto g = bytes_.first_gap(a, b);
+        if (g.first >= g.second) return false;
+        *from = g.first;
+        *to = std::min<int64_t>(g.second, g.first + maxl);
+        if (*to <= *from) *to = std::min<int64_t>(L, *from + 1);
+        return *to > *from;
+    };
+    // 1. Explicit missing parse/AU range from the decoder/parser.
+    if (mp4_need_to_ > mp4_need_from_) {
+        if (emit_gap(mp4_need_from_, std::min<int64_t>(L, mp4_need_to_))) return true;
+        mp4_need_from_ = mp4_need_to_ = 0;
+    }
+    const Mp4Info& mi = mp4_.info();
+    int64_t P = playhead.load(std::memory_order_relaxed);
+    if (P < 0) P = 0;
+    const int64_t total = mp4_.total_frames48();
+    const int64_t lim_ms = fetch_limit_ms_.load(std::memory_order_relaxed);
+    const bool long_stream = L > kMaxResidentBytes;
+    int64_t win_from = 0;
+    int64_t win_to = 0;
+    if (lim_ms > 0) {
+        win_from = 0;
+        win_to = lim_ms * 48;
+        if (total > 0 && win_to > total) win_to = total;
+    } else if (long_stream) {
+        win_from = std::max<int64_t>(0, P - kLongWindowBehind);
+        win_to = P + kLongWindowAhead;
+        if (total > 0 && win_to > total) win_to = total;
+    } else {
+        // Start at the seek preroll (~four AAC access units) so a seek does not fetch earlier audio.
+        const int64_t rate = mi.sample_rate > 0 ? mi.sample_rate : 48000;
+        const int64_t behind = (4 * 1024 * 48000 + rate - 1) / rate + 1088;
+        win_from = std::max<int64_t>(0, P - behind);
+        win_to = total > 0 ? total : P + kLongWindowAhead;
+    }
+    if (win_to <= win_from) return false;
+    int64_t mo = -1, me = -1;
+    Need n;
+    ReadResult r = mp4_.first_missing(bytes_, win_from, win_to, &mo, &me, n);
+    if (r == ReadResult::NeedBytes) {
+        if (n.valid() && n.to > n.from && n.to <= L) {
+            mp4_need_from_ = n.from;
+            mp4_need_to_ = n.to;
+            if (emit_gap(n.from, n.to)) return true;
+        }
+        return false;
+    }
+    if (r != ReadResult::Ready) return false;
+    if (mo >= 0) {
+        const int64_t end = std::min<int64_t>(L, mo + maxl);
+        if (end <= mo) return false;
+        auto g = bytes_.first_gap(mo, end);
+        if (g.first < g.second) {
+            *from = g.first;
+            *to = g.second;
+            return true;
+        }
+    }
+    (void)mi;
+    return false;
+}
+
 bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
     if (max_len <= 0) max_len = 256 * 1024;
     std::lock_guard<std::mutex> lk(mu_);
@@ -149,11 +310,17 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
         if (g.first < g.second) {
             // Ask for a full chunk: the same request brings the first seconds of audio.
             *from = g.first;
-            *to = std::min(L, g.first + std::max<int64_t>(max_len, g.second - g.first));
+            if (kind_.load(std::memory_order_acquire) == kKindMp4) {
+                *to = std::min<int64_t>(L, g.first + max_len);
+                if (*to <= *from) return false;
+            } else {
+                *to = std::min(L, g.first + std::max<int64_t>(max_len, g.second - g.first));
+            }
             return true;
         }
         return false;
     }
+    if (kind_.load(std::memory_order_acquire) == kKindMp4) return next_fetch_mp4_locked(max_len, from, to);
     if (h_.clusters.empty()) return false;
     const int64_t P = playhead.load(std::memory_order_relaxed);
     size_t ci = cluster_for_sample_locked(std::max<int64_t>(0, P - kFetchBack));
@@ -177,10 +344,193 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
     return false;
 }
 
-bool Track::decode_some(int64_t from, int64_t to, int max_packets) {
+void Track::publish_aac_end_locked(int64_t exact) {
+    if (exact_end_) return;
+    exact_end_ = true;
+    if (exact < 1) exact = 1;
+    orig.set_end(exact);
+    inst.set_end(exact);
+    host_inst.set_end(exact);
+    end_samples.store(exact, std::memory_order_release);
+}
+
+bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
+    if (!ctx) return false;
+    const Mp4Info& mi = mp4_.info();
+    const int64_t end = end_samples.load(std::memory_order_relaxed);
+    to = std::min(to, end);
+    from = std::max<int64_t>(0, from);
+    if (from >= to) return false;
+    int64_t need = orig.first_missing(from, to);
+    if (need >= to) return false;
+    const int64_t lead = mi.lead_silence_frames48;
+    if (lead > 0 && need < lead) {
+        int64_t s = need;
+        const int64_t e = std::min<int64_t>(lead, to);
+        while (s < e) {
+            const int64_t n = std::min<int64_t>(e - s, 48000);
+            std::vector<int16_t> zeros(static_cast<size_t>(n) * 2, 0);
+            if (!orig.write(s, zeros.data(), n)) break;
+            s += n;
+        }
+        need = orig.first_missing(from, to);
+        if (need >= to) return true;
+    }
+    if (need < lead) return false;
+    const int64_t block_start_track = (need / PcmStore::kBlock) * PcmStore::kBlock;
+    const int64_t media_target = std::max<int64_t>(0, block_start_track - lead);
+    AacConfig cfg;
+    cfg.sample_rate = mi.sample_rate;
+    cfg.channels = mi.channels;
+    std::memcpy(cfg.asc, mi.asc, mi.asc_len);
+    cfg.asc_len = mi.asc_len;
+    if (!ctx->configured()) {
+        std::string err;
+        if (!ctx->configure(cfg, mi.trim_start_ticks, mi.timescale, mi.presentation_frames48, &err)) {
+            error_ = true;
+            error_msg_ = err;
+            return false;
+        }
+    }
+    bool need_reset = false;
+    if (!aac_dec_valid_ || aac_stream_done_) {
+        need_reset = true;
+    } else if (aac_next_out48_ < 0) {
+        if (block_start_track != aac_discard_below_) need_reset = true;
+    } else if (need < aac_next_out48_ - PcmStore::kBlock || need > aac_next_out48_ + 2 * kSampleRate) {
+        need_reset = true;
+    }
+    if (need_reset) {
+        ctx->reset();
+        aac_dec_valid_ = false;
+        aac_stream_done_ = false;
+        aac_pending_au_ = false;
+        aac_next_out48_ = -1;
+        aac_discard_below_ = block_start_track;
+        const int64_t rate = mi.sample_rate;
+        int64_t preroll = (4 * 1024 * 48000 + rate - 1) / rate + 128;
+        if (preroll < 2 * PcmStore::kBlock) preroll = 2 * PcmStore::kBlock;
+        const int64_t start_media = media_target > preroll ? media_target - preroll : 0;
+        AccessUnit au;
+        Need n;
+        for (;;) {
+            ReadResult r = mp4_.locate(bytes_, start_media, au, n);
+            if (r == ReadResult::NeedBytes) {
+                if (n.valid()) {
+                    mp4_need_from_ = n.from;
+                    mp4_need_to_ = n.to;
+                }
+                return false;
+            }
+            if (r != ReadResult::Ready) {
+                error_ = true;
+                error_msg_ = "mp4 locate failed";
+                return false;
+            }
+            break;
+        }
+        aac_au_ = au;
+        aac_pending_au_ = true;
+        aac_dec_valid_ = true;
+    }
+    int done = 0;
+    bool wrote = false;
+    while (done < max_packets) {
+        if (!aac_pending_au_) {
+            AccessUnit au_next;
+            Need n;
+            ReadResult r = mp4_.next(bytes_, au_next, n);
+            if (r == ReadResult::NeedBytes) {
+                if (n.valid()) {
+                    mp4_need_from_ = n.from;
+                    mp4_need_to_ = n.to;
+                }
+                break;
+            }
+            if (r == ReadResult::End) {
+                if (!aac_stream_done_) {
+                    aac_pcm_chunk_.clear();
+                    int64_t start = 0;
+                    bool got = false;
+                    if (!ctx->finish(aac_pcm_chunk_, &start, &got)) {
+                        error_ = true;
+                        error_msg_ = ctx->error();
+                        return wrote || done > 0;
+                    }
+                    aac_stream_done_ = true;
+                    if (got && !aac_pcm_chunk_.empty()) {
+                        const int64_t track_start = lead + start;
+                        const int64_t frames = static_cast<int64_t>(aac_pcm_chunk_.size() / 2);
+                        int64_t ws = std::max(track_start, aac_discard_below_);
+                        int64_t we = std::min<int64_t>(track_start + frames, orig.capacity());
+                        if (ws < 0) ws = 0;
+                        if (we > ws) {
+                            if (orig.write(ws, aac_pcm_chunk_.data() + (ws - track_start) * 2, we - ws)) wrote = true;
+                        }
+                        aac_next_out48_ = track_start + frames;
+                    }
+                    int64_t exact = aac_next_out48_ > 0 ? aac_next_out48_ : lead + mi.presentation_frames48;
+                    if (mi.presentation_frames48 > 0) exact = std::min<int64_t>(exact, lead + mi.presentation_frames48);
+                    if (exact > orig.capacity()) exact = orig.capacity();
+                    publish_aac_end_locked(exact);
+                }
+                break;
+            }
+            if (r != ReadResult::Ready) {
+                error_ = true;
+                error_msg_ = "mp4 next failed";
+                break;
+            }
+            aac_au_ = au_next;
+            aac_pending_au_ = true;
+        }
+        const AccessUnit& au = aac_au_;
+        if (!bytes_.has(au.offset, au.offset + static_cast<int64_t>(au.size))) {
+            mp4_need_from_ = au.offset;
+            mp4_need_to_ = au.offset + static_cast<int64_t>(au.size);
+            break;
+        }
+        aac_au_bytes_.resize(au.size);
+        if (!bytes_.read(au.offset, aac_au_bytes_.data(), au.size)) {
+            mp4_need_from_ = au.offset;
+            mp4_need_to_ = au.offset + static_cast<int64_t>(au.size);
+            break;
+        }
+        aac_pcm_chunk_.clear();
+        int64_t start = 0;
+        bool got = false;
+        if (!ctx->decode_au(aac_au_bytes_.data(), au.size, au.dts, au.duration, mi.timescale, aac_pcm_chunk_, &start,
+                            &got)) {
+            error_ = true;
+            error_msg_ = ctx->error();
+            break;
+        }
+        if (got && !aac_pcm_chunk_.empty()) {
+            const int64_t track_start = lead + start;
+            const int64_t frames = static_cast<int64_t>(aac_pcm_chunk_.size() / 2);
+            int64_t ws = std::max(track_start, aac_discard_below_);
+            int64_t we = std::min<int64_t>(track_start + frames, orig.capacity());
+            if (ws < 0) ws = 0;
+            if (we > ws) {
+                if (orig.write(ws, aac_pcm_chunk_.data() + (ws - track_start) * 2, we - ws)) wrote = true;
+            }
+            aac_next_out48_ = track_start + frames;
+        }
+        aac_pending_au_ = false;
+        ++done;
+        if (aac_next_out48_ >= 0 && aac_next_out48_ >= to + 2 * PcmStore::kBlock) break;
+    }
+    return done > 0 || wrote;
+}
+
+bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
     if (!ready.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    if (error_ || !dec_ || h_.clusters.empty()) return false;
+    if (error_) return false;
+    if (kind_.load(std::memory_order_acquire) == kKindMp4) {
+        return decode_some_mp4_locked(from, to, max_packets, ctx);
+    }
+    if (!dec_ || h_.clusters.empty()) return false;
     const int64_t end = end_samples.load(std::memory_order_relaxed);
     to = std::min(to, end);
     from = std::max<int64_t>(0, from);
@@ -312,6 +662,14 @@ void Track::evict(int64_t cursor) {
     host_inst.evict_outside(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, &sh_->gen);
     if (bytes_.length() > kMaxResidentBytes) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (kind_.load(std::memory_order_acquire) == kKindMp4) {
+            // Long AAC streams keep a 60 s behind / 300 s ahead compressed window (by bytes, 48 MiB threshold).
+            int64_t a = 0, b = 0;
+            const int64_t from_f = std::max<int64_t>(0, cursor - kLongWindowBehind);
+            const int64_t to_f = cursor + kLongWindowAhead;
+            if (mp4_.au_byte_span(bytes_, from_f, to_f, &a, &b)) bytes_.evict_outside(a, b);
+            return;
+        }
         if (h_.clusters.empty()) return;
         int64_t a = h_.clusters[cluster_for_sample_locked(std::max<int64_t>(0, cursor - kLongWindowBehind))].offset;
         size_t cj = cluster_for_sample_locked(cursor + kLongWindowAhead);
@@ -326,9 +684,15 @@ void Track::info(xc_track_info* out) {
     out->header_ready = header_done_.load(std::memory_order_relaxed) ? 1 : 0;
     out->error = error_ ? XC_ERR_FORMAT : 0;
     out->sample_rate = 48000;
-    out->channels = h_.channels;
-    out->pre_skip = h_.pre_skip;
-    out->clusters = static_cast<int32_t>(h_.clusters.size());
+    if (kind_.load(std::memory_order_acquire) == kKindMp4) {
+        out->channels = mp4_.info().channels;
+        out->pre_skip = 0;
+        out->clusters = 0;
+    } else {
+        out->channels = h_.channels;
+        out->pre_skip = h_.pre_skip;
+        out->clusters = static_cast<int32_t>(h_.clusters.size());
+    }
     out->duration_samples = out->header_ready ? end_samples.load(std::memory_order_relaxed) : 0;
     out->content_length = bytes_.length();
     out->bytes_resident = bytes_.resident();
@@ -343,6 +707,7 @@ size_t Track::read_bytes(int64_t offset, uint8_t* dst, size_t len) const {
 
 int Track::cluster_at(int64_t sample, int64_t* offset, int64_t* cluster_sample, int64_t* cluster_end) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (kind_.load(std::memory_order_acquire) == kKindMp4) return XC_ERR_STATE;
     if (!header_done_.load(std::memory_order_relaxed) || h_.clusters.empty()) return XC_ERR_STATE;
     size_t i = cluster_for_sample_locked(sample);
     *offset = h_.clusters[i].offset;
@@ -353,6 +718,7 @@ int Track::cluster_at(int64_t sample, int64_t* offset, int64_t* cluster_sample, 
 
 int64_t Track::init_size() {
     std::lock_guard<std::mutex> lk(mu_);
+    if (kind_.load(std::memory_order_acquire) == kKindMp4) return 0;
     return header_done_.load(std::memory_order_relaxed) ? h_.first_cluster : 0;
 }
 
