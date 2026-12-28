@@ -102,11 +102,22 @@ class XCoreDecoderProbeTest {
         val tmpFile = Files.createTempFile("xmusic-probe-", ".bin")
         try {
             val mask = probeDesktopDecoders(engine)
+            val localBits = ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
             assertTrue((mask and WEBM_OPUS) != 0, "legacy WebM must be reported, mask=$mask")
             assertEquals(0, mask and MP4_HE, "HE must stay disabled without a verified HE fixture, mask=$mask")
-            assertEquals(0, mask and (ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS), "3b bits not set")
+            assertEquals(0, mask and (WEBM_OPUS or MP4_LC or MP4_HE or localBits).inv(), "unknown decoder bits, mask=$mask")
             val requireFull = fullRigRequired()
             if (isWindows) {
+                val mandatoryLocal = WAV or FLAC or MP3 or OGG_OPUS
+                assertEquals(mandatoryLocal, mask and mandatoryLocal, "Windows local decoder bits missing, mask=$mask")
+                assertEquals(
+                    mask and MP4_LC,
+                    mask and ADTS_LC,
+                    "ADTS must follow proven MF LC availability, mask=$mask",
+                )
+                if (requireFull) {
+                    assertTrue((mask and OGG_VORBIS) != 0, "full-rig gate requires vendored Vorbis bit, mask=$mask")
+                }
                 if ((mask and MP4_LC) == 0) {
                     if (requireFull) fail("required full-rig/MP4_LC gate failed on Windows host, mask=$mask")
                     println("SKIP required-LC mask gate on this Windows host (MF LC unavailable, mask=$mask)")
