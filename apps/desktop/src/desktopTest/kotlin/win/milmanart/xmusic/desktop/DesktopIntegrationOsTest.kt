@@ -476,14 +476,17 @@ class DesktopIntegrationOsTest {
         assertFalse(singleState.canNext, "single track with repeat off has no next")
         val twoTracks = ui.copy(queue = listOf(song, song.copy(videoId = "vid-2")), index = 0)
         assertTrue(assertNotNull(mediaSessionState(twoTracks, pr)).canNext, "second track available with repeat off")
-        for (repeat in listOf("all", "one")) {
-            val repeated = assertNotNull(mediaSessionState(single.copy(repeat = repeat), pr))
-            assertTrue(repeated.canNext, "repeat=$repeat always allows next")
-        }
+        val repeatAll = assertNotNull(mediaSessionState(single.copy(repeat = "all"), pr))
+        assertTrue(repeatAll.canNext, "repeat=all always allows next")
+        // M3/W1-B: Next is disabled under repeat=one because Player.nextNow() is a no-op for it (no dead button).
+        assertFalse(
+            assertNotNull(mediaSessionState(single.copy(repeat = "one"), pr)).canNext,
+            "repeat=one has no next action",
+        )
         val twoLast = ui.copy(queue = listOf(song, song.copy(videoId = "vid-2")), index = 1)
         assertFalse(assertNotNull(mediaSessionState(twoLast, pr)).canNext, "last track of two with repeat off")
         assertTrue(assertNotNull(mediaSessionState(twoLast.copy(repeat = "all"), pr)).canNext)
-        assertTrue(assertNotNull(mediaSessionState(twoLast.copy(repeat = "one"), pr)).canNext)
+        assertFalse(assertNotNull(mediaSessionState(twoLast.copy(repeat = "one"), pr)).canNext)
         assertTrue(assertNotNull(mediaSessionState(twoLast.copy(shuffle = true), pr)).canNext, "shuffle two tracks")
         assertFalse(
             assertNotNull(mediaSessionState(single.copy(shuffle = true), pr)).canNext,
