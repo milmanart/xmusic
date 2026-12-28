@@ -230,6 +230,15 @@ class InnerTubeException(
     val loginRequired: Boolean get() = playabilityStatus == "LOGIN_REQUIRED"
 }
 
+/** The shared resolution was invalidated repeatedly before it could be delivered; no stale URL is returned. */
+class StreamStaleException : Exception("stream_stale")
+
+/** The catalog session generation changed before or during a metadata request; no stale result is returned. */
+class CatalogStaleException(
+    val expectedGeneration: Long,
+    val actualGeneration: Long,
+) : Exception("catalog_stale")
+
 /** Small persistent key-value store for service data only (never audio). */
 interface Prefs {
     fun get(key: String): String?
