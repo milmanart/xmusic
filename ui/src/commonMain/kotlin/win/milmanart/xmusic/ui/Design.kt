@@ -96,10 +96,13 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.Tile
+import win.milmanart.xmusic.innertube.TrackArtist
 import win.milmanart.xmusic.tr
 import kotlin.math.roundToInt
 
@@ -598,6 +601,7 @@ fun ArtistLine(
     onTap: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     size: Int = 13,
+    previewEnabled: Boolean = true,
 ) {
     val line = song.artistLine
     val spans = remember(song) { artistSpans(song) }
@@ -615,8 +619,15 @@ fun ArtistLine(
     val openArtist by rememberUpdatedState(onOpenArtist)
     val copy by rememberUpdatedState(onCopy)
     val tap by rememberUpdatedState(onTap)
-    LaunchedEffect(hoveredIdx, spans, previewHovered) {
-        if (!isDesktopPlatform) {
+    val previewHost = LocalDesktopPlaybackUi.current
+    val previewLoader = previewHost?.bindings?.previewArtist
+    val previewLoaderState = rememberUpdatedState(previewLoader)
+    val previewHasLoader = previewLoader != null
+    val previewSession = previewHost?.bindings?.account?.sessionGeneration ?: 0L
+    val previewLanguage = Lang.current
+    val canPreview = isDesktopPlatform && previewEnabled
+    LaunchedEffect(hoveredIdx, spans, previewHovered, canPreview) {
+        if (!canPreview) {
             previewIdx = -1
         } else if (hoveredIdx in spans.indices) {
             if (previewIdx != hoveredIdx) previewIdx = -1
@@ -624,7 +635,7 @@ fun ArtistLine(
             previewIdx = hoveredIdx
         } else if (previewIdx >= 0 && !previewHovered) {
             // Short grace period lets the pointer travel from the underlined name to the preview action.
-            delay(800L)
+            delay(ARTIST_PREVIEW_GRACE_MS)
             if (hoveredIdx !in spans.indices && !previewHovered) previewIdx = -1
         }
     }
@@ -678,43 +689,67 @@ fun ArtistLine(
         // Keep the pill reachable while the pointer travels from the underlined name to the action:
         // leaving the text sets hoveredIdx = -1, so only require a known preview span during the grace period.
         // The pill lives in a Popup so it never changes the height of TrackRow / MiniPlayerBar.
-        if (isDesktopPlatform && previewIdx in spans.indices && (hoveredIdx < 0 || previewIdx == hoveredIdx)) {
+        if (canPreview && previewIdx in spans.indices && (hoveredIdx < 0 || previewIdx == hoveredIdx)) {
             val span = spans[previewIdx]
             val x = LocalX.current
             val pill = RoundedCornerShape(999.dp)
             val gap = with(LocalDensity.current) { 3.dp.roundToPx() }
+            val loadKey = ArtistPreviewKey(span.id, previewSession, previewLanguage)
+            var previewArtistData by remember(loadKey) { mutableStateOf<TrackArtist?>(null) }
+            LaunchedEffect(loadKey, previewHasLoader) {
+                previewArtistData = null
+                if (span.id.isBlank() || !previewHasLoader) return@LaunchedEffect
+                val loader = previewLoaderState.value ?: return@LaunchedEffect
+                val result = try {
+                    loader(span.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                previewArtistData = result
+            }
+            val closePreview: () -> Unit = {
+                previewIdx = -1
+                hoveredIdx = -1
+            }
+            val openFromPreview: () -> Unit = {
+                closePreview()
+                openArtist?.invoke(span.id, span.name)
+            }
             Popup(
                 alignment = Alignment.TopStart,
                 offset = IntOffset(0, lineHeightPx + gap),
-                properties = PopupProperties(focusable = false),
+                properties = PopupProperties(focusable = true),
             ) {
-                Row(
-                    Modifier.clip(pill)
-                        .glass(pill, x.glassFillStrong)
-                        .hoverable(previewInteraction)
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                        .testTag("artist-preview"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        span.name,
-                        style = t(12, FontWeight.SemiBold),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                val loadedArtist = previewArtistData
+                if (loadedArtist != null) {
+                    ArtistPreviewCard(
+                        name = span.name,
+                        artist = loadedArtist,
+                        previewInteraction = previewInteraction,
+                        onOpen = openFromPreview,
+                        onDismiss = closePreview,
                     )
-                    Text("·", style = t(12, color = x.onSurfaceVariant), maxLines = 1)
-                    Text(
-                        tr("Открыть исполнителя", "Open artist"),
-                        style = t(12, FontWeight.SemiBold, x.primary),
-                        maxLines = 1,
-                        modifier = Modifier.clip(pill).pressable(.96f, focusShape = pill) {
-                            previewIdx = -1
-                            hoveredIdx = -1
-                            onOpenArtist?.invoke(span.id, span.name)
-                        }.padding(horizontal = 4.dp, vertical = 2.dp)
-                            .testTag("artist-preview-action"),
-                    )
+                } else {
+                    Row(
+                        Modifier.clip(pill)
+                            .glass(pill, x.glassFillStrong)
+                            .hoverable(previewInteraction)
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("artist-preview"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            span.name,
+                            style = t(12, FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text("·", style = t(12, color = x.onSurfaceVariant), maxLines = 1)
+                        ArtistPreviewAction(onOpen = openFromPreview, onDismiss = closePreview)
+                    }
                 }
             }
         }
@@ -736,6 +771,8 @@ fun TrackRow(
     compact: Boolean = false,
     trailing: (@Composable () -> Unit)? = null,
     warmEnabled: Boolean = true,
+    offline: Boolean = false,
+    previewEnabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val x = LocalX.current
@@ -748,14 +785,14 @@ fun TrackRow(
     val likeState = interactions?.likeState(song.videoId)
     val likeRevealed = interactions != null &&
         (hovered || focused || likeState?.liked == true || likeState?.pending == true)
-    LaunchedEffect(interactions, song.videoId, hovered, warmEnabled, current) {
-        if (interactions != null && warmEnabled && hovered && !current && song.videoId.isNotBlank()) {
+    LaunchedEffect(interactions, song.videoId, hovered, warmEnabled, current, offline) {
+        if (interactions != null && warmEnabled && !offline && hovered && !current && song.videoId.isNotBlank()) {
             delay(TRACK_HOVER_WARM_DELAY_MS)
             interactions.warmTrack(song.videoId)
         }
     }
-    LaunchedEffect(interactions, song.videoId, hovered, focused, warmEnabled) {
-        if (interactions != null && interactions.signedIn && warmEnabled && (hovered || focused) &&
+    LaunchedEffect(interactions, song.videoId, hovered, focused, warmEnabled, offline) {
+        if (interactions != null && interactions.signedIn && !offline && (hovered || focused) &&
             likeState?.liked == null
         ) {
             interactions.requestLike(song.videoId)
@@ -798,7 +835,7 @@ fun TrackRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.testTag("track-title"),
             )
-            ArtistLine(song, sub, onOpenArtist, onTap = onClick)
+            ArtistLine(song, sub, onOpenArtist, onTap = onClick, previewEnabled = previewEnabled)
         }
         if (!compact) {
             Text(

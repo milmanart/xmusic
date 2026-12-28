@@ -5,6 +5,7 @@ import androidx.compose.ui.platform.UriHandler
 import win.milmanart.xmusic.audio.AudioOutputDevice
 import win.milmanart.xmusic.audio.dsp.EqProfile
 import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.innertube.TrackArtist
 import win.milmanart.xmusic.innertube.YouTubeAccountInfo
 
 /**
@@ -23,6 +24,18 @@ data class DesktopUiBindings(
     val onOpenExternalLink: (String) -> Unit,
     val onThemeChanged: (String) -> Unit,
     val systemDark: Boolean? = null,
+    val formats: List<String> = emptyList(),
+    val formatNotice: String? = null,
+    val previewArtist: (suspend (String) -> TrackArtist?)? = null,
+    val folder: DesktopFolderActions? = null,
+)
+
+/** Desktop downloads-folder actions; null keeps the legacy downloads UI. */
+data class DesktopFolderActions(
+    val choose: () -> Unit,
+    val clear: () -> Unit,
+    val rescan: () -> Unit,
+    val setNetworkFallback: (Boolean) -> Unit,
 )
 
 /** Desktop audio settings state: output devices and the 10-band equalizer profile. */

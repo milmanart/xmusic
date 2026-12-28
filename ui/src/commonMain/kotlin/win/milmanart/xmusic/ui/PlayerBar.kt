@@ -109,6 +109,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.painterResource
+import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.connect.ConnectUi
@@ -264,8 +265,7 @@ private fun SharedTransitionScope.CompactPlayerBar(
                     Text(title, style = t(14, FontWeight.SemiBold), maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false).copyableText(title, onCopyText, onExpand))
-                    val badge = ui.badge
-                    if (song != null && badge != null) QualityBadge(badge, ui.premium)
+                    if (song != null) PlaybackQualityBadge(ui, "compact")
                     val focusBadge = ui.focusBadge
                     if (song != null && ui.vocalOff && focusBadge != null) QualityBadge(focusBadge, ui.vocalReady)
                 }
@@ -331,43 +331,65 @@ private fun SharedTransitionScope.ExpandedPlayer(
     // supplied capability snapshot can only hide a feature that the registry reports as not usable.
     val videoEnabled = trackVideoAvailable && capabilityIsUsable(capabilities, FeatureKey.TRACK_VIDEO)
     val translationEnabled = capabilityIsUsable(capabilities, FeatureKey.SUBTITLE_TRANSLATION)
+    val localOnly = ui.queueContext == "downloads"
     val artistId = song.artistIds.firstOrNull { it.isNotBlank() }
+    val desktopPlayback = LocalDesktopPlaybackUi.current
+    val previewLoader = desktopPlayback?.bindings?.previewArtist
+    val previewLoaderState = rememberUpdatedState(previewLoader)
+    val sessionGeneration = desktopPlayback?.bindings?.account?.sessionGeneration ?: 0L
     val interactions = LocalTrackInteractions.current
-    val legacyLoadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn, interactions == null) {
+    val legacyLoadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn, interactions == null, localOnly) {
         value = null
-        if (interactions == null) {
+        if (interactions == null && !localOnly) {
             value = optionalTrackData { player.trackMedia(song.videoId) } ?: TrackMedia()
         }
     }
-    if (interactions != null) {
+    if (interactions != null && !localOnly) {
         LaunchedEffect(song.videoId, interactions, signedIn) { interactions.requestMedia(song.videoId) }
     }
     val loadedMedia: TrackMedia? = if (interactions != null) interactions.media(song.videoId) else legacyLoadedMedia
     val media = loadedMedia ?: TrackMedia()
-    val artist by produceState<TrackArtist?>(null, artistId) {
+    val language = Lang.current
+    val artist by produceState<TrackArtist?>(null, artistId, sessionGeneration, language, localOnly, previewLoader != null) {
         value = null
-        if (artistId != null) value = optionalTrackData { player.trackArtist(artistId) }
+        if (artistId == null || localOnly) return@produceState
+        val loader = previewLoaderState.value
+        value = if (loader != null) {
+            try {
+                loader(artistId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            optionalTrackData { player.trackArtist(artistId) }
+        }
     }
     var preferVideo by remember { mutableStateOf(false) }
     var showInfo by remember { mutableStateOf(false) }
     var likeOverride by remember(song.videoId, signedIn) { mutableStateOf<Boolean?>(null) }
     var likeBusy by remember(song.videoId, signedIn) { mutableStateOf(false) }
     var message by remember(song.videoId) { mutableStateOf<String?>(null) }
-    val liked = likeOverride ?: media.liked
+    val liked = if (interactions != null) interactions.likeState(song.videoId).liked == true else likeOverride ?: media.liked
     val scope = rememberCoroutineScope()
     var failedClip by remember(song.videoId) { mutableStateOf(false) }
     val clipId = media.clipId.takeIf { videoEnabled && preferVideo && !failedClip }
-    val clip by produceState<TrackClip?>(null, clipId) {
+    val clip by produceState<TrackClip?>(null, clipId, localOnly) {
         value = null
-        if (clipId != null) {
+        if (clipId != null && !localOnly) {
             value = optionalTrackData { player.trackClip(clipId) }
             if (value == null) failedClip = true
         }
     }
     val scroll = rememberLazyListState()
     val mediaReady = loadedMedia != null
-    val subtitles by produceState<TrackSubtitles?>(null, song.videoId, mediaReady, media.clipId, media.lyricsId) {
+    val subtitles by produceState<TrackSubtitles?>(null, song.videoId, mediaReady, media.clipId, media.lyricsId, localOnly) {
         value = null
+        if (localOnly) {
+            value = TrackSubtitles(null, null)
+            return@produceState
+        }
         if (!mediaReady) return@produceState
         snapshotFlow { scroll.canScrollBackward }.first { it }
         value = retryCatalogRequest {
@@ -464,9 +486,9 @@ private fun SharedTransitionScope.ExpandedPlayer(
                             RemotePlaybackLabel(remoteDevice, onOpenDevices, Modifier.padding(start = 4.dp))
                         }
                         val focus = ui.focusBadge?.takeIf { ui.vocalOff }
-                        if (ui.badge != null || focus != null) {
+                        if (ui.badge != null || ui.details != null || focus != null) {
                             FlowRow(Modifier.padding(start = 4.dp, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                ui.badge?.let { QualityBadge(it, ui.premium) }
+                                PlaybackQualityBadge(ui, "expanded")
                                 focus?.let { QualityBadge(it, ui.vocalReady) }
                             }
                         }
@@ -679,7 +701,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
                 preferVideo = true
                 showInfo = false
             }) else null
-            TrackInfoDialog(song, ui, media, artist, player, onOpenArtist, onOpenAlbum, openVideo) { showInfo = false }
+            TrackInfoDialog(song, ui, media, artist, player, onOpenArtist, onOpenAlbum, openVideo, localOnly) { showInfo = false }
         }
     }
 }
@@ -738,6 +760,7 @@ internal fun TrackInfoContent(
     onOpenAlbum: ((String, String) -> Unit)?,
     onOpenVideo: (() -> Unit)? = null,
     onAfterNavigate: (() -> Unit)? = null,
+    localOnly: Boolean = false,
 ) {
     val x = LocalX.current
     val progress by player.progress.collectAsStateWithLifecycle()
@@ -761,7 +784,9 @@ internal fun TrackInfoContent(
         Text(tr("Об исполнителе", "About the artist"), style = t(16, FontWeight.SemiBold))
         Spacer(Modifier.height(4.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-            artist?.portrait?.let { AsyncImage(it, null, Modifier.size(32.dp).clip(CircleShape), contentScale = ContentScale.Crop) }
+            if (!localOnly) {
+                artist?.portrait?.let { AsyncImage(it, null, Modifier.size(32.dp).clip(CircleShape), contentScale = ContentScale.Crop) }
+            }
             ArtistLinks(song) { id, name ->
                 onAfterNavigate?.invoke()
                 onOpenArtist(id, name)
@@ -788,6 +813,9 @@ internal fun TrackInfoContent(
                             onOpenArtist(id, name)
                         },
                         compact = true,
+                        warmEnabled = !localOnly,
+                        offline = localOnly,
+                        previewEnabled = !localOnly,
                     ) {
                         onAfterNavigate?.invoke()
                         player.playQueue(artist.songs, index, meta)
@@ -830,10 +858,15 @@ internal fun TrackLyricsPane(
     mediaReady: Boolean,
     translationEnabled: Boolean,
     modifier: Modifier = Modifier,
+    localOnly: Boolean = false,
 ) {
     val x = LocalX.current
-    val subtitles by produceState<TrackSubtitles?>(null, song.videoId, mediaReady, media.clipId, media.lyricsId) {
+    val subtitles by produceState<TrackSubtitles?>(null, song.videoId, mediaReady, media.clipId, media.lyricsId, localOnly) {
         value = null
+        if (localOnly) {
+            value = TrackSubtitles(null, null)
+            return@produceState
+        }
         if (!mediaReady) return@produceState
         val lyrics = optionalTrackData { media.lyricsId?.let { player.trackLyrics(it) } }
         val track = if (lyrics == null) optionalTrackData { player.trackCaptions(song.videoId, media.clipId) } else null
@@ -924,6 +957,7 @@ private fun TrackInfoDialog(
     onOpenArtist: (String, String) -> Unit,
     onOpenAlbum: (String, String) -> Unit,
     onOpenVideo: (() -> Unit)?,
+    localOnly: Boolean,
     onClose: () -> Unit,
 ) {
     val x = LocalX.current
@@ -944,6 +978,7 @@ private fun TrackInfoDialog(
                 onOpenAlbum = onOpenAlbum,
                 onOpenVideo = onOpenVideo,
                 onAfterNavigate = onClose,
+                localOnly = localOnly,
             )
         }
     }
@@ -1396,8 +1431,7 @@ fun MiniPlayerBar(
                             val title = song?.title.orEmpty()
                             Text(title, style = t(14, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false).copyableText(title, onCopyText, onExpand))
-                            val badge = ui.badge
-                            if (song != null && badge != null) QualityBadge(badge, ui.premium)
+                            if (song != null) PlaybackQualityBadge(ui, "mini")
                             val focusBadge = ui.focusBadge
                             if (song != null && ui.vocalOff && focusBadge != null) QualityBadge(focusBadge, ui.vocalReady)
                         }

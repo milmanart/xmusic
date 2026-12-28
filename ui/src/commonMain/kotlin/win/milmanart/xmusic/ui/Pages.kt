@@ -1220,6 +1220,7 @@ fun LibraryPage(
     val offline = downloads?.state?.collectAsStateWithLifecycle()?.value
     var filter by remember { mutableStateOf("") }
     val compact = LocalWindowLayout.current == WindowLayout.COMPACT
+    val desktopHost = LocalDesktopPlaybackUi.current != null
     val canRefresh = ytSignedIn && tab != 1
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val contentWidthDp = (maxWidth.value - if (compact) 8f else 40f).coerceAtLeast(320f)
@@ -1304,12 +1305,17 @@ fun LibraryPage(
                         onOpenArtist = onOpenArtist,
                         onLongPress = { onSongLongPress?.invoke(song) },
                         warmEnabled = false,
+                        offline = true,
+                        previewEnabled = !desktopHost,
                         trailing = {
                             IconBtn(XIcons.Close, tr("Удалить загрузку", "Remove download"), size = 40.dp, iconSize = 18.dp) {
                                 downloads.remove(song.videoId)
                             }
                         },
-                    ) { player.playQueue(tracks, i) }
+                    ) {
+                        if (desktopHost) player.playQueue(tracks, i, context = "downloads")
+                        else player.playQueue(tracks, i)
+                    }
                 }
                 return@Stage
             }
@@ -1510,6 +1516,7 @@ fun QueueContent(
             LazyColumn(Modifier.fillMaxSize().testTag("queue-list"), state = listState) {
                 items((ui.index.coerceAtLeast(0) until ui.queue.size).toList()) { i ->
                     val song = ui.queue[i]
+                    val localOnly = ui.queueContext == "downloads"
                     TrackRow(
                         n = i + 1,
                         song = song,
@@ -1524,6 +1531,9 @@ fun QueueContent(
                                 }
                             }
                         } else null,
+                        warmEnabled = !localOnly,
+                        offline = localOnly,
+                        previewEnabled = !localOnly,
                     ) { player.jump(i) }
                 }
             }
@@ -1812,9 +1822,46 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                     },
                                 ) {
                                     Segment(listOf(Quality.AUTO to tr("Авто", "Auto"), Quality.HIGH to tr("Высокое", "High"),
-                                        Quality.LOW to tr("Экономия", "Data saver")), shownQuality, onQuality)
+                                        Quality.LOW to tr("Экономия", "Data saver")), shownQuality) { next ->
+                                        if (desktop != null) {
+                                            if (next != desktop.quality) onQuality(next)
+                                        } else {
+                                            onQuality(next)
+                                        }
+                                    }
                                 }
-                                StatusLine(QUALITY_INFO.getValue(shownQuality))
+                                StatusLine(if (desktop != null) desktopQualityInfo(shownQuality) else QUALITY_INFO.getValue(shownQuality))
+                                if (desktop != null) {
+                                    if (shownQuality != Quality.HIGH) {
+                                        Row(
+                                            Modifier.padding(top = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text(desktopHighDescription(), style = t(12, color = x.onSurfaceVariant))
+                                        }
+                                    }
+                                    desktopFormatCopy(desktop)?.let { copy ->
+                                        copy.notice?.let { notice ->
+                                            Box(Modifier.testTag("settings-quality-format-notice")) { StatusLine(notice) }
+                                        }
+                                        if (copy.formats.isNotEmpty()) {
+                                            FlowRow(
+                                                Modifier.padding(top = 8.dp).testTag("settings-quality-formats"),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    tr("Доступные форматы:", "Available formats:"),
+                                                    style = t(12, FontWeight.SemiBold, x.onSurfaceVariant),
+                                                )
+                                                copy.formats.forEach { format ->
+                                                    Text(format, style = t(12, color = x.onSurfaceVariant))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             desktop?.let { DesktopPlaybackControls(audio = it.audio, capabilities = capabilities) }
                             val focusState = capabilities?.get(FeatureKey.FOCUS_LOCAL)
