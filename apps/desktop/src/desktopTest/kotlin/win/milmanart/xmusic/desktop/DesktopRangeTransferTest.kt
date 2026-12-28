@@ -1,0 +1,337 @@
+package win.milmanart.xmusic.desktop
+
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.player.DownloadRepresentationLost
+import win.milmanart.xmusic.player.downloadTrackAudioDetailed
+import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.test.fail
+
+/**
+ * Exercises the desktop -> player range transfer layer entirely against a loopback-only HTTP server. Every
+ * outgoing request is rewritten to 127.0.0.1 by an OkHttp interceptor, so the test can never reach the network.
+ */
+class DesktopRangeTransferTest {
+    private class RangeHarness(
+        playerResponse: (Int) -> String,
+        cdn: (HttpExchange, Int, String?) -> Unit,
+    ) : AutoCloseable {
+        val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val playerCalls = AtomicInteger()
+        val cdnCalls = AtomicInteger()
+        val ranges = Collections.synchronizedList(ArrayList<String?>())
+        val requests = Collections.synchronizedList(ArrayList<String>())
+        val http: HttpClient
+        val yt: InnerTube
+
+        init {
+            server.createContext("/") { exchange ->
+                try {
+                    val path = exchange.requestURI.path
+                    requests.add("${exchange.requestMethod} $path")
+                    if (path.startsWith("/cdn/")) {
+                        val call = cdnCalls.incrementAndGet()
+                        val range = exchange.requestHeaders.getFirst("Range")
+                        ranges.add(range)
+                        cdn(exchange, call, range)
+                    } else if (path.endsWith("/player")) {
+                        exchange.requestBody.use { it.readBytes() }
+                        val index = playerCalls.incrementAndGet()
+                        val body = playerResponse(index).toByteArray(Charsets.UTF_8)
+                        exchange.responseHeaders.add("Content-Type", "application/json")
+                        exchange.sendResponseHeaders(200, body.size.toLong())
+                        exchange.responseBody.use { it.write(body) }
+                    } else {
+                        exchange.requestBody.use { it.readBytes() }
+                        val body = "{}".toByteArray(Charsets.UTF_8)
+                        exchange.responseHeaders.add("Content-Type", "application/json")
+                        exchange.sendResponseHeaders(200, body.size.toLong())
+                        exchange.responseBody.use { it.write(body) }
+                    }
+                } catch (t: Throwable) {
+                    runCatching { exchange.close() }
+                }
+            }
+            server.executor = Executors.newCachedThreadPool { r ->
+                Thread(r, "w3f-range-loopback").apply { isDaemon = true }
+            }
+            server.start()
+            val port = server.address.port
+            http = HttpClient(OkHttp) {
+                engine {
+                    addInterceptor { chain ->
+                        val original = chain.request()
+                        val rewritten = original.url.newBuilder()
+                            .scheme("http")
+                            .host("127.0.0.1")
+                            .port(port)
+                            .build()
+                        chain.proceed(original.newBuilder().url(rewritten).build())
+                    }
+                }
+            }
+            yt = InnerTube(http, null, null)
+        }
+
+        override fun close() {
+            runCatching { http.close() }
+            runCatching { server.stop(0) }
+        }
+    }
+
+    private fun data(total: Int): ByteArray = ByteArray(total) { i -> ((i * 37 + 11) and 0xFF).toByte() }
+
+    private fun playerResponse(
+        videoId: String,
+        total: Long,
+        itag: Int = 251,
+        lastModified: String? = "v1",
+    ): String {
+        val lm = if (lastModified != null) ""","lastModified":"$lastModified"""" else ""
+        return """{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"21600","adaptiveFormats":[""" +
+            """{"itag":$itag,"mimeType":"audio/webm; codecs=opus","url":"https://rr1.googlevideo.com/cdn/videoplayback?itag=$itag&dur=1","contentLength":"$total","averageBitrate":160000,"audioSampleRate":"48000","audioChannels":2,"approxDurationMs":"60000"$lm}""" +
+            """]},"videoDetails":{"lengthSeconds":"60","videoId":"$videoId"}}"""
+    }
+
+    private fun parseRange(range: String?): Pair<Long, Long> {
+        val match = Regex("""bytes=(\d+)-(\d+)""").matchEntire(range ?: "") ?: error("bad range header: $range")
+        return match.groupValues[1].toLong() to match.groupValues[2].toLong()
+    }
+
+    /** Serves an exact 206 slice for the requested Range from [bytes]. */
+    private fun serve206(exchange: HttpExchange, bytes: ByteArray, range: String?, totalOverride: Long? = null) {
+        val (start, end) = parseRange(range)
+        val total = totalOverride ?: bytes.size.toLong()
+        val from = start.toInt().coerceAtMost(bytes.size)
+        val to = (end.toInt() + 1).coerceAtMost(bytes.size)
+        val slice = if (from <= to) bytes.copyOfRange(from, to) else ByteArray(0)
+        exchange.responseHeaders.add("Content-Range", "bytes $start-$end/$total")
+        exchange.sendResponseHeaders(206, slice.size.toLong())
+        exchange.responseBody.use { it.write(slice) }
+    }
+
+    private fun serve200(exchange: HttpExchange, body: ByteArray) {
+        exchange.sendResponseHeaders(200, body.size.toLong())
+        exchange.responseBody.use { it.write(body) }
+    }
+
+    private class Sink {
+        val out = ByteArrayOutputStream()
+        val write: (ByteArray, Int) -> Unit = { buf, count -> out.write(buf, 0, count) }
+        fun bytes(): ByteArray = out.toByteArray()
+    }
+
+    @Test
+    fun accepts206InMultipleChunksExactBytesAndRanges() = runBlocking<Unit> {
+        val total = 1_048_576 + 777
+        val bytes = data(total)
+        RangeHarness({ _ -> playerResponse("vid206Test1", total.toLong()) }, { exchange, _, range ->
+            serve206(exchange, bytes, range)
+        }).use { h ->
+            val sink = Sink()
+            val result = downloadTrackAudioDetailed(h.yt, h.http, "vid206Test1", Quality.HIGH, total.toLong(), writeChunk = sink.write)
+            assertNotNull(result, "complete 206 transfer must succeed")
+            assertEquals(total.toLong(), result.bytes)
+            assertEquals("opus", result.format.codec)
+            assertEquals("webm", result.format.container)
+            assertEquals(251, result.format.itag)
+            assertNotNull(result.identity)
+            assertTrue(sink.bytes().contentEquals(bytes), "written bytes must match the served representation exactly")
+            assertEquals(
+                listOf("bytes=0-1048575", "bytes=1048576-${total - 1}"),
+                h.ranges.toList(),
+                "transfer requests exact ascending ranges",
+            )
+            assertEquals(2, h.cdnCalls.get())
+            assertTrue(h.playerCalls.get() >= 1)
+            assertTrue(h.requests.all { it.isNotBlank() })
+        }
+    }
+
+    @Test
+    fun ignoredLateRangeThrowsRepresentationLostWithoutMixingBytes() = runBlocking<Unit> {
+        val chunk = 1_048_576
+        val total = chunk + 512
+        val bytes = data(total)
+        RangeHarness({ _ -> playerResponse("vidLateRng1", total.toLong()) }, { exchange, call, range ->
+            if (call == 1) {
+                serve206(exchange, bytes, range)
+            } else {
+                // Server ignores the late Range header and sends a full 200 body.
+                serve200(exchange, bytes)
+            }
+        }).use { h ->
+            val sink = Sink()
+            val failure = runCatching {
+                downloadTrackAudioDetailed(h.yt, h.http, "vidLateRng1", Quality.HIGH, total.toLong(), writeChunk = sink.write)
+            }.exceptionOrNull()
+            assertIs<DownloadRepresentationLost>(failure, "ignored late Range must be a representation loss")
+            assertEquals(251, failure.identity.itag)
+            assertEquals("vidLateRng1", failure.identity.videoId)
+            assertTrue(sink.bytes().contentEquals(bytes.copyOfRange(0, chunk)), "only the verified first range may reach the sink")
+            assertEquals(2, h.cdnCalls.get())
+            assertEquals(listOf("bytes=0-1048575", "bytes=1048576-${total - 1}"), h.ranges.toList())
+        }
+    }
+
+    @Test
+    fun truncated200ReturnsNullAndOversized200IsRepresentationLost() = runBlocking<Unit> {
+        val total = 1_000
+        val bytes = data(total)
+        // Truncated 200: EOF before the declared total never completes.
+        RangeHarness({ _ -> playerResponse("vidTrunc001", total.toLong()) }, { exchange, _, _ ->
+            serve200(exchange, bytes.copyOfRange(0, 400))
+        }).use { h ->
+            val sink = Sink()
+            val result = downloadTrackAudioDetailed(h.yt, h.http, "vidTrunc001", Quality.HIGH, total.toLong(), writeChunk = sink.write)
+            assertNull(result, "truncated 200 must not return a complete stream")
+            assertEquals(400, sink.bytes().size, "only received bytes were written to the temporary sink")
+        }
+        // Oversized 200: more bytes than the declared representation length is a representation loss.
+        RangeHarness({ _ -> playerResponse("vidOver0001", total.toLong()) }, { exchange, _, _ ->
+            serve200(exchange, data(total + 1))
+        }).use { h ->
+            val sink = Sink()
+            val failure = runCatching {
+                downloadTrackAudioDetailed(h.yt, h.http, "vidOver0001", Quality.HIGH, total.toLong(), writeChunk = sink.write)
+            }.exceptionOrNull()
+            assertIs<DownloadRepresentationLost>(failure, "oversized 200 must be rejected as representation loss")
+            assertEquals(251, failure.identity.itag)
+        }
+    }
+
+    @Test
+    fun refusalRefreshesSameFileOnceAndExhaustedRefusalIsRepresentationLost() = runBlocking<Unit> {
+        val total = 800
+        val bytes = data(total)
+        // First CDN request is refused; the same-file refresh succeeds on the retry.
+        RangeHarness({ _ -> playerResponse("vidRefuse01", total.toLong(), lastModified = "v1") }, { exchange, call, range ->
+            if (call == 1) {
+                exchange.sendResponseHeaders(403, -1)
+                exchange.close()
+            } else {
+                serve206(exchange, bytes, range)
+            }
+        }).use { h ->
+            val sink = Sink()
+            val result = downloadTrackAudioDetailed(h.yt, h.http, "vidRefuse01", Quality.HIGH, total.toLong(), writeChunk = sink.write)
+            assertNotNull(result)
+            assertTrue(sink.bytes().contentEquals(bytes))
+            assertEquals(3, h.playerCalls.get(), "two guest resolutions plus one same-file refresh resolution")
+            assertEquals(2, h.cdnCalls.get(), "one retry after refusal")
+            assertEquals(total.toLong(), result.identity?.contentLength)
+        }
+        // Refusal twice exhausts the one allowed refresh and reports representation loss.
+        RangeHarness({ _ -> playerResponse("vidRefuse02", total.toLong(), lastModified = "v1") }, { exchange, _, _ ->
+            exchange.sendResponseHeaders(403, -1)
+            exchange.close()
+        }).use { h ->
+            val sink = Sink()
+            val failure = runCatching {
+                downloadTrackAudioDetailed(h.yt, h.http, "vidRefuse02", Quality.HIGH, total.toLong(), writeChunk = sink.write)
+            }.exceptionOrNull()
+            assertIs<DownloadRepresentationLost>(failure)
+            assertEquals("v1", failure.identity.lastModified)
+            assertEquals(0, sink.bytes().size, "refused body must not write bytes")
+            assertEquals(3, h.playerCalls.get(), "at most one same-file refresh resolution")
+            assertEquals(2, h.cdnCalls.get())
+        }
+    }
+
+    @Test
+    fun changedRepresentationOnRefreshAndRangeTotalMismatchAreRejected() = runBlocking<Unit> {
+        val total = 900
+        // Same itag/length but the refreshed version marker differs: never mix two identities in one sink.
+        RangeHarness(
+            { call -> playerResponse("vidChanged1", total.toLong(), lastModified = if (call <= 2) "v1" else "v2") },
+            { exchange, _, _ ->
+                exchange.sendResponseHeaders(403, -1)
+                exchange.close()
+            },
+        ).use { h ->
+            val sink = Sink()
+            val failure = runCatching {
+                downloadTrackAudioDetailed(h.yt, h.http, "vidChanged1", Quality.HIGH, total.toLong(), writeChunk = sink.write)
+            }.exceptionOrNull()
+            assertIs<DownloadRepresentationLost>(failure)
+            assertEquals("v1", failure.identity.lastModified)
+            assertEquals(0, sink.bytes().size)
+            assertEquals(3, h.playerCalls.get(), "two initial guest resolutions plus one refresh")
+            assertEquals(1, h.cdnCalls.get(), "identity mismatch is rejected before retrying CDN")
+        }
+        // A 206 whose Content-Range total disagrees with the declared representation is also a changed representation.
+        RangeHarness({ _ -> playerResponse("vidRangeTot", total.toLong()) }, { exchange, _, range ->
+            serve206(exchange, data(total), range, totalOverride = total.toLong() + 1)
+        }).use { h ->
+            val sink = Sink()
+            val failure = runCatching {
+                downloadTrackAudioDetailed(h.yt, h.http, "vidRangeTot", Quality.HIGH, total.toLong(), writeChunk = sink.write)
+            }.exceptionOrNull()
+            assertIs<DownloadRepresentationLost>(failure)
+            assertEquals(0, sink.bytes().size, "mismatched range total must not be written")
+        }
+    }
+
+    @Test
+    fun cancellationPropagatesAndDoesNotHangOnStalledBody() = runBlocking<Unit> {
+        val total = 10_000
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val bytes = data(total)
+        RangeHarness({ _ -> playerResponse("vidCancel01", total.toLong()) }, { exchange, _, range ->
+            val (start, end) = parseRange(range)
+            exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${bytes.size}")
+            exchange.sendResponseHeaders(206, (end - start + 1))
+            val out = exchange.responseBody
+            out.write(bytes, 0, 128)
+            out.flush()
+            started.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            runCatching { out.close() }
+        }).use { h ->
+            val failure = CompletableDeferred<Throwable?>()
+            val job = launch(Dispatchers.Default) {
+                try {
+                    downloadTrackAudioDetailed(h.yt, h.http, "vidCancel01", Quality.HIGH, total.toLong()) { _, _ -> Unit }
+                    failure.complete(null)
+                } catch (t: Throwable) {
+                    failure.complete(t)
+                    if (t is CancellationException) throw t
+                }
+            }
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS), "loopback server should start the stalled range body")
+                job.cancel()
+                withTimeout(3_000) { job.join() }
+                assertTrue(job.isCancelled, "download coroutine must cancel")
+                val thrown = withTimeout(2_000) { failure.await() }
+                assertIs<CancellationException>(thrown, "cancellation must propagate instead of returning a partial stream")
+            } finally {
+                release.countDown()
+                withTimeout(3_000) { job.join() }
+            }
+        }
+    }
+}

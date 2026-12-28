@@ -98,8 +98,7 @@ object DesktopResume {
         if (point.queue.isEmpty()) return
         val normalizedKind = kind.ifBlank { KIND_AUTO }
         val playing = if (normalizedKind == KIND_AUTO) false else point.playing
-        val normalized = ResumePoint(
-            queue = point.queue,
+        val normalized = point.copy(
             index = point.index.coerceIn(0, point.queue.lastIndex),
             positionMs = point.positionMs.coerceAtLeast(0L),
             playing = playing,
@@ -228,7 +227,7 @@ object DesktopResume {
             v = RECORD_VERSION,
             kind = record.kind,
             at = record.at,
-            point = ResumePoint(record.point.queue, index, position, playing),
+            point = record.point.copy(index = index, positionMs = position, playing = playing),
         )
     }
 
@@ -248,6 +247,7 @@ object DesktopResume {
             index = index.coerceIn(0, queue.lastIndex),
             positionMs = position.coerceAtLeast(0L),
             playing = playing,
+            context = null,
         )
         return ResumeRecord(RECORD_VERSION, kind, at, point)
     }
