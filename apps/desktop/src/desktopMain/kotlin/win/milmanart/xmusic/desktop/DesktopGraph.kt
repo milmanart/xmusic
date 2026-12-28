@@ -17,7 +17,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -28,7 +30,12 @@ import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.acquireHttpClient
 import win.milmanart.xmusic.audio.AudioEngine
+import win.milmanart.xmusic.audio.PROBE_OK
+import win.milmanart.xmusic.audio.PROBE_RUNTIME_MISSING
+import win.milmanart.xmusic.audio.WEBM_OPUS
 import win.milmanart.xmusic.audio.createAudioEngine
+import win.milmanart.xmusic.audio.probeCachedAudio
+import win.milmanart.xmusic.audio.probeDesktopDecoders
 import win.milmanart.xmusic.capability.CapabilityRegistry
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
@@ -36,10 +43,13 @@ import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.connectHttpClient
+import win.milmanart.xmusic.innertube.AudioFormat
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.JsChallengeSolver
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.innertube.StreamSupport
+import win.milmanart.xmusic.innertube.TrackArtist
 import win.milmanart.xmusic.personalization.ChoiceTracker
 import win.milmanart.xmusic.personalization.ContextSnapshot
 import win.milmanart.xmusic.personalization.localCalendarOf
@@ -54,6 +64,7 @@ import java.nio.file.Path
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 /**
  * Per-process dependency graph of the unified desktop client (guest catalog by default, opt-in Connect and an
@@ -125,6 +136,10 @@ class DesktopGraph private constructor(
     private val graphScope: CoroutineScope,
     private val smoke: Boolean,
     private val solverFailure: StateFlow<Boolean>? = null,
+    private val decoderMaskFlow: MutableStateFlow<Int>,
+    internal val decoderAdapterAvailable: Boolean,
+    private val decoderMaskProvider: (AudioEngine) -> Int,
+    private val metadataEnricher: DesktopTrackEnricher,
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
     val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
@@ -140,6 +155,12 @@ class DesktopGraph private constructor(
 
     /** Last quality accepted locally or from a remote command (UI reads this). */
     internal val playbackQuality: StateFlow<Quality> get() = playbackQualityFlow
+
+    /** Live decoder support mask (bits from the desktop audio probe/wrappers), updated on confirmed runtime loss. */
+    internal val decoderMask: StateFlow<Int> get() = decoderMaskFlow
+
+    /** Artist summary/preview lookup through the graph's single metadata enricher. */
+    internal suspend fun previewArtist(artistId: String): TrackArtist? = metadataEnricher.preview(artistId)
 
     /** Single owner of global hotkey persistence/registration; created with the graph. */
     internal val hotkeyController: DesktopHotkeyController = DesktopHotkeyController(
@@ -166,8 +187,12 @@ class DesktopGraph private constructor(
     @Volatile private var reopenOnlyError = false
     private var audioSettingsObserver: Job? = null
     private var accountsObserver: Job? = null
+    private var sessionObserver: Job? = null
     private var solverFailureObserver: Job? = null
     private var reopenRecoveryObserver: Job? = null
+    private var decoderReprobeJob: Job? = null
+    private val decoderReprobeLock = Any()
+    private val decoderReprobeScheduled = AtomicBoolean(false)
     private var shutdownStarted = false
     private var shutdownComplete = false
     private val shutdownCompletion = CompletableDeferred<Boolean>()
@@ -204,6 +229,8 @@ class DesktopGraph private constructor(
 
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
+        player.onDecoderFailure = { format -> requestDecoderReprobe(format) }
+        if (player.metadataEnricher == null) player.metadataEnricher = metadataEnricher
         val connectUiFlow: StateFlow<ConnectUi> = connect?.ui ?: MutableStateFlow(ConnectUi())
         audioSettings.onNotice = { message -> player.showToast(message) }
         audioSettings.onAudioPathLost = { onAudioPathLostWithoutEvent() }
@@ -253,6 +280,19 @@ class DesktopGraph private constructor(
                 combine(accountsRuntimeForObserver.accountUi, connectUiFlow) { _, _ -> Unit }.collect {
                     if (!isShuttingDown()) publishCapabilities()
                 }
+            }
+            // Session-generation transitions (including signed-in replacement true->true) invalidate enrichment and
+            // retire pending opens, warms, radio and repair work while keeping already open local PCM untouched.
+            sessionObserver = backgroundScope.launch {
+                accountsRuntimeForObserver.accountUi
+                    .map { it.sessionGeneration }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .collect {
+                        if (isShuttingDown()) return@collect
+                        runCatching { metadataEnricher.invalidate() }
+                        runCatching { player.onCatalogSessionChanged() }
+                    }
             }
         }
         solverFailure?.let { failureFlow ->
@@ -422,12 +462,59 @@ class DesktopGraph private constructor(
         publishCapabilities()
     }
 
-    /** Live OFFLINE_DOWNLOADS state: storage initialization + real playback availability. */
+    /** Live OFFLINE_DOWNLOADS state: storage initialization + real playback availability + decoder snapshot. */
     private fun currentDownloadsState(): FeatureState = downloadsCapabilityState(
         init = downloads.initState.value,
         engineUnavailableReason = (engine as? UnavailableAudioEngine)?.reason,
         deviceErrorCode = deviceErrorCode,
+        mask = decoderMaskFlow.value,
+        adapterAvailable = decoderAdapterAvailable && engine !is UnavailableAudioEngine,
     )
+
+    /**
+     * Coalesced off-UI re-probe after decoder-level AAC failures. Only bits confirmed lost by a fresh probe are
+     * revoked; a single corrupt file (or a probe that still reports the bit) never disables the decoder.
+     */
+    internal fun requestDecoderReprobe(format: AudioFormat) {
+        if (isShuttingDown() || isShutdownComplete()) return
+        if (!decoderAdapterAvailable || engine is UnavailableAudioEngine) return
+        val kind = cachedKindForFormat(format) ?: return
+        if ((decoderMaskFlow.value and kind) == 0) return
+        if (!decoderReprobeScheduled.compareAndSet(false, true)) return
+        val job = graphScope.launch(Dispatchers.IO) {
+            val self = coroutineContext[Job]
+            try {
+                delay(DECODER_REPROBE_DEBOUNCE_MS)
+                if (isShuttingDown() || isShutdownComplete()) return@launch
+                val fresh = runCatching { decoderMaskProvider(engine) }.getOrDefault(decoderMaskFlow.value)
+                if (isShuttingDown() || isShutdownComplete()) return@launch
+                val current = decoderMaskFlow.value
+                // Confirmed loss only: intersection can revoke failed bits but never grants new support.
+                val next = current and fresh
+                if (next != current) applyDecoderMaskSnapshot(next)
+            } finally {
+                decoderReprobeScheduled.set(false)
+                synchronized(decoderReprobeLock) {
+                    if (decoderReprobeJob === self) decoderReprobeJob = null
+                }
+            }
+        }
+        synchronized(decoderReprobeLock) { decoderReprobeJob = job }
+    }
+
+    /** Applies support, downloads availability and capability UI from one decoder mask snapshot. */
+    private fun applyDecoderMaskSnapshot(mask: Int) {
+        synchronized(capabilityPublishLock) {
+            if (isShuttingDown() || isShutdownComplete()) return
+            if (decoderMaskFlow.value == mask) return
+            decoderMaskFlow.value = mask
+            if (decoderAdapterAvailable && engine !is UnavailableAudioEngine) {
+                runCatching { yt.setStreamSupport(streamSupportForMask(mask)) }
+            }
+            runCatching { downloads.refreshDecoderAvailability(mask) }
+            publishCapabilities()
+        }
+    }
 
     /** True while the graph is running with a real (non-fallback) xcore engine; false after shutdown. */
     val audioEngineAvailable: Boolean get() = !isShutdownComplete() && engine !is UnavailableAudioEngine
@@ -745,6 +832,10 @@ class DesktopGraph private constructor(
         audioSettingsObserver = null
         joinObserver("accounts_observer", accountsObserver)
         accountsObserver = null
+        joinObserver("session_observer", sessionObserver)
+        sessionObserver = null
+        val reprobe = synchronized(decoderReprobeLock) { decoderReprobeJob.also { decoderReprobeJob = null } }
+        joinObserver("decoder_reprobe", reprobe)
         joinObserver("solver_failure_observer", solverFailureObserver)
         solverFailureObserver = null
         joinObserver("reopen_recovery_observer", reopenRecoveryObserver)
@@ -756,6 +847,8 @@ class DesktopGraph private constructor(
 
         // Gate is closed: detach every callback owned by the graph before stopping runtime controllers.
         runCatching { player.streamWarmer = null }
+        runCatching { player.metadataEnricher = null }
+        runCatching { player.onDecoderFailure = null }
         runCatching { yt.onUnauthorized = null }
         accounts?.let { a ->
             runCatching { a.auth.onNotice = null }
@@ -836,6 +929,17 @@ class DesktopGraph private constructor(
             xlog("desktop: player shutdown timed out after $PLAYER_SHUTDOWN_TIMEOUT_MS ms")
         } else if (playerResult.isFailure) {
             recordFailure("player shutdown", playerResult.exceptionOrNull() ?: IllegalStateException("player shutdown"))
+        }
+        try {
+            val enricherResult = withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) {
+                metadataEnricher.closeAndJoin()
+            }
+            if (enricherResult == null) {
+                ok = false
+                xlog("desktop: metadata enricher close timed out after $CONTROLLER_SHUTDOWN_TIMEOUT_MS ms")
+            }
+        } catch (t: Throwable) {
+            recordFailure("metadata enricher close", t)
         }
         try {
             val downloadsResult = withTimeoutOrNull(DOWNLOADS_SHUTDOWN_TIMEOUT_MS) {
@@ -1018,6 +1122,9 @@ class DesktopGraph private constructor(
         /** Default bound for the whole blocking/suspending shutdown (player wait + engine + HTTP + prefs). */
         const val DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000L
 
+        /** Small coalescing window for decoder failure re-probes (off UI, only confirmed lost bits revoke). */
+        internal const val DECODER_REPROBE_DEBOUNCE_MS = 50L
+
         const val PREF_AUDIO_VOLUME = "audio.volume"
         const val PREF_AUDIO_QUALITY = "audio.quality"
 
@@ -1051,6 +1158,12 @@ class DesktopGraph private constructor(
             innerTubeFactory: (HttpClient, Prefs, JsChallengeSolver?) -> InnerTube = { http, prefs, solver ->
                 InnerTube(http, prefs, solver)
             },
+            decoderMaskProvider: (AudioEngine) -> Int = { engine ->
+                if (engine is UnavailableAudioEngine) 0 else probeDesktopDecoders(engine)
+            },
+            decoderAdapterAvailable: (AudioEngine) -> Boolean = { engine ->
+                defaultDecoderAdapterAvailable(engine)
+            },
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -1081,6 +1194,8 @@ class DesktopGraph private constructor(
             var createdAudioSettings: DesktopAudioSettings? = null
             var createdAccounts: DesktopAccountRuntime? = null
             var createdRamSecrets: DesktopSecretStore? = null
+            var createdEnricher: DesktopTrackEnricher? = null
+            var graphForDecoderFailures: DesktopGraph? = null
             val graphJob = SupervisorJob()
             val graphScope = CoroutineScope(graphJob + Dispatchers.Default)
             try {
@@ -1135,6 +1250,27 @@ class DesktopGraph private constructor(
                 }
 
                 createdEngine = engine
+                // Snapshot the decoder probe once on a worker before downloads/warm/player/restore exist. Missing/old
+                // adapters, unsupported hosts, smoke, test wrappers and an unavailable engine are deterministic; an
+                // unavailable engine always yields mask 0 (never A's WebM fallback for unknown wrappers).
+                val initialMask: Int
+                val adapterAvailable: Boolean
+                if (engine is UnavailableAudioEngine) {
+                    initialMask = 0
+                    adapterAvailable = false
+                } else if (smoke) {
+                    initialMask = WEBM_OPUS
+                    adapterAvailable = false
+                } else {
+                    val probed = runBlocking(Dispatchers.IO) {
+                        val mask = runCatching { decoderMaskProvider(engine) }.getOrDefault(0)
+                        val adapter = runCatching { decoderAdapterAvailable(engine) }.getOrDefault(false)
+                        mask to adapter
+                    }
+                    initialMask = probed.first
+                    adapterAvailable = probed.second
+                }
+                val decoderMaskFlow = MutableStateFlow(initialMask)
                 // Audio settings are restored on a worker thread before the player exists (smoke skips enumeration).
                 val audioSettings = DesktopAudioSettings(
                     engine = engine,
@@ -1166,6 +1302,8 @@ class DesktopGraph private constructor(
                     http = http,
                     qualityProvider = { createdPlayer?.quality ?: Quality.AUTO },
                     toast = { message -> createdPlayer?.showToast(message) },
+                    maskProvider = { decoderMaskFlow.value },
+                    onDecoderRuntimeFailure = { format -> graphForDecoderFailures?.requestDecoderReprobe(format) },
                 )
                 createdDownloads = downloads
 
@@ -1194,6 +1332,27 @@ class DesktopGraph private constructor(
                     }
                     createdPlayer = p
                 }
+                // One metadata enricher wired to the shared catalog/session; attached before the first open/restore.
+                val enricher = DesktopTrackEnricher(
+                    scope = graphScope,
+                    generation = { yt.catalogGeneration },
+                    language = { Lang.current },
+                    lookup = { videoId -> yt.lookupTrack(videoId) },
+                    artist = { artistId -> yt.trackArtist(artistId) },
+                    findArtist = { name -> yt.findTrackArtist(name) },
+                    nowMs = { Platform.monoMs() },
+                    boundLookup = { videoId, generation, language ->
+                        yt.lookupTrack(videoId, expectedGeneration = generation, language = language)
+                    },
+                    boundArtist = { artistId, generation, language ->
+                        yt.trackArtist(artistId, expectedGeneration = generation, language = language)
+                    },
+                    boundFindArtist = { name, generation, language ->
+                        yt.findTrackArtist(name, expectedGeneration = generation, language = language)
+                    },
+                )
+                createdEnricher = enricher
+                player.metadataEnricher = enricher
                 // Bind the current tracker and every rotated boundary tracker to the player.
                 personalization.bindTracker { tracker -> createdPlayer?.attachChoiceTracker(tracker) }
 
@@ -1259,7 +1418,15 @@ class DesktopGraph private constructor(
                 val secrets: DesktopSecretStore = session?.secrets ?: InMemorySecretStore().also {
                     createdRamSecrets = it
                 }
-                return DesktopGraph(
+                // Last activation: publish stream support only after writer/reader/store wiring exists. Mask off /
+                // legacy seam / unavailable engine keep false/false so streams stay on WebM/Opus.
+                val initialSupport = if (adapterAvailable && engine !is UnavailableAudioEngine) {
+                    streamSupportForMask(initialMask)
+                } else {
+                    StreamSupport(aacLc = false, heAac = false)
+                }
+                runCatching { yt.setStreamSupport(initialSupport) }
+                val graph = DesktopGraph(
                     profileDir = dir,
                     prefs = prefs,
                     secrets = secrets,
@@ -1286,13 +1453,21 @@ class DesktopGraph private constructor(
                     graphScope = graphScope,
                     smoke = smoke,
                     solverFailure = observedSolver?.failed,
+                    decoderMaskFlow = decoderMaskFlow,
+                    decoderAdapterAvailable = adapterAvailable,
+                    decoderMaskProvider = decoderMaskProvider,
+                    metadataEnricher = enricher,
                 )
+                graphForDecoderFailures = graph
+                return graph
             } catch (t: Throwable) {
                 // Same ownership ordering as normal shutdown, mirrored for partially created owners.
                 runCatching {
                     runBlocking(Dispatchers.IO) {
                         withContext(NonCancellable) {
                             runCatching { createdPlayer?.streamWarmer = null }
+                            runCatching { createdPlayer?.metadataEnricher = null }
+                            runCatching { createdPlayer?.onDecoderFailure = null }
                             runCatching { createdAccounts?.let { a ->
                                 a.auth.onNotice = null
                                 a.setNoticeHandler(null)
@@ -1319,6 +1494,12 @@ class DesktopGraph private constructor(
                             if (player != null) {
                                 runCatching {
                                     withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) { runCatching { player.shutdown() } }
+                                }
+                            }
+                            val enricher = createdEnricher
+                            if (enricher != null) {
+                                runCatching {
+                                    withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { enricher.closeAndJoin() }
                                 }
                             }
                             val downloads = createdDownloads
@@ -1460,6 +1641,8 @@ class DesktopGraph private constructor(
             init: DownloadsInitState,
             engineUnavailableReason: String?,
             deviceErrorCode: Int?,
+            mask: Int = WEBM_OPUS,
+            adapterAvailable: Boolean = false,
         ): FeatureState {
             val ru = Lang.isRu
             return when {
@@ -1477,7 +1660,19 @@ class DesktopGraph private constructor(
                     ReasonCode.HARDWARE_MISSING,
                     audioEngineDeviceErrorMessage(deviceErrorCode),
                 )
-                else -> FeatureState.Ready("Local WebM/Opus")
+                !adapterAvailable -> FeatureState.Ready("Local WebM/Opus")
+                desktopBaselineComplete(mask) -> FeatureState.Ready(desktopSupportedDetail(mask))
+                else -> {
+                    val fallback = desktopSupportedDetail(mask).ifBlank {
+                        tr("Нет поддерживаемых форматов", "No supported formats")
+                    }
+                    FeatureState.Degraded(
+                        reasonCode = ReasonCode.RUNTIME_MISSING,
+                        message = desktopFormatNotice(mask, adapterAvailable = true)
+                            ?: tr("Недоступные форматы", "Unavailable formats"),
+                        fallbackDetail = fallback,
+                    )
+                }
             }
         }
 
@@ -1502,6 +1697,30 @@ class DesktopGraph private constructor(
             return if (detail.isNullOrEmpty()) name else "$name: $detail"
         }
     }
+}
+
+/**
+ * True when [engine] is the real native XCore engine (A's internal marker interface) and the loaded DLL exports
+ * the new decoder-probe symbols. Unknown test wrappers (e.g. CountingEngine) and an old WebM-only DLL stay on the
+ * conservative legacy seam with only the WebM bit; an unavailable engine is handled by the caller as mask 0.
+ */
+private val nativeEngineMarkerClass: Class<*>? by lazy {
+    runCatching { Class.forName("win.milmanart.xmusic.audio.XCoreEngineHandle") }.getOrNull()
+}
+
+private val nativeDecoderSymbolsPresent: Boolean by lazy {
+    // A missing cached-probe symbol returns RUNTIME_MISSING from A's backend; a present symbol fails with an I/O or
+    // invalid code on this synthetic non-existent path without touching any user file.
+    val probe = runCatching {
+        probeCachedAudio(java.nio.file.Paths.get("xmusic-decoder-adapter-symbol-probe"), 1L)
+    }.getOrNull()
+    probe != null && probe.error != PROBE_OK && probe.error != PROBE_RUNTIME_MISSING
+}
+
+private fun defaultDecoderAdapterAvailable(engine: AudioEngine): Boolean {
+    if (engine is UnavailableAudioEngine) return false
+    val marker = nativeEngineMarkerClass ?: return false
+    return marker.isInstance(engine) && nativeDecoderSymbolsPresent
 }
 
 /**

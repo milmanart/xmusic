@@ -243,7 +243,7 @@ class DesktopDownloadsTest {
                 recovered.closeAndJoin()
             }
 
-            // Corrupt index: quarantined, library starts empty and orphan files are cleaned up.
+            // Corrupt index: quarantined, library starts empty and the orphaned media is preserved for recovery.
             Files.write(downloads.resolve("index.json"), "{ not json".toByteArray())
             val reopened = store(dir, { _, _, _, _ -> error("no downloads expected") })
             try {
@@ -253,9 +253,27 @@ class DesktopDownloadsTest {
                     s.filter { it.fileName.toString().startsWith("index.json.corrupt-") }.count()
                 }
                 assertEquals(1L, quarantined, "corrupt index must be moved aside")
-                assertFalse(Files.exists(audioFile(dir, "keep")), "orphan audio is cleaned after index loss")
+                assertTrue(Files.exists(audioFile(dir, "keep")), "orphaned audio must be preserved after index loss")
+                assertTrue(
+                    Files.exists(downloads.resolve(DesktopDownloads.RECOVERY_MARKER_NAME)),
+                    "malformed index quarantine must leave a persistent recovery marker",
+                )
             } finally {
                 reopened.closeAndJoin()
+            }
+
+            // Restart safety: the persistent recovery marker keeps orphaned media isolated across every startup.
+            val restarted = store(dir, { _, _, _, _ -> error("no downloads expected") })
+            try {
+                assertEquals(DownloadsInitState.READY, restarted.awaitInitialized())
+                assertTrue(restarted.state.value.saved.isEmpty())
+                assertTrue(
+                    Files.exists(audioFile(dir, "keep")),
+                    "restart must not sweep isolated media while the recovery marker exists",
+                )
+                assertTrue(Files.exists(downloads.resolve(DesktopDownloads.RECOVERY_MARKER_NAME)))
+            } finally {
+                restarted.closeAndJoin()
             }
         } finally {
             deleteRecursively(dir)

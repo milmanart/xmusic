@@ -761,6 +761,7 @@ private fun DesktopApplicationContent(
         val accountUiValue by accountUiFlow.collectAsState()
         val keysUiState by graph.hotkeyController.keysUi.collectAsState()
         val playbackQuality by graph.playbackQuality.collectAsState()
+        val decoderMask by graph.decoderMask.collectAsState()
         val ytSyncOfferFlow = remember(graph) { accounts?.ytSyncOffer ?: MutableStateFlow(YtSyncOfferUi()) }
         val ytSyncOffer by ytSyncOfferFlow.collectAsState()
         val audioControlsAvailable = graph.engine !is UnavailableAudioEngine && !smoke
@@ -799,6 +800,10 @@ private fun DesktopApplicationContent(
             onOpenExternalLink = openExternal,
             onThemeChanged = { next -> themePref = next },
             systemDark = systemDarkForUi,
+            formats = desktopFormatLabels(decoderMask, graph.decoderAdapterAvailable),
+            formatNotice = desktopFormatNotice(decoderMask, graph.decoderAdapterAvailable),
+            previewArtist = { artistId -> graph.previewArtist(artistId) },
+            folder = null,
         )
         val googleSignInCallback: (suspend (String?) -> Result<String>)? = if (
             accounts != null && graph.connect != null && accounts.googleConfigured
