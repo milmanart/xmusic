@@ -88,7 +88,7 @@ internal object SmtcJniCalls : SmtcCalls {
             playing = state.playing,
             positionMs = state.positionMs,
             durationMs = state.durationMs,
-            canNext = true,
+            canNext = state.canNext,
             canPrev = true,
             canSeek = state.durationMs > 0L,
         )
@@ -211,7 +211,7 @@ class WindowsSmtcBridge internal constructor(
     /** Entry point for the native button handler (called from a native worker/delegate thread). */
     @Suppress("unused")
     fun onButton(code: Int, value: Long) {
-        val h = synchronized(lock) { if (closed) null else handlers } ?: return
+        val h = synchronized(lock) { if (closed || failed) null else handlers } ?: return
         runCatching {
             when (code) {
                 0 -> h.onPlay()

@@ -49,11 +49,12 @@ import win.milmanart.xmusic.ui.trackTextInputFocus
  *
  * Covers the desktop-specific surfaces that are intentionally opt-in:
  * - Connect broker address (validated, saved to `prefs.json`; endpoint changes apply after a restart);
- * - OS-global hotkeys (`hotkeys.enabled`, registered immediately on IO, conflicts reported and rolled back);
- * - close-to-tray (only offered when the tray icon is really installed).
+ * - close-to-tray (only offered when the tray icon is really installed);
+ * - status-only rows for unsupported OS bridges (the global hotkey editor lives in the Hotkeys tab and is owned by
+ *   [DesktopHotkeyController] in the graph).
  *
- * Capability rows for the OS bridges are always shown so an unavailable surface explains its reason instead of
- * offering a dead switch. Disk writes and native hotkey registration run on `Dispatchers.IO`, never on the EDT.
+ * Capability rows for unsupported bridges are shown so an unavailable surface explains its reason instead of
+ * offering a dead switch. Disk writes run on `Dispatchers.IO`, never on the EDT.
  */
 @Composable
 fun DesktopSettingsCard(graph: DesktopGraph) {
@@ -67,39 +68,7 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
 
     var brokerUrl by remember { mutableStateOf(prefs.get(DesktopConnectConfig.PREF_URL).orEmpty()) }
     var connectNote by remember { mutableStateOf<String?>(null) }
-    var hotkeysBusy by remember { mutableStateOf(false) }
-    var hotkeyError by remember { mutableStateOf<String?>(null) }
     var closeToTray by remember { mutableStateOf(prefs.get(PREF_CLOSE_TO_TRAY) == "1") }
-    val hotkeysActive = snapshot[FeatureKey.GLOBAL_HOTKEYS] is FeatureState.Ready
-
-    fun toggleHotkeys(on: Boolean) {
-        if (hotkeysBusy) return
-        hotkeysBusy = true
-        hotkeyError = null
-        scope.launch {
-            val error = withContext(Dispatchers.IO) {
-                if (!on) {
-                    prefs.put(PREF_HOTKEYS_ENABLED, null)
-                    integration.hotkeys.unregisterAll()
-                    null
-                } else {
-                    val ok = integration.hotkeys.register(
-                        DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) },
-                    )
-                    if (ok) {
-                        prefs.put(PREF_HOTKEYS_ENABLED, "1")
-                        null
-                    } else {
-                        prefs.put(PREF_HOTKEYS_ENABLED, null)
-                        integration.hotkeys.failureReason ?: "registration failed"
-                    }
-                }
-            }
-            hotkeyError = error
-            hotkeysBusy = false
-            graph.refreshIntegrationCapabilities()
-        }
-    }
 
     Card(tr("Компьютер", "Desktop")) {
         // ---- Connect broker (opt-in; endpoint changes take effect after restart) ----
@@ -176,7 +145,7 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
         }
         Spacer(Modifier.height(14.dp))
 
-        // ---- Global hotkeys (opt-in; no dead switch when unavailable; state is derived from capabilities) ----
+        // ---- Global hotkeys: status-only here; the editor lives in the Hotkeys tab supplied by the UI contract ----
         val switchColors = SwitchDefaults.colors(
             checkedThumbColor = x.bg,
             checkedTrackColor = x.primary,
@@ -184,41 +153,14 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
             uncheckedTrackColor = x.surfaceContainerHigh,
             uncheckedBorderColor = x.outlineVariant,
         )
-        if (integration.hotkeys.isSupported) {
-            SetRow(
-                tr("Глобальные горячие клавиши", "Global hotkeys"),
-                tr(
-                    "Ctrl+Alt+Пробел — плей/пауза, Ctrl+Alt+←/→ — предыдущий/следующий трек",
-                    "Ctrl+Alt+Space — play/pause, Ctrl+Alt+←/→ — previous/next track",
-                ),
-            ) {
-                Switch(
-                    checked = hotkeysActive,
-                    enabled = !hotkeysBusy,
-                    onCheckedChange = { on -> toggleHotkeys(on) },
-                    colors = switchColors,
-                )
-            }
-            hotkeyError?.let { reason ->
-                Spacer(Modifier.height(4.dp))
-                StatusLine(tr("Не удалось зарегистрировать: $reason", "Could not register: $reason"))
-            }
-            if (!hotkeysActive) {
-                Spacer(Modifier.height(4.dp))
-                CapabilityStatusRow(
-                    tr("Состояние горячих клавиш", "Hotkey status"),
-                    snapshot[FeatureKey.GLOBAL_HOTKEYS],
-                    testTag = "desktop-capability-GLOBAL_HOTKEYS",
-                )
-            }
-        } else {
+        if (!integration.hotkeys.isSupported) {
             CapabilityStatusRow(
                 tr("Глобальные горячие клавиши", "Global hotkeys"),
                 snapshot[FeatureKey.GLOBAL_HOTKEYS],
                 testTag = "desktop-capability-GLOBAL_HOTKEYS",
             )
+            Spacer(Modifier.height(6.dp))
         }
-        Spacer(Modifier.height(6.dp))
 
         // ---- Close to tray ----
         val tray = integration.tray
@@ -271,12 +213,4 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
     }
 }
 
-private const val PREF_HOTKEYS_ENABLED = "hotkeys.enabled"
 private const val PREF_CLOSE_TO_TRAY = "ui.closeToTray"
-
-/** Default global shortcuts (also used by Main at startup when `hotkeys.enabled=1`). */
-internal val DESKTOP_HOTKEYS: Map<String, (win.milmanart.xmusic.player.Player) -> () -> Unit> = linkedMapOf(
-    "Ctrl+Alt+Space" to { p -> { p.toggle() } },
-    "Ctrl+Alt+Right" to { p -> { p.next() } },
-    "Ctrl+Alt+Left" to { p -> { p.prev() } },
-)

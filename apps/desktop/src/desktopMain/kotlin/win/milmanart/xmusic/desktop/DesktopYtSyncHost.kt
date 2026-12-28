@@ -3,32 +3,39 @@ package win.milmanart.xmusic.desktop
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectException
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.YtSyncOfferUi
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Desktop side of the E2EE YouTube Music session transfer (`yt.sync.req` / `yt.sync.res` / `yt.sync.ack`):
  *
  * - **Sender (PC -> Phone):** [show] offers a short-lived QR (`ui`), seals the stored cookies for the one device
- *   that scans it and wipes the one-time key on [cancel]/expiry.
- * - **Receiver (Phone -> PC):** [receiveFromUri] parses a phone QR, asks the phone over Connect for the sealed
- *   session, decrypts it locally and hands the cookie header to [onCookiesReceived].
+ *   that scans it and wipes the one-time key on [cancel]/expiry. Expiry drops the URI and wipes the key while the
+ *   sheet shows "Code expired"; late operations from an old offer can never send data to a later recipient.
+ * - **Receiver (Phone -> PC):** [receiveFromUri] parses a phone QR, checks the live linked/ready Connect session and
+ *   ticket, asks the phone for the sealed session, decrypts it locally and hands the cookie header to
+ *   [onCookiesReceived]. Failures are reduced to fixed localized messages and stable ACK categories.
  */
-class DesktopYtSyncHost(
+open class DesktopYtSyncHost(
     private val connect: ConnectClient,
     private val scope: CoroutineScope,
     private val cookiesProvider: () -> String?,
     private val onCookiesReceived: suspend (String) -> Boolean,
+    private val sessionIdentity: () -> Any? = { null },
 ) {
     /** Convenience wiring against [DesktopYouTubeAuth] (sender reads persisted cookies, receiver applies them). */
     constructor(connect: ConnectClient, scope: CoroutineScope, auth: DesktopYouTubeAuth) : this(
@@ -36,15 +43,22 @@ class DesktopYtSyncHost(
         scope = scope,
         cookiesProvider = { auth.currentCookieHeader() },
         onCookiesReceived = { auth.applySyncedCookies(it) },
+        sessionIdentity = { auth.sessionEpoch },
     )
 
     private val lock = Any()
+    private val receiveInFlight = AtomicBoolean(false)
     private var offer: YtSyncOffer? = null
     private var expiresAtMs = 0L
     private var sent = false
     private var done = false
     private var failure: String? = null
+    private var expectedRecipient: String? = null
     private var ticker: Job? = null
+    private var offerGeneration = 0L
+    private var offerSessionIdentity: Any? = null
+    private var offerTicket: ConnectClient.SyncSession? = null
+    private var stopped = false
     internal var nowMs: () -> Long = { Platform.nowMs() }
 
     private val _ui = MutableStateFlow(YtSyncOfferUi())
@@ -53,90 +67,203 @@ class DesktopYtSyncHost(
     /** Wires the Connect handlers; safe to call more than once. */
     fun start() {
         connect.onYtSyncRequest = ::onRequest
-        connect.onYtSyncAck = { _, sid, ok, error -> onAck(sid, ok, error) }
+        connect.onYtSyncAck = { from, sid, ok, error -> onAck(from, sid, ok, error) }
+    }
+
+    private fun failLocked(message: String) {
+        offer?.key?.fill(0)
+        offer = null
+        expiresAtMs = 0L
+        sent = false
+        done = false
+        expectedRecipient = null
+        failure = message
+        offerGeneration += 1
+    }
+
+    private fun fail(message: String) {
+        val oldTicker: Job?
+        synchronized(lock) {
+            oldTicker = ticker
+            ticker = null
+            failLocked(message)
+        }
+        oldTicker?.cancel()
+        publish()
     }
 
     /** Starts a new offer; the sheet's refresh button does the same. */
     fun show() {
+        if (stopped) return
         val state = connect.ui.value
         val deviceId = state.deviceId?.takeIf { it.isNotBlank() }
+        val storedCookies = if (state.ready) runCatching { cookiesProvider() }.getOrNull() else null
         when {
             deviceId == null || !state.linked ->
-                return fail(tr("Устройство не привязано", "This device is not linked"))
+                return fail(tr("Это устройство не привязано", "This device is not linked"))
             !state.ready ->
                 return fail(tr("Нет связи с сервером — попробуйте ещё раз", "No connection to the server — try again"))
-            !hasSession(cookiesProvider()) ->
-                return fail(tr("Сначала войдите в YouTube Music", "Sign in to YouTube Music first"))
+            !hasSession(storedCookies) ->
+                return fail(tr("Войдите в YouTube Music", "Sign in to YouTube Music first"))
         }
         val fresh = createYtSyncOffer(deviceId)
+        val ticket = connect.syncSession.value
+        val identity = sessionIdentity()
+        val oldTicker: Job?
+        val gen: Long
         synchronized(lock) {
+            if (stopped) {
+                fresh.key.fill(0)
+                return
+            }
+            oldTicker = ticker
             offer?.key?.fill(0)
             offer = fresh
             expiresAtMs = nowMs() + TTL_MS
             sent = false
             done = false
             failure = null
+            expectedRecipient = null
+            offerGeneration += 1
+            gen = offerGeneration
+            offerSessionIdentity = identity
+            offerTicket = ticket
+            ticker = null
         }
+        oldTicker?.cancel()
         publish()
-        ticker?.cancel()
-        ticker = scope.launch {
+        val newTicker = scope.launch {
             while (true) {
                 delay(1_000)
-                val finished = synchronized(lock) { offer == null || done || nowMs() >= expiresAtMs }
-                publish()
-                if (finished) break
+                var next: YtSyncOfferUi? = null
+                var stop = false
+                synchronized(lock) {
+                    if (offer !== fresh || offerGeneration != gen || stopped) {
+                        stop = true
+                    } else if (done) {
+                        stop = true
+                    } else if (!liveReadyLocked(fresh, gen)) {
+                        offer?.key?.fill(0)
+                        offer = null
+                        expiresAtMs = 0L
+                        sent = false
+                        done = false
+                        expectedRecipient = null
+                        failure = null
+                        offerGeneration += 1
+                        next = snapshotLocked()
+                        stop = true
+                    } else if (nowMs() >= expiresAtMs) {
+                        // Expiry removes the offer material entirely; the sheet still renders "Code expired".
+                        offer?.key?.fill(0)
+                        offer = null
+                        expiresAtMs = 0L
+                        sent = false
+                        done = false
+                        expectedRecipient = null
+                        failure = null
+                        offerGeneration += 1
+                        next = snapshotLocked()
+                        stop = true
+                    } else {
+                        next = snapshotLocked()
+                    }
+                }
+                next?.let { _ui.value = it }
+                if (stop) break
+            }
+        }
+        synchronized(lock) {
+            if (offer === fresh && offerGeneration == gen) {
+                ticker?.cancel()
+                ticker = newTicker
+            } else {
+                newTicker.cancel()
             }
         }
     }
 
     /** Ends the offer; its key never outlives the code on screen. */
     fun cancel() {
-        ticker?.cancel()
-        ticker = null
+        val oldTicker: Job?
         synchronized(lock) {
+            oldTicker = ticker
+            ticker = null
             offer?.key?.fill(0)
             offer = null
+            expiresAtMs = 0L
             sent = false
             done = false
             failure = null
+            expectedRecipient = null
+            offerGeneration += 1
         }
+        oldTicker?.cancel()
         publish()
     }
 
-    /** Test hook: the live one-time key of the current offer, so tests can assert it is wiped on [cancel]. */
-    internal fun activeOfferKeyForTest(): ByteArray? = synchronized(lock) { offer?.key }
-
-    private fun fail(message: String) {
-        ticker?.cancel()
-        ticker = null
+    /** Shutdown: stops every timer and wipes any offer material without publishing late state. */
+    internal fun stop() {
+        val oldTicker: Job?
         synchronized(lock) {
+            stopped = true
+            oldTicker = ticker
+            ticker = null
             offer?.key?.fill(0)
             offer = null
+            expiresAtMs = 0L
             sent = false
             done = false
-            failure = message
+            failure = null
+            expectedRecipient = null
+            offerGeneration += 1
         }
-        publish()
+        oldTicker?.cancel()
+        _ui.value = YtSyncOfferUi()
+    }
+
+    /** Test hook: the live one-time key of the current offer, so tests can assert it is wiped on [cancel]/expiry. */
+    internal fun activeOfferKeyForTest(): ByteArray? = synchronized(lock) { offer?.key }
+
+    private fun liveReadyLocked(token: YtSyncOffer, generation: Long): Boolean {
+        if (stopped || offer !== token || offerGeneration != generation) return false
+        val state = connect.ui.value
+        val deviceId = state.deviceId?.takeIf { it.isNotBlank() } ?: return false
+        if (!state.linked || !state.ready || deviceId != token.deviceId) return false
+        if (connect.syncSession.value !== offerTicket) return false
+        val ticket = offerTicket ?: return false
+        if (!connect.isCurrent(ticket)) return false
+        return sessionIdentity() == offerSessionIdentity
     }
 
     private fun onRequest(from: String, reqId: Int, sid: String, challenge: String) {
         val deviceId: String
         val key: ByteArray
+        val token: YtSyncOffer
+        val generation: Long
         synchronized(lock) {
             val held = offer
-            if (held == null || sent || done || nowMs() >= expiresAtMs || !sameSid(held.sid, sid)) {
+            val valid = held != null && !sent && !done && !stopped &&
+                nowMs() < expiresAtMs && sameSid(held.sid, sid) &&
+                from.isNotBlank() && from != held.deviceId &&
+                liveReadyLocked(held, offerGeneration)
+            if (!valid) {
                 scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
                 return
             }
+            val h = held
             // One request per code: the key is spent here even if sealing fails below. The request works on its
             // own copy, so a cancel or refresh that wipes the offer's key cannot clear the material mid-seal.
-            deviceId = held.deviceId
-            key = held.key.copyOf()
+            deviceId = h.deviceId
+            key = h.key.copyOf()
+            token = h
+            generation = offerGeneration
             sent = true
+            expectedRecipient = from
         }
         publish()
         try {
-            val cookies = cookiesProvider()
+            val cookies = runCatching { cookiesProvider() }.getOrNull()
             if (!hasSession(cookies)) {
                 scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
                 return
@@ -147,69 +274,146 @@ class DesktopYtSyncHost(
                 scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
                 return
             }
-            scope.launch { connect.sendYtSyncRes(from, reqId, sid, nonce = sealed.first, ct = sealed.second) }
+            // A cancel/refresh, logout, 401 or connect change while sealing retires the old operation.
+            val stillValid = synchronized(lock) {
+                liveReadyLocked(token, generation) && expectedRecipient == from && !done
+            }
+            if (stillValid) {
+                scope.launch { connect.sendYtSyncRes(from, reqId, sid, nonce = sealed.first, ct = sealed.second) }
+            }
         } finally {
             key.fill(0)
         }
     }
 
-    private fun onAck(sid: String, ok: Boolean, error: String) {
+    private fun onAck(from: String, sid: String, ok: Boolean, error: String) {
+        var oldTicker: Job? = null
         synchronized(lock) {
             val held = offer ?: return
+            if (done || !sent) return
+            if (expectedRecipient == null || expectedRecipient != from) return
             if (!sameSid(held.sid, sid)) return
             if (ok) {
+                // Done is enough for the sheet to close; remove the offer material immediately.
+                held.key.fill(0)
+                offer = null
+                expiresAtMs = 0L
+                sent = false
+                expectedRecipient = null
                 done = true
                 failure = null
+                offerGeneration += 1
+                oldTicker = ticker
+                ticker = null
             } else {
-                failure = error.ifBlank { "save_failed" }
+                failure = normalizeAckError(error)
             }
         }
+        oldTicker?.cancel()
         publish()
     }
 
-    private fun publish() {
-        _ui.value = synchronized(lock) {
-            val held = offer
-            YtSyncOfferUi(
-                uri = held?.uri,
-                remainingSec = if (held == null) 0 else ((expiresAtMs - nowMs()) / 1_000).coerceAtLeast(0).toInt(),
-                sent = sent,
-                done = done,
-                error = failure,
-            )
+    private fun normalizeAckError(error: String): String {
+        val clean = error.trim().lowercase()
+        return when (clean) {
+            "save_failed", "expired", "not_signed_in", "cancelled", "not_xmusic", "invalid_qr", "invalid_uri", "bad_qr" -> clean
+            else -> "save_failed"
         }
+    }
+
+    private fun snapshotLocked(): YtSyncOfferUi {
+        val held = offer
+        return YtSyncOfferUi(
+            uri = held?.uri,
+            remainingSec = if (held == null || expiresAtMs <= 0L) 0 else ((expiresAtMs - nowMs()) / 1_000).coerceAtLeast(0).toInt(),
+            sent = sent,
+            done = done,
+            error = failure,
+        )
+    }
+
+    private fun publish() {
+        val snapshot = synchronized(lock) { snapshotLocked() }
+        _ui.value = snapshot
+    }
+
+    private class ReceiveFailure(val code: String, message: String) : Exception(message)
+
+    private fun receiveErrorMessage(): String =
+        tr("Не удалось получить сессию. Обновите код и повторите попытку", "Could not receive the session. Refresh the code and try again")
+
+    private fun notXmusicMessage(): String = tr("Это не QR-код xMusic", "This is not an xMusic QR code")
+
+    private fun stableAckCategory(t: Throwable): String = when (t) {
+        is ReceiveFailure -> t.code
+        is ConnectException -> when (t.code) {
+            "expired", "not_signed_in", "replay", "offline" -> t.code
+            else -> "failed"
+        }
+        else -> "failed"
+    }
+
+    private suspend fun verifyLive(payload: YtSyncPayload, myDid: String, ticket: ConnectClient.SyncSession) {
+        val ui = connect.ui.value
+        if (!ui.linked || !ui.ready) throw ReceiveFailure("not_ready", receiveErrorMessage())
+        val currentDid = ui.deviceId?.takeIf { it.isNotBlank() }
+        if (currentDid == null || currentDid != myDid) throw ReceiveFailure("not_ready", receiveErrorMessage())
+        if (payload.deviceId == currentDid) throw ReceiveFailure("self", receiveErrorMessage())
+        if (connect.syncSession.value !== ticket || !connect.isCurrent(ticket)) {
+            throw ReceiveFailure("stale", receiveErrorMessage())
+        }
+        if (!currentCoroutineContext().isActive) throw CancellationException("cancelled")
     }
 
     /**
      * Phone -> PC: scans a phone's `xmusic://yt-sync` QR, requests the sealed session over Connect and applies it.
-     * The ephemeral key and challenge are wiped/one-shot; the returned cookie header is never logged.
+     * The ephemeral key and challenge are wiped/one-shot; the returned cookie header is never logged. Failures
+     * return fixed localized messages and send only a stable category in `yt.sync.ack`.
      */
-    suspend fun receiveFromUri(rawUri: String): Result<String> {
+    open suspend fun receiveFromUri(rawUri: String): Result<String> {
         val payload = parseYtSyncUri(rawUri)
-            ?: return Result.failure(IllegalStateException(tr("Это не QR-код xMusic", "This is not an xMusic QR code")))
+            ?: return Result.failure(IllegalStateException(notXmusicMessage()))
+        if (!receiveInFlight.compareAndSet(false, true)) {
+            payload.key.fill(0)
+            return Result.failure(IllegalStateException(receiveErrorMessage()))
+        }
         var gotRes = false
-        return try {
+        try {
+            val ui = connect.ui.value
+            val myDid = ui.deviceId?.takeIf { it.isNotBlank() }
+                ?: throw ReceiveFailure("not_ready", receiveErrorMessage())
+            if (!ui.linked || !ui.ready) throw ReceiveFailure("not_ready", receiveErrorMessage())
+            if (payload.deviceId == myDid) throw ReceiveFailure("self", receiveErrorMessage())
+            val ticket = connect.syncSession.value
+                ?: throw ReceiveFailure("not_ready", receiveErrorMessage())
+            if (!connect.isCurrent(ticket)) throw ReceiveFailure("stale", receiveErrorMessage())
+            if (!currentCoroutineContext().isActive) throw CancellationException("cancelled")
             val challengeBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(challengeBytes)
-            val (nonce, ct) = connect.requestYtSync(payload.deviceId, payload.sid, challenge).getOrThrow()
+            val response = connect.requestYtSync(payload.deviceId, payload.sid, challenge)
+            // The request reached the peer round-trip boundary (response or server error): failures send an ACK
+            // with a stable category, while ok=true is sent only after cookies were actually applied.
             gotRes = true
-            val myDid = connect.ui.value.deviceId?.takeIf { it.isNotBlank() }
-                ?: throw IllegalStateException(tr("Устройство не привязано", "This device is not linked"))
+            val (nonce, ct) = response.getOrThrow()
+            // Live linked/ready/device and the exact same Connect ticket must still hold before decryption/apply.
+            verifyLive(payload, myDid, ticket)
             val cookie = decryptYtSync(payload.key, payload.sid, payload.deviceId, myDid, challenge, nonce, ct)
+            verifyLive(payload, myDid, ticket)
             if (!onCookiesReceived(cookie)) {
-                throw IllegalStateException(tr("Не удалось сохранить сессию в хранилище", "Could not save session to storage"))
+                throw ReceiveFailure("save_failed", receiveErrorMessage())
             }
             runCatching { connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true) }
-            Result.success(cookie)
+            return Result.success(cookie)
         } catch (e: CancellationException) {
             if (gotRes) runCatching { connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = "cancelled") }
             throw e
         } catch (e: Throwable) {
-            val msg = e.message ?: tr("Не удалось получить сессию с другого устройства", "Could not get the session from the other device")
-            if (gotRes) runCatching { connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = msg) }
-            Result.failure(IllegalStateException(msg))
+            val category = stableAckCategory(e)
+            if (gotRes) runCatching { connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = category) }
+            return Result.failure(IllegalStateException(receiveErrorMessage()))
         } finally {
             payload.key.fill(0)
+            receiveInFlight.set(false)
         }
     }
 

@@ -1,0 +1,659 @@
+package win.milmanart.xmusic.desktop
+
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.websocket.WebSockets
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import win.milmanart.xmusic.Lang
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.DeviceInfo
+import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.innertube.YouTubeAccountInfo
+import win.milmanart.xmusic.tr
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class DesktopAccountRuntimeTest {
+    private class FakeSecretStore(
+        var stored: String? = null,
+        override val isPersistent: Boolean = true,
+    ) : DesktopSecretStore {
+        val getCalls = AtomicInteger()
+        val putCalls = AtomicInteger()
+        val clearCalls = AtomicInteger()
+        var failClearCount = 0
+        var failPut = false
+
+        override fun get(): String? {
+            getCalls.incrementAndGet()
+            return stored
+        }
+
+        override fun put(json: String) {
+            putCalls.incrementAndGet()
+            if (failPut) throw IllegalStateException("simulated put failure")
+            stored = json
+        }
+
+        override fun clear() {
+            clearCalls.incrementAndGet()
+            if (failClearCount > 0) {
+                failClearCount--
+                throw IllegalStateException("simulated clear failure")
+            }
+            stored = null
+        }
+
+        override fun close() = Unit
+    }
+
+    private class FakeYt(private val client: HttpClient = HttpClient()) : InnerTube(client) {
+        val http = client
+        var cookieHeader: String? = null
+        val setCookieCalls = AtomicInteger()
+        @Volatile var info: YouTubeAccountInfo? =
+            YouTubeAccountInfo("Test User", "user@example.com", "@testuser", null)
+        @Volatile var probeResult = false
+        @Volatile var accountGate: CompletableDeferred<Unit>? = null
+        @Volatile var probeGate: CompletableDeferred<Unit>? = null
+        @Volatile var probeEntered: CompletableDeferred<Unit>? = null
+        val accountCalls = AtomicInteger()
+        val probeCalls = AtomicInteger()
+
+        override fun setCookie(raw: String?) {
+            setCookieCalls.incrementAndGet()
+            cookieHeader = raw
+            super.setCookie(raw)
+        }
+
+        override suspend fun accountInfo(): YouTubeAccountInfo? {
+            accountCalls.incrementAndGet()
+            accountGate?.await()
+            return if (cookieHeader == null) null else info
+        }
+
+        override suspend fun probePremium(probeVideoId: String): Boolean {
+            probeCalls.incrementAndGet()
+            probeEntered?.complete(Unit)
+            probeGate?.await()
+            return if (cookieHeader == null) false else probeResult
+        }
+    }
+
+    private class MemoryPrefs : Prefs {
+        private val values = LinkedHashMap<String, String>()
+        @Synchronized override fun get(key: String): String? = values[key]
+        @Synchronized override fun put(key: String, value: String?) {
+            if (value == null) values.remove(key) else values[key] = value
+        }
+    }
+
+    private fun tempDir(): Path = Files.createTempDirectory("xmusic-acc-runtime-test-")
+    private fun delete(dir: Path) {
+        if (!Files.exists(dir)) return
+        Files.walk(dir).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } }
+    }
+
+    private suspend fun awaitTrue(timeoutMs: Long = 4_000, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (condition()) return true
+            delay(15)
+        }
+        return condition()
+    }
+
+    private suspend fun withLang(lang: String, block: suspend () -> Unit) {
+        val prev = Lang.current
+        Lang.set(lang)
+        try { block() } finally { Lang.set(prev) }
+    }
+
+    private fun freePort(): Int = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
+    private fun b64url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+    private fun jwt(aud: String, nonce: String): String {
+        val header = b64url("""{"alg":"none","typ":"JWT"}""".toByteArray(Charsets.UTF_8))
+        val payload = buildJsonObject {
+            put("aud", aud)
+            put("sub", "user-1")
+            put("exp", System.currentTimeMillis() / 1000L + 3600L)
+            put("nonce", nonce)
+        }.toString().toByteArray(Charsets.UTF_8)
+        return "$header.${b64url(payload)}.sig"
+    }
+
+    private fun parseQuery(url: String): Map<String, String> {
+        val raw = runCatching { URI(url).rawQuery }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (part in raw.split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            val k = URLDecoder.decode(if (eq < 0) part else part.substring(0, eq), "UTF-8")
+            val v = if (eq < 0) "" else URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+            out[k] = v
+        }
+        return out
+    }
+
+    private fun formEncode(params: Map<String, String>): String =
+        params.entries.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+        }
+
+    private fun httpPost(url: String, body: String): Pair<Int, String> {
+        val c = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 5_000
+            readTimeout = 5_000
+            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        }
+        try {
+            c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val text = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return c.responseCode to text
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    @Test
+    fun unconfiguredConnectDoesNotLaunchBrowser() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val prefs = FilePrefs(dir.resolve("prefs.json"))
+                val browsers = AtomicInteger()
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = prefs,
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(null, null, GoogleOAuthConfig.DEFAULT_PORTS),
+                    openBrowser = { browsers.incrementAndGet(); true },
+                )
+                runtime.restoreOnce()
+                val state = runtime.youtubeCapability()
+                assertIs<FeatureState.Unavailable>(state)
+                assertFalse(state.isReady)
+                assertNotNull(runtime.accountUi.value.googleNotice)
+                assertFalse(runtime.googleConfigured)
+                val result = runtime.signInWithGoogle("challenge-1")
+                assertTrue(result.isFailure)
+                assertEquals(0, browsers.get(), "missing OAuth configuration must never open a browser")
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
+    fun challengePassedExactlyOnce() = runBlocking {
+        val dir = tempDir()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = FakeSecretStore()
+        val yt = FakeYt()
+        val solver = DesktopJsSolver(denoPath = null)
+        val port = freePort()
+        try {
+            val prefs = FilePrefs(dir.resolve("prefs.json"))
+            val config = GoogleOAuthConfig(
+                webClientId = "web-client-123.apps.googleusercontent.com",
+                desktopClientId = null,
+                ports = listOf(port),
+            )
+            val openedUrls = CopyOnWriteArrayList<String>()
+            val runtime = DesktopAccountRuntime(
+                yt = yt,
+                youtubeSecrets = store,
+                solver = solver,
+                scope = scope,
+                prefs = prefs,
+                connect = null,
+                connectConfigured = true,
+                googleConfig = config,
+                openBrowser = { url ->
+                    openedUrls += url
+                    val query = parseQuery(url)
+                    val token = jwt("web-client-123.apps.googleusercontent.com", query.getValue("nonce"))
+                    val status = httpPost(
+                        "http://127.0.0.1:$port/done",
+                        formEncode(mapOf("id_token" to token, "state" to query.getValue("state"))),
+                    ).first
+                    status == 200
+                },
+            )
+            assertTrue(runtime.googleConfigured)
+            assertTrue(runtime.signInWithGoogle("   ").isFailure, "empty challenge must be rejected")
+            assertEquals(0, openedUrls.size)
+            var issuedToken = ""
+            val result = runtime.signInWithGoogle("broker-challenge-1")
+            assertTrue(result.isSuccess, "loopback sign-in failed: ${result.exceptionOrNull()?.message}")
+            assertEquals(1, openedUrls.size, "one browser attempt per challenge")
+            val url = openedUrls.single()
+            assertEquals("broker-challenge-1", parseQuery(url)["nonce"], "Connect challenge passed unchanged")
+            assertEquals("web-client-123.apps.googleusercontent.com", parseQuery(url)["client_id"])
+            assertTrue(result.getOrNull().orEmpty().startsWith("eyJ"), "ID token returned from loopback")
+            assertEquals(1, openedUrls.size, "no second challenge/browser launch from the host")
+            runtime.stopAndJoin()
+        } finally {
+            solver.close()
+            yt.http.close()
+            scope.cancel()
+            delete(dir)
+        }
+    }
+
+    @Test
+    fun restoreRunsOnceAndLatePremiumUpgradesBadge() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val validCookie = "SAPISID=abc; __Secure-3PAPISID=def; PREF=f1=1"
+            val store = FakeSecretStore(validCookie)
+            val yt = FakeYt()
+            val gate = CompletableDeferred<Unit>()
+            yt.probeGate = gate
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val prefs = FilePrefs(dir.resolve("prefs.json"))
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = prefs,
+                    connect = null,
+                    connectConfigured = false,
+                    googleConfig = GoogleOAuthConfig(null, null, GoogleOAuthConfig.DEFAULT_PORTS),
+                )
+                runtime.restoreOnce()
+                assertTrue(awaitTrue { runtime.accountUi.value.signedIn && runtime.accountUi.value.loading })
+                val genWhileLoading = runtime.accountUi.value.sessionGeneration
+                assertTrue(runtime.accountUi.value.account == null)
+                // A second restore request is a no-op: local storage and cookie application happen exactly once.
+                runtime.restoreOnce()
+                assertEquals(1, store.getCalls.get(), "secrets restored exactly once")
+                assertEquals(1, yt.setCookieCalls.get(), "cookie applied exactly once")
+                assertEquals(1, yt.accountCalls.get())
+                assertTrue(runtime.youtubeCapability() == FeatureState.Probing)
+                yt.probeResult = true
+                gate.complete(Unit)
+                assertTrue(awaitTrue {
+                    runtime.accountUi.value.loading.not() && runtime.accountUi.value.signedIn &&
+                        runtime.accountUi.value.premium == true && runtime.accountUi.value.account != null
+                })
+                assertEquals("Test User", runtime.accountUi.value.account?.name)
+                assertTrue(runtime.accountUi.value.sessionGeneration >= genWhileLoading)
+                assertEquals(1, yt.probeCalls.get(), "no duplicate account/probe request from Main")
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
+    fun missingDenoAndRamStayLimited() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore("SAPISID=abc; __Secure-3PAPISID=def", isPersistent = false)
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val prefs = FilePrefs(dir.resolve("prefs.json"))
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = prefs,
+                    connect = null,
+                    connectConfigured = false,
+                    googleConfig = GoogleOAuthConfig(null, null, GoogleOAuthConfig.DEFAULT_PORTS),
+                )
+                runtime.restoreOnce()
+                assertTrue(awaitTrue { runtime.accountUi.value.signedIn && !runtime.accountUi.value.loading })
+                val cap = runtime.youtubeCapability()
+                assertIs<FeatureState.Degraded>(cap)
+                assertEquals(ReasonCode.RUNTIME_MISSING, cap.reasonCode)
+                assertTrue(cap.isUsable, "basic signed-in playback/library remains available")
+                assertTrue(cap.message.contains(denoSolverUnavailableMessage()), cap.message)
+                assertTrue(
+                    cap.message.contains(tr("Сеанс действует до закрытия приложения", "This session lasts until you close the app")),
+                    cap.message,
+                )
+                assertFalse(cap.isReady)
+                assertFalse(store.isPersistent)
+                assertNotNull(runtime.accountUi.value.onSignOutAll)
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
+    fun unauthorizedClearsOnlyYoutubeAndShowsOneNotice() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val validCookie = "SAPISID=abc; __Secure-3PAPISID=def"
+            val store = FakeSecretStore(validCookie)
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            DesktopTestBroker().use { broker ->
+                broker.nextIdentity("a1", "pc1")
+                val http = HttpClient { install(WebSockets) }
+                val client = ConnectClient(
+                    http = http,
+                    secrets = InMemorySecretStore(),
+                    prefs = MemoryPrefs(),
+                    device = { DeviceInfo("pc1", "windows", "model", "1.0") },
+                    urlProvider = { broker.url() },
+                    userAgent = "xMusic/test",
+                )
+                try {
+                    assertTrue(client.pair("123456").isSuccess)
+                    assertTrue(awaitTrue(5_000) { client.ui.value.ready && client.ui.value.deviceId == "pc1" })
+                    val prefs = FilePrefs(dir.resolve("prefs.json"))
+                    val runtime = DesktopAccountRuntime(
+                        yt = yt,
+                        youtubeSecrets = store,
+                        solver = solver,
+                        scope = scope,
+                        prefs = prefs,
+                        connect = client,
+                        connectConfigured = true,
+                        googleConfig = GoogleOAuthConfig(null, null, GoogleOAuthConfig.DEFAULT_PORTS),
+                    )
+                    val notices = CopyOnWriteArrayList<String>()
+                    runtime.setNoticeHandler { notices += it }
+                    runtime.restoreOnce()
+                    assertTrue(awaitTrue { runtime.accountUi.value.signedIn && !runtime.accountUi.value.loading })
+                    val genBefore = runtime.accountUi.value.sessionGeneration
+
+                    val hook = assertNotNull(yt.onUnauthorized, "DesktopYouTubeAuth must install the 401 hook")
+                    hook.invoke()
+                    assertTrue(awaitTrue { !runtime.accountUi.value.signedIn })
+                    assertEquals(
+                        listOf(tr("Сессия YouTube Music истекла — войдите снова", "YouTube Music session expired — sign in again")),
+                        notices.toList(),
+                        "401 must produce exactly one notice",
+                    )
+                    assertFalse(runtime.accountUi.value.signedIn)
+                    assertNull(runtime.accountUi.value.account)
+                    assertNull(runtime.accountUi.value.premium)
+                    assertTrue(runtime.accountUi.value.sessionGeneration > genBefore)
+                    assertNull(store.get(), "YouTube secret cleared")
+                    assertNull(yt.cookieHeader, "YouTube cookie cleared")
+                    assertTrue(client.ui.value.linked && client.ui.value.ready, "401 must not unlink Connect")
+                    val prefsText = prefs.file.toFile().takeIf { it.isFile }?.readText().orEmpty()
+                    assertFalse("SAPISID" in prefsText || "abc" in prefsText, "no session data in prefs")
+                    assertTrue(notices.none { "SAPISID" in it || "abc" in it || "def" in it })
+                    runtime.stopAndJoin()
+                } finally {
+                    runCatching { client.close() }
+                    runCatching { http.close() }
+                }
+            }
+            runCatching { solver.close() }
+            yt.http.close()
+            scope.cancel()
+            delete(dir)
+        }
+    }
+
+    @Test
+    fun cancelOr401DuringProbeCannotRestoreLogin() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val solver = DesktopJsSolver(denoPath = null)
+            val sourceCookie = "SAPISID=new; __Secure-3PAPISID=new-psid"
+            try {
+                // Cancellation during the probe must roll back the in-memory session and never persist it.
+                val store1 = FakeSecretStore()
+                val yt1 = FakeYt()
+                val entered = CompletableDeferred<Unit>()
+                val gate = CompletableDeferred<Unit>()
+                yt1.probeEntered = entered
+                yt1.probeGate = gate
+                val runtime1 = DesktopAccountRuntime(
+                    yt = yt1, youtubeSecrets = store1, solver = solver, scope = scope,
+                    prefs = FilePrefs(dir.resolve("p1.json")), connect = null, connectConfigured = false,
+                )
+                val attempt = async { runCatching { runtime1.auth.applyCookies(sourceCookie) } }
+                withTimeout(3_000) { entered.await() }
+                assertTrue(runtime1.auth.state.value.loading)
+                attempt.cancelAndJoin()
+                gate.complete(Unit)
+                delay(100)
+                assertFalse(runtime1.auth.state.value.signedIn)
+                assertFalse(runtime1.auth.state.value.loading)
+                assertNull(store1.get(), "cancelled probe must not persist cookies")
+                assertEquals(0, store1.putCalls.get())
+                assertNull(yt1.cookieHeader, "cancelled probe must clear InnerTube cookies")
+                runtime1.stopAndJoin()
+                yt1.http.close()
+
+                // 401 arriving during the probe invalidates the operation and cannot publish signedIn=true.
+                val store2 = FakeSecretStore()
+                val yt2 = object : InnerTube(HttpClient()) {
+                    val http = HttpClient()
+                    var cookieHeader: String? = null
+                    override fun setCookie(raw: String?) {
+                        cookieHeader = raw
+                        super.setCookie(raw)
+                    }
+                    override suspend fun accountInfo(): YouTubeAccountInfo =
+                        YouTubeAccountInfo("Test User", "u@example.com", null, null)
+                    override suspend fun probePremium(probeVideoId: String): Boolean {
+                        onUnauthorized?.invoke()
+                        return false
+                    }
+                }
+                val runtime2 = DesktopAccountRuntime(
+                    yt = yt2, youtubeSecrets = store2, solver = solver, scope = scope,
+                    prefs = FilePrefs(dir.resolve("p2.json")), connect = null, connectConfigured = false,
+                )
+                val result = runtime2.auth.applyCookies("SAPISID=other; __Secure-3PAPISID=other-psid")
+                assertTrue(result.isFailure, "401 during probe must not report success")
+                assertFalse(runtime2.auth.state.value.signedIn)
+                assertFalse(runtime2.auth.state.value.loading)
+                assertTrue(runtime2.auth.state.value.sessionExpiredNotice)
+                assertNull(store2.get())
+                assertEquals(0, store2.putCalls.get())
+                assertNull(yt2.cookieHeader)
+                runtime2.stopAndJoin()
+                yt2.http.close()
+            } finally {
+                solver.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
+    fun failedLogoutRetriesBeforeNextRestore() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val validCookie = "SAPISID=abc; __Secure-3PAPISID=def"
+            val store = FakeSecretStore(validCookie)
+            store.failClearCount = 1
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val prefs = FilePrefs(dir.resolve("prefs.json"))
+                val runtime = DesktopAccountRuntime(
+                    yt = yt, youtubeSecrets = store, solver = solver, scope = scope,
+                    prefs = prefs, connect = null, connectConfigured = false,
+                )
+                runtime.restoreOnce()
+                assertTrue(awaitTrue { runtime.accountUi.value.signedIn && !runtime.accountUi.value.loading })
+                val result = runtime.signOutAll()
+                assertTrue(result.isFailure, "failed durable deletion must be reported honestly")
+                assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING), "pending clear marker saved")
+                assertFalse(runtime.auth.state.value.signedIn)
+                assertNotNull(store.stored, "failed clear leaves the old blob until retried")
+                runtime.stopAndJoin()
+                yt.http.close()
+
+                // Next start retries the pending clear before restore and never resurrects the session.
+                val yt2 = FakeYt()
+                val runtime2 = DesktopAccountRuntime(
+                    yt = yt2, youtubeSecrets = store, solver = solver, scope = scope,
+                    prefs = prefs, connect = null, connectConfigured = false,
+                )
+                runtime2.restoreOnce()
+                assertFalse(runtime2.accountUi.value.signedIn)
+                assertNull(store.get(), "pending clear removed the stored session before restore")
+                assertNull(prefs.get(PREF_YOUTUBE_CLEAR_PENDING), "marker removed after successful retry")
+                assertNull(yt2.cookieHeader)
+                assertTrue(store.clearCalls.get() >= 2)
+                runtime2.stopAndJoin()
+                yt2.http.close()
+            } finally {
+                solver.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    private class HangingHost(
+        connect: ConnectClient,
+        scope: CoroutineScope,
+        auth: DesktopYouTubeAuth,
+    ) : DesktopYtSyncHost(connect, scope, auth) {
+        val entered = CompletableDeferred<Unit>()
+        val cancelled = AtomicBoolean(false)
+        override suspend fun receiveFromUri(rawUri: String): Result<String> {
+            entered.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                cancelled.set(true)
+            }
+        }
+    }
+
+    @Test
+    fun shutdownCancelsOidcAndReceive() = runBlocking {
+        val dir = tempDir()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = FakeSecretStore()
+        val yt = FakeYt()
+        val solver = DesktopJsSolver(denoPath = null)
+        val http = HttpClient { install(WebSockets) }
+        val client = ConnectClient(
+            http = http,
+            secrets = InMemorySecretStore(),
+            prefs = MemoryPrefs(),
+            device = { DeviceInfo("pc1", "windows", "model", "1.0") },
+            urlProvider = { "ws://127.0.0.1:1/ws" },
+            userAgent = "xMusic/test",
+        )
+        try {
+            val oidcEntered = CompletableDeferred<Unit>()
+            val oidcCancelled = AtomicBoolean(false)
+            var fakeHost: HangingHost? = null
+            val runtime = DesktopAccountRuntime(
+                yt = yt,
+                youtubeSecrets = store,
+                solver = solver,
+                scope = scope,
+                prefs = FilePrefs(dir.resolve("prefs.json")),
+                connect = client,
+                connectConfigured = true,
+                googleConfig = GoogleOAuthConfig("web-client", null, listOf(freePort())),
+                googleSignInRunner = { _, _ ->
+                    oidcEntered.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        oidcCancelled.set(true)
+                    }
+                },
+                hostFactory = { c, s, a -> HangingHost(c, s, a).also { fakeHost = it } },
+            )
+            val host = assertNotNull(fakeHost)
+            val oidc = async { runtime.signInWithGoogle("challenge-x") }
+            val receive = async { runtime.receiveUri("xmusic://yt-sync?d=phone&s=sid&k=short") }
+            withTimeout(3_000) { oidcEntered.await() }
+            withTimeout(3_000) { host.entered.await() }
+            assertFalse(oidc.isCompleted)
+            assertFalse(receive.isCompleted)
+            withTimeout(3_000) { runtime.stopAndJoin() }
+            val oidcResult = withTimeout(3_000) { oidc.await() }
+            val receiveResult = withTimeout(3_000) { receive.await() }
+            assertTrue(oidcResult.isFailure, "shutdown must not report cancelled OIDC as success")
+            assertTrue(receiveResult.isFailure, "shutdown must cancel active receive")
+            assertTrue(oidcCancelled.get(), "OIDC job must be cancelled")
+            assertTrue(host.cancelled.get(), "receive job must be cancelled")
+            assertEquals(0, store.putCalls.get())
+            withTimeout(1_000) { runtime.stopAndJoin() }
+        } finally {
+            runCatching { client.close() }
+            runCatching { http.close() }
+            solver.close()
+            yt.http.close()
+            scope.cancel()
+            delete(dir)
+        }
+    }
+}

@@ -8,6 +8,7 @@ import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
 import win.milmanart.xmusic.player.Progress
 import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.ui.canGoNext
 
 /**
  * Data pushed to an OS media-session bridge (Windows SMTC, macOS Now Playing, Linux MPRIS).
@@ -21,6 +22,7 @@ data class MediaSessionState(
     val durationMs: Long = 0L,
     val videoId: String = "",
     val artworkUrl: String? = null,
+    val canNext: Boolean = true,
 )
 
 /**
@@ -40,6 +42,9 @@ interface TrayController {
     ): Boolean
     /** Updates the tray tooltip with the current track/playback state (no-op when unsupported). */
     fun setTooltip(text: String) = Unit
+
+    /** Updates the localized menu labels and Next availability without reinstalling the icon. */
+    fun updateMenu(playing: Boolean, canNext: Boolean, lang: String) {}
     fun uninstall()
 }
 
@@ -237,8 +242,8 @@ class DesktopIntegration(
                         )
                     } else {
                         msg(
-                            "Глобальные горячие клавиши выключены; включите hotkeys.enabled=1 в профиле",
-                            "Global hotkeys are off; set hotkeys.enabled=1 in the profile to enable them",
+                            "Глобальные горячие клавиши выключены",
+                            "Global hotkeys are off",
                         )
                     },
                 )
@@ -327,6 +332,7 @@ fun mediaSessionState(ui: PlayerUi, progress: Progress): MediaSessionState? {
         durationMs = duration,
         videoId = song.videoId,
         artworkUrl = song.thumb,
+        canNext = canGoNext(ui),
     )
 }
 

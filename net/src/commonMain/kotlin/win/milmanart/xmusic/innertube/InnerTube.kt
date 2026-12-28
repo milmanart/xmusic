@@ -17,6 +17,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +35,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import kotlin.concurrent.Volatile
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.platformLocked
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 
@@ -49,8 +52,23 @@ open class InnerTube(
     private val jsSolver: JsChallengeSolver? = null,
 ) {
     private data class PlayerBundle(val fetchedMonoMs: Long, val playerUrl: String, val code: String, val sts: String)
-    private data class StreamCacheKey(val videoId: String, val quality: Quality, val tier: AudioTier)
+    private data class StreamCacheKey(
+        val videoId: String,
+        val quality: Quality,
+        val tier: AudioTier,
+        val sessionGeneration: Long = 0L,
+    )
     private data class CachedStream(val info: StreamInfo, val expiresAtMs: Long, val epoch: Long)
+    private data class SessionSnapshot(
+        val generation: Long,
+        val cookie: String?,
+        val sapisid: String?,
+        val signedIn: Boolean,
+    )
+
+    /** Serializes credential/premium state changes; never held across HTTP or user callbacks. */
+    private val sessionLock = Any()
+    @Volatile private var sessionGeneration = 0L
 
     private val json = Json { ignoreUnknownKeys = true }
     private val visitorMutex = Mutex()
@@ -107,15 +125,20 @@ open class InnerTube(
             }
         }
         val sid = map["__Secure-3PAPISID"] ?: map["SAPISID"] ?: map["__Secure-1PAPISID"]
-        cookie = if (sid != null) trimmed else null
-        sapisid = sid
-        val prevSignedIn = _signedIn.value
         val newSignedIn = sid != null
-        _signedIn.value = newSignedIn
+        val prevSignedIn = platformLocked(sessionLock) {
+            val previous = _signedIn.value
+            cookie = if (sid != null) trimmed else null
+            sapisid = sid
+            // Every call, including a true -> true replacement, starts a new session generation.
+            sessionGeneration += 1
+            _signedIn.value = newSignedIn
+            _premiumState.value = null
+            previous
+        }
         clientFails.clear()
         clientDemotedUntil.clear()
         clearStreamCache()
-        _premiumState.value = null
         if (unauthorizedMutex.tryLock()) {
             try {
                 lastUnauthorizedMonoMs = -1L
@@ -130,12 +153,40 @@ open class InnerTube(
         }
     }
 
+    /** One consistent snapshot of the session credentials taken before issuing HTTP. */
+    private fun sessionSnapshot(): SessionSnapshot = platformLocked(sessionLock) {
+        SessionSnapshot(sessionGeneration, cookie, sapisid, _signedIn.value)
+    }
+
+    private fun isSessionGenerationCurrent(generation: Long): Boolean = platformLocked(sessionLock) {
+        sessionGeneration == generation && _signedIn.value
+    }
+
+    /** Publishes a Premium probe/resolve result only for the session that produced it. */
+    private fun publishPremium(premium: Boolean, generation: Long, probe: Boolean): Boolean = platformLocked(sessionLock) {
+        when {
+            sessionGeneration != generation || !_signedIn.value -> false
+            premium -> {
+                _premiumState.value = true
+                true
+            }
+            probe && _premiumState.value == null -> {
+                _premiumState.value = false
+                true
+            }
+            else -> false
+        }
+    }
+
     // ---- account / premium ----
 
     /** Signed-in account header (`account/account_menu`), or null when signed out. */
     open suspend fun accountInfo(): YouTubeAccountInfo? {
-        if (!_signedIn.value) return null
-        val r = remix("account/account_menu") {}
+        val snapshot = sessionSnapshot()
+        if (!snapshot.signedIn || snapshot.cookie == null) return null
+        val r = remix("account/account_menu", session = snapshot) {}
+        // A late response from a replaced session must not be published as the current account.
+        if (!isSessionGenerationCurrent(snapshot.generation)) return null
         val header = r.findFirst("activeAccountHeaderRenderer") ?: return null
         val name = header["accountName"].plainText() ?: return null
         val email = header["email"].plainText()
@@ -153,7 +204,8 @@ open class InnerTube(
      * Ordinary stream resolutions only ever raise [premiumState] to `true`, never drop it back to `false`.
      */
     open suspend fun probePremium(probeVideoId: String = "rrTMQweIUzs"): Boolean {
-        if (!_signedIn.value || jsSolver == null) return false
+        val snapshot = sessionSnapshot()
+        if (!snapshot.signedIn || jsSolver == null) return false
         val premium = try {
             val info = stream(probeVideoId, Quality.HIGH, AudioTier.HIGH)
             isPremiumItag(info.itag)
@@ -162,12 +214,13 @@ open class InnerTube(
         } catch (_: Exception) {
             false
         }
+        if (!isSessionGenerationCurrent(snapshot.generation)) return false
         if (premium) {
-            _premiumState.value = true
-        } else if (_premiumState.value == null) {
-            _premiumState.value = false
+            publishPremium(premium = true, generation = snapshot.generation, probe = true)
+            return isSessionGenerationCurrent(snapshot.generation)
         }
-        return premium
+        publishPremium(premium = false, generation = snapshot.generation, probe = true)
+        return false
     }
 
     // A getter: the language can change while the app runs (Settings → Язык / Language).
@@ -506,10 +559,11 @@ open class InnerTube(
     suspend fun trackClip(videoId: String): TrackClip? = withContext(Dispatchers.Default) {
         if (!videoIdPattern.matches(videoId)) return@withContext null
         val visitor = ensureVisitor()
-        val clients = PlayerClient.ALL + if (cookie != null && jsSolver != null) PlayerClient.AUTH.take(1) else emptyList()
+        val session = sessionSnapshot()
+        val clients = PlayerClient.ALL + if (session.cookie != null && jsSolver != null) PlayerClient.AUTH.take(1) else emptyList()
         for (client in clients) {
             try {
-                val (response, bundle) = playerResponse(client, videoId, visitor)
+                val (response, bundle) = playerResponse(client, videoId, visitor, session)
                 if (adWaitMs(response) > 0) return@withContext null
                 val streaming = response["streamingData"]
                 val formats = (streaming["formats"].list + streaming["adaptiveFormats"].list)
@@ -538,12 +592,13 @@ open class InnerTube(
 
     suspend fun trackCaptions(videoId: String, clipId: String?): TrackCaptions? = withContext(Dispatchers.Default) {
         val visitor = ensureVisitor()
+        val session = sessionSnapshot()
         var playerAnswered = false
         var lastFailure: Exception? = null
         for (id in listOfNotNull(videoId, clipId).distinct().filter(videoIdPattern::matches)) {
             for (client in PlayerClient.ALL) {
                 val response = try {
-                    playerResponse(client, id, visitor).first
+                    playerResponse(client, id, visitor, session).first
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -591,6 +646,8 @@ open class InnerTube(
 
     private fun clearStreamCache() {
         streamCacheEpoch += 1
+        // Generation-scoped keys make every old entry and in-flight request unreachable immediately; the physical
+        // purge is best-effort and never blocks setCookie on a busy cache.
         if (streamCacheMutex.tryLock()) {
             try {
                 streamCache.clear()
@@ -614,8 +671,8 @@ open class InnerTube(
         return hit.info
     }
 
-    private fun putCachedLocked(key: StreamCacheKey, info: StreamInfo, now: Long) {
-        val ttl = if (_signedIn.value && key.tier == AudioTier.HIGH && !isPremiumItag(info.itag)) {
+    private fun putCachedLocked(key: StreamCacheKey, info: StreamInfo, now: Long, signedIn: Boolean) {
+        val ttl = if (signedIn && key.tier == AudioTier.HIGH && !isPremiumItag(info.itag)) {
             SIGNED_IN_FALLBACK_TTL_MS
         } else {
             STREAM_CACHE_TTL_MS
@@ -643,52 +700,69 @@ open class InnerTube(
         sameFileAs: StreamInfo? = null,
     ): StreamInfo {
         val cacheable = skip.isEmpty() && sameFileAs == null
-        if (!cacheable) return resolveStream(videoId, quality, tier, skip, sameFileAs)
-        val key = StreamCacheKey(videoId, quality, tier)
-        var cached: StreamInfo? = null
-        var waitFor: CompletableDeferred<StreamInfo>? = null
-        var created: CompletableDeferred<StreamInfo>? = null
-        var startEpoch = -1L
-        streamCacheMutex.withLock {
-            val epochNow = streamCacheEpoch
-            val hit = validCachedLocked(key, nowMs())
-            if (hit != null) {
-                cached = hit
-            } else {
-                val existing = inflightStreams[key]
-                if (existing != null) {
-                    waitFor = existing
+        if (!cacheable) return resolveStream(videoId, quality, tier, skip, sameFileAs, sessionSnapshot())
+        var attempts = 0
+        while (true) {
+            val session = sessionSnapshot()
+            val key = StreamCacheKey(videoId, quality, tier, session.generation)
+            var cached: StreamInfo? = null
+            var waitFor: CompletableDeferred<StreamInfo>? = null
+            var created: CompletableDeferred<StreamInfo>? = null
+            var startEpoch = -1L
+            streamCacheMutex.withLock {
+                val epochNow = streamCacheEpoch
+                val hit = validCachedLocked(key, nowMs())
+                if (hit != null) {
+                    cached = hit
                 } else {
-                    val fresh = CompletableDeferred<StreamInfo>()
-                    inflightStreams[key] = fresh
-                    created = fresh
-                    waitFor = fresh
-                    startEpoch = epochNow
+                    val existing = inflightStreams[key]
+                    if (existing != null) {
+                        waitFor = existing
+                    } else {
+                        val fresh = CompletableDeferred<StreamInfo>()
+                        inflightStreams[key] = fresh
+                        created = fresh
+                        waitFor = fresh
+                        startEpoch = epochNow
+                    }
                 }
             }
-        }
-        cached?.let { return it }
-        val deferred = waitFor ?: error("stream cache state lost")
-        if (created == null) return deferred.await()
-        return try {
-            val info = resolveStream(videoId, quality, tier, skip, sameFileAs)
-            withContext(NonCancellable) {
-                streamCacheMutex.withLock {
-                    // Never cache a result resolved with cookies that were replaced while it was in flight.
-                    if (startEpoch == streamCacheEpoch) putCachedLocked(key, info, nowMs())
-                    if (inflightStreams[key] === deferred) inflightStreams.remove(key)
+            cached?.let { return it }
+            val deferred = waitFor ?: error("stream cache state lost")
+            if (created == null) {
+                try {
+                    return deferred.await()
+                } catch (e: CancellationException) {
+                    // Own cancellation propagates immediately and never starts a retry.
+                    if (!currentCoroutineContext().isActive) throw e
+                    // The owner was cancelled (for example a hover warm-up). An active foreground caller re-checks
+                    // the live session and retries once with the current generation key.
+                    attempts += 1
+                    if (attempts > 1) throw e
+                    continue
                 }
             }
-            deferred.complete(info)
-            info
-        } catch (t: Throwable) {
-            withContext(NonCancellable) {
-                streamCacheMutex.withLock {
-                    if (inflightStreams[key] === deferred) inflightStreams.remove(key)
+            val owner = created!!
+            return try {
+                val info = resolveStream(videoId, quality, tier, skip, sameFileAs, session)
+                withContext(NonCancellable) {
+                    streamCacheMutex.withLock {
+                        // Never cache a result resolved with a session that was replaced while it was in flight.
+                        if (startEpoch == streamCacheEpoch) putCachedLocked(key, info, nowMs(), session.signedIn)
+                        if (inflightStreams[key] === owner) inflightStreams.remove(key)
+                    }
+                    owner.complete(info)
                 }
+                info
+            } catch (t: Throwable) {
+                withContext(NonCancellable) {
+                    streamCacheMutex.withLock {
+                        if (inflightStreams[key] === owner) inflightStreams.remove(key)
+                    }
+                    owner.completeExceptionally(t)
+                }
+                throw t
             }
-            deferred.completeExceptionally(t)
-            throw t
         }
     }
 
@@ -703,12 +777,13 @@ open class InnerTube(
         tier: AudioTier,
         skip: Set<String>,
         sameFileAs: StreamInfo?,
+        session: SessionSnapshot,
     ): StreamInfo = withContext(Dispatchers.Default) {
         var last: Exception? = null
         var fallback: StreamInfo? = null
         val order = if (quality == Quality.LOW && sameFileAs == null) ECONOMY_ITAGS else tier.itags
         val auth = when {
-            !_signedIn.value -> "no_session"
+            !session.signedIn -> "no_session"
             quality == Quality.LOW && sameFileAs == null -> "low_quality_mode"
             jsSolver == null -> "resolver_unavailable"
             else -> "available"
@@ -735,7 +810,7 @@ open class InnerTube(
             val usesAuth = client in authenticated
             try {
                 val visitor = if (usesAuth) null else ensureVisitor()
-                val s = player(client, videoId, visitor, order, sameFileAs)
+                val s = player(client, videoId, visitor, order, sameFileAs, session)
                 recordClientOk(client.name)
                 playbackEvent("${client.name}: ready itag=${s.itag}")
                 if (sameFileAs != null || s.itag == order.first()) return@withContext s
@@ -837,9 +912,10 @@ open class InnerTube(
         c: PlayerClient,
         videoId: String,
         visitor: String?,
+        session: SessionSnapshot,
     ): Pair<JsonElement, PlayerBundle?> {
-        val ck = if (c.supportsCookies) cookie else null
-        val sid = if (c.supportsCookies) sapisid else null
+        val ck = if (c.supportsCookies) session.cookie else null
+        val sid = if (c.supportsCookies) session.sapisid else null
         val useAuth = ck != null && sid != null
         val origin = "https://${c.host}"
         val bundle = if (c.requiresJs) getPlayerBundle(c.userAgent) else null
@@ -898,8 +974,9 @@ open class InnerTube(
         visitor: String?,
         order: List<Int>,
         sameFileAs: StreamInfo?,
+        session: SessionSnapshot,
     ): StreamInfo {
-        val (r, bundle) = playerResponse(c, videoId, visitor)
+        val (r, bundle) = playerResponse(c, videoId, visitor, session)
         val sd = r["streamingData"]
         val formats = sd["adaptiveFormats"].list
         val opus = formats.filter {
@@ -936,7 +1013,9 @@ open class InnerTube(
             expiresAtMs = now + expires * 1000,
             loudnessDb = (best["loudnessDb"] as? JsonPrimitive)?.content?.toDoubleOrNull(),
         )
-        if (isPremiumItag(info.itag)) _premiumState.value = true
+        if (isPremiumItag(info.itag)) {
+            publishPremium(premium = true, generation = session.generation, probe = false)
+        }
         return info
     }
 
@@ -1053,8 +1132,10 @@ open class InnerTube(
         requestVisitor: String? = visitorData,
         mobileLyrics: Boolean = false,
         continuationToken: String? = null,
+        session: SessionSnapshot? = null,
         fill: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit,
     ): JsonElement {
+        val snapshot = session ?: sessionSnapshot()
         val body = buildJsonObject {
             putJsonObject("context") {
                 putJsonObject("client") {
@@ -1067,8 +1148,8 @@ open class InnerTube(
             }
             fill()
         }
-        val ck = cookie
-        val sid = sapisid
+        val ck = snapshot.cookie
+        val sid = snapshot.sapisid
         val authorizedCall = authenticated && ck != null && sid != null
         val resp = http.post("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false") {
             if (continuationToken != null) {
@@ -1097,7 +1178,7 @@ open class InnerTube(
             setBody(body.toString())
         }
         if (resp.status.value == 401) {
-            if (authorizedCall) notifyUnauthorizedOnce()
+            if (authorizedCall) notifyUnauthorizedOnce(snapshot.generation)
             throw InnerTubeException("$endpoint: HTTP 401")
         }
         if (!resp.status.isSuccess()) throw InnerTubeException("$endpoint: HTTP ${resp.status.value}")
@@ -1110,8 +1191,10 @@ open class InnerTube(
         return r
     }
 
-    private suspend fun notifyUnauthorizedOnce() {
+    private suspend fun notifyUnauthorizedOnce(generation: Long) {
         val invoke = unauthorizedMutex.withLock {
+            // A late 401 from a replaced session must be ignored before consuming the new generation's debounce.
+            if (!isSessionGenerationCurrent(generation)) return@withLock false
             val now = monoMs()
             if (lastUnauthorizedMonoMs >= 0L && now - lastUnauthorizedMonoMs < UNAUTHORIZED_DEBOUNCE_MS) {
                 false
@@ -1120,7 +1203,7 @@ open class InnerTube(
                 true
             }
         }
-        if (invoke) onUnauthorized?.invoke()
+        if (invoke && isSessionGenerationCurrent(generation)) onUnauthorized?.invoke()
     }
 
     // ---- parsing ----

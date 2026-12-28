@@ -37,13 +37,17 @@ import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.connectHttpClient
 import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.JsChallengeSolver
+import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.personalization.ChoiceTracker
 import win.milmanart.xmusic.personalization.ContextSnapshot
 import win.milmanart.xmusic.personalization.localCalendarOf
+import win.milmanart.xmusic.player.HostDeviceKind
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.releaseHttpClient
 import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.ui.canGoNext
 import win.milmanart.xmusic.xlog
 import java.nio.file.Files
 import java.nio.file.Path
@@ -52,28 +56,29 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Per-process dependency graph of the unified desktop client (guest catalog by default, opt-in Connect).
+ * Per-process dependency graph of the unified desktop client (guest catalog by default, opt-in Connect and an
+ * independent opt-in YouTube Music web session).
  *
  * Construction order:
  * 1. `AppLanguage.refresh()` so `Lang.current` (UI strings + InnerTube `hl`) is valid before any UI.
  * 2. [FilePrefs] in the isolated `xMusic-Unified` profile directory (never the Python client's profile).
- * 3. `Platform.httpClient()` (OkHttp, no disk cache) -> `InnerTube(http, prefs, jsSolver = null)` (guest path).
+ * 3. A guarded JS solver + separate YouTube secret store; one shared [InnerTube] for the player, downloads and
+ *    YouTube auth (the solver is passed as null when Deno is unavailable - the basic path keeps working).
  * 4. `createAudioEngine()` in a guarded attempt; on failure an [UnavailableAudioEngine] is used and
  *    `AUDIO_ENGINE` is registered as `Unavailable(RUNTIME_MISSING, ...)` - the app still browses the catalog.
+ *    Before the player exists, [DesktopAudioSettings] restores the output-device choice and EQ profile.
  * 5. [DesktopPersonalizationService]: durable SQLite personalization store (`<profile>/personalization.db`,
  *    fail-closed in-memory fallback), model registry, `ChoiceTracker`, `HomeSessionCoordinator` and token-owned
  *    `Telemetry` installed before the player exists; the resolved Connect endpoint is configured before start and
  *    the tracker is bound to the player. `DesktopDownloads` under `<profile>/downloads` and `Player(yt, http,
- *    engine)` with persisted quality/volume and the tracker attached; downloads are wired to the player.
+ *    engine, hostDeviceKind = PC)` with persisted quality/volume, the stream warmer and the tracker attached.
  * 6. Opt-in Connect (`DesktopConnectConfig`): only when the profile explicitly configures a validated broker URL is
  *    a Connect session (separate WebSocket client + endpoint-scoped DPAPI secret store) created, attached to the
- *    player and personalization before start.
+ *    player, personalization and account runtime before start.
  * 7. `DesktopIntegration` from `integrationFactory` (no-op by default/tests/smoke; production passes real OS
- *    adapters) with sleep inhibition bound to actual local playback, media buttons bound only for a supported
- *    adapter, and the power monitor started once without a readiness precondition.
- * 8. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice, with `AUDIO_ENGINE`,
- *    `OFFLINE_DOWNLOADS`, `CONNECT_SYNC`, `PERSONALIZATION_SYNC` and OS integration keys following live runtime
- *    state.
+ *    adapters) with sleep inhibition bound to actual local playback, media buttons/global hotkeys routed through
+ *    one deduplicating owner, and the power monitor started once without a readiness precondition.
+ * 8. Honest [CapabilityRegistry] states for every [FeatureKey] of the desktop slice, published from live state.
  *
  * [shutdown] is deterministic, bounded, idempotent and thread-safe; [shutdownBlocking] is the wrapper for
  * non-suspending callers (window close, tray Quit, JVM shutdown hook). Cleanup runs once on an independent job and
@@ -94,11 +99,11 @@ class DesktopGraph private constructor(
     val engineFailure: Throwable?,
     /** Process HTTP client acquired via [acquireHttpClient] (released on shutdown). */
     val http: HttpClient,
-    /** Guest-only InnerTube (`jsSolver = null`, never signed in). */
+    /** Shared InnerTube for catalog, playback, downloads and YouTube auth. */
     val yt: InnerTube,
     /** Durable personalization runtime (SQLite store, model registry, Home session, telemetry, Connect sync). */
     val personalization: DesktopPersonalizationService,
-    /** The one player of the process (guest catalog, downloads attached, opt-in Connect, no offload). */
+    /** The one player of the process (downloads attached, opt-in Connect, PC origins, no offload). */
     val player: Player,
     /** OS integration bridges (real Windows adapters in production, no-op in tests/smoke/other OSes). */
     val integration: DesktopIntegration,
@@ -111,6 +116,15 @@ class DesktopGraph private constructor(
     private val connectSession: DesktopConnectSession?,
     private val capsPlayback: AtomicBoolean,
     private val resumeEnabled: Boolean,
+    internal val audioSettings: DesktopAudioSettings,
+    internal val accounts: DesktopAccountRuntime?,
+    private val playbackQualityFlow: MutableStateFlow<Quality>,
+    private val solver: DesktopJsSolver?,
+    private val youtubeSecrets: DesktopSecretStore?,
+    private val graphJob: Job,
+    private val graphScope: CoroutineScope,
+    private val smoke: Boolean,
+    private val solverFailure: StateFlow<Boolean>? = null,
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
     val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
@@ -124,7 +138,36 @@ class DesktopGraph private constructor(
     /** Current generation's tracker; rotates with the service boundary (erase/bind/wipe/toggle). */
     val choiceTracker: ChoiceTracker get() = personalization.choiceTracker
 
+    /** Last quality accepted locally or from a remote command (UI reads this). */
+    internal val playbackQuality: StateFlow<Quality> get() = playbackQualityFlow
+
+    /** Single owner of global hotkey persistence/registration; created with the graph. */
+    internal val hotkeyController: DesktopHotkeyController = DesktopHotkeyController(
+        prefs = prefs,
+        integration = integration,
+        scope = graphScope,
+        focusAvailable = { false },
+        onToggle = { dispatchGlobalToggle(remoteBarrier = false) },
+        onNext = { dispatchGlobalNext(remoteBarrier = false) },
+        onPrev = { dispatchGlobalPrev(remoteBarrier = false) },
+        onInstrumental = { dispatchGlobalInstrumental() },
+        onVolumeUp = { dispatchVolumeDelta(0.05f) },
+        onVolumeDown = { dispatchVolumeDelta(-0.05f) },
+        onAutoToggle = { dispatchGlobalToggle(remoteBarrier = true) },
+        onAutoNext = { dispatchGlobalNext(remoteBarrier = true) },
+        onAutoPrev = { dispatchGlobalPrev(remoteBarrier = true) },
+        loadFromPrefs = !smoke,
+    )
+
     private val shutdownLock = Any()
+    private val capabilityPublishLock = Any()
+    private val mediaActionLock = Any()
+    private val mediaDedup = MediaActionDeduplicator(windowMs = 150L)
+    @Volatile private var reopenOnlyError = false
+    private var audioSettingsObserver: Job? = null
+    private var accountsObserver: Job? = null
+    private var solverFailureObserver: Job? = null
+    private var reopenRecoveryObserver: Job? = null
     private var shutdownStarted = false
     private var shutdownComplete = false
     private val shutdownCompletion = CompletableDeferred<Boolean>()
@@ -162,6 +205,11 @@ class DesktopGraph private constructor(
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
         val connectUiFlow: StateFlow<ConnectUi> = connect?.ui ?: MutableStateFlow(ConnectUi())
+        audioSettings.onNotice = { message -> player.showToast(message) }
+        audioSettings.onAudioPathLost = { onAudioPathLostWithoutEvent() }
+        accounts?.setNoticeHandler { message -> player.showToast(message) }
+        hotkeyController.onNotice = { message -> player.showToast(message) }
+        hotkeyController.refreshCapabilities = { refreshIntegrationCapabilities() }
         // Resume: save the queue/position periodically, and restore a fresh local save on start unless an opt-in
         // Connect session is linked (then the server resume wins; the local record is a bounded fallback).
         if (resumeEnabled) {
@@ -189,7 +237,43 @@ class DesktopGraph private constructor(
         // OFFLINE_DOWNLOADS follows storage initialization and real playback availability.
         downloadsObserver = backgroundScope.launch {
             downloads.initState.collect {
-                runCatching { capabilities.set(FeatureKey.OFFLINE_DOWNLOADS, currentDownloadsState()) }
+                if (!isShuttingDown()) publishCapabilities()
+            }
+        }
+        // EQUALIZER / device state changes from the serialized audio controller.
+        audioSettingsObserver = backgroundScope.launch {
+            audioSettings.state.collect {
+                if (!isShuttingDown()) publishCapabilities()
+            }
+        }
+        // YOUTUBE_SIGN_IN follows the live account runtime (auth state, Premium flow, Connect UI, solver failure).
+        val accountsRuntimeForObserver = accounts
+        if (accountsRuntimeForObserver != null) {
+            accountsObserver = backgroundScope.launch {
+                combine(accountsRuntimeForObserver.accountUi, connectUiFlow) { _, _ -> Unit }.collect {
+                    if (!isShuttingDown()) publishCapabilities()
+                }
+            }
+        }
+        solverFailure?.let { failureFlow ->
+            solverFailureObserver = backgroundScope.launch {
+                failureFlow.collect { failed ->
+                    if (failed && !isShuttingDown()) publishCapabilities()
+                }
+            }
+        }
+        // A failed reopen without an EngineEvent degrades the audio path; only confirmed local playback (engine
+        // status PLAYING -> player.ui.playing with no device error) clears it and re-checks the saved EQ.
+        reopenRecoveryObserver = backgroundScope.launch {
+            player.ui.collect { ui ->
+                if (!isShuttingDown() && reopenOnlyError && ui.playing && ui.audioDeviceError == null) {
+                    reopenOnlyError = false
+                    deviceErrorCode = null
+                    capsPlayback.set(engine !is UnavailableAudioEngine)
+                    runCatching { connect?.updateCaps() }
+                    runCatching { audioSettings.onAudioDeviceError(null) }
+                    publishCapabilities()
+                }
             }
         }
         // Sleep inhibitor: acquired only while local audio really plays; released on pause/error/takeover/suspend/shutdown.
@@ -214,31 +298,22 @@ class DesktopGraph private constructor(
         // Keep CONNECT_SYNC and PERSONALIZATION_SYNC honest from live Connect + committed history status, also
         // in local-only mode so committing history/erase updates the capability without Connect.
         syncStatusObserver = backgroundScope.launch {
-            combine(connectUiFlow, personalization.status) { ui, status -> ui to status }
-                .collect { (ui, status) ->
-                    if (isShuttingDown()) return@collect
-                    runCatching {
-                        capabilities.set(
-                            FeatureKey.CONNECT_SYNC,
-                            connectCapabilityState(connectConfig, ui, connectPersistent),
-                        )
-                        capabilities.set(
-                            FeatureKey.PERSONALIZATION_SYNC,
-                            personalizationSyncStateFor(status, ui),
-                        )
-                    }
+            combine(connectUiFlow, personalization.status) { _, _ -> Unit }
+                .collect {
+                    if (!isShuttingDown()) publishCapabilities()
                 }
         }
         // OS media session (SMTC / Now Playing / MPRIS): media buttons drive the player; the current track + timeline
-        // are pushed to the OS and the session is cleared when nothing is loaded. Bind only for a supported adapter.
+        // are pushed to the OS and the session is cleared when nothing is loaded or Connect reports remote playback.
+        // Bind only for a supported adapter.
         if (integration.mediaSession.isSupported) {
             val bound = runCatching {
                 integration.mediaSession.bindButtons(
-                    onPlay = { runCatching { player.play() } },
-                    onPause = { runCatching { player.pause() } },
-                    onNext = { runCatching { player.next() } },
-                    onPrev = { runCatching { player.prev() } },
-                    onSeek = { ms -> runCatching { player.seekTo(ms.coerceAtLeast(0L)) } },
+                    onPlay = { dispatchSmtcPlay() },
+                    onPause = { dispatchSmtcPause() },
+                    onNext = { dispatchSmtcNext() },
+                    onPrev = { dispatchSmtcPrev() },
+                    onSeek = { ms -> dispatchSmtcSeek(ms) },
                 )
             }.getOrDefault(false)
             if (!bound) {
@@ -249,13 +324,21 @@ class DesktopGraph private constructor(
                 refreshIntegrationCapabilities()
             } else {
                 mediaSessionObserver = backgroundScope.launch {
-                    combine(player.ui, player.progress) { ui, pr -> mediaSessionState(ui, pr) }
+                    // Let a freshly created graph park a restored/parked queue before the first empty-state clear.
+                    delay(20)
+                    combine(player.ui, player.progress, connectUiFlow) { ui, pr, c ->
+                        if (c.remoteActive) null else mediaSessionState(ui, pr)
+                    }
                         .distinctUntilChanged()
                         .collect { state ->
                             if (isShuttingDown()) return@collect
                             runCatching {
                                 if (state == null) integration.mediaSession.clear() else integration.mediaSession.update(state)
                             }.onFailure { xlog("desktop: media session update failed (${it::class.simpleName})") }
+                            if (!integration.mediaSession.isSupported && mediaSessionBindFailed.compareAndSet(false, true)) {
+                                xlog("desktop: media session bridge failed and is no longer supported")
+                                publishCapabilities()
+                            }
                         }
                 }
             }
@@ -276,8 +359,11 @@ class DesktopGraph private constructor(
         if (!started && integration.powerEvents !== NoopPowerEventMonitor) {
             xlog("desktop: power event monitor did not start")
         }
+        // Apply the loaded hotkey configuration once (never in smoke; smoke has no OS registration).
+        if (!smoke) hotkeyController.start()
         // Initial visible session once (Home foreground session + network refresh).
         onWindowVisible()
+        publishCapabilities()
     }
 
     /** Suspend handler: pauses only local playback (never sends a remote pause) and releases the sleep inhibitor. */
@@ -292,12 +378,13 @@ class DesktopGraph private constructor(
         }
     }
 
-    /** Resume handler: network/Connect refresh only. Never retries the audio device, plays or publishes playing. */
+    /** Resume handler: network/Connect refresh and background output enumeration only (never applies a device). */
     private fun onPowerResume() {
         if (isShuttingDown()) return
         suspended.set(false)
         powerResumeCounter.incrementAndGet()
         refreshNetworkAndConnect()
+        audioSettings.refreshDevices()
     }
 
     private fun refreshNetworkAndConnect() {
@@ -313,22 +400,26 @@ class DesktopGraph private constructor(
 
     private fun onAudioDeviceError(code: Int?) {
         if (isShuttingDown()) return
+        reopenOnlyError = false
         deviceErrorCode = code
         capsPlayback.set(code == null && engine !is UnavailableAudioEngine)
         // Advertised broker capabilities must follow real playback availability.
         runCatching { connect?.updateCaps() }
-        val state = if (code == null) {
-            if (engine is UnavailableAudioEngine) {
-                FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING, audioEngineUnavailableMessage(engine.reason))
-            } else {
-                FeatureState.Ready(engine.version)
-            }
-        } else {
-            FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, audioEngineDeviceErrorMessage(code))
-        }
-        runCatching { capabilities.set(FeatureKey.AUDIO_ENGINE, state) }
-        // Offline playback is only Ready while the audio engine/device can actually play.
-        runCatching { capabilities.set(FeatureKey.OFFLINE_DOWNLOADS, currentDownloadsState()) }
+        // The audio controller owns EQUALIZER: HARDWARE_MISSING on error; on recovery it re-checks the saved EQ
+        // instead of publishing Ready on the reset alone.
+        runCatching { audioSettings.onAudioDeviceError(code) }
+        publishCapabilities()
+    }
+
+    /** A failed reopen without an EngineEvent: same downgrade as DeviceError until confirmed local playback. */
+    private fun onAudioPathLostWithoutEvent() {
+        if (isShuttingDown()) return
+        reopenOnlyError = true
+        deviceErrorCode = -3
+        capsPlayback.set(false)
+        runCatching { connect?.updateCaps() }
+        runCatching { audioSettings.onAudioDeviceError(-3) }
+        publishCapabilities()
     }
 
     /** Live OFFLINE_DOWNLOADS state: storage initialization + real playback availability. */
@@ -350,52 +441,199 @@ class DesktopGraph private constructor(
         else "OS media session bridge (SMTC/Now Playing/MPRIS) is not wired",
     )
 
-    private fun applyIntegrationCapabilities() {
-        val states = integration.capabilityStates().toMutableMap()
-        if (mediaSessionBindFailed.get()) {
-            states[FeatureKey.MEDIA_SESSION] = mediaSessionUnavailableState()
+    private fun currentEngineState(): FeatureState {
+        val error = deviceErrorCode
+        return when {
+            engine is UnavailableAudioEngine -> FeatureState.Unavailable(
+                ReasonCode.RUNTIME_MISSING,
+                audioEngineUnavailableMessage(engine.reason),
+            )
+            error != null -> FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, audioEngineDeviceErrorMessage(error))
+            else -> FeatureState.Ready(engine.version)
         }
-        capabilities.setAll(states)
+    }
+
+    private fun youtubeNotWiredState(): FeatureState = FeatureState.Unavailable(
+        ReasonCode.ADAPTER_NOT_WIRED,
+        tr(
+            "Вход в YouTube Music недоступен в этом режиме — каталог и поиск работают без аккаунта",
+            "YouTube Music sign-in is unavailable in this mode — catalog and search work without an account",
+        ),
+    )
+
+    /**
+     * Single serialized publisher of the whole capability table. Reads live runtime state under one lock so a
+     * language refresh or an observer can never overwrite a fresher device/EQ/account/hotkey error with an old snapshot.
+     */
+    private fun publishCapabilities() {
+        if (isShuttingDown() || isShutdownComplete()) return
+        synchronized(capabilityPublishLock) {
+            if (isShuttingDown() || isShutdownComplete()) return
+            runCatching {
+                val connectState = connectCapabilityState(connectConfig, connect?.ui?.value, connectPersistent)
+                val personalizationState = personalizationSyncStateFor(personalization.status.value, connect?.ui?.value)
+                val eqState = audioSettings.localizedEqState()
+                val youtubeState = accounts?.youtubeCapability() ?: youtubeNotWiredState()
+                val states = desktopCapabilities(
+                    currentEngineState(),
+                    integration,
+                    connectState,
+                    currentDownloadsState(),
+                    personalizationState,
+                    eqState,
+                    youtubeState,
+                ).toMutableMap()
+                states[FeatureKey.GLOBAL_HOTKEYS] = runCatching {
+                    hotkeyController.adjustCapability(states[FeatureKey.GLOBAL_HOTKEYS] ?: FeatureState.Unknown)
+                }.getOrDefault(states[FeatureKey.GLOBAL_HOTKEYS] ?: FeatureState.Unknown)
+                if (mediaSessionBindFailed.get()) {
+                    states[FeatureKey.MEDIA_SESSION] = mediaSessionUnavailableState()
+                }
+                capabilities.setAll(states)
+            }.onFailure { xlog("desktop: capability publish failed (${it::class.simpleName})") }
+        }
     }
 
     /** Re-publishes localized capability descriptions after a runtime language switch (no restart required). */
     fun refreshCapabilitiesForLanguage() {
-        if (isShutdownComplete()) return
-        val error = deviceErrorCode
-        val engineState = if (engine is UnavailableAudioEngine) {
-            FeatureState.Unavailable(
-                ReasonCode.RUNTIME_MISSING,
-                audioEngineUnavailableMessage(engine.reason),
-            )
-        } else if (error != null) {
-            FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, audioEngineDeviceErrorMessage(error))
-        } else {
-            FeatureState.Ready(engine.version)
-        }
-        // Recompute the dynamic Connect/downloads/personalization states from the live objects so a language switch
-        // never resets them.
-        val connectState = connectCapabilityState(connectConfig, connect?.ui?.value, connectPersistent)
-        val personalizationState = personalizationSyncStateFor(personalization.status.value, connect?.ui?.value)
-        capabilities.setAll(desktopCapabilities(engineState, integration, connectState, currentDownloadsState(), personalizationState))
-        if (mediaSessionBindFailed.get()) {
-            runCatching { capabilities.set(FeatureKey.MEDIA_SESSION, mediaSessionUnavailableState()) }
-        }
+        if (isShuttingDown() || isShutdownComplete()) return
+        publishCapabilities()
     }
 
     /** Re-publishes OS integration capability states after a tray/hotkey adapter was installed or removed. */
     fun refreshIntegrationCapabilities() {
-        if (isShutdownComplete()) return
-        runCatching { applyIntegrationCapabilities() }
+        if (isShuttingDown() || isShutdownComplete()) return
+        publishCapabilities()
     }
 
     /** Re-publishes `PERSONALIZATION_SYNC` after the history switch was toggled in Settings. */
     fun refreshPersonalizationCapability() {
-        if (isShutdownComplete()) return
-        runCatching {
-            capabilities.set(
-                FeatureKey.PERSONALIZATION_SYNC,
-                personalizationSyncStateFor(personalization.status.value, connect?.ui?.value),
-            )
+        if (isShuttingDown() || isShutdownComplete()) return
+        publishCapabilities()
+    }
+
+    // ---- Media actions: one ordered path for SMTC + global hotkeys with one 150 ms deduplicator ----------------
+
+    private fun isRemoteActive(): Boolean =
+        player.ui.value.remoteDevice != null || connect?.ui?.value?.remoteActive == true
+
+    private fun dispatchSmtcPlay() {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown() || isRemoteActive()) return
+            val ui = player.ui.value
+            if (ui.current == null || ui.wantPlay) return
+            if (!mediaDedup.shouldRun("play_pause")) return
+            runCatching { player.play() }
+        }
+    }
+
+    private fun dispatchSmtcPause() {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown() || isRemoteActive()) return
+            val ui = player.ui.value
+            if (ui.current == null || !ui.wantPlay) return
+            if (!mediaDedup.shouldRun("play_pause")) return
+            runCatching { player.pause() }
+        }
+    }
+
+    private fun dispatchSmtcNext() {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown() || isRemoteActive()) return
+            val ui = player.ui.value
+            if (ui.current == null || !canGoNext(ui)) return
+            if (!mediaDedup.shouldRun("next")) return
+            runCatching { player.next() }
+        }
+    }
+
+    private fun dispatchSmtcPrev() {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown() || isRemoteActive()) return
+            val ui = player.ui.value
+            if (ui.current == null) return
+            if (!mediaDedup.shouldRun("prev")) return
+            runCatching { player.prev() }
+        }
+    }
+
+    private fun dispatchSmtcSeek(ms: Long) {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown() || isRemoteActive()) return
+            runCatching { player.seekTo(ms.coerceAtLeast(0L)) }
+        }
+    }
+
+    private fun dispatchGlobalToggle(remoteBarrier: Boolean) {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown()) return
+            if (remoteBarrier && isRemoteActive()) return
+            val ui = player.ui.value
+            if (ui.current == null) return
+            if (!mediaDedup.shouldRun("play_pause")) return
+            runCatching { player.toggle() }
+        }
+    }
+
+    private fun dispatchGlobalNext(remoteBarrier: Boolean) {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown()) return
+            if (remoteBarrier && isRemoteActive()) return
+            val ui = player.ui.value
+            if (ui.current == null || !canGoNext(ui)) return
+            if (!mediaDedup.shouldRun("next")) return
+            runCatching { player.next() }
+        }
+    }
+
+    private fun dispatchGlobalPrev(remoteBarrier: Boolean) {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown()) return
+            if (remoteBarrier && isRemoteActive()) return
+            val ui = player.ui.value
+            if (ui.current == null) return
+            if (!mediaDedup.shouldRun("prev")) return
+            runCatching { player.prev() }
+        }
+    }
+
+    private fun dispatchGlobalInstrumental() {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown()) return
+            runCatching { player.toggleVocal() }
+        }
+    }
+
+    private fun dispatchVolumeDelta(delta: Float) {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown()) return
+            val target = (player.ui.value.volume + delta).coerceIn(0f, 1f)
+            runCatching { player.setVolume(target, commit = true) }
+        }
+    }
+
+    internal fun trayTogglePlay() {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown()) return
+            if (player.ui.value.current == null) return
+            runCatching { player.toggle() }
+        }
+    }
+
+    internal fun trayNext() {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown()) return
+            val ui = player.ui.value
+            if (ui.current == null || !canGoNext(ui)) return
+            runCatching { player.next() }
+        }
+    }
+
+    internal fun trayPrev() {
+        synchronized(mediaActionLock) {
+            if (isShuttingDown()) return
+            if (player.ui.value.current == null) return
+            runCatching { player.prev() }
         }
     }
 
@@ -503,10 +741,32 @@ class DesktopGraph private constructor(
         downloadsObserver = null
         joinObserver("sync_status_observer", syncStatusObserver)
         syncStatusObserver = null
+        joinObserver("audio_settings_observer", audioSettingsObserver)
+        audioSettingsObserver = null
+        joinObserver("accounts_observer", accountsObserver)
+        accountsObserver = null
+        joinObserver("solver_failure_observer", solverFailureObserver)
+        solverFailureObserver = null
+        joinObserver("reopen_recovery_observer", reopenRecoveryObserver)
+        reopenRecoveryObserver = null
         joinObserver("resume_restore", resumeRestoreJob)
         resumeRestoreJob = null
         joinObserver("resume_save", resumeSaveJob)
         resumeSaveJob = null
+
+        // Gate is closed: detach every callback owned by the graph before stopping runtime controllers.
+        runCatching { player.streamWarmer = null }
+        runCatching { yt.onUnauthorized = null }
+        accounts?.let { a ->
+            runCatching { a.auth.onNotice = null }
+            runCatching { a.setNoticeHandler(null) }
+        }
+        runCatching { connect?.onYtSyncRequest = null }
+        runCatching { connect?.onYtSyncAck = null }
+        runCatching { audioSettings.onNotice = null }
+        runCatching { audioSettings.onAudioPathLost = null }
+        runCatching { hotkeyController.onNotice = null }
+        runCatching { hotkeyController.refreshCapabilities = null }
 
         // 2. Release any held sleep inhibition.
         if (sleepHeld.getAndSet(false)) {
@@ -524,6 +784,26 @@ class DesktopGraph private constructor(
             } catch (t: Throwable) {
                 recordFailure("final resume save", t)
             }
+        }
+
+        // 3b. Stop runtime controllers and account work; flush pending EQ edits before the engine closes.
+        val accountsRuntime = accounts
+        if (accountsRuntime != null) {
+            try {
+                withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { accountsRuntime.stopAndJoin() }
+            } catch (t: Throwable) {
+                recordFailure("account runtime stop", t)
+            }
+        }
+        try {
+            withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { audioSettings.closeAndDrain() }
+        } catch (t: Throwable) {
+            recordFailure("audio settings close", t)
+        }
+        try {
+            withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { hotkeyController.stopAndJoin() }
+        } catch (t: Throwable) {
+            recordFailure("hotkey controller stop", t)
         }
 
         // 4. Close OS integration outside locks and verify native SMTC teardown.
@@ -597,6 +877,16 @@ class DesktopGraph private constructor(
         } catch (t: Throwable) {
             recordFailure("background scope shutdown", t)
         }
+        graphScope.cancel()
+        try {
+            val joined = withTimeoutOrNull(BACKGROUND_SHUTDOWN_TIMEOUT_MS) { graphJob.cancelAndJoin() }
+            if (joined == null) {
+                ok = false
+                xlog("desktop: graph scope shutdown timed out after $BACKGROUND_SHUTDOWN_TIMEOUT_MS ms")
+            }
+        } catch (t: Throwable) {
+            recordFailure("graph scope shutdown", t)
+        }
 
         // 6. W3 close/drain (single owner of drain + SQLite close).
         try {
@@ -623,17 +913,35 @@ class DesktopGraph private constructor(
                 recordFailure("audio engine close", t)
             }
         }
-        try {
-            secrets.close()
-        } catch (t: Throwable) {
-            recordFailure("secrets close", t)
+        // Connect session close already closed its endpoint store; close the graph-owned store only for RAM/session-less.
+        if (session == null) {
+            try {
+                secrets.close()
+            } catch (t: Throwable) {
+                recordFailure("secrets close", t)
+            }
+        }
+        // Stop every remaining consumer before closing the JS solver and the YouTube secret store.
+        solver?.let { s ->
+            try {
+                s.close()
+            } catch (t: Throwable) {
+                recordFailure("js solver close", t)
+            }
+        }
+        youtubeSecrets?.let { store ->
+            try {
+                store.close()
+            } catch (t: Throwable) {
+                recordFailure("youtube secrets close", t)
+            }
         }
         // Runtime-backed capabilities are no longer live after shutdown; do not keep stale Ready/Unavailable states.
         try {
             capabilities.setAll(
                 listOf(
                     FeatureKey.AUDIO_ENGINE, FeatureKey.OFFLINE_DOWNLOADS, FeatureKey.CONNECT_SYNC,
-                    FeatureKey.PERSONALIZATION_SYNC,
+                    FeatureKey.PERSONALIZATION_SYNC, FeatureKey.EQUALIZER, FeatureKey.YOUTUBE_SIGN_IN,
                     FeatureKey.SYSTEM_TRAY, FeatureKey.GLOBAL_HOTKEYS, FeatureKey.MEDIA_SESSION, FeatureKey.SLEEP_INHIBIT,
                 ).associateWith { FeatureState.Unknown },
             )
@@ -704,6 +1012,9 @@ class DesktopGraph private constructor(
         /** Upper bound for joining the graph's own background scope during shutdown. */
         const val BACKGROUND_SHUTDOWN_TIMEOUT_MS = 2_000L
 
+        /** Upper bound for stopping audio/account/hotkey controllers during shutdown. */
+        const val CONTROLLER_SHUTDOWN_TIMEOUT_MS = 3_000L
+
         /** Default bound for the whole blocking/suspending shutdown (player wait + engine + HTTP + prefs). */
         const val DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000L
 
@@ -734,6 +1045,12 @@ class DesktopGraph private constructor(
             },
             integrationFactory: () -> DesktopIntegration = { DesktopIntegration.noop() },
             restoreResume: Boolean = true,
+            smoke: Boolean = false,
+            solverFactory: () -> DesktopJsSolver = { DesktopJsSolver() },
+            youtubeSecretsFactory: (Path) -> DesktopSecretStore = { DesktopSecretStores.youtubeSession(it) },
+            innerTubeFactory: (HttpClient, Prefs, JsChallengeSolver?) -> InnerTube = { http, prefs, solver ->
+                InnerTube(http, prefs, solver)
+            },
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -747,7 +1064,8 @@ class DesktopGraph private constructor(
                 .onFailure { xlog("desktop: cannot create profile directory (${it::class.simpleName})") }
 
             val prefs = FilePrefs(DesktopProfile.prefsFile(dir))
-            val resolvedConnect = connectConfig ?: DesktopConnectConfig.resolve(prefs)
+            // Smoke never opens a broker socket, even if a profile/env happens to configure one.
+            val resolvedConnect = if (smoke) DesktopConnectConfig.Disabled else (connectConfig ?: DesktopConnectConfig.resolve(prefs))
             val capabilities = CapabilityRegistry()
 
             // Shared OkHttp client (no disk cache) with owner reference counting; released on shutdown.
@@ -758,28 +1076,76 @@ class DesktopGraph private constructor(
             var createdPlayer: Player? = null
             var createdIntegration: DesktopIntegration? = null
             var createdPersonalization: DesktopPersonalizationService? = null
+            var createdSolver: DesktopJsSolver? = null
+            var createdYoutubeSecrets: DesktopSecretStore? = null
+            var createdAudioSettings: DesktopAudioSettings? = null
+            var createdAccounts: DesktopAccountRuntime? = null
+            var createdRamSecrets: DesktopSecretStore? = null
+            val graphJob = SupervisorJob()
+            val graphScope = CoroutineScope(graphJob + Dispatchers.Default)
             try {
-                // Guest-only: no JS challenge solver, no cookies, never signed in.
-                val yt = InnerTube(http, prefs, jsSolver = null)
+                // One optional solver and one isolated YouTube secret store. Smoke never probes Deno, OS secrets,
+                // network or auth; without a solver InnerTube gets null and the basic path keeps working.
+                var observedSolver: ObservedJsChallengeSolver? = null
+                if (!smoke) {
+                    val solver = try {
+                        solverFactory()
+                    } catch (t: Throwable) {
+                        xlog("desktop: JS solver creation failed (${t::class.simpleName}); using limited mode")
+                        try {
+                            DesktopJsSolver(denoPath = null)
+                        } catch (fallback: Throwable) {
+                            xlog("desktop: JS solver fallback failed (${fallback::class.simpleName})")
+                            null
+                        }
+                    }
+                    createdSolver = solver
+                    if (solver != null && solver.isAvailable) {
+                        observedSolver = ObservedJsChallengeSolver(solver)
+                    }
+                }
+                val youtubeSecrets: DesktopSecretStore? = if (smoke) {
+                    null
+                } else {
+                    try {
+                        youtubeSecretsFactory(dir).also { createdYoutubeSecrets = it }
+                    } catch (t: Throwable) {
+                        xlog("desktop: YouTube secret store unavailable (${t::class.simpleName}); session-only mode")
+                        InMemorySecretStore().also { createdYoutubeSecrets = it }
+                    }
+                }
+                val solverObject = createdSolver
+                // One InnerTube for Player, DesktopDownloads and YouTube auth. Smoke builds the plain guest instance
+                // directly and never touches the injectable solver/secret/InnerTube factories.
+                val yt = if (smoke) {
+                    InnerTube(http, prefs, null)
+                } else {
+                    innerTubeFactory(http, prefs, observedSolver)
+                }
 
                 val engineAttempt = runCatching { audioEngineFactory() }
                 val engineFailure = engineAttempt.exceptionOrNull()
                 val engine: AudioEngine
-                val engineState: FeatureState
                 if (engineFailure == null) {
                     engine = engineAttempt.getOrThrow()
-                    engineState = FeatureState.Ready(engine.version)
                 } else {
                     val reason = describeEngineFailure(engineFailure)
                     xlog("desktop: xcore audio engine unavailable: $reason")
                     engine = UnavailableAudioEngine(reason, engineFailure)
-                    engineState = FeatureState.Unavailable(
-                        ReasonCode.RUNTIME_MISSING,
-                        audioEngineUnavailableMessage(reason),
-                    )
                 }
 
                 createdEngine = engine
+                // Audio settings are restored on a worker thread before the player exists (smoke skips enumeration).
+                val audioSettings = DesktopAudioSettings(
+                    engine = engine,
+                    prefs = prefs,
+                    scope = graphScope,
+                    engineFailure = engineFailure,
+                    enumerateDevices = !smoke,
+                )
+                createdAudioSettings = audioSettings
+                runBlocking(Dispatchers.IO) { audioSettings.restore() }
+
                 // Durable personalization runtime (SQLite + model registry + Home session + token-owned Telemetry);
                 // endpoint is configured before start so the sync pump can validate scopes as soon as it binds.
                 val personalization = DesktopPersonalizationService(
@@ -803,23 +1169,29 @@ class DesktopGraph private constructor(
                 )
                 createdDownloads = downloads
 
-                val player = Player(yt, http, engine).also { p ->
-                    // Offload/RTC and sign-in callbacks stay unwired; Connect is attached below when explicitly opted in.
+                val restoredQuality = prefs.get(PREF_AUDIO_QUALITY)
+                    ?.trim()
+                    ?.let { runCatching { Quality.valueOf(it) }.getOrNull() }
+                    ?: Quality.AUTO
+                val restoredVolume = prefs.get(PREF_AUDIO_VOLUME)
+                    ?.trim()
+                    ?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(0f, 1f)
+                    ?: DEFAULT_VOLUME
+                val playbackQualityFlow = MutableStateFlow(restoredQuality)
+                val player = Player(yt, http, engine, hostDeviceKind = HostDeviceKind.PC).also { p ->
+                    // Offload/RTC stays unwired; Connect is attached below when explicitly opted in.
                     p.downloads = downloads
-                    p.quality = prefs.get(PREF_AUDIO_QUALITY)
-                        ?.trim()
-                        ?.let { runCatching { Quality.valueOf(it) }.getOrNull() }
-                        ?: Quality.AUTO
-                    val restoredVolume = prefs.get(PREF_AUDIO_VOLUME)
-                        ?.trim()
-                        ?.toFloatOrNull()
-                        ?.takeIf { it.isFinite() }
-                        ?.coerceIn(0f, 1f)
-                        ?: DEFAULT_VOLUME
+                    p.streamWarmer = { vid, q, tier -> yt.warm(vid, q, tier) }
+                    p.quality = restoredQuality
                     p.restoreVolume(restoredVolume)
-                    // Persist later user changes through the same atomic prefs file.
+                    // Persist later user changes through the same atomic prefs file; quality flow is ordered.
                     p.onVolumeChanged = { v -> prefs.put(PREF_AUDIO_VOLUME, v.toString()) }
-                    p.onQualityChanged = { q -> prefs.put(PREF_AUDIO_QUALITY, q.name) }
+                    p.onQualityChanged = { q ->
+                        playbackQualityFlow.value = q
+                        prefs.put(PREF_AUDIO_QUALITY, q.name)
+                    }
                     createdPlayer = p
                 }
                 // Bind the current tracker and every rotated boundary tracker to the player.
@@ -831,6 +1203,30 @@ class DesktopGraph private constructor(
 
                 // Advertised playback capability follows the real engine (updated on device errors/recovery).
                 val capsPlayback = AtomicBoolean(engine !is UnavailableAudioEngine)
+
+                // Account runtime factory: called from the Connect attach callback for Configured, or once with a null
+                // client for Disabled/Invalid. Never captures the unfinished DesktopGraph.
+                fun buildAccountRuntime(client: ConnectClient?): DesktopAccountRuntime? {
+                    val secretsStore = youtubeSecrets ?: return null
+                    return DesktopAccountRuntime(
+                        yt = yt,
+                        youtubeSecrets = secretsStore,
+                        solver = solverObject,
+                        scope = graphScope,
+                        prefs = prefs,
+                        connect = client,
+                        connectConfigured = resolvedConnect is DesktopConnectConfig.Configured,
+                        connectCapability = {
+                            connectCapabilityState(
+                                resolvedConnect,
+                                client?.ui?.value,
+                                createdSession?.isPersistent == true,
+                            )
+                        },
+                        solverRuntimeFailed = { observedSolver?.failed?.value == true },
+                    )
+                }
+
                 if (resolvedConnect is DesktopConnectConfig.Configured) {
                     createdSession = createDesktopConnectSession(
                         config = resolvedConnect,
@@ -841,27 +1237,28 @@ class DesktopGraph private constructor(
                         attach = { client ->
                             player.attachConnect(client)
                             personalization.attachSession(client)
+                            if (!smoke) {
+                                val runtime = buildAccountRuntime(client)
+                                createdAccounts = runtime
+                                runtime?.host?.start()
+                            }
                         },
                         httpFactory = connectHttpFactory,
                         secretsFactory = connectSecretsFactory,
                     )
                 }
                 val session = createdSession
-                val secrets: DesktopSecretStore = session?.secrets ?: InMemorySecretStore()
-                val connectState = connectCapabilityState(resolvedConnect, session?.client?.ui?.value, session?.isPersistent == true)
-                val downloadsState = downloadsCapabilityState(
-                    init = downloads.initState.value,
-                    engineUnavailableReason = (engine as? UnavailableAudioEngine)?.reason,
-                    deviceErrorCode = null,
-                )
-                val personalizationState = personalizationSyncStateFor(
-                    personalization.status.value,
-                    session?.client?.ui?.value,
-                )
-                capabilities.setAll(
-                    desktopCapabilities(engineState, integration, connectState, downloadsState, personalizationState),
-                )
-
+                if (!smoke && createdAccounts == null) {
+                    createdAccounts = buildAccountRuntime(null)
+                }
+                val accountsRuntime = createdAccounts
+                // Local YouTube restore once on IO before the first Home session / resume restore (no network wait).
+                if (accountsRuntime != null) {
+                    runBlocking(Dispatchers.IO) { accountsRuntime.restoreOnce() }
+                }
+                val secrets: DesktopSecretStore = session?.secrets ?: InMemorySecretStore().also {
+                    createdRamSecrets = it
+                }
                 return DesktopGraph(
                     profileDir = dir,
                     prefs = prefs,
@@ -880,13 +1277,34 @@ class DesktopGraph private constructor(
                     connectSession = session,
                     capsPlayback = capsPlayback,
                     resumeEnabled = restoreResume,
+                    audioSettings = audioSettings,
+                    accounts = accountsRuntime,
+                    playbackQualityFlow = playbackQualityFlow,
+                    solver = solverObject,
+                    youtubeSecrets = youtubeSecrets,
+                    graphJob = graphJob,
+                    graphScope = graphScope,
+                    smoke = smoke,
+                    solverFailure = observedSolver?.failed,
                 )
             } catch (t: Throwable) {
-                // Same ownership ordering as normal shutdown: close integration, stop sync, shut down player,
-                // downloads, Connect session, drain personalization, close engine once, release HTTP lease.
+                // Same ownership ordering as normal shutdown, mirrored for partially created owners.
                 runCatching {
                     runBlocking(Dispatchers.IO) {
                         withContext(NonCancellable) {
+                            runCatching { createdPlayer?.streamWarmer = null }
+                            runCatching { createdAccounts?.let { a ->
+                                a.auth.onNotice = null
+                                a.setNoticeHandler(null)
+                            } }
+                            val accounts = createdAccounts
+                            if (accounts != null) {
+                                runCatching { withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { accounts.stopAndJoin() } }
+                            }
+                            val audio = createdAudioSettings
+                            if (audio != null) {
+                                runCatching { withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { audio.closeAndDrain() } }
+                            }
                             val integration = createdIntegration
                             if (integration != null) {
                                 runCatching { integration.close() }
@@ -920,11 +1338,15 @@ class DesktopGraph private constructor(
                                 }
                                 runCatching { session.close() }
                             }
+                            runCatching { graphScope.cancel(); withTimeoutOrNull(BACKGROUND_SHUTDOWN_TIMEOUT_MS) { graphJob.cancelAndJoin() } }
                             if (personalization != null) {
                                 runCatching { personalization.closeAndDrain() }
                             }
                             val engine = createdEngine
                             if (engine != null) runCatching { engine.close() }
+                            if (session == null) runCatching { createdRamSecrets?.close() }
+                            runCatching { createdSolver?.close() }
+                            runCatching { createdYoutubeSecrets?.close() }
                         }
                     }
                 }
@@ -943,6 +1365,14 @@ class DesktopGraph private constructor(
                 if (Lang.isRu) "Загрузки недоступны в этом режиме" else "Downloads are not available in this mode",
             ),
             personalizationState: FeatureState = personalizationSyncState(historyEnabled = true, connectUi = null),
+            eqState: FeatureState = FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                if (Lang.isRu) "Эквалайзер ещё не подключён" else "Equalizer is not wired yet",
+            ),
+            youtubeState: FeatureState = FeatureState.Unavailable(
+                ReasonCode.ADAPTER_NOT_WIRED,
+                if (Lang.isRu) "Вход в YouTube Music ещё не подключён" else "YouTube Music sign-in is not wired yet",
+            ),
         ): Map<FeatureKey, FeatureState> {
             val ru = Lang.isRu
             fun msg(ruText: String, enText: String) = if (ru) ruText else enText
@@ -956,11 +1386,7 @@ class DesktopGraph private constructor(
                 "Анализ аудиопризнаков пока недоступен на компьютере",
                 "Audio feature analysis is not available on desktop yet",
             )
-            states[FeatureKey.EQUALIZER] = unavailable(
-                ReasonCode.NOT_IMPLEMENTED,
-                "Обработка звука эквалайзером пока в разработке",
-                "Equalizer audio processing is still in development",
-            )
+            states[FeatureKey.EQUALIZER] = eqState
             states[FeatureKey.FOCUS_LOCAL] = unavailable(
                 ReasonCode.ADAPTER_NOT_WIRED,
                 "Режим Focus на компьютере пока недоступен",
@@ -988,11 +1414,7 @@ class DesktopGraph private constructor(
             )
             states[FeatureKey.PERSONALIZATION_SYNC] = personalizationState
             states[FeatureKey.CONNECT_SYNC] = connectState
-            states[FeatureKey.YOUTUBE_SIGN_IN] = unavailable(
-                ReasonCode.ADAPTER_NOT_WIRED,
-                "Вход в YouTube Music пока недоступен — каталог и поиск работают без аккаунта",
-                "YouTube Music sign-in is not available yet — catalog and search work without an account",
-            )
+            states[FeatureKey.YOUTUBE_SIGN_IN] = youtubeState
             states[FeatureKey.OFFLINE_DOWNLOADS] = downloadsState
             states[FeatureKey.TRACK_VIDEO] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,

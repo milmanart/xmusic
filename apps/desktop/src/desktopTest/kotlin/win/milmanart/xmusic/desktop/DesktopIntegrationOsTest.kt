@@ -9,6 +9,7 @@ import win.milmanart.xmusic.audio.PlayState
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
@@ -316,8 +317,18 @@ class DesktopIntegrationOsTest {
         assertEquals(null, parseHotkey(""))
         assertEquals(null, parseHotkey("Ctrl"))
 
-        for (combo in DESKTOP_HOTKEYS.keys) {
-            assertNotNull(parseHotkey(combo), "default desktop hotkey must parse: $combo")
+        val prefs = object : Prefs {
+            private val values = LinkedHashMap<String, String>()
+            override fun get(key: String): String? = values[key]
+            override fun put(key: String, value: String?) {
+                if (value == null) values.remove(key) else values[key] = value
+            }
+        }
+        val policy = DesktopHotkeyPolicy.load(prefs)
+        assertTrue("Ctrl+Alt+V" in policy.bindings.values, "policy default instrumental binding must exist")
+        val registration = DesktopHotkeyPolicy.buildRegistrationMap(policy, {}, {}, {}, {}, {}, {})
+        for (combo in registration.keys) {
+            assertNotNull(parseHotkey(combo), "policy hotkey must parse: $combo")
         }
     }
 
@@ -457,6 +468,27 @@ class DesktopIntegrationOsTest {
         // Identical player state maps to the same payload (distinctUntilChanged in the graph relies on it).
         val pr = Progress(positionMs = 61_100L, durationMs = 200_000L)
         assertEquals(mediaSessionState(ui, pr), mediaSessionState(ui, pr.copy(atMs = 12345L)))
+
+        // canNext follows the shared PlayerBar predicate for repeat/shuffle and single/two-track queues.
+        assertFalse(state.canNext, "single track with repeat off has no next")
+        val single = ui.copy(queue = listOf(song), index = 0)
+        val singleState = assertNotNull(mediaSessionState(single, pr))
+        assertFalse(singleState.canNext, "single track with repeat off has no next")
+        val twoTracks = ui.copy(queue = listOf(song, song.copy(videoId = "vid-2")), index = 0)
+        assertTrue(assertNotNull(mediaSessionState(twoTracks, pr)).canNext, "second track available with repeat off")
+        for (repeat in listOf("all", "one")) {
+            val repeated = assertNotNull(mediaSessionState(single.copy(repeat = repeat), pr))
+            assertTrue(repeated.canNext, "repeat=$repeat always allows next")
+        }
+        val twoLast = ui.copy(queue = listOf(song, song.copy(videoId = "vid-2")), index = 1)
+        assertFalse(assertNotNull(mediaSessionState(twoLast, pr)).canNext, "last track of two with repeat off")
+        assertTrue(assertNotNull(mediaSessionState(twoLast.copy(repeat = "all"), pr)).canNext)
+        assertTrue(assertNotNull(mediaSessionState(twoLast.copy(repeat = "one"), pr)).canNext)
+        assertTrue(assertNotNull(mediaSessionState(twoLast.copy(shuffle = true), pr)).canNext, "shuffle two tracks")
+        assertFalse(
+            assertNotNull(mediaSessionState(single.copy(shuffle = true), pr)).canNext,
+            "shuffle one track cannot advance",
+        )
     }
 
     @Test
@@ -873,6 +905,89 @@ class DesktopIntegrationOsTest {
             bridge.close()
         }
         assertTrue(bridge.teardownComplete)
+    }
+
+    @Test
+    fun lateSmtcButtonsIgnoredDuringRemoteAndAfterClose() {
+        // Native update failure marks the bridge unsupported and ignores every late button (no takeover).
+        val buttonCalls = AtomicInteger()
+        val failingUpdate = object : SmtcCalls {
+            override fun create(callback: WindowsSmtcBridge): Long = 55L
+            override fun update(handle: Long, state: MediaSessionState): Boolean = false
+            override fun clear(handle: Long) = Unit
+            override fun button(handle: Long, code: Int, value: Long) { buttonCalls.incrementAndGet() }
+            override fun destroy(handle: Long): Boolean = true
+        }
+        val bridge = WindowsSmtcBridge(failingUpdate)
+        val invoked = AtomicInteger()
+        try {
+            assertTrue(bridge.isSupported)
+            assertTrue(bridge.bindButtons({ invoked.incrementAndGet() }, { invoked.incrementAndGet() },
+                { invoked.incrementAndGet() }, { invoked.incrementAndGet() }, { invoked.incrementAndGet() }))
+            bridge.update(MediaSessionState(title = "T", artist = "A", playing = true))
+            assertFalse(bridge.isSupported, "rejected native update must drop support")
+            for (code in 0..5) bridge.onButton(code, 5_000L)
+            for (code in 0..5) bridge.simulateButtonForTest(code, 5_000L)
+            assertEquals(0, invoked.get(), "late buttons after a native failure must not reach the player")
+            assertEquals(0, buttonCalls.get(), "failed bridge must not enqueue more native buttons")
+        } finally {
+            bridge.close()
+        }
+        assertFalse(bridge.isSupported)
+
+        // Clear failure also drops support and ignores later buttons.
+        val failingClear = object : SmtcCalls {
+            override fun create(callback: WindowsSmtcBridge): Long = 56L
+            override fun update(handle: Long, state: MediaSessionState): Boolean = true
+            override fun clear(handle: Long) { throw IllegalStateException("native clear failed") }
+            override fun button(handle: Long, code: Int, value: Long) = Unit
+            override fun destroy(handle: Long): Boolean = true
+        }
+        val bridge2 = WindowsSmtcBridge(failingClear)
+        try {
+            assertTrue(bridge2.bindButtons({ invoked.incrementAndGet() }, { invoked.incrementAndGet() },
+                { invoked.incrementAndGet() }, { invoked.incrementAndGet() }, { invoked.incrementAndGet() }))
+            bridge2.clear()
+            assertFalse(bridge2.isSupported, "failed native clear must drop support")
+            for (code in 0..5) bridge2.onButton(code, 999L)
+            assertEquals(0, invoked.get())
+        } finally {
+            bridge2.close()
+        }
+
+        // Remote playback (mirror or Connect remoteActive) keeps the OS session empty.
+        val remoteSong = Song("remote-1", "Remote")
+        assertNull(mediaSessionState(PlayerUi(queue = listOf(remoteSong), index = 0, playing = true, wantPlay = true, remoteDevice = "Phone"), Progress()))
+        // Graph callbacks captured before shutdown stay harmless after close.
+        val callbacks = arrayOfNulls<() -> Unit>(4)
+        val media = object : MediaSessionBridge {
+            override val isSupported: Boolean = true
+            override fun bindButtons(onPlay: () -> Unit, onPause: () -> Unit, onNext: () -> Unit, onPrev: () -> Unit, onSeek: (Long) -> Unit): Boolean {
+                callbacks[0] = onPlay; callbacks[1] = onPause; callbacks[2] = onNext; callbacks[3] = onPrev
+                return true
+            }
+            override fun update(state: MediaSessionState) = Unit
+            override fun clear() = Unit
+        }
+        val engine = FakeEngine()
+        val dir = Files.createTempDirectory("xmusic-smtc-late-test-")
+        val graph = DesktopGraph.create(
+            profileDir = dir,
+            audioEngineFactory = { engine },
+            integrationFactory = { DesktopIntegration(mediaSession = media) },
+        )
+        try {
+            assertTrue(callbacks.all { it != null }, "graph must bind all media buttons")
+            callbacks.forEach { it?.invoke() }
+        } finally {
+            graph.shutdownBlocking()
+        }
+        val playsBefore = engine.playCalls.get()
+        val pausesBefore = engine.pauseCalls.get()
+        callbacks.forEach { it?.invoke() }
+        assertEquals(playsBefore, engine.playCalls.get(), "late callbacks after graph close must not play")
+        assertEquals(pausesBefore, engine.pauseCalls.get(), "late callbacks after graph close must not pause")
+        Files.walk(dir).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } }
     }
 
     @Test
