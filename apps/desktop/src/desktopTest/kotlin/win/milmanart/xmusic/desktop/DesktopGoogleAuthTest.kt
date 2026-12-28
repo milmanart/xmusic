@@ -1,7 +1,14 @@
 package win.milmanart.xmusic.desktop
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -23,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -66,7 +74,9 @@ class DesktopGoogleAuthTest {
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
 
-    private fun httpRequest(method: String, url: String, body: String? = null): Pair<Int, String> {
+    private data class HttpResult(val status: Int, val body: String, val contentType: String?)
+
+    private fun httpRequestResult(method: String, url: String, body: String? = null): HttpResult {
         val connection = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 5_000
@@ -81,11 +91,14 @@ class DesktopGoogleAuthTest {
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            return status to text
+            return HttpResult(status, text, connection.contentType)
         } finally {
             connection.disconnect()
         }
     }
+
+    private fun httpRequest(method: String, url: String, body: String? = null): Pair<Int, String> =
+        httpRequestResult(method, url, body).let { it.status to it.body }
 
     private fun parseForm(body: String): Map<String, String> {
         val out = LinkedHashMap<String, String>()
@@ -134,15 +147,18 @@ class DesktopGoogleAuthTest {
                     assertTrue(page.second.contains("location.hash"))
 
                     capturedToken = jwt("web-client-123.apps.googleusercontent.com", "broker-nonce-xyz")
-                    val response = httpRequest(
+                    val response = httpRequestResult(
                         "POST",
                         "http://127.0.0.1:$freePort/done",
                         formEncode(mapOf("id_token" to capturedToken, "state" to query.getValue("state"))),
                     )
-                    assertEquals(200, response.first)
-                    assertTrue(
-                        response.second.contains(tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")),
-                    )
+                    assertEquals(200, response.status)
+                    val signedInText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
+                    assertTrue(response.body.contains(signedInText))
+                    // authPage writes r.text() into textContent, so the response must be short plain text, not HTML.
+                    assertTrue(response.contentType.orEmpty().startsWith("text/plain"), "unexpected content type: ${response.contentType}")
+                    assertFalse(response.body.contains("<html") || response.body.contains("<!doctype"), "raw HTML leaked into page text: ${response.body}")
+                    assertTrue(response.body.trim().length < 200, "implicit response should stay short")
                     true
                 },
             )
@@ -158,13 +174,14 @@ class DesktopGoogleAuthTest {
         tokenNonce: String?,
         aud: String = "web-client",
         stateOverride: String? = null,
+        timeoutMs: Long = 10_000,
     ): Result<String> {
         val port = freePort()
         val config = GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port))
         val auth = DesktopGoogleAuth(config)
         return auth.signIn(
             nonce = nonce,
-            timeoutMs = 10_000,
+            timeoutMs = timeoutMs,
             openBrowser = { url ->
                 val query = parseQuery(url)
                 val state = stateOverride ?: query.getValue("state")
@@ -181,16 +198,30 @@ class DesktopGoogleAuthTest {
 
     @Test
     fun rejectsMismatchedStateOrNonce() = runBlocking<Unit> {
-        val badState = implicitResult(nonce = "n1", tokenNonce = "n1", stateOverride = "wrong-state")
-        assertTrue(badState.isFailure, "mismatched state must be rejected")
+        // A wrong-state POST is treated as a stray request: the active sign-in keeps waiting and then times out.
+        val badState = implicitResult(
+            nonce = "n1",
+            tokenNonce = "n1",
+            stateOverride = "wrong-state",
+            timeoutMs = 450,
+        )
+        assertTrue(badState.isFailure, "stray state must never produce a token")
         assertTrue(badState.exceptionOrNull() is SignInError)
+        assertEquals(
+            tr("Время ожидания входа истекло", "Sign-in timed out"),
+            badState.exceptionOrNull()?.message,
+            "wrong-state stray request must not fail the active sign-in",
+        )
 
+        val failedText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
         val badNonce = implicitResult(nonce = "expected-nonce", tokenNonce = "other-nonce")
         assertTrue(badNonce.isFailure, "mismatched nonce must be rejected")
         assertTrue(badNonce.exceptionOrNull() is SignInError)
+        assertEquals(failedText, badNonce.exceptionOrNull()?.message)
 
         val badAud = implicitResult(nonce = "expected-nonce", tokenNonce = "expected-nonce", aud = "another-client")
         assertTrue(badAud.isFailure, "mismatched aud must be rejected")
+        assertEquals(failedText, badAud.exceptionOrNull()?.message)
 
         val missingConfig = DesktopGoogleAuth(GoogleOAuthConfig(null, null, listOf(freePort())))
         val unconfigured = missingConfig.signIn(timeoutMs = 1_000, openBrowser = { true })
@@ -199,6 +230,113 @@ class DesktopGoogleAuthTest {
             tr("OAuth не настроен", "Google sign-in is not configured"),
             unconfigured.exceptionOrNull()?.message,
         )
+    }
+
+    @Test
+    fun strayWrongStateAndWrongFlowRequestsDoNotCancelActiveImplicitSignIn() = runBlocking {
+        val port = freePort()
+        val config = GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port))
+        val auth = DesktopGoogleAuth(config)
+        val successText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
+        val errorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
+        val token = jwt("web-client", "nonce-1")
+        val result = auth.signIn(
+            nonce = "nonce-1",
+            timeoutMs = 10_000,
+            openBrowser = { url ->
+                val state = parseQuery(url).getValue("state")
+                // Wrong-state POST gets a plain-text error and leaves the active attempt waiting.
+                val stray = httpRequestResult(
+                    "POST",
+                    "http://127.0.0.1:$port/done",
+                    formEncode(mapOf("id_token" to jwt("web-client", "nonce-1"), "state" to "bogus-state")),
+                )
+                assertEquals(200, stray.status)
+                assertTrue(stray.contentType.orEmpty().startsWith("text/plain"))
+                assertTrue(stray.body.contains(errorText), "stray response: ${stray.body}")
+                assertFalse(stray.body.contains(successText))
+                // A wrong-state /?code=... GET is also a stray and must not kill the sign-in.
+                val strayCode = httpRequest("GET", "http://127.0.0.1:$port/?code=evil&state=bogus-state")
+                assertTrue(strayCode.second.contains(errorText), "stray code page: ${strayCode.second}")
+                assertFalse(strayCode.second.contains(successText))
+                // The active attempt is still alive and can complete with a valid POST /done.
+                val valid = httpRequestResult(
+                    "POST",
+                    "http://127.0.0.1:$port/done",
+                    formEncode(mapOf("id_token" to token, "state" to state)),
+                )
+                assertEquals(200, valid.status)
+                assertTrue(valid.contentType.orEmpty().startsWith("text/plain"))
+                assertTrue(valid.body.contains(successText))
+                true
+            },
+        )
+        assertTrue(result.isSuccess, "stray requests must not cancel the active sign-in: ${result.exceptionOrNull()?.message}")
+        assertEquals(token, result.getOrNull())
+    }
+
+    @Test
+    fun implicitRejectsCodeCallback() = runBlocking {
+        val port = freePort()
+        val config = GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port))
+        val auth = DesktopGoogleAuth(config)
+        val errorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
+        val result = auth.signIn(
+            nonce = "nonce-2",
+            timeoutMs = 5_000,
+            openBrowser = { url ->
+                val state = parseQuery(url).getValue("state")
+                val response = httpRequest("GET", "http://127.0.0.1:$port/?code=fake-code&state=$state")
+                assertTrue(response.second.contains(errorText), "expected error page: ${response.second}")
+                true
+            },
+        )
+        assertTrue(result.isFailure, "implicit flow must not accept a code callback")
+        assertEquals(errorText, result.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun openBrowserFailureReturnsDistinctLocalizedError() = runBlocking {
+        val auth = DesktopGoogleAuth(GoogleOAuthConfig("web-client", null, listOf(freePort())))
+        val result = auth.signIn(timeoutMs = 5_000, openBrowser = { false })
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is SignInError)
+        assertEquals(
+            tr("Не удалось открыть браузер", "Could not open the browser"),
+            result.exceptionOrNull()?.message,
+        )
+        assertFalse(
+            result.exceptionOrNull()?.message == tr("Вход отменён", "Sign-in cancelled"),
+            "browser open failure must not be masked as user cancellation",
+        )
+    }
+
+    @Test
+    fun cancellationPropagatesAndStopsLoopbackServer() = runBlocking {
+        val port = freePort()
+        val auth = DesktopGoogleAuth(GoogleOAuthConfig("web-client", null, listOf(port)))
+        val opened = CompletableDeferred<Unit>()
+        val pending = async(Dispatchers.Default) {
+            auth.signIn(nonce = "cancel-nonce", timeoutMs = 30_000, openBrowser = { opened.complete(Unit); true })
+        }
+        withTimeout(3_000) { opened.await() }
+        delay(50)
+        pending.cancelAndJoin()
+        assertTrue(pending.isCancelled)
+        assertFailsWith<CancellationException> { pending.await() }
+        // The loopback port is released again after cancellation.
+        var bound = false
+        val deadline = System.nanoTime() + 2_000_000_000L
+        while (System.nanoTime() < deadline) {
+            val socket = runCatching { ServerSocket(port, 1, loopback) }.getOrNull()
+            if (socket != null) {
+                bound = true
+                socket.close()
+                break
+            }
+            Thread.sleep(25)
+        }
+        assertTrue(bound, "loopback server must stop on cancellation")
     }
 
     @Test
@@ -285,6 +423,55 @@ class DesktopGoogleAuthTest {
             assertEquals(1, tokenHits.get())
             assertFalse(issuedToken.get().isEmpty())
             assertNotNull(capturedChallenge.get().takeIf { it.isNotEmpty() })
+        } finally {
+            runCatching { tokenServer.stop(0) }
+        }
+    }
+
+    @Test
+    fun pkceExchangeFailureShowsErrorPageNotSuccess() = runBlocking {
+        val tokenServer = HttpServer.create(InetSocketAddress(loopback, 0), 0)
+        val tokenHits = AtomicInteger()
+        tokenServer.createContext("/token") { exchange ->
+            try {
+                tokenHits.incrementAndGet()
+                val payload = buildJsonObject {
+                    put("error", "invalid_grant")
+                    put("error_description", "bad code")
+                }.toString().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.set("Content-Type", "application/json")
+                exchange.sendResponseHeaders(400, payload.size.toLong())
+                exchange.responseBody.use { it.write(payload) }
+            } finally {
+                runCatching { exchange.close() }
+            }
+        }
+        tokenServer.start()
+        val tokenPort = tokenServer.address.port
+        try {
+            val port = freePort()
+            val auth = DesktopGoogleAuth(
+                config = GoogleOAuthConfig("web-client", "desktop-client-456", listOf(port)),
+                tokenEndpoint = "http://127.0.0.1:$tokenPort/token",
+            )
+            val successText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
+            val errorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
+            val result = auth.signIn(
+                nonce = "pkce-fail-nonce",
+                timeoutMs = 5_000,
+                openBrowser = { url ->
+                    val query = parseQuery(url)
+                    val state = query.getValue("state")
+                    val response = httpRequest("GET", "http://127.0.0.1:$port/?code=bad-code&state=$state")
+                    assertEquals(200, response.first)
+                    assertTrue(response.second.contains(errorText), "expected PKCE error page: ${response.second}")
+                    assertFalse(response.second.contains(successText), "failure must not show a success page")
+                    true
+                },
+            )
+            assertTrue(result.isFailure, "failed token exchange must fail sign-in")
+            assertEquals(errorText, result.exceptionOrNull()?.message)
+            assertEquals(1, tokenHits.get(), "token exchange must happen before the browser success page")
         } finally {
             runCatching { tokenServer.stop(0) }
         }

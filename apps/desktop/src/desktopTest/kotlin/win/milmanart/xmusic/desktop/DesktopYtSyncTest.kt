@@ -24,6 +24,7 @@ import kotlinx.serialization.json.put
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.tr
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -703,6 +704,180 @@ class DesktopYtSyncTest {
                 val changed = withTimeout(5_000) { pending.await() }
                 assertTrue(changed.isFailure)
                 assertEquals(0, applied, "ticket change must not apply a session")
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun showUsesStableMachineErrorCodes() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val unpairedHttp = HttpClient { install(WebSockets) }
+            try {
+                var cookies: String? = null
+                var failProvider = false
+                val host = DesktopYtSyncHost(
+                    connect = client,
+                    scope = scope,
+                    cookiesProvider = {
+                        if (failProvider) throw IllegalStateException("simulated storage failure")
+                        cookies
+                    },
+                    onCookiesReceived = { true },
+                )
+                host.show()
+                assertNull(host.ui.value.uri)
+                assertEquals("not_signed_in", host.ui.value.error, "missing YouTube session must map to a stable code")
+
+                failProvider = true
+                host.show()
+                assertEquals("save_failed", host.ui.value.error, "storage failure must map to save_failed")
+
+                // Unlinked Connect client -> not_linked.
+                val unlinked = ConnectClient(
+                    http = unpairedHttp,
+                    secrets = InMemorySecretStore(),
+                    prefs = MemoryPrefs(),
+                    device = { DeviceInfo("pc9", "windows", "model", "1.0") },
+                    urlProvider = { broker.url() },
+                    userAgent = "xMusic/test",
+                )
+                val unlinkedHost = DesktopYtSyncHost(unlinked, scope, { cookies }, { true })
+                unlinkedHost.show()
+                assertEquals("not_linked", unlinkedHost.ui.value.error)
+                assertNull(unlinkedHost.ui.value.uri)
+
+                // A storage error is no longer reported as "not signed in"; valid cookies still create an offer.
+                failProvider = false
+                cookies = "__Secure-3PAPISID=abc; SAPISID=def"
+                host.show()
+                assertNotNull(host.ui.value.uri)
+                assertNull(host.ui.value.error)
+            } finally {
+                scope.cancel()
+                runCatching { unpairedHttp.close() }
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun showReportsOfflineWhenConnectIsNotReady() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val host = DesktopYtSyncHost(client, scope, { "__Secure-3PAPISID=abc; SAPISID=def" }, { true })
+                host.show()
+                assertNotNull(host.ui.value.uri)
+                // Shut the broker down for good (drop live sockets and stop accepting) so reconnect cannot race the check.
+                broker.dropConnections()
+                broker.close()
+                var sawOffline = false
+                val deadline = System.nanoTime() + 5_000_000_000L
+                while (System.nanoTime() < deadline) {
+                    if (!client.ui.value.ready) {
+                        host.show()
+                        if (host.ui.value.error == "offline" && host.ui.value.uri == null) {
+                            sawOffline = true
+                            break
+                        }
+                    }
+                    delay(5)
+                }
+                assertTrue(sawOffline, "show() while disconnected must report offline: ${host.ui.value} / ${client.ui.value}")
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun selfTransferRejectedBeforeNetwork() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                var applied = 0
+                val host = DesktopYtSyncHost(
+                    connect = client,
+                    scope = scope,
+                    cookiesProvider = { null },
+                    onCookiesReceived = { applied++; true },
+                )
+                val selfOffer = createYtSyncOffer("pc1")
+                val result = host.receiveFromUri(selfOffer.uri)
+                assertTrue(result.isFailure, "self-transfer must be rejected")
+                assertEquals(
+                    tr(
+                        "Не удалось получить сессию. Обновите код и повторите попытку",
+                        "Could not receive the session. Refresh the code and try again",
+                    ),
+                    result.exceptionOrNull()?.message,
+                )
+                assertEquals(0, applied)
+                delay(200)
+                assertTrue(broker.framesOfType("yt.sync.req").isEmpty(), "self-transfer must fail before any network request")
+                assertTrue(broker.framesOfType("yt.sync.ack").isEmpty(), "local rejection must not send an ACK")
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun ackCarriesFixedCodeWhenApplyThrows() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val cookies = "__Secure-3PAPISID=phone-cookie; SAPISID=phone-sid"
+                val offer = createYtSyncOffer("phone1")
+                broker.onYtSyncReq = { msg, conn ->
+                    val id = msg["id"]?.jsonPrimitive?.intOrNull ?: 0
+                    val sid = msg["sid"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val challenge = msg["challenge"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val (nonce, ct) = sealYtSync(offer.key, sid, "phone1", "pc1", challenge, cookies)
+                    conn.send(buildJsonObject {
+                        put("re", id)
+                        put("t", "yt.sync.res")
+                        put("from", "phone1")
+                        put("sid", sid)
+                        put("nonce", nonce)
+                        put("ct", ct)
+                    })
+                }
+                val host = DesktopYtSyncHost(
+                    connect = client,
+                    scope = scope,
+                    cookiesProvider = { null },
+                    onCookiesReceived = { throw IllegalStateException("SAPISID=SECRET_TOKEN_LEAK boom") },
+                )
+                val result = host.receiveFromUri(offer.uri)
+                assertTrue(result.isFailure)
+                val message = result.exceptionOrNull()?.message.orEmpty()
+                assertFalse("SECRET_TOKEN_LEAK" in message || "SAPISID" in message, "raw exception leaked: $message")
+                assertTrue(awaitTrue(2_000) { broker.framesOfType("yt.sync.ack").isNotEmpty() })
+                val ack = broker.framesOfType("yt.sync.ack").last()
+                val code = ack["error"]?.jsonPrimitive?.contentOrNull
+                assertTrue(
+                    code in setOf("failed", "save_failed", "decrypt_failed"),
+                    "ACK must carry a fixed machine code, got: $code",
+                )
+                assertFalse(
+                    "SECRET_TOKEN_LEAK" in ack.toString() || "SAPISID" in ack.toString(),
+                    "ACK must not echo raw exception text: $ack",
+                )
             } finally {
                 scope.cancel()
                 client.close()

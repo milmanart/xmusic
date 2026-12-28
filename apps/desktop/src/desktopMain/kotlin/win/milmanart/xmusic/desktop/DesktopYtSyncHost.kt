@@ -2,6 +2,7 @@ package win.milmanart.xmusic.desktop
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -58,7 +59,7 @@ open class DesktopYtSyncHost(
     private var offerGeneration = 0L
     private var offerSessionIdentity: Any? = null
     private var offerTicket: ConnectClient.SyncSession? = null
-    private var stopped = false
+    @Volatile private var stopped = false
     internal var nowMs: () -> Long = { Platform.nowMs() }
 
     private val _ui = MutableStateFlow(YtSyncOfferUi())
@@ -92,20 +93,17 @@ open class DesktopYtSyncHost(
         publish()
     }
 
-    /** Starts a new offer; the sheet's refresh button does the same. */
+    /** Starts a new offer; the sheet's refresh button does the same. Errors are stable machine codes. */
     fun show() {
         if (stopped) return
         val state = connect.ui.value
         val deviceId = state.deviceId?.takeIf { it.isNotBlank() }
-        val storedCookies = if (state.ready) runCatching { cookiesProvider() }.getOrNull() else null
-        when {
-            deviceId == null || !state.linked ->
-                return fail(tr("Это устройство не привязано", "This device is not linked"))
-            !state.ready ->
-                return fail(tr("Нет связи с сервером — попробуйте ещё раз", "No connection to the server — try again"))
-            !hasSession(storedCookies) ->
-                return fail(tr("Войдите в YouTube Music", "Sign in to YouTube Music first"))
-        }
+        if (deviceId == null || !state.linked) return fail("not_linked")
+        if (!state.ready) return fail("offline")
+        val stored = runCatching { cookiesProvider() }
+        val storedCookies = stored.getOrNull()
+        if (stored.isFailure) return fail("save_failed")
+        if (!hasSession(storedCookies)) return fail("not_signed_in")
         val fresh = createYtSyncOffer(deviceId)
         val ticket = connect.syncSession.value
         val identity = sessionIdentity()
@@ -135,7 +133,6 @@ open class DesktopYtSyncHost(
         val newTicker = scope.launch {
             while (true) {
                 delay(1_000)
-                var next: YtSyncOfferUi? = null
                 var stop = false
                 synchronized(lock) {
                     if (offer !== fresh || offerGeneration != gen || stopped) {
@@ -151,7 +148,7 @@ open class DesktopYtSyncHost(
                         expectedRecipient = null
                         failure = null
                         offerGeneration += 1
-                        next = snapshotLocked()
+                        _ui.value = snapshotLocked()
                         stop = true
                     } else if (nowMs() >= expiresAtMs) {
                         // Expiry removes the offer material entirely; the sheet still renders "Code expired".
@@ -163,13 +160,12 @@ open class DesktopYtSyncHost(
                         expectedRecipient = null
                         failure = null
                         offerGeneration += 1
-                        next = snapshotLocked()
+                        _ui.value = snapshotLocked()
                         stop = true
                     } else {
-                        next = snapshotLocked()
+                        _ui.value = snapshotLocked()
                     }
                 }
-                next?.let { _ui.value = it }
                 if (stop) break
             }
         }
@@ -219,7 +215,7 @@ open class DesktopYtSyncHost(
             offerGeneration += 1
         }
         oldTicker?.cancel()
-        _ui.value = YtSyncOfferUi()
+        synchronized(lock) { _ui.value = YtSyncOfferUi() }
     }
 
     /** Test hook: the live one-time key of the current offer, so tests can assert it is wiped on [cancel]/expiry. */
@@ -262,28 +258,33 @@ open class DesktopYtSyncHost(
             expectedRecipient = from
         }
         publish()
-        try {
-            val cookies = runCatching { cookiesProvider() }.getOrNull()
-            if (!hasSession(cookies)) {
-                scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
-                return
+        // Reading protected storage and sealing run off the Connect callback thread.
+        val sendJob = scope.launch(Dispatchers.IO) {
+            try {
+                val cookies = runCatching { cookiesProvider() }.getOrNull()
+                if (!hasSession(cookies)) {
+                    scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
+                    return@launch
+                }
+                val sealed = runCatching {
+                    sealYtSync(key, sid, deviceId, from, challenge, cookies!!)
+                }.getOrElse {
+                    scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+                    return@launch
+                }
+                // A cancel/refresh, logout, 401 or connect change while sealing retires the old operation.
+                val stillValid = synchronized(lock) {
+                    liveReadyLocked(token, generation) && expectedRecipient == from && !done
+                }
+                if (stillValid) {
+                    scope.launch { connect.sendYtSyncRes(from, reqId, sid, nonce = sealed.first, ct = sealed.second) }
+                }
+            } finally {
+                key.fill(0)
             }
-            val sealed = runCatching {
-                sealYtSync(key, sid, deviceId, from, challenge, cookies!!)
-            }.getOrElse {
-                scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
-                return
-            }
-            // A cancel/refresh, logout, 401 or connect change while sealing retires the old operation.
-            val stillValid = synchronized(lock) {
-                liveReadyLocked(token, generation) && expectedRecipient == from && !done
-            }
-            if (stillValid) {
-                scope.launch { connect.sendYtSyncRes(from, reqId, sid, nonce = sealed.first, ct = sealed.second) }
-            }
-        } finally {
-            key.fill(0)
         }
+        // Also wipe if the scope is cancelled before the coroutine body ever starts.
+        sendJob.invokeOnCompletion { key.fill(0) }
     }
 
     private fun onAck(from: String, sid: String, ok: Boolean, error: String) {
@@ -333,8 +334,7 @@ open class DesktopYtSyncHost(
     }
 
     private fun publish() {
-        val snapshot = synchronized(lock) { snapshotLocked() }
-        _ui.value = snapshot
+        synchronized(lock) { _ui.value = snapshotLocked() }
     }
 
     private class ReceiveFailure(val code: String, message: String) : Exception(message)
