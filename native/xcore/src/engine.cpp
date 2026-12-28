@@ -1780,22 +1780,23 @@ void Engine::decoder_main() {
                              [](const std::shared_ptr<Track>& a, const std::shared_ptr<Track>& b) {
                                  return a->role.load() == kRoleCurrent && b->role.load() != kRoleCurrent;
                              });
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-            {
-                std::unique_lock<std::mutex> gl(test_worker_gate_mu_);
-                if (test_worker_gate_armed_ && !tracks.empty()) {
-                    test_worker_gate_entered_ = true;
-                    test_worker_gate_cv_.notify_all();
-                    test_worker_gate_cv_.wait(gl, [this] { return test_worker_gate_open_ || quit_.load(); });
-                }
-            }
-#endif
             bool worked = false;
             for (auto& t : tracks) {
                 // R14: acquire readiness first and defer unready tracks for this pass. Once ready is
                 // observed, kind and header state are immutable (published before ready with release
                 // ordering), so selecting the kind/context afterwards cannot race header publication.
-                if (!t->ready.load(std::memory_order_acquire)) continue;
+                const bool observed_ready = t->ready.load(std::memory_order_acquire);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                {
+                    std::unique_lock<std::mutex> gl(test_worker_gate_mu_);
+                    if (test_worker_gate_armed_) {
+                        test_worker_gate_entered_ = true;
+                        test_worker_gate_cv_.notify_all();
+                        test_worker_gate_cv_.wait(gl, [this] { return test_worker_gate_open_ || quit_.load(); });
+                    }
+                }
+#endif
+                if (!observed_ready) continue;
                 const int role = t->role.load();
                 const bool mp4 = t->is_mp4();
                 DecoderContext* ctx = nullptr;

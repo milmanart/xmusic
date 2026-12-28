@@ -81,6 +81,26 @@ internal class DecoderProbeBackend(
         }
     }
 
+    /**
+     * H9: single zero-I/O capability query. Exercises decoderMask AND the probeCachedAudio JNI binding (with
+     * an empty path/zero size, rejected before any filesystem access) and latches both symbols together before
+     * the initial mask is published. Returns only the legacy WebM bit when either export is unavailable.
+     */
+    fun capabilityMask(): Int {
+        if (symbolMissing) return WEBM_OPUS
+        return try {
+            val mask = maskFn()
+            val out = LongArray(4)
+            probeFn("", 0L, out)
+            mask
+        } catch (t: LinkageError) {
+            latchMissing(t)
+            WEBM_OPUS
+        } catch (_: Throwable) {
+            WEBM_OPUS
+        }
+    }
+
     fun probe(path: String, expectedBytes: Long, out: LongArray): Int {
         if (symbolMissing) return PROBE_SYMBOL_MISSING
         return try {
@@ -108,7 +128,7 @@ internal fun probeDesktopDecoders(engine: AudioEngine?, backend: DecoderProbeBac
         if (engine == null) return 0
         if (engine is XCoreEngineHandle) {
             if (!engine.isOpen()) return 0
-            return backend.mask()
+            return backend.capabilityMask()
         }
         // Unknown engine test double: legacy WebM path is assumed available.
         WEBM_OPUS
@@ -117,9 +137,27 @@ internal fun probeDesktopDecoders(engine: AudioEngine?, backend: DecoderProbeBac
     }
 }
 
+/** H9/F wiring: true only when both new JNI exports bind, without touching any file. */
+fun nativeDecoderAdapterReady(): Boolean {
+    return try {
+        NativeDecoderBackend.capabilityMask()
+        !NativeDecoderBackend.disabled
+    } catch (_: Throwable) {
+        false
+    }
+}
+
 /** Probes an already staged regular private file; never opens URLs or touches a playback device. */
 fun probeCachedAudio(file: Path, expectedBytes: Long): CachedAudioProbe =
-    probeCachedAudio(file, expectedBytes, NativeDecoderBackend)
+    probeCachedAudio(file, expectedBytes, NativeDecoderBackend, null)
+
+/**
+ * H8: private-cache probe with an explicit trusted staging root. Legacy stale-DLL structural validation is
+ * permitted only when the caller supplies this trusted root; the public two-argument overload fails closed for
+ * legacy validation.
+ */
+fun probeCachedAudio(file: Path, expectedBytes: Long, trustedRoot: Path): CachedAudioProbe =
+    probeCachedAudio(file, expectedBytes, NativeDecoderBackend, trustedRoot)
 
 private fun isReservedComponent(comp: String): Boolean {
     if (comp.isEmpty()) return true
@@ -132,6 +170,10 @@ private fun isReservedComponent(comp: String): Boolean {
     ) return true
     return false
 }
+
+// L2: POSIX path validity checks path segments, not substrings (track..1.webm is a valid filename).
+internal fun posixNormalizedPathOk(raw: String, norm: String): Boolean =
+    norm == raw && norm.split('/').none { it == "." || it == ".." }
 
 // Path forms are rejected BEFORE any filesystem access: local absolute drive path, no UNC/device path, no
 // ADS/traversal/relative forms, no reserved device names, no NUL, bounded length.
@@ -173,7 +215,8 @@ private fun normalizePrivatePath(file: Path?): String? {
         } catch (_: Throwable) {
             return null
         }
-        if (norm != raw || norm.contains("..")) return null
+        // L2: reject "." / ".." path segments, not valid names containing two consecutive dots (track..1).
+        if (!posixNormalizedPathOk(raw, norm)) return null
     }
     return raw
 }
@@ -304,23 +347,18 @@ private class LegacyReader(private val ch: SeekableByteChannel, val size: Long) 
         return LegacyHeader(id.value, sz.value, len, false, body, body + sz.value)
     }
 
+    // L6: structural unknown-size cluster boundary walk. Returns boundary offset, -1 when none,
+    // Long.MIN_VALUE on I/O, -2 when an unprovable/unknown-size child is encountered.
     fun findNextCluster(from: Long, limit: Long): Long {
-        if (from < 0L || limit > size) return -1L
-        val pat = byteArrayOf(0x1F, 0x43, 0xB6.toByte(), 0x75)
+        if (from < 0L || limit > size) return -2L
         var pos = from
-        var carry = ByteArray(0)
+        var guard = 0
         while (pos < limit) {
-            val want = minOf(64L * 1024L, limit - pos).toInt()
-            if (want <= 0) break
-            val chunk = read(pos, want) ?: return if (ioError) Long.MIN_VALUE else -1L
-            val buf = carry + chunk
-            for (i in 0..(buf.size - 4)) {
-                if (buf[i] == pat[0] && buf[i + 1] == pat[1] && buf[i + 2] == pat[2] && buf[i + 3] == pat[3]) {
-                    return pos - carry.size + i
-                }
-            }
-            carry = if (buf.size >= 3) byteArrayOf(buf[buf.size - 3], buf[buf.size - 2], buf[buf.size - 1]) else buf
-            pos += want.toLong()
+            if (++guard > 200_000) return -2L
+            val h = header(pos) ?: return if (ioError) Long.MIN_VALUE else -2L
+            if (h.id == 0x1F43B675L) return pos
+            if (h.unknown || h.end > limit || h.end <= pos) return -2L
+            pos = h.end
         }
         return -1L
     }
@@ -412,7 +450,7 @@ private fun parseLegacyTracks(body: ByteArray, out: MutableState<LegacyWebmMeta>
     return PROBE_OK
 }
 
-private fun validateLegacyBlock(buf: ByteArray, start: Int, end: Int, trackNumber: Long): Boolean {
+internal fun validateLegacyBlock(buf: ByteArray, start: Int, end: Int, trackNumber: Long): Boolean {
     if (start < 0 || end > buf.size || start >= end) return false
     var p = start
     val tv = readEbmlVint(buf, p, end, false) ?: return false
@@ -425,14 +463,15 @@ private fun validateLegacyBlock(buf: ByteArray, start: Int, end: Int, trackNumbe
     val payload = end - p
     if (payload <= 0 || payload > 1_048_576) return false
     if (lacing == 0) return true
+    if (p >= end) return false
     val count = (buf[p].toInt() and 0xFF) + 1
     p++
     if (p >= end) return false
-    if (lacing == 3) {
-        // Fixed-size lacing: count equal frames, all non-empty.
+    // RFC 9559 Matroska lacing: 1 = Xiph, 2 = fixed-size, 3 = EBML-sized.
+    if (lacing == 2) {
         val total = end - p
-        if (total < count) return false
-        return true
+        if (total < count || total % count != 0) return false
+        return total / count > 0
     }
     if (lacing == 1) {
         var sizes = 0L
@@ -444,20 +483,35 @@ private fun validateLegacyBlock(buf: ByteArray, start: Int, end: Int, trackNumbe
                 s += v
                 if (v != 255) { done = true; break }
             }
-            if (!done || s < 0L) return false
+            if (!done || s <= 0L) return false
             sizes += s
         }
         if (sizes >= (end - p).toLong()) return false
         return true
     }
-    if (lacing == 2) {
-        // EBML lacing: sizes are vints; validate bounds against the remaining payload.
+    if (lacing == 3) {
+        // EBML lacing: first size unsigned, subsequent sizes are signed deltas around the bias.
+        val total = end - p
+        if (total <= 0) return false
         var sizes = 0L
+        var prevSize = 0L
         for (i in 0 until count - 1) {
             val v = readEbmlVint(buf, p, end, false) ?: return false
+            if (v.unknown || v.len < 1 || v.len > 8) return false
             p += v.len
-            if (v.unknown || v.value < 1) return false
-            sizes += v.value
+            val size = if (i == 0) {
+                v.value
+            } else {
+                val bias = (1L shl (7 * v.len - 1)) - 1L
+                val delta = v.value - bias
+                if (delta > 0L && prevSize > Long.MAX_VALUE - delta) return false
+                if (delta < 0L && prevSize < Long.MIN_VALUE - delta) return false
+                prevSize + delta
+            }
+            if (size <= 0L || size > total.toLong()) return false
+            prevSize = size
+            if (sizes > total.toLong() - size) return false
+            sizes += size
         }
         if (sizes >= (end - p).toLong()) return false
         return true
@@ -519,7 +573,13 @@ private fun scanLegacyWebm(rd: LegacyReader): LegacyWebmMeta {
     var haveInfo = false
     var haveTracks = false
     var beforeCluster = true
-    val spans = ArrayList<Pair<Long, Long>>()
+    var firstSpan: Pair<Long, Long>? = null
+    var lastSpan: Pair<Long, Long>? = null
+    fun noteSpan(a: Long, b: Long) {
+        val sp = a to b
+        if (firstSpan == null) firstSpan = sp
+        lastSpan = sp
+    }
     var pos = segData
     var children = 0
     while (pos < segEnd) {
@@ -533,16 +593,17 @@ private fun scanLegacyWebm(rd: LegacyReader): LegacyWebmMeta {
             if (h.unknown) {
                 val next = rd.findNextCluster(h.bodyStart, segEnd)
                 if (next == Long.MIN_VALUE) return LegacyWebmMeta(PROBE_IO)
+                if (next == -2L) return LegacyWebmMeta(PROBE_INVALID)
                 if (next == -1L) {
-                    spans.add(pos to segEnd)
+                    noteSpan(pos, segEnd)
                     pos = segEnd
                 } else {
                     if (next <= h.bodyStart) return LegacyWebmMeta(PROBE_INVALID)
-                    spans.add(pos to next)
+                    noteSpan(pos, next)
                     pos = next
                 }
             } else {
-                spans.add(pos to h.end)
+                noteSpan(pos, h.end)
                 pos = h.end
             }
             continue
@@ -569,14 +630,18 @@ private fun scanLegacyWebm(rd: LegacyReader): LegacyWebmMeta {
         }
         pos = h.end
     }
-    if (!haveInfo || !haveTracks) return LegacyWebmMeta(PROBE_INVALID)
-    if (spans.isEmpty()) return LegacyWebmMeta(PROBE_INVALID)
-    val firstRc = validateLegacyCluster(rd, spans.first().first, spans.first().second, meta.trackNumber)
+    // L6: missing Info is accepted with default TimecodeScale (matches shared reader/probe); Tracks required.
+    if (!haveTracks) return LegacyWebmMeta(PROBE_INVALID)
+    val fs = firstSpan ?: return LegacyWebmMeta(PROBE_INVALID)
+    val ls = lastSpan ?: return LegacyWebmMeta(PROBE_INVALID)
+    val firstRc = validateLegacyCluster(rd, fs.first, fs.second, meta.trackNumber)
     if (firstRc != PROBE_OK) return LegacyWebmMeta(firstRc)
-    if (spans.last() != spans.first()) {
-        val lastRc = validateLegacyCluster(rd, spans.last().first, spans.last().second, meta.trackNumber)
+    if (ls != fs) {
+        val lastRc = validateLegacyCluster(rd, ls.first, ls.second, meta.trackNumber)
         if (lastRc != PROBE_OK) return LegacyWebmMeta(lastRc)
     }
+    @Suppress("UNUSED_VARIABLE")
+    val unusedInfo = haveInfo
     var frames48 = 0L
     if (info.haveDuration && info.durationUnits > 0.0) {
         val durMsD = info.durationUnits * info.timecodeScale.toDouble() / 1.0e6
@@ -588,33 +653,63 @@ private fun scanLegacyWebm(rd: LegacyReader): LegacyWebmMeta {
     return meta.copy(rc = PROBE_OK, frames48 = frames48)
 }
 
-private fun rejectAncestorLinks(file: Path): Boolean {
-    var p: Path? = file.parent
-    while (p != null) {
-        try {
+private fun rejectAncestorLinks(file: Path, trustedRoot: Path): Boolean {
+    try {
+        val root = trustedRoot.toAbsolutePath().normalize()
+        val target = file.toAbsolutePath().normalize()
+        if (!target.startsWith(root) || target == root) return false
+        val fsRoot = target.root ?: return false
+        fun checkDir(p: Path): Boolean {
             val at = Files.readAttributes(p, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
             // Windows junctions are reported as isOther (not isSymbolicLink) by Java NIO.
-            if (!at.isDirectory || at.isSymbolicLink || at.isOther || Files.isSymbolicLink(p)) return false
-        } catch (_: Throwable) {
-            return false
+            return at.isDirectory && !at.isSymbolicLink && !at.isOther && !Files.isSymbolicLink(p)
         }
-        p = p.parent
+        if (!checkDir(fsRoot)) return false
+        var cur = fsRoot
+        for (name in fsRoot.relativize(root)) {
+            if (name.toString() == "..") return false
+            cur = cur.resolve(name)
+            if (!checkDir(cur)) return false
+        }
+        val parent = target.parent ?: return false
+        if (!parent.startsWith(cur)) return false
+        for (name in cur.relativize(parent)) {
+            val s = name.toString()
+            if (s == "." || s == "..") return false
+            cur = cur.resolve(name)
+            if (!checkDir(cur)) return false
+        }
+        return true
+    } catch (_: Throwable) {
+        return false
     }
-    return true
+}
+
+private fun legacyHardlinkUnsafe(file: Path): Boolean {
+    return try {
+        val v = Files.getAttribute(file, "unix:nlink", LinkOption.NOFOLLOW_LINKS)
+        v is Number && v.toLong() > 1L
+    } catch (_: Throwable) {
+        false
+    }
 }
 
 // Fixed-path stale-DLL validation: bounded structural EBML/WebM check only (R19). It never calls the old
-// hostTrackDecode/first-missing loop and never trusts a stale decoder's silence substitution.
-private fun legacyWebmProbe(file: Path, rawPath: String, expectedBytes: Long): CachedAudioProbe {
+// hostTrackDecode/first-missing loop and never trusts a stale decoder's silence substitution. H8: only
+// permitted under a caller-supplied trusted private staging root; hardlinks remain unprovable on platforms
+// without a link-count attribute (F must supply staging provenance/identity).
+private fun legacyWebmProbe(file: Path, rawPath: String, expectedBytes: Long, trustedRoot: Path?): CachedAudioProbe {
     @Suppress("UNUSED_VARIABLE")
     val ignored = rawPath
+    if (trustedRoot == null) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
     var channel: SeekableByteChannel? = null
     try {
-        if (!rejectAncestorLinks(file)) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
+        if (!rejectAncestorLinks(file, trustedRoot)) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
         val attrs = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther) {
             return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
         }
+        if (legacyHardlinkUnsafe(file)) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
         val size = attrs.size()
         if (size <= 0 || size > PROBE_MAX_BYTES) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
         if (size != expectedBytes) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
@@ -624,7 +719,14 @@ private fun legacyWebmProbe(file: Path, rawPath: String, expectedBytes: Long): C
         )
         channel = ch
         if (ch.size() != expectedBytes) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-        if (!rejectAncestorLinks(file)) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
+        // H8: reopen identity check on the opened handle path (same-size replacement between stat and open).
+        val attrsAfter = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!attrsAfter.isRegularFile || attrsAfter.isSymbolicLink || attrsAfter.isOther ||
+            attrsAfter.size() != expectedBytes || attrsAfter.fileKey() != attrs.fileKey()
+        ) {
+            return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
+        }
+        if (!rejectAncestorLinks(file, trustedRoot)) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
         val rd = LegacyReader(ch, size)
         val magic = rd.read(0L, minOf(8L, size).toInt()) ?: return CachedAudioProbe(0, 0, 0, 0, legacyErr(rd))
         if (magic.size < 8) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
@@ -654,20 +756,25 @@ private fun legacyWebmProbe(file: Path, rawPath: String, expectedBytes: Long): C
     }
 }
 
-internal fun probeCachedAudio(file: Path?, expectedBytes: Long, backend: DecoderProbeBackend): CachedAudioProbe {
+internal fun probeCachedAudio(
+    file: Path?,
+    expectedBytes: Long,
+    backend: DecoderProbeBackend,
+    trustedRoot: Path? = null,
+): CachedAudioProbe {
     val bad = CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
     try {
         if (file == null || expectedBytes <= 0 || expectedBytes > PROBE_MAX_BYTES) return bad
         val rawPath = normalizePrivatePath(file) ?: return bad
         if (backend.disabled) {
-            return legacyWebmProbe(file, rawPath, expectedBytes)
+            return legacyWebmProbe(file, rawPath, expectedBytes, trustedRoot)
         }
         // M-A: do not call Files.readAttributes before native probe; Java would traverse an ancestor junction
         // before native checks OPEN_REPARSE_POINT handles/identity. Native also checks regular file/size.
         val out = LongArray(4)
         val rc = backend.probe(rawPath, expectedBytes, out)
         if (rc == PROBE_SYMBOL_MISSING) {
-            return legacyWebmProbe(file, rawPath, expectedBytes)
+            return legacyWebmProbe(file, rawPath, expectedBytes, trustedRoot)
         }
         if (rc != PROBE_OK) {
             val code = if (rc in PROBE_INVALID..PROBE_IO) rc else PROBE_INVALID

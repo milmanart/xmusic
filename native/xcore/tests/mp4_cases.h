@@ -76,6 +76,15 @@ struct Mp4Options {
     uint32_t stts_fixed_delta = 0;
     uint32_t sample_duration_override = 0;
     int64_t between_fragment_padding = 0;  // one free box inserted after fragment 0
+    // H2 multi-mdat fixtures: two explicit-offset runs in successive mdats (optionally with a free box
+    // between them) and an unreferenced trailing mdat that must not affect deterministic fragment extent.
+    bool multi_mdat = false;
+    int64_t multi_mdat_gap = 0;
+    bool unreferenced_trailing_mdat = false;
+    int extra_trex_ids = 0;  // H4: extra distinct trex track IDs (bounded to 65535 total)
+    int64_t moov_extra_bytes = 0;       // H3: free box inside moov (large tail moov)
+    int64_t sidx_pad_bytes = 0;         // H3: zero padding after sidx refs (large sidx box)
+    int leading_mdat_boxes = 0;         // H4: empty mdat boxes between moof and referenced mdat
 };
 
 namespace mp4b {
@@ -460,13 +469,24 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
     };
 
     auto build_mvex = [&]() {
+        std::vector<uint8_t> mvex;
         std::vector<uint8_t> t;
         u32(t, 1);  // track id
         u32(t, opt.trex_desc_zero ? 0 : (opt.trex_desc2 ? 2 : 1));  // default sample description index
         u32(t, static_cast<uint32_t>(md_ticks(1024)));  // default sample duration
         u32(t, opt.trex_default_size);  // default sample size (0 -> trun sizes)
         u32(t, 0);     // default sample flags
-        return box("mvex", fullbox("trex", 0, 0, t));
+        append(mvex, fullbox("trex", 0, 0, t));
+        for (int i = 0; i < opt.extra_trex_ids && 2 + i <= 65535; ++i) {
+            std::vector<uint8_t> e;
+            u32(e, static_cast<uint32_t>(2 + i));  // distinct bounded track ID
+            u32(e, 1);
+            u32(e, static_cast<uint32_t>(md_ticks(1024)));
+            u32(e, 0);
+            u32(e, 0);
+            append(mvex, fullbox("trex", 0, 0, e));
+        }
+        return box("mvex", mvex);
     };
 
     auto build_itun_udta = [&]() {
@@ -524,6 +544,7 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         }
         auto build_moov = [&](const std::vector<int64_t>& offs) {
             std::vector<uint8_t> mp;
+            if (opt.moov_extra_bytes > 0) append(mp, box("free", std::vector<uint8_t>(static_cast<size_t>(opt.moov_extra_bytes), 0)));
             append(mp, build_mvhd());
             append(mp, build_trak(offs, chunk_counts, "soun", 1, true));
             if (opt.video_track) append(mp, build_trak({}, {}, "vide", 2, false));
@@ -614,6 +635,7 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
     }
     auto build_moov_frag = [&]() {
         std::vector<uint8_t> mp;
+        if (opt.moov_extra_bytes > 0) append(mp, box("free", std::vector<uint8_t>(static_cast<size_t>(opt.moov_extra_bytes), 0)));
         append(mp, build_mvhd());
         append(mp, build_trak({}, {}, "soun", 1, true));
         if (opt.video_track) append(mp, build_trak({}, {}, "vide", 2, false));
@@ -746,6 +768,16 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             append(traf_payload, make_trun(k1, fd.first, true, data_offset, use_durations));
             const bool second_off = opt.overlapping_split_truns;
             append(traf_payload, make_trun(k2, fd.first + k1, second_off, data_offset, use_durations));
+        } else if (opt.multi_mdat && fd.count > 1) {
+            const int k1 = fd.count / 2;
+            const int k2 = fd.count - k1;
+            int64_t bytes1 = 0;
+            for (int j = 0; j < k1; ++j) bytes1 += au_sizes[fd.first + j];
+            const int64_t gap_box = opt.multi_mdat_gap > 0 ? opt.multi_mdat_gap + 8 : 0;
+            const int64_t mdat_hdr2 = opt.extended_mdat ? 16 : 8;
+            append(traf_payload, make_trun(k1, fd.first, true, data_offset, use_durations));
+            append(traf_payload, make_trun(k2, fd.first + k1, true, data_offset + bytes1 + gap_box + mdat_hdr2,
+                                           use_durations));
         } else {
             append(traf_payload, make_trun(fd.count, fd.first, true, data_offset, use_durations));
         }
@@ -755,6 +787,17 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         append(mp, box("traf", traf_payload));
         if (opt.extra_traf) append(mp, box("traf", {}));
         return box("moof", mp);
+    };
+    auto append_mdat = [&](std::vector<uint8_t>& outv, const std::vector<uint8_t>& payload) {
+        if (opt.extended_mdat) {
+            u32(outv, 1);
+            raw(outv, "mdat");
+            u64(outv, static_cast<uint64_t>(16 + payload.size()));
+        } else {
+            u32(outv, static_cast<uint32_t>(8 + payload.size()));
+            raw(outv, "mdat");
+        }
+        outv.insert(outv.end(), payload.begin(), payload.end());
     };
     for (size_t fi = 0; fi < frag_start.size(); ++fi) {
         FragDesc fd;
@@ -768,19 +811,32 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         mdat_payload.reserve(static_cast<size_t>(payload_len));
         for (int j = 0; j < fd.count; ++j) append(mdat_payload, f.aus[fd.first + j]);
         std::vector<uint8_t> mdat;
-        if (opt.extended_mdat) {
-            u32(mdat, 1);
-            raw(mdat, "mdat");
-            u64(mdat, static_cast<uint64_t>(16 + payload_len));
+        if (opt.multi_mdat && fd.count > 1 && !opt.split_truns) {
+            const int k1 = fd.count / 2;
+            const int k2 = fd.count - k1;
+            std::vector<uint8_t> p1, p2;
+            for (int j = 0; j < k1; ++j) append(p1, f.aus[fd.first + j]);
+            for (int j = 0; j < k2; ++j) append(p2, f.aus[fd.first + k1 + j]);
+            append_mdat(mdat, p1);
+            if (opt.multi_mdat_gap > 0) {
+                std::vector<uint8_t> gap(static_cast<size_t>(opt.multi_mdat_gap + 8), 0);
+                const uint32_t gs = static_cast<uint32_t>(opt.multi_mdat_gap + 8);
+                gap[0] = static_cast<uint8_t>(gs >> 24);
+                gap[1] = static_cast<uint8_t>(gs >> 16);
+                gap[2] = static_cast<uint8_t>(gs >> 8);
+                gap[3] = static_cast<uint8_t>(gs);
+                std::memcpy(gap.data() + 4, "free", 4);
+                mdat.insert(mdat.end(), gap.begin(), gap.end());
+            }
+            append_mdat(mdat, p2);
         } else {
-            u32(mdat, static_cast<uint32_t>(8 + payload_len));
-            raw(mdat, "mdat");
+            append_mdat(mdat, mdat_payload);
         }
-        append(mdat, mdat_payload);
         fd.mdat = mdat;
         std::vector<uint8_t> placeholder = build_moof_for(fi, fd, 0, 0, 0);
         fd.moof_size = static_cast<int64_t>(placeholder.size());
-        fd.total_size = fd.moof_size + static_cast<int64_t>(mdat.size());
+        fd.total_size = fd.moof_size + static_cast<int64_t>(opt.leading_mdat_boxes) * 8 +
+                        static_cast<int64_t>(mdat.size());
         frags.push_back(std::move(fd));
     }
     // sidx
@@ -822,6 +878,7 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             u32(sp, static_cast<uint32_t>(r.dur));
             u32(sp, 0x90000000u);  // starts_with_SAP=1, SAP_type=1
         }
+        if (opt.sidx_pad_bytes > 0) sp.insert(sp.end(), static_cast<size_t>(opt.sidx_pad_bytes), 0);
         sidx = fullbox("sidx", opt.sidx_v1 ? 1 : 0, 0, sp);
     }
     append(out, sidx);
@@ -838,16 +895,17 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         const int64_t moof_off = static_cast<int64_t>(out.size());
         std::vector<uint8_t> probe = build_moof_for(fi, fd, 0, 0, 0);
         const int64_t moof_size = static_cast<int64_t>(probe.size());
+        const int64_t extra_bytes = static_cast<int64_t>(opt.leading_mdat_boxes) * 8;
         const int64_t mdat_hdr_len = opt.extended_mdat ? 16 : 8;
-        const int64_t mdat_payload_start = moof_off + moof_size + mdat_hdr_len;
+        const int64_t mdat_payload_start = moof_off + moof_size + extra_bytes + mdat_hdr_len;
         int64_t base_value = moof_off;
-        int64_t data_offset = moof_size + mdat_hdr_len;
+        int64_t data_offset = moof_size + extra_bytes + mdat_hdr_len;
         if (opt.explicit_base_offset && opt.explicit_base_negative) {
             base_value = mdat_payload_start + 16;
             data_offset = -16;
         }
         std::vector<uint8_t> moof = build_moof_for(fi, fd, moof_off, base_value, data_offset);
-        const int64_t actual_mdat_start = moof_off + static_cast<int64_t>(moof.size()) + mdat_hdr_len;
+        const int64_t actual_mdat_start = moof_off + static_cast<int64_t>(moof.size()) + extra_bytes + mdat_hdr_len;
         for (int j = 0; j < fd.count; ++j) {
             const int idx = fd.first + j;
             const int64_t local_off = au_pos[idx] - au_pos[fd.first];
@@ -857,7 +915,18 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             }
         }
         append(out, moof);
+        for (int eb = 0; eb < opt.leading_mdat_boxes; ++eb) {
+            std::vector<uint8_t> tiny;
+            u32(tiny, 8);
+            raw(tiny, "mdat");
+            append(out, tiny);
+        }
         append(out, fd.mdat);
+        if (opt.unreferenced_trailing_mdat) {
+            std::vector<uint8_t> extra;
+            append_mdat(extra, std::vector<uint8_t>(16, 0));
+            append(out, extra);
+        }
         if (fi == 0 && opt.between_fragment_padding > 0) {
             const int64_t box_size = opt.between_fragment_padding + 8;
             std::vector<uint8_t> pad(static_cast<size_t>(box_size), 0);

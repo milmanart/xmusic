@@ -1,4 +1,4 @@
-#include "mp4_demux.h"
+﻿#include "mp4_demux.h"
 
 #include <algorithm>
 #include <atomic>
@@ -137,6 +137,17 @@ struct Slice {
         return v;
     }
 };
+
+bool read_fullbox_header(Slice& s, uint8_t max_version, uint8_t* version_out, uint32_t* flags_out) {
+    if (!s.need(4)) return false;
+    const uint8_t ver = s.u8();
+    const uint32_t flags = (static_cast<uint32_t>(s.u8()) << 16) |
+                           (static_cast<uint32_t>(s.u8()) << 8) | static_cast<uint32_t>(s.u8());
+    if (!s.ok || ver > max_version) return false;
+    if (version_out) *version_out = ver;
+    if (flags_out) *flags_out = flags;
+    return true;
+}
 
 struct RawBox {
     uint32_t type = 0;
@@ -461,6 +472,11 @@ struct Mp4Index::Impl {
     bool trim_duration_known = false;
     bool trim_applied = false;
     bool trim_duration_proven = false;
+    // H6/H7: exact source-frame presentation origin / length when derived from iTunSMPB sample counts or
+    // the integral validated AU count (converted once to 48 kHz output frames).
+    int64_t trim_origin_src_frames = -1;
+    int64_t presentation_frames_exact_src = -1;
+    int64_t total_src_frames = -1;
     int64_t lead_silence_movie_ticks = 0;
     int64_t lead_empty_duration_movie = 0;
     bool have_lead_empty = false;
@@ -497,6 +513,8 @@ struct Mp4Index::Impl {
     std::vector<std::pair<int64_t, int64_t>> mdats;  // payload ranges
     bool moov_parsed = false;
     bool fragmented = false;
+    int64_t first_physical_moof = -1;
+    bool have_first_physical_moof = false;
 
     // parsed moov/track data
     uint32_t movie_timescale = 0;
@@ -601,25 +619,76 @@ struct Mp4Index::Impl {
     // Resumable/lazily proven scan state kept outside FragSlot to preserve its 80-byte budget layout.
     std::map<int64_t, int64_t> succ_scan_pos;   // moof_offset -> resumable top-level scan position
     std::map<int64_t, int64_t> proven_next;     // moof_offset -> next nonempty moof offset (-1 = proven EOF)
-    std::map<int64_t, int64_t> proven_prev;     // moof_offset -> proven physical predecessor nonempty moof
     std::map<int64_t, int64_t> hint_scan_pos;   // hint index -> resumable scan position
     int64_t boxes_charged_count = 0;            // test/debug logical box accounting (boxes_seen)
-    std::set<int64_t> counted_top_boxes;        // logical top-level box offsets charged once (R7)
-    bool count_top_box(int64_t off) {
+    // M3: monotonic top-level scan frontier for sequential walks; only out-of-order offsets (hint/successor)
+    // need retained entries and are charged against the shared index budget.
+    int64_t top_seq_frontier = 0;
+    std::set<int64_t> top_ooo_boxes;
+    static constexpr int64_t kTopOooEntryBytes = 48;
+    static constexpr int64_t kMapEntryBytes = 64;
+    bool map_put(std::map<int64_t, int64_t>& m, int64_t k, int64_t v) {
+        auto it = m.find(k);
+        if (it != m.end()) {
+            it->second = v;
+            return true;
+        }
+        if (!charge_budget(kMapEntryBytes)) return false;
+        m.emplace(k, v);
+        return true;
+    }
+    void map_erase(std::map<int64_t, int64_t>& m, int64_t k) {
+        auto it = m.find(k);
+        if (it != m.end()) {
+            m.erase(it);
+            release_budget(kMapEntryBytes);
+        }
+    }
+    void prune_top_ooo() {
+        for (auto it = top_ooo_boxes.begin(); it != top_ooo_boxes.end() &&
+                                               *it < top_seq_frontier;) {
+            it = top_ooo_boxes.erase(it);
+            release_budget(kTopOooEntryBytes);
+        }
+    }
+    bool count_top_box_impl(int64_t off, bool sequential) {
         if (off < 0) return false;
-        if (counted_top_boxes.find(off) != counted_top_boxes.end()) return true;
+        if (off < top_seq_frontier) return true;
+        if (top_ooo_boxes.find(off) != top_ooo_boxes.end()) {
+            if (sequential) {
+                top_seq_frontier = std::max(top_seq_frontier, off + 1);
+                prune_top_ooo();
+            }
+            return true;
+        }
         if (boxes_seen >= kMaxBoxes) return false;
-        counted_top_boxes.insert(off);
-        ++boxes_seen;
+        if (sequential) {
+            ++boxes_seen;
+            top_seq_frontier = std::max(top_seq_frontier, off + 1);
+            prune_top_ooo();
+        } else {
+            if (!charge_budget(kTopOooEntryBytes)) return false;
+            top_ooo_boxes.insert(off);
+            ++boxes_seen;
+        }
         boxes_charged_count = boxes_seen;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
         g_test_box_count.store(boxes_seen, std::memory_order_relaxed);
 #endif
         return true;
     }
+    bool count_top_box(int64_t off) { return count_top_box_impl(off, false); }
+    bool count_top_seq(int64_t off) { return count_top_box_impl(off, true); }
     int64_t trun_reserve_bytes_last = 0;
     uint64_t work_ops_last = 0;
     static constexpr uint64_t kWorkQuota = 4000000;
+    void work_tick() {
+        if (++work_ops > kWorkQuota) work_ops = 0;  // M2: chunked accounting, never latch valid media Invalid
+    }
+    void work_add(uint64_t n) {
+        if (n > kWorkQuota || work_ops > kWorkQuota - n) work_ops = 0;
+        else work_ops += n;
+    }
     struct SidxHint {
         int64_t offset = 0;
         int64_t size = 0;
@@ -654,6 +723,7 @@ struct Mp4Index::Impl {
     int64_t validate_scan_pos = 0;
     bool validate_any = false;
     int64_t validate_prev_end = 0;
+    int64_t validate_sample_total = 0;
     uint64_t work_ops = 0;
 
     // ---------------- helpers ----------------
@@ -727,8 +797,12 @@ struct Mp4Index::Impl {
             if (b.type == fourcc("mvhd")) {
                 if (seen_mvhd) { fail(ReadResult::Invalid, "duplicate mvhd"); return; }
                 Slice s{data + (b.payload_off - payload_off), static_cast<size_t>(b.size - b.hdr), 0, true};
-                uint8_t ver = s.u8();
-                s.skip(3);
+                uint8_t ver = 0;
+                uint32_t mflags = 0;
+                if (!read_fullbox_header(s, 1, &ver, &mflags) || mflags != 0) {
+                    fail(ReadResult::Invalid, "mvhd version/flags");
+                    return;
+                }
                 if (ver == 1) {
                     s.skip(8 + 8);
                     movie_timescale = s.u32();
@@ -862,6 +936,7 @@ struct Mp4Index::Impl {
             itun_original_samples = static_cast<int64_t>(itun_original);
             trim_origin_ticks = origin;
             trim_duration_ticks = dur;
+            trim_origin_src_frames = itun_delay_samples;
             if (fragmented) {
                 // R11: with fragmented media the total decode length is not known until EOF, so an
                 // iTunSMPB tag cannot prove delay+original+padding at header time. Keep the delay for
@@ -876,15 +951,18 @@ struct Mp4Index::Impl {
                 trim_duration_known = true;
                 trim_duration_proven = true;
                 have_trim = true;
+                presentation_frames_exact_src = itun_original_samples;
             }
         } else {
             // No trim: presentation starts at media 0 and runs to the end of media.
             have_trim = false;
             trim_origin_ticks = 0;
+            trim_origin_src_frames = 0;
             trim_duration_known = false;
             trim_duration_proven = false;
             have_edit_trim = false;
             have_itun_trim = false;
+            presentation_frames_exact_src = -1;
         }
         info.trim_start_ticks = trim_origin_ticks;
         if (fragmented) {
@@ -954,15 +1032,16 @@ struct Mp4Index::Impl {
                 trim_applied = true;
                 presentation_exact = true;
             } else if (have_itun_trim) {
-                int64_t total_samples = 0;
-                if (!convert_ticks(total, timescale, static_cast<uint32_t>(sample_rate), &total_samples)) {
+                // H6: iTunSMPB sample counts sum exactly against the integral AU source-frame count.
+                if (total_samples > static_cast<uint32_t>(kMaxAuEntries) ||
+                    static_cast<int64_t>(total_samples) > INT64_MAX / 1024) {
                     fail(ReadResult::Invalid, "iTunSMPB timeline overflow");
                     return;
                 }
+                total_src_frames = static_cast<int64_t>(total_samples) * 1024;
                 int64_t run = 0, sum = 0;
                 if (add_overflow(itun_delay_samples, itun_original_samples, &run) ||
-                    add_overflow(run, itun_padding_samples, &sum) || sum > total_samples ||
-                    total_samples - sum > 1) {
+                    add_overflow(run, itun_padding_samples, &sum) || sum != total_src_frames) {
                     fail(ReadResult::Invalid, "iTunSMPB inconsistent media length");
                     return;
                 }
@@ -975,13 +1054,24 @@ struct Mp4Index::Impl {
                 info.presentation_end_ticks = pend;
                 trim_applied = true;
                 presentation_exact = true;
+                presentation_frames_exact_src = itun_original_samples;
             } else {
                 info.presentation_end_ticks = total;
                 trim_applied = false;
                 presentation_exact = true;
+                if (total_samples > static_cast<uint32_t>(kMaxAuEntries) ||
+                    static_cast<int64_t>(total_samples) > INT64_MAX / 1024) {
+                    fail(ReadResult::Invalid, "presentation timeline overflow");
+                    return;
+                }
+                total_src_frames = static_cast<int64_t>(total_samples) * 1024;
+                presentation_frames_exact_src = total_src_frames;
             }
         }
-        if (info.presentation_end_ticks < info.trim_start_ticks) {
+        // H7: for deferred fragmented iTunSMPB the total decode end is unknown until EOF; only compare
+        // when an end (edit duration or positive provisional/known total) actually exists.
+        if ((info.presentation_end_ticks > 0 || trim_duration_known) &&
+            info.presentation_end_ticks < info.trim_start_ticks) {
             fail(ReadResult::Invalid, "negative presentation duration");
             return;
         }
@@ -1014,7 +1104,15 @@ struct Mp4Index::Impl {
     }
 
     void refresh_frames48() {
-        if (info.presentation_end_ticks > info.trim_start_ticks) {
+        if (presentation_frames_exact_src > 0 && sample_rate > 0) {
+            int64_t frames = 0;
+            if (mp4_ticks_to_frames48(presentation_frames_exact_src, static_cast<uint32_t>(sample_rate),
+                                      &frames)) {
+                frames48_exact = frames;
+            } else {
+                frames48_exact = 0;
+            }
+        } else if (info.presentation_end_ticks > info.trim_start_ticks) {
             int64_t frames = 0;
             if (mp4_ticks_to_frames48(info.presentation_end_ticks - info.trim_start_ticks, info.timescale, &frames)) {
                 frames48_exact = frames;
@@ -1047,8 +1145,12 @@ struct Mp4Index::Impl {
             if (b.type == fourcc("tkhd")) {
                 if (have_tkhd) { fail(ReadResult::Invalid, "duplicate tkhd"); return; }
                 Slice s{data + (b.payload_off - base), static_cast<size_t>(b.size - b.hdr), 0, true};
-                uint8_t ver = s.u8();
-                s.skip(3);
+                uint8_t ver = 0;
+                uint32_t tflags = 0;
+                if (!read_fullbox_header(s, 1, &ver, &tflags) || (tflags & ~0x7u) != 0) {
+                    fail(ReadResult::Invalid, "tkhd version/flags");
+                    return;
+                }
                 if (ver == 1) s.skip(8 + 8);
                 else if (ver == 0) s.skip(4 + 4);
                 else { fail(ReadResult::Invalid, "tkhd version"); return; }
@@ -1085,8 +1187,12 @@ struct Mp4Index::Impl {
             if (mb.type == fourcc("mdhd")) {
                 if (have_mdhd) { fail(ReadResult::Invalid, "duplicate mdhd"); return; }
                 Slice s{mdia_data + (mb.payload_off - mdia_base), static_cast<size_t>(mb.size - mb.hdr), 0, true};
-                uint8_t ver = s.u8();
-                s.skip(3);
+                uint8_t ver = 0;
+                uint32_t dflags = 0;
+                if (!read_fullbox_header(s, 1, &ver, &dflags) || dflags != 0) {
+                    fail(ReadResult::Invalid, "mdhd version/flags");
+                    return;
+                }
                 if (ver == 1) s.skip(8 + 8);
                 else if (ver == 0) s.skip(4 + 4);
                 else { fail(ReadResult::Invalid, "mdhd version"); return; }
@@ -1101,7 +1207,13 @@ struct Mp4Index::Impl {
             } else if (mb.type == fourcc("hdlr")) {
                 if (has_hdlr) { fail(ReadResult::Invalid, "duplicate hdlr"); return; }
                 Slice s{mdia_data + (mb.payload_off - mdia_base), static_cast<size_t>(mb.size - mb.hdr), 0, true};
-                s.skip(4 + 4);  // version/flags, pre_defined
+                uint8_t hver = 0;
+                uint32_t hflags = 0;
+                if (!read_fullbox_header(s, 0, &hver, &hflags) || hver != 0 || hflags != 0) {
+                    fail(ReadResult::Invalid, "hdlr version/flags");
+                    return;
+                }
+                s.skip(4);  // pre_defined
                 uint32_t ht = s.u32();
                 if (!s.ok) { fail(ReadResult::Invalid, "hdlr"); return; }
                 has_hdlr = true;
@@ -1139,7 +1251,12 @@ struct Mp4Index::Impl {
                     if (have_dref) { fail(ReadResult::Invalid, "duplicate dref"); return; }
                     have_dref = true;
                     Slice s{minf_data + (db.payload_off - minf_base), static_cast<size_t>(db.size - db.hdr), 0, true};
-                    s.skip(4);
+                    uint8_t dver = 0;
+                    uint32_t dflags = 0;
+                    if (!read_fullbox_header(s, 0, &dver, &dflags) || dver != 0 || dflags != 0) {
+                        fail(ReadResult::Invalid, "dref version/flags");
+                        return;
+                    }
                     uint32_t n = s.u32();
                     if (!s.ok || n == 0 || n > 8) { fail(ReadResult::Invalid, "dref count"); return; }
                     for (uint32_t i = 0; i < n; ++i) {
@@ -1182,8 +1299,12 @@ struct Mp4Index::Impl {
                 if (elst_seen) { fail(ReadResult::Invalid, "duplicate elst"); return; }
                 elst_seen = true;
                 Slice s{edts_data + (eb.payload_off - edts_base), static_cast<size_t>(eb.size - eb.hdr), 0, true};
-                uint8_t ver = s.u8();
-                s.skip(3);
+                uint8_t ver = 0;
+                uint32_t eflags = 0;
+                if (!read_fullbox_header(s, 1, &ver, &eflags) || eflags != 0) {
+                    fail(ReadResult::Invalid, "elst version/flags");
+                    return;
+                }
                 uint32_t n = s.u32();
                 if (!s.ok || n == 0 || n > 8) { fail(ReadResult::Invalid, "elst count"); return; }
                 elst_entries = static_cast<int>(n);
@@ -1250,7 +1371,12 @@ struct Mp4Index::Impl {
                 if (seen_stsd) { fail(ReadResult::Invalid, "duplicate stsd"); return; }
                 seen_stsd = true;
                 if (plen < 16) { fail(ReadResult::Invalid, "stsd truncated"); return; }
-                s.skip(4);
+                uint8_t sver = 0;
+                uint32_t sflags = 0;
+                if (!read_fullbox_header(s, 0, &sver, &sflags) || sver != 0 || sflags != 0) {
+                    fail(ReadResult::Invalid, "stsd version/flags");
+                    return;
+                }
                 uint32_t entries = s.u32();
                 if (!s.ok || entries != 1) { fail(ReadResult::Unsupported, "stsd entries"); return; }
                 uint32_t esz = s.u32();
@@ -1320,7 +1446,12 @@ struct Mp4Index::Impl {
             } else if (sb.type == fourcc("stts")) {
                 if (seen_stts) { fail(ReadResult::Invalid, "duplicate stts"); return; }
                 seen_stts = true;
-                s.skip(4);
+                uint8_t tv = 0;
+                uint32_t tf = 0;
+                if (!read_fullbox_header(s, 0, &tv, &tf) || tv != 0 || tf != 0) {
+                    fail(ReadResult::Invalid, "stts version/flags");
+                    return;
+                }
                 uint32_t entries = s.u32();
                 if (!s.ok || entries > kMaxBoxes) { fail(ReadResult::Invalid, "stts entries"); return; }
                 if (static_cast<uint64_t>(entries) * 8 > s.n - s.pos) { fail(ReadResult::Invalid, "stts truncated"); return; }
@@ -1341,7 +1472,12 @@ struct Mp4Index::Impl {
             } else if (sb.type == fourcc("stsc")) {
                 if (seen_stsc) { fail(ReadResult::Invalid, "duplicate stsc"); return; }
                 seen_stsc = true;
-                s.skip(4);
+                uint8_t scv = 0;
+                uint32_t scf = 0;
+                if (!read_fullbox_header(s, 0, &scv, &scf) || scv != 0 || scf != 0) {
+                    fail(ReadResult::Invalid, "stsc version/flags");
+                    return;
+                }
                 uint32_t entries = s.u32();
                 if (!s.ok || entries > kMaxBoxes) { fail(ReadResult::Invalid, "stsc entries"); return; }
                 if (static_cast<uint64_t>(entries) * 12 > s.n - s.pos) { fail(ReadResult::Invalid, "stsc truncated"); return; }
@@ -1365,7 +1501,12 @@ struct Mp4Index::Impl {
             } else if (sb.type == fourcc("stsz")) {
                 if (seen_stsz) { fail(ReadResult::Invalid, "duplicate stsz"); return; }
                 seen_stsz = true;
-                s.skip(4);
+                uint8_t szv = 0;
+                uint32_t szf = 0;
+                if (!read_fullbox_header(s, 0, &szv, &szf) || szv != 0 || szf != 0) {
+                    fail(ReadResult::Invalid, "stsz version/flags");
+                    return;
+                }
                 uint32_t fixed = s.u32();
                 uint32_t count = s.u32();
                 if (!s.ok || count > kMaxAuEntries) { fail(ReadResult::Invalid, "stsz count"); return; }
@@ -1395,7 +1536,12 @@ struct Mp4Index::Impl {
                 seen_stco = true;
                 const bool is64 = (sb.type == fourcc("co64"));
                 seen_co64 = is64;
-                s.skip(4);
+                uint8_t cfv = 0;
+                uint32_t cff = 0;
+                if (!read_fullbox_header(s, 0, &cfv, &cff) || cfv != 0 || cff != 0) {
+                    fail(ReadResult::Invalid, "chunk offset version/flags");
+                    return;
+                }
                 uint32_t entries = s.u32();
                 if (!s.ok || entries > kMaxAuEntries) { fail(ReadResult::Invalid, "stco entries"); return; }
                 size_t need_bytes = static_cast<size_t>(entries) * (is64 ? 8 : 4);
@@ -1411,7 +1557,12 @@ struct Mp4Index::Impl {
             } else if (sb.type == fourcc("ctts")) {
                 if (have_ctts) { fail(ReadResult::Invalid, "duplicate ctts"); return; }
                 have_ctts = true;
-                s.skip(4);
+                uint8_t cv = 0;
+                uint32_t cflags = 0;
+                if (!read_fullbox_header(s, 0, &cv, &cflags) || cv != 0 || cflags != 0) {
+                    fail(ReadResult::Invalid, "ctts version/flags");
+                    return;
+                }
                 uint32_t entries = s.u32();
                 if (!s.ok || entries == 0 || entries > kMaxBoxes) { fail(ReadResult::Invalid, "ctts"); return; }
                 if (static_cast<uint64_t>(entries) * 8 > s.n - s.pos) { fail(ReadResult::Invalid, "ctts truncated"); return; }
@@ -1465,9 +1616,11 @@ struct Mp4Index::Impl {
     ReadResult parse_esds(const uint8_t* p, size_t n) {
         if (n < 4 || n > 4096) return fail(ReadResult::Invalid, "esds size");
         Slice s{p, n, 0, true};
-        uint8_t ver = s.u8();
-        s.skip(3);
-        if (!s.ok || ver != 0) return fail(ReadResult::Invalid, "esds version");
+        uint8_t ver = 0;
+        uint32_t esflags = 0;
+        if (!read_fullbox_header(s, 0, &ver, &esflags) || ver != 0 || esflags != 0) {
+            return fail(ReadResult::Invalid, "esds version");
+        }
         // Read descriptors with variable length (1-4 bytes, 7 bits each, high bit continuation).
         auto read_desc = [&](uint8_t* tag, uint32_t* dlen) -> bool {
             if (!s.need(1)) return false;
@@ -1549,11 +1702,16 @@ struct Mp4Index::Impl {
         mvex_seen = true;
         ChildIter it{data, len, 0, 0, false, &boxes_seen};
         RawBox b;
+        std::vector<uint8_t> seen_trex(65536, 0);
         while (it.next(&b)) {
             if (b.type == fourcc("trex")) {
                 Slice s{data + b.payload_off, static_cast<size_t>(b.size - b.hdr), 0, true};
-                const uint8_t ver = s.u8();
-                if (!s.skip(3) || ver != 0) { fail(ReadResult::Invalid, "trex version"); return; }
+                uint8_t ver = 0;
+                uint32_t trex_flags = 0;
+                if (!read_fullbox_header(s, 0, &ver, &trex_flags) || ver != 0 || trex_flags != 0) {
+                    fail(ReadResult::Invalid, "trex version/flags");
+                    return;
+                }
                 Trex t;
                 t.track_id = s.u32();
                 t.desc = s.u32();
@@ -1563,15 +1721,19 @@ struct Mp4Index::Impl {
                 if (!s.ok || s.pos != s.n) { fail(ReadResult::Invalid, "trex fields"); return; }
                 if (t.track_id == 0 || t.track_id > 0xFFFF) { fail(ReadResult::Invalid, "trex"); return; }
                 if (t.desc == 0) { fail(ReadResult::Invalid, "trex description index"); return; }
-                for (const auto& prev : trex) {
-                    if (prev.track_id == t.track_id) { fail(ReadResult::Invalid, "duplicate trex"); return; }
-                }
+                if (seen_trex[t.track_id]) { fail(ReadResult::Invalid, "duplicate trex"); return; }
+                seen_trex[t.track_id] = 1;
+                if (trex.size() >= 65535) { fail(ReadResult::Invalid, "trex count"); return; }
                 trex.push_back(t);
             } else if (b.type == fourcc("mehd")) {
                 if (have_mehd) { fail(ReadResult::Invalid, "duplicate mehd"); return; }
                 Slice s{data + b.payload_off, static_cast<size_t>(b.size - b.hdr), 0, true};
-                uint8_t ver = s.u8();
-                s.skip(3);
+                uint8_t ver = 0;
+                uint32_t mehd_flags = 0;
+                if (!read_fullbox_header(s, 1, &ver, &mehd_flags) || mehd_flags != 0) {
+                    fail(ReadResult::Invalid, "mehd version/flags");
+                    return;
+                }
                 if (ver == 1) {
                     const uint64_t md = s.u64();
                     if (!s.ok || md > static_cast<uint64_t>(INT64_MAX)) { fail(ReadResult::Invalid, "mehd"); return; }
@@ -1601,6 +1763,7 @@ struct Mp4Index::Impl {
 
     void parse_meta(const uint8_t* data, size_t len) {
         if (len < 4) return;
+        if (data[0] != 0 || data[1] != 0 || data[2] != 0 || data[3] != 0) return;
         ChildIter it{data + 4, len - 4, 0, 0, false, &boxes_seen};
         RawBox b;
         while (it.next(&b)) {
@@ -1670,8 +1833,12 @@ struct Mp4Index::Impl {
     void parse_sidx(const uint8_t* p, size_t n, int64_t box_end) {
         sidx_present = true;
         Slice s{p, n, 0, true};
-        const uint8_t ver = s.u8();
-        s.skip(3);
+        uint8_t ver = 0;
+        uint32_t sidx_flags = 0;
+        if (!read_fullbox_header(s, 1, &ver, &sidx_flags) || sidx_flags != 0) {
+            sidx_usable = false;
+            return;
+        }
         const uint32_t ref_id = s.u32();
         const uint32_t ts = s.u32();
         int64_t ept = 0, first_off = 0;
@@ -1751,24 +1918,19 @@ struct Mp4Index::Impl {
             sidx_usable = false;
             return;
         }
-        int64_t last_existing_end = -1;
+        int64_t last_end = -1;
         for (const auto& h : sidx_hints) {
             const int64_t he = h.offset + h.size;
-            if (he > last_existing_end) last_existing_end = he;
+            if (he > last_end) last_end = he;
         }
+        // `added` was constructed cumulatively in file order; a single adjacent pass proves non-overlap.
         for (const auto& nh : added) {
             const int64_t ne = nh.offset + nh.size;
-            if (nh.offset < last_existing_end) {
+            if (nh.offset < 0 || ne <= nh.offset || nh.offset < last_end) {
                 sidx_usable = false;
                 return;
             }
-            for (const auto& h : added) {
-                if (&h == &nh) continue;
-                if (h.offset < ne && h.offset + h.size > nh.offset) {
-                    sidx_usable = false;
-                    return;
-                }
-            }
+            last_end = ne;
         }
         const size_t need_size = sidx_hints.size() + added.size();
         if (need_size > sidx_hints.capacity()) {
@@ -1847,52 +2009,20 @@ struct Mp4Index::Impl {
     // Box/work quota is charged once per validated logical extent on the first successful parse (R7);
     // sample metadata is preflighted and reserved once, overlap validation is O(n log n) (R6).
     int parse_fragment_at(const ByteStore& store, int64_t moof_off, int64_t expected_base, bool expected_known,
-                          FragSlot& out, Need& need, bool charge_new_boxes = true) {
+                          FragSlot& out, Need& need, bool charge_new_boxes = true, bool sequential_boxes = false,
+                          bool check_grid = true) {
         const int64_t L = store.length();
         Box moof_box;
         int bh = read_box_header(store, moof_off, moof_box, need);
         if (bh == 0) {
-            if (need.valid()) set_pin(moof_off, need.to);
+            if (need.valid()) set_pin(moof_off, std::min<int64_t>(L, std::max<int64_t>(need.to, moof_off + 16)));
             return 0;
         }
         if (bh != 1) return -1;
         if (moof_box.type != FCC_moof) return -1;
         if (moof_box.size > kMaxMoofBytes) return -2;
-        // Collect directly adjacent mdat payload ranges. Residual free/skip boxes are left for the
-        // resumable top-level walk instead of being pulled into this fragment's extent/pin.
-        struct MdatRange { int64_t a, b; };
-        std::vector<MdatRange> local_mdats;
-        std::vector<int64_t> following_box_offsets;
-        int64_t pos = moof_off + moof_box.size;
-        int64_t after_pos = pos;
-        int64_t pin_end = moof_off + moof_box.size;
-        bool after_mdat = false;
-        while (pos < L) {
-            // Do not require the following top-level box header (often a distant next moof) merely to
-            // finish parsing this fragment; only peek when its header bytes are already present.
-            if (after_mdat && (pos > L - 8 || !store.has(pos, std::min<int64_t>(L, pos + 8)))) break;
-            Box nb;
-            int nh = read_box_header(store, pos, nb, need);
-            if (nh == 0) {
-                // Include the already-validated moof plus the header bytes being fetched.
-                const int64_t want = need.valid() ? std::min<int64_t>(L, std::max<int64_t>(need.to, pos + 16))
-                                                  : std::min<int64_t>(L, pos + 16);
-                if (want - moof_off <= kMaxMoofBytes + (4ll << 20)) set_pin(moof_off, want);
-                else set_pin(pos, want);
-                return 0;
-            }
-            if (nh == 2) break;
-            if (nh != 1) return -1;
-            if (nb.type != FCC_mdat) break;
-            local_mdats.push_back({nb.off + nb.hdr, nb.off + nb.size});
-            following_box_offsets.push_back(nb.off);
-            pos = nb.off + nb.size;
-            after_pos = pos;
-            after_mdat = true;
-            pin_end = std::max(pin_end, std::min<int64_t>(L, nb.off + nb.hdr));
-            if (pos <= moof_off) return -1;
-        }
-        set_pin(moof_off, std::max<int64_t>(pin_end, moof_off + moof_box.size));
+        if (moof_off > L - moof_box.size) return -1;
+        set_pin(moof_off, moof_off + moof_box.size);
         Fetch f = fetch(store, moof_off, moof_off + moof_box.size, need);
         if (f == Fetch::Need) return 0;
         if (f == Fetch::Bad) return -1;
@@ -2087,8 +2217,46 @@ struct Mp4Index::Impl {
         std::vector<RunExtent> run_extents;
         run_extents.reserve(trun_pre.size());
 
+        // H2: discover mdat headers only after the declared run extents are known. A per-run offset run
+        // that needs the default next-data position starts at the first mdat payload after the moof.
+        int64_t first_mdat_payload = -1;
+        if (!base_present) {
+            bool need_first_mdat = false;
+            for (const auto& tp : trun_pre) {
+                if (tp.count > 0) {
+                    need_first_mdat = (tp.flags & 0x000001u) == 0;
+                    break;
+                }
+            }
+            if (need_first_mdat) {
+                int64_t scan = moof_off + moof_box.size;
+                for (;;) {
+                    work_tick();
+                    if (scan >= L) return -1;
+                    Box nb;
+                    int nh = read_box_header(store, scan, nb, need);
+                    if (nh == 0) {
+                        const int64_t want = need.valid() ? std::min<int64_t>(L, std::max<int64_t>(need.to, scan + 16))
+                                                          : std::min<int64_t>(L, scan + 16);
+                        if (want - moof_off <= kMaxMoofBytes + (4ll << 20)) set_pin(moof_off, want);
+                        else set_pin(scan, want);
+                        return 0;
+                    }
+                    if (nh == 2 || nh != 1) return -1;
+                    if (nb.type == FCC_mdat) {
+                        first_mdat_payload = nb.off + nb.hdr;
+                        break;
+                    }
+                    if (nb.type != FCC_free && nb.type != FCC_skip) return -1;
+                    if (nb.off + nb.size <= nb.off) return -1;
+                    scan = nb.off + nb.size;
+                    if (nb.to_eof) return -1;
+                }
+            }
+        }
         int64_t next_data_pos = base_present ? base_off
-                                             : (local_mdats.empty() ? moof_off + moof_box.size : local_mdats[0].a);
+                                             : (first_mdat_payload >= 0 ? first_mdat_payload
+                                                                        : moof_off + moof_box.size);
         int64_t dts = base_dts;
         int64_t total_samples_out = 0;
         for (const auto& tp : trun_pre) {
@@ -2144,11 +2312,6 @@ struct Mp4Index::Impl {
                 int64_t end = 0;
                 if (add_overflow(off, static_cast<int64_t>(ssize), &end)) return -1;
                 if (off < 0 || end > L) return -1;
-                bool in_mdat = false;
-                for (const auto& m : local_mdats) {
-                    if (off >= m.a && end <= m.b) { in_mdat = true; break; }
-                }
-                if (!in_mdat) return -1;
                 samples.push_back({off, dts, sdur, ssize});
                 run_pos = end;
                 dts += static_cast<int64_t>(sdur);
@@ -2162,15 +2325,66 @@ struct Mp4Index::Impl {
         if (samples.size() > static_cast<size_t>(kMaxAuEntries)) return -2;
         // Overlap validation in O(n log n) instead of comparing every new run with all previous runs.
         if (run_extents.size() > 1) {
+            work_ops += static_cast<uint64_t>(run_extents.size()) * 2;
             std::sort(run_extents.begin(), run_extents.end(),
                       [](const RunExtent& a, const RunExtent& b) { return a.a < b.a; });
             for (size_t i = 1; i < run_extents.size(); ++i) {
                 if (run_extents[i].a < run_extents[i - 1].b) return -1;
             }
         }
+        struct MdatRange { int64_t a, b; };
+        std::vector<MdatRange> local_mdats;
+        std::vector<int64_t> following_box_offsets;
+        int64_t after_pos = moof_off + moof_box.size;
+        if (!samples.empty()) {
+            int64_t max_sample_end = 0;
+            for (const auto& p : samples) {
+                const int64_t pe = p.offset + static_cast<int64_t>(p.size);
+                if (pe > max_sample_end) max_sample_end = pe;
+            }
+            int64_t scan = moof_off + moof_box.size;
+            int64_t scanned_boxes = 0;
+            while (scan < max_sample_end) {
+                work_tick();
+                if (++scanned_boxes > kMaxBoxes) return -1;
+                Box nb;
+                int nh = read_box_header(store, scan, nb, need);
+                if (nh == 0) {
+                    const int64_t want = need.valid()
+                                             ? std::min<int64_t>(L, std::max<int64_t>(need.to, scan + 16))
+                                             : std::min<int64_t>(L, scan + 16);
+                    if (want - moof_off <= kMaxMoofBytes + (4ll << 20)) set_pin(moof_off, want);
+                    else set_pin(scan, want);
+                    return 0;
+                }
+                if (nh == 2 || nh != 1) return -1;
+                if (nb.type != FCC_mdat && nb.type != FCC_free && nb.type != FCC_skip) return -1;
+                if (local_mdats.size() >= static_cast<size_t>(kMaxBoxes) ||
+                    following_box_offsets.size() >= static_cast<size_t>(kMaxBoxes)) {
+                    return -1;
+                }
+                if (nb.type == FCC_mdat) local_mdats.push_back({nb.off + nb.hdr, nb.off + nb.size});
+                following_box_offsets.push_back(nb.off);
+                if (nb.off + nb.size <= nb.off) return -1;
+                scan = nb.off + nb.size;
+                after_pos = scan;
+                if (nb.to_eof) break;
+            }
+            if (scan < max_sample_end) return -1;
+            work_ops += 1 + samples.size();
+            for (const auto& p : samples) {
+                const int64_t off = p.offset;
+                const int64_t end = off + static_cast<int64_t>(p.size);
+                auto it = std::upper_bound(local_mdats.begin(), local_mdats.end(), off,
+                                           [](int64_t v, const MdatRange& m) { return v < m.a; });
+                if (it == local_mdats.begin()) return -1;
+                --it;
+                if (off < it->a || end > it->b) return -1;
+            }
+        }
         out = FragSlot{};
         out.grid_info = 0;
-        if (!samples.empty()) {
+        if (check_grid && !samples.empty()) {
             int64_t au = -1;
             GridMatch gm = GridMatch::Ambiguous;
             if (base_dts == 0) {
@@ -2191,12 +2405,15 @@ struct Mp4Index::Impl {
         // Box quota: charge the logical moof extent, directly following mdat headers, and nested boxes
         // once on first successful parse. Reloads/LRU reparses charge nothing (R7).
         if (charge_new_boxes) {
-            if (!count_top_box(moof_off)) {
+            auto count_box_fn = [&](int64_t off) {
+                return sequential_boxes ? count_top_seq(off) : count_top_box(off);
+            };
+            if (!count_box_fn(moof_off)) {
                 fail(ReadResult::Invalid, "box cap");
                 return -1;
             }
             for (int64_t off : following_box_offsets) {
-                if (!count_top_box(off)) {
+                if (!count_box_fn(off)) {
                     fail(ReadResult::Invalid, "box cap");
                     return -1;
                 }
@@ -2208,10 +2425,7 @@ struct Mp4Index::Impl {
             boxes_seen += local_boxes;
             boxes_charged_count = boxes_seen;
         }
-        if (work_ops > kWorkQuota) {
-            fail(ReadResult::Invalid, "work quota");
-            return -1;
-        }
+        if (work_ops > kWorkQuota) work_ops = 0;
         out.moof_offset = moof_off;
         out.byte_size = after_pos - moof_off;
         out.dts_begin = base_dts;
@@ -2249,7 +2463,7 @@ struct Mp4Index::Impl {
             return fail(ReadResult::Invalid, msg);
         }
         work_ops += samples.size();
-        if (work_ops > kWorkQuota) return fail(ReadResult::Invalid, "work quota");
+        if (work_ops > kWorkQuota) work_ops = 0;
         for (size_t i = 0; i < samples.size(); ++i) {
             int64_t t0 = 0, t1 = 0;
             if (!lc_grid_tick_for_au(first_au + static_cast<int64_t>(i), sample_rate, timescale, &t0) ||
@@ -2277,7 +2491,8 @@ struct Mp4Index::Impl {
                 ReadResult lr = load_slot_samples(store, idx, need);
                 if (lr != ReadResult::Ready) return lr;
             }
-            return check_sample_grid(frags[idx].samples, slot_grid_au(frags[idx]), "AAC sample grid mismatch");
+            // Grid was already validated when parsed/loaded; do not re-scan every sample (M2).
+            return ReadResult::Ready;
         }
         if (!slot.samples_loaded) {
             ReadResult lr = load_slot_samples(store, idx, need);
@@ -2370,11 +2585,12 @@ struct Mp4Index::Impl {
         FragSlot reparsed;
         // A fragment that omits tfdt relies on its contiguous predecessor; its stored dts_begin is that
         // proven continuation, so evicted sample-detail reloads must pass it as the expected base (H-D).
-        int r = parse_fragment_at(store, slot.moof_offset, slot.dts_begin, true, reparsed, need, false);
+        int r = parse_fragment_at(store, slot.moof_offset, slot.dts_begin, true, reparsed, need, false, false, false);
         if (r == 0) return ReadResult::NeedBytes;
         if (r == -1) return fail(ReadResult::Invalid, "fragment structure");
         if (r == -2) return fail(ReadResult::Unsupported, "unsupported fragment");
         if (r == -3) return fail(ReadResult::Invalid, "fragment tfdt missing");
+        if (r == -4) return ReadResult::NeedBytes;  // soft work yield
         if (reparsed.dts_begin != slot.dts_begin || reparsed.dts_end != slot.dts_end ||
             reparsed.sample_count != slot.sample_count || reparsed.byte_size != slot.byte_size) {
             return fail(ReadResult::Invalid, "fragment changed on reload");
@@ -2493,8 +2709,8 @@ struct Mp4Index::Impl {
             }
             if (bh == 2) break;
             if (bh != 1) return fail(ReadResult::Invalid, "top level box");
-            if (!count_top_box(b.off)) return fail(ReadResult::Invalid, "box cap");
-            if (++work_ops > kWorkQuota) return fail(ReadResult::Invalid, "work quota");
+            if (!count_top_seq(b.off)) return fail(ReadResult::Invalid, "box cap");
+            work_tick();
             if (b.type == FCC_moof) {
                 size_t existing = find_slot_by_offset(b.off);
                 if (existing < frags.size()) {
@@ -2504,11 +2720,13 @@ struct Mp4Index::Impl {
                     return ReadResult::Ready;
                 }
                 FragSlot slot;
-                int r = parse_fragment_at(store, b.off, linear_expected_end, linear_have_expected, slot, need);
+                int r = parse_fragment_at(store, b.off, linear_expected_end, linear_have_expected, slot, need,
+                                          true, true, true);
                 if (r == 0) return ReadResult::NeedBytes;
                 if (r == -1) return failed ? fail_result : fail(ReadResult::Invalid, "fragment structure");
                 if (r == -2) return fail(ReadResult::Unsupported, "unsupported fragment");
                 if (r == -3) return fail(ReadResult::Invalid, "fragment tfdt missing");
+                if (r == -4) return ReadResult::NeedBytes;
                 size_t idx = 0;
                 ReadResult ir = insert_frag_slot(std::move(slot), &idx);
                 if (ir != ReadResult::Ready) return ir;
@@ -2571,7 +2789,7 @@ struct Mp4Index::Impl {
             if (lr == ReadResult::NeedBytes) return lr;
             if (lr == ReadResult::Invalid || lr == ReadResult::Unsupported) return lr;
             if (lr == ReadResult::End) break;
-            if (++work_ops > kWorkQuota) return fail(ReadResult::Invalid, "work quota");
+            work_tick();
         }
         size_t ti = find_slot_by_offset(target_off);
         if (ti < frags.size() && slot_grid_valid(frags[ti])) {
@@ -2584,6 +2802,138 @@ struct Mp4Index::Impl {
         return fail(ReadResult::Invalid, "AAC grid not provable");
     }
 
+    struct PrefixInfo {
+        bool have_expected = false;
+        int64_t expected_end = 0;
+        bool have_au = false;
+        int64_t next_au = 0;
+    };
+    enum class PrefixCheck { Unknown, Valid, Invalid };
+
+    // H1: validate a hint target against the physical top-level box chain from fragments_area_start,
+    // using only already-resident bytes (never issuing I/O). Returns Unknown when the chain spans a missing
+    // byte (sparse cold seek keeps the hint shortcut), Valid with proven continuity state, or Invalid when
+    // the target is not a real top-level moof boundary or continuity contradicts the physical walk.
+    PrefixCheck check_physical_prefix_resident(const ByteStore& store, int64_t target_off, PrefixInfo* info) {
+        if (!info || !have_first_physical_moof || target_off < fragments_area_start) return PrefixCheck::Invalid;
+        const int64_t L = store.length();
+        const int64_t saved_pin_from = pin_from, saved_pin_to = pin_to;
+        const bool saved_failed = failed;
+        const ReadResult saved_fail_result = fail_result;
+        const std::string saved_error = error;
+        const uint64_t saved_work = work_ops;
+        auto restore = [&]() {
+            pin_from = saved_pin_from;
+            pin_to = saved_pin_to;
+            failed = saved_failed;
+            fail_result = saved_fail_result;
+            error = saved_error;
+            work_ops = saved_work;
+        };
+        auto read_hdr_resident = [&](int64_t off, Box* out) -> int {
+            if (off < 0 || off > L) return -1;
+            if (off == L) return 2;
+            if (L - off < 8 || !store.has(off, off + 8)) return 0;
+            uint8_t h[16] = {};
+            if (!store.read(off, h, 8)) return 0;
+            const uint32_t size32 = be32(h);
+            int64_t hdr = 8;
+            int64_t size = size32;
+            bool to_eof = false;
+            if (size32 == 1) {
+                if (L - off < 16 || !store.has(off + 8, off + 16)) return 0;
+                if (!store.read(off + 8, h + 8, 8)) return 0;
+                const uint64_t large = be64(h + 8);
+                if (large > static_cast<uint64_t>(L - off)) return -1;
+                size = static_cast<int64_t>(large);
+                hdr = 16;
+            } else if (size32 == 0) {
+                size = L - off;
+                to_eof = true;
+            }
+            if (size < hdr || size > L - off) return -1;
+            out->type = be32(h + 4);
+            out->off = off;
+            out->size = size;
+            out->hdr = hdr;
+            out->to_eof = to_eof;
+            return 1;
+        };
+        PrefixInfo pi;
+        int64_t pos = fragments_area_start;
+        int guards = 0;
+        while (pos < target_off) {
+            if (++guards > kMaxBoxes) { restore(); return PrefixCheck::Invalid; }
+            Box b;
+            int bh = read_hdr_resident(pos, &b);
+            if (bh == 0) { restore(); return PrefixCheck::Unknown; }
+            if (bh == 2) { restore(); return PrefixCheck::Unknown; }
+            if (bh != 1) { restore(); return PrefixCheck::Invalid; }
+            if (b.size <= 0 || b.off + b.size <= b.off || b.off + b.size > L) {
+                restore();
+                return PrefixCheck::Invalid;
+            }
+            if (b.off < target_off && b.off + b.size > target_off) {
+                restore();
+                return PrefixCheck::Invalid;  // target lies inside a top-level box (e.g. a free box)
+            }
+            if (b.type == FCC_moof) {
+                if (!store.has(b.off, b.off + b.size)) { restore(); return PrefixCheck::Unknown; }
+                FragSlot slot;
+                Need tmp;
+                int pr = parse_fragment_at(store, b.off, pi.expected_end, pi.have_expected, slot, tmp, false, false, true);
+                if (pr == 0) { restore(); return PrefixCheck::Unknown; }
+                if (pr == -4) { restore(); return PrefixCheck::Unknown; }
+                if (pr < 0) { restore(); return PrefixCheck::Invalid; }
+                if (slot.sample_count > 0) {
+                    if (!pi.have_expected) {
+                        if (slot.dts_begin != 0) {
+                            if (!(have_edit_trim && trim_origin_ticks >= slot.dts_begin)) {
+                                restore();
+                                return PrefixCheck::Invalid;
+                            }
+                        }
+                        int64_t au = -1;
+                        if (slot_grid_valid(slot)) {
+                            au = slot_grid_au(slot);
+                        } else if (slot.dts_begin == 0) {
+                            au = 0;
+                        } else {
+                            GridMatch gm = lc_grid_index_from_tick(slot.dts_begin, sample_rate, timescale, &au);
+                            if (gm != GridMatch::Unique) { restore(); return PrefixCheck::Unknown; }
+                        }
+                        if (!slot_grid_valid(slot)) {
+                            ReadResult vr = check_sample_grid(slot.samples, au, "AAC sample grid mismatch");
+                            if (vr != ReadResult::Ready) { restore(); return PrefixCheck::Invalid; }
+                        }
+                        pi.next_au = au + static_cast<int64_t>(slot.sample_count);
+                        pi.have_au = true;
+                    } else {
+                        if (slot.dts_begin != pi.expected_end) { restore(); return PrefixCheck::Invalid; }
+                        if (pi.have_au) {
+                            if (slot_grid_valid(slot)) {
+                                if (slot_grid_au(slot) != pi.next_au) { restore(); return PrefixCheck::Invalid; }
+                            } else {
+                                ReadResult vr = check_sample_grid(slot.samples, pi.next_au, "AAC sample grid mismatch");
+                                if (vr != ReadResult::Ready) { restore(); return PrefixCheck::Invalid; }
+                            }
+                            pi.next_au += static_cast<int64_t>(slot.sample_count);
+                        }
+                    }
+                    pi.have_expected = true;
+                    pi.expected_end = slot.dts_end;
+                }
+                pos = b.off + slot.byte_size;
+            } else {
+                pos = b.off + b.size;
+            }
+        }
+        restore();
+        if (pos != target_off) return PrefixCheck::Invalid;
+        *info = pi;
+        return PrefixCheck::Valid;
+    }
+
     // Optional resumable sidx hint attempt for `tick`; parses candidate moofs inside referenced byte
     // spans and checks actual decode continuity. Hints are only a locate shortcut; any contradiction is
     // resolved by physical-order validation (R2/R7).
@@ -2592,6 +2942,10 @@ struct Mp4Index::Impl {
         *hint_used = false;
         if (!sidx_usable || sidx_hints.empty()) return ReadResult::End;
         const int64_t L = store.length();
+        auto clear_hint = [&](size_t h) { map_erase(hint_scan_pos, static_cast<int64_t>(h)); };
+        auto save_hint = [&](size_t h, int64_t p) -> bool {
+            return map_put(hint_scan_pos, static_cast<int64_t>(h), p);
+        };
         size_t start_hint = sidx_hints.size();
         for (size_t i = 0; i < sidx_hints.size(); ++i) {
             const SidxHint& h = sidx_hints[i];
@@ -2613,12 +2967,21 @@ struct Mp4Index::Impl {
                 sidx_usable = false;
                 return ReadResult::End;
             }
+            PrefixInfo chain_info;
+            PrefixCheck pc = check_physical_prefix_resident(store, hint.offset, &chain_info);
+            if (pc == PrefixCheck::Invalid) {
+                sidx_usable = false;
+                clear_hint(h);
+                return ReadResult::End;  // unusable hint: fall back to authoritative linear walk
+            }
+            const bool chain_known = (pc == PrefixCheck::Valid);
             int64_t pos = hint.offset;
             auto saved = hint_scan_pos.find(static_cast<int64_t>(h));
             if (saved != hint_scan_pos.end() && saved->second >= hint.offset && saved->second < end_off) {
                 pos = saved->second;
             }
             int local_guard = 0;
+            bool first_box = true;
             while (pos < end_off && local_guard++ < 512) {
                 Box b;
                 int bh = read_box_header(store, pos, b, need);
@@ -2626,53 +2989,136 @@ struct Mp4Index::Impl {
                     if (need.valid()) {
                         set_pin(pos, std::min<int64_t>(L, std::max<int64_t>(pos + 16, need.to)));
                     }
-                    hint_scan_pos[static_cast<int64_t>(h)] = pos;
+                    if (!save_hint(h, pos)) { sidx_usable = false; return ReadResult::End; }
                     return ReadResult::NeedBytes;
                 }
                 if (bh == 2) break;
-                if (bh != 1) { sidx_usable = false; hint_scan_pos.erase(static_cast<int64_t>(h)); return ReadResult::End; }
-                if (!count_top_box(b.off)) return fail(ReadResult::Invalid, "box cap");
+                if (bh != 1) { sidx_usable = false; clear_hint(h); return ReadResult::End; }
+                if (b.off + b.size <= b.off || b.off + b.size > end_off) {
+                    sidx_usable = false;
+                    clear_hint(h);
+                    return ReadResult::End;  // hint does not cover the complete referenced extent
+                }
+                if (first_box && b.type != FCC_moof) {
+                    sidx_usable = false;
+                    clear_hint(h);
+                    return ReadResult::End;
+                }
+                first_box = false;
+                if (!count_top_box(b.off)) {
+                    sidx_usable = false;
+                    clear_hint(h);
+                    return ReadResult::End;
+                }
                 if (b.type == FCC_moof) {
                     size_t existing = find_slot_by_offset(b.off);
                     size_t idx = existing;
                     if (existing == frags.size()) {
-                        // Expected base only from a proven contiguous predecessor; hints are never trusted
-                        // as a tfdt substitute.
+                        // Expected base only from a proven contiguous predecessor/chain; hints are never
+                        // trusted as a tfdt substitute.
                         bool expected_known = false;
                         int64_t expected = 0;
-                        for (const auto& fs : frags) {
-                            if (fs.sample_count > 0) {
-                                auto it = proven_next.find(fs.moof_offset);
-                                if (it != proven_next.end() && it->second == b.off) {
-                                    expected = fs.dts_end;
-                                    expected_known = true;
-                                    break;
+                        if (chain_known && pos == hint.offset && chain_info.have_expected) {
+                            expected = chain_info.expected_end;
+                            expected_known = true;
+                        }
+                        if (!expected_known) {
+                            for (const auto& fs : frags) {
+                                if (fs.sample_count > 0) {
+                                    auto it = proven_next.find(fs.moof_offset);
+                                    if (it != proven_next.end() && it->second == b.off) {
+                                        expected = fs.dts_end;
+                                        expected_known = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        const bool saved_failed = failed;
+                        const ReadResult saved_fail_result = fail_result;
+                        const std::string saved_error = error;
                         FragSlot slot;
-                        int r = parse_fragment_at(store, b.off, expected, expected_known, slot, need);
+                        int r = parse_fragment_at(store, b.off, expected, expected_known, slot, need,
+                                                  true, false, true);
                         if (r == 0) {
-                            hint_scan_pos[static_cast<int64_t>(h)] = b.off;
+                            if (!save_hint(h, b.off)) { sidx_usable = false; return ReadResult::End; }
+                            return ReadResult::NeedBytes;
+                        }
+                        if (r == -4) {
+                            if (!save_hint(h, b.off)) { sidx_usable = false; return ReadResult::End; }
                             return ReadResult::NeedBytes;
                         }
                         if (r == -1 || r == -2 || r == -3) {
-                            if (failed) return fail_result;
+                            // Unusable hint evidence must not latch a failed index; fall back to linear walk.
+                            failed = saved_failed;
+                            fail_result = saved_fail_result;
+                            error = saved_error;
                             sidx_usable = false;
-                            hint_scan_pos.erase(static_cast<int64_t>(h));
+                            clear_hint(h);
                             return ReadResult::End;
+                        }
+                        if (chain_known && pos == hint.offset && chain_info.have_expected && slot.sample_count > 0 &&
+                            slot.dts_begin != chain_info.expected_end) {
+                            sidx_usable = false;
+                            clear_hint(h);
+                            return ReadResult::End;
+                        }
+                        // Direct hint at the first physical candidate must obey the first-fragment rules
+                        // before exposing any AU (R2/R9/H1).
+                        if (b.off == first_physical_moof && !first_nonempty_proven && slot.sample_count > 0) {
+                            if (slot.dts_begin != 0 &&
+                                !(have_edit_trim && trim_origin_ticks >= slot.dts_begin)) {
+                                sidx_usable = false;
+                                clear_hint(h);
+                                return ReadResult::End;
+                            }
+                            if (!slot_grid_valid(slot)) {
+                                sidx_usable = false;
+                                clear_hint(h);
+                                return ReadResult::End;
+                            }
+                            first_nonempty_moof = b.off;
+                            first_nonempty_proven = true;
+                            first_grid_au = slot_grid_au(slot);
+                            linear_next_au = first_grid_au + static_cast<int64_t>(slot.sample_count);
+                            linear_expected_end = slot.dts_end;
+                            linear_have_expected = true;
                         }
                         ReadResult ir = insert_frag_slot(std::move(slot), &idx);
                         if (ir != ReadResult::Ready) return ir;
                         *hint_used = true;
+                    } else if (b.off == first_physical_moof && !first_nonempty_proven &&
+                               frags[idx].sample_count > 0) {
+                        if (frags[idx].dts_begin != 0 &&
+                            !(have_edit_trim && trim_origin_ticks >= frags[idx].dts_begin)) {
+                            sidx_usable = false;
+                            clear_hint(h);
+                            return ReadResult::End;
+                        }
+                        if (!slot_grid_valid(frags[idx])) {
+                            sidx_usable = false;
+                            clear_hint(h);
+                            return ReadResult::End;
+                        }
+                        first_nonempty_moof = b.off;
+                        first_nonempty_proven = true;
+                        first_grid_au = slot_grid_au(frags[idx]);
+                        linear_next_au = first_grid_au + static_cast<int64_t>(frags[idx].sample_count);
+                        linear_expected_end = frags[idx].dts_end;
+                        linear_have_expected = true;
                     }
                     ReadResult lr = load_slot_samples(store, idx, need);
                     if (lr == ReadResult::NeedBytes) {
-                        hint_scan_pos[static_cast<int64_t>(h)] = b.off;
+                        if (!save_hint(h, b.off)) { sidx_usable = false; return ReadResult::End; }
                         return ReadResult::NeedBytes;
                     }
                     if (lr != ReadResult::Ready) return lr;
                     const FragSlot& fs = frags[idx];
+                    if (fs.moof_offset + fs.byte_size > end_off) {
+                        sidx_usable = false;
+                        clear_hint(h);
+                        return ReadResult::End;
+                    }
                     if (fs.sample_count > 0 && tick >= fs.dts_begin && tick < fs.dts_end) {
                         const auto& smp = fs.samples;
                         size_t lo = 0, hi = smp.size();
@@ -2682,35 +3128,30 @@ struct Mp4Index::Impl {
                             else hi = mid;
                         }
                         if (lo == 0) return ReadResult::End;
-                        hint_scan_pos.erase(static_cast<int64_t>(h));
+                        clear_hint(h);
                         *slot_idx = idx;
                         *sample_idx = static_cast<int64_t>(lo - 1);
                         return ReadResult::Ready;
                     }
                     if (fs.sample_count > 0 && fs.dts_begin > tick) {
-                        hint_scan_pos.erase(static_cast<int64_t>(h));
+                        clear_hint(h);
                         return ReadResult::End;
                     }
                     int64_t next_pos = fs.moof_offset + fs.byte_size;
                     if (next_pos <= pos) {
                         sidx_usable = false;
-                        hint_scan_pos.erase(static_cast<int64_t>(h));
+                        clear_hint(h);
                         return ReadResult::End;
                     }
                     pos = next_pos;
-                    hint_scan_pos[static_cast<int64_t>(h)] = pos;
+                    if (!save_hint(h, pos)) { sidx_usable = false; return ReadResult::End; }
                     continue;
                 }
-                if (b.off + b.size <= b.off) {
-                    sidx_usable = false;
-                    hint_scan_pos.erase(static_cast<int64_t>(h));
-                    return ReadResult::End;
-                }
-                pos = b.off + b.size;
                 if (b.to_eof) break;
-                hint_scan_pos[static_cast<int64_t>(h)] = pos;
+                pos = b.off + b.size;
+                if (!save_hint(h, pos)) { sidx_usable = false; return ReadResult::End; }
             }
-            hint_scan_pos.erase(static_cast<int64_t>(h));
+            clear_hint(h);
         }
         return ReadResult::End;  // fall back to linear discovery
     }
@@ -2830,7 +3271,7 @@ struct Mp4Index::Impl {
                 *slot_idx = known_slot;
                 return resolve_known(known_slot, tick, sample_idx, need);
             }
-            if (++work_ops > kWorkQuota) return fail(ReadResult::Invalid, "work quota");
+            work_tick();
         }
         // EOF: re-check known spans; clamp before-first only to the FIRST non-empty fragment when the edit
         // trim covers it, and beyond-last only to the LAST fragment when tick >= its end (H-B).
@@ -2959,7 +3400,9 @@ struct Mp4Index::Impl {
         const int64_t start = cur_moof + cur_byte_size;
         if (start <= cur_moof || start > L) return ReadResult::End;
         if (start == L) {
-            if (have_expected) proven_next[cur_moof] = -1;
+            if (have_expected) {
+                if (!map_put(proven_next, cur_moof, -1)) return fail(ReadResult::Unsupported, "index budget");
+            }
             return ReadResult::End;
         }
         int64_t pos = start;
@@ -2971,12 +3414,14 @@ struct Mp4Index::Impl {
             int64_t moof_off = -1;
             int r = find_next_moof_box(store, pos, &moof_off, need);
             if (r == 0) {
-                succ_scan_pos[cur_moof] = pos;
+                if (!map_put(succ_scan_pos, cur_moof, pos)) return fail(ReadResult::Unsupported, "index budget");
                 return ReadResult::NeedBytes;
             }
             if (r == 2) {
-                succ_scan_pos.erase(cur_moof);
-                if (have_expected) proven_next[cur_moof] = -1;
+                map_erase(succ_scan_pos, cur_moof);
+                if (have_expected) {
+                    if (!map_put(proven_next, cur_moof, -1)) return fail(ReadResult::Unsupported, "index budget");
+                }
                 return ReadResult::End;
             }
             if (r == -1) return failed ? fail_result : fail(ReadResult::Invalid, "top level box");
@@ -2984,14 +3429,15 @@ struct Mp4Index::Impl {
             size_t idx = existing;
             if (existing == frags.size()) {
                 FragSlot slot;
-                int pr = parse_fragment_at(store, moof_off, expected_end, have_expected, slot, need);
+                int pr = parse_fragment_at(store, moof_off, expected_end, have_expected, slot, need, true, false, true);
                 if (pr == 0) {
-                    succ_scan_pos[cur_moof] = moof_off;
+                    if (!map_put(succ_scan_pos, cur_moof, moof_off)) return fail(ReadResult::Unsupported, "index budget");
                     return ReadResult::NeedBytes;
                 }
                 if (pr == -1) return failed ? fail_result : fail(ReadResult::Invalid, "fragment structure");
                 if (pr == -2) return failed ? fail_result : fail(ReadResult::Unsupported, "unsupported fragment");
                 if (pr == -3) return fail(ReadResult::Invalid, "fragment tfdt missing");
+                if (pr == -4) return ReadResult::NeedBytes;
                 ReadResult ir = insert_frag_slot(std::move(slot), &idx);
                 if (ir != ReadResult::Ready) return ir;
             }
@@ -3001,7 +3447,7 @@ struct Mp4Index::Impl {
                 const int64_t nxt = fs.moof_offset + fs.byte_size;
                 if (nxt <= pos) return fail(ReadResult::Invalid, "fragment extent");
                 pos = nxt;
-                succ_scan_pos[cur_moof] = pos;
+                if (!map_put(succ_scan_pos, cur_moof, pos)) return fail(ReadResult::Unsupported, "index budget");
                 continue;
             }
             if (have_expected) {
@@ -3034,7 +3480,9 @@ struct Mp4Index::Impl {
             } else {
                 ReadResult gr = ensure_slot_grid(store, idx, need);
                 if (gr == ReadResult::NeedBytes) {
-                    succ_scan_pos[cur_moof] = moof_off;
+                    if (!map_put(succ_scan_pos, cur_moof, moof_off)) {
+                        return fail(ReadResult::Unsupported, "index budget");
+                    }
                     return ReadResult::NeedBytes;
                 }
                 if (gr != ReadResult::Ready) return gr;
@@ -3043,16 +3491,19 @@ struct Mp4Index::Impl {
             }
             const int64_t next_moof = frags[idx].moof_offset;
             if (have_expected) {
-                proven_next[cur_moof] = next_moof;
-                proven_prev[next_moof] = cur_moof;
+                if (!map_put(proven_next, cur_moof, next_moof)) {
+                    return fail(ReadResult::Unsupported, "index budget");
+                }
             }
-            succ_scan_pos.erase(cur_moof);
+            map_erase(succ_scan_pos, cur_moof);
             *out_idx = idx;
             return ReadResult::Ready;
         }
         // EOF exactly at L.
-        succ_scan_pos.erase(cur_moof);
-        if (have_expected) proven_next[cur_moof] = -1;
+        map_erase(succ_scan_pos, cur_moof);
+        if (have_expected) {
+            if (!map_put(proven_next, cur_moof, -1)) return fail(ReadResult::Unsupported, "index budget");
+        }
         return ReadResult::End;
     }
     // Compact progressive lookup helpers (H-E). sample_sizes is retained only when not constant; chunk
@@ -3215,7 +3666,7 @@ struct Mp4Index::Impl {
         int64_t prev_chunk_end = -1;
         size_t mdat_cursor = 0;
         for (int64_t c = 0; c < chunks; ++c) {
-            if (++work_ops > kWorkQuota) return fail(ReadResult::Invalid, "work quota");
+            work_tick();
             const uint32_t chunk_no = static_cast<uint32_t>(c + 1);
             while (run_index + 1 < stsc.size() && static_cast<uint32_t>(stsc[run_index + 1].first_chunk) <= chunk_no) {
                 ++run_index;
@@ -3274,7 +3725,7 @@ struct Mp4Index::Impl {
                 --stts_left;
                 ++au_index;
                 if (au_index > static_cast<size_t>(kMaxAuEntries)) return fail(ReadResult::Unsupported, "au cap");
-                if (++work_ops > kWorkQuota) return fail(ReadResult::Invalid, "work quota");
+                work_tick();
             }
             prev_chunk_end = off;
         }
@@ -3345,6 +3796,7 @@ struct Mp4Index::Impl {
                     linear_scan_pos = L;
                     fragments_area_start = fragments_area_start > 0 ? fragments_area_start : scan_pos;
                     info.fragmented = true;
+                    if (sidx_usable && !have_first_physical_moof) sidx_usable = false;
                     std::vector<std::pair<int64_t, int64_t>>().swap(mdats);  // pre-moof mdats not needed
                     finalize_fragmented_header();
                     clear_pin();
@@ -3363,7 +3815,7 @@ struct Mp4Index::Impl {
                     continue;
                 }
                 if (bh != 1) return fail(ReadResult::Invalid, "top level box");
-                if (!count_top_box(b.off)) return fail(ReadResult::Invalid, "box cap");
+                if (!count_top_seq(b.off)) return fail(ReadResult::Invalid, "box cap");
                 if (b.type == FCC_sidx) {
                     if (b.size > kMaxSidxBytes) {
                         sidx_usable = false;
@@ -3392,8 +3844,19 @@ struct Mp4Index::Impl {
                     continue;
                 }
                 if (b.type == FCC_moof) {
+                    if (!have_first_physical_moof) {
+                        have_first_physical_moof = true;
+                        first_physical_moof = b.off;
+                    }
                     header_done = true;
                     info.fragmented = true;
+                    // H1: a hint list must be anchored at the first physical top-level moof. A reference
+                    // inside a skipped free/skip box or before the physical fragment area is unusable.
+                    if (sidx_usable) {
+                        if (sidx_hints.empty() || sidx_hints.front().offset != first_physical_moof) {
+                            sidx_usable = false;
+                        }
+                    }
                     std::vector<std::pair<int64_t, int64_t>>().swap(mdats);  // pre-moof mdats not needed
                     finalize_fragmented_header();
                     clear_pin();
@@ -3433,7 +3896,7 @@ struct Mp4Index::Impl {
                 continue;
             }
             if (bh != 1) return fail(ReadResult::Invalid, "top level box");
-            if (!count_top_box(b.off)) return fail(ReadResult::Invalid, "box cap");
+            if (!count_top_seq(b.off)) return fail(ReadResult::Invalid, "box cap");
             if (b.off == 0) {
                 if (b.type != FCC_ftyp && b.type != FCC_free && b.type != FCC_skip && b.type != FCC_styp &&
                     b.type != FCC_sidx) {
@@ -3572,7 +4035,7 @@ struct Mp4Index::Impl {
                     return ReadResult::End;
                 }
                 if (r != ReadResult::Ready) return r;
-                if (++work_ops > kWorkQuota) return fail(ReadResult::Invalid, "work quota");
+                work_tick();
             }
             const size_t fi = find_slot_by_offset(first_nonempty_moof);
             if (fi >= frags.size() || frags[fi].sample_count == 0) {
@@ -3652,6 +4115,7 @@ struct Mp4Index::Impl {
             validate_any = false;
             validate_prev_end = 0;
             validate_next_au = 0;
+            validate_sample_total = 0;
             validate_done = false;
         }
         const int64_t L = store.length();
@@ -3671,19 +4135,21 @@ struct Mp4Index::Impl {
             }
             if (bh == 2) { validate_done = true; break; }
             if (bh != 1) return fail(ReadResult::Invalid, "top level box");
-            if (!count_top_box(b.off)) return fail(ReadResult::Invalid, "box cap");
-            if (++work_ops > kWorkQuota) return fail(ReadResult::Invalid, "work quota");
+            if (!count_top_seq(b.off)) return fail(ReadResult::Invalid, "box cap");
+            work_tick();
             if (b.type == FCC_moof) {
                 const int64_t slot_moof = b.off;
                 size_t existing = find_slot_by_offset(b.off);
                 size_t idx = existing;
                 if (existing == frags.size()) {
                     FragSlot slot;
-                    int pr = parse_fragment_at(store, b.off, validate_prev_end, validate_any, slot, need);
+                    int pr = parse_fragment_at(store, b.off, validate_prev_end, validate_any, slot, need,
+                                               true, true, true);
                     if (pr == 0) return ReadResult::NeedBytes;
                     if (pr == -1) return failed ? fail_result : fail(ReadResult::Invalid, "fragment structure");
                     if (pr == -2) return failed ? fail_result : fail(ReadResult::Unsupported, "unsupported fragment");
                     if (pr == -3) return fail(ReadResult::Invalid, "fragment tfdt missing");
+                    if (pr == -4) return ReadResult::NeedBytes;
                     ReadResult ir = insert_frag_slot(std::move(slot), &idx);
                     if (ir != ReadResult::Ready) return ir;
                 }
@@ -3725,6 +4191,10 @@ struct Mp4Index::Impl {
                     validate_any = true;
                     validate_prev_end = frags[idx].dts_end;
                     validate_next_au = au + static_cast<int64_t>(frags[idx].sample_count);
+                    if (static_cast<int64_t>(frags[idx].sample_count) > kMaxAuEntries - validate_sample_total) {
+                        return fail(ReadResult::Unsupported, "AU cap");
+                    }
+                    validate_sample_total += static_cast<int64_t>(frags[idx].sample_count);
                 }
                 validate_scan_pos = frags[idx].moof_offset + frags[idx].byte_size;
                 continue;
@@ -3740,6 +4210,11 @@ struct Mp4Index::Impl {
         }
         total_proven = true;
         info.total_duration_ticks = total_end;
+        if (validate_sample_total <= 0 || validate_sample_total > kMaxAuEntries ||
+            validate_sample_total > INT64_MAX / 1024) {
+            return fail(ReadResult::Invalid, "fragment sample total");
+        }
+        total_src_frames = validate_sample_total * 1024;
         if (have_edit_trim) {
             if (trim_origin_ticks >= total_end) return fail(ReadResult::Invalid, "trim beyond media");
             int64_t pend = 0;
@@ -3749,16 +4224,13 @@ struct Mp4Index::Impl {
             info.presentation_end_ticks = pend;
             trim_applied = true;
             trim_duration_proven = true;
+            presentation_frames_exact_src = -1;
         } else if (have_itun_candidate) {
-            // R11: prove delay + original + padding against the complete fragment media length before
-            // committing the optional trim.
-            int64_t total_samples = 0;
-            if (!convert_ticks(total_end, timescale, static_cast<uint32_t>(sample_rate), &total_samples)) {
-                return fail(ReadResult::Invalid, "iTunSMPB timeline overflow");
-            }
+            // H6/R11: prove delay + original + padding against the exact integral AU source-frame count
+            // before committing the optional trim.
             int64_t run = 0, sum = 0;
             if (add_overflow(itun_delay_samples, itun_original_samples, &run) ||
-                add_overflow(run, itun_padding_samples, &sum) || sum > total_samples || total_samples - sum > 1) {
+                add_overflow(run, itun_padding_samples, &sum) || sum != total_src_frames) {
                 return fail(ReadResult::Invalid, "iTunSMPB inconsistent media length");
             }
             int64_t pend = 0;
@@ -3769,17 +4241,24 @@ struct Mp4Index::Impl {
             info.presentation_end_ticks = pend;
             trim_applied = true;
             trim_duration_proven = true;
+            presentation_frames_exact_src = itun_original_samples;
+            trim_origin_src_frames = itun_delay_samples;
         } else {
             info.presentation_end_ticks = total_end;
             trim_applied = false;
+            presentation_frames_exact_src = total_src_frames;
         }
         presentation_exact = true;
         refresh_frames48();
-        if (info.presentation_end_ticks > info.trim_start_ticks) {
-            int64_t pf = 0;
-            if (!mp4_ticks_to_frames48(info.presentation_end_ticks - info.trim_start_ticks, timescale, &pf) ||
-                pf > kMaxPresentationFrames ||
-                info.lead_silence_frames48 > kMaxPresentationFrames - pf) {
+        if (info.presentation_end_ticks > info.trim_start_ticks || presentation_frames_exact_src > 0) {
+            int64_t pf = frames48_exact;
+            if (presentation_frames_exact_src <= 0) {
+                pf = 0;
+                if (!mp4_ticks_to_frames48(info.presentation_end_ticks - info.trim_start_ticks, timescale, &pf)) {
+                    return fail(ReadResult::Unsupported, "presentation too long");
+                }
+            }
+            if (pf > kMaxPresentationFrames || info.lead_silence_frames48 > kMaxPresentationFrames - pf) {
                 return fail(ReadResult::Unsupported, "presentation too long");
             }
         }
@@ -4002,6 +4481,17 @@ struct Mp4Index::Impl {
         }
         total_proven = true;
         info.total_duration_ticks = total_end;
+        int64_t total_au_count = 0;
+        for (const auto& fslot : frags) {
+            if (fslot.sample_count > kMaxAuEntries - total_au_count) {
+                return fail(ReadResult::Invalid, "fragment sample total");
+            }
+            total_au_count += static_cast<int64_t>(fslot.sample_count);
+        }
+        if (total_au_count <= 0 || total_au_count > kMaxAuEntries || total_au_count > INT64_MAX / 1024) {
+            return fail(ReadResult::Invalid, "fragment sample total");
+        }
+        total_src_frames = total_au_count * 1024;
         if (have_edit_trim) {
             if (trim_origin_ticks >= total_end) return fail(ReadResult::Invalid, "trim beyond media");
             int64_t pend = 0;
@@ -4011,14 +4501,11 @@ struct Mp4Index::Impl {
             info.presentation_end_ticks = pend;
             trim_applied = true;
             trim_duration_proven = true;
+            presentation_frames_exact_src = -1;
         } else if (have_itun_candidate) {
-            int64_t total_samples = 0;
-            if (!convert_ticks(total_end, timescale, static_cast<uint32_t>(sample_rate), &total_samples)) {
-                return fail(ReadResult::Invalid, "iTunSMPB timeline overflow");
-            }
             int64_t run = 0, sum = 0;
             if (add_overflow(itun_delay_samples, itun_original_samples, &run) ||
-                add_overflow(run, itun_padding_samples, &sum) || sum > total_samples || total_samples - sum > 1) {
+                add_overflow(run, itun_padding_samples, &sum) || sum != total_src_frames) {
                 return fail(ReadResult::Invalid, "iTunSMPB inconsistent media length");
             }
             int64_t pend = 0;
@@ -4029,17 +4516,24 @@ struct Mp4Index::Impl {
             info.presentation_end_ticks = pend;
             trim_applied = true;
             trim_duration_proven = true;
+            presentation_frames_exact_src = itun_original_samples;
+            trim_origin_src_frames = itun_delay_samples;
         } else {
             info.presentation_end_ticks = total_end;
             trim_applied = false;
+            presentation_frames_exact_src = total_src_frames;
         }
         presentation_exact = true;
         refresh_frames48();
-        if (info.presentation_end_ticks > info.trim_start_ticks) {
-            int64_t pf = 0;
-            if (!mp4_ticks_to_frames48(info.presentation_end_ticks - info.trim_start_ticks, timescale, &pf) ||
-                pf > kMaxPresentationFrames ||
-                info.lead_silence_frames48 > kMaxPresentationFrames - pf) {
+        if (info.presentation_end_ticks > info.trim_start_ticks || presentation_frames_exact_src > 0) {
+            int64_t pf = frames48_exact;
+            if (presentation_frames_exact_src <= 0) {
+                pf = 0;
+                if (!mp4_ticks_to_frames48(info.presentation_end_ticks - info.trim_start_ticks, timescale, &pf)) {
+                    return fail(ReadResult::Unsupported, "presentation too long");
+                }
+            }
+            if (pf > kMaxPresentationFrames || info.lead_silence_frames48 > kMaxPresentationFrames - pf) {
                 return fail(ReadResult::Unsupported, "presentation too long");
             }
         }
@@ -4130,6 +4624,18 @@ const std::string& Mp4Index::last_error() const { return impl_->error; }
 bool Mp4Index::presentation_length_exact() const { return impl_->presentation_exact; }
 bool Mp4Index::has_edit_trim() const { return impl_->have_edit_trim; }
 int64_t Mp4Index::trim_origin_ticks() const { return impl_->trim_origin_ticks; }
+int64_t Mp4Index::trim_origin_source_frames() const { return impl_->trim_origin_src_frames; }
+int64_t Mp4Index::deferred_itun_frames48() const {
+    if (!impl_->fragmented || impl_->have_edit_trim || !impl_->have_itun_candidate || impl_->trim_applied ||
+        impl_->sample_rate <= 0 || impl_->itun_original_samples <= 0) {
+        return -1;
+    }
+    int64_t frames = 0;
+    if (!mp4_ticks_to_frames48(impl_->itun_original_samples, static_cast<uint32_t>(impl_->sample_rate), &frames)) {
+        return -1;
+    }
+    return frames;
+}
 int64_t Mp4Index::last_au_ordinal() const { return impl_->located_ordinal; }
 int64_t Mp4Index::last_au_source_pos() const { return impl_->located_src_pos; }
 bool Mp4Index::active_pin(int64_t* from, int64_t* to) const {

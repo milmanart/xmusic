@@ -29,6 +29,7 @@ static std::vector<uint8_t> tone_webm();
 static std::vector<std::pair<int64_t, int64_t>> top_level_boxes(const std::vector<uint8_t>& b, const char* type);
 
 static int failures = 0;
+static int skipped_suites = 0;
 #define CHECK(c)                                                         \
     do {                                                                 \
         if (!(c)) {                                                      \
@@ -454,6 +455,11 @@ static std::vector<uint8_t> probe_webm_extra(int kind) {
     if (kind == 5) {
         auto c0 = make_cluster(0, {{0, 0}});
         return cat({el(kEBML, {}), el(kSegment, cat({info, tracks, c0}))});
+    }
+    if (kind == 6) {
+        // L6: missing Info (default TimecodeScale), no Cues.
+        auto c0 = make_cluster(0, {{0, 0}, {20, 1}, {40, 2}});
+        return cat({el(kEBML, {}), el(kSegment, cat({tracks, c0}))});
     }
     auto c0 = make_cluster(0, {{0, 0}, {20, 1}, {40, 2}});
     auto c1 = cues_for({{0, 0}});
@@ -1698,8 +1704,24 @@ static void report_skip_or_fail_suite(const char* name) {
     if (full_rig_required()) {
         std::printf("FAIL full-rig suite %s cannot run on this host\n", name);
         CHECK(false);
+        return;
     }
+    ++skipped_suites;
     std::printf("SKIP %s\n", name);
+}
+static void skip_suite(const char* name) {
+    ++skipped_suites;
+    std::printf("SKIP %s\n", name);
+}
+// Full-rig sub-check gates: reduced rigs may SKIP optional environment checks; full-rig must fail.
+static bool sub_check_skip_allowed(const char* what) {
+    if (full_rig_required()) {
+        std::printf("FAIL full-rig requires %s\n", what);
+        CHECK(false);
+        return false;
+    }
+    std::printf("SKIP %s\n", what);
+    return true;
 }
 
 #if defined(_WIN32)
@@ -1719,8 +1741,15 @@ static RealFixtures& real_fixtures() {
         r.ok = a && b && c && d && r.f48_2.from_encoder && r.f44_2.from_encoder && r.f48_1.from_encoder &&
                r.f44_1.from_encoder && r.f48_2.asc.size() >= 2 && (r.f48_2.asc[0] >> 3) == 2;
         if (!r.ok) {
-            std::printf("SKIP real-LC positive gate: encoder fixture unavailable (pairs %d%d%d%d)\n", a ? 1 : 0,
-                        b ? 1 : 0, c ? 1 : 0, d ? 1 : 0);
+            if (full_rig_required()) {
+                std::printf("FAIL real-LC positive gate: encoder fixture unavailable (pairs %d%d%d%d)\n", a ? 1 : 0,
+                            b ? 1 : 0, c ? 1 : 0, d ? 1 : 0);
+                CHECK(false);
+            } else {
+                ++skipped_suites;
+                std::printf("SKIP real-LC positive gate: encoder fixture unavailable (pairs %d%d%d%d)\n", a ? 1 : 0,
+                            b ? 1 : 0, c ? 1 : 0, d ? 1 : 0);
+            }
         }
     }
     return r;
@@ -2113,7 +2142,7 @@ static void test_mp4_fragment_ranges() {
                 std::printf("FAIL fragment evicted-AU decode gate (required full-rig MF LC unavailable)\n");
                 CHECK(false);
             }
-            std::printf("SKIP fragment evicted-AU decode gate (MF LC unavailable)\n");
+            skip_suite("fragment evicted-AU decode gate (MF LC unavailable)");
         } else {
             // Evicted AU bytes refetched and decoded.
             auto sh = std::make_shared<xc::Shared>();
@@ -2572,12 +2601,17 @@ static void test_engine_foreign_tracks() {
         CHECK(t.feed(0, magic, 2) == XC_OK);
         CHECK(t.next_fetch(128 * 1024, &from, &to));
         CHECK(from >= 2 && to > from && to - from <= 128 * 1024 && to <= (1ll << 20));
-        // Prefilled AU prefix longer than maxLen still exposes the missing suffix.
+        // Prefilled AU prefix longer than maxLen still exposes the missing suffix. M11: use >= 256-byte AUs
+        // so prefix=100 is genuinely greater than maxLen=64.
         auto f = parser_fixture();
+        for (auto& au : f.aus) {
+            if (au.size() < 256) au.resize(256, 0);
+        }
         std::vector<std::pair<int64_t, int64_t>> ranges;
         auto m2 = build_mp4(f, Mp4Options{}, &ranges);
         const auto& rg = ranges[10];
-        const int64_t prefix = std::min<int64_t>(100, rg.second - rg.first - 1);
+        CHECK(rg.second - rg.first >= 256);
+        const int64_t prefix = 100;
         // Drop the AU tail and ask for the exact AU window with a tiny maxLen; missing suffix is returned.
         xc::Track t3(4, sh, static_cast<int64_t>(m2.size()), 0, true);
         CHECK(t3.feed(0, m2.data(), m2.size()) == XC_OK);
@@ -2601,8 +2635,11 @@ static void test_aac_mf_protocol() {
             CHECK(rf.ok);
             CHECK(dec_lc);
         }
-        std::printf("SKIP M2 MF protocol gate (real-LC unavailable, encoder=%d decoder=%d)\n", rf.ok ? 1 : 0,
-                    dec_lc ? 1 : 0);
+        if (!full_rig_required()) {
+            std::printf("  M2 MF protocol gate detail: real-LC unavailable, encoder=%d decoder=%d\n", rf.ok ? 1 : 0,
+                        dec_lc ? 1 : 0);
+        }
+        skip_suite("M2 MF protocol gate (real-LC unavailable)");
         return;
     }
     // M2 alignment flag normalization: bytes power-of-two -> MF mask; masks kept; invalid fails closed.
@@ -2700,14 +2737,14 @@ static void test_aac_mf_protocol() {
         CHECK(cr.decode_au(f.aus[0].data(), static_cast<uint32_t>(f.aus[0].size()), 0, 1024,
                            static_cast<uint32_t>(f.rate), 0, pcm, &start, &got));
         aac_test_set_negotiated_rate_delta(1);
-        aac_test_force_stream_change_once();
+        // M6: inject the actual ProcessOutput stream-change status instead of calling selection directly.
+        aac_test_set_process_output_failure(static_cast<int64_t>(0xC00D6D61LL));
         pcm.clear(); start = 0; got = false;
         CHECK(!cr.decode_au(f.aus[1].data(), static_cast<uint32_t>(f.aus[1].size()), 1024, 1024,
                             static_cast<uint32_t>(f.rate), 1024, pcm, &start, &got));
         CHECK(cr.error_kind() == DecoderErrorKind::Unsupported);
         CHECK(cr.error().find("negotiated rate/channel change") != std::string::npos);
-        aac_test_set_negotiated_rate_delta(0);
-        aac_test_force_stream_change_once();  // clear any unconsumed flag if early failure occurred
+        aac_test_reset_hooks();  // clears all one-shot flags including output hook and rate delta
     }
     // R15: failure after media-type creation on the last active lease releases local COM types before the
     // lease/module drops; counters drain when the context leaves scope.
@@ -3613,6 +3650,40 @@ static void test_media_probe_native() {
         CHECK(MoveFileExW(p2.c_str(), p3.c_str(), 0) != 0);
         cleanup_files.push_back(p3);
     }
+    // M7: allocation failure at every probe allocation point maps to runtime-missing (3), releases every
+    // handle (immediate rename succeeds), and never escapes the C ABI.
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    {
+        auto valid = probe_webm(false, false, false);
+        auto p = path(L"oom-probe.webm");
+        CHECK(probe_write_file(p, valid));
+        cleanup_files.push_back(p);
+        auto q = path(L"oom-probe-moved.webm");
+        int ok_step = -1;
+        int oom_steps = 0;
+        for (int step = 0; step < 128; ++step) {
+            probe_test_set_alloc_fail_step(step);
+            xc_media_probe out{};
+            const int rc = xc_probe_cached_audio(p.c_str(), static_cast<int64_t>(valid.size()), &out);
+            probe_test_set_alloc_fail_step(-1);
+            if (rc == kProbeOk) {
+                ok_step = step;
+                break;
+            }
+            ++oom_steps;
+            if (rc != kProbeRuntimeMissing || out.kind != 0) {
+                std::printf("  M7 alloc step=%d rc=%d kind=%d\n", step, rc, out.kind);
+            }
+            CHECK(rc == kProbeRuntimeMissing && out.kind == 0);
+            CHECK(MoveFileExW(p.c_str(), q.c_str(), 0) != 0);
+            CHECK(MoveFileExW(q.c_str(), p.c_str(), 0) != 0);
+        }
+        probe_test_set_alloc_fail_step(-1);
+        if (ok_step < 0 || oom_steps < 4) std::printf("  M7 ok_step=%d oom_steps=%d\n", ok_step, oom_steps);
+        CHECK(ok_step >= 0);
+        CHECK(oom_steps >= 4);
+    }
+#endif
     // H16 reparse parent (directory junction) to an outside target must be rejected without following it.
     {
         auto target = root + L"\\target";
@@ -3642,8 +3713,23 @@ static void test_media_probe_native() {
             r = probe(via_deep, static_cast<int64_t>(valid.size()));
             CHECK(r.first == kProbeInvalid && r.second.kind == 0);
             CHECK(RemoveDirectoryW(link.c_str()) != 0);
-        } else {
-            std::printf("  SKIP junction test: mklink /J failed rc=%d\n", jr);
+        } else if (!sub_check_skip_allowed("junction test setup (mklink /J)")) {
+            std::printf("  junction skip detail rc=%d\n", jr);
+        }
+    }
+    // M10: hardlink containment is checked with the always-available WebM fixture, independently of MF LC.
+    {
+        auto valid = probe_webm(false, false, false);
+        auto hsl = root + L"\\webm-hardlink-src.webm";
+        auto hln = root + L"\\webm-hardlink.webm";
+        CHECK(probe_write_file(hsl, valid));
+        cleanup_files.push_back(hsl);
+        if (CreateHardLinkW(hln.c_str(), hsl.c_str(), nullptr)) {
+            cleanup_files.push_back(hln);
+            auto r = probe(hln, static_cast<int64_t>(valid.size()));
+            CHECK(r.first == kProbeInvalid && r.second.kind == 0);
+        } else if (!sub_check_skip_allowed("WebM hardlink probe check (CreateHardLinkW)")) {
+            // reduced rig: skip recorded above
         }
     }
     // MP4 probe (real LC): valid, no-sidx, damaged endpoints, unsupported track, classification and STA caller.
@@ -3719,6 +3805,97 @@ static void test_media_probe_native() {
                 CHECK(r.first == kProbeOk && r.second.kind == kDecoderMp4Lc &&
                       r.second.frames48 == fixture_frames48(tf));
             }
+            // H2/H6 fix4: multi-mdat fragments and coarse-tick integral AU count probe parity.
+            {
+                AacFixture two = synthetic_fixture(48000, 2, 2);
+                struct P6 {
+                    const wchar_t* name;
+                    Mp4Options opt;
+                    int64_t expect_frames;
+                };
+                std::vector<P6> variants;
+                {
+                    P6 v{L"h6-plain-up.mp4", {}, 2048};
+                    v.opt.media_timescale = 1000;
+                    v.opt.use_elst = false;
+                    variants.push_back(v);
+                }
+                {
+                    P6 v{L"h6-plain-down.mp4", {}, 2048};
+                    v.opt.media_timescale = 1000;
+                    v.opt.use_elst = false;
+                    v.opt.stts_fixed_delta = 21;
+                    variants.push_back(v);
+                }
+                {
+                    P6 v{L"h6-itun.mp4", {}, 1700};
+                    AacFixture tagged = two;
+                    tagged.presentation_frames = 1700;
+                    v.opt.media_timescale = 1000;
+                    v.opt.use_elst = false;
+                    v.opt.use_itun = true;
+                    auto bytes = build_mp4(tagged, v.opt);
+                    auto pp = path(v.name);
+                    CHECK(probe_write_file(pp, bytes));
+                    cleanup_files.push_back(pp);
+                    r = probe(pp, static_cast<int64_t>(bytes.size()));
+                    if (r.first != kProbeOk || r.second.frames48 != 1700) {
+                        std::printf("  H6 probe itun rc=%d frames=%lld\n", r.first, (long long)r.second.frames48);
+                    }
+                    CHECK(r.first == kProbeOk && r.second.kind == kDecoderMp4Lc && r.second.frames48 == 1700);
+                }
+                {
+                    P6 v{L"h6-frag-up.mp4", {}, 2048};
+                    v.opt.fragmented = true;
+                    v.opt.with_sidx = false;
+                    v.opt.use_elst = false;
+                    v.opt.media_timescale = 1000;
+                    v.opt.fragment_count = 2;
+                    variants.push_back(v);
+                }
+                {
+                    P6 v{L"h6-frag-down.mp4", {}, 2048};
+                    v.opt.fragmented = true;
+                    v.opt.with_sidx = false;
+                    v.opt.use_elst = false;
+                    v.opt.media_timescale = 1000;
+                    v.opt.fragment_count = 2;
+                    v.opt.sample_duration_override = 21;
+                    variants.push_back(v);
+                }
+                for (const P6& v : variants) {
+                    auto bytes = build_mp4(two, v.opt);
+                    auto pp = path(v.name);
+                    CHECK(probe_write_file(pp, bytes));
+                    cleanup_files.push_back(pp);
+                    r = probe(pp, static_cast<int64_t>(bytes.size()));
+                    if (r.first != kProbeOk || r.second.frames48 != v.expect_frames) {
+                        std::printf("  H6 probe %ls rc=%d frames=%lld\n", v.name, r.first,
+                                    (long long)r.second.frames48);
+                    }
+                    CHECK(r.first == kProbeOk && r.second.kind == kDecoderMp4Lc &&
+                          r.second.frames48 == v.expect_frames);
+                }
+                // H2 multi-mdat probe parity.
+                AacFixture mm = synthetic_fixture(48000, 2, 8);
+                Mp4Options mo;
+                mo.fragmented = true;
+                mo.with_sidx = false;
+                mo.use_elst = false;
+                mo.fragment_count = 2;
+                mo.multi_mdat = true;
+                mo.multi_mdat_gap = 13;
+                mo.unreferenced_trailing_mdat = true;
+                auto mbytes = build_mp4(mm, mo);
+                auto mp = path(L"h2-multimdat.mp4");
+                CHECK(probe_write_file(mp, mbytes));
+                cleanup_files.push_back(mp);
+                r = probe(mp, static_cast<int64_t>(mbytes.size()));
+                if (r.first != kProbeOk || r.second.frames48 != 8192) {
+                    std::printf("  H2 probe rc=%d frames=%lld\n", r.first, (long long)r.second.frames48);
+                }
+                CHECK(r.first == kProbeOk && r.second.kind == kDecoderMp4Lc && r.second.frames48 == 8192);
+            }
             // M-A: hardlink inside staging pointing elsewhere must be rejected (separate source so p's link
             // count remains 1 for later probes).
             {
@@ -3730,8 +3907,8 @@ static void test_media_probe_native() {
                     cleanup_files.push_back(hard);
                     r = probe(hard, static_cast<int64_t>(mp4.size()));
                     CHECK(r.first == kProbeInvalid && r.second.kind == 0);
-                } else {
-                    std::printf("  SKIP hardlink probe check: CreateHardLinkW failed\n");
+                } else if (!sub_check_skip_allowed("hardlink probe check (CreateHardLinkW)")) {
+                    // reduced rig: skip recorded above
                 }
             }
             // Unsupported video track fixture classifies as unsupported (2), not invalid/runtime.
@@ -3772,7 +3949,7 @@ static void test_media_probe_native() {
                 });
                 sta.join();
                 if (rc == -98) {
-                    std::printf("  SKIP STA caller check (CoInitializeEx STA failed)\n");
+                    sub_check_skip_allowed("STA caller check (CoInitializeEx STA)");
                 } else {
                     if (fail) CHECK(rc == kProbeRuntimeMissing && sout.kind == 0);
                     else CHECK(rc == kProbeOk && sout.kind == kDecoderMp4Lc);
@@ -3858,9 +4035,9 @@ static void test_media_probe_native() {
             CHECK(aac_test_active_buffers() == 0);
         }
     }
-    // Cleanup.
+    // Cleanup (subdirectories before their parents).
     for (const auto& f : cleanup_files) probe_remove_file(f);
-    for (const auto& d : cleanup_dirs) RemoveDirectoryW(d.c_str());
+    for (auto it = cleanup_dirs.rbegin(); it != cleanup_dirs.rend(); ++it) RemoveDirectoryW(it->c_str());
     RemoveDirectoryW(root.c_str());
     CHECK(aac_test_com_count() == 0);
     CHECK(aac_test_lease_count() == 0);
@@ -3868,6 +4045,239 @@ static void test_media_probe_native() {
 }
 #else
 static void test_media_probe_native() { report_skip_or_fail_suite("native cached-file probe tests (non-Windows)"); }
+#endif
+
+#if defined(_WIN32)
+static void test_w3a_fix4_webm_probe() {
+    using namespace xc;
+    using namespace testmedia;
+    wchar_t tmp[MAX_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH, tmp);
+    CHECK(tn > 0 && tn < MAX_PATH);
+    if (tn == 0 || tn >= MAX_PATH) return;
+    std::wstring root = std::wstring(tmp, tn) + L"xmusic-w3a-fix4-probe-" + std::to_wstring(GetCurrentProcessId());
+    bool made = CreateDirectoryW(root.c_str(), nullptr) != 0;
+    if (!made && GetLastError() == ERROR_ALREADY_EXISTS) made = true;
+    CHECK(made);
+    if (!made) return;
+    auto path = [&](const wchar_t* name) { return root + L"\\" + name; };
+    auto probe = [&](const std::wstring& p, int64_t expect) {
+        xc_media_probe out{};
+        out.kind = 7;
+        const int rc = xc_probe_cached_audio(p.c_str(), expect, &out);
+        if (rc != 0) CHECK(out.kind == 0 && out.rate == 0 && out.channels == 0 && out.frames48 == 0);
+        return std::make_pair(rc, out);
+    };
+    std::vector<std::wstring> cleanup;
+    int err = 0;
+    OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &err);
+    CHECK(enc && err == OPUS_OK);
+    std::vector<std::vector<uint8_t>> pk20;
+    std::vector<uint8_t> pk10;
+    if (enc) {
+        std::vector<int16_t> pcm(960 * 2, 0);
+        for (int i = 0; i < 4; ++i) {
+            for (int s = 0; s < 960; ++s) {
+                const double tt = (i * 960 + s) / 48000.0;
+                pcm[2 * s] = pcm[2 * s + 1] = static_cast<int16_t>(5000 * std::sin(2 * 3.14159265 * 440.0 * tt));
+            }
+            uint8_t buf[600];
+            int n = opus_encode(enc, pcm.data(), 960, buf, sizeof(buf));
+            CHECK(n > 0);
+            if (n > 0) pk20.emplace_back(buf, buf + n);
+        }
+        std::vector<int16_t> pcm10(480 * 2);
+        for (int s = 0; s < 480; ++s) pcm10[2 * s] = pcm10[2 * s + 1] = static_cast<int16_t>(4000 * std::sin(0.05 * s));
+        uint8_t buf10[400];
+        int n10 = opus_encode(enc, pcm10.data(), 480, buf10, sizeof(buf10));
+        CHECK(n10 > 0);
+        if (n10 > 0) pk10.assign(buf10, buf10 + n10);
+        opus_encoder_destroy(enc);
+    }
+    std::vector<uint8_t> head = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 0x01,
+                                 0x80, 0xBB, 0, 0, 0, 0, 0};
+    auto info = el(0x1549A966u, cat({uint_el(0x2AD7B1u, 1000000, 3), el(0x4489u, {0x42, 0x70, 0, 0})}));
+    auto track = el(0xAEu, cat({uint_el(0xD7u, 1, 1), uint_el(0x83u, 2, 1), el(0x86u, {'A', '_', 'O', 'P', 'U', 'S'}),
+                                el(0x63A2u, head), uint_el(0x56AAu, 6500000, 4)}));
+    auto tracks = el(0x1654AE6Bu, track);
+    auto block = [&](int16_t rel, const std::vector<uint8_t>& p) {
+        std::vector<uint8_t> b = {0x81, static_cast<uint8_t>(rel >> 8), static_cast<uint8_t>(rel & 0xFF), 0x80};
+        b.insert(b.end(), p.begin(), p.end());
+        return el(0xA3u, b);
+    };
+    auto cues_for = [&](const std::vector<uint64_t>& pos) {
+        std::vector<uint8_t> body;
+        for (uint64_t p : pos) {
+            body = cat({body, el(0xBBu, cat({uint_el(0xB3u, 0, 2),
+                el(0xB7u, cat({uint_el(0xF7u, 1, 1), uint_el(0xF1u, p, 4)}))}))});
+        }
+        return el(0x1C53BB6Bu, body);
+    };
+    if (pk20.size() == 4 && !pk10.empty()) {
+        // H10: truncated trailing SimpleBlock child must fail even though earlier packets are healthy.
+        {
+            auto cluster_body = cat({uint_el(0xE7u, 0, 1), block(0, pk20[0]), block(20, pk20[1])});
+            std::vector<uint8_t> trunc_el;
+            put_id(trunc_el, 0xA3u);
+            put_size8(trunc_el, 20);  // declares 20 payload bytes
+            trunc_el.insert(trunc_el.end(), {0x81, 0, 40, 0x80, 0x01, 0x02, 0x03});  // only 7 supplied
+            cluster_body.insert(cluster_body.end(), trunc_el.begin(), trunc_el.end());
+            auto cluster = el(0x1F43B675u, cluster_body);
+            auto seg = el(0x18538067u, cat({info, tracks, cluster}));
+            auto bytes = cat({el(0x1A45DFA3u, {}), seg});
+            auto p = path(L"truncated-tail-block.webm");
+            CHECK(probe_write_file(p, bytes));
+            cleanup.push_back(p);
+            auto r = probe(p, static_cast<int64_t>(bytes.size()));
+            CHECK(r.first == kProbeInvalid && r.second.kind == 0);
+        }
+        // H10: healthy head in cluster A, gap, single healthy 10 ms packet in B that misses part of the
+        // final mixer block; old last-cluster-only check accepted, strict backward coverage rejects.
+        {
+            auto ca = el(0x1F43B675u, cat({uint_el(0xE7u, 0, 1), block(0, pk20[0]), block(20, pk20[1])}));
+            auto cb = el(0x1F43B675u, cat({uint_el(0xE7u, 70, 1), block(0, pk10)}));
+            auto seg = el(0x18538067u, cat({info, tracks, ca, cb}));
+            auto bytes = cat({el(0x1A45DFA3u, {}), seg});
+            auto p = path(L"tail-gap.webm");
+            CHECK(probe_write_file(p, bytes));
+            cleanup.push_back(p);
+            auto r = probe(p, static_cast<int64_t>(bytes.size()));
+            CHECK(r.first == kProbeInvalid && r.second.kind == 0);
+        }
+        // H10: unknown-size cluster with cluster-marker bytes inside a Void payload must use structural
+        // boundaries (not a raw payload marker scan).
+        {
+            std::vector<uint8_t> marker_void = el(0xECu, {0x1F, 0x43, 0xB6, 0x75, 0, 0, 0, 0});
+            auto body = cat({uint_el(0xE7u, 0, 1), marker_void, block(0, pk20[0]), block(20, pk20[1]),
+                             block(40, pk20[2])});
+            std::vector<uint8_t> ucl;
+            put_id(ucl, 0x1F43B675u);
+            ucl.push_back(0x01);
+            for (int i = 0; i < 7; ++i) ucl.push_back(0xFF);  // unknown size
+            ucl.insert(ucl.end(), body.begin(), body.end());
+            auto seg = el(0x18538067u, cat({info, tracks, ucl}));
+            auto bytes = cat({el(0x1A45DFA3u, {}), seg});
+            auto p = path(L"unknown-cluster-marker.webm");
+            CHECK(probe_write_file(p, bytes));
+            cleanup.push_back(p);
+            auto r = probe(p, static_cast<int64_t>(bytes.size()));
+            if (r.first != kProbeOk) std::printf("  H10 unknown cluster marker probe rc=%d\n", r.first);
+            CHECK(r.first == kProbeOk && r.second.kind == kDecoderWebmOpus && r.second.frames48 == 2880);
+        }
+        // H10: Cues must cover every physical cluster; sparse cues are rejected, complete cues accepted.
+        {
+            auto ca = el(0x1F43B675u, cat({uint_el(0xE7u, 0, 1), block(0, pk20[0]), block(20, pk20[1])}));
+            auto cb = el(0x1F43B675u, cat({uint_el(0xE7u, 40, 1), block(0, pk20[2])}));
+            auto sparse = cues_for({0});
+            uint64_t base_s = info.size() + tracks.size() + sparse.size();
+            sparse = cues_for({base_s});  // only cluster A listed
+            auto seg_s = el(0x18538067u, cat({info, tracks, sparse, ca, cb}));
+            auto bytes_s = cat({el(0x1A45DFA3u, {}), seg_s});
+            auto ps = path(L"sparse-cues-valid-tail.webm");
+            CHECK(probe_write_file(ps, bytes_s));
+            cleanup.push_back(ps);
+            auto rs = probe(ps, static_cast<int64_t>(bytes_s.size()));
+            CHECK(rs.first == kProbeInvalid && rs.second.kind == 0);
+            auto complete = cues_for({0, 0});
+            uint64_t base = info.size() + tracks.size() + complete.size();
+            complete = cues_for({base, base + ca.size()});
+            auto seg_c = el(0x18538067u, cat({info, tracks, complete, ca, cb}));
+            auto bytes_c = cat({el(0x1A45DFA3u, {}), seg_c});
+            auto pc = path(L"complete-cues.webm");
+            CHECK(probe_write_file(pc, bytes_c));
+            cleanup.push_back(pc);
+            auto rc = probe(pc, static_cast<int64_t>(bytes_c.size()));
+            if (rc.first != kProbeOk) std::printf("  H10 complete-cues probe rc=%d\n", rc.first);
+            CHECK(rc.first == kProbeOk && rc.second.kind == kDecoderWebmOpus);
+        }
+        // M8: oversized finite Duration / timecode_scale / cluster timecode are rejected before arithmetic.
+        {
+            auto ca = el(0x1F43B675u, cat({uint_el(0xE7u, 0, 1), block(0, pk20[0]), block(20, pk20[1]),
+                                            block(40, pk20[2])}));
+            double huge = 1.0e18;
+            uint64_t bits = 0;
+            std::memcpy(&bits, &huge, 8);
+            std::vector<uint8_t> d8(8);
+            for (int i = 0; i < 8; ++i) d8[static_cast<size_t>(i)] = static_cast<uint8_t>(bits >> (56 - 8 * i));
+            auto info_huge = el(0x1549A966u, cat({uint_el(0x2AD7B1u, 1000000, 3), el(0x4489u, d8)}));
+            auto seg = el(0x18538067u, cat({info_huge, tracks, ca}));
+            auto bytes = cat({el(0x1A45DFA3u, {}), seg});
+            auto p = path(L"huge-duration.webm");
+            CHECK(probe_write_file(p, bytes));
+            cleanup.push_back(p);
+            auto r = probe(p, static_cast<int64_t>(bytes.size()));
+            CHECK(r.first == kProbeInvalid && r.second.kind == 0);
+
+            auto info_scale = el(0x1549A966u, cat({uint_el(0x2AD7B1u, 1000000000000000000ull, 8),
+                                                   el(0x4489u, {0x42, 0x70, 0, 0})}));
+            auto seg2 = el(0x18538067u, cat({info_scale, tracks, ca}));
+            auto bytes2 = cat({el(0x1A45DFA3u, {}), seg2});
+            auto p2 = path(L"huge-scale.webm");
+            CHECK(probe_write_file(p2, bytes2));
+            cleanup.push_back(p2);
+            auto r2 = probe(p2, static_cast<int64_t>(bytes2.size()));
+            CHECK(r2.first == kProbeInvalid && r2.second.kind == 0);
+
+            auto ca_big_tc = el(0x1F43B675u, cat({uint_el(0xE7u, 0xFFFFFFFFull, 4), block(0, pk20[0]),
+                                                  block(20, pk20[1]), block(40, pk20[2])}));
+            auto seg3 = el(0x18538067u, cat({info, tracks, ca_big_tc}));
+            auto bytes3 = cat({el(0x1A45DFA3u, {}), seg3});
+            auto p3 = path(L"huge-cluster-tc.webm");
+            CHECK(probe_write_file(p3, bytes3));
+            cleanup.push_back(p3);
+            auto r3 = probe(p3, static_cast<int64_t>(bytes3.size()));
+            CHECK(r3.first == kProbeInvalid && r3.second.kind == 0);
+        }
+        // H11: dense cluster with >4096 packets is rejected before expansion, with bounded scratch/decode work.
+        {
+            std::vector<uint8_t> body = uint_el(0xE7u, 0, 1);
+            const auto one_blk = block(0, pk20[0]);
+            for (int i = 0; i < 5000; ++i) body.insert(body.end(), one_blk.begin(), one_blk.end());
+            const size_t target = 16u * 1024u * 1024u;
+            if (body.size() + 64 < target) {
+                auto pad = el(0xECu, std::vector<uint8_t>(target - body.size() - 64, 0));
+                body.insert(body.end(), pad.begin(), pad.end());
+            }
+            auto cluster = el(0x1F43B675u, body);
+            CHECK(cluster.size() <= 16u * 1024u * 1024u);
+            auto seg = el(0x18538067u, cat({info, tracks, cluster}));
+            auto bytes = cat({el(0x1A45DFA3u, {}), seg});
+            auto p = path(L"dense-cluster.webm");
+            CHECK(probe_write_file(p, bytes));
+            cleanup.push_back(p);
+            probe_test_reset_stats();
+            const auto t0 = std::chrono::steady_clock::now();
+            auto r = probe(p, static_cast<int64_t>(bytes.size()));
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+            const int64_t peak = probe_test_peak_resident();
+            const int64_t ops = probe_test_ops();
+            if (r.first != kProbeInvalid || peak > (20ll << 20) || ops > 200000) {
+                std::printf("  H11 dense probe rc=%d peak=%lld ops=%lld ms=%lld\n", r.first, (long long)peak,
+                            (long long)ops, (long long)ms);
+            }
+            CHECK(r.first == kProbeInvalid && r.second.kind == 0);
+            CHECK(peak > 0 && peak <= (20ll << 20));
+            CHECK(ops < 200000);
+            CHECK(ms < 5000);
+        }
+        // L6: missing Info element is accepted with default TimecodeScale (frames48 = 0).
+        {
+            auto bytes = probe_webm_extra(6);
+            auto p = path(L"noinfo.webm");
+            CHECK(probe_write_file(p, bytes));
+            cleanup.push_back(p);
+            auto r = probe(p, static_cast<int64_t>(bytes.size()));
+            if (r.first != kProbeOk) std::printf("  L6 noinfo probe rc=%d\n", r.first);
+            CHECK(r.first == kProbeOk && r.second.kind == kDecoderWebmOpus && r.second.channels == 2 &&
+                  r.second.frames48 == 0);
+        }
+    }
+    for (const auto& f : cleanup) probe_remove_file(f);
+    RemoveDirectoryW(root.c_str());
+}
+#else
+static void test_w3a_fix4_webm_probe() {}
 #endif
 
 static void test_mf_unavailable() {
@@ -4287,8 +4697,9 @@ static void test_aac_seek_and_drain() {
             CHECK(rf.ok);
             CHECK(decoder_lc);
         } else {
-            std::printf("SKIP required real-LC decode suite (encoder=%d decoder=%d, 4 rate/channel pairs)\n",
-                        rf.ok ? 1 : 0, decoder_lc ? 1 : 0);
+            std::printf("  real-LC decode suite detail: encoder=%d decoder=%d, 4 rate/channel pairs\n", rf.ok ? 1 : 0,
+                        decoder_lc ? 1 : 0);
+            skip_suite("required real-LC decode suite");
         }
         return;
     }
@@ -4667,7 +5078,7 @@ static void test_aac_decode_only_silence() {
             std::printf("FAIL decode-only silent LC suite (required full-rig MF LC unavailable)\n");
             CHECK(false);
         }
-        std::printf("SKIP decode-only silent LC suite (MF LC unavailable)\n");
+        skip_suite("decode-only silent LC suite (MF LC unavailable)");
         return;
     }
     AacFixture f = synthetic_fixture(48000, 2, 24);
@@ -4700,7 +5111,7 @@ static void test_aac_fix2_decode() {
             std::printf("FAIL W3-A fix2 decode gates (required full-rig MF LC unavailable)\n");
             CHECK(false);
         }
-        std::printf("SKIP W3-A fix2 decode gates (MF LC unavailable)\n");
+        skip_suite("W3-A fix2 decode gates (MF LC unavailable)");
         return;
     }
     // H-B: nonzero first tfdt=2048 + matching elst through Track::decode_some.
@@ -4809,7 +5220,7 @@ static void test_aac_long_edit_preload() {
             CHECK(rf.ok);
             CHECK((xc_decoder_mask() & static_cast<uint32_t>(kDecoderMp4Lc)) != 0);
         }
-        std::printf("SKIP H10 long-edit resource gate (real-LC encoder/decoder unavailable)\n");
+        skip_suite("H10 long-edit resource gate (real-LC encoder/decoder unavailable)");
         return;
     }
     AacFixture f;
@@ -4895,7 +5306,7 @@ static void test_w3a_fix3_decode() {
             std::printf("FAIL W3-A fix3 decode gates (required full-rig MF LC unavailable)\n");
             CHECK(false);
         }
-        std::printf("SKIP W3-A fix3 decode gates (MF LC unavailable)\n");
+        skip_suite("W3-A fix3 decode gates (MF LC unavailable)");
         return;
     }
     // R27: a short request ending inside the mixed lead/media join block must complete the whole block
@@ -5366,7 +5777,14 @@ static void test_w3a_fix3_decode() {
         }
         CHECK(!fetched_fwd.empty() && fwd_refetched_frag1);
         CHECK(fetched_fwd.size() < 500);
-        // Seek back to zero: worker evicted fragment 0 bytes at the far playhead, so it must refetch them.
+        // Seek back to zero: wait until the worker has actually evicted fragment 0 bytes and old PCM at the
+        // far playhead, then it must refetch them.
+        for (int w = 0; w < 2000; ++w) {
+            uint8_t b0 = 0;
+            const bool bytes_gone = t->read_bytes(ranges.front().first, &b0, 1) == 0;
+            if (bytes_gone && t->orig.first_missing(0, 4800) < 4800) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         CHECK(e.seek(0) == XC_OK);
         std::vector<std::pair<int64_t, int64_t>> fetched_back;
         bool back_ready = false;
@@ -5572,7 +5990,7 @@ static void test_aac_unproven_duration() {
             std::printf("FAIL H11 unproven-duration gate (required full-rig MF LC unavailable)\n");
             CHECK(false);
         }
-        std::printf("SKIP H11 unproven-duration gate (MF LC unavailable)\n");
+        skip_suite("H11 unproven-duration gate (MF LC unavailable)");
         return;
     }
     struct Variant {
@@ -5634,7 +6052,276 @@ static void test_aac_unproven_duration() {
         sh->retirer.collect(~0ull, true);
     }
 }
+// W3-A fix 4 decode regressions: H5, H7 stalled padding, H12 pin lifetime, M5/M6 negotiation.
+static void test_w3a_fix4_decode() {
+    using namespace xc;
+    using namespace testmedia;
+    uint32_t mask = xc_decoder_mask();
+    if ((mask & static_cast<uint32_t>(kDecoderMp4Lc)) == 0) {
+        if (full_rig_required()) {
+            std::printf("FAIL W3-A fix4 decode gates (required full-rig MF LC unavailable)\n");
+            CHECK(false);
+            return;
+        }
+        skip_suite("W3-A fix4 decode gates (MF LC unavailable)");
+        return;
+    }
+    // H5: 44.1 kHz / timescale 1000 with both first tfdt and edit media_time = 232: presentation frame 0
+    // must anchor to the same proven source AU, fill block 0 and terminate in bounded passes.
+    {
+        AacFixture f = synthetic_fixture(44100, 2, 48);
+        f.trim_delay_ticks = 232;
+        f.presentation_frames = 30000;
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = true;
+        o.use_elst = true;
+        o.media_timescale = 1000;
+        o.tfdt_bias = 232;
+        o.fragment_count = 6;
+        auto mp4 = build_mp4(f, o);
+        auto sh = std::make_shared<Shared>();
+        Track t(501, sh, static_cast<int64_t>(mp4.size()), 0, true);
+        CHECK(t.feed(0, mp4.data(), mp4.size()) == XC_OK);
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(ti.header_ready && ti.error == 0);
+        const int64_t dur = ti.duration_samples;
+        CHECK(dur > 960);
+        MtaThreadScope mta;
+        CHECK(mta.ok());
+        if (mta.ok()) {
+            DecoderContext ctx;
+            int passes = 0;
+            for (; passes < 80; ++passes) {
+                if (t.orig.ready_run(0, 960) == 960) break;
+                const bool worked = t.decode_some(0, dur, 64, &ctx);
+                t.info(&ti);
+                if (ti.error != 0) break;
+                if (!worked) break;
+            }
+            t.info(&ti);
+            if (ti.error != 0 || t.orig.ready_run(0, 960) != 960 || passes >= 80) {
+                std::printf("  H5 anchor passes=%d err=%d block0=%lld ctx=%s\n", passes, (int)ti.error,
+                            (long long)t.orig.ready_run(0, 960), ctx.error().c_str());
+            }
+            CHECK(ti.error == 0);
+            CHECK(t.orig.ready_run(0, 960) == 960);
+            CHECK(passes < 40);
+        }
+        sh->retirer.collect(~0ull, true);
+    }
+    // H7: deferred fragmented iTunSMPB with padding spanning complete mixer blocks after the candidate
+    // end; while the final padding AU payload stalls, no PCM beyond the candidate end may be published.
+    {
+        AacFixture f = synthetic_fixture(48000, 2, 6);
+        f.trim_delay_ticks = 128;
+        f.presentation_frames = 2880;  // block aligned; padding = 6144 - 128 - 2880 = 3136 > 3 blocks
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.use_itun = true;
+        o.frag_counts = {3, 3};
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        auto mp4 = build_mp4(f, o, &ranges);
+        CHECK(ranges.size() == 6);
+        if (ranges.size() == 6) {
+            auto sh = std::make_shared<Shared>();
+            Track t(502, sh, static_cast<int64_t>(mp4.size()), 0, true);
+            const int64_t hole_a = ranges[5].first;
+            const int64_t hole_b = ranges[5].second;
+            CHECK(t.feed(0, mp4.data(), static_cast<size_t>(hole_a)) == XC_OK);
+            if (hole_b < static_cast<int64_t>(mp4.size())) {
+                CHECK(t.feed(hole_b, mp4.data() + hole_b, static_cast<size_t>(mp4.size() - hole_b)) == XC_OK);
+            }
+            xc_track_info ti{};
+            t.info(&ti);
+            CHECK(ti.header_ready && ti.error == 0);
+            MtaThreadScope mta;
+            CHECK(mta.ok());
+            if (mta.ok()) {
+                DecoderContext ctx;
+                for (int i = 0; i < 40; ++i) {
+                    if (!t.decode_some(0, 6000, 64, &ctx)) break;
+                    if (t.orig.first_missing(2880, 4800) != 2880) break;
+                }
+                t.info(&ti);
+                CHECK(ti.error == 0);
+                const int64_t miss = t.orig.first_missing(2880, 4800);
+                if (miss != 2880 || t.orig.ready_run(2880, 960) != 0) {
+                    std::printf("  H7 stall leaked padding: miss=%lld ready=%lld\n", (long long)miss,
+                                (long long)t.orig.ready_run(2880, 960));
+                }
+                CHECK(miss == 2880);
+                CHECK(t.orig.ready_run(2880, 960) == 0);  // tail block beyond candidate withheld
+                // Supply the stalled last AU payload; EOF proves the tag and publishes exact 2,880 frames.
+                CHECK(t.feed(hole_a, mp4.data() + hole_a, static_cast<size_t>(hole_b - hole_a)) == XC_OK);
+                bool done = false;
+                for (int i = 0; i < 80; ++i) {
+                    t.decode_some(0, 12000, 64, &ctx);
+                    t.info(&ti);
+                    if (ti.error != 0) break;
+                    if (t.orig.ready_run(0, 2880) == 2880 && ti.duration_samples == 2880) {
+                        done = true;
+                        break;
+                    }
+                }
+                t.info(&ti);
+                if (!done) std::printf("  H7 finish done=%d err=%d dur=%lld ready=%lld\n", done ? 1 : 0,
+                                       (int)ti.error, (long long)ti.duration_samples,
+                                       (long long)t.orig.ready_run(0, 2880));
+                CHECK(ti.error == 0);
+                CHECK(ti.duration_samples == 2880);
+                CHECK(t.orig.ready_run(0, 2880) == 2880);
+            }
+            sh->retirer.collect(~0ull, true);
+        }
+    }
+    // H12: fetch/header pin survives a no-work worker pass + eviction; next_fetch must not re-request the
+    // already resident read-ahead header bytes.
+    {
+        AacFixture f = synthetic_fixture(48000, 2, 4400);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.frag_counts = {4219, 181};
+        o.between_fragment_padding = 49ll * 1024 * 1024;
+        auto mp4 = build_mp4(f, o);
+        auto moofs = top_level_boxes(mp4, "moof");
+        auto frees = top_level_boxes(mp4, "free");
+        CHECK(moofs.size() == 2 && !frees.empty());
+        if (moofs.size() == 2 && !frees.empty()) {
+            const int64_t frag0_end = frees[0].first;
+            auto sh = std::make_shared<Shared>();
+            Track t(503, sh, static_cast<int64_t>(mp4.size()), 0, true);
+            CHECK(t.feed(0, mp4.data(), static_cast<size_t>(frag0_end)) == XC_OK);
+            xc_track_info ti{};
+            t.info(&ti);
+            CHECK(ti.header_ready && ti.error == 0);
+            MtaThreadScope mta;
+            CHECK(mta.ok());
+            if (mta.ok()) {
+                DecoderContext ctx;
+                CHECK(t.decode_some(0, 48000, 64, &ctx));
+                std::vector<int16_t> zeros(480000 * 2, 0);
+                for (int i = 0; i < 6; ++i) {
+                    t.orig.write(static_cast<int64_t>(i) * 480000, zeros.data(), 480000);
+                }
+                CHECK(t.orig.first_missing(0, 48000LL * 60) == 48000LL * 60);
+                t.playhead.store(0);
+                int64_t b_from = -1, b_to = -1;
+                for (int tries = 0; tries < 12; ++tries) {
+                    int64_t from = 0, to = 0;
+                    if (!t.next_fetch(64 * 1024, &from, &to)) break;
+                    CHECK(t.feed(from, mp4.data() + from, static_cast<size_t>(to - from)) == XC_OK);
+                    if (from == moofs[1].first) {
+                        b_from = from;
+                        b_to = to;
+                        break;
+                    }
+                }
+                if (b_from < 0) std::printf("  H12 never reached B header request\n");
+                CHECK(b_from == moofs[1].first && b_to > b_from);
+                // Worker wakes with 60 s PCM already ready: no work; its pin clear must not touch fetch pin.
+                const bool worker_worked = t.decode_some(0, 48000LL * 60, 1, &ctx);
+                CHECK(!worker_worked);
+                t.evict(0);
+                uint8_t chk[8] = {};
+                if (b_from >= 0) CHECK(t.read_bytes(b_from, chk, 8) == 8);
+                int64_t nf = 0, nt = 0;
+                const bool more = t.next_fetch(64 * 1024, &nf, &nt);
+                CHECK(more);
+                if (more && b_from >= 0) {
+                    if (nf < b_to) std::printf("  H12 refetched header bytes: nf=%lld bto=%lld\n", (long long)nf,
+                                               (long long)b_to);
+                    CHECK(nf >= b_to);
+                }
+                t.info(&ti);
+                CHECK(ti.error == 0);
+            }
+            sh->retirer.collect(~0ull, true);
+        }
+    }
+    // M5: negotiation failures (enumeration / SetInputType / SetOutputType, initial and renegotiation)
+    // preserve runtime error categories; reset hook clears every one-shot.
+    {
+        AacFixture fx = synthetic_fixture(48000, 2, 4);
+        AacConfig cfg;
+        cfg.sample_rate = 48000;
+        cfg.channels = 2;
+        cfg.asc_len = static_cast<uint32_t>(fx.asc.size());
+        std::memcpy(cfg.asc, fx.asc.data(), fx.asc.size());
+        MtaThreadScope mta;
+        CHECK(mta.ok());
+        if (mta.ok()) {
+            // Initial setup failures.
+            for (int which = 0; which < 3; ++which) {
+                {
+                    DecoderContext ctx;
+                    std::string err;
+                    if (which == 0) aac_test_set_enum_output_failure(static_cast<int64_t>(E_OUTOFMEMORY));
+                    else if (which == 1) aac_test_set_input_type_failure(static_cast<int64_t>(MF_E_SHUTDOWN));
+                    else aac_test_set_output_type_failure(static_cast<int64_t>(E_OUTOFMEMORY));
+                    const bool configured = ctx.configure(cfg, 0, 48000, 0, &err);
+                    CHECK(configured);
+                    std::vector<int16_t> pcm;
+                    int64_t start = 0;
+                    bool got = false;
+                    const bool ok = ctx.decode_au(fx.aus[0].data(), static_cast<uint32_t>(fx.aus[0].size()),
+                                                  0, 1024, 48000, 0, pcm, &start, &got);
+                    CHECK(!ok);
+                    CHECK(ctx.error_kind() == DecoderErrorKind::Runtime);
+                    aac_test_reset_hooks();
+                }
+                CHECK(aac_test_active_transforms() == 0);
+                CHECK(aac_test_active_samples() == 0);
+                CHECK(aac_test_active_buffers() == 0);
+                CHECK(aac_test_lease_count() == 0);
+            }
+            // Renegotiation failures triggered through ProcessOutput stream-change status.
+            for (int which = 0; which < 2; ++which) {
+                {
+                    DecoderContext ctx;
+                    std::string err;
+                    CHECK(ctx.configure(cfg, 0, 48000, 0, &err));
+                    aac_test_set_process_output_failure(static_cast<int64_t>(0xC00D6D61LL));  // MF_E_TRANSFORM_STREAM_CHANGE
+                    if (which == 0) aac_test_set_output_type_failure(static_cast<int64_t>(E_OUTOFMEMORY));
+                    else aac_test_set_enum_output_failure(static_cast<int64_t>(MF_E_SHUTDOWN));
+                    std::vector<int16_t> pcm;
+                    int64_t start = 0;
+                    bool got = false;
+                    const bool ok = ctx.decode_au(fx.aus[0].data(), static_cast<uint32_t>(fx.aus[0].size()),
+                                                  0, 1024, 48000, 0, pcm, &start, &got);
+                    CHECK(!ok);
+                    CHECK(ctx.error_kind() == DecoderErrorKind::Runtime);
+                    aac_test_reset_hooks();
+                }
+                CHECK(aac_test_active_transforms() == 0);
+                CHECK(aac_test_lease_count() == 0);
+            }
+            // Reset clears hooks: a fresh context configures and decodes normally afterwards.
+            {
+                DecoderContext ctx;
+                std::string err;
+                CHECK(ctx.configure(cfg, 0, 48000, 0, &err));
+                std::vector<int16_t> pcm;
+                int64_t start = 0;
+                bool got = false;
+                CHECK(ctx.decode_au(fx.aus[0].data(), static_cast<uint32_t>(fx.aus[0].size()), 0, 1024, 48000,
+                                    0, pcm, &start, &got));
+            }
+            CHECK(aac_test_active_transforms() == 0);
+            CHECK(aac_test_lease_count() == 0);
+            CHECK(aac_test_active_samples() == 0);
+            CHECK(aac_test_active_buffers() == 0);
+        }
+    }
+}
 #else
+static void test_w3a_fix3_decode() { report_skip_or_fail_suite("W3-A fix3 decode gates (non-Windows)"); }
+static void test_w3a_fix4_decode() { report_skip_or_fail_suite("W3-A fix4 decode gates (non-Windows)"); }
 static void test_aac_long_edit_preload() { report_skip_or_fail_suite("H10 long-edit resource gate (non-Windows)"); }
 static void test_aac_unproven_duration() { report_skip_or_fail_suite("H11 unproven-duration gate (non-Windows)"); }
 static void test_aac_fix2_decode() { report_skip_or_fail_suite("W3-A fix2 decode gates (non-Windows)"); }
@@ -5649,7 +6336,7 @@ static void test_opus_aac_handoff() {
             CHECK(rf.ok);
             CHECK((xc_decoder_mask() & static_cast<uint32_t>(kDecoderMp4Lc)) != 0);
         }
-        std::printf("SKIP Opus/AAC handoff gate (real-LC unavailable)\n");
+        skip_suite("Opus/AAC handoff gate (real-LC unavailable)");
         return;
     }
     const AacFixture& f = rf.f48_2;
@@ -5992,12 +6679,25 @@ static void test_w3a_fix3_parser() {
             if (std::memcmp(bytes.data() + i, "tfdt", 4) == 0) { tfdt_pos = static_cast<size_t>(i); found = true; break; }
         }
         CHECK(found);
-        if (found) wr_be64(bytes, tfdt_pos + 8, rd_be64v(bytes, tfdt_pos + 8) + 10000);
+        // H1: make C (hint 2) start exactly at A's end (a real grid timestamp matching A's end) while the
+        // physically intervening B is valid: only physical-chain continuity rejects the hinted C jump.
+        size_t tfdt_c_pos = 0;
+        bool found_c = false;
+        for (int64_t i = moofs[2].first; i + 16 <= moofs[2].second; ++i) {
+            if (std::memcmp(bytes.data() + i, "tfdt", 4) == 0) {
+                tfdt_c_pos = static_cast<size_t>(i);
+                found_c = true;
+                break;
+            }
+        }
+        CHECK(found_c);
+        const int64_t a_end_tick = 20 * 1024;
+        if (found_c) wr_be64(bytes, tfdt_c_pos + 8, static_cast<uint64_t>(a_end_tick));
         const int64_t total = fixture_frames48(f);
         auto make_store = [&](ByteStore& st) {
             st.write(0, bytes.data(), bytes.size());
         };
-        // Cache C via first_missing (does not move the next() cursor), then next() must still walk from head.
+        // C-first hint/first_missing must not bypass the physically intervening inconsistent B.
         {
             ByteStore st(static_cast<int64_t>(bytes.size()));
             make_store(st);
@@ -6005,16 +6705,9 @@ static void test_w3a_fix3_parser() {
             Need n;
             CHECK(idx.parse(st, n) == ReadResult::Ready);
             int64_t ma = -1, mb = -1;
-            CHECK(idx.first_missing(st, 50 * 1024, 50 * 1024 + 100, &ma, &mb, n) == ReadResult::Ready);
+            CHECK(idx.first_missing(st, 50 * 1024, 50 * 1024 + 100, &ma, &mb, n) != ReadResult::Ready);
             AccessUnit au;
-            ReadResult nr = ReadResult::Ready;
-            int ready_count = 0;
-            for (int k = 0; k < 200 && nr == ReadResult::Ready; ++k) {
-                nr = idx.next(st, au, n);
-                if (nr == ReadResult::Ready) ++ready_count;
-            }
-            CHECK(nr == ReadResult::Invalid);
-            CHECK(ready_count == 20);
+            CHECK(idx.locate_media_tick(st, 45 * 1024, au, n) != ReadResult::Ready);
         }
         // first_missing from the head rejects the same B inconsistency.
         {
@@ -6024,7 +6717,7 @@ static void test_w3a_fix3_parser() {
             Need n;
             CHECK(idx.parse(st, n) == ReadResult::Ready);
             int64_t ma = -1, mb = -1;
-            CHECK(idx.first_missing(st, 50 * 1024, 50 * 1024 + 100, &ma, &mb, n) == ReadResult::Ready);
+            CHECK(idx.first_missing(st, 50 * 1024, 50 * 1024 + 100, &ma, &mb, n) != ReadResult::Ready);
             CHECK(idx.first_missing(st, 0, total, &ma, &mb, n) == ReadResult::Invalid);
         }
         // validate_all fresh index rejects it too.
@@ -6052,7 +6745,9 @@ static void test_w3a_fix3_parser() {
         Need n;
         CHECK(idx.parse(st, n) == ReadResult::Ready);
         AccessUnit au;
-        CHECK(idx.locate_media_tick(st, 1024, au, n) == ReadResult::Ready);
+        // H1: a direct hinted locate at a nonzero first tfdt without matching edit must fail without a
+        // separate later head lookup.
+        CHECK(idx.locate_media_tick(st, 1024, au, n) != ReadResult::Ready);
         int64_t ma = -1, mb = -1;
         CHECK(idx.first_missing(st, 0, 960, &ma, &mb, n) == ReadResult::Invalid);
     }
@@ -6452,6 +7147,805 @@ static void test_w3a_fix3_parser() {
     }
 }
 
+// ============================================================================================
+// W3-A fix 4 regressions (H1-H12, M1-M11, L1-L6)
+// ============================================================================================
+
+static size_t find_box_type(const std::vector<uint8_t>& b, const char* type, size_t from = 0) {
+    const size_t n = b.size();
+    if (n < 4) return std::string::npos;
+    for (size_t i = from; i + 4 <= n; ++i) {
+        if (std::memcmp(b.data() + i, type, 4) == 0) return i;
+    }
+    return std::string::npos;
+}
+
+static void test_w3a_fix4_parser() {
+    using namespace xc;
+    using namespace testmedia;
+    const AacFixture& f = parser_fixture();  // 60 AUs
+
+    // H1: sidx hint forging a moof/mdat inside a free box must not supply media.
+    {
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = true;
+        o.use_elst = false;
+        o.fragment_count = 2;
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        auto base = build_mp4(f, o, &ranges);
+        auto moofs = top_level_boxes(base, "moof");
+        auto sidxs = top_level_boxes(base, "sidx");
+        CHECK(moofs.size() == 2 && sidxs.size() == 1 && ranges.size() == 60);
+        if (moofs.size() == 2 && sidxs.size() == 1 && ranges.size() == 60) {
+            const int64_t off2 = moofs[1].first;
+            const int64_t first_moof = moofs[0].first;
+            const size_t copy_len = base.size() - static_cast<size_t>(off2);
+            const int64_t free_total = static_cast<int64_t>(8 + 16 + copy_len + 16);
+            const int64_t fake_off = off2 + 8 + 16;
+            const int64_t expected_real = ranges[35].first + free_total;
+            std::vector<uint8_t> forged;
+            forged.reserve(base.size() + static_cast<size_t>(free_total));
+            forged.insert(forged.end(), base.begin(), base.begin() + static_cast<size_t>(off2));
+            std::vector<uint8_t> fh(8, 0);
+            wr_be32(fh, 0, static_cast<uint32_t>(free_total));
+            std::memcpy(fh.data() + 4, "free", 4);
+            forged.insert(forged.end(), fh.begin(), fh.end());
+            forged.insert(forged.end(), 16, 0);
+            forged.insert(forged.end(), base.begin() + static_cast<size_t>(off2), base.end());
+            forged.insert(forged.end(), 16, 0);
+            // Real second fragment lives after the free box (its layout is unchanged).
+            forged.insert(forged.end(), base.begin() + static_cast<size_t>(off2), base.end());
+            // Hint 0 spans to the forged moof inside the free payload; hint 1 points at the forged moof.
+            wr_be32(forged, static_cast<size_t>(sidxs[0].first) + 32, static_cast<uint32_t>(fake_off - first_moof));
+            ByteStore st(static_cast<int64_t>(forged.size()));
+            st.write(0, forged.data(), forged.size());
+            Mp4Index idx;
+            Need n;
+            CHECK(idx.parse(st, n) == ReadResult::Ready);
+            AccessUnit au;
+            const int64_t tick = 35 * 1024;
+            ReadResult r = idx.locate_media_tick(st, tick, au, n);
+            CHECK(r == ReadResult::Ready);
+            if (r == ReadResult::Ready) CHECK(au.offset == expected_real);
+            if (r == ReadResult::Ready && au.offset != expected_real) {
+                std::printf("  H1 forged hint supplied offset=%lld expected=%lld fake=%lld\n", (long long)au.offset,
+                            (long long)expected_real, (long long)fake_off);
+            }
+        }
+    }
+
+    // H2: multi-mdat fragment with intervening free box + unreferenced trailing mdat, full store, exact-hole
+    // sparse fills, split fills and LRU detail reload must agree on offsets and deterministic byte_size.
+    {
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.fragment_count = 2;
+        o.multi_mdat = true;
+        o.multi_mdat_gap = 13;
+        o.unreferenced_trailing_mdat = true;
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        auto bytes = build_mp4(f, o, &ranges);
+        CHECK(ranges.size() == 60);
+        ByteStore full(static_cast<int64_t>(bytes.size()));
+        full.write(0, bytes.data(), bytes.size());
+        {
+            Mp4Index idx;
+            Need n;
+            CHECK(idx.parse(full, n) == ReadResult::Ready);
+            CHECK(idx.validate_all(full, n) == ReadResult::Ready);
+            AccessUnit au;
+            CHECK(idx.locate(full, 5 * 1024, au, n) == ReadResult::Ready && au.offset == ranges[5].first);
+            CHECK(idx.locate(full, 35 * 1024, au, n) == ReadResult::Ready && au.offset == ranges[35].first);
+        }
+        for (int split : {0, 37}) {
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            Mp4Index idx;
+            bool hole = true;
+            RangeLog log;
+            ReadResult r = drive_mp4(st, bytes, [&](Need& n) { return idx.parse(st, n); }, 50000, split, &log,
+                                     &hole);
+            if (r != ReadResult::Ready) std::printf("  H2 parse split=%d r=%d err=%s\n", split, (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready && hole);
+            r = drive_mp4(st, bytes, [&](Need& n) { return idx.validate_all(st, n); }, 50000, split, nullptr, &hole);
+            if (r != ReadResult::Ready) std::printf("  H2 validate split=%d r=%d err=%s\n", split, (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready && hole);
+            AccessUnit au;
+            Need n2;
+            ReadResult lr = idx.locate(st, 35 * 1024, au, n2);
+            CHECK(lr == ReadResult::Ready && au.offset == ranges[35].first);
+        }
+    }
+
+    // H2 (free before a referenced mdat): insert a free box between moof and the referenced mdat and shift
+    // every trun data_offset; sparse header discovery must skip it and remain deterministic.
+    {
+        AacFixture one = synthetic_fixture(48000, 2, 8);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.fragment_count = 1;
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        auto orig = build_mp4(one, o, &ranges);
+        auto moofs = top_level_boxes(orig, "moof");
+        CHECK(moofs.size() == 1 && ranges.size() == 8);
+        if (moofs.size() == 1 && !ranges.empty()) {
+            const int64_t moof_end = moofs[0].second;
+            const int64_t free_total = 8 + 24;
+            std::vector<uint8_t> bytes;
+            bytes.reserve(orig.size() + static_cast<size_t>(free_total));
+            bytes.insert(bytes.end(), orig.begin(), orig.begin() + static_cast<size_t>(moof_end));
+            std::vector<uint8_t> fh(8 + 24, 0);
+            wr_be32(fh, 0, static_cast<uint32_t>(free_total));
+            std::memcpy(fh.data() + 4, "free", 4);
+            bytes.insert(bytes.end(), fh.begin(), fh.end());
+            bytes.insert(bytes.end(), orig.begin() + static_cast<size_t>(moof_end), orig.end());
+            // Patch every trun data_offset inside the moof.
+            size_t tp = find_box_type(bytes, "trun", static_cast<size_t>(moofs[0].first));
+            while (tp != std::string::npos && tp + 16 <= static_cast<size_t>(moof_end)) {
+                const uint32_t flags = (uint32_t(bytes[tp + 5]) << 16) | (uint32_t(bytes[tp + 6]) << 8) |
+                                       uint32_t(bytes[tp + 7]);
+                if (flags & 1u) {
+                    const uint32_t off = rd_be32(bytes, tp + 12);
+                    wr_be32(bytes, tp + 12, off + static_cast<uint32_t>(free_total));
+                }
+                tp = find_box_type(bytes, "trun", tp + 4);
+            }
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            Mp4Index idx;
+            Need n;
+            bool hole = true;
+            ReadResult r = drive_mp4(st, bytes, [&](Need& nn) { return idx.parse(st, nn); }, 20000, 5, nullptr, &hole);
+            if (r != ReadResult::Ready) std::printf("  H2 free-before-mdat parse r=%d err=%s\n", (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready && hole);
+            r = drive_mp4(st, bytes, [&](Need& nn) { return idx.validate_all(st, nn); }, 20000, 5, nullptr, &hole);
+            CHECK(r == ReadResult::Ready && hole);
+            AccessUnit au;
+            CHECK(idx.locate(st, 0, au, n) == ReadResult::Ready &&
+                  au.offset == ranges[0].first + free_total);
+            CHECK(idx.locate(st, 5 * 1024, au, n) == ReadResult::Ready &&
+                  au.offset == ranges[5].first + free_total);
+        }
+    }
+
+    // H2 LRU reload: evict fragment detail and reload repeatedly; deterministic byte_size must agree.
+    {
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.fragment_count = 2;
+        o.multi_mdat = true;
+        o.multi_mdat_gap = 17;
+        o.unreferenced_trailing_mdat = true;
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        auto bytes = build_mp4(f, o, &ranges);
+        ByteStore st(static_cast<int64_t>(bytes.size()));
+        st.write(0, bytes.data(), bytes.size());
+        mp4_test_set_index_budget(1000);
+        {
+            Mp4Index idx;
+            Need n;
+            CHECK(idx.parse(st, n) == ReadResult::Ready);
+            AccessUnit au;
+            for (int cyc = 0; cyc < 20; ++cyc) {
+                const int frag = cyc % 2;
+                const int64_t frame = frag == 0 ? 5 * 1024 : 35 * 1024;
+                const size_t ridx = static_cast<size_t>(frag == 0 ? 5 : 35);
+                ReadResult r = idx.locate(st, frame, au, n);
+                if (r != ReadResult::Ready) {
+                    std::printf("  H2 LRU cyc=%d r=%d err=%s\n", cyc, (int)r, idx.last_error().c_str());
+                    break;
+                }
+                CHECK(au.offset == ranges[ridx].first);
+            }
+        }
+        mp4_test_set_index_budget(16ll << 20);
+    }
+
+    // H4: 50,000 trex IDs parse in bounded time (O(1) duplicate set), plus 4,096 sidx hints parse quickly.
+    {
+        AacFixture fx_small = synthetic_fixture(48000, 2, 12);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.fragment_count = 1;
+        o.extra_trex_ids = 50000;
+        auto bytes = build_mp4(fx_small, o);
+        ByteStore st(static_cast<int64_t>(bytes.size()));
+        st.write(0, bytes.data(), bytes.size());
+        const auto t0 = std::chrono::steady_clock::now();
+        Mp4Index idx;
+        Need n;
+        ReadResult r = idx.parse(st, n);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        if (r != ReadResult::Ready) std::printf("  H4 trex parse r=%d err=%s\n", (int)r, idx.last_error().c_str());
+        CHECK(r == ReadResult::Ready);
+        CHECK(ms < 5000);
+        (void)ms;
+    }
+    {
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.fragment_count = 1;
+        auto base = build_mp4(f, o);
+        auto moofs = top_level_boxes(base, "moof");
+        CHECK(moofs.size() == 1);
+        if (moofs.size() == 1) {
+            auto ftyp_end = static_cast<size_t>(rd_be32(base, 0));
+            auto moovs = top_level_boxes(base, "moov");
+            CHECK(moofs.size() == 1 && moovs.size() == 1);
+            // Insert a 4096-reference sidx immediately before the moof; first_offset=0 anchors hint 0 at moof.
+            const uint32_t refs = 4096;
+            std::vector<uint8_t> sp;
+            sp.resize(4 * 5 + 4 + refs * 12, 0);
+            // fullbox version/flags(4), refID, timescale, ept, first_offset, reserved, count
+            auto wr32 = [&](size_t off, uint32_t v) {
+                sp[off] = static_cast<uint8_t>(v >> 24);
+                sp[off + 1] = static_cast<uint8_t>(v >> 16);
+                sp[off + 2] = static_cast<uint8_t>(v >> 8);
+                sp[off + 3] = static_cast<uint8_t>(v);
+            };
+            wr32(4, 1);                        // reference_ID
+            wr32(8, 48000);                    // timescale
+            wr32(12, 0);                       // earliest_presentation_time
+            wr32(16, 0);                       // first_offset
+            sp[22] = static_cast<uint8_t>(refs >> 8);
+            sp[23] = static_cast<uint8_t>(refs);
+            for (uint32_t i = 0; i < refs; ++i) {
+                const size_t ro = 24 + static_cast<size_t>(i) * 12;
+                wr32(ro, 1);                    // reference_type=0, referenced_size=1
+                wr32(ro + 4, 1024);             // subsegment_duration
+                wr32(ro + 8, 0x90000000u);
+            }
+            std::vector<uint8_t> sidx;
+            {
+                const uint32_t total = static_cast<uint32_t>(8 + sp.size());
+                sidx.resize(4);
+                sidx[0] = static_cast<uint8_t>(total >> 24);
+                sidx[1] = static_cast<uint8_t>(total >> 16);
+                sidx[2] = static_cast<uint8_t>(total >> 8);
+                sidx[3] = static_cast<uint8_t>(total);
+                sidx.insert(sidx.end(), {'s', 'i', 'd', 'x'});
+                sidx.insert(sidx.end(), sp.begin(), sp.end());
+            }
+            std::vector<uint8_t> bytes;
+            const auto moof_off = static_cast<size_t>(moofs[0].first);
+            bytes.insert(bytes.end(), base.begin(), base.begin() + static_cast<ptrdiff_t>(moof_off));
+            bytes.insert(bytes.end(), sidx.begin(), sidx.end());
+            bytes.insert(bytes.end(), base.begin() + static_cast<ptrdiff_t>(moof_off), base.end());
+            (void)ftyp_end;
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            st.write(0, bytes.data(), bytes.size());
+            const auto t0 = std::chrono::steady_clock::now();
+            Mp4Index idx;
+            Need n;
+            ReadResult r = idx.parse(st, n);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+            if (r != ReadResult::Ready) std::printf("  H4 4k-sidx parse r=%d err=%s\n", (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready);
+            CHECK(ms < 5000);
+        }
+    }
+
+    // H4/M3: 50,000 leading mdat boxes and 100,000 default-sized AUs: bounded work and ordered lookup.
+    {
+        AacFixture many = synthetic_fixture(48000, 2, 100000);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.fragment_count = 1;
+        o.leading_mdat_boxes = 50000;
+        auto bytes = build_mp4(many, o);
+        ByteStore st(static_cast<int64_t>(bytes.size()));
+        st.write(0, bytes.data(), bytes.size());
+        Mp4Index idx;
+        Need n;
+        const auto t0 = std::chrono::steady_clock::now();
+        ReadResult r = idx.parse(st, n);
+        if (r == ReadResult::Ready) r = idx.validate_all(st, n);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        if (r != ReadResult::Ready) std::printf("  H4 50k-mdats r=%d err=%s\n", (int)r, idx.last_error().c_str());
+        CHECK(r == ReadResult::Ready);
+        CHECK(ms < 15000);
+        CHECK(mp4_test_box_count() < 65536);
+    }
+
+    // M2: two 500,000-AU fragments exceed the single-detail 16 MiB budget; hint seeks and fall-through EOF
+    // clamps must never latch valid media Invalid, warm/cold/split-feed must agree.
+    {
+        AacFixture big;
+        big.rate = 48000;
+        big.channels = 2;
+        big.asc = lc_asc(48000, 2);
+        const std::vector<uint8_t> au = silent_lc_stereo_au();
+        big.aus.assign(1000000, au);
+        big.total_decode_frames = 1000000LL * 1024;
+        big.presentation_frames = big.total_decode_frames;
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = true;
+        o.use_elst = false;
+        o.frag_counts = {500000, 500000};
+        auto bytes = build_mp4(big, o);
+        ByteStore full(static_cast<int64_t>(bytes.size()));
+        full.write(0, bytes.data(), bytes.size());
+        const int64_t beyond = 1000000LL * 1024 + 777777;
+        int64_t warm_off = -1;
+        {
+            Mp4Index idx;
+            Need n;
+            CHECK(idx.parse(full, n) == ReadResult::Ready);
+            AccessUnit au;
+            CHECK(idx.locate_media_tick(full, 1000LL * 1024, au, n) == ReadResult::Ready);
+            CHECK(idx.locate_media_tick(full, 900000LL * 1024, au, n) == ReadResult::Ready);
+            ReadResult r = idx.locate_media_tick(full, beyond, au, n);
+            if (r != ReadResult::Ready) std::printf("  M2 warm beyond r=%d err=%s\n", (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready);
+            if (r == ReadResult::Ready) warm_off = au.offset;
+            CHECK(idx.validate_all(full, n) == ReadResult::Ready);
+        }
+        {
+            Mp4Index idx;
+            Need n;
+            CHECK(idx.parse(full, n) == ReadResult::Ready);
+            AccessUnit au;
+            ReadResult r = idx.locate_media_tick(full, beyond, au, n);
+            CHECK(r == ReadResult::Ready && au.offset == warm_off);
+        }
+        {
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            Mp4Index idx;
+            bool hole = true;
+            AccessUnit au;
+            ReadResult r = drive_mp4(st, bytes, [&](Need& n) { return idx.locate_media_tick(st, beyond, au, n); },
+                                     50000, 65536, nullptr, &hole);
+            if (r != ReadResult::Ready) std::printf("  M2 split beyond r=%d err=%s\n", (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready && hole && au.offset == warm_off);
+        }
+    }
+
+    // M3: 60,000 leading free boxes are a monotonic frontier (no retained offset set) and 690,000 AUs are
+    // charged; the index budget includes all retained containers.
+    {
+        AacFixture many = synthetic_fixture(48000, 2, 690000);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.fragment_count = 1;
+        o.leading_free_boxes = 60000;
+        auto bytes = build_mp4(many, o);
+        mp4_test_set_index_budget(16ll << 20);
+        {
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            st.write(0, bytes.data(), bytes.size());
+            Mp4Index idx;
+            Need n;
+            ReadResult r = idx.parse(st, n);
+            if (r == ReadResult::Ready) r = idx.validate_all(st, n);
+            if (r != ReadResult::Ready) std::printf("  M3 default-budget r=%d err=%s\n", (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready);
+        }
+        mp4_test_set_index_budget(16500000);
+        {
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            st.write(0, bytes.data(), bytes.size());
+            Mp4Index idx;
+            Need n;
+            ReadResult r = idx.parse(st, n);
+            if (r == ReadResult::Ready) r = idx.validate_all(st, n);
+            CHECK(r != ReadResult::Ready);
+        }
+        mp4_test_set_index_budget(16600000);
+        {
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            st.write(0, bytes.data(), bytes.size());
+            Mp4Index idx;
+            Need n;
+            ReadResult r = idx.parse(st, n);
+            if (r == ReadResult::Ready) r = idx.validate_all(st, n);
+            if (r != ReadResult::Ready) std::printf("  M3 16.6M-budget r=%d err=%s\n", (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready);
+        }
+        mp4_test_set_index_budget(16ll << 20);
+    }
+    // M3: documented 167+1 reload rejection under the 4,096-byte layout (insertion succeeds; detail reload
+    // of the 167-AU slot needs 4,008 + 160 > 4,096 and is rejected cleanly rather than corrupting state).
+    {
+        AacFixture b = synthetic_fixture(48000, 2, 168);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.frag_counts = {167, 1};
+        auto bytes = build_mp4(b, o);
+        ByteStore st(static_cast<int64_t>(bytes.size()));
+        st.write(0, bytes.data(), bytes.size());
+        mp4_test_set_index_budget(4096);
+        {
+            Mp4Index idx;
+            Need n;
+            CHECK(idx.parse(st, n) == ReadResult::Ready);
+            AccessUnit au;
+            CHECK(idx.locate(st, 100 * 1024, au, n) == ReadResult::Ready);
+            CHECK(idx.locate(st, 167 * 1024 + 10, au, n) == ReadResult::Ready);
+            const ReadResult back = idx.locate(st, 100 * 1024, au, n);
+            CHECK(back != ReadResult::Ready);  // documented rejection of detail reload under 4,096 layout
+            CHECK(idx.last_error().find("index budget") != std::string::npos);
+        }
+        mp4_test_set_index_budget(16ll << 20);
+    }
+
+    // L1: FullBox table versions are validated (stts/stsc/stsz/stco/co64 and full moov boxes).
+    {
+        for (int variant = 0; variant < 2; ++variant) {
+            Mp4Options o;
+            o.co64 = variant == 1;
+            auto base = build_mp4(f, o);
+            for (const char* ty : {variant == 1 ? "co64" : "stco", "stts", "stsc", "stsz"}) {
+                auto pos = find_box_type(base, ty);
+                CHECK(pos != std::string::npos);
+                if (pos == std::string::npos) continue;
+                std::vector<uint8_t> mut = base;
+                mut[pos + 4] = 255;  // version
+                ByteStore st(static_cast<int64_t>(mut.size()));
+                st.write(0, mut.data(), mut.size());
+                Mp4Index idx;
+                Need n;
+                CHECK(idx.parse(st, n) == ReadResult::Invalid);
+            }
+            // Flags mutation on stts must also be rejected.
+            auto sp = find_box_type(base, "stts");
+            if (sp != std::string::npos) {
+                std::vector<uint8_t> mut = base;
+                mut[sp + 5] = 1;
+                ByteStore st(static_cast<int64_t>(mut.size()));
+                st.write(0, mut.data(), mut.size());
+                Mp4Index idx;
+                Need n;
+                CHECK(idx.parse(st, n) == ReadResult::Invalid);
+            }
+            // mvhd version 255 rejected too.
+            auto mp = find_box_type(base, "mvhd");
+            if (mp != std::string::npos) {
+                std::vector<uint8_t> mut = base;
+                mut[mp + 4] = 255;
+                ByteStore st(static_cast<int64_t>(mut.size()));
+                st.write(0, mut.data(), mut.size());
+                Mp4Index idx;
+                Need n;
+                CHECK(idx.parse(st, n) == ReadResult::Invalid);
+            }
+        }
+    }
+
+    // H6: integral AU count drives unedited length and iTunSMPB proof in both tick-rounding directions, on
+    // progressive and fragmented containers, plain and iTunSMPB.
+    {
+        AacFixture two = synthetic_fixture(48000, 2, 2);
+        // Round-up (ticks 0,21,43) plain progressive.
+        {
+            Mp4Options o;
+            o.media_timescale = 1000;
+            o.use_elst = false;
+            auto bytes = build_mp4(two, o);
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            st.write(0, bytes.data(), bytes.size());
+            Mp4Index idx;
+            Need n;
+            CHECK(idx.parse(st, n) == ReadResult::Ready);
+            CHECK(idx.presentation_length_exact());
+            CHECK(idx.media_frames48() == 2048);
+            CHECK(idx.total_frames48() == 2048);
+        }
+        // Round-down container total ticks 42 (stts fixed delta 21) plain progressive.
+        {
+            Mp4Options o;
+            o.media_timescale = 1000;
+            o.use_elst = false;
+            o.stts_fixed_delta = 21;
+            auto bytes = build_mp4(two, o);
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            st.write(0, bytes.data(), bytes.size());
+            Mp4Index idx;
+            Need n;
+            ReadResult r = idx.parse(st, n);
+            if (r != ReadResult::Ready) std::printf("  H6 down plain r=%d err=%s\n", (int)r, idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready);
+            CHECK(idx.media_frames48() == 2048);
+        }
+        // Round-up/down plain fragmented.
+        for (int down = 0; down < 2; ++down) {
+            Mp4Options o;
+            o.fragmented = true;
+            o.with_sidx = false;
+            o.use_elst = false;
+            o.media_timescale = 1000;
+            o.fragment_count = 2;
+            if (down) o.sample_duration_override = 21;
+            auto bytes = build_mp4(two, o);
+            ByteStore st(static_cast<int64_t>(bytes.size()));
+            st.write(0, bytes.data(), bytes.size());
+            Mp4Index idx;
+            Need n;
+            ReadResult r = idx.parse(st, n);
+            if (r == ReadResult::Ready) r = idx.validate_all(st, n);
+            if (r != ReadResult::Ready) std::printf("  H6 frag down=%d r=%d err=%s\n", down, (int)r,
+                                                    idx.last_error().c_str());
+            CHECK(r == ReadResult::Ready);
+            CHECK(idx.media_frames48() == 2048);
+        }
+        // iTunSMPB sum of 2,048 source samples passes with coarse ticks, progressive and fragmented.
+        AacFixture tagged = synthetic_fixture(48000, 2, 2);
+        tagged.presentation_frames = 1700;  // pad = 348, sum = 2048
+        for (int frag = 0; frag < 2; ++frag) {
+            for (int down = 0; down < 2; ++down) {
+                Mp4Options o;
+                o.media_timescale = 1000;
+                o.use_elst = false;
+                o.use_itun = true;
+                if (frag) {
+                    o.fragmented = true;
+                    o.with_sidx = false;
+                    o.fragment_count = 2;
+                    if (down) o.sample_duration_override = 21;
+                } else if (down) {
+                    o.stts_fixed_delta = 21;
+                }
+                auto bytes = build_mp4(tagged, o);
+                ByteStore st(static_cast<int64_t>(bytes.size()));
+                st.write(0, bytes.data(), bytes.size());
+                Mp4Index idx;
+                Need n;
+                ReadResult r = idx.parse(st, n);
+                if (r == ReadResult::Ready && frag) r = idx.validate_all(st, n);
+                if (r != ReadResult::Ready) std::printf("  H6 iTun frag=%d down=%d r=%d err=%s\n", frag, down,
+                                                        (int)r, idx.last_error().c_str());
+                CHECK(r == ReadResult::Ready);
+                CHECK(idx.media_frames48() == 1700);
+            }
+        }
+    }
+
+    // H7 parser: unknown duration (zero mvhd, no mehd/sidx) + valid iTunSMPB delay does not fail moov parse
+    // and reconciles at EOF.
+    {
+        AacFixture it = synthetic_fixture(48000, 2, 12);
+        it.trim_delay_ticks = 128;
+        it.presentation_frames = it.total_decode_frames - 128 - 333;
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.use_itun = true;
+        o.zero_mvhd_duration = true;
+        o.fragment_count = 2;
+        auto bytes = build_mp4(it, o);
+        ByteStore st(static_cast<int64_t>(bytes.size()));
+        st.write(0, bytes.data(), bytes.size());
+        Mp4Index idx;
+        Need n;
+        ReadResult r = idx.parse(st, n);
+        if (r != ReadResult::Ready) std::printf("  H7 unknown-duration parse r=%d err=%s\n", (int)r,
+                                                idx.last_error().c_str());
+        CHECK(r == ReadResult::Ready);
+        CHECK(!idx.presentation_length_exact());
+        CHECK(idx.validate_all(st, n) == ReadResult::Ready);
+        CHECK(idx.media_frames48() == fixture_frames48(it));
+    }
+}
+
+static void test_w3a_fix4_track() {
+    using namespace xc;
+    using namespace testmedia;
+    const int64_t P = ByteStore::kPage;
+
+    // H3: 700 KiB tail moov aligned at page 2, fed through next_fetch in <=128 KiB chunks before
+    // readiness (no worker): header pin carries the whole box and unrelated pages are not evicted.
+    {
+        AacFixture f = synthetic_fixture(48000, 2, 24);
+        Mp4Options o;
+        o.tail_moov = true;
+        o.moov_extra_bytes = 700 * 1024;
+        auto base = build_mp4(f, o);
+        auto moovs = top_level_boxes(base, "moov");
+        CHECK(moovs.size() == 1);
+        if (moovs.size() == 1) {
+            const int64_t target = 2 * P;
+            const int64_t cur = moovs[0].first;
+            CHECK(cur < target);
+            const int64_t pad_total = target - cur;
+            CHECK(pad_total >= 8);
+            std::vector<uint8_t> bytes;
+            bytes.reserve(base.size() + static_cast<size_t>(pad_total));
+            bytes.insert(bytes.end(), base.begin(), base.begin() + static_cast<ptrdiff_t>(cur));
+            std::vector<uint8_t> fh(static_cast<size_t>(pad_total), 0);
+            wr_be32(fh, 0, static_cast<uint32_t>(pad_total));
+            std::memcpy(fh.data() + 4, "free", 4);
+            bytes.insert(bytes.end(), fh.begin(), fh.end());
+            bytes.insert(bytes.end(), base.begin() + static_cast<ptrdiff_t>(cur), base.end());
+            auto new_moovs = top_level_boxes(bytes, "moov");
+            CHECK(new_moovs.size() == 1 && new_moovs[0].first == target);
+            auto sh = std::make_shared<Shared>();
+            Track t(401, sh, static_cast<int64_t>(bytes.size()), 0, true);
+            int steps = 0;
+            int64_t fed_total = 0;
+            for (; steps < 100; ++steps) {
+                xc_track_info ti{};
+                t.info(&ti);
+                if (ti.header_ready || ti.error != 0) break;
+                int64_t from = 0, to = 0;
+                if (!t.next_fetch(128 * 1024, &from, &to)) break;
+                CHECK(from >= 0 && to > from && to <= static_cast<int64_t>(bytes.size()));
+                CHECK(to - from <= 128 * 1024);
+                CHECK(t.feed(from, bytes.data() + from, static_cast<size_t>(to - from)) == XC_OK);
+                fed_total += to - from;
+            }
+            xc_track_info ti{};
+            t.info(&ti);
+            if (!ti.header_ready || ti.error != 0 || steps >= 40) {
+                std::printf("  H3 tail-moov ready=%d err=%d steps=%d fed=%lld size=%zu\n", (int)ti.header_ready,
+                            (int)ti.error, steps, (long long)fed_total, bytes.size());
+            }
+            CHECK(ti.header_ready && ti.error == 0);
+            CHECK(steps < 40);
+            CHECK(fed_total <= static_cast<int64_t>(bytes.size()));
+            CHECK(ti.duration_samples >= fixture_frames48(f) && ti.duration_samples <= fixture_frames48(f) + 960);
+        }
+    }
+    // H3: large (padded 300 KiB) sidx box through Track before readiness with bounded requests.
+    {
+        AacFixture f = synthetic_fixture(48000, 2, 24);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = true;
+        o.use_elst = false;
+        o.fragment_count = 1;
+        o.sidx_pad_bytes = 300 * 1024;
+        auto bytes = build_mp4(f, o);
+        auto sidxs = top_level_boxes(bytes, "sidx");
+        CHECK(sidxs.size() == 1 && sidxs[0].second - sidxs[0].first > 300 * 1024);
+        auto sh = std::make_shared<Shared>();
+        Track t(402, sh, static_cast<int64_t>(bytes.size()), 0, true);
+        int steps = 0;
+        for (; steps < 100; ++steps) {
+            xc_track_info ti{};
+            t.info(&ti);
+            if (ti.header_ready || ti.error != 0) break;
+            int64_t from = 0, to = 0;
+            if (!t.next_fetch(128 * 1024, &from, &to)) break;
+            CHECK(from >= 0 && to > from && to <= static_cast<int64_t>(bytes.size()));
+            CHECK(to - from <= 128 * 1024);
+            CHECK(t.feed(from, bytes.data() + from, static_cast<size_t>(to - from)) == XC_OK);
+        }
+        xc_track_info ti{};
+        t.info(&ti);
+        if (!ti.header_ready || ti.error != 0 || steps >= 40) {
+            std::printf("  H3 sidx ready=%d err=%d steps=%d\n", (int)ti.header_ready, (int)ti.error, steps);
+        }
+        CHECK(ti.header_ready && ti.error == 0);
+        CHECK(steps < 40);
+    }
+    // M1: page-zero + 191 resident pages; an unaligned page-sized feed must pre-reserve room before the
+    // allocation so peak residency never exceeds 48 MiB.
+    {
+        AacFixture f = synthetic_fixture(48000, 2, 24);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.fragment_count = 1;
+        auto mp4 = build_mp4(f, o);
+        auto moofs = top_level_boxes(mp4, "moof");
+        CHECK(moofs.size() == 1);
+        const int64_t content_len = 200 * P;
+        auto sh = std::make_shared<Shared>();
+        Track t(403, sh, content_len, 0, true);
+        const size_t hdr_len = static_cast<size_t>(moofs[0].first + 8);
+        CHECK(t.feed(0, mp4.data(), hdr_len) == XC_OK);
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(ti.header_ready && ti.error == 0 && t.is_mp4());
+        std::vector<uint8_t> page(static_cast<size_t>(P), 0x5A);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        track_test_reset_peak();
+#endif
+        for (int pg = 1; pg <= 191; ++pg) {
+            CHECK(t.feed(static_cast<int64_t>(pg) * P, page.data(), page.size()) == XC_OK);
+        }
+        // Touches existing resident page 191 and allocates two new pages (192,193) before trimming.
+        const int64_t off = 192 * P + 1000;
+        CHECK(t.feed(off, page.data(), static_cast<size_t>(P)) == XC_OK);
+        t.info(&ti);
+        CHECK(ti.bytes_resident <= (48ll << 20));
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        const int64_t peak = track_test_peak_resident();
+        if (peak > (48ll << 20)) std::printf("  M1 peak resident=%lld\n", (long long)peak);
+        CHECK(peak <= (48ll << 20));
+        CHECK(peak >= (48ll << 20));  // reached the cap legitimately before the unaligned write
+#endif
+    }
+    // M4: 8 kHz unknown-duration capacity reaches exact 24h (4,147,200,000) instead of 4,147,000,000.
+    {
+        AacFixture f = synthetic_fixture(8000, 2, 2);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.use_itun = false;
+        o.zero_mvhd_duration = true;
+        o.implicit_default_samples = true;
+        o.trex_default_size = static_cast<uint32_t>(f.aus[0].size());
+        o.fragment_count = 1;
+        auto mp4 = build_mp4(f, o);
+        auto sh = std::make_shared<Shared>();
+        Track t(404, sh, static_cast<int64_t>(mp4.size()), 0, true);
+        CHECK(t.feed(0, mp4.data(), mp4.size()) == XC_OK);
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(ti.header_ready && ti.error == 0);
+        CHECK(ti.duration_samples == 0);
+        CHECK(t.orig.capacity() == 4147200000LL);
+    }
+    // L5: host WebM > 256 KiB fed back-to-front is preserved (pre-sniff far-page drop only for MP4 tracks).
+    {
+        int err = 0;
+        OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &err);
+        CHECK(enc && err == OPUS_OK);
+        std::vector<int16_t> silence(960 * 2, 0);
+        uint8_t pkt[400];
+        int pn = 0;
+        if (enc) {
+            pn = opus_encode(enc, silence.data(), 960, pkt, sizeof(pkt));
+            opus_encoder_destroy(enc);
+        }
+        CHECK(pn > 0);
+        std::vector<uint8_t> head = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 0x01,
+                                     0x80, 0xBB, 0, 0, 0, 0, 0};
+        auto info = el(0x1549A966u, cat({uint_el(0x2AD7B1u, 1000000, 3), el(0x4489u, {0x41, 0xA0, 0, 0})}));
+        auto track = el(0xAEu, cat({uint_el(0xD7u, 1, 1), uint_el(0x83u, 2, 1), el(0x86u, {'A', '_', 'O', 'P', 'U', 'S'}),
+                                    el(0x63A2u, head), uint_el(0x56AAu, 6500000, 4)}));
+        auto tracks = el(0x1654AE6Bu, track);
+        std::vector<uint8_t> blk = {0x81, 0, 0, 0x80};
+        blk.insert(blk.end(), pkt, pkt + std::max(1, pn));
+        auto cluster = el(0x1F43B675u, cat({uint_el(0xE7u, 0, 1), el(0xA3u, blk)}));
+        auto big_void = el(0xECu, std::vector<uint8_t>(300 * 1024, 0));
+        auto segment = el(0x18538067u, cat({info, tracks, big_void, cluster}));
+        auto file = cat({el(0x1A45DFA3u, {}), segment});
+        CHECK(file.size() > 256 * 1024);
+        auto sh = std::make_shared<Shared>();
+        Track t(405, sh, static_cast<int64_t>(file.size()), 0, false);
+        int64_t end = static_cast<int64_t>(file.size());
+        while (end > 0) {
+            const int64_t start = std::max<int64_t>(0, end - 64 * 1024);
+            CHECK(t.feed(start, file.data() + start, static_cast<size_t>(end - start)) == XC_OK);
+            end = start;
+        }
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(ti.header_ready && ti.error == 0 && ti.channels == 2 && ti.pre_skip == 312);
+    }
+}
+
 static void test_mf_lifecycle_50() {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     using namespace xc;
@@ -6466,7 +7960,7 @@ static void test_mf_lifecycle_50() {
             std::printf("FAIL 50-engine AAC lifecycle gate (required full-rig MF LC unavailable)\n");
             CHECK(false);
         }
-        std::printf("SKIP 50-engine AAC lifecycle gate (MF LC unavailable)\n");
+        skip_suite("50-engine AAC lifecycle gate (MF LC unavailable)");
         return;
     }
     const AacFixture f = synthetic_fixture(48000, 2, 6);
@@ -6682,6 +8176,7 @@ static bool write_test_media_dir(const std::wstring& dir) {
     if (!write_fixture_file(dir, L"delayed_opus.webm", probe_webm_extra(0))) return false;
     if (!write_fixture_file(dir, L"header_damaged_opus.webm", probe_webm_extra(1))) return false;
     if (!write_fixture_file(dir, L"silent_opus.webm", probe_webm_extra(2))) return false;
+    if (!write_fixture_file(dir, L"noinfo_opus.webm", probe_webm_extra(6))) return false;
     RealFixtures& rf = real_fixtures();
     if (!rf.ok) {
         if (full_rig_required()) {
@@ -6760,14 +8255,16 @@ int main() {
     test_w3a_fix2_parser();
     test_w3a_fix3_track();
     test_w3a_fix3_parser();
+    test_w3a_fix4_parser();
+    test_w3a_fix4_track();
     test_mp4_fragment_integrity();
     test_mp4_sparse_co64();
     test_media_probe_native();
+    test_w3a_fix4_webm_probe();
     test_mf_unavailable();
     test_aac_seek_and_drain();
-#if defined(_WIN32)
     test_w3a_fix3_decode();
-#endif
+    test_w3a_fix4_decode();
     test_aac_decode_only_silence();
     test_aac_long_edit_preload();
     test_aac_unproven_duration();
@@ -6775,6 +8272,6 @@ int main() {
     test_aac_mf_protocol();
     test_opus_aac_handoff();
     test_mf_lifecycle_50();
-    std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
+    std::printf("%s (%d failures) skipped_suites=%d\n", failures ? "FAILED" : "OK", failures, skipped_suites);
     return failures ? 1 : 0;
 }

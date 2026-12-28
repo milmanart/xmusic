@@ -66,6 +66,11 @@ class XCoreDecoderProbeTest {
         val pb = ProcessBuilder(cmd)
         if (work != null) pb.directory(work)
         pb.environment().putAll(env)
+        // M10: forward explicit full-rig mode to the native fixture runner as environment variables.
+        if (fullRigRequired()) {
+            pb.environment()["XMUSIC_REQUIRE_FULL_RIG"] = "1"
+            pb.environment()["XMUSIC_REQUIRE_LC"] = "1"
+        }
         pb.redirectErrorStream(true)
         val log = Files.createTempFile("xmusic-w3a-proc-", ".log")
         pb.redirectOutput(log.toFile())
@@ -167,10 +172,15 @@ class XCoreDecoderProbeTest {
                 maskFn = { WEBM_OPUS or MP4_LC },
                 probeFn = { _, _, _ -> throw UnsatisfiedLinkError("probeCachedAudio") },
             )
+            // H9: capability query exercises both symbols and latches before publishing any LC mask.
+            assertTrue(nativeDecoderAdapterReady(), "both JNI probe exports must bind on this runtime")
+            assertEquals(WEBM_OPUS, probeDesktopDecoders(engine, staleMissingProbe))
+            assertTrue(staleMissingProbe.disabled)
             val garbage = probeCachedAudio(tmpFile, size, staleMissingProbe)
             assertTrue(garbage.error > 0 && garbage.kind == 0, "garbage with stale backend: $garbage")
-            assertTrue(staleMissingProbe.disabled)
             assertEquals(WEBM_OPUS, staleMissingProbe.mask(), "missing probe symbol disables LC advertisement too")
+            // H8: legacy route requires trusted staging root; no-root call fails closed.
+            assertEquals(PROBE_INVALID, probeCachedAudio(tmpFile, size, staleMissingProbe, null).error)
             // Stale backend with both symbols missing leaves legacy WebM only.
             val staleBoth = DecoderProbeBackend(
                 maskFn = { throw UnsatisfiedLinkError("decoderMask") },
@@ -257,16 +267,16 @@ class XCoreDecoderProbeTest {
                 maskFn = { WEBM_OPUS },
                 probeFn = { _, _, _ -> throw UnsatisfiedLinkError("probeCachedAudio") },
             )
-            val legacyOk = probeCachedAudio(toneWebm, Files.size(toneWebm), stale)
+            val legacyOk = probeCachedAudio(toneWebm, Files.size(toneWebm), stale, work)
             assertEquals(PROBE_OK, legacyOk.error, "legacy valid WebM: $legacyOk")
             assertEquals(WEBM_OPUS, legacyOk.kind)
             assertEquals(48_000, legacyOk.rate)
             assertEquals(2, legacyOk.channels)
             assertEquals(2880L, legacyOk.frames48)
-            val legacyBad = probeCachedAudio(corruptWebm, Files.size(corruptWebm), stale)
+            val legacyBad = probeCachedAudio(corruptWebm, Files.size(corruptWebm), stale, work)
             assertEquals(PROBE_INVALID, legacyBad.error, "legacy corrupt WebM: $legacyBad")
             assertEquals(0, legacyBad.kind)
-            val legacyVideo = probeCachedAudio(videoWebm, Files.size(videoWebm), stale)
+            val legacyVideo = probeCachedAudio(videoWebm, Files.size(videoWebm), stale, work)
             assertEquals(PROBE_UNSUPPORTED, legacyVideo.error, "legacy video+opus WebM: $legacyVideo")
             assertEquals(0, legacyVideo.kind)
             // R19: stale-DLL validation is a bounded structural EBML check (never the old unbounded host
@@ -278,35 +288,93 @@ class XCoreDecoderProbeTest {
             for (f in listOf(delayedWebm, damagedWebm, silentWebm)) {
                 assertTrue(Files.isRegularFile(f), "legacy WebM fixture missing: $f")
             }
-            val legacyDelayed = probeCachedAudio(delayedWebm, Files.size(delayedWebm), stale)
+            val legacyDelayed = probeCachedAudio(delayedWebm, Files.size(delayedWebm), stale, work)
             assertEquals(PROBE_OK, legacyDelayed.error, "legacy delayed first packet: $legacyDelayed")
             assertEquals(WEBM_OPUS, legacyDelayed.kind)
-            val legacyDamaged = probeCachedAudio(damagedWebm, Files.size(damagedWebm), stale)
+            val legacyDamaged = probeCachedAudio(damagedWebm, Files.size(damagedWebm), stale, work)
             assertEquals(PROBE_OK, legacyDamaged.error, "legacy header-valid damaged payload (limitation): $legacyDamaged")
             assertEquals(WEBM_OPUS, legacyDamaged.kind)
-            val legacySilent = probeCachedAudio(silentWebm, Files.size(silentWebm), stale)
+            val legacySilent = probeCachedAudio(silentWebm, Files.size(silentWebm), stale, work)
             assertEquals(PROBE_OK, legacySilent.error, "legacy valid silent stream: $legacySilent")
             assertEquals(WEBM_OPUS, legacySilent.kind)
-            // R17: legacy route rejects a junction above the immediate parent (nested ancestor walk).
+            // L6: legacy scanner accepts missing Info with default TimecodeScale (no duration -> frames48 = 0).
+            val noInfoWebm = media.resolve("noinfo_opus.webm")
+            assertTrue(Files.isRegularFile(noInfoWebm), "no-Info WebM fixture missing: $noInfoWebm")
+            val legacyNoInfo = probeCachedAudio(noInfoWebm, Files.size(noInfoWebm), stale, work)
+            assertEquals(PROBE_OK, legacyNoInfo.error, "legacy missing-Info WebM: $legacyNoInfo")
+            assertEquals(WEBM_OPUS, legacyNoInfo.kind)
+            assertEquals(2, legacyNoInfo.channels)
+            assertEquals(0L, legacyNoInfo.frames48)
+            // R17/H8: legacy route rejects a junction above the immediate parent without following it.
             val legacyOutside = Files.createDirectories(work.resolve("legacy-outside").resolve("sub"))
-            Files.copy(toneWebm, legacyOutside.resolve("deep.webm"))
+            val deepReal = legacyOutside.resolve("deep.webm")
+            Files.copy(toneWebm, deepReal)
             val legacyLink = work.resolve("legacy-junction")
             if (makeJunction(legacyLink, work.resolve("legacy-outside"))) {
                 val viaDeepLink = legacyLink.resolve("sub").resolve("deep.webm")
-                val ljr = probeCachedAudio(viaDeepLink, Files.size(viaDeepLink), stale)
+                val ljr = probeCachedAudio(viaDeepLink, Files.size(deepReal), stale, work)
                 assertEquals(PROBE_INVALID, ljr.error, "legacy nested junction must be rejected: $ljr")
                 assertEquals(0, ljr.kind)
                 runProcess(listOf("cmd.exe", "/c", "rmdir", legacyLink.toString()))
             } else {
+                if (fullRigRequired()) fail("full-rig requires mklink /J for legacy nested junction check")
                 println("SKIP legacy nested junction check: mklink /J unavailable")
             }
-            val legacyMp4 = probeCachedAudio(tone48.let { if (Files.exists(it)) it else toneWebm }, 100)
+            // H8: a junction used as the trusted root itself is rejected top-down.
+            val legacyRootTarget = Files.createDirectory(work.resolve("legacy-root-target"))
+            val legacyRootLink = work.resolve("legacy-root-link")
+            if (makeJunction(legacyRootLink, legacyRootTarget)) {
+                val viaRootLink = legacyRootLink.resolve("tone_opus.webm")
+                val rootJr = probeCachedAudio(viaRootLink, Files.size(toneWebm), stale, legacyRootLink)
+                assertEquals(PROBE_INVALID, rootJr.error, "legacy trustedRoot junction must be rejected: $rootJr")
+                assertEquals(0, rootJr.kind)
+                runProcess(listOf("cmd.exe", "/c", "rmdir", legacyRootLink.toString()))
+            } else {
+                if (fullRigRequired()) fail("full-rig requires mklink /J for legacy trusted-root check")
+                println("SKIP legacy trusted-root junction check: mklink /J unavailable")
+            }
+            val legacyMp4 = probeCachedAudio(tone48.let { if (Files.exists(it)) it else toneWebm }, 100, stale, work)
             assertTrue(legacyMp4.error > 0)
             if (realLcAvailable) {
                 // Ensure MP4 through stale path returns runtime missing (3), not invalid/corrupt.
-                val legacyMp4Real = probeCachedAudio(tone48, Files.size(tone48), stale)
+                val legacyMp4Real = probeCachedAudio(tone48, Files.size(tone48), stale, work)
                 assertEquals(PROBE_RUNTIME_MISSING, legacyMp4Real.error, "legacy MP4: $legacyMp4Real")
                 assertEquals(0, legacyMp4Real.kind)
+            }
+            // H8/M10: native hardlink/junction checks run even when MP4 fixtures are unavailable.
+            run {
+                val outside = Files.createDirectory(work.resolve("outside-target"))
+                Files.copy(toneWebm, outside.resolve("inside.webm"))
+                val link = work.resolve("junction-link")
+                if (makeJunction(link, outside)) {
+                    val viaLink = link.resolve("inside.webm")
+                    val lr = probeCachedAudio(viaLink, Files.size(outside.resolve("inside.webm")))
+                    assertEquals(PROBE_INVALID, lr.error, "junction parent must be rejected: $lr")
+                    assertEquals(0, lr.kind)
+                    runProcess(listOf("cmd.exe", "/c", "rmdir", link.toString()))
+                } else {
+                    if (fullRigRequired()) fail("full-rig requires mklink /J for junction probe check")
+                    println("SKIP junction probe check: mklink /J unavailable")
+                }
+                val hardSource = media.resolve("hardlink-source.webm")
+                Files.copy(toneWebm, hardSource)
+                val hardLink = work.resolve("hardlink-tone.webm")
+                var hardlinkCreated = false
+                try {
+                    Files.createLink(hardLink, hardSource)
+                    hardlinkCreated = true
+                } catch (_: UnsupportedOperationException) {
+                    if (fullRigRequired()) fail("full-rig requires Files.createLink hardlink probe")
+                    println("SKIP hardlink probe check: Files.createLink unsupported")
+                } catch (_: java.io.IOException) {
+                    if (fullRigRequired()) fail("full-rig requires Files.createLink hardlink probe")
+                    println("SKIP hardlink probe check: Files.createLink failed")
+                }
+                if (hardlinkCreated) {
+                    val hr = probeCachedAudio(hardLink, Files.size(hardSource))
+                    assertEquals(PROBE_INVALID, hr.error, "hardlink must be rejected: $hr")
+                    assertEquals(0, hr.kind)
+                }
             }
             if (canRunMp4DecodeFixtures) {
                 for (f in listOf(tone48, tone44, frag48, fragNoSidx)) {
@@ -359,28 +427,16 @@ class XCoreDecoderProbeTest {
                     Files.createLink(hardlink, renameAfterFail)
                     hardlinkCreated = true
                 } catch (_: UnsupportedOperationException) {
+                    if (fullRigRequired()) fail("full-rig requires Files.createLink hardlink probe")
                     println("SKIP hardlink probe check: Files.createLink unsupported")
                 } catch (_: java.io.IOException) {
+                    if (fullRigRequired()) fail("full-rig requires Files.createLink hardlink probe")
                     println("SKIP hardlink probe check: Files.createLink failed")
                 }
                 if (hardlinkCreated) {
                     val hr = probeCachedAudio(hardlink, Files.size(hardlink))
                     assertEquals(PROBE_INVALID, hr.error, "hardlink must be rejected: $hr")
                     assertEquals(0, hr.kind)
-                }
-
-                val outside = Files.createDirectory(work.resolve("outside-target"))
-                Files.copy(toneWebm, outside.resolve("inside.webm"))
-                val link = work.resolve("junction-link")
-                if (makeJunction(link, outside)) {
-                    val viaLink = link.resolve("inside.webm")
-                    val lr = probeCachedAudio(viaLink, Files.size(viaLink))
-                    assertEquals(PROBE_INVALID, lr.error, "junction parent must be rejected: $lr")
-                    assertEquals(0, lr.kind)
-                    // Remove junction link only (target remains).
-                    runProcess(listOf("cmd.exe", "/c", "rmdir", link.toString()))
-                } else {
-                    println("SKIP junction probe check: mklink /J unavailable")
                 }
             }
 
@@ -415,6 +471,32 @@ class XCoreDecoderProbeTest {
         } finally {
             deleteTree(work)
         }
+    }
+
+    @Test
+    fun legacyStructuralLacingUsesRfc9559() {
+        fun block(flags: Int, lacingHeaderAndPayload: IntArray): ByteArray =
+            byteArrayOf(0x81.toByte(), 0, 0, flags.toByte()) +
+                ByteArray(lacingHeaderAndPayload.size) { lacingHeaderAndPayload[it].toByte() }
+        // lacing=2 fixed: exact divisibility required (2 frames, 2 payload bytes).
+        val fixedOk = block(0x04, intArrayOf(1, 0x11, 0x22))
+        assertTrue(validateLegacyBlock(fixedOk, 0, fixedOk.size, 1))
+        val fixedBad = block(0x04, intArrayOf(1, 0x11, 0x22, 0x33))
+        assertFalse(validateLegacyBlock(fixedBad, 0, fixedBad.size, 1))
+        // lacing=3 EBML: first unsigned size, signed delta around bias for following sizes.
+        val ebmlOk = block(0x06, intArrayOf(2, 0x81, 0xC1, 1, 2, 3, 4, 5, 6))
+        assertTrue(validateLegacyBlock(ebmlOk, 0, ebmlOk.size, 1))
+        val ebmlNeg = block(0x06, intArrayOf(2, 0x83, 0xBD, 1, 2, 3, 4, 5, 6))
+        assertTrue(validateLegacyBlock(ebmlNeg, 0, ebmlNeg.size, 1))
+        val ebmlOverflow = block(0x06, intArrayOf(2, 0x86, 0xC1, 1, 2, 3, 4, 5, 6))
+        assertFalse(validateLegacyBlock(ebmlOverflow, 0, ebmlOverflow.size, 1))
+        // lacing=1 Xiph: count-1 size bytes and nonempty remainder.
+        val xiphOk = block(0x02, intArrayOf(1, 1, 0x11, 0x22))
+        assertTrue(validateLegacyBlock(xiphOk, 0, xiphOk.size, 1))
+        // L2: POSIX path validation checks segments rather than substrings.
+        assertTrue(posixNormalizedPathOk("/tmp/track..1.webm", "/tmp/track..1.webm"))
+        assertFalse(posixNormalizedPathOk("/tmp/../x.webm", "/x.webm"))
+        assertFalse(posixNormalizedPathOk("/tmp/./x.webm", "/tmp/x.webm"))
     }
 
     @Test
@@ -453,6 +535,7 @@ class XCoreDecoderProbeTest {
                 assertFalse(Files.exists(target.resolve("tone_opus.webm")), "must not write through junction")
                 runProcess(listOf("cmd.exe", "/c", "rmdir", link.toString()))
             } else {
+                if (fullRigRequired()) fail("full-rig requires mklink /J for fixture-writer reparse check")
                 println("SKIP fixture-writer reparse check: mklink /J unavailable")
             }
         } finally {

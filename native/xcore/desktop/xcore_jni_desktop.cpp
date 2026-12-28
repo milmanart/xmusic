@@ -1,6 +1,7 @@
 // Desktop JNI bridge: win.milmanart.xmusic.audio.XCoreNative <-> xcore C API. Handles are raw pointers in jlong.
 // Port of android/xcore_jni.cpp with the same exported symbols; only platform logging differs.
 #include <jni.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -81,6 +82,8 @@ static jstring new_string_utf8(JNIEnv* env, const char* s) {
 #define XC_GUARD_STATUS(...) XC_GUARD_IMPL(-1, -12, __VA_ARGS__)
 /** Guard for everything else: handles/ids/counts 0, JNI_FALSE, nullptr, or `(void)0` for a void function. */
 #define XC_GUARD(fail, ...) XC_GUARD_IMPL(fail, fail, __VA_ARGS__)
+/** Cached probe reports allocation failure as runtime missing (3), other exceptions as invalid (1). */
+#define XC_GUARD_PROBE(...) XC_GUARD_IMPL(1, 3, __VA_ARGS__)
 
 static int probe_cached_audio_jni(const wchar_t* path, int64_t expected_bytes, xc_media_probe* out) {
 #if defined(_WIN32)
@@ -259,10 +262,19 @@ JNIEXPORT jint JNICALL FN(trackFeed)(JNIEnv* env, jobject, jlong t, jlong offset
         if (!data || off < 0 || len <= 0) return XC_ERR_ARG;
         const jsize arrLen = env->GetArrayLength(data);
         if (off > arrLen || len > arrLen - off) return XC_ERR_ARG;
-        std::vector<uint8_t> buf(static_cast<size_t>(len));
-        env->GetByteArrayRegion(data, off, len, reinterpret_cast<jbyte*>(buf.data()));
-        if (env->ExceptionCheck()) return XC_ERR_ARG;
-        return xc_track_feed(T(t), offset, buf.data(), buf.size());
+        // L4: copy in bounded 256 KiB slices instead of allocating the whole Java array before Track::feed's
+        // chunked ingress checks.
+        constexpr jsize kFeedChunk = 256 * 1024;
+        std::vector<uint8_t> buf(static_cast<size_t>(std::min(len, kFeedChunk)));
+        int rc = XC_OK;
+        for (jsize done = 0; done < len; done += kFeedChunk) {
+            const jsize n = std::min(len - done, kFeedChunk);
+            env->GetByteArrayRegion(data, off + done, n, reinterpret_cast<jbyte*>(buf.data()));
+            if (env->ExceptionCheck()) return XC_ERR_ARG;
+            rc = xc_track_feed(T(t), offset + done, buf.data(), static_cast<size_t>(n));
+            if (rc != XC_OK) return rc;
+        }
+        return rc;
     })
 }
 
@@ -377,7 +389,7 @@ JNIEXPORT jint JNICALL FN(decoderMask)(JNIEnv*, jobject) {
 // Returns 0 ok or 1 invalid, 2 unsupported, 3 runtime missing, 4 I/O. No borrowed JNI string pointer is kept
 // across allocations; pending JVM exceptions are cleared and reported as invalid instead of escaping (L1).
 JNIEXPORT jint JNICALL FN(probeCachedAudio)(JNIEnv* env, jobject, jstring path, jlong expectedBytes, jlongArray out) {
-    XC_GUARD(1, {
+    XC_GUARD_PROBE({
         if (!path || !has_longs(env, out, 4)) return 1;
         jlong zeros[4] = {0, 0, 0, 0};
         env->SetLongArrayRegion(out, 0, 4, zeros);

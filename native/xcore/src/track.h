@@ -19,6 +19,11 @@ struct OpusDecoder;
 
 namespace xc {
 
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void track_test_reset_peak();
+int64_t track_test_peak_resident();
+#endif
+
 class DecoderContext;
 
 // State shared by an engine and its tracks (tracks may outlive the engine through API handles).
@@ -117,9 +122,13 @@ private:
     bool mp4_playhead_window_span_locked(int64_t cursor, int64_t* a, int64_t* b);
     void apply_feed_retention_locked(int64_t fed_a, int64_t fed_b);
     void apply_mp4_eviction_locked(int64_t cursor);
-    void set_mp4_pin_locked(int64_t a, int64_t b);
-    void note_mp4_need_locked(const Need& n);
-    void clear_mp4_pin_locked();
+    void set_fetch_pin_locked(int64_t a, int64_t b);
+    void set_dec_pin_locked(int64_t a, int64_t b);
+    void clear_fetch_pin_locked();
+    void clear_dec_pin_locked();
+    void note_fetch_need_locked(const Need& n);
+    void note_dec_need_locked(const Need& n);
+    bool current_pins_locked(int64_t* a, int64_t* b) const;
     size_t cluster_for_sample_locked(int64_t s) const;
     int64_t cluster_start_locked(size_t i) const;
     bool ensure_parsed_locked(size_t i);
@@ -145,11 +154,18 @@ private:
     uint32_t host_inst_epoch_ = 1;
 
     // MP4/AAC state (decoder thread, under mu_)
-    int64_t mp4_need_from_ = 0;
-    int64_t mp4_need_to_ = 0;
-    bool mp4_pin_valid_ = false;
-    int64_t mp4_pin_from_ = 0;
-    int64_t mp4_pin_to_ = 0;
+    int64_t fetch_need_from_ = 0;
+    int64_t fetch_need_to_ = 0;
+    bool fetch_pin_valid_ = false;
+    int64_t fetch_pin_from_ = 0;
+    int64_t fetch_pin_to_ = 0;
+    int64_t dec_need_from_ = 0;
+    int64_t dec_need_to_ = 0;
+    bool dec_pin_valid_ = false;
+    int64_t dec_pin_from_ = 0;
+    int64_t dec_pin_to_ = 0;
+    int64_t mp4_gap_need_ = -1;
+    int mp4_gap_repeats_ = 0;
     bool aac_dec_valid_ = false;
     bool aac_stream_done_ = false;
     bool aac_pending_au_ = false;
