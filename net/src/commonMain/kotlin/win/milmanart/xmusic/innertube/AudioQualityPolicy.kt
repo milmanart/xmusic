@@ -10,6 +10,27 @@ enum class AudioTier(val itags: List<Int>) {
     LOW(listOf(250, 249, 251, 774)),
 }
 
+/**
+ * Desktop-capable audio order for a request: the WebM/Opus column followed by the MP4/AAC column,
+ * filtering AAC profiles the host has not proven. Explicit LOW stays within the economy formats.
+ */
+fun AudioTier.audioOrder(quality: Quality, support: StreamSupport): List<Int> {
+    val (opus, aac) = when {
+        quality == Quality.LOW -> listOf(250, 249, 251) to listOf(139, 140)
+        quality == Quality.HIGH || this == AudioTier.HIGH -> listOf(774, 251, 250, 249) to listOf(141, 140, 139)
+        this == AudioTier.NORMAL -> listOf(251, 250, 249, 774) to listOf(140, 139, 141)
+        else -> listOf(250, 249, 251, 774) to listOf(139, 140, 141)
+    }
+    val supportedAac = aac.filter { itag ->
+        when (itag) {
+            141, 140 -> support.aacLc
+            139 -> support.heAac
+            else -> false
+        }
+    }
+    return opus + supportedAac
+}
+
 /** Audio CDN throughput, shared between the current track and its preload. */
 class AudioNetworkSpeed(private val nowMs: () -> Long = Platform::monoMs) {
     private data class Estimate(val generation: Long = 0, val bps: Double? = null, val stallAtMs: Long? = null)
