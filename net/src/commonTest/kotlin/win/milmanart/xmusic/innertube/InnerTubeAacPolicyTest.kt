@@ -7,9 +7,15 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -17,8 +23,10 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
@@ -63,6 +71,27 @@ class InnerTubeAacPolicyTest {
         val client: String?,
         val body: String,
     )
+
+    /** Queue-based dispatcher for deterministic waiter/caller join checks without sleeps. */
+    private class ManualDispatcher : CoroutineDispatcher() {
+        private val tasks = Channel<Runnable>(Channel.UNLIMITED)
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            tasks.trySend(block)
+        }
+        suspend fun runOne() {
+            val block = withTimeout(2_000) { tasks.receive() }
+            block.run()
+        }
+        suspend fun pumpUntil(job: Job) {
+            withTimeout(5_000) {
+                while (!job.isCompleted) {
+                    val block = tasks.receive()
+                    block.run()
+                }
+            }
+        }
+        fun close() { tasks.close() }
+    }
 
     private fun jsonHeaders() = headersOf(HttpHeaders.ContentType, "application/json")
 
@@ -1319,6 +1348,7 @@ class InnerTubeAacPolicyTest {
             }
         }
         val http = HttpClient(engine)
+        val manual = ManualDispatcher()
         try {
             val yt = InnerTube(http)
             assertEquals(0L, yt.streamSupportRevision)
@@ -1343,11 +1373,13 @@ class InnerTubeAacPolicyTest {
             assertEquals(140, oldInfo.itag, "old owner keeps its completion contract after revocation")
             assertTrue(oldInfo.url.contains("old=1"))
 
-            val third = async { yt.stream("vidSupportRv1", Quality.HIGH, AudioTier.HIGH) }
-            delay(60)
+            val third = async(manual) { yt.stream("vidSupportRv1", Quality.HIGH, AudioTier.HIGH) }
+            manual.runOne()
+            assertFalse(third.isCompleted, "third caller must wait on the replacement")
             assertEquals(2, visionosCount, "third caller must join the replacement instead of requesting again")
             releaseReplacement.complete(Unit)
             val replacementInfo = withTimeout(2_000) { replacement.await() }
+            manual.pumpUntil(third)
             val thirdInfo = withTimeout(2_000) { third.await() }
             assertEquals(774, replacementInfo.itag)
             assertTrue(replacementInfo.url.contains("new=1"))
@@ -1359,6 +1391,7 @@ class InnerTubeAacPolicyTest {
             assertEquals(2, visionosCount, "only the replacement's distinct URL is cached")
             assertEquals(1, androidCount)
         } finally {
+            manual.close()
             http.close()
         }
     }
@@ -1390,6 +1423,7 @@ class InnerTubeAacPolicyTest {
             }
         }
         val http = HttpClient(engine)
+        val manual = ManualDispatcher()
         try {
             val yt = InnerTube(http)
             yt.nowMs = { 1_700_000_000_000L }
@@ -1403,11 +1437,13 @@ class InnerTubeAacPolicyTest {
             val oldInfo = withTimeout(2_000) { old.await() }
             assertTrue(oldInfo.url.contains("old=1"), "old owner still completes with its own result")
 
-            val third = async { yt.stream("vidHoldInv01", Quality.AUTO, AudioTier.NORMAL) }
-            delay(60)
+            val third = async(manual) { yt.stream("vidHoldInv01", Quality.AUTO, AudioTier.NORMAL) }
+            manual.runOne()
+            assertFalse(third.isCompleted, "third caller must wait on the replacement")
             assertEquals(2, visionosCount, "third caller joins the in-flight replacement")
             releaseReplacement.complete(Unit)
             val replacementInfo = withTimeout(2_000) { replacement.await() }
+            manual.pumpUntil(third)
             val thirdInfo = withTimeout(2_000) { third.await() }
             assertTrue(replacementInfo.url.contains("new=1"))
             assertEquals(replacementInfo, thirdInfo)
@@ -1416,6 +1452,7 @@ class InnerTubeAacPolicyTest {
             assertEquals(replacementInfo, cached)
             assertEquals(2, visionosCount, "invalidated old completion cannot fill or replace the cache")
         } finally {
+            manual.close()
             http.close()
         }
     }
@@ -1495,6 +1532,22 @@ class InnerTubeAacPolicyTest {
         } finally {
             httpTransport.close()
         }
+
+        val truncated = "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"url\":\"$sentinel\""
+        val httpTruncated = HttpClient(guestEngine({ truncated }, { truncated }))
+        try {
+            val yt = InnerTube(httpTruncated)
+            val outcome = runCatching { yt.stream("vidH4Error05", Quality.AUTO, AudioTier.NORMAL) }
+            assertTrue(outcome.isFailure)
+            val e = outcome.exceptionOrNull()
+            assertIs<InnerTubeException>(e)
+            assertEquals("resolution_failed", e.message)
+            assertNull(e.cause)
+            assertFalse(e.toString().contains(sentinel))
+            assertFalse(yt.playbackDiagnostics().contains(sentinel))
+        } finally {
+            httpTruncated.close()
+        }
     }
 
     @Test
@@ -1519,31 +1572,38 @@ class InnerTubeAacPolicyTest {
             )
         }
         val http = HttpClient(engine)
+        val manual = ManualDispatcher()
         try {
             val yt = InnerTube(http)
             yt.nowMs = { 1_700_000_000_000L }
             val dummy = FileIdentity("vidStale001", 251, "opus", "webm", "", 1000, 0, null)
             val owner1 = async { yt.stream("vidStale001", Quality.AUTO, AudioTier.NORMAL) }
             withTimeout(2_000) { starts[0].await() }
-            val waiter = async { runCatching { yt.stream("vidStale001", Quality.AUTO, AudioTier.NORMAL) } }
-            delay(60)
+            val waiter = async(manual) { runCatching { yt.stream("vidStale001", Quality.AUTO, AudioTier.NORMAL) } }
+            manual.runOne()
+            assertFalse(waiter.isCompleted)
             yt.invalidateStream(dummy)
             val owner2 = async { yt.stream("vidStale001", Quality.AUTO, AudioTier.NORMAL) }
             withTimeout(2_000) { starts[1].await() }
             releases[0].complete(Unit)
             assertTrue(withTimeout(2_000) { owner1.await() }.url.contains("req=1"))
-            delay(80)
+            manual.runOne()
+            assertFalse(waiter.isCompleted)
+            assertEquals(2, visionosCount)
 
             yt.invalidateStream(dummy)
             val owner3 = async { yt.stream("vidStale001", Quality.AUTO, AudioTier.NORMAL) }
             withTimeout(2_000) { starts[2].await() }
             releases[1].complete(Unit)
             assertTrue(withTimeout(2_000) { owner2.await() }.url.contains("req=2"))
-            delay(80)
+            manual.runOne()
+            assertFalse(waiter.isCompleted)
+            assertEquals(3, visionosCount)
 
             yt.invalidateStream(dummy)
             releases[2].complete(Unit)
             assertTrue(withTimeout(2_000) { owner3.await() }.url.contains("req=3"))
+            manual.pumpUntil(waiter)
             val waiterResult = withTimeout(2_000) { waiter.await() }
             assertTrue(waiterResult.isFailure)
             val stale = waiterResult.exceptionOrNull()
@@ -1551,6 +1611,7 @@ class InnerTubeAacPolicyTest {
             assertEquals("stream_stale", stale.message)
             assertEquals(3, visionosCount)
         } finally {
+            manual.close()
             http.close()
         }
     }
@@ -1586,29 +1647,34 @@ class InnerTubeAacPolicyTest {
             }
         }
         val http = HttpClient(engine)
+        val manual = ManualDispatcher()
         try {
             val yt = InnerTube(http)
             yt.nowMs = { 1_700_000_000_000L }
             val dummy = FileIdentity("vidStale002", 251, "opus", "webm", "", 1000, 0, null)
             val old = async { runCatching { yt.stream("vidStale002", Quality.AUTO, AudioTier.NORMAL) } }
             withTimeout(2_000) { oldStarted.await() }
-            val waiter = async { yt.stream("vidStale002", Quality.AUTO, AudioTier.NORMAL) }
-            delay(60)
+            val waiter = async(manual) { yt.stream("vidStale002", Quality.AUTO, AudioTier.NORMAL) }
+            manual.runOne()
+            assertFalse(waiter.isCompleted)
             yt.invalidateStream(dummy)
             val replacement = async { yt.stream("vidStale002", Quality.AUTO, AudioTier.NORMAL) }
             withTimeout(2_000) { replacementStarted.await() }
             releaseOld.complete(Unit)
             val oldResult = withTimeout(2_000) { old.await() }
             assertTrue(oldResult.isFailure)
-            delay(80)
+            manual.runOne()
+            assertFalse(waiter.isCompleted)
             assertEquals(2, visionosCount, "stale failure waiter joins the replacement instead of making another request")
             releaseReplacement.complete(Unit)
             val replacementInfo = withTimeout(2_000) { replacement.await() }
+            manual.pumpUntil(waiter)
             val waiterInfo = withTimeout(2_000) { waiter.await() }
             assertTrue(replacementInfo.url.contains("replacement=1"))
             assertEquals(replacementInfo, waiterInfo)
             assertEquals(2, visionosCount)
         } finally {
+            manual.close()
             http.close()
         }
     }
@@ -1880,22 +1946,19 @@ class InnerTubeAacPolicyTest {
             httpTie.close()
         }
 
-        // Duplicate failing entries during playback must not repeat solves.
+        // Duplicate failing entries differing only in irrelevant JSON fields must not repeat solves.
         val duplicateUrl = "https://rr1.googlevideo.com/videoplayback?itag=774&dup=1"
-        val duplicateOffer = cipherOfferJson(
-            774,
-            "audio/webm; codecs=\"opus\"",
-            cipherFor("CHAL_DUP", duplicateUrl),
-            bitrate = 256_000,
-        )
+        val duplicateOffers = (1..4).map { index ->
+            cipherOfferJson(
+                774,
+                "audio/webm; codecs=\"opus\"",
+                cipherFor("CHAL_DUP", duplicateUrl),
+                bitrate = 256_000,
+                extra = ", \"unusedField\": \"dup-$index\"",
+            )
+        }
         val duplicateResponse = responseWith(
-            formats = listOf(
-                duplicateOffer,
-                duplicateOffer,
-                duplicateOffer,
-                duplicateOffer,
-                opusJson(251, bitrate = 160_000),
-            ),
+            formats = duplicateOffers + opusJson(251, bitrate = 160_000),
         )
         val dupSolver = ConfigurableSolver()
         val httpDuplicate = HttpClient(
@@ -2003,6 +2066,7 @@ class InnerTubeAacPolicyTest {
             }
         }
         val http = HttpClient(engine)
+        val manual = ManualDispatcher()
         try {
             val yt = InnerTube(http)
             yt.nowMs = { 1_700_000_000_000L }
@@ -2029,13 +2093,21 @@ class InnerTubeAacPolicyTest {
                 listOf("101", "101", "101", "28"),
                 calls.filter { it.path.endsWith("/player") }.mapNotNull { it.client },
             )
+            // A normal caller must still join the original owner; a stray uncached fill would have completed it.
+            val normal = async(manual) { yt.stream("vidUncache1", Quality.AUTO, AudioTier.NORMAL) }
+            manual.runOne()
+            assertFalse(normal.isCompleted, "normal caller must remain joined to the in-flight owner")
+            assertEquals(4, calls.count { it.path.endsWith("/player") }, "joining must not issue another request")
             releaseOwner.complete(Unit)
             val ownerInfo = withTimeout(2_000) { owner.await() }
             assertTrue(ownerInfo.url.contains("owner=1"))
+            manual.pumpUntil(normal)
+            assertEquals(ownerInfo, withTimeout(2_000) { normal.await() })
             val cached = yt.stream("vidUncache1", Quality.AUTO, AudioTier.NORMAL)
             assertEquals(ownerInfo, cached)
             assertEquals(4, calls.count { it.path.endsWith("/player") }, "uncached modes must not fill the LRU")
         } finally {
+            manual.close()
             http.close()
         }
     }
@@ -2326,6 +2398,624 @@ class InnerTubeAacPolicyTest {
             assertEquals(2, marginRequests, "live result within the 60 s margin must not be cached")
         } finally {
             httpMargin.close()
+        }
+    }
+
+    @Test
+    fun secondBestPassSharesResolutionBudgetAndNeverReturnsExpiredWinner() = runBlocking {
+        val start = 1_700_000_000_000L
+        var now = start
+        val solver = ConfigurableSolver(
+            onSolve = { now += 1_000L },
+            answer = { _, _ -> emptyMap<String, String>() to emptyMap() },
+        )
+        val offer250 = opusJson(
+            250,
+            bitrate = 70_000,
+            url = "https://rr1.googlevideo.com/videoplayback?itag=250&expire=${start / 1000 + 3}",
+        )
+        val ciphers774 = (1..4).map { index ->
+            val url = "https://rr1.googlevideo.com/videoplayback?itag=774&expire=${start / 1000 + 600}&n=$index"
+            cipherOfferJson(
+                774,
+                "audio/webm; codecs=\"opus\"",
+                cipherFor("CHAL_B$index", url),
+                bitrate = 256_000,
+            )
+        }
+        val webRemixResponse = responseWith(formats = listOf(offer250) + ciphers774)
+        val tvResponse = responseWith(
+            formats = listOf(
+                opusJson(
+                    251,
+                    bitrate = 160_000,
+                    url = "https://rr1.googlevideo.com/videoplayback?itag=251&expire=${start / 1000 + 1}",
+                ),
+            ),
+        )
+        val calls = mutableListOf<RecordedCall>()
+        val http = HttpClient(
+            recordedEngine(calls) { client, _, _ ->
+                when (client) {
+                    "67" -> webRemixResponse
+                    "7" -> tvResponse
+                    else -> null
+                }
+            },
+        )
+        try {
+            val yt = InnerTube(http, null, solver)
+            yt.nowMs = { now }
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            val info = yt.stream("vidBest2Pass", Quality.AUTO, AudioTier.NORMAL)
+            assertEquals(2, solver.calls, "the resolution-wide extra best budget stays at two solves")
+            assertEquals("WEB_REMIX", info.client)
+            assertEquals(250, info.itag)
+            assertEquals(250, info.best?.itag)
+            assertEquals(start + 3_000L, info.expiresAtMs)
+            assertTrue(info.expiresAtMs > now, "returned actual/best must still be live after the last solve")
+            assertTrue(info.url.contains("itag=250"))
+            assertEquals(listOf("67", "7"), calls.filter { it.path.endsWith("/player") }.mapNotNull { it.client })
+            assertEquals(4, calls.size, "no extra HTTP from the second best pass")
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun expiredSelectionResumesUntriedObservedRowsAndRemainingClients() = runBlocking {
+        val start = 1_700_000_000_000L
+
+        // Same response: 251 fallback expires while ANDROID_VR fails; untried 250 in the observed response resumes.
+        var now = start
+        val visionosResponse = responseWith(
+            formats = listOf(
+                opusJson(
+                    251,
+                    bitrate = 160_000,
+                    url = "https://rr1.googlevideo.com/videoplayback?itag=251&expire=${start / 1000 + 1}",
+                ),
+                opusJson(
+                    250,
+                    bitrate = 80_000,
+                    url = "https://rr1.googlevideo.com/videoplayback?itag=250&expire=${start / 1000 + 600}&long=1",
+                ),
+            ),
+        )
+        val calls = mutableListOf<RecordedCall>()
+        val http = HttpClient(
+            recordedEngine(calls) { client, _, _ ->
+                when (client) {
+                    "101" -> visionosResponse
+                    "28" -> {
+                        now = start + 2_000L
+                        null
+                    }
+                    else -> null
+                }
+            },
+        )
+        try {
+            val yt = InnerTube(http)
+            yt.nowMs = { now }
+            val info = yt.stream("vidResume001", Quality.AUTO, AudioTier.HIGH)
+            assertEquals(250, info.itag)
+            assertEquals(250, info.best?.itag)
+            assertTrue(info.url.contains("long=1"))
+            assertEquals(start + 600_000L, info.expiresAtMs)
+            assertEquals(
+                listOf("101", "28"),
+                calls.filter { it.path.endsWith("/player") }.mapNotNull { it.client },
+            )
+        } finally {
+            http.close()
+        }
+
+        // Rank-zero choice expires during best solving; remaining clients resume and provide the live result.
+        var bestNow = start
+        val solver = ConfigurableSolver(
+            onSolve = { bestNow += 1_000L },
+            answer = { _, _ -> emptyMap<String, String>() to emptyMap() },
+        )
+        val rank0CipherUrl = "https://rr1.googlevideo.com/videoplayback?itag=774&expire=${start / 1000 + 600}"
+        val webRemix = responseWith(
+            formats = listOf(
+                opusJson(
+                    251,
+                    bitrate = 160_000,
+                    url = "https://rr1.googlevideo.com/videoplayback?itag=251&expire=${start / 1000 + 1}&short=1",
+                ),
+                cipherOfferJson(
+                    774,
+                    "audio/webm; codecs=\"opus\"",
+                    cipherFor("CHAL_R0", rank0CipherUrl),
+                    bitrate = 256_000,
+                ),
+            ),
+        )
+        val tvRank0 = responseWith(
+            formats = listOf(
+                opusJson(
+                    251,
+                    bitrate = 160_000,
+                    url = "https://rr1.googlevideo.com/videoplayback?itag=251&expire=${start / 1000 + 600}&tv=1",
+                ),
+            ),
+        )
+        val calls2 = mutableListOf<RecordedCall>()
+        val http2 = HttpClient(
+            recordedEngine(calls2) { client, _, _ ->
+                when (client) {
+                    "67" -> webRemix
+                    "7" -> tvRank0
+                    else -> null
+                }
+            },
+        )
+        try {
+            val yt = InnerTube(http2, null, solver)
+            yt.nowMs = { bestNow }
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            val info = yt.stream("vidResume002", Quality.AUTO, AudioTier.NORMAL)
+            assertEquals("TVHTML5", info.client, "remaining clients resume after rank-zero expiry")
+            assertEquals(251, info.itag)
+            assertTrue(info.url.contains("tv=1"))
+            assertEquals(1, solver.calls)
+            assertEquals(
+                listOf("67", "7"),
+                calls2.filter { it.path.endsWith("/player") }.mapNotNull { it.client },
+            )
+        } finally {
+            http2.close()
+        }
+    }
+
+    @Test
+    fun duplicateSolverMemoExpiredRowsAndNoBundleBestBudgetAreExact() = runBlocking {
+        val now = 1_700_000_000_000L
+
+        // Expired duplicate ciphers must not invoke the solver at all.
+        val expiredCiphers = (1..4).map { index ->
+            val url = "https://rr1.googlevideo.com/videoplayback?itag=774&expire=${now / 1000 - 5}&d=$index"
+            cipherOfferJson(
+                774,
+                "audio/webm; codecs=\"opus\"",
+                cipherFor("CHAL_EXP", url),
+                bitrate = 256_000,
+                extra = ", \"unusedField\": \"exp-$index\"",
+            )
+        }
+        val expiredSolver = ConfigurableSolver()
+        val expiredResponse = responseWith(
+            formats = expiredCiphers + opusJson(251, bitrate = 160_000),
+        )
+        val httpExpired = HttpClient(
+            recordedEngine { client, _, _ -> if (client == "67") expiredResponse else null },
+        )
+        try {
+            val yt = InnerTube(httpExpired, null, expiredSolver)
+            yt.nowMs = { now }
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            val info = yt.stream("vidBestExp01", Quality.HIGH, AudioTier.HIGH)
+            assertEquals(251, info.itag)
+            assertEquals(0, expiredSolver.calls, "expired duplicate ciphers must fail liveness before solving")
+        } finally {
+            httpExpired.close()
+        }
+
+        // Best must not debit the budget for no-bundle candidates before a real solver run happens.
+        val authUrl = "https://rr1.googlevideo.com/videoplayback?itag=141&auth=1"
+        val authResponse = responseWith(
+            formats = listOf(
+                opusJson(251, bitrate = 160_000),
+                cipherOfferJson(
+                    141,
+                    "audio/mp4; codecs=\"mp4a.40.2\"",
+                    cipherFor("CHAL_AUTH", authUrl),
+                    bitrate = 256_000,
+                    extra = ", \"audioSampleRate\": \"44100\", \"audioChannels\": 2",
+                ),
+            ),
+        )
+        val guestOffers = listOf(opusJson(251, bitrate = 160_000)) + listOf(300_000, 290_000, 280_000).mapIndexed { i, bps ->
+            val url = "https://rr1.googlevideo.com/videoplayback?itag=141&guest=${i + 1}"
+            cipherOfferJson(
+                141,
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+                cipherFor("CHAL_G${i + 1}", url),
+                bitrate = bps,
+                extra = ", \"audioSampleRate\": \"44100\", \"audioChannels\": 2",
+            )
+        }
+        val guestResponse = responseWith(formats = guestOffers)
+        val budgetSolver = ConfigurableSolver(
+            answer = { _, sigs ->
+                emptyMap<String, String>() to sigs.associateWith { "SOLVED_AUTH" }
+            },
+        )
+        val httpBudget = HttpClient(
+            recordedEngine { client, _, _ ->
+                when (client) {
+                    "67" -> authResponse
+                    "101" -> guestResponse
+                    else -> null
+                }
+            },
+        )
+        try {
+            val yt = InnerTube(httpBudget, null, budgetSolver)
+            yt.nowMs = { now }
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            yt.setStreamSupport(StreamSupport(aacLc = true))
+            val info = yt.stream("vidBestBdg01", Quality.HIGH, AudioTier.HIGH)
+            assertEquals(1, budgetSolver.calls, "only the actual bundle-backed best solve consumes budget")
+            assertEquals(251, info.itag)
+            assertEquals(AudioFormat("aac", "mp4", 141, 256, 44_100, "lc"), info.best)
+        } finally {
+            httpBudget.close()
+        }
+    }
+
+    @Test
+    fun malformedQueryDeadlinesAndCipherTargetsRejectBeforeEvidence() = runBlocking {
+        val now = 1_700_000_000_000L
+        val liveDirect = opusJson(
+            251,
+            bitrate = 160_000,
+            url = "https://rr1.googlevideo.com/videoplayback?itag=251&live=1",
+        )
+        val dupExpire = audioJson(
+            141,
+            "audio/mp4; codecs=\\\"mp4a.40.2\\\"",
+            bitrate = 256_000,
+            sampleRate = 44_100,
+            channels = 2,
+            url = "https://rr1.googlevideo.com/videoplayback?itag=141&expire=${now / 1000 + 600}&expire=${now / 1000 - 5}",
+        )
+        val spN = cipherOfferJson(
+            774,
+            "audio/webm; codecs=\"opus\"",
+            cipherFor(
+                "CHAL_N",
+                "https://rr1.googlevideo.com/videoplayback?itag=774&n=nchal",
+                sp = "n",
+            ),
+            bitrate = 256_000,
+        )
+        val dupCipherField = cipherOfferJson(
+            774,
+            "audio/webm; codecs=\"opus\"",
+            "sp=sig&s=CHAL_1&s=CHAL_2&url=${InnerTube.urlEncode("https://rr1.googlevideo.com/videoplayback?itag=774&dups=1")}",
+            bitrate = 256_000,
+        )
+        val spExpire = cipherOfferJson(
+            774,
+            "audio/webm; codecs=\"opus\"",
+            cipherFor(
+                "CHAL_E",
+                "https://rr1.googlevideo.com/videoplayback?itag=774&expire=${now / 1000 + 600}",
+                sp = "expire",
+            ),
+            bitrate = 256_000,
+        )
+        for ((index, bad) in listOf(dupExpire, spN, dupCipherField, spExpire).withIndex()) {
+            val solver = ConfigurableSolver(
+                answer = { n, sigs ->
+                    n.associateWith { "SOLVED_N" } to sigs.associateWith { "SOLVED_SIG" }
+                },
+            )
+            val body = responseWith(formats = listOf(bad, liveDirect))
+            val http = HttpClient(recordedEngine { _, _, _ -> body })
+            try {
+                val yt = InnerTube(http, null, solver)
+                yt.nowMs = { now }
+                yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+                val info = yt.stream("vidBadQry0$index", Quality.HIGH, AudioTier.HIGH)
+                assertEquals(251, info.itag, "malformed premium query offer $index must fall through")
+                assertTrue(info.url.contains("live=1"))
+                assertNull(yt.premiumState.value, "malformed premium offer $index must not prove Premium")
+                assertEquals(0, solver.calls)
+            } finally {
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun visitorBootstrapCancellationStopsBeforePlayerHttp() = runBlocking {
+        var suggestionRequests = 0
+        var playerRequests = 0
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            when {
+                path.endsWith("/music/get_search_suggestions") -> {
+                    suggestionRequests++
+                    throw CancellationException("visitor bootstrap cancelled")
+                }
+                path.endsWith("/player") -> {
+                    playerRequests++
+                    respond(playerJson(opusJson(251, bitrate = 160_000)), HttpStatusCode.OK, jsonHeaders())
+                }
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders())
+            }
+        }
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http)
+            val result = runCatching { yt.stream("vidVisitor1", Quality.AUTO, AudioTier.NORMAL) }
+            assertTrue(result.isFailure)
+            assertTrue(result.exceptionOrNull() is CancellationException)
+            assertEquals(1, suggestionRequests)
+            assertEquals(0, playerRequests, "cancelled visitor bootstrap must not continue to player HTTP")
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun loginRequiredWithFallbackExpiringDuringBestKeepsTypedRefusal() = runBlocking {
+        val start = 1_700_000_000_000L
+        var now = start
+        val solver = ConfigurableSolver(
+            onSolve = { now += 1_000L },
+            answer = { _, _ -> emptyMap<String, String>() to emptyMap() },
+        )
+        val webRemix = responseWith(
+            formats = listOf(
+                opusJson(
+                    251,
+                    bitrate = 160_000,
+                    url = "https://rr1.googlevideo.com/videoplayback?itag=251&expire=${start / 1000 + 1}",
+                ),
+                cipherOfferJson(
+                    141,
+                    "audio/mp4; codecs=\"mp4a.40.2\"",
+                    cipherFor("CHAL_L1", "https://rr1.googlevideo.com/videoplayback?itag=141&l=1"),
+                    bitrate = 256_000,
+                    extra = ", \"audioSampleRate\": \"44100\", \"audioChannels\": 2",
+                ),
+                cipherOfferJson(
+                    141,
+                    "audio/mp4; codecs=\"mp4a.40.2\"",
+                    cipherFor("CHAL_L2", "https://rr1.googlevideo.com/videoplayback?itag=141&l=2"),
+                    bitrate = 256_000,
+                    extra = ", \"audioSampleRate\": \"44100\", \"audioChannels\": 2",
+                ),
+            ),
+        )
+        val loginResponse = """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"$sentinel"},"videoDetails":{"lengthSeconds":"60"}}"""
+        var guestRequests = 0
+        val http = HttpClient(
+            recordedEngine { client, _, _ ->
+                when (client) {
+                    "67" -> webRemix
+                    "7" -> loginResponse
+                    "101", "28" -> {
+                        guestRequests++
+                        null
+                    }
+                    else -> null
+                }
+            },
+        )
+        try {
+            val yt = InnerTube(http, null, solver)
+            yt.nowMs = { now }
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            yt.setStreamSupport(StreamSupport(aacLc = true))
+            val result = runCatching { yt.stream("vidLoginBst", Quality.HIGH, AudioTier.HIGH) }
+            assertTrue(result.isFailure)
+            val e = result.exceptionOrNull()
+            assertIs<InnerTubeException>(e)
+            assertTrue(e.loginRequired, "fallback expiry during best must keep typed LOGIN_REQUIRED")
+            assertEquals("LOGIN_REQUIRED", e.playabilityStatus)
+            assertEquals("LOGIN_REQUIRED", e.message)
+            assertFalse(e.toString().contains(sentinel))
+            assertEquals(2, solver.calls)
+            assertEquals(0, guestRequests, "LOGIN_REQUIRED stop rule prevents guest client requests")
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun waiterExpiredDeliveryRetriesWithManualDispatch() = runBlocking {
+        val start = 1_700_000_000_000L
+        var now = start
+        val ownerStarted = CompletableDeferred<Unit>()
+        val releaseOwner = CompletableDeferred<Unit>()
+        val calls = mutableListOf<RecordedCall>()
+        val engine = recordedEngine(calls) { client, _, index ->
+            if (client != "101") return@recordedEngine null
+            when (index) {
+                1 -> {
+                    ownerStarted.complete(Unit)
+                    releaseOwner.await()
+                    playerJson(
+                        opusJson(
+                            251,
+                            bitrate = 160_000,
+                            url = "https://rr1.googlevideo.com/videoplayback?itag=251&expire=${start / 1000 + 1}&short=1",
+                        ),
+                    )
+                }
+                2 -> playerJson(
+                    opusJson(
+                        251,
+                        bitrate = 160_000,
+                        url = "https://rr1.googlevideo.com/videoplayback?itag=251&expire=${start / 1000 + 600}&fresh=1",
+                    ),
+                )
+                else -> null
+            }
+        }
+        val http = HttpClient(engine)
+        val manual = ManualDispatcher()
+        try {
+            val yt = InnerTube(http)
+            yt.nowMs = { now }
+            val owner = async { yt.stream("vidWtrExp01", Quality.AUTO, AudioTier.NORMAL) }
+            withTimeout(2_000) { ownerStarted.await() }
+            val waiter = async(manual) { yt.stream("vidWtrExp01", Quality.AUTO, AudioTier.NORMAL) }
+            manual.runOne()
+            assertFalse(waiter.isCompleted)
+            assertEquals(1, calls.count { it.path.endsWith("/player") })
+            releaseOwner.complete(Unit)
+            val ownerInfo = withTimeout(2_000) { owner.await() }
+            assertTrue(ownerInfo.url.contains("short=1"))
+            // The owner's complete deferred is queued on the manual dispatcher; expire it before consumption.
+            now = start + 2_000L
+            manual.pumpUntil(waiter)
+            val waiterInfo = withTimeout(2_000) { waiter.await() }
+            assertTrue(waiterInfo.url.contains("fresh=1"), "expired delivered URL must trigger a bounded stale retry")
+            assertTrue(waiterInfo.expiresAtMs > now)
+            assertEquals(2, calls.count { it.path.endsWith("/player") })
+        } finally {
+            manual.close()
+            http.close()
+        }
+    }
+
+    @Test
+    fun delayedSetterCleanupRetiresOnlyOlderWork() = runBlocking {
+        val rev1Entered = CompletableDeferred<Unit>()
+        val releaseRev1 = CompletableDeferred<Unit>()
+        val ownerStarted = CompletableDeferred<Unit>()
+        val releaseOwner = CompletableDeferred<Unit>()
+        var checkVisionos = 0
+        val calls = mutableListOf<RecordedCall>()
+        val engine = recordedEngine(calls) { client, videoId, _ ->
+            when (client) {
+                "101" -> when (videoId) {
+                    "vidM2Owner1" -> {
+                        ownerStarted.complete(Unit)
+                        releaseOwner.await()
+                        playerJson(opusJson(251, bitrate = 160_000, url = "https://rr1.googlevideo.com/videoplayback?itag=251&owner=1"))
+                    }
+                    "vidM2Check1" -> {
+                        checkVisionos++
+                        playerJson(opusJson(251, bitrate = 160_000, url = "https://rr1.googlevideo.com/videoplayback?itag=251&check=1"))
+                    }
+                    else -> null
+                }
+                "28" -> playerJson(opusJson(251, bitrate = 160_000, url = "https://rr1.googlevideo.com/videoplayback?itag=251&android=1"))
+                else -> null
+            }
+        }
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http)
+            yt.nowMs = { 1_700_000_000_000L }
+            yt.beforeSupportCacheRetire = { revision ->
+                if (revision == 1L) {
+                    rev1Entered.complete(Unit)
+                    runBlocking { releaseRev1.await() }
+                }
+            }
+            val first = async(Dispatchers.Default) { yt.setStreamSupport(StreamSupport(aacLc = true)) }
+            withTimeout(2_000) { rev1Entered.await() }
+            val second = async(Dispatchers.Default) { yt.setStreamSupport(StreamSupport(aacLc = false)) }
+            withTimeout(2_000) { second.await() }
+            assertEquals(2L, yt.streamSupportRevision)
+
+            repeat(2) { index ->
+                assertEquals("ANDROID_VR", yt.stream("vidM2Fail${index + 1}", Quality.AUTO, AudioTier.NORMAL).client)
+            }
+            val owner = async { yt.stream("vidM2Owner1", Quality.AUTO, AudioTier.NORMAL) }
+            withTimeout(2_000) { ownerStarted.await() }
+            releaseRev1.complete(Unit)
+            withTimeout(2_000) { first.await() }
+            releaseOwner.complete(Unit)
+            val ownerInfo = withTimeout(2_000) { owner.await() }
+            assertEquals("VISIONOS", ownerInfo.client)
+            assertTrue(ownerInfo.url.contains("owner=1"))
+
+            val ownerRequests = calls.count { it.path.endsWith("/player") && it.client == "101" }
+            val cachedOwner = yt.stream("vidM2Owner1", Quality.AUTO, AudioTier.NORMAL)
+            assertEquals(ownerInfo, cachedOwner)
+            assertEquals(ownerRequests, calls.count { it.path.endsWith("/player") && it.client == "101" },
+                "delayed revision cleanup must not revoke or suppress the newer owner's cache fill")
+
+            assertEquals("ANDROID_VR", yt.stream("vidM2Fail3", Quality.AUTO, AudioTier.NORMAL).client)
+            val check = yt.stream("vidM2Check1", Quality.AUTO, AudioTier.NORMAL)
+            assertEquals("VISIONOS", check.client, "newer owner's success must still update health")
+            assertEquals(1, checkVisionos)
+        } finally {
+            releaseRev1.complete(Unit)
+            releaseOwner.complete(Unit)
+            http.close()
+        }
+
+        // Cookie generation cleanup has the same older-only retirement rule.
+        val gen1Entered = CompletableDeferred<Unit>()
+        val releaseGen1 = CompletableDeferred<Unit>()
+        val cookieOwnerStarted = CompletableDeferred<Unit>()
+        val releaseCookieOwner = CompletableDeferred<Unit>()
+        var cookieVisionosCalls = 0
+        val cookieEngine = recordedEngine { client, videoId, _ ->
+            if (client != "101") return@recordedEngine null
+            cookieVisionosCalls++
+            if (videoId == "vidCookieOw1") {
+                cookieOwnerStarted.complete(Unit)
+                releaseCookieOwner.await()
+            }
+            playerJson(opusJson(251, bitrate = 160_000, url = "https://rr1.googlevideo.com/videoplayback?itag=251&cookie=1"))
+        }
+        val httpCookie = HttpClient(cookieEngine)
+        try {
+            val yt = InnerTube(httpCookie)
+            yt.nowMs = { 1_700_000_000_000L }
+            yt.beforeSessionCacheRetire = { generation ->
+                if (generation == 1L) {
+                    gen1Entered.complete(Unit)
+                    runBlocking { releaseGen1.await() }
+                }
+            }
+            val first = async(Dispatchers.Default) { yt.setCookie(null) }
+            withTimeout(2_000) { gen1Entered.await() }
+            val second = async(Dispatchers.Default) { yt.setCookie(null) }
+            withTimeout(2_000) { second.await() }
+            assertEquals(2L, yt.catalogGeneration)
+            val owner = async { yt.stream("vidCookieOw1", Quality.AUTO, AudioTier.NORMAL) }
+            withTimeout(2_000) { cookieOwnerStarted.await() }
+            releaseGen1.complete(Unit)
+            withTimeout(2_000) { first.await() }
+            releaseCookieOwner.complete(Unit)
+            val ownerInfo = withTimeout(2_000) { owner.await() }
+            val callsAfterOwner = cookieVisionosCalls
+            assertEquals(ownerInfo, yt.stream("vidCookieOw1", Quality.AUTO, AudioTier.NORMAL))
+            assertEquals(callsAfterOwner, cookieVisionosCalls, "delayed cookie cleanup must not revoke newer generation work")
+        } finally {
+            releaseGen1.complete(Unit)
+            releaseCookieOwner.complete(Unit)
+            httpCookie.close()
+        }
+    }
+
+    @Test
+    fun unconfinedPremiumCollectorEnteringCacheDuringPublishDoesNotDeadlock() = runBlocking {
+        val response = responseWith(
+            formats = listOf(opusJson(251, bitrate = 160_000), aacJson(141, bitrate = 256_000)),
+        )
+        val http = HttpClient(recordedEngine { client, _, _ -> if (client == "67") response else null })
+        try {
+            val yt = InnerTube(http, null, ConfigurableSolver())
+            yt.nowMs = { 1_700_000_000_000L }
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            val collector = async(Dispatchers.Unconfined) {
+                yt.premiumState.collect { value ->
+                    if (value == true) {
+                        yt.invalidateStream(FileIdentity("vidLock0001", 141, "aac", "mp4", "lc", 1000, 0, null))
+                    }
+                }
+            }
+            withTimeout(5_000) {
+                val jobs = (1..4).map { launch(Dispatchers.Default) { yt.stream("vidLock0001", Quality.AUTO, AudioTier.NORMAL) } }
+                jobs.forEach { it.join() }
+            }
+            collector.cancel()
+        } finally {
+            http.close()
         }
     }
 }

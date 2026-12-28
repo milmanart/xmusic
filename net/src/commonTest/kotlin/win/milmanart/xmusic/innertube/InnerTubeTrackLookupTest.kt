@@ -9,6 +9,7 @@ import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -119,6 +120,19 @@ class InnerTubeTrackLookupTest {
 
     private val artistBrowseResponse =
         """{"header":{"musicResponsiveHeaderRenderer":{"title":{"runs":[{"text":"Artist"}]}}},"contents":[]}"""
+
+    private fun bylinePanelJson(
+        artists: List<Pair<String, String?>>,
+        videoId: String = "vidLookup01",
+        title: String = "Exact Song",
+    ): String {
+        val runs = artists.map { (name, id) ->
+            val idPart = if (id != null) "\"browseId\": \"$id\", " else ""
+            """{"text": "${name.replace("\\", "\\\\").replace("\"", "\\\"")}", "navigationEndpoint": {"browseEndpoint": {${idPart}"browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}"""
+        }
+        val renderer = """{"videoId": "$videoId", "title": {"runs": [{"text": "$title"}]}, "longBylineText": {"runs": [${runs.joinToString(",")}]}}"""
+        return panelJson(plain(renderer))
+    }
 
     private fun assertLookupRequest(request: RecordedRequest, videoId: String) {
         assertEquals("POST", request.method)
@@ -513,6 +527,22 @@ class InnerTubeTrackLookupTest {
         )
         assertNull(runSearch(artistSearchRow("UCother", "Alex Band")))
         assertNull(runSearch())
+        assertNull(
+            runSearch(
+                artistSearchRow("UC1", "Other"),
+                artistSearchRow("UC1", "Alex"),
+                artistSearchRow("UC2", "Alex"),
+            ),
+            "shared row dedupe must not hide UC1's exact row before name filtering",
+        )
+        assertNull(
+            runSearch(
+                artistSearchRow("UC2", "Alex"),
+                artistSearchRow("UC1", "Alex"),
+                artistSearchRow("UC1", "Other"),
+            ),
+            "ambiguous exact matches must stay null in reverse order too",
+        )
     }
 
     @Test
@@ -550,6 +580,16 @@ class InnerTubeTrackLookupTest {
             assertEquals("UCone", yt.findTrackArtist("Alex", expectedGeneration = expected, language = "ru"))
             assertEquals("/youtubei/v1/search", requests.last().path)
             assertEquals("ru", bodyHl(requests.last().body), "findTrackArtist must send explicit language")
+
+            // Mixed-case padded language and unsupported language normalize consistently.
+            assertNotNull(yt.lookupTrack("vidLookup01", expectedGeneration = expected, language = "  RU  "))
+            assertEquals("ru", bodyHl(requests.last().body))
+            assertNotNull(yt.lookupTrack("vidLookup01", expectedGeneration = expected, language = "  En  "))
+            assertEquals("en", bodyHl(requests.last().body))
+            assertNotNull(yt.lookupTrack("vidLookup01", expectedGeneration = expected, language = "xx-ZZ"))
+            assertEquals("en", bodyHl(requests.last().body), "unsupported explicit language falls back to en")
+            assertEquals("UCone", yt.findTrackArtist(" Alex ", expectedGeneration = expected, language = "  rU "))
+            assertEquals("ru", bodyHl(requests.last().body))
 
             // Same-value and absent parameters preserve normal behavior.
             Lang.set("en")
@@ -657,5 +697,168 @@ class InnerTubeTrackLookupTest {
         verify("/youtubei/v1/search", searchResponse(artistSearchRow("UCone", "Alex"))) { yt, gen ->
             yt.findTrackArtist("Alex", expectedGeneration = gen, language = "en")
         }
+    }
+
+    @Test
+    fun catalogMetadataRejectsHeldHttpAndParseFailuresAfterRotationForAllMethods() = runBlocking {
+        val sentinel = "SENTINEL_ROTATED_FAILURE_https://rr1.googlevideo.com/videoplayback?lsig=SECRET"
+        suspend fun verifyFailure(
+            path: String,
+            http500: Boolean,
+            call: suspend (InnerTube, Long) -> Any?,
+        ) = coroutineScope {
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val requests = mutableListOf<RecordedRequest>()
+            val engine = MockEngine { request ->
+                val requestPath = request.url.encodedPath
+                val body = (request.body as? TextContent)?.text.orEmpty()
+                requests.add(RecordedRequest(request.method.value, requestPath, body))
+                if (requestPath != path) throw AssertionError("unexpected path $requestPath")
+                started.complete(Unit)
+                release.await()
+                if (http500) {
+                    respond("", HttpStatusCode.InternalServerError)
+                } else {
+                    respond("{truncated $sentinel", HttpStatusCode.OK, jsonHeaders())
+                }
+            }
+            val http = HttpClient(engine)
+            try {
+                val yt = InnerTube(http)
+                val expected = yt.catalogGeneration
+                val deferred = async { runCatching { call(yt, expected) } }
+                withTimeout(2_000) { started.await() }
+                assertEquals(1, requests.size)
+                yt.setCookie(null)
+                assertEquals(expected + 1L, yt.catalogGeneration)
+                release.complete(Unit)
+                val outcome = withTimeout(2_000) { deferred.await() }
+                assertTrue(outcome.isFailure)
+                val error = outcome.exceptionOrNull()
+                assertIs<CatalogStaleException>(error)
+                assertEquals(expected, error.expectedGeneration)
+                assertEquals(expected + 1L, error.actualGeneration)
+                assertEquals("catalog_stale", error.message)
+                assertEquals(1, requests.size, "stale failure must not issue another request")
+            } finally {
+                http.close()
+            }
+        }
+        for (http500 in listOf(true, false)) {
+            verifyFailure("/youtubei/v1/next", http500) { yt, gen ->
+                yt.lookupTrack("vidLookup01", expectedGeneration = gen, language = "en")
+            }
+            verifyFailure("/youtubei/v1/browse", http500) { yt, gen ->
+                yt.trackArtist("UCone", expectedGeneration = gen, language = "en")
+            }
+            verifyFailure("/youtubei/v1/search", http500) { yt, gen ->
+                yt.findTrackArtist("Alex", expectedGeneration = gen, language = "en")
+            }
+        }
+    }
+
+    @Test
+    fun catalogMetadataRechecksStaleGenerationOnNullResults() = runBlocking {
+        suspend fun verifyNull(path: String, response: String, call: suspend (InnerTube, Long) -> Any?) =
+            coroutineScope {
+                val started = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val engine = catalogEngine(mapOf(path to response), mutableListOf()) {
+                    started.complete(Unit)
+                    release.await()
+                }
+                val http = HttpClient(engine)
+                try {
+                    val yt = InnerTube(http)
+                    val expected = yt.catalogGeneration
+                    val deferred = async { runCatching { call(yt, expected) } }
+                    withTimeout(2_000) { started.await() }
+                    yt.setCookie(null)
+                    release.complete(Unit)
+                    val outcome = withTimeout(2_000) { deferred.await() }
+                    assertTrue(outcome.isFailure)
+                    val error = outcome.exceptionOrNull()
+                    assertIs<CatalogStaleException>(error)
+                    assertEquals(expected, error.expectedGeneration)
+                    assertEquals(expected + 1L, error.actualGeneration)
+                } finally {
+                    http.close()
+                }
+            }
+        verifyNull("/youtubei/v1/next", "{}") { yt, gen ->
+            yt.lookupTrack("vidLookup01", expectedGeneration = gen, language = "en")
+        }
+        verifyNull("/youtubei/v1/search", "{}") { yt, gen ->
+            yt.findTrackArtist("Alex", expectedGeneration = gen, language = "en")
+        }
+    }
+
+    @Test
+    fun lookupTrackPreservesFullBylineAmbiguityAndClipSafety() = runBlocking {
+        val filler = (1..15).map { i -> "Filler $i" to "UCfill$i" }
+
+        suspend fun lookup(artists: List<Pair<String, String?>>): Pair<Song?, Int> {
+            val requests = mutableListOf<RecordedRequest>()
+            val http = HttpClient(nextEngine(bylinePanelJson(artists), requests))
+            try {
+                val yt = InnerTube(http)
+                val song = yt.lookupTrack("vidLookup01")
+                return song to requests.size
+            } finally {
+                http.close()
+            }
+        }
+
+        suspend fun verifyConflict(firstId: String?, secondId: String?) {
+            val artists = listOf("Alex" to firstId) + filler + ("Alex" to secondId)
+            val requests = mutableListOf<RecordedRequest>()
+            val http = HttpClient(nextEngine(bylinePanelJson(artists), requests))
+            try {
+                val yt = InnerTube(http)
+                val first = yt.lookupTrack("vidLookup01")
+                assertNotNull(first)
+                val alexIndices = first.artists.indices.filter { first.artists[it].equals("Alex", ignoreCase = true) }
+                assertEquals(2, alexIndices.size, "conflict at credit 17 must not be lost before C ambiguity detection")
+                assertEquals(first.artists.size, first.artistIds.size)
+                assertTrue(alexIndices.all { first.artistIds[it].isEmpty() }, "ambiguous Alex must not carry any ID")
+                assertFalse(first.artistIds.contains("UCx"))
+                assertFalse(first.artistIds.contains("UCy"))
+                // Repeat lookup keeps identical conflict information and issues its own request.
+                val repeat = yt.lookupTrack("vidLookup01")
+                assertEquals(first, repeat)
+                assertEquals(2, requests.size)
+                // C neutral-patch expectation: merging into a row with a blank Alex ID cannot install X or Y.
+                val own = Song(
+                    videoId = "vidLookup01",
+                    title = "Exact Song",
+                    artists = listOf("Alex"),
+                    artistIds = listOf(""),
+                    durationMs = 225_000L,
+                )
+                val merged = own.mergeMissing(first)
+                assertTrue(merged.artistIds.isEmpty() || merged.artistIds.all { it.isBlank() })
+                assertFalse(merged.artistIds.contains("UCx"))
+                assertFalse(merged.artistIds.contains("UCy"))
+            } finally {
+                http.close()
+            }
+        }
+
+        verifyConflict("UCx", "UCy")
+        verifyConflict(null, "UCy")
+
+        val spacedName = "Alex" + " ".repeat(252) + "Y"
+        val spaced = lookup(listOf(spacedName to "UCy")).first
+        assertNotNull(spaced)
+        assertEquals(listOf("Alex Y"), spaced.artists, "whitespace normalization must precede clipping")
+        assertEquals(listOf("UCy"), spaced.artistIds)
+
+        val longName = "A".repeat(300)
+        val clipped = lookup(listOf(longName to "UCy")).first
+        assertNotNull(clipped)
+        assertEquals(1, clipped.artists.size)
+        assertTrue(clipped.artists.single().length in 200..256, "long name is clipped only after normalization")
+        assertEquals(listOf(""), clipped.artistIds, "clipped identities must not keep an ID")
     }
 }

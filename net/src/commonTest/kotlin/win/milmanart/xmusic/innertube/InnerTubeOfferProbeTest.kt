@@ -7,12 +7,17 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -31,6 +36,26 @@ class InnerTubeOfferProbeTest {
             calls++
             return emptyMap<String, String>() to emptyMap()
         }
+    }
+
+    private class ManualDispatcher : CoroutineDispatcher() {
+        private val tasks = Channel<Runnable>(Channel.UNLIMITED)
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            tasks.trySend(block)
+        }
+        suspend fun runOne() {
+            val block = withTimeout(2_000) { tasks.receive() }
+            block.run()
+        }
+        suspend fun pumpUntil(job: Job) {
+            withTimeout(5_000) {
+                while (!job.isCompleted) {
+                    val block = tasks.receive()
+                    block.run()
+                }
+            }
+        }
+        fun close() { tasks.close() }
     }
 
     private fun jsonHeaders() = headersOf(HttpHeaders.ContentType, "application/json")
@@ -442,20 +467,25 @@ class InnerTubeOfferProbeTest {
             body
         }
         val http = HttpClient(engine)
+        val manual = ManualDispatcher()
         try {
             val yt = InnerTube(http, null, FakeSolver())
             yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
             val warmer = launch { runCatching { yt.warm("vidWarmCanc1", Quality.HIGH, AudioTier.HIGH) } }
             withTimeout(2_000) { firstStarted.await() }
-            val foreground = async { yt.stream("vidWarmCanc1", Quality.HIGH, AudioTier.HIGH) }
-            delay(60)
+            val foreground = async(manual) { yt.stream("vidWarmCanc1", Quality.HIGH, AudioTier.HIGH) }
+            manual.runOne()
+            assertFalse(foreground.isCompleted, "foreground must join the warmer's in-flight request")
+            assertEquals(1, playerCalls)
             warmer.cancelAndJoin()
+            manual.pumpUntil(foreground)
             val info = withTimeout(3_000) { foreground.await() }
             assertEquals(251, info.itag)
             assertEquals(true, yt.premiumState.value, "the retried foreground response still yields positive offer evidence")
             releaseFirst.complete(Unit)
             Unit
         } finally {
+            manual.close()
             http.close()
         }
     }
@@ -496,6 +526,26 @@ class InnerTubeOfferProbeTest {
             val refreshed = yt.stream("vidTtlProbe1", Quality.HIGH, AudioTier.HIGH)
             assertEquals(251, refreshed.itag)
             assertTrue(calls > afterProbe, "signed-in HIGH non-premium fallback expires at 30 s")
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun signedInProbeWithoutSolverIssuesNoHttpAndKeepsPremiumUnknown() = runBlocking {
+        var requests = 0
+        val engine = MockEngine {
+            requests++
+            respond("{}", HttpStatusCode.OK, jsonHeaders())
+        }
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http, null, null)
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            assertTrue(yt.signedIn.value)
+            assertFalse(yt.probePremium("vidNoSolver1"))
+            assertNull(yt.premiumState.value)
+            assertEquals(0, requests, "signed-in probe without a solver must not issue HTTP")
         } finally {
             http.close()
         }
