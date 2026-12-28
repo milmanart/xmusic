@@ -98,6 +98,15 @@ static int probe_cached_audio_jni(const wchar_t* path, int64_t expected_bytes, x
 #endif
 }
 
+static int probe_cached_audio_chars(const jchar* chars, int64_t expected_bytes, xc_media_probe* out) {
+#if defined(_WIN32)
+    return probe_cached_audio_jni(reinterpret_cast<const wchar_t*>(chars), expected_bytes, out);
+#else
+    (void)chars;
+    return probe_cached_audio_jni(nullptr, expected_bytes, out);
+#endif
+}
+
 extern "C" {
 
 JNIEXPORT jstring JNICALL FN(version)(JNIEnv* env, jobject) {
@@ -365,36 +374,47 @@ JNIEXPORT jint JNICALL FN(decoderMask)(JNIEnv*, jobject) {
 }
 
 // path UTF-16; expectedBytes exact regular-file size; out: [kind, rate, channels, frames48].
-// Returns 0 ok or 1 invalid, 2 unsupported, 3 runtime missing, 4 I/O.
+// Returns 0 ok or 1 invalid, 2 unsupported, 3 runtime missing, 4 I/O. No borrowed JNI string pointer is kept
+// across allocations; pending JVM exceptions are cleared and reported as invalid instead of escaping (L1).
 JNIEXPORT jint JNICALL FN(probeCachedAudio)(JNIEnv* env, jobject, jstring path, jlong expectedBytes, jlongArray out) {
     XC_GUARD(1, {
         if (!path || !has_longs(env, out, 4)) return 1;
         jlong zeros[4] = {0, 0, 0, 0};
         env->SetLongArrayRegion(out, 0, 4, zeros);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 1;
+        }
         if (expectedBytes <= 0 || expectedBytes > (8LL << 30)) return 1;
         const jsize len = env->GetStringLength(path);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 1;
+        }
         if (len <= 0 || len > 32767) return 1;
-        const jchar* chars = env->GetStringChars(path, nullptr);
-        if (!chars) return 1;
+        std::vector<jchar> chars(static_cast<size_t>(len) + 1, 0);
+        env->GetStringRegion(path, 0, len, chars.data());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 1;
+        }
+        chars[static_cast<size_t>(len)] = 0;
         bool embedded_nul = false;
         for (jsize i = 0; i < len; ++i) {
-            if (chars[i] == 0) {
+            if (chars[static_cast<size_t>(i)] == 0) {
                 embedded_nul = true;
                 break;
             }
         }
-        if (embedded_nul) {
-            env->ReleaseStringChars(path, chars);
-            return 1;
-        }
-        std::vector<wchar_t> wbuf(static_cast<size_t>(len) + 1);
-        for (jsize i = 0; i < len; ++i) wbuf[static_cast<size_t>(i)] = static_cast<wchar_t>(chars[i]);
-        wbuf[static_cast<size_t>(len)] = 0;
-        env->ReleaseStringChars(path, chars);
+        if (embedded_nul) return 1;
         xc_media_probe probe{};
-        const int rc = probe_cached_audio_jni(wbuf.data(), static_cast<int64_t>(expectedBytes), &probe);
+        const int rc = probe_cached_audio_chars(chars.data(), static_cast<int64_t>(expectedBytes), &probe);
         jlong v[4] = {probe.kind, probe.rate, probe.channels, probe.frames48};
         env->SetLongArrayRegion(out, 0, 4, v);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 1;
+        }
         return rc;
     })
 }

@@ -64,26 +64,37 @@ public:
     // Returns the access unit after the one returned by locate()/the previous next().
     ReadResult next(const ByteStore& store, AccessUnit& au, Need& need);
 
-    // Rewinds/sets the sequential cursor so the next next() returns the AU at frame48.
-    ReadResult seek_cursor(const ByteStore& store, int64_t frame48, Need& need);
+    // Locates the AU covering an absolute media decode-time tick (no presentation trim is added); used by the
+    // track decoder to retain pre-trim/presentation-overlap history before the first presented sample.
+    ReadResult locate_media_tick(const ByteStore& store, int64_t media_tick, AccessUnit& au, Need& need);
 
-    // Parses every remaining fragment header (skipping mdat payloads) so the full sample map is validated.
+    // Parses every remaining fragment header (skipping mdat payloads) and proves the full sample/fragment map
+    // and continuous timeline before cached success. Resumable across sparse fills.
     ReadResult validate_all(const ByteStore& store, Need& need);
 
-    // Finds the first AU in the presentation frame window [from_frame48, to_frame48] whose bytes are not
-    // present in the store. On Ready with *miss_from < 0 the whole window is present. May return NeedBytes
-    // when fragmented metadata (moof/mdat headers) still has to be fetched; it does not move the next()
-    // cursor.
+    // Finds the first missing AU byte range in the presentation frame window [from_frame48, to_frame48] whose
+    // bytes are not present in the store. On Ready with *miss_from < 0 the whole window is present. *miss_to
+    // extends over eligible contiguous missing AUs (capped). May return NeedBytes for fragmented metadata; it
+    // does not move the next() cursor.
     ReadResult first_missing(const ByteStore& store, int64_t from_frame48, int64_t to_frame48,
                              int64_t* miss_from, int64_t* miss_to, Need& need);
 
-    // Conservative compressed byte span covering the AU window; false when unavailable (no eviction).
+    // Conservative compressed byte span covering the AU window from already parsed metadata only; never
+    // mutates the index or fails it. False when the span is not currently known.
     bool au_byte_span(const ByteStore& store, int64_t from_frame48, int64_t to_frame48, int64_t* start_byte,
                       int64_t* end_byte);
 
     bool ready() const;
     const Mp4Info& info() const;
     const std::string& last_error() const;
+
+    // True when the presentation length is proven (progressive sample table, or a valid edit/iTunSMPB trim);
+    // false for fragmented files whose total/final edit consistency is only known once fragments are validated.
+    bool presentation_length_exact() const;
+    bool has_edit_trim() const;
+    int64_t trim_origin_ticks() const;
+    // Ordinal (0-based) of the AU returned by the last locate/locate_media_tick/next, or -1 when unknown.
+    int64_t last_au_ordinal() const;
     int64_t media_frames48() const;  // exact presented media frames (excluding lead silence)
     int64_t total_frames48() const;  // lead silence + presented media
     int64_t au_count() const;        // progressive count, or known count for fragmented (-1 if unknown)
@@ -94,7 +105,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Rational helper: ticks * 48000 / timescale rounded to nearest, checked.
+// Rational helpers: ticks * 48000 / timescale rounded to nearest, checked; and inverse floor.
 bool mp4_ticks_to_frames48(int64_t ticks, uint32_t timescale, int64_t* out);
+bool mp4_frames48_to_ticks(int64_t frames, uint32_t timescale, int64_t* out);
 
 }  // namespace xc

@@ -17,10 +17,16 @@ struct Mp4Options {
     bool fragmented = false;
     bool with_sidx = false;
     bool sidx_v1 = false;
+    bool sidx_leading_free = false;
+    bool sidx_grouped = false;
+    bool sidx_partial = false;
+    bool sidx_understated = false;
+    uint32_t media_timescale = 0;  // 0 = media rate; e.g. 88200 with 44100 gives fractional trim origins
     bool tail_moov = false;
     bool co64 = false;
     bool use_elst = true;
     bool elst_v1 = false;
+    bool elst_v1_max = false;
     bool leading_empty_edit = false;
     int empty_edit_ms = 250;
     bool use_itun = false;
@@ -39,6 +45,20 @@ struct Mp4Options {
     bool video_track = false;
     bool unsupported_edit_rate = false;
     bool nonzero_ctts = false;
+    bool missing_dref = false;
+    bool external_dref = false;
+    bool protection_metadata = false;
+    bool trex_desc2 = false;
+    bool extra_traf = false;
+    bool overlapping_split_truns = false;
+    bool trailing_stsc_run = false;
+    bool malformed_edts = false;
+    bool truncate_trun = false;
+    bool explicit_base_negative = false;
+    bool zero_mvhd_duration = false;
+    bool understated_mvhd_duration = false;
+    bool bad_itun_padding = false;
+    int64_t tfdt_bias = 0;
 };
 
 namespace mp4b {
@@ -131,7 +151,15 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
     const int n = static_cast<int>(f.aus.size());
     const int rate = f.rate;
     const uint32_t movie_ts = static_cast<uint32_t>(rate);
+    const uint32_t md_ts = opt.media_timescale ? opt.media_timescale : static_cast<uint32_t>(rate);
+    auto md_ticks = [&](int64_t frames) -> int64_t {
+        if (md_ts == static_cast<uint32_t>(rate)) return frames;
+        const int64_t q = frames / rate;
+        const int64_t r = frames % rate;
+        return q * static_cast<int64_t>(md_ts) + r * static_cast<int64_t>(md_ts) / rate;
+    };
     const int64_t total_decode = static_cast<int64_t>(n) * 1024;
+    const int64_t total_decode_md = md_ticks(total_decode);
     const int64_t pres_frames = f.presentation_frames;
     const int64_t trim_delay = f.trim_delay_ticks;
     std::vector<int64_t> au_sizes;
@@ -164,16 +192,17 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         u16(p, 16);  // sample size
         u16(p, 0); u16(p, 0);
         u32(p, static_cast<uint32_t>(rate) << 16);
+        if (opt.protection_metadata) append(p, box("sinf", {}));
         append(p, build_esds(f, opt));
         return box(opt.encrypted ? "enca" : "mp4a", p);
     };
 
     auto build_dinf = [&]() {
         std::vector<uint8_t> urlp;
-        u8(urlp, 0); u8(urlp, 0); u8(urlp, 0); u8(urlp, 1);  // self-contained flag
+        u8(urlp, 0); u8(urlp, 0); u8(urlp, 0); u8(urlp, opt.external_dref ? 0 : 1);  // self-contained flag
         std::vector<uint8_t> drefp;
         u32(drefp, 1);
-        append(drefp, fullbox("url ", 0, 1, {}));
+        append(drefp, box("url ", urlp));
         std::vector<uint8_t> p;
         append(p, fullbox("dref", 0, 0, drefp));
         return box("dinf", p);
@@ -213,7 +242,10 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             el.clear();
             u32(el, static_cast<uint32_t>(entries.size()));
             for (auto& e : entries) {
-                if (opt.elst_v1) {
+                if (opt.elst_v1 && opt.elst_v1_max) {
+                    u64(el, 0x7FFFFFFFFFFFFFFFull);
+                    u64(el, 0x7FFFFFFFFFFFFFFFull);
+                } else if (opt.elst_v1) {
                     u64(el, static_cast<uint64_t>(e.first));
                     u64(el, static_cast<uint64_t>(e.second));
                 } else {
@@ -224,6 +256,7 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             }
             std::vector<uint8_t> ep;
             append(ep, fullbox("elst", opt.elst_v1 ? 1 : 0, 0, el));
+            if (opt.malformed_edts) append(ep, box("free", {}));  // unexpected edts child
             append(p, box("edts", ep));
         }
         // mdia
@@ -232,8 +265,8 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             {
                 std::vector<uint8_t> m;
                 u32(m, 0); u32(m, 0);
-                u32(m, static_cast<uint32_t>(rate));
-                u32(m, static_cast<uint32_t>(total_decode));
+                u32(m, md_ts);
+                u32(m, static_cast<uint32_t>(total_decode_md));
                 u16(m, 0x55C4);  // und
                 u16(m, 0);
                 append(md, fullbox("mdhd", 0, 0, m));
@@ -254,7 +287,7 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
                     u16(sm, 0); u16(sm, 0);  // balance, reserved
                     append(minf, fullbox("smhd", 0, 0, sm));
                 }
-                append(minf, build_dinf());
+                if (!opt.missing_dref) append(minf, build_dinf());
                 // stbl
                 std::vector<uint8_t> stbl;
                 {
@@ -270,14 +303,14 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
                         int runs = 0;
                         if (n == 1) {
                             u32(st, 1);
-                            u32(st, 1); u32(st, 1024);
+                            u32(st, 1); u32(st, static_cast<uint32_t>(md_ticks(1024)));
                             runs = 1;
                         } else {
                             const int first = n / 2;
                             const int second = n - first;
                             u32(st, 2);
-                            u32(st, static_cast<uint32_t>(first)); u32(st, 1024);
-                            u32(st, static_cast<uint32_t>(second)); u32(st, 1024);
+                            u32(st, static_cast<uint32_t>(first)); u32(st, static_cast<uint32_t>(md_ticks(1024)));
+                            u32(st, static_cast<uint32_t>(second)); u32(st, static_cast<uint32_t>(md_ticks(1024)));
                             runs = 2;
                         }
                         (void)runs;
@@ -311,6 +344,20 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
                             sc.clear();
                             u32(sc, 1);
                             u32(sc, 1); u32(sc, 1); u32(sc, 1);
+                        }
+                        if (opt.trailing_stsc_run) {
+                            std::vector<uint8_t> extra;
+                            u32(extra, static_cast<uint32_t>(chunk_counts.size()) + 10);
+                            u32(extra, 1);
+                            u32(extra, 1);
+                            const uint32_t old_count = (static_cast<uint32_t>(sc[0]) << 24) |
+                                                       (static_cast<uint32_t>(sc[1]) << 16) |
+                                                       (static_cast<uint32_t>(sc[2]) << 8) | sc[3];
+                            sc[0] = static_cast<uint8_t>((old_count + 1) >> 24);
+                            sc[1] = static_cast<uint8_t>((old_count + 1) >> 16);
+                            sc[2] = static_cast<uint8_t>((old_count + 1) >> 8);
+                            sc[3] = static_cast<uint8_t>(old_count + 1);
+                            append(sc, extra);
                         }
                         append(stbl, fullbox("stsc", 0, 0, sc));
                     }
@@ -371,7 +418,7 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         std::vector<uint8_t> m;
         u32(m, 0); u32(m, 0);
         u32(m, movie_ts);
-        u32(m, static_cast<uint32_t>(total_decode));
+        u32(m, opt.zero_mvhd_duration ? 0u : (opt.understated_mvhd_duration ? 1u : static_cast<uint32_t>(total_decode)));
         u32(m, 0x00010000);
         u16(m, 0x0100);
         u16(m, 0);
@@ -388,8 +435,8 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
     auto build_mvex = [&]() {
         std::vector<uint8_t> t;
         u32(t, 1);  // track id
-        u32(t, 1);  // default sample description index
-        u32(t, 1024);  // default sample duration
+        u32(t, opt.trex_desc2 ? 2 : 1);  // default sample description index
+        u32(t, static_cast<uint32_t>(md_ticks(1024)));  // default sample duration
         u32(t, 0);     // default sample size (off -> trun sizes)
         u32(t, 0);     // default sample flags
         return box("mvex", fullbox("trex", 0, 0, t));
@@ -397,7 +444,8 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
 
     auto build_itun_udta = [&]() {
         char buf[128];
-        const int64_t pad = std::max<int64_t>(0, total_decode - trim_delay - pres_frames);
+        int64_t pad = std::max<int64_t>(0, total_decode - trim_delay - pres_frames);
+        if (opt.bad_itun_padding) pad = total_decode;
         std::snprintf(buf, sizeof(buf), " 00000000 %08X %08X %016llX", static_cast<unsigned>(trim_delay),
                       static_cast<unsigned>(pad), static_cast<unsigned long long>(pres_frames));
         std::vector<uint8_t> mean;
@@ -544,108 +592,23 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         int64_t total_size = 0;
     };
     std::vector<FragDesc> frags;
-    int64_t dts = 0;
-    for (size_t fi = 0; fi < frag_start.size(); ++fi) {
-        FragDesc fd;
-        fd.first = frag_start[fi];
-        fd.count = frag_count[fi];
-        fd.dts = dts;
-        fd.duration = static_cast<int64_t>(fd.count) * 1024;
-        dts += fd.duration;
-        int64_t payload_len = 0;
-        for (int j = 0; j < fd.count; ++j) payload_len += au_sizes[fd.first + j];
-        std::vector<uint8_t> mdat_payload;
-        mdat_payload.reserve(static_cast<size_t>(payload_len));
-        for (int j = 0; j < fd.count; ++j) append(mdat_payload, f.aus[fd.first + j]);
-        std::vector<uint8_t> mdat;
-        u32(mdat, static_cast<uint32_t>(8 + payload_len));
-        raw(mdat, "mdat");
-        append(mdat, mdat_payload);
-        fd.mdat = mdat;
-
-        // Build properly with traf inside moof.
-        auto build_moof2 = [&](int64_t moof_off) {
-            std::vector<uint8_t> tfp;
-            u32(tfp, 1);  // track_ID
-            if (opt.explicit_base_offset) u64(tfp, static_cast<uint64_t>(moof_off));
-            u32(tfp, 1);  // sample_description_index
-            const uint32_t tf_flags = 0x000002u | (opt.explicit_base_offset ? 0x000001u : 0x020000u);
-            std::vector<uint8_t> traf_payload;
-            append(traf_payload, fullbox("tfhd", 0, tf_flags, tfp));
-            if (opt.older_tfdt_v0) {
-                std::vector<uint8_t> td;
-                u32(td, static_cast<uint32_t>(fd.dts));
-                append(traf_payload, fullbox("tfdt", 0, 0, td));
-            } else {
-                std::vector<uint8_t> td;
-                u64(td, static_cast<uint64_t>(fd.dts));
-                append(traf_payload, fullbox("tfdt", 1, 0, td));
-            }
-            bool use_durations = opt.trun_durations_on_odd && (fi % 2 == 1);
-            auto make_trun = [&](int run_count, int run_first_au, bool has_data_offset, int64_t data_offset,
-                                 bool durations) {
-                std::vector<uint8_t> tp;
-                const uint32_t flags = (has_data_offset ? 0x000001u : 0u) | 0x000200u | (durations ? 0x000100u : 0u);
-                u32(tp, static_cast<uint32_t>(run_count));
-                if (has_data_offset) u32(tp, static_cast<uint32_t>(static_cast<int32_t>(data_offset)));
-                for (int j = 0; j < run_count; ++j) {
-                    if (durations) u32(tp, 1024);
-                    u32(tp, static_cast<uint32_t>(au_sizes[run_first_au + j]));
-                }
-                return fullbox("trun", 0, flags, tp);
-            };
-            if (opt.split_truns && fd.count > 1) {
-                const int k1 = fd.count / 2;
-                const int k2 = fd.count - k1;
-                append(traf_payload, make_trun(k1, fd.first, true, 0, use_durations));
-                append(traf_payload, make_trun(k2, fd.first + k1, false, 0, use_durations));
-            } else {
-                append(traf_payload, make_trun(fd.count, fd.first, true, 0, use_durations));
-            }
-            std::vector<uint8_t> mp;
-            append(mp, fullbox("mfhd", 0, 0, std::vector<uint8_t>{0, 0, 0, static_cast<uint8_t>(fi + 1)}));
-            append(mp, box("traf", traf_payload));
-            return box("moof", mp);
-        };
-        std::vector<uint8_t> moof_placeholder = build_moof2(0);
-        fd.moof_size = static_cast<int64_t>(moof_placeholder.size());
-        fd.total_size = fd.moof_size + static_cast<int64_t>(mdat.size());
-        frags.push_back(std::move(fd));
-    }
-    // sidx
-    std::vector<uint8_t> sidx;
-    if (opt.with_sidx) {
-        const uint32_t ts = static_cast<uint32_t>(rate);
-        const int64_t ept = 0;
-        const int64_t first_off = 0;
-        std::vector<uint8_t> sp;
-        u32(sp, 1);  // reference_ID
-        u32(sp, ts);
-        if (opt.sidx_v1) {
-            u64(sp, static_cast<uint64_t>(ept));
-            u64(sp, static_cast<uint64_t>(first_off));
-        } else {
-            u32(sp, static_cast<uint32_t>(ept));
-            u32(sp, static_cast<uint32_t>(first_off));
+    int64_t dts = opt.tfdt_bias;
+    auto truncate_box = [&](std::vector<uint8_t> r) -> std::vector<uint8_t> {
+        if (opt.truncate_trun && r.size() > 3) {
+            r.resize(r.size() - 3);
+            const uint32_t ns = static_cast<uint32_t>(r.size());
+            r[0] = static_cast<uint8_t>(ns >> 24);
+            r[1] = static_cast<uint8_t>(ns >> 16);
+            r[2] = static_cast<uint8_t>(ns >> 8);
+            r[3] = static_cast<uint8_t>(ns);
         }
-        u16(sp, 0);
-        u16(sp, static_cast<uint16_t>(frags.size()));
-        for (const auto& fd : frags) {
-            u32(sp, static_cast<uint32_t>(fd.total_size));  // reference_type=0, size
-            u32(sp, static_cast<uint32_t>(fd.duration));
-            u32(sp, 0x90000000u);  // starts_with_SAP=1, SAP_type=1
-        }
-        sidx = fullbox("sidx", opt.sidx_v1 ? 1 : 0, 0, sp);
-    }
-    append(out, sidx);
-    // Now write fragments with actual absolute offsets.
-    for (size_t fi = 0; fi < frags.size(); ++fi) {
-        FragDesc& fd = frags[fi];
-        const int64_t moof_off = static_cast<int64_t>(out.size());
-        // Rebuild moof with proper data_offset: need moof size first (same size).
+        return r;
+    };
+    auto build_moof_for = [&](size_t fi, const FragDesc& fd, int64_t moof_off, int64_t base_value,
+                             int64_t data_offset) -> std::vector<uint8_t> {
         std::vector<uint8_t> tfp;
         u32(tfp, 1);  // track_ID
-        if (opt.explicit_base_offset) u64(tfp, static_cast<uint64_t>(moof_off));
+        if (opt.explicit_base_offset) u64(tfp, static_cast<uint64_t>(base_value));
         u32(tfp, 1);  // sample_description_index
         const uint32_t tf_flags = 0x000002u | (opt.explicit_base_offset ? 0x000001u : 0x020000u);
         std::vector<uint8_t> traf_payload;
@@ -659,52 +622,126 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             u64(td, static_cast<uint64_t>(fd.dts));
             append(traf_payload, fullbox("tfdt", 1, 0, td));
         }
-        bool use_durations = opt.trun_durations_on_odd && (fi % 2 == 1);
-        // Placeholder run to compute moof size; then compute data_offset = moof_end + 8 - base.
-        auto make_trun = [&](int run_count, int run_first_au, bool has_data_offset, int64_t data_offset,
+        const bool use_durations = opt.trun_durations_on_odd && (fi % 2 == 1);
+        auto make_trun = [&](int run_count, int run_first_au, bool has_data_offset, int64_t off,
                              bool durations) {
             std::vector<uint8_t> tp;
             const uint32_t flags = (has_data_offset ? 0x000001u : 0u) | 0x000200u | (durations ? 0x000100u : 0u);
             u32(tp, static_cast<uint32_t>(run_count));
-            if (has_data_offset) u32(tp, static_cast<uint32_t>(static_cast<int32_t>(data_offset)));
+            if (has_data_offset) u32(tp, static_cast<uint32_t>(static_cast<int32_t>(off)));
             for (int j = 0; j < run_count; ++j) {
-                if (durations) u32(tp, 1024);
+                if (durations) u32(tp, static_cast<uint32_t>(md_ticks(1024)));
                 u32(tp, static_cast<uint32_t>(au_sizes[run_first_au + j]));
             }
-            return fullbox("trun", 0, flags, tp);
+            return truncate_box(fullbox("trun", 0, flags, tp));
         };
-        auto build_with_offset = [&](int64_t data_offset) {
-            std::vector<uint8_t> tr_payload = traf_payload;
-            if (opt.split_truns && fd.count > 1) {
-                const int k1 = fd.count / 2;
-                const int k2 = fd.count - k1;
-                append(tr_payload, make_trun(k1, fd.first, true, data_offset, use_durations));
-                append(tr_payload, make_trun(k2, fd.first + k1, false, 0, use_durations));
-            } else {
-                append(tr_payload, make_trun(fd.count, fd.first, true, data_offset, use_durations));
+        if (opt.split_truns && fd.count > 1) {
+            const int k1 = fd.count / 2;
+            const int k2 = fd.count - k1;
+            append(traf_payload, make_trun(k1, fd.first, true, data_offset, use_durations));
+            const bool second_off = opt.overlapping_split_truns;
+            append(traf_payload, make_trun(k2, fd.first + k1, second_off, data_offset, use_durations));
+        } else {
+            append(traf_payload, make_trun(fd.count, fd.first, true, data_offset, use_durations));
+        }
+        (void)moof_off;
+        std::vector<uint8_t> mp;
+        append(mp, fullbox("mfhd", 0, 0, std::vector<uint8_t>{0, 0, 0, static_cast<uint8_t>(fi + 1)}));
+        append(mp, box("traf", traf_payload));
+        if (opt.extra_traf) append(mp, box("traf", {}));
+        return box("moof", mp);
+    };
+    for (size_t fi = 0; fi < frag_start.size(); ++fi) {
+        FragDesc fd;
+        fd.first = frag_start[fi];
+        fd.count = frag_count[fi];
+        fd.dts = dts;
+        fd.duration = md_ticks(static_cast<int64_t>(fd.count) * 1024);
+        dts += fd.duration;
+        int64_t payload_len = 0;
+        for (int j = 0; j < fd.count; ++j) payload_len += au_sizes[fd.first + j];
+        std::vector<uint8_t> mdat_payload;
+        mdat_payload.reserve(static_cast<size_t>(payload_len));
+        for (int j = 0; j < fd.count; ++j) append(mdat_payload, f.aus[fd.first + j]);
+        std::vector<uint8_t> mdat;
+        u32(mdat, static_cast<uint32_t>(8 + payload_len));
+        raw(mdat, "mdat");
+        append(mdat, mdat_payload);
+        fd.mdat = mdat;
+        std::vector<uint8_t> placeholder = build_moof_for(fi, fd, 0, 0, 0);
+        fd.moof_size = static_cast<int64_t>(placeholder.size());
+        fd.total_size = fd.moof_size + static_cast<int64_t>(mdat.size());
+        frags.push_back(std::move(fd));
+    }
+    // sidx
+    std::vector<uint8_t> sidx;
+    std::vector<uint8_t> sidx_free;
+    if (opt.with_sidx) {
+        if (opt.sidx_leading_free) sidx_free = box("free", std::vector<uint8_t>(32, 0));
+        const int64_t ept = opt.tfdt_bias;
+        const int64_t first_off = static_cast<int64_t>(sidx_free.size());
+        struct Ref { uint32_t size; int64_t dur; };
+        std::vector<Ref> refs;
+        if (opt.sidx_grouped) {
+            uint64_t sz = 0;
+            int64_t dur = 0;
+            for (const auto& fd : frags) { sz += static_cast<uint64_t>(fd.total_size); dur += fd.duration; }
+            if (sz <= 0x7FFFFFFFull) refs.push_back({static_cast<uint32_t>(sz), dur});
+        } else if (opt.sidx_partial) {
+            if (!frags.empty()) refs.push_back({static_cast<uint32_t>(frags[0].total_size), frags[0].duration});
+        } else {
+            for (const auto& fd : frags) {
+                int64_t dur = opt.sidx_understated ? 1 : fd.duration;
+                refs.push_back({static_cast<uint32_t>(fd.total_size), dur});
             }
-            std::vector<uint8_t> mp;
-            append(mp, fullbox("mfhd", 0, 0, std::vector<uint8_t>{0, 0, 0, static_cast<uint8_t>(fi + 1)}));
-            append(mp, box("traf", tr_payload));
-            return box("moof", mp);
-        };
-        std::vector<uint8_t> probe = build_with_offset(0);
+        }
+        std::vector<uint8_t> sp;
+        u32(sp, 1);  // reference_ID
+        u32(sp, md_ts);
+        if (opt.sidx_v1) {
+            u64(sp, static_cast<uint64_t>(ept));
+            u64(sp, static_cast<uint64_t>(first_off));
+        } else {
+            u32(sp, static_cast<uint32_t>(ept));
+            u32(sp, static_cast<uint32_t>(first_off));
+        }
+        u16(sp, 0);
+        u16(sp, static_cast<uint16_t>(refs.size()));
+        for (const auto& r : refs) {
+            u32(sp, r.size);  // reference_type=0, size
+            u32(sp, static_cast<uint32_t>(r.dur));
+            u32(sp, 0x90000000u);  // starts_with_SAP=1, SAP_type=1
+        }
+        sidx = fullbox("sidx", opt.sidx_v1 ? 1 : 0, 0, sp);
+    }
+    append(out, sidx);
+    if (!sidx_free.empty()) append(out, sidx_free);
+    // Now write fragments with actual absolute offsets.
+    for (size_t fi = 0; fi < frags.size(); ++fi) {
+        FragDesc& fd = frags[fi];
+        const int64_t moof_off = static_cast<int64_t>(out.size());
+        std::vector<uint8_t> probe = build_moof_for(fi, fd, 0, 0, 0);
         const int64_t moof_size = static_cast<int64_t>(probe.size());
-        const int64_t base = opt.explicit_base_offset ? moof_off : moof_off;
-        const int64_t data_offset = (moof_off + moof_size + 8) - base;
-        std::vector<uint8_t> moof = build_with_offset(data_offset);
-        const int64_t mdat_payload_start = moof_off + static_cast<int64_t>(moof.size()) + 8;
+        const int64_t mdat_payload_start = moof_off + moof_size + 8;
+        int64_t base_value = moof_off;
+        int64_t data_offset = moof_size + 8;
+        if (opt.explicit_base_offset && opt.explicit_base_negative) {
+            base_value = mdat_payload_start + 16;
+            data_offset = -16;
+        }
+        std::vector<uint8_t> moof = build_moof_for(fi, fd, moof_off, base_value, data_offset);
+        const int64_t actual_mdat_start = moof_off + static_cast<int64_t>(moof.size()) + 8;
         for (int j = 0; j < fd.count; ++j) {
             const int idx = fd.first + j;
             const int64_t local_off = au_pos[idx] - au_pos[fd.first];
             if (au_ranges) {
-                au_ranges->push_back({mdat_payload_start + local_off, mdat_payload_start + local_off + au_sizes[idx]});
+                au_ranges->push_back({actual_mdat_start + local_off,
+                                      actual_mdat_start + local_off + au_sizes[idx]});
             }
         }
         append(out, moof);
         append(out, fd.mdat);
-    }
-    return out;
+    }    return out;
 }
 
 }  // namespace testmedia

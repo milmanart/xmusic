@@ -235,9 +235,11 @@ inline bool encode_aac_with_encoder(int rate, int channels, const std::vector<in
         std::vector<uint8_t> ud(sz);
         if (sz > 0) got->GetBlob(MF_MT_USER_DATA, ud.data(), sz, &sz);
         got->Release();
-        if (ud.size() < 14) break;
-        asc.assign(ud.end() - 2, ud.end());
-        if (asc.size() < 2) break;
+        // AAC encoder user data: 12-byte MF prefix followed by the full AudioSpecificConfig.
+        if (ud.size() < 14 || ud.size() > 12 + 256) break;
+        asc.assign(ud.begin() + 12, ud.begin() + static_cast<ptrdiff_t>(sz));
+        if (asc.size() < 2 || asc.size() > 256) break;
+        if ((asc[0] >> 3) != 2) break;  // must advertise AAC-LC object type 2 (not silent fallback)
         MFT_OUTPUT_STREAM_INFO esi{};
         if (FAILED(enc->GetOutputStreamInfo(0, &esi))) break;
         enc->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -329,7 +331,10 @@ inline bool encode_aac_with_encoder(int rate, int channels, const std::vector<in
     return ok;
 }
 
-inline AacFixture encoded_fixture(int rate, int channels) {
+// Real encoder fixture for the required four (rate, channels) pairs. Returns false (never substitutes
+// synthetic silence) when the Windows encoder MFT or its ASC output is unavailable.
+inline bool try_encoded_fixture(int rate, int channels, AacFixture* out) {
+    if (!out) return false;
     AacFixture f;
     f.rate = rate;
     f.channels = channels;
@@ -352,20 +357,19 @@ inline AacFixture encoded_fixture(int rate, int channels) {
     }
     std::vector<std::vector<uint8_t>> aus;
     std::vector<uint8_t> asc;
-    if (encode_aac_with_encoder(rate, channels, pcm, frames, aus, asc)) {
-        f.aus = std::move(aus);
-        f.asc = std::move(asc);
-        f.total_decode_frames = static_cast<int64_t>(f.aus.size()) * 1024;
-        // Trim metadata: small delay plus dropping enough tail to leave a partial final block.
-        f.trim_delay_ticks = 128;
-        int64_t pres = static_cast<int64_t>(frames) - 512;
-        if (pres > f.total_decode_frames - f.trim_delay_ticks) pres = f.total_decode_frames - f.trim_delay_ticks;
-        if (pres < f.total_decode_frames - f.trim_delay_ticks - 1024) pres = f.total_decode_frames - f.trim_delay_ticks - 333;
-        f.presentation_frames = pres;
-        f.from_encoder = true;
-        return f;
-    }
-    return synthetic_fixture(rate, channels);
+    if (!encode_aac_with_encoder(rate, channels, pcm, frames, aus, asc)) return false;
+    f.aus = std::move(aus);
+    f.asc = std::move(asc);
+    f.total_decode_frames = static_cast<int64_t>(f.aus.size()) * 1024;
+    // Trim metadata: small delay plus dropping enough tail to leave a partial final block.
+    f.trim_delay_ticks = 128;
+    int64_t pres = static_cast<int64_t>(frames) - 512;
+    if (pres > f.total_decode_frames - f.trim_delay_ticks) pres = f.total_decode_frames - f.trim_delay_ticks;
+    if (pres < f.total_decode_frames - f.trim_delay_ticks - 1024) pres = f.total_decode_frames - f.trim_delay_ticks - 333;
+    f.presentation_frames = pres;
+    f.from_encoder = true;
+    *out = std::move(f);
+    return true;
 }
 
 // Independent MF decode loop (test reference): decodes all AUs sequentially into interleaved stereo s16 at
@@ -562,6 +566,91 @@ inline RefDecode reference_decode(const AacFixture& f) {
     }
     cleanup();
     return res;
+}
+
+// Independent reference conversion to 48 kHz stereo using a 64-tap Kaiser-windowed sinc (beta 12), evaluated
+// at the exact absolute grid position. Deliberately separate from production pcm_convert.cpp.
+inline void reference_convert48(const RefDecode& ref, const AacFixture& f, uint32_t media_timescale,
+                                int64_t trim_origin_ticks, int64_t presentation_frames48,
+                                std::vector<int16_t>& out) {
+    out.assign(static_cast<size_t>(std::max<int64_t>(0, presentation_frames48)) * 2, 0);
+    if (!ref.ok || ref.frames <= 0 || presentation_frames48 <= 0) return;
+    const int rate = f.rate;
+    const double origin = static_cast<double>(trim_origin_ticks) * static_cast<double>(rate) /
+                          static_cast<double>(media_timescale ? media_timescale : rate);
+    constexpr int kHalf = 32;
+    constexpr int kTaps = 2 * kHalf;
+    const double beta = 12.0;
+    auto bessel0 = [](double x) {
+        double sum = 1.0, term = 1.0;
+        const double h = x * 0.5;
+        for (int k = 1; k < 60; ++k) {
+            term *= (h / k) * (h / k);
+            sum += term;
+            if (term < 1e-17 * sum) break;
+        }
+        return sum;
+    };
+    const double ib0 = bessel0(beta);
+    std::vector<double> kernel(kTaps);
+    const int64_t nout = presentation_frames48;
+    const bool direct = (rate == 48000) && (std::fabs(origin - std::floor(origin)) < 1e-12);
+    for (int64_t of = 0; of < nout; ++of) {
+        double l = 0.0, rch = 0.0;
+        if (direct) {
+            const int64_t si = of + static_cast<int64_t>(std::llround(origin));
+            if (si >= 0 && si < ref.frames) {
+                l = ref.pcm[static_cast<size_t>(si) * 2];
+                rch = ref.pcm[static_cast<size_t>(si) * 2 + 1];
+            }
+        } else {
+            const double u = origin + static_cast<double>(of) * static_cast<double>(rate) / 48000.0;
+            const double uf = std::floor(u);
+            const int64_t i0 = static_cast<int64_t>(uf);
+            const double frac = u - uf;
+            double sum = 0.0;
+            for (int t = 0; t < kTaps; ++t) {
+                const double x = static_cast<double>(t - (kHalf - 1)) - frac;
+                double h;
+                if (std::fabs(x) < 1e-12) h = 1.0;
+                else if (std::fabs(x) >= kHalf) h = 0.0;
+                else {
+                    const double pix = 3.14159265358979323846 * x;
+                    const double rr = x / kHalf;
+                    const double win = bessel0(beta * std::sqrt(std::max(0.0, 1.0 - rr * rr))) / ib0;
+                    h = (std::sin(pix) / pix) * win;
+                }
+                kernel[static_cast<size_t>(t)] = h;
+                sum += h;
+            }
+            if (sum != 0.0) for (double& kv : kernel) kv /= sum;
+            const int64_t first = i0 - (kHalf - 1);
+            for (int t = 0; t < kTaps; ++t) {
+                const int64_t si = first + t;
+                if (si < 0 || si >= ref.frames) continue;
+                l += kernel[static_cast<size_t>(t)] * ref.pcm[static_cast<size_t>(si) * 2];
+                rch += kernel[static_cast<size_t>(t)] * ref.pcm[static_cast<size_t>(si) * 2 + 1];
+            }
+        }
+        const double cl = std::max(-32768.0, std::min(32767.0, static_cast<double>(std::lrint(l))));
+        const double cr = std::max(-32768.0, std::min(32767.0, static_cast<double>(std::lrint(rch))));
+        out[static_cast<size_t>(of) * 2] = static_cast<int16_t>(cl);
+        out[static_cast<size_t>(of) * 2 + 1] = static_cast<int16_t>(cr);
+    }
+}
+
+#else  // !_WIN32: portable parser/no-MF target stubs; decode-only tests are skipped explicitly.
+
+inline bool try_encoded_fixture(int, int, AacFixture*) { return false; }
+struct RefDecode {
+    std::vector<int16_t> pcm;
+    int frames = 0;
+    bool ok = false;
+};
+inline RefDecode reference_decode(const AacFixture&) { return {}; }
+inline void reference_convert48(const RefDecode&, const AacFixture&, uint32_t, int64_t, int64_t,
+                                std::vector<int16_t>& out) {
+    out.clear();
 }
 
 #endif  // _WIN32

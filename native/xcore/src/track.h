@@ -58,6 +58,7 @@ public:
     const int64_t id;
     // True once an ISO-BMFF/AAC track header has been accepted (engine-created tracks only).
     bool is_mp4() const { return kind_.load(std::memory_order_acquire) == kKindMp4; }
+    bool belongs_to(const std::shared_ptr<Shared>& sh) const { return sh_.get() == sh.get(); }
 
     // ---- network / control side (any thread) ----
     int feed(int64_t offset, const uint8_t* data, size_t len);
@@ -108,6 +109,8 @@ private:
     bool next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to);
     bool decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx);
     void publish_aac_end_locked(int64_t exact);
+    void mark_error_locked(int code, const char* msg);
+    bool ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done);
     size_t cluster_for_sample_locked(int64_t s) const;
     int64_t cluster_start_locked(size_t i) const;
     bool ensure_parsed_locked(size_t i);
@@ -122,6 +125,7 @@ private:
     Mp4Index mp4_;
     std::atomic<bool> header_done_{false};
     bool error_ = false;
+    int error_code_ = 0;
     std::string error_msg_;
     int64_t need_from_ = 0;
     int64_t need_to_ = 0;
@@ -137,7 +141,12 @@ private:
     bool aac_dec_valid_ = false;
     bool aac_stream_done_ = false;
     bool aac_pending_au_ = false;
+    bool aac_length_proven_ = false;
+    int64_t aac_lead_frames_ = 0;
+    int64_t aac_media_frames_ = 0;  // proven presented media frames at 48 kHz (when aac_length_proven_)
+    uint64_t aac_ctx_instance_ = 0;
     AccessUnit aac_au_;
+    int64_t aac_au_src_pos_ = -1;
     int64_t aac_next_out48_ = -1;   // next track-timeline frame after the last decoder output chunk
     int64_t aac_discard_below_ = 0; // preroll discard boundary on the track timeline
     std::vector<uint8_t> aac_au_bytes_;

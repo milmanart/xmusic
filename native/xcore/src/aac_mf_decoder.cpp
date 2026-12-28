@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -15,6 +16,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -27,103 +31,94 @@ namespace xc {
 namespace {
 
 std::atomic<int> g_fail_factory{0};
+std::atomic<int> g_test_com_fail{0};
 std::atomic<int> g_com_active{0};
+std::atomic<int> g_rate_delta{0};
+std::atomic<int> g_transforms_active{0};
+std::atomic<int> g_samples_active{0};
+std::atomic<int> g_buffers_active{0};
+std::atomic<int> g_module_loaded{0};
+thread_local int t_mta_depth = 0;
 
-struct ComScope {
-    bool ok = false;
-    ComScope() {
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (SUCCEEDED(hr)) {
-            ok = true;
-            g_com_active.fetch_add(1, std::memory_order_acq_rel);
-        }
+template <typename T>
+struct ComPtr {
+    T* p = nullptr;
+    ComPtr() = default;
+    explicit ComPtr(T* x) : p(x) {}
+    ~ComPtr() { reset(); }
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+    void reset(T* x = nullptr) {
+        if (p) p->Release();
+        p = x;
     }
-    ~ComScope() {
-        if (ok) {
-            g_com_active.fetch_sub(1, std::memory_order_acq_rel);
-            CoUninitialize();
-        }
+    T* get() const { return p; }
+    T* operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    T** put() {
+        reset();
+        return &p;
     }
-    ComScope(const ComScope&) = delete;
-    ComScope& operator=(const ComScope&) = delete;
 };
 
-using FnStartup = HRESULT(WINAPI*)(ULONG, DWORD);
-using FnShutdown = HRESULT(WINAPI*)();
-using FnCreateMediaType = HRESULT(WINAPI*)(IMFMediaType**);
-using FnCreateSample = HRESULT(WINAPI*)(IMFSample**);
-using FnCreateMemoryBuffer = HRESULT(WINAPI*)(DWORD, IMFMediaBuffer**);
-
-struct MfApi {
-    HMODULE mod = nullptr;
-    FnStartup startup = nullptr;
-    FnShutdown shutdown = nullptr;
-    FnCreateMediaType create_media_type = nullptr;
-    FnCreateSample create_sample = nullptr;
-    FnCreateMemoryBuffer create_buffer = nullptr;
-    bool ok = false;
+struct SampleRef {
+    IMFSample* p = nullptr;
+    bool counted = false;
+    SampleRef() = default;
+    ~SampleRef() { reset(); }
+    void reset() {
+        if (p) {
+            p->Release();
+            if (counted) g_samples_active.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        p = nullptr;
+        counted = false;
+    }
+    bool create(struct MfApi& api);
+    IMFSample* get() const { return p; }
+    IMFSample* operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
 };
 
-MfApi& mf_api() {
-    static MfApi api;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        // No static mfplat/mf/mfreadwrite import: resolve runtime entry points from system32 only.
-        HMODULE m = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!m) return;
-        api.mod = m;
-        api.startup = reinterpret_cast<FnStartup>(reinterpret_cast<void*>(GetProcAddress(m, "MFStartup")));
-        api.shutdown = reinterpret_cast<FnShutdown>(reinterpret_cast<void*>(GetProcAddress(m, "MFShutdown")));
-        api.create_media_type = reinterpret_cast<FnCreateMediaType>(
-            reinterpret_cast<void*>(GetProcAddress(m, "MFCreateMediaType")));
-        api.create_sample =
-            reinterpret_cast<FnCreateSample>(reinterpret_cast<void*>(GetProcAddress(m, "MFCreateSample")));
-        api.create_buffer = reinterpret_cast<FnCreateMemoryBuffer>(
-            reinterpret_cast<void*>(GetProcAddress(m, "MFCreateMemoryBuffer")));
-        api.ok = api.startup && api.shutdown && api.create_media_type && api.create_sample && api.create_buffer;
-    });
-    return api;
-}
-
-std::mutex g_mf_mu;
-int g_mf_refs = 0;
-bool g_mf_started = false;
-
-bool acquire_mf() {
-    MfApi& api = mf_api();
-    if (!api.ok) return false;
-    std::lock_guard<std::mutex> lk(g_mf_mu);
-    if (g_mf_refs == 0) {
-        HRESULT hr = api.startup(MF_VERSION, MFSTARTUP_LITE);
-        if (FAILED(hr)) return false;
-        g_mf_started = true;
+struct BufferRef {
+    IMFMediaBuffer* p = nullptr;
+    bool counted = false;
+    BufferRef() = default;
+    ~BufferRef() { reset(); }
+    void reset() {
+        if (p) {
+            p->Release();
+            if (counted) g_buffers_active.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        p = nullptr;
+        counted = false;
     }
-    ++g_mf_refs;
-    return true;
-}
+    bool create(struct MfApi& api, DWORD cap, DWORD alignment);
+    IMFMediaBuffer* get() const { return p; }
+    IMFMediaBuffer* operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
 
-void release_mf() {
-    std::lock_guard<std::mutex> lk(g_mf_mu);
-    if (g_mf_refs <= 0) return;
-    if (--g_mf_refs == 0 && g_mf_started) {
-        MfApi& api = mf_api();
-        if (api.ok && api.shutdown) api.shutdown();
-        g_mf_started = false;
+struct BufferLock {
+    IMFMediaBuffer* b = nullptr;
+    BYTE* data = nullptr;
+    DWORD max_len = 0;
+    DWORD cur_len = 0;
+    bool locked = false;
+    bool acquire(IMFMediaBuffer* buf) {
+        b = buf;
+        if (!b) return false;
+        if (FAILED(b->Lock(&data, &max_len, &cur_len))) {
+            b = nullptr;
+            return false;
+        }
+        locked = true;
+        return true;
     }
-}
-
-bool ticks_to_100ns(int64_t ticks, uint32_t timescale, LONGLONG* out) {
-    if (!out || timescale == 0 || ticks < 0) return false;
-    const int64_t q = ticks / timescale;
-    const int64_t r = ticks % timescale;
-    if (q > INT64_MAX / 10000000LL) return false;
-    const int64_t qh = q * 10000000LL;
-    const int64_t rh_num = r * 10000000LL;  // r < 2^32, *1e7 < 4.3e16 fits int64
-    const int64_t add = (rh_num + static_cast<int64_t>(timescale) / 2) / static_cast<int64_t>(timescale);
-    if (qh > INT64_MAX - add) return false;
-    *out = static_cast<LONGLONG>(qh + add);
-    return true;
-}
+    ~BufferLock() {
+        if (locked && b) b->Unlock();
+    }
+};
 
 std::vector<uint8_t> make_lc_asc(int rate, int channels) {
     static const int rates[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
@@ -141,10 +136,10 @@ std::vector<uint8_t> make_lc_asc(int rate, int channels) {
             ++nb;
         }
     };
-    put(2, 5);                                      // AAC-LC
+    put(2, 5);
     put(static_cast<uint32_t>(sfi), 4);
     put(static_cast<uint32_t>(channels), 4);
-    put(0, 1); put(0, 1); put(0, 1);               // GASpecificConfig: frameLength 1024, no core, no ext
+    put(0, 1); put(0, 1); put(0, 1);
     while (bits && nb % 8 != 0) { bits <<= 1; ++nb; }
     std::vector<uint8_t> out(static_cast<size_t>(nb / 8), 0);
     for (int i = 0; i < nb; ++i) {
@@ -165,28 +160,154 @@ std::vector<uint8_t> silent_lc_stereo_au() {
             if (++n == 8) { bytes.push_back(cur); cur = 0; n = 0; }
         }
     };
-    put(1, 3);    // ID_CPE
-    put(0, 4);    // element_instance_tag
-    put(0, 1);    // common_window
+    put(1, 3);
+    put(0, 4);
+    put(0, 1);
     for (int ch = 0; ch < 2; ++ch) {
-        put(100, 8);  // global_gain
-        put(0, 1);    // ics_reserved_bit
-        put(0, 2);    // window_sequence ONLY_LONG
-        put(0, 1);    // window_shape
-        put(0, 6);    // max_sfb = 0 (all zero spectral data)
-        put(0, 1);    // predictor_data_present
-        put(0, 1);    // pulse_data_present
-        put(0, 1);    // tns_data_present
-        put(0, 1);    // gain_control_data_present
+        put(100, 8);
+        put(0, 1); put(0, 2); put(0, 1);
+        put(0, 6); put(0, 1);
+        put(0, 1); put(0, 1); put(0, 1);
     }
-    put(7, 3);    // ID_END
+    put(7, 3);
     if (n > 0) bytes.push_back(static_cast<uint8_t>(cur << (8 - n)));
     return bytes;
 }
 
-// Low-level MFT session. Owned by DecoderContext (or a probe thread).
+using FnStartup = HRESULT(WINAPI*)(ULONG, DWORD);
+using FnShutdown = HRESULT(WINAPI*)();
+using FnCreateMediaType = HRESULT(WINAPI*)(IMFMediaType**);
+using FnCreateSample = HRESULT(WINAPI*)(IMFSample**);
+using FnCreateMemoryBuffer = HRESULT(WINAPI*)(DWORD, IMFMediaBuffer**);
+using FnCreateAlignedMemoryBuffer = HRESULT(WINAPI*)(DWORD, DWORD, IMFMediaBuffer**);
+
+struct MfApi {
+    HMODULE mod = nullptr;
+    FnStartup startup = nullptr;
+    FnShutdown shutdown = nullptr;
+    FnCreateMediaType create_media_type = nullptr;
+    FnCreateSample create_sample = nullptr;
+    FnCreateMemoryBuffer create_buffer = nullptr;
+    FnCreateAlignedMemoryBuffer create_aligned_buffer = nullptr;
+    bool ok = false;
+};
+
+MfApi g_api;
+std::mutex g_mf_mu;
+int g_mf_refs = 0;
+bool g_mf_started = false;
+
+void clear_api_locked() {
+    g_api = MfApi{};
+    g_module_loaded.store(0, std::memory_order_release);
+}
+
+bool load_api_locked() {
+    if (g_api.ok && g_api.mod) return true;
+    if (g_api.mod) {
+        FreeLibrary(g_api.mod);
+        clear_api_locked();
+    }
+    HMODULE m = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!m) return false;
+    auto get = [&](const char* name) -> FARPROC { return GetProcAddress(m, name); };
+    g_api.mod = m;
+    g_api.startup = reinterpret_cast<FnStartup>(reinterpret_cast<void*>(get("MFStartup")));
+    g_api.shutdown = reinterpret_cast<FnShutdown>(reinterpret_cast<void*>(get("MFShutdown")));
+    g_api.create_media_type =
+        reinterpret_cast<FnCreateMediaType>(reinterpret_cast<void*>(get("MFCreateMediaType")));
+    g_api.create_sample = reinterpret_cast<FnCreateSample>(reinterpret_cast<void*>(get("MFCreateSample")));
+    g_api.create_buffer =
+        reinterpret_cast<FnCreateMemoryBuffer>(reinterpret_cast<void*>(get("MFCreateMemoryBuffer")));
+    g_api.create_aligned_buffer = reinterpret_cast<FnCreateAlignedMemoryBuffer>(
+        reinterpret_cast<void*>(get("MFCreateAlignedMemoryBuffer")));
+    g_api.ok = g_api.startup && g_api.shutdown && g_api.create_media_type && g_api.create_sample &&
+               g_api.create_buffer;
+    if (!g_api.ok) {
+        // Never pin a module handle on symbol failure; a later retry can load cleanly.
+        FreeLibrary(m);
+        clear_api_locked();
+        return false;
+    }
+    g_module_loaded.store(1, std::memory_order_release);
+    return true;
+}
+
+void unload_api_locked() {
+    if (g_api.mod) FreeLibrary(g_api.mod);
+    clear_api_locked();
+}
+
+bool acquire_mf() {
+    std::lock_guard<std::mutex> lk(g_mf_mu);
+    if (g_mf_refs == 0) {
+        if (!load_api_locked()) return false;
+        HRESULT hr = g_api.startup(MF_VERSION, MFSTARTUP_LITE);
+        if (FAILED(hr)) {
+            unload_api_locked();
+            return false;
+        }
+        g_mf_started = true;
+    }
+    ++g_mf_refs;
+    return true;
+}
+
+void release_mf() {
+    std::lock_guard<std::mutex> lk(g_mf_mu);
+    if (g_mf_refs <= 0) return;
+    if (--g_mf_refs == 0) {
+        if (g_mf_started && g_api.ok && g_api.shutdown) g_api.shutdown();
+        g_mf_started = false;
+        unload_api_locked();
+    }
+}
+
+bool SampleRef::create(MfApi& api) {
+    reset();
+    if (FAILED(api.create_sample(&p)) || !p) {
+        p = nullptr;
+        return false;
+    }
+    counted = true;
+    g_samples_active.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+bool BufferRef::create(MfApi& api, DWORD cap, DWORD alignment) {
+    reset();
+    HRESULT hr = E_FAIL;
+    if (alignment > 1) {
+        if (!api.create_aligned_buffer) return false;
+        hr = api.create_aligned_buffer(cap, alignment, &p);
+    } else {
+        hr = api.create_buffer(cap, &p);
+    }
+    if (FAILED(hr) || !p) {
+        p = nullptr;
+        return false;
+    }
+    counted = true;
+    g_buffers_active.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+bool ticks_to_100ns(int64_t ticks, uint32_t timescale, LONGLONG* out) {
+    if (!out || timescale == 0 || ticks < 0) return false;
+    const int64_t q = ticks / timescale;
+    const int64_t r = ticks % timescale;
+    if (q > INT64_MAX / 10000000LL) return false;
+    const int64_t qh = q * 10000000LL;
+    const int64_t rh_num = r * 10000000LL;
+    const int64_t add = (rh_num + static_cast<int64_t>(timescale) / 2) / static_cast<int64_t>(timescale);
+    if (qh > INT64_MAX - add) return false;
+    *out = static_cast<LONGLONG>(qh + add);
+    return true;
+}
+
+// Low-level MFT session. The owning thread must hold an active MtaThreadScope; the module handle is tied to
+// the synchronized process lease and unloaded when the last lease is released.
 struct MfState {
-    ComScope com;  // declared first: destroyed last, after MFT release and MFShutdown lease release
     IMFTransform* mft = nullptr;
     bool lease = false;
     bool streaming = false;
@@ -196,18 +317,29 @@ struct MfState {
     AacConfig cfg;
     bool have_cfg = false;
     std::string err;
+    DecoderErrorKind err_kind = DecoderErrorKind::None;
 
     ~MfState() { cleanup(); }
 
-    void cleanup() {
+    void set_err(DecoderErrorKind k, const char* msg) {
+        err_kind = k;
+        err = msg ? msg : "MF failure";
+    }
+
+    void release_transform() {
         if (mft) {
             mft->Release();
             mft = nullptr;
+            g_transforms_active.fetch_sub(1, std::memory_order_acq_rel);
         }
         streaming = false;
         out_float = false;
         out_rate = 0;
         out_channels = 0;
+    }
+
+    void cleanup() {
+        release_transform();
         if (lease) {
             release_mf();
             lease = false;
@@ -216,109 +348,13 @@ struct MfState {
 
     void reset_stream() {
         if (mft) {
-            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            mft->Release();
-            mft = nullptr;
-        }
-        streaming = false;
-        out_float = false;
-        out_rate = 0;
-        out_channels = 0;
-    }
-
-    bool configure(const AacConfig& c, std::string* e) {
-        if (c.sample_rate < 8000 || c.sample_rate > 48000 || (c.channels != 1 && c.channels != 2) ||
-            c.asc_len < 2 || c.asc_len > 256) {
-            if (e) *e = "invalid AAC config";
-            return false;
-        }
-        reset_stream();
-        cfg = c;
-        have_cfg = true;
-        return true;
-    }
-
-    bool build_input_type(IMFMediaType** out_mt) {
-        MfApi& api = mf_api();
-        IMFMediaType* mt = nullptr;
-        HRESULT hr = api.create_media_type(&mt);
-        if (FAILED(hr) || !mt) return false;
-        auto fail = [&]() {
-            mt->Release();
-            return false;
-        };
-        if (FAILED(mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio))) return fail();
-        if (FAILED(mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC))) return fail();
-        if (FAILED(mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(cfg.sample_rate)))) return fail();
-        if (FAILED(mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.channels)))) return fail();
-        if (FAILED(mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16))) return fail();
-        if (FAILED(mt->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0))) return fail();  // raw payload
-        if (FAILED(mt->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29))) return fail();
-        // HEAACWAVEINFO bytes following WAVEFORMATEX, followed by the full ASC.
-        uint8_t ud[12 + 256] = {0};
-        ud[0] = 0; ud[1] = 0;          // wPayloadType = 0 (raw)
-        ud[2] = 0x29; ud[3] = 0;       // wAudioProfileLevelIndication = LC
-        ud[4] = 0; ud[5] = 0;          // wStructType
-        ud[6] = 0; ud[7] = 0;          // wReserved1
-        ud[8] = ud[9] = ud[10] = ud[11] = 0;  // dwReserved2
-        std::memcpy(ud + 12, cfg.asc, cfg.asc_len);
-        if (FAILED(mt->SetBlob(MF_MT_USER_DATA, ud, static_cast<UINT32>(12 + cfg.asc_len)))) return fail();
-        *out_mt = mt;
-        return true;
-    }
-
-    bool select_output_type() {
-        auto pick = [&](bool want_pcm16) -> IMFMediaType* {
-            for (DWORD i = 0;; ++i) {
-                IMFMediaType* mt = nullptr;
-                HRESULT hr = mft->GetOutputAvailableType(0, i, &mt);
-                if (FAILED(hr) || !mt) break;
-                GUID sub{};
-                UINT32 bits = 0, rate = 0, ch = 0;
-                mt->GetGUID(MF_MT_SUBTYPE, &sub);
-                mt->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
-                mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-                mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-                const bool match = want_pcm16 ? (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16)
-                                              : (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32);
-                if (match && rate == static_cast<UINT32>(cfg.sample_rate) &&
-                    ch == static_cast<UINT32>(cfg.channels)) {
-                    return mt;
-                }
-                mt->Release();
+            if (streaming) {
+                mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             }
-            return nullptr;
-        };
-        IMFMediaType* chosen = pick(true);
-        if (!chosen) chosen = pick(false);
-        if (!chosen) return false;
-        HRESULT hr = mft->SetOutputType(0, chosen, 0);
-        chosen->Release();
-        if (FAILED(hr)) return false;
-        IMFMediaType* cur = nullptr;
-        if (FAILED(mft->GetOutputCurrentType(0, &cur)) || !cur) return false;
-        GUID sub{};
-        UINT32 bits = 0, rate = 0, ch = 0;
-        cur->GetGUID(MF_MT_SUBTYPE, &sub);
-        cur->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
-        cur->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-        cur->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-        cur->Release();
-        if (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16) {
-            out_float = false;
-        } else if (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32) {
-            out_float = true;
-        } else {
-            return false;
+            release_transform();
         }
-        if (rate != static_cast<UINT32>(cfg.sample_rate) || ch != static_cast<UINT32>(cfg.channels)) {
-            // A stream change that invalidates the established timeline fails this representation.
-            return false;
-        }
-        out_rate = static_cast<int>(rate);
-        out_channels = static_cast<int>(ch);
-        return true;
     }
 
     void fail_stream() {
@@ -329,143 +365,268 @@ struct MfState {
         }
     }
 
+    bool configure(const AacConfig& c, std::string* e, DecoderErrorKind* kind) {
+        if (c.sample_rate < 8000 || c.sample_rate > 48000 || (c.channels != 1 && c.channels != 2) ||
+            c.asc_len < 2 || c.asc_len > 256) {
+            if (e) *e = "invalid AAC config";
+            if (kind) *kind = DecoderErrorKind::Invalid;
+            return false;
+        }
+        reset_stream();
+        cfg = c;
+        have_cfg = true;
+        err.clear();
+        err_kind = DecoderErrorKind::None;
+        if (kind) *kind = DecoderErrorKind::None;
+        return true;
+    }
+
+    bool build_input_type(ComPtr<IMFMediaType>& out_mt) {
+        if (!g_api.ok) return false;
+        IMFMediaType* mt = nullptr;
+        if (FAILED(g_api.create_media_type(&mt)) || !mt) return false;
+        out_mt.reset(mt);
+        if (FAILED(mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio))) return false;
+        if (FAILED(mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC))) return false;
+        if (FAILED(mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(cfg.sample_rate)))) return false;
+        if (FAILED(mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.channels)))) return false;
+        if (FAILED(mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16))) return false;
+        if (FAILED(mt->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0))) return false;
+        if (FAILED(mt->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29))) return false;
+        uint8_t ud[12 + 256] = {0};
+        ud[2] = 0x29;  // LC profile level indication
+        std::memcpy(ud + 12, cfg.asc, cfg.asc_len);
+        if (FAILED(mt->SetBlob(MF_MT_USER_DATA, ud, static_cast<UINT32>(12 + cfg.asc_len)))) return false;
+        return true;
+    }
+
+    bool select_output_type() {
+        const UINT32 want_rate = static_cast<UINT32>(cfg.sample_rate + g_rate_delta.load(std::memory_order_acquire));
+        auto pick = [&](bool want_pcm16) -> IMFMediaType* {
+            for (DWORD i = 0;; ++i) {
+                IMFMediaType* mt = nullptr;
+                if (FAILED(mft->GetOutputAvailableType(0, i, &mt)) || !mt) break;
+                GUID sub{};
+                UINT32 bits = 0, rate = 0, ch = 0;
+                mt->GetGUID(MF_MT_SUBTYPE, &sub);
+                mt->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+                mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+                mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+                const bool match = want_pcm16 ? (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16)
+                                              : (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32);
+                if (match && rate == want_rate && ch == static_cast<UINT32>(cfg.channels)) return mt;
+                mt->Release();
+            }
+            return nullptr;
+        };
+        IMFMediaType* chosen = pick(true);
+        if (!chosen) chosen = pick(false);
+        if (!chosen) {
+            set_err(DecoderErrorKind::Unsupported, "no matching PCM output type");
+            return false;
+        }
+        const HRESULT set_hr = mft->SetOutputType(0, chosen, 0);
+        chosen->Release();
+        if (FAILED(set_hr)) {
+            set_err(DecoderErrorKind::Unsupported, "SetOutputType failed");
+            return false;
+        }
+        ComPtr<IMFMediaType> cur;
+        if (FAILED(mft->GetOutputCurrentType(0, cur.put())) || !cur) {
+            set_err(DecoderErrorKind::Runtime, "GetOutputCurrentType failed");
+            return false;
+        }
+        GUID sub{};
+        UINT32 bits = 0, rate = 0, ch = 0;
+        cur->GetGUID(MF_MT_SUBTYPE, &sub);
+        cur->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+        cur->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+        cur->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+        bool is_float = false;
+        if (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16) is_float = false;
+        else if (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32) is_float = true;
+        else {
+            set_err(DecoderErrorKind::Unsupported, "unsupported negotiated PCM subtype");
+            return false;
+        }
+        if (rate != static_cast<UINT32>(cfg.sample_rate) || ch != static_cast<UINT32>(cfg.channels)) {
+            set_err(DecoderErrorKind::Unsupported, "negotiated rate/channel change invalidates timeline");
+            return false;
+        }
+        out_float = is_float;
+        out_rate = static_cast<int>(rate);
+        out_channels = static_cast<int>(ch);
+        return true;
+    }
+
     bool ensure_stream() {
         if (mft) return true;
-        if (!have_cfg) { err = "not configured"; return false; }
+        if (!have_cfg) {
+            set_err(DecoderErrorKind::Invalid, "not configured");
+            return false;
+        }
+        if (!mta_thread_active()) {
+            set_err(DecoderErrorKind::Runtime, "COM MTA not initialized");
+            return false;
+        }
         if (!lease) {
-            if (!acquire_mf()) { err = "MFStartup unavailable"; return false; }
+            if (!acquire_mf()) {
+                set_err(DecoderErrorKind::Runtime, "MFStartup unavailable");
+                return false;
+            }
             lease = true;
         }
-        if (!com.ok) { err = "COM unavailable"; fail_stream(); return false; }
-        if (g_fail_factory.load(std::memory_order_acquire)) { err = "MF factory failure"; fail_stream(); return false; }
+        if (g_fail_factory.load(std::memory_order_acquire)) {
+            set_err(DecoderErrorKind::Runtime, "MF factory failure");
+            fail_stream();
+            return false;
+        }
         IMFTransform* t = nullptr;
         HRESULT hr = CoCreateInstance(CLSID_CMSAACDecMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&t));
         if (FAILED(hr) || !t) {
-            err = "CoCreateInstance AAC decoder failed";
+            set_err(DecoderErrorKind::Runtime, "CoCreateInstance AAC decoder failed");
             fail_stream();
             return false;
         }
         mft = t;
-        IMFMediaType* in_mt = nullptr;
-        if (!build_input_type(&in_mt)) {
-            err = "MFCreateMediaType AAC input failed";
+        g_transforms_active.fetch_add(1, std::memory_order_acq_rel);
+        ComPtr<IMFMediaType> in_mt;
+        if (!build_input_type(in_mt)) {
+            set_err(DecoderErrorKind::Runtime, "MFCreateMediaType AAC input failed");
             fail_stream();
             return false;
         }
-        hr = mft->SetInputType(0, in_mt, 0);
-        in_mt->Release();
+        hr = mft->SetInputType(0, in_mt.get(), 0);
         if (FAILED(hr)) {
-            err = "SetInputType AAC failed";
+            set_err(DecoderErrorKind::Unsupported, "SetInputType AAC failed");
             fail_stream();
             return false;
         }
         if (!select_output_type()) {
-            err = "no PCM output type";
             fail_stream();
             return false;
         }
         hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         if (SUCCEEDED(hr)) hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         if (FAILED(hr)) {
-            err = "MF streaming messages failed";
+            set_err(DecoderErrorKind::Runtime, "MF streaming messages failed");
             fail_stream();
             return false;
         }
         streaming = true;
+        err_kind = DecoderErrorKind::None;
         return true;
     }
 
     bool append_sample(IMFSample* sample, std::vector<int16_t>& dst) {
         if (!sample) return true;
-        IMFMediaBuffer* buf = nullptr;
-        if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) return false;
-        BYTE* data = nullptr;
-        DWORD max_len = 0, cur_len = 0;
-        if (FAILED(buf->Lock(&data, &max_len, &cur_len))) {
-            buf->Release();
+        ComPtr<IMFMediaBuffer> buf;
+        if (FAILED(sample->ConvertToContiguousBuffer(buf.put())) || !buf) {
+            set_err(DecoderErrorKind::Runtime, "ConvertToContiguousBuffer failed");
             return false;
         }
-        bool ok = true;
-        if (cur_len > 0) {
+        BufferLock lock;
+        if (!lock.acquire(buf.get())) {
+            set_err(DecoderErrorKind::Runtime, "buffer lock failed");
+            return false;
+        }
+        if (lock.cur_len > 0) {
             if (out_channels != 1 && out_channels != 2) {
-                ok = false;
-            } else if (out_float) {
-                const size_t frames = cur_len / (static_cast<size_t>(out_channels) * sizeof(float));
-                pcm_float_to_s16_stereo(reinterpret_cast<const float*>(data), out_channels, frames, dst);
+                set_err(DecoderErrorKind::Unsupported, "unsupported output channels");
+                return false;
+            }
+            const size_t bytes_per_sample = out_float ? sizeof(float) : sizeof(int16_t);
+            const size_t frame_bytes = bytes_per_sample * static_cast<size_t>(out_channels);
+            if (lock.cur_len % frame_bytes != 0) {
+                set_err(DecoderErrorKind::Invalid, "partial PCM frame");
+                return false;
+            }
+            const size_t frames = lock.cur_len / frame_bytes;
+            // BufferLock unlocks on any exception; ComPtr releases the buffer.
+            if (out_float) {
+                pcm_float_to_s16_stereo(reinterpret_cast<const float*>(lock.data), out_channels, frames, dst);
             } else {
-                const size_t frames = cur_len / (static_cast<size_t>(out_channels) * sizeof(int16_t));
-                pcm_s16_to_stereo(reinterpret_cast<const int16_t*>(data), out_channels, frames, dst);
+                pcm_s16_to_stereo(reinterpret_cast<const int16_t*>(lock.data), out_channels, frames, dst);
             }
         }
-        buf->Unlock();
-        buf->Release();
-        return ok;
+        return true;
     }
 
     bool pull_output(std::vector<int16_t>& dst) {
-        MfApi& api = mf_api();
+        if (!mft || !g_api.ok) {
+            set_err(DecoderErrorKind::Runtime, "MF transform missing");
+            return false;
+        }
+        int stream_changes = 0;
         for (int guard = 0; guard < 100000; ++guard) {
             MFT_OUTPUT_STREAM_INFO si{};
             if (FAILED(mft->GetOutputStreamInfo(0, &si))) {
-                err = "GetOutputStreamInfo failed";
+                set_err(DecoderErrorKind::Runtime, "GetOutputStreamInfo failed");
                 return false;
             }
             MFT_OUTPUT_DATA_BUFFER ob{};
             ob.dwStreamID = 0;
-            IMFSample* provided = nullptr;
+            SampleRef provided;
             if (!(si.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
-                if (FAILED(api.create_sample(&provided)) || !provided) {
-                    err = "MFCreateSample failed";
+                if (!provided.create(g_api)) {
+                    set_err(DecoderErrorKind::Runtime, "MFCreateSample failed");
                     return false;
                 }
-                IMFMediaBuffer* mb = nullptr;
-                DWORD cap = si.cbSize ? si.cbSize : 65536;
-                if (FAILED(api.create_buffer(cap, &mb)) || !mb) {
-                    provided->Release();
-                    err = "MFCreateMemoryBuffer failed";
+                BufferRef mb;
+                const DWORD cap = si.cbSize ? si.cbSize : 65536;
+                if (!mb.create(g_api, cap, si.cbAlignment)) {
+                    set_err(DecoderErrorKind::Runtime, "MFCreateMemoryBuffer failed");
                     return false;
                 }
-                HRESULT ahr = provided->AddBuffer(mb);
-                mb->Release();
+                const HRESULT ahr = provided->AddBuffer(mb.get());
+                mb.reset();
                 if (FAILED(ahr)) {
-                    provided->Release();
-                    err = "AddBuffer failed";
+                    set_err(DecoderErrorKind::Runtime, "AddBuffer failed");
                     return false;
                 }
-                ob.pSample = provided;
+                ob.pSample = provided.get();
             }
             DWORD status = 0;
             HRESULT hr = mft->ProcessOutput(0, 1, &ob, &status);
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                if (ob.pSample) ob.pSample->Release();
+                if (ob.pSample && ob.pSample != provided.get()) ob.pSample->Release();
                 if (ob.pEvents) ob.pEvents->Release();
+                provided.reset();
                 return true;
             }
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                if (ob.pSample) ob.pSample->Release();
+                if (ob.pSample && ob.pSample != provided.get()) ob.pSample->Release();
                 if (ob.pEvents) ob.pEvents->Release();
-                if (!select_output_type()) {
-                    err = "stream change rejected";
+                provided.reset();
+                if (++stream_changes > 8) {
+                    set_err(DecoderErrorKind::Unsupported, "unbounded stream changes");
                     return false;
                 }
+                if (!select_output_type()) return false;
                 continue;
             }
             if (FAILED(hr)) {
-                if (ob.pSample) ob.pSample->Release();
+                if (ob.pSample && ob.pSample != provided.get()) ob.pSample->Release();
                 if (ob.pEvents) ob.pEvents->Release();
-                err = "ProcessOutput failed";
+                provided.reset();
+                set_err(DecoderErrorKind::Invalid, "ProcessOutput failed");
                 return false;
             }
-            // Event collections (MF_EVENT_FLAG_*) and samples are released every time.
-            const bool ok = append_sample(ob.pSample, dst);
-            if (ob.pSample) ob.pSample->Release();
+            bool ok = true;
+            try {
+                ok = append_sample(ob.pSample, dst);
+            } catch (...) {
+                if (ob.pSample && ob.pSample != provided.get()) ob.pSample->Release();
+                if (ob.pEvents) ob.pEvents->Release();
+                provided.reset();
+                throw;
+            }
+            if (ob.pSample && ob.pSample != provided.get()) ob.pSample->Release();
             if (ob.pEvents) ob.pEvents->Release();
-            if (!ok) {
-                err = "PCM conversion failed";
-                return false;
-            }
+            provided.reset();
+            if (!ok) return false;
         }
-        err = "ProcessOutput loop bound";
+        set_err(DecoderErrorKind::Runtime, "ProcessOutput loop bound");
         return false;
     }
 
@@ -473,83 +634,139 @@ struct MfState {
                  std::vector<int16_t>& out) {
         if (!ensure_stream()) return false;
         if (!data || len == 0) {
-            err = "empty AU";
+            set_err(DecoderErrorKind::Invalid, "empty AU");
             return false;
         }
-        MfApi& api = mf_api();
+        if (!g_api.ok) {
+            set_err(DecoderErrorKind::Runtime, "MF API missing");
+            return false;
+        }
         LONGLONG ts = 0, dur = 0;
         if (!ticks_to_100ns(dts_ticks, timescale, &ts)) {
-            err = "timestamp overflow";
+            set_err(DecoderErrorKind::Invalid, "timestamp overflow");
             return false;
         }
-        bool have_dur = ticks_to_100ns(duration_ticks, timescale, &dur);
+        const bool have_dur = ticks_to_100ns(duration_ticks, timescale, &dur);
         for (int attempt = 0; attempt < 8; ++attempt) {
-            IMFSample* sample = nullptr;
-            if (FAILED(api.create_sample(&sample)) || !sample) {
-                err = "MFCreateSample failed";
+            SampleRef sample;
+            if (!sample.create(g_api)) {
+                set_err(DecoderErrorKind::Runtime, "MFCreateSample failed");
                 return false;
             }
-            IMFMediaBuffer* mb = nullptr;
-            if (FAILED(api.create_buffer(len, &mb)) || !mb) {
-                sample->Release();
-                err = "MFCreateMemoryBuffer failed";
+            BufferRef mb;
+            if (!mb.create(g_api, len, 0)) {
+                set_err(DecoderErrorKind::Runtime, "MFCreateMemoryBuffer failed");
                 return false;
             }
-            BYTE* dst = nullptr;
-            DWORD cap = 0, cur = 0;
-            if (FAILED(mb->Lock(&dst, &cap, &cur)) || cap < len) {
-                mb->Release();
-                sample->Release();
-                err = "buffer lock failed";
+            {
+                BufferLock lock;
+                if (!lock.acquire(mb.get()) || lock.max_len < len) {
+                    set_err(DecoderErrorKind::Runtime, "buffer lock failed");
+                    return false;
+                }
+                std::memcpy(lock.data, data, len);
+            }
+            if (FAILED(mb->SetCurrentLength(len))) {
+                set_err(DecoderErrorKind::Runtime, "SetCurrentLength failed");
                 return false;
             }
-            std::memcpy(dst, data, len);
-            mb->Unlock();
-            mb->SetCurrentLength(len);
-            HRESULT hr = sample->AddBuffer(mb);
-            mb->Release();
-            if (FAILED(hr)) {
-                sample->Release();
-                err = "AddBuffer failed";
+            const HRESULT ahr = sample->AddBuffer(mb.get());
+            mb.reset();
+            if (FAILED(ahr)) {
+                set_err(DecoderErrorKind::Runtime, "AddBuffer failed");
                 return false;
             }
-            sample->SetSampleTime(ts);
-            if (have_dur) sample->SetSampleDuration(dur);
-            sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
-            hr = mft->ProcessInput(0, sample, 0);
-            sample->Release();
+            if (FAILED(sample->SetSampleTime(ts))) {
+                set_err(DecoderErrorKind::Runtime, "SetSampleTime failed");
+                return false;
+            }
+            if (have_dur && FAILED(sample->SetSampleDuration(dur))) {
+                set_err(DecoderErrorKind::Runtime, "SetSampleDuration failed");
+                return false;
+            }
+            if (FAILED(sample->SetUINT32(MFSampleExtension_CleanPoint, 1))) {
+                set_err(DecoderErrorKind::Runtime, "SetUINT32 clean point failed");
+                return false;
+            }
+            HRESULT hr = mft->ProcessInput(0, sample.get(), 0);
+            sample.reset();
             if (hr == MF_E_NOTACCEPTING) {
-                // Retry the same AU after draining the buffered output.
                 if (!pull_output(out)) return false;
                 continue;
             }
             if (FAILED(hr)) {
-                err = "ProcessInput failed";
+                set_err(DecoderErrorKind::Invalid, "ProcessInput failed");
                 return false;
             }
             return pull_output(out);
         }
-        err = "ProcessInput NOTACCEPTING bounded";
+        set_err(DecoderErrorKind::Invalid, "ProcessInput NOTACCEPTING bounded");
         return false;
     }
 
     bool finish_stream(std::vector<int16_t>& out) {
         if (!mft) return true;
-        HRESULT hr = mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        if (FAILED(hr)) { err = "DRAIN failed"; return false; }
-        if (!pull_output(out)) return false;
-        hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-        if (FAILED(hr)) { err = "END_OF_STREAM failed"; return false; }
-        if (!pull_output(out)) return false;
+        // Protocol order: EOS -> DRAIN -> pull until NEED_MORE_INPUT -> END_STREAMING.
+        HRESULT hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        if (FAILED(hr)) {
+            set_err(DecoderErrorKind::Runtime, "END_OF_STREAM failed");
+            release_transform();
+            return false;
+        }
+        hr = mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        if (FAILED(hr)) {
+            set_err(DecoderErrorKind::Runtime, "DRAIN failed");
+            release_transform();
+            return false;
+        }
+        if (!pull_output(out)) {
+            release_transform();
+            return false;
+        }
         mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-        mft->Release();
-        mft = nullptr;
-        streaming = false;
+        release_transform();
         return true;
     }
 };
 
 }  // namespace
+
+MtaThreadScope::MtaThreadScope() {
+    if (t_mta_depth > 0) {
+        ++t_mta_depth;
+        ok_ = true;
+        owner_ = false;
+        return;
+    }
+    if (g_test_com_fail.load(std::memory_order_acquire)) {
+        ok_ = false;
+        owner_ = false;
+        return;
+    }
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {  // S_OK or S_FALSE only
+        t_mta_depth = 1;
+        g_com_active.fetch_add(1, std::memory_order_acq_rel);
+        ok_ = true;
+        owner_ = true;
+    } else {
+        ok_ = false;
+        owner_ = false;
+    }
+}
+
+MtaThreadScope::~MtaThreadScope() {
+    if (!ok_) return;
+    if (owner_) {
+        t_mta_depth = 0;
+        g_com_active.fetch_sub(1, std::memory_order_acq_rel);
+        CoUninitialize();
+    } else {
+        if (t_mta_depth > 0) --t_mta_depth;
+    }
+}
+
+bool mta_thread_active() { return t_mta_depth > 0; }
 
 bool aac_probe_lc(int rate) {
     if (rate != 48000 && rate != 44100) return false;
@@ -558,34 +775,39 @@ bool aac_probe_lc(int rate) {
     std::atomic<bool> ok{false};
     try {
         std::thread th([&] {
-            ComScope com;
-            if (!com.ok) return;
-            MfState mf;
-            std::string e;
-            AacConfig cfg;
-            cfg.sample_rate = rate;
-            cfg.channels = 2;
-            std::memcpy(cfg.asc, asc.data(), asc.size());
-            cfg.asc_len = static_cast<uint32_t>(asc.size());
-            if (!mf.configure(cfg, &e)) return;
-            const std::vector<uint8_t> au = silent_lc_stereo_au();
-            if (au.empty()) return;
-            int64_t total_frames = 0;
-            std::vector<int16_t> chunk;
-            int64_t dts = 0;
-            for (int i = 0; i < 6; ++i) {
-                chunk.clear();
-                if (!mf.send_au(au.data(), static_cast<uint32_t>(au.size()), dts, 1024, static_cast<uint32_t>(rate),
-                                chunk)) {
-                    return;
+            try {
+                MtaThreadScope scope;
+                if (!scope.ok()) return;
+                MfState mf;
+                std::string e;
+                DecoderErrorKind kind = DecoderErrorKind::None;
+                AacConfig cfg;
+                cfg.sample_rate = rate;
+                cfg.channels = 2;
+                std::memcpy(cfg.asc, asc.data(), asc.size());
+                cfg.asc_len = static_cast<uint32_t>(asc.size());
+                if (!mf.configure(cfg, &e, &kind)) return;
+                const std::vector<uint8_t> au = silent_lc_stereo_au();
+                if (au.empty()) return;
+                int64_t total_frames = 0;
+                std::vector<int16_t> chunk;
+                int64_t dts = 0;
+                for (int i = 0; i < 6; ++i) {
+                    chunk.clear();
+                    if (!mf.send_au(au.data(), static_cast<uint32_t>(au.size()), dts, 1024,
+                                    static_cast<uint32_t>(rate), chunk)) {
+                        return;
+                    }
+                    total_frames += static_cast<int64_t>(chunk.size() / 2);
+                    dts += 1024;
                 }
+                chunk.clear();
+                if (!mf.finish_stream(chunk)) return;
                 total_frames += static_cast<int64_t>(chunk.size() / 2);
-                dts += 1024;
+                ok.store(total_frames >= 1024, std::memory_order_release);
+            } catch (...) {
+                ok.store(false, std::memory_order_release);
             }
-            chunk.clear();
-            if (!mf.finish_stream(chunk)) return;
-            total_frames += static_cast<int64_t>(chunk.size() / 2);
-            ok.store(total_frames >= 1024, std::memory_order_release);
         });
         th.join();
     } catch (...) {
@@ -598,11 +820,17 @@ bool aac_probe_lc(int rate) {
 void aac_test_set_factory_failure(bool on) {
     g_fail_factory.store(on ? 1 : 0, std::memory_order_release);
 }
+void aac_test_set_com_failure(bool on) { g_test_com_fail.store(on ? 1 : 0, std::memory_order_release); }
 int aac_test_lease_count() {
     std::lock_guard<std::mutex> lk(g_mf_mu);
     return g_mf_refs;
 }
 int aac_test_com_count() { return g_com_active.load(std::memory_order_acquire); }
+int aac_test_mf_module_loaded() { return g_module_loaded.load(std::memory_order_acquire); }
+int aac_test_active_transforms() { return g_transforms_active.load(std::memory_order_acquire); }
+int aac_test_active_samples() { return g_samples_active.load(std::memory_order_acquire); }
+int aac_test_active_buffers() { return g_buffers_active.load(std::memory_order_acquire); }
+void aac_test_set_negotiated_rate_delta(int delta) { g_rate_delta.store(delta, std::memory_order_release); }
 #endif
 
 struct DecoderContext::Impl {
@@ -613,13 +841,19 @@ struct DecoderContext::Impl {
     int64_t presentation_frames = 0;
     MfState mf;
     AbsolutePcmResampler resampler;
-    std::vector<int16_t> src;  // stereo s16 at input rate
-    int64_t src_base = 0;      // absolute source frame index of src[0]
-    int64_t stream_next_src = -1;  // absolute source frame index for the next decoded MFT output frame
+    std::vector<int16_t> src;  // stereo s16 at input rate, src[0] at src_base
+    int64_t src_base = 0;
+    int64_t stream_next_src = -1;
+    int64_t stream_first_src = -1;
+    int64_t last_input_src = -1;
+    int64_t last_input_dts = -1;
     bool have_next_out = false;
     int64_t next_out48 = 0;
     bool finished = false;
     std::string error;
+    DecoderErrorKind error_kind = DecoderErrorKind::None;
+    uint64_t instance_id = 0;
+    static std::atomic<uint64_t> next_instance;
 
     void append_source(const std::vector<int16_t>& pcm) {
         if (pcm.empty()) return;
@@ -645,8 +879,17 @@ struct DecoderContext::Impl {
         }
         int64_t max_out = presentation_frames;
         if (eos) {
+            // Tail availability floors the source conversion while the index's nearest-rounded presentation
+            // length can be one 48 kHz frame larger (documented one-frame boundary). Zero-extend the kernel
+            // support for at most that single boundary frame; larger shortfalls stay visible as holes/errors.
             const int64_t avail = pcm_available_frames48(end_abs, origin_src, rate);
-            if (max_out <= 0 || avail < max_out) max_out = avail;
+            if (presentation_frames <= 0) {
+                max_out = avail;
+            } else if (avail >= presentation_frames || presentation_frames - avail <= 1) {
+                max_out = presentation_frames;
+            } else {
+                max_out = avail;
+            }
         } else if (max_out <= 0) {
             max_out = INT64_MAX;
         }
@@ -669,6 +912,7 @@ struct DecoderContext::Impl {
             int16_t pair[2];
             if (!resampler.frame(f, origin_src, src.data(), src_base, frames, pair)) {
                 error = "resampler failure";
+                error_kind = DecoderErrorKind::Runtime;
                 return false;
             }
             if (!*got) {
@@ -679,11 +923,11 @@ struct DecoderContext::Impl {
             out.push_back(pair[1]);
             ++next_out48;
         }
-        // Drop source history no longer needed by future output frames (keep a safety tail).
+        // Bound queued source history to the filter support required by future output frames.
         if (frames > 16384) {
             const double u_next =
                 origin_src + static_cast<double>(next_out48) * static_cast<double>(rate) / 48000.0;
-            int64_t need_min = static_cast<int64_t>(std::floor(u_next)) - AbsolutePcmResampler::kHalfTaps - 2;
+            const int64_t need_min = static_cast<int64_t>(std::floor(u_next)) - AbsolutePcmResampler::kHalfTaps - 2;
             if (need_min > src_base) {
                 int64_t drop = need_min - src_base;
                 if (drop > frames - 4096) drop = std::max<int64_t>(0, frames - 4096);
@@ -697,23 +941,31 @@ struct DecoderContext::Impl {
     }
 };
 
-DecoderContext::DecoderContext() : impl_(new Impl()) {}
+std::atomic<uint64_t> DecoderContext::Impl::next_instance{0};
+
+DecoderContext::DecoderContext() : impl_(new Impl()) { impl_->instance_id = ++Impl::next_instance; }
 DecoderContext::~DecoderContext() = default;
 
 bool DecoderContext::configure(const AacConfig& cfg, int64_t trim_origin_ticks, uint32_t ts,
                                int64_t presentation_frames48, std::string* err) {
     if (cfg.sample_rate < 8000 || cfg.sample_rate > 48000 || (cfg.channels != 1 && cfg.channels != 2) ||
-        cfg.asc_len < 2 || cfg.asc_len > 256 || ts == 0 || trim_origin_ticks < 0 || presentation_frames48 < 0) {
+        cfg.asc_len < 2 || cfg.asc_len > 256 || ts == 0 || trim_origin_ticks < 0 ||
+        trim_origin_ticks > 86400LL * static_cast<int64_t>(ts) || presentation_frames48 < 0 ||
+        presentation_frames48 > 86400LL * 48000) {
         if (err) *err = "invalid AAC decoder configuration";
+        impl_->error_kind = DecoderErrorKind::Invalid;
         return false;
     }
     std::string e;
-    if (!impl_->mf.configure(cfg, &e)) {
+    DecoderErrorKind kind = DecoderErrorKind::None;
+    if (!impl_->mf.configure(cfg, &e, &kind)) {
         if (err) *err = e;
+        impl_->error_kind = kind;
         return false;
     }
     if (!impl_->resampler.configure(cfg.sample_rate)) {
         if (err) *err = "resampler configuration failed";
+        impl_->error_kind = DecoderErrorKind::Runtime;
         return false;
     }
     impl_->cfg = cfg;
@@ -724,10 +976,14 @@ bool DecoderContext::configure(const AacConfig& cfg, int64_t trim_origin_ticks, 
     impl_->src.clear();
     impl_->src_base = 0;
     impl_->stream_next_src = -1;
+    impl_->stream_first_src = -1;
+    impl_->last_input_src = -1;
+    impl_->last_input_dts = -1;
     impl_->have_next_out = false;
     impl_->next_out48 = 0;
     impl_->finished = false;
     impl_->error.clear();
+    impl_->error_kind = DecoderErrorKind::None;
     impl_->configured = true;
     return true;
 }
@@ -735,7 +991,9 @@ bool DecoderContext::configure(const AacConfig& cfg, int64_t trim_origin_ticks, 
 bool DecoderContext::configured() const { return impl_->configured; }
 const AacConfig& DecoderContext::config() const { return impl_->cfg; }
 const std::string& DecoderContext::error() const { return impl_->error; }
+DecoderErrorKind DecoderContext::error_kind() const { return impl_->error_kind; }
 bool DecoderContext::finished() const { return impl_->finished; }
+uint64_t DecoderContext::instance_id() const { return impl_->instance_id; }
 
 void DecoderContext::reset() {
     if (!impl_->configured) return;
@@ -743,30 +1001,76 @@ void DecoderContext::reset() {
     impl_->src.clear();
     impl_->src_base = 0;
     impl_->stream_next_src = -1;
+    impl_->stream_first_src = -1;
+    impl_->last_input_src = -1;
+    impl_->last_input_dts = -1;
     impl_->have_next_out = false;
     impl_->next_out48 = 0;
     impl_->finished = false;
     impl_->error.clear();
+    impl_->error_kind = DecoderErrorKind::None;
 }
 
 bool DecoderContext::decode_au(const uint8_t* data, uint32_t len, int64_t dts_ticks, int64_t duration_ticks,
-                               uint32_t ts, std::vector<int16_t>& out, int64_t* out_start48, bool* got) {
+                               uint32_t ts, int64_t source_frame_pos, std::vector<int16_t>& out,
+                               int64_t* out_start48, bool* got) {
     if (out_start48) *out_start48 = 0;
     if (got) *got = false;
-    if (!impl_->configured || !data || len == 0 || !out_start48 || !got) return false;
+    if (!impl_->configured || !data || len == 0 || !out_start48 || !got || ts == 0) return false;
     if (impl_->finished) {
         impl_->error = "decode after finish";
+        impl_->error_kind = DecoderErrorKind::Invalid;
         return false;
     }
-    int64_t au_src = 0;
-    if (!aac_ticks_to_src_frames(dts_ticks, ts, impl_->cfg.sample_rate, &au_src)) {
+    int64_t tick_src = -1;
+    if (!aac_ticks_to_src_frames(dts_ticks, ts, impl_->cfg.sample_rate, &tick_src)) {
         impl_->error = "source frame overflow";
+        impl_->error_kind = DecoderErrorKind::Invalid;
         return false;
     }
-    if (impl_->stream_next_src < 0) impl_->stream_next_src = au_src;
+    int64_t au_src = source_frame_pos >= 0 ? source_frame_pos : tick_src;
+    if (au_src < 0 || au_src > 86400LL * impl_->cfg.sample_rate || tick_src < 0 ||
+        dts_ticks < 0 || dts_ticks > 86400LL * static_cast<int64_t>(ts)) {
+        impl_->error = "source frame out of range";
+        impl_->error_kind = DecoderErrorKind::Invalid;
+        return false;
+    }
+    if (impl_->last_input_src >= 0) {
+        // Anchor the stream grid to cumulative decoded frame counts (H13). Exact AU ordinals must be
+        // consecutive; when only (possibly coarse/rounded) timestamps are available, require them to be
+        // increasing and consistent with the grid within one tick conversion quantum, then continue on the
+        // anchored source grid rather than re-rounding each timestamp.
+        const int64_t expected = impl_->last_input_src + 1024;
+        if (source_frame_pos >= 0) {
+            if (au_src != expected) {
+                impl_->error = "source grid/timestamp discontinuity";
+                impl_->error_kind = DecoderErrorKind::Invalid;
+                return false;
+            }
+        } else {
+            const int64_t quantum = static_cast<int64_t>(impl_->cfg.sample_rate) / static_cast<int64_t>(ts) + 2;
+            const int64_t diff = tick_src > expected ? tick_src - expected : expected - tick_src;
+            if (dts_ticks <= impl_->last_input_dts || diff > quantum) {
+                impl_->error = "source grid/timestamp discontinuity";
+                impl_->error_kind = DecoderErrorKind::Invalid;
+                return false;
+            }
+            au_src = expected;
+        }
+    } else if (source_frame_pos < 0) {
+        au_src = tick_src;
+    }
+    if (impl_->stream_next_src < 0) {
+        impl_->stream_next_src = au_src;
+        impl_->stream_first_src = au_src;
+    }
+    impl_->last_input_src = au_src;
+    impl_->last_input_dts = dts_ticks;
     std::vector<int16_t> decoded;
     if (!impl_->mf.send_au(data, len, dts_ticks, duration_ticks, ts, decoded)) {
         impl_->error = impl_->mf.err.empty() ? "MF decode failed" : impl_->mf.err;
+        impl_->error_kind = impl_->mf.err_kind == DecoderErrorKind::None ? DecoderErrorKind::Runtime
+                                                                         : impl_->mf.err_kind;
         return false;
     }
     impl_->append_source(decoded);
@@ -782,9 +1086,20 @@ bool DecoderContext::finish(std::vector<int16_t>& out, int64_t* out_start48, boo
     std::vector<int16_t> decoded;
     if (!impl_->mf.finish_stream(decoded)) {
         impl_->error = impl_->mf.err.empty() ? "MF drain failed" : impl_->mf.err;
+        impl_->error_kind = impl_->mf.err_kind == DecoderErrorKind::None ? DecoderErrorKind::Runtime
+                                                                         : impl_->mf.err_kind;
         return false;
     }
     impl_->append_source(decoded);
+    if (impl_->stream_first_src >= 0 && impl_->last_input_src >= 0) {
+        const int64_t expected_total = (impl_->last_input_src - impl_->stream_first_src) + 1024;
+        const int64_t actual_total = impl_->stream_next_src - impl_->stream_first_src;
+        if (actual_total != expected_total) {
+            impl_->error = "decoded frame count/timestamp inconsistency";
+            impl_->error_kind = DecoderErrorKind::Invalid;
+            return false;
+        }
+    }
     if (!impl_->pump(true, out, out_start48, got)) return false;
     impl_->finished = true;
     return true;
@@ -796,18 +1111,28 @@ bool DecoderContext::finish(std::vector<int16_t>& out, int64_t* out_start48, boo
 
 namespace xc {
 
+MtaThreadScope::MtaThreadScope() { ok_ = true; owner_ = false; }
+MtaThreadScope::~MtaThreadScope() = default;
+bool mta_thread_active() { return false; }
 bool aac_probe_lc(int) { return false; }
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 void aac_test_set_factory_failure(bool) {}
+void aac_test_set_com_failure(bool) {}
 int aac_test_lease_count() { return 0; }
 int aac_test_com_count() { return 0; }
+int aac_test_mf_module_loaded() { return 0; }
+int aac_test_active_transforms() { return 0; }
+int aac_test_active_samples() { return 0; }
+int aac_test_active_buffers() { return 0; }
+void aac_test_set_negotiated_rate_delta(int) {}
 #endif
 
 struct DecoderContext::Impl {
     AacConfig cfg;
     bool configured = false;
     std::string error = "MF AAC decoder unavailable";
+    uint64_t instance_id = 0;
 };
 
 DecoderContext::DecoderContext() : impl_(new Impl()) {}
@@ -819,9 +1144,11 @@ bool DecoderContext::configure(const AacConfig&, int64_t, uint32_t, int64_t, std
 bool DecoderContext::configured() const { return false; }
 const AacConfig& DecoderContext::config() const { return impl_->cfg; }
 const std::string& DecoderContext::error() const { return impl_->error; }
+DecoderErrorKind DecoderContext::error_kind() const { return DecoderErrorKind::Runtime; }
 bool DecoderContext::finished() const { return false; }
+uint64_t DecoderContext::instance_id() const { return impl_->instance_id; }
 void DecoderContext::reset() {}
-bool DecoderContext::decode_au(const uint8_t*, uint32_t, int64_t, int64_t, uint32_t, std::vector<int16_t>&,
+bool DecoderContext::decode_au(const uint8_t*, uint32_t, int64_t, int64_t, uint32_t, int64_t, std::vector<int16_t>&,
                                int64_t* os, bool* got) {
     if (os) *os = 0;
     if (got) *got = false;

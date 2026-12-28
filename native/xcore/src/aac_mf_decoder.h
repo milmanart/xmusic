@@ -18,6 +18,25 @@ struct AacConfig {
     uint32_t asc_len = 0;
 };
 
+enum class DecoderErrorKind { None, Runtime, Unsupported, Invalid };
+
+// One checked MTA COM scope per native decoder/probe thread. Nested scopes on the same thread reuse the
+// outer CoInitializeEx; CoUninitialize is called only when CoInitializeEx returned S_OK or S_FALSE.
+class MtaThreadScope {
+public:
+    MtaThreadScope();
+    ~MtaThreadScope();
+    MtaThreadScope(const MtaThreadScope&) = delete;
+    MtaThreadScope& operator=(const MtaThreadScope&) = delete;
+    bool ok() const { return ok_; }
+
+private:
+    bool ok_ = false;
+    bool owner_ = false;
+};
+
+bool mta_thread_active();
+
 // Short-lived capability probe: decodes in-tree silent AAC-LC access units on an owned MTA thread through
 // the Windows AAC decoder MFT and requires actual PCM after drain. Returns false on non-Windows or when
 // Media Foundation / the AAC transform is unavailable.
@@ -39,17 +58,21 @@ public:
     void reset();
 
     // Decode one raw AAC access unit at absolute media decode time dts_ticks/timescale with duration
-    // duration_ticks. Appends produced 48 kHz stereo s16 frames (starting at absolute presentation frame
-    // *out_start48) to `out`. *got is true when frames were appended.
+    // duration_ticks. `source_frame_pos` is the AU's source-frame position on the media timeline anchored to
+    // cumulative decoded frame counts (or <0 to derive it from dts_ticks). Appends produced 48 kHz stereo s16
+    // frames (starting at absolute presentation frame *out_start48) to `out`.
     bool decode_au(const uint8_t* data, uint32_t len, int64_t dts_ticks, int64_t duration_ticks,
-                   uint32_t timescale, std::vector<int16_t>& out, int64_t* out_start48, bool* got);
+                   uint32_t timescale, int64_t source_frame_pos, std::vector<int16_t>& out, int64_t* out_start48,
+                   bool* got);
 
-    // End of stream: drain the transform, emit the final partial block up to the presentation length and
-    // real drained samples, then end streaming. Call once after the last AU.
+    // End of stream: EOS -> DRAIN -> pull -> END_STREAMING, emit final partial block up to the presentation
+    // length and real drained samples. Call once after the last AU.
     bool finish(std::vector<int16_t>& out, int64_t* out_start48, bool* got);
 
     const std::string& error() const;
+    DecoderErrorKind error_kind() const;
     bool finished() const;
+    uint64_t instance_id() const;
 
 private:
     struct Impl;
@@ -60,8 +83,14 @@ private:
 // Test-only hooks compiled into the static test core, never into the production shared DLL.
 void aac_test_set_factory_failure(bool on);
 void aac_test_reset_mask_cache();
+void aac_test_set_com_failure(bool on);
 int aac_test_lease_count();
 int aac_test_com_count();
+int aac_test_mf_module_loaded();
+int aac_test_active_transforms();
+int aac_test_active_samples();
+int aac_test_active_buffers();
+void aac_test_set_negotiated_rate_delta(int delta);
 #endif
 
 }  // namespace xc

@@ -52,6 +52,7 @@ public:
     int64_t direct_origin() const { return direct_origin_; }
 
     int rate() const { return in_rate_; }
+    size_t kernel_bytes() const { return kernels_.capacity() * sizeof(float); }
 
 private:
     int in_rate_ = 0;
@@ -68,10 +69,11 @@ private:
 //   src = round(dts_ticks * in_rate / timescale)
 bool aac_ticks_to_src_frames(int64_t dts_ticks, uint32_t timescale, int in_rate, int64_t* out);
 
-// Checked presentation frame count available for `src_frames` decoded source frames starting at
-// presentation origin `origin_src`: floor((origin_src + src_frames_offset?)...). Here `src_end_abs` is the
-// absolute source-frame end (exclusive) of decoded media; returns the number of complete 48 kHz presentation
-// frames available, rounded to nearest for exact boundaries.
+// Checked presentation frame count available for decoded media: `src_end_abs` is the absolute source-frame
+// end (exclusive) and origin_src the source-frame position of presentation frame 0. Returns the floored
+// number of complete 48 kHz presentation frames. The MP4 index rounds presentation ticks to nearest, so the
+// floored tail can be exactly one frame smaller than the declared presentation length; the decoder pumps that
+// single boundary frame with zero-extended kernel support and rejects larger shortfalls.
 int64_t pcm_available_frames48(int64_t src_end_abs, double origin_src, int in_rate);
 
 }  // namespace xc

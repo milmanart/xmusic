@@ -65,25 +65,9 @@ int64_t now_ms() {
         .count();
 }
 
-#if defined(_WIN32)
 // B2: the decoder thread polls the default output device (with auto-rerouting disabled) and owns serialized
-// reopen under mu_. Join the process MTA on that thread so the context's IMMDeviceEnumerator pointer is usable.
-struct DecoderThreadCom {
-    using CoInitExFn = HRESULT(WINAPI*)(LPVOID, DWORD);
-    using CoUninitFn = void(WINAPI*)();
-    CoUninitFn uninit = nullptr;
-    DecoderThreadCom() {
-        HMODULE ole = LoadLibraryA("ole32.dll");
-        if (!ole) return;
-        auto init = reinterpret_cast<CoInitExFn>(reinterpret_cast<void*>(GetProcAddress(ole, "CoInitializeEx")));
-        uninit = reinterpret_cast<CoUninitFn>(reinterpret_cast<void*>(GetProcAddress(ole, "CoUninitialize")));
-        if (init) init(nullptr, 0 /* COINIT_MULTITHREADED */);
-    }
-    ~DecoderThreadCom() {
-        if (uninit) uninit();
-    }
-};
-#endif
+// reopen under mu_. The single checked MtaThreadScope joins the process MTA (via linked ole32) so both the
+// WASAPI device poller and AAC MFT sessions share one balanced apartment (H2).
 
 bool test_no_device_enabled() {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
@@ -487,6 +471,7 @@ int Engine::send_locked(const Command& c) {
 
 int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
         t->role.store(kRoleCurrent);
@@ -500,6 +485,7 @@ int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
 
 int Engine::set_next(const std::shared_ptr<Track>& t) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
         if (t->role.load() != kRoleCurrent) {
@@ -1755,66 +1741,96 @@ void Engine::decoder_main() {
 #if defined(__ANDROID__) || defined(__linux__)
     pthread_setname_np(pthread_self(), "xcore-decoder");
 #endif
-#if defined(_WIN32)
-    DecoderThreadCom com;  // COM MTA for the throttled WASAPI default-device poll
-#endif
-    // Per-track AAC MFT sessions live only on the decoder thread and are destroyed before the thread's COM
-    // apartment is torn down (declared after DecoderThreadCom, so destroyed first).
+    // One checked outer MTA scope per decoder thread (H2). A failed initialization latches worker-wide:
+    // AAC tracks get a late typed error, WebM decoding remains usable.
+    MtaThreadScope com;
+    bool worker_failed = !com.ok();
+    // Per-track AAC MFT sessions live only on the decoder thread and are destroyed before the thread's MTA
+    // scope is torn down (declared after com, so destroyed first).
     std::map<int64_t, std::unique_ptr<DecoderContext>> aac_ctxs;
     while (!quit_.load()) {
-        std::vector<std::shared_ptr<Track>> tracks;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
+        try {
+            std::vector<std::shared_ptr<Track>> tracks;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
-            if (test_auto_housekeeping_.load(std::memory_order_acquire)) housekeeping_locked();
+                if (test_auto_housekeeping_.load(std::memory_order_acquire)) housekeeping_locked();
 #else
-            housekeeping_locked();
+                housekeeping_locked();
 #endif
-            tracks = held_;
-        }
-        // Prune decoder sessions for tracks that left the held snapshot.
-        for (auto it = aac_ctxs.begin(); it != aac_ctxs.end();) {
-            bool present = false;
-            for (const auto& t : tracks) {
-                if (t->id == it->first) {
-                    present = true;
-                    break;
+                tracks = held_;
+            }
+            if (worker_failed) {
+                aac_ctxs.clear();
+            } else {
+                // Prune decoder sessions for tracks that left the held snapshot.
+                for (auto it = aac_ctxs.begin(); it != aac_ctxs.end();) {
+                    bool present = false;
+                    for (const auto& t : tracks) {
+                        if (t->id == it->first) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) it = aac_ctxs.erase(it);
+                    else ++it;
                 }
             }
-            if (!present) it = aac_ctxs.erase(it);
-            else ++it;
-        }
-        std::stable_sort(tracks.begin(), tracks.end(),
-                         [](const std::shared_ptr<Track>& a, const std::shared_ptr<Track>& b) {
-                             return a->role.load() == kRoleCurrent && b->role.load() != kRoleCurrent;
-                         });
-        bool worked = false;
-        for (auto& t : tracks) {
-            const int role = t->role.load();
-            DecoderContext* ctx = nullptr;
-            if (t->is_mp4()) {
-                auto& slot = aac_ctxs[t->id];
-                if (!slot) slot.reset(new DecoderContext());
-                ctx = slot.get();
+            std::stable_sort(tracks.begin(), tracks.end(),
+                             [](const std::shared_ptr<Track>& a, const std::shared_ptr<Track>& b) {
+                                 return a->role.load() == kRoleCurrent && b->role.load() != kRoleCurrent;
+                             });
+            bool worked = false;
+            for (auto& t : tracks) {
+                const int role = t->role.load();
+                DecoderContext* ctx = nullptr;
+                if (t->is_mp4() && !worker_failed) {
+                    try {
+                        auto& slot = aac_ctxs[t->id];
+                        if (!slot) slot.reset(new DecoderContext());
+                        ctx = slot.get();
+                    } catch (...) {
+                        worker_failed = true;
+                        aac_ctxs.clear();
+                        ctx = nullptr;
+                    }
+                }
+                try {
+                    if (role == kRoleCurrent) {
+                        const int64_t p = t->playhead.load(std::memory_order_relaxed);
+                        worked |= t->decode_some(p, p + kLookahead, 50, ctx);
+                        t->evict(p);
+                    } else if (role == kRoleNext && !worked) {
+                        worked |= t->decode_some(0, kNextHead, 25, ctx);
+                        t->evict(0);
+                    }
+                } catch (...) {
+                    // H3: no exception may escape the worker loop; fail this worker's AAC capability and
+                    // keep WebM tracks usable.
+                    worker_failed = true;
+                    aac_ctxs.clear();
+                }
             }
-            if (role == kRoleCurrent) {
-                const int64_t p = t->playhead.load(std::memory_order_relaxed);
-                worked |= t->decode_some(p, p + kLookahead, 50, ctx);
-                t->evict(p);
-            } else if (role == kRoleNext && !worked) {
-                worked |= t->decode_some(0, kNextHead, 25, ctx);
-                t->evict(0);
+            sh_->retirer.collect(sh_->gen.load(std::memory_order_acquire), sh_->callback_idle.load());
+            tracks.clear();
+            if (!worked) {
+                std::unique_lock<std::mutex> lk(dec_mu_);
+                dec_cv_.wait_for(lk, std::chrono::milliseconds(kIdleWaitMs),
+                                 [this] { return dec_wake_ || quit_.load(); });
+                dec_wake_ = false;
             }
-        }
-        sh_->retirer.collect(sh_->gen.load(std::memory_order_acquire), sh_->callback_idle.load());
-        tracks.clear();
-        if (!worked) {
-            std::unique_lock<std::mutex> lk(dec_mu_);
-            dec_cv_.wait_for(lk, std::chrono::milliseconds(kIdleWaitMs), [this] { return dec_wake_ || quit_.load(); });
-            dec_wake_ = false;
+        } catch (...) {
+            // Allocation/other failure inside the worker loop: latch failure, release AAC sessions, sleep
+            // briefly and continue serving WebM without terminating the process.
+            worker_failed = true;
+            try {
+                aac_ctxs.clear();
+            } catch (...) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
-    // Destroy all AAC sessions (MFT + MF lease + COM) before DecoderThreadCom leaves its apartment.
+    // Destroy all AAC sessions (MFT + MF lease) before the MTA scope leaves COM.
     aac_ctxs.clear();
 }
 
