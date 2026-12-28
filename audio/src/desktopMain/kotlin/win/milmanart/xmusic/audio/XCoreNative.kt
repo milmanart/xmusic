@@ -70,6 +70,8 @@ internal object XCoreNative {
     external fun engineSetEqIr(e: Long, taps: FloatArray?): Int
 
     external fun trackCreate(e: Long, contentLength: Long, indexEnd: Long): Long
+    /** Windows local cached private-file track (ADTS/WAV/FLAC/MP3/Ogg Opus/Ogg Vorbis); 0 on rejection. */
+    external fun trackCreateCached(e: Long, path: String, expectedBytes: Long, kind: Int): Long
     external fun trackRelease(t: Long)
     external fun trackId(t: Long): Long
     external fun trackFeed(t: Long, offset: Long, data: ByteArray, off: Int, len: Int): Int

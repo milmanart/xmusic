@@ -8,6 +8,39 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(XCORE_ANDROID_JNI "Build the Android JNI bridge into libxcore.so" OFF)
 option(XCORE_DESKTOP_JNI "Build the desktop JNI bridge into the xcore shared library" OFF)
 
+# Reviewed vendored stb_vorbis single-header backend (Windows local decoder only). No FetchContent or package
+# resolution: the header must already exist in-tree with the reviewed size/SHA-256 recorded in
+# third_party/stb_vorbis/PROVENANCE.md. Missing header (or XCORE_WITH_VORBIS=OFF) builds a reduced matrix with the
+# OGG_VORBIS bit clear; a mismatching header fails configuration instead of silently building unreviewed code.
+set(_xcore_stb_vorbis_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb_vorbis")
+set(_xcore_stb_vorbis_header "${_xcore_stb_vorbis_dir}/stb_vorbis.h")
+set(_xcore_stb_vorbis_sha256 "97a8febc738e6a29fafc8d8bc557c7f17ad3db7ba6544485f59395cc6008b764")
+if(WIN32 AND EXISTS "${_xcore_stb_vorbis_header}")
+    set(_xcore_with_vorbis_default ON)
+else()
+    set(_xcore_with_vorbis_default OFF)
+endif()
+option(XCORE_WITH_VORBIS "Build the reviewed vendored Windows Ogg Vorbis decoder" ${_xcore_with_vorbis_default})
+if(XCORE_WITH_VORBIS AND WIN32)
+    if(NOT EXISTS "${_xcore_stb_vorbis_header}")
+        message(FATAL_ERROR "XCORE_WITH_VORBIS=ON requires ${_xcore_stb_vorbis_header}")
+    endif()
+    if(NOT EXISTS "${_xcore_stb_vorbis_dir}/LICENSE" OR NOT EXISTS "${_xcore_stb_vorbis_dir}/PROVENANCE.md")
+        message(FATAL_ERROR "Reviewed stb_vorbis LICENSE/PROVENANCE.md missing in ${_xcore_stb_vorbis_dir}")
+    endif()
+    file(SIZE "${_xcore_stb_vorbis_header}" _xcore_stb_vorbis_size)
+    file(SHA256 "${_xcore_stb_vorbis_header}" _xcore_stb_vorbis_actual)
+    if(NOT _xcore_stb_vorbis_size EQUAL 199371)
+        message(FATAL_ERROR "Reviewed stb_vorbis.h size mismatch: ${_xcore_stb_vorbis_size} (expected 199371)")
+    endif()
+    if(NOT _xcore_stb_vorbis_actual STREQUAL _xcore_stb_vorbis_sha256)
+        message(FATAL_ERROR "Reviewed stb_vorbis.h SHA-256 mismatch: ${_xcore_stb_vorbis_actual}")
+    endif()
+    message(STATUS "xcore: vendored stb_vorbis Ogg Vorbis decoder enabled (reviewed header verified)")
+elseif(XCORE_WITH_VORBIS AND NOT WIN32)
+    message(STATUS "xcore: XCORE_WITH_VORBIS is Windows-only; building reduced non-Vorbis configuration")
+endif()
+
 # libopus, decoder side only; no DNN extras (DRED/OSCE/deep PLC) to keep the binary small.
 set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
 set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -31,6 +64,10 @@ set(XCORE_SOURCES
     src/pcm_convert.cpp
     src/aac_mf_decoder.cpp
     src/media_probe.cpp
+    src/local_decoder.cpp
+    src/ogg_decoder.cpp
+    src/adts_index.cpp
+    src/vorbis_backend.cpp
     src/miniaudio_impl.c
 )
 
@@ -51,10 +88,16 @@ set(XCORE_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/pcm_convert.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/aac_mf_decoder.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/media_probe.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/local_decoder.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ogg_decoder.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/adts_index.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio/miniaudio.h"
 )
+if(EXISTS "${_xcore_stb_vorbis_header}")
+    list(APPEND XCORE_HEADERS "${_xcore_stb_vorbis_header}")
+endif()
 set_source_files_properties(${XCORE_SOURCES} PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS}")
-set_source_files_properties(tests/xcore_tests.cpp PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS};${CMAKE_CURRENT_SOURCE_DIR}/tests/aac_fixtures.h;${CMAKE_CURRENT_SOURCE_DIR}/tests/mp4_cases.h")
+set_source_files_properties(tests/xcore_tests.cpp PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS};${CMAKE_CURRENT_SOURCE_DIR}/tests/aac_fixtures.h;${CMAKE_CURRENT_SOURCE_DIR}/tests/mp4_cases.h;${CMAKE_CURRENT_SOURCE_DIR}/tests/local_fixtures.h;${CMAKE_CURRENT_SOURCE_DIR}/tests/local_cases.h")
 
 # Shared target setup for the core library (used by xcore and, with desktop JNI, by the static test core).
 function(xcore_configure_target tgt)
@@ -73,6 +116,10 @@ function(xcore_configure_target tgt)
     # (mfuuid, wmcodecdspuuid, ole32, uuid); mfplat.dll is loaded dynamically at run time.
     if(WIN32)
         target_link_libraries(${tgt} PUBLIC mfuuid wmcodecdspuuid ole32 uuid)
+        if(XCORE_WITH_VORBIS)
+            target_compile_definitions(${tgt} PRIVATE XCORE_WITH_VORBIS=1)
+            target_include_directories(${tgt} PRIVATE "${_xcore_stb_vorbis_dir}")
+        endif()
     endif()
     if(APPLE)
         target_link_libraries(${tgt} PUBLIC "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")

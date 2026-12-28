@@ -6,6 +6,7 @@
 #include <new>
 
 #include "engine.h"
+#include "local_decoder.h"
 #include "mdx_stft.h"
 #include "track.h"
 
@@ -110,6 +111,26 @@ xc_track* xc_track_create(xc_engine* e, int64_t content_length, int64_t index_en
 }
 
 void xc_track_release(xc_track* t) { delete t; }
+
+#if defined(_WIN32)
+xc_track* xc_track_create_cached(xc_engine* e, const wchar_t* path, int64_t expected_bytes, uint32_t kind) {
+    if (!e || !path || expected_bytes <= 0 || expected_bytes > (128ll << 20)) return nullptr;
+    if (!xc::local_kind_supported(static_cast<int>(kind))) return nullptr;
+    size_t len = 0;
+    while (len <= 32767 && path[len] != 0) ++len;
+    if (len == 0 || len > 32767) return nullptr;
+    try {
+        auto h = std::make_unique<xc_track>();
+        std::wstring wpath(path, len);
+        h->t = std::make_shared<xc::Track>(e->e->next_track_id(), e->e->shared(), wpath, expected_bytes,
+                                           static_cast<int>(kind));
+        h->owner = e;
+        return h.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+#endif
 
 int xc_track_feed(xc_track* t, int64_t offset, const uint8_t* data, size_t len) {
     return t ? t->t->feed(offset, data, len) : XC_ERR_ARG;

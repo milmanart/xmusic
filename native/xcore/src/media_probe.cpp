@@ -15,6 +15,7 @@
 
 #include "aac_mf_decoder.h"
 #include "bytestore.h"
+#include "local_decoder.h"
 #include "mp4_demux.h"
 #include "opus.h"
 #include "pcm_convert.h"
@@ -33,8 +34,22 @@ int g_last_mask = kDecoderWebmOpus;
 int compute_mask_fresh() {
     int mask = kDecoderWebmOpus;
     try {
-        // Fresh MTA verification on both target rates; no permanent latch.
-        if (aac_probe_lc(48000) && aac_probe_lc(44100)) mask |= kDecoderMp4Lc;
+        // Fresh MTA verification on both target rates; no permanent latch. ADTS reuses the raw LC MF path.
+        if (aac_probe_lc(48000) && aac_probe_lc(44100)) mask |= kDecoderMp4Lc | kDecoderAdtsLc;
+    } catch (...) {
+    }
+    // Built-in miniaudio decoders compiled in the Windows decoding TU (no runtime dependency).
+    mask |= kDecoderWav | kDecoderFlac | kDecoderMp3;
+    try {
+        int e = 0;
+        OpusDecoder* d = opus_decoder_create(48000, 2, &e);
+        if (d && e == OPUS_OK) mask |= kDecoderOggOpus;
+        if (d) opus_decoder_destroy(d);
+    } catch (...) {
+    }
+    try {
+        // Vorbis only when the reviewed vendored header is compiled and the pull backend initializes/decodes.
+        if (vorbis_compiled() && vorbis_self_test()) mask |= kDecoderOggVorbis;
     } catch (...) {
     }
     return mask;
@@ -1042,6 +1057,65 @@ int probe_mp4_verify(HANDLE h, int64_t size, xc_media_probe* out) {
     return kProbeOk;
 }
 
+// Local cached-file probe (W3-G): same LocalDecoder open/seek/read implementation as Track rendering.
+// Runs in its own checked MTA thread so ADTS can configure/destroy its short-lived MF session safely;
+// releases every mapping/decoder/handle before returning (rename-after-probe safe).
+int probe_local_file(HANDLE h, int64_t size, xc_media_probe* out) {
+    if (size > (128ll << 20)) return kProbeInvalid;  // private cache copy ceiling for local decoders
+    struct Result {
+        int rc = kProbeInvalid;
+        xc_media_probe probe{};
+    };
+    Result result;
+    try {
+        std::thread th([&] {
+            MtaThreadScope scope;
+            (void)scope;
+            LocalReader reader;
+            reader.adopt_borrowed(h, size);
+            LocalDecoder dec;
+            LocalStatus st = dec.open(reader, 0);
+            if (st == LocalStatus::Ok) {
+                if (dec.kind() == kDecoderAdtsLc && !scope.ok()) {
+                    st = LocalStatus::Runtime;
+                } else {
+                    st = local_validate_decoder(dec);
+                }
+            }
+            if (st != LocalStatus::Ok) {
+                if (st == LocalStatus::Unsupported) result.rc = kProbeUnsupported;
+                else if (st == LocalStatus::Runtime) result.rc = kProbeRuntimeMissing;
+                else if (st == LocalStatus::Io) result.rc = kProbeIo;
+                else result.rc = kProbeInvalid;
+                dec.release_backend();
+                reader.unmap();
+                return;
+            }
+            const int kind = dec.kind();
+            const int rate = dec.rate();
+            const int channels = dec.channels();
+            const int64_t frames48 = dec.length_frames48();
+            if (kind == 0 || (kind & (kind - 1)) != 0 || rate <= 0 || (channels != 1 && channels != 2) ||
+                frames48 <= 0) {
+                result.rc = kProbeInvalid;
+            } else {
+                result.probe.kind = kind;
+                result.probe.rate = rate;
+                result.probe.channels = channels;
+                result.probe.frames48 = frames48;
+                result.rc = kProbeOk;
+            }
+            dec.release_backend();
+            reader.unmap();
+        });
+        th.join();
+    } catch (...) {
+        return kProbeRuntimeMissing;
+    }
+    if (result.rc == kProbeOk) *out = result.probe;
+    return result.rc;
+}
+
 int probe_audio_file_impl(HANDLE h, int64_t size, xc_media_probe* out) {
     if (size < 8) return kProbeInvalid;
     uint8_t magic[16] = {0};
@@ -1061,8 +1135,8 @@ int probe_audio_file_impl(HANDLE h, int64_t size, xc_media_probe* out) {
         return t == 0x66747970u || t == 0x66726565u || t == 0x736B6970u || t == 0x73747970u ||
                t == 0x73696478u;
     };
-    if (!allowed(type)) return kProbeUnsupported;
-    return probe_mp4_file(h, size, out);
+    if (allowed(type)) return probe_mp4_file(h, size, out);
+    return probe_local_file(h, size, out);
 }
 
 // R17/R18: drive-root-aware parent splitter and component-by-component no-reparse walk. Every directory
@@ -1152,6 +1226,70 @@ bool walk_parent_chain(const std::wstring& norm, FileHandle* out_parent, BY_HAND
 }
 
 }  // namespace
+
+int probe_open_private_readonly(const wchar_t* path, int64_t expected_bytes, void** out_handle) {
+    if (out_handle) *out_handle = nullptr;
+    if (!path || !out_handle || expected_bytes <= 0 || expected_bytes > (128ll << 20)) return kProbeInvalid;
+    size_t len = 0;
+    while (len <= 32767 && path[len] != 0) ++len;
+    if (len == 0 || len > 32767) return kProbeInvalid;
+    std::wstring norm;
+    if (!path_form_allowed(path, len, &norm)) return kProbeInvalid;
+    const DWORD drive_type = GetDriveTypeW(norm.substr(0, 3).c_str());
+    if (drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE) return kProbeInvalid;
+    std::wstring parent;
+    if (!parent_dir_of(norm, &parent)) return kProbeInvalid;
+    try {
+        FileHandle parent_h;
+        BY_HANDLE_FILE_INFORMATION pinfo{};
+        if (!walk_parent_chain(norm, &parent_h, &pinfo)) return kProbeInvalid;
+        // Read-only, delete sharing allowed (pending delete/rename waits for our RAII handle), write sharing
+        // denied so no writer can mutate the private bytes while the decoder holds the handle.
+        FileHandle f;
+        f.h = CreateFileW(norm.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (f.h == INVALID_HANDLE_VALUE) return kProbeIo;
+        if (GetFileType(f.h) != FILE_TYPE_DISK) return kProbeInvalid;
+        BY_HANDLE_FILE_INFORMATION finfo{};
+        if (!GetFileInformationByHandle(f.h, &finfo)) return kProbeIo;
+        constexpr DWORD kCloudRecallAttrs = FILE_ATTRIBUTE_OFFLINE | 0x00400000u | 0x00040000u;
+        if (finfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | kCloudRecallAttrs)) {
+            return kProbeInvalid;
+        }
+        if (finfo.nNumberOfLinks != 1) return kProbeInvalid;
+        if (finfo.dwVolumeSerialNumber != pinfo.dwVolumeSerialNumber) return kProbeInvalid;
+        const std::wstring final_path = final_path_of(f.h);
+        if (final_path.empty() || !same_path_ci(final_path, norm)) return kProbeInvalid;
+        std::wstring final_parent;
+        if (!parent_dir_of(final_path, &final_parent) || !same_path_ci(final_parent, parent)) return kProbeInvalid;
+        LARGE_INTEGER sz{};
+        if (!GetFileSizeEx(f.h, &sz)) return kProbeIo;
+        f.size = sz.QuadPart;
+        if (f.size <= 0 || f.size > (128ll << 20)) return kProbeInvalid;
+        if (f.size != expected_bytes) return kProbeInvalid;
+        FileHandle recheck_parent;
+        BY_HANDLE_FILE_INFORMATION rinfo{};
+        if (!walk_parent_chain(norm, &recheck_parent, &rinfo)) return kProbeInvalid;
+        if (rinfo.nFileIndexHigh != pinfo.nFileIndexHigh || rinfo.nFileIndexLow != pinfo.nFileIndexLow ||
+            rinfo.dwVolumeSerialNumber != pinfo.dwVolumeSerialNumber ||
+            (rinfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            return kProbeInvalid;
+        }
+        BY_HANDLE_FILE_INFORMATION finfo2{};
+        if (!GetFileInformationByHandle(f.h, &finfo2) || finfo2.nNumberOfLinks != 1 ||
+            finfo2.nFileIndexHigh != finfo.nFileIndexHigh || finfo2.nFileIndexLow != finfo.nFileIndexLow ||
+            finfo2.dwVolumeSerialNumber != finfo.dwVolumeSerialNumber) {
+            return kProbeInvalid;
+        }
+        *out_handle = f.h;
+        f.h = INVALID_HANDLE_VALUE;  // ownership transferred to the caller
+        return kProbeOk;
+    } catch (const std::bad_alloc&) {
+        return kProbeRuntimeMissing;
+    } catch (...) {
+        return kProbeInvalid;
+    }
+}
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 bool probe_test_parent_dir(const wchar_t* norm, wchar_t* out, size_t cap) {

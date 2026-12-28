@@ -20,6 +20,7 @@ struct OpusDecoder;
 namespace xc {
 
 class DecoderContext;
+struct LocalTrackState;
 
 // State shared by an engine and its tracks (tracks may outlive the engine through API handles).
 struct Shared {
@@ -51,6 +52,10 @@ public:
 
     Track(int64_t id, std::shared_ptr<Shared> sh, int64_t content_length, int64_t index_end,
           bool allow_mp4 = false);
+    // Local cached private-file track (Windows local decoders): opens/validates/indexes on a separate
+    // cancellable preparation worker; header readiness and typed errors are published through info().
+    Track(int64_t id, std::shared_ptr<Shared> sh, const std::wstring& local_path, int64_t expected_bytes,
+          int expected_kind);
     ~Track();
     Track(const Track&) = delete;
     Track& operator=(const Track&) = delete;
@@ -58,6 +63,9 @@ public:
     const int64_t id;
     // True once an ISO-BMFF/AAC track header has been accepted (engine-created tracks only).
     bool is_mp4() const { return kind_.load(std::memory_order_acquire) == kKindMp4; }
+    bool is_local() const { return kind_.load(std::memory_order_acquire) == kKindLocal; }
+    bool is_adts_local() const { return is_local() && local_is_adts_.load(std::memory_order_acquire); }
+    bool needs_aac_context() const { return is_mp4() || is_adts_local(); }
     bool belongs_to(const std::shared_ptr<Shared>& sh) const { return sh_.get() == sh.get(); }
 
     // ---- network / control side (any thread) ----
@@ -104,11 +112,14 @@ private:
     static constexpr int kKindUnknown = 0;
     static constexpr int kKindWebm = 1;
     static constexpr int kKindMp4 = 2;
+    static constexpr int kKindLocal = 3;
 
     void try_header_locked();
     bool try_header_mp4_locked();
     bool next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to);
     bool decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx);
+    void local_prepare_main();
+    bool decode_some_local_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx);
     void publish_aac_end_locked(int64_t exact);
     void mark_error_locked(int code, const char* msg);
     bool ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done);
@@ -173,6 +184,11 @@ private:
     int64_t discard_until_ = 0;
     std::vector<uint8_t> pkt_;
     std::vector<int16_t> pcm_;
+
+    // Local cached-file state (opaque; keeps Track header light and Engine layout unchanged).
+    std::unique_ptr<LocalTrackState> local_;
+    std::atomic<bool> local_is_adts_{false};
+    std::atomic<bool> cancel_prepare_{false};
 };
 
 }  // namespace xc
