@@ -244,84 +244,348 @@ private fun ebmlFloat(b: ByteArray, start: Int, end: Int): Double? {
     }
 }
 
-private data class LegacyWebmMeta(val rc: Int, val frames48: Long = 0)
+private data class LegacyWebmMeta(
+    val rc: Int,
+    val frames48: Long = 0,
+    val trackNumber: Long = 0,
+    val channels: Int = 0,
+    val preSkip: Int = 0,
+)
 
-private fun scanLegacyWebmHeader(bytes: ByteArray, totalSize: Long): LegacyWebmMeta {
-    val limit = bytes.size
-    val ebml = readEbmlEl(bytes, 0, limit, totalSize, false) ?: return LegacyWebmMeta(PROBE_INVALID)
-    if (ebml.id != 0x1A45DFA3L || ebml.unknown) return LegacyWebmMeta(PROBE_INVALID)
-    val seg = readEbmlEl(bytes, ebml.next, limit, totalSize, true) ?: return LegacyWebmMeta(PROBE_INVALID)
-    if (seg.id != 0x18538067L) return LegacyWebmMeta(PROBE_INVALID)
-    var timecodeScale = 1_000_000L
-    var durationUnits = 0.0
-    var haveDuration = false
-    var trackCount = 0
-    var haveTracks = false
-    var pos = seg.bodyStart
-    val segLimit = seg.bodyEnd
-    while (pos < segLimit) {
-        val el = readEbmlEl(bytes, pos, segLimit, totalSize, false) ?: return LegacyWebmMeta(PROBE_INVALID)
-        if (el.id == 0x1F43B675L) break  // first Cluster: Info/Tracks must precede it
-        if (el.unknown) return LegacyWebmMeta(PROBE_INVALID)
-        if (el.id == 0x1549A966L) {  // Info
-            var q = el.bodyStart
-            while (q < el.bodyEnd) {
-                val ch = readEbmlEl(bytes, q, el.bodyEnd, totalSize, false) ?: return LegacyWebmMeta(PROBE_INVALID)
-                if (ch.unknown) return LegacyWebmMeta(PROBE_INVALID)
-                if (ch.id == 0x2AD7B1L) {
-                    val v = ebmlUInt(bytes, ch.bodyStart, ch.bodyEnd) ?: return LegacyWebmMeta(PROBE_INVALID)
-                    if (v <= 0) return LegacyWebmMeta(PROBE_INVALID)
-                    timecodeScale = v
-                } else if (ch.id == 0x4489L) {
-                    val v = ebmlFloat(bytes, ch.bodyStart, ch.bodyEnd) ?: return LegacyWebmMeta(PROBE_INVALID)
-                    if (!v.isFinite() || v < 0.0) return LegacyWebmMeta(PROBE_INVALID)
-                    durationUnits = v
-                    haveDuration = true
+private data class LegacyHeader(
+    val id: Long,
+    val size: Long,
+    val len: Int,
+    val unknown: Boolean,
+    val bodyStart: Long,
+    val end: Long,
+)
+
+private class LegacyReader(private val ch: SeekableByteChannel, val size: Long) {
+    var budget: Long = 64L * 1024 * 1024
+    var ioError: Boolean = false
+
+    fun read(pos: Long, len: Int): ByteArray? {
+        if (pos < 0L || len < 0 || pos > size || len.toLong() > size - pos) return null
+        if (len.toLong() > budget) return null
+        budget -= len.toLong()
+        val out = ByteArray(len)
+        return try {
+            ch.position(pos)
+            val bb = ByteBuffer.wrap(out)
+            var got = 0
+            while (got < len) {
+                val n = ch.read(bb)
+                if (n <= 0) {
+                    ioError = true
+                    return null
+                }
+                got += n
+            }
+            out
+        } catch (_: Throwable) {
+            ioError = true
+            null
+        }
+    }
+
+    fun header(pos: Long): LegacyHeader? {
+        if (pos < 0L || pos >= size) return null
+        val n = minOf(12L, size - pos).toInt()
+        val b = read(pos, n) ?: return null
+        val id = readEbmlVint(b, 0, n, true) ?: return null
+        val sz = readEbmlVint(b, id.len, n, false) ?: return null
+        val len = id.len + sz.len
+        if (len > n) return null
+        val body = pos + len.toLong()
+        if (body < pos) return null
+        if (sz.unknown) return LegacyHeader(id.value, 0L, len, true, body, size)
+        if (sz.value < 0L || sz.value > size - body) return null
+        return LegacyHeader(id.value, sz.value, len, false, body, body + sz.value)
+    }
+
+    fun findNextCluster(from: Long, limit: Long): Long {
+        if (from < 0L || limit > size) return -1L
+        val pat = byteArrayOf(0x1F, 0x43, 0xB6.toByte(), 0x75)
+        var pos = from
+        var carry = ByteArray(0)
+        while (pos < limit) {
+            val want = minOf(64L * 1024L, limit - pos).toInt()
+            if (want <= 0) break
+            val chunk = read(pos, want) ?: return if (ioError) Long.MIN_VALUE else -1L
+            val buf = carry + chunk
+            for (i in 0..(buf.size - 4)) {
+                if (buf[i] == pat[0] && buf[i + 1] == pat[1] && buf[i + 2] == pat[2] && buf[i + 3] == pat[3]) {
+                    return pos - carry.size + i
+                }
+            }
+            carry = if (buf.size >= 3) byteArrayOf(buf[buf.size - 3], buf[buf.size - 2], buf[buf.size - 1]) else buf
+            pos += want.toLong()
+        }
+        return -1L
+    }
+}
+
+private fun legacyErr(rd: LegacyReader, rc: Int = PROBE_INVALID): Int = if (rd.ioError) PROBE_IO else rc
+
+private fun parseLegacyInfo(body: ByteArray, meta: MutableState<LegacyWebmMeta>, durationState: LegacyInfoState): Int {
+    var p = 0
+    val limit = body.size
+    durationState.timecodeScale = 1_000_000L
+    durationState.durationUnits = 0.0
+    durationState.haveDuration = false
+    while (p < limit) {
+        val ch = readEbmlEl(body, p, limit, limit.toLong(), false) ?: return PROBE_INVALID
+        if (ch.unknown) return PROBE_INVALID
+        when (ch.id) {
+            0x2AD7B1L -> {
+                val v = ebmlUInt(body, ch.bodyStart, ch.bodyEnd) ?: return PROBE_INVALID
+                if (v <= 0L) return PROBE_INVALID
+                durationState.timecodeScale = v
+            }
+            0x4489L -> {
+                val v = ebmlFloat(body, ch.bodyStart, ch.bodyEnd) ?: return PROBE_INVALID
+                if (!v.isFinite() || v < 0.0) return PROBE_INVALID
+                durationState.durationUnits = v
+                durationState.haveDuration = true
+            }
+        }
+        p = ch.next
+    }
+    return PROBE_OK
+}
+
+private class LegacyInfoState {
+    var timecodeScale: Long = 1_000_000L
+    var durationUnits: Double = 0.0
+    var haveDuration: Boolean = false
+}
+
+private class MutableState<T>(var value: T)
+
+private fun parseLegacyTracks(body: ByteArray, out: MutableState<LegacyWebmMeta>): Int {
+    val limit = body.size
+    var p = 0
+    var count = 0
+    var trackNumber = 0L
+    var channels = 0
+    var preSkip = 0
+    while (p < limit) {
+        val tr = readEbmlEl(body, p, limit, limit.toLong(), false) ?: return PROBE_INVALID
+        if (tr.unknown) return PROBE_INVALID
+        if (tr.id == 0xAEL) {
+            count++
+            var trackType = -1L
+            var codec = ""
+            var priv: ByteArray? = null
+            var number = 0L
+            var q = tr.bodyStart
+            while (q < tr.bodyEnd) {
+                val ch = readEbmlEl(body, q, tr.bodyEnd, limit.toLong(), false) ?: return PROBE_INVALID
+                if (ch.unknown) return PROBE_INVALID
+                when (ch.id) {
+                    0x83L -> trackType = ebmlUInt(body, ch.bodyStart, ch.bodyEnd) ?: return PROBE_INVALID
+                    0x86L -> {
+                        var cn = ch.bodyEnd
+                        while (cn > ch.bodyStart && body[cn - 1] == 0.toByte()) cn--
+                        codec = String(body, ch.bodyStart, cn - ch.bodyStart, Charsets.ISO_8859_1)
+                    }
+                    0x63A2L -> priv = body.copyOfRange(ch.bodyStart, ch.bodyEnd)
+                    0xD7L -> number = ebmlUInt(body, ch.bodyStart, ch.bodyEnd) ?: return PROBE_INVALID
                 }
                 q = ch.next
             }
-        } else if (el.id == 0x1654AE6BL) {  // Tracks
-            haveTracks = true
-            var q = el.bodyStart
-            while (q < el.bodyEnd) {
-                val tr = readEbmlEl(bytes, q, el.bodyEnd, totalSize, false) ?: return LegacyWebmMeta(PROBE_INVALID)
-                if (tr.unknown) return LegacyWebmMeta(PROBE_INVALID)
-                if (tr.id == 0xAEL) {
-                    trackCount++
-                    var trackType = -1L
-                    var codec = ""
-                    var tq = tr.bodyStart
-                    while (tq < tr.bodyEnd) {
-                        val ch = readEbmlEl(bytes, tq, tr.bodyEnd, totalSize, false)
-                            ?: return LegacyWebmMeta(PROBE_INVALID)
-                        if (ch.unknown) return LegacyWebmMeta(PROBE_INVALID)
-                        if (ch.id == 0x83L) {
-                            trackType = ebmlUInt(bytes, ch.bodyStart, ch.bodyEnd) ?: return LegacyWebmMeta(PROBE_INVALID)
-                        } else if (ch.id == 0x86L) {
-                            var cn = ch.bodyEnd
-                            while (cn > ch.bodyStart && bytes[cn - 1] == 0.toByte()) cn--
-                            codec = String(bytes, ch.bodyStart, cn - ch.bodyStart, Charsets.ISO_8859_1)
-                        }
-                        tq = ch.next
-                    }
-                    if (trackType != 2L || codec != "A_OPUS") return LegacyWebmMeta(PROBE_UNSUPPORTED)
-                }
-                q = tr.next
-            }
-            if (trackCount != 1) return LegacyWebmMeta(PROBE_UNSUPPORTED)
+            if (trackType != 2L || codec != "A_OPUS") return PROBE_UNSUPPORTED
+            val pv = priv ?: return PROBE_INVALID
+            if (pv.size < 19 || String(pv, 0, 8, Charsets.ISO_8859_1) != "OpusHead") return PROBE_INVALID
+            channels = pv[9].toInt() and 0xFF
+            preSkip = (pv[10].toInt() and 0xFF) or ((pv[11].toInt() and 0xFF) shl 8)
+            val mapping = pv[18].toInt() and 0xFF
+            if (channels !in 1..2 || mapping != 0) return PROBE_UNSUPPORTED
+            if (number <= 0L) return PROBE_INVALID
+            trackNumber = number
         }
-        pos = el.next
+        p = tr.next
     }
-    if (!haveTracks) return LegacyWebmMeta(PROBE_INVALID)
+    if (count != 1) return PROBE_UNSUPPORTED
+    out.value = out.value.copy(trackNumber = trackNumber, channels = channels, preSkip = preSkip)
+    return PROBE_OK
+}
+
+private fun validateLegacyBlock(buf: ByteArray, start: Int, end: Int, trackNumber: Long): Boolean {
+    if (start < 0 || end > buf.size || start >= end) return false
+    var p = start
+    val tv = readEbmlVint(buf, p, end, false) ?: return false
+    if (tv.unknown || tv.value != trackNumber) return false
+    p += tv.len
+    if (p + 3 > end) return false
+    val flags = buf[p + 2].toInt() and 0xFF
+    p += 3
+    val lacing = (flags shr 1) and 3
+    val payload = end - p
+    if (payload <= 0 || payload > 1_048_576) return false
+    if (lacing == 0) return true
+    val count = (buf[p].toInt() and 0xFF) + 1
+    p++
+    if (p >= end) return false
+    if (lacing == 3) {
+        // Fixed-size lacing: count equal frames, all non-empty.
+        val total = end - p
+        if (total < count) return false
+        return true
+    }
+    if (lacing == 1) {
+        var sizes = 0L
+        for (i in 0 until count - 1) {
+            var s = 0L
+            var done = false
+            while (p < end) {
+                val v = buf[p++].toInt() and 0xFF
+                s += v
+                if (v != 255) { done = true; break }
+            }
+            if (!done || s < 0L) return false
+            sizes += s
+        }
+        if (sizes >= (end - p).toLong()) return false
+        return true
+    }
+    if (lacing == 2) {
+        // EBML lacing: sizes are vints; validate bounds against the remaining payload.
+        var sizes = 0L
+        for (i in 0 until count - 1) {
+            val v = readEbmlVint(buf, p, end, false) ?: return false
+            p += v.len
+            if (v.unknown || v.value < 1) return false
+            sizes += v.value
+        }
+        if (sizes >= (end - p).toLong()) return false
+        return true
+    }
+    return false
+}
+
+private fun validateLegacyCluster(rd: LegacyReader, start: Long, end: Long, trackNumber: Long): Int {
+    val len = end - start
+    if (len <= 0L || len > 16L * 1024 * 1024) return PROBE_INVALID
+    val data = rd.read(start, len.toInt()) ?: return legacyErr(rd)
+    val cluster = readEbmlEl(data, 0, data.size, data.size.toLong(), false) ?: return PROBE_INVALID
+    if (cluster.id != 0x1F43B675L) return PROBE_INVALID
+    var blocks = 0
+    var q = cluster.bodyStart
+    while (q < cluster.bodyEnd) {
+        val ch = readEbmlEl(data, q, cluster.bodyEnd, data.size.toLong(), false) ?: return PROBE_INVALID
+        if (ch.unknown) return PROBE_INVALID
+        when (ch.id) {
+            0xA3L -> {
+                if (!validateLegacyBlock(data, ch.bodyStart, ch.bodyEnd, trackNumber)) return PROBE_INVALID
+                blocks++
+            }
+            0xA0L -> {
+                var bq = ch.bodyStart
+                var sawBlock = false
+                while (bq < ch.bodyEnd) {
+                    val gc = readEbmlEl(data, bq, ch.bodyEnd, data.size.toLong(), false) ?: return PROBE_INVALID
+                    if (gc.unknown) return PROBE_INVALID
+                    if (gc.id == 0xA1L) {
+                        if (!validateLegacyBlock(data, gc.bodyStart, gc.bodyEnd, trackNumber)) return PROBE_INVALID
+                        sawBlock = true
+                        blocks++
+                    }
+                    bq = gc.next
+                }
+                if (!sawBlock) return PROBE_INVALID
+            }
+        }
+        q = ch.next
+    }
+    return if (blocks > 0) PROBE_OK else PROBE_INVALID
+}
+
+// Bounded structural scan: no decoder call (a stale DLL's host API can hang or replace errors with
+// silence). Explicit limitations: Opus payload damage with valid framing, lacing TOC errors beyond
+// bounds, and hardlink aliasing cannot be proven here; W3-F must supply staging-root containment and
+// provenance. Delayed first packets and valid short/silent streams are accepted structurally.
+private fun scanLegacyWebm(rd: LegacyReader): LegacyWebmMeta {
+    val ebml = rd.header(0) ?: return LegacyWebmMeta(legacyErr(rd))
+    if (ebml.id != 0x1A45DFA3L || ebml.unknown || ebml.size > (1L shl 20)) return LegacyWebmMeta(PROBE_INVALID)
+    val seg = rd.header(ebml.end) ?: return LegacyWebmMeta(legacyErr(rd))
+    if (seg.id != 0x18538067L) return LegacyWebmMeta(PROBE_INVALID)
+    val segData = seg.bodyStart
+    val segEnd = if (seg.unknown) rd.size else seg.end
+    if (segEnd > rd.size || segEnd < segData) return LegacyWebmMeta(PROBE_INVALID)
+    val info = LegacyInfoState()
+    var meta = LegacyWebmMeta(PROBE_OK)
+    var haveInfo = false
+    var haveTracks = false
+    var beforeCluster = true
+    val spans = ArrayList<Pair<Long, Long>>()
+    var pos = segData
+    var children = 0
+    while (pos < segEnd) {
+        if (++children > 200_000) return LegacyWebmMeta(PROBE_INVALID)
+        val h = rd.header(pos) ?: return LegacyWebmMeta(legacyErr(rd))
+        if (h.unknown && h.id != 0x1F43B675L) return LegacyWebmMeta(PROBE_INVALID)
+        if (!h.unknown && (h.end > segEnd || h.end <= pos)) return LegacyWebmMeta(PROBE_INVALID)
+        if (h.id == 0x1F43B675L) {
+            beforeCluster = false
+            if (!haveTracks) return LegacyWebmMeta(PROBE_INVALID)
+            if (h.unknown) {
+                val next = rd.findNextCluster(h.bodyStart, segEnd)
+                if (next == Long.MIN_VALUE) return LegacyWebmMeta(PROBE_IO)
+                if (next == -1L) {
+                    spans.add(pos to segEnd)
+                    pos = segEnd
+                } else {
+                    if (next <= h.bodyStart) return LegacyWebmMeta(PROBE_INVALID)
+                    spans.add(pos to next)
+                    pos = next
+                }
+            } else {
+                spans.add(pos to h.end)
+                pos = h.end
+            }
+            continue
+        }
+        when (h.id) {
+            0x1549A966L -> {
+                if (!beforeCluster || h.size <= 0 || h.size > (1L shl 20)) return LegacyWebmMeta(PROBE_INVALID)
+                val body = rd.read(h.bodyStart, h.size.toInt()) ?: return LegacyWebmMeta(legacyErr(rd))
+                val rc = parseLegacyInfo(body, MutableState(meta), info)
+                if (rc != PROBE_OK) return LegacyWebmMeta(rc)
+                haveInfo = true
+            }
+            0x1654AE6BL -> {
+                if (!beforeCluster || h.size <= 0 || h.size > (4L shl 20)) return LegacyWebmMeta(PROBE_INVALID)
+                val body = rd.read(h.bodyStart, h.size.toInt()) ?: return LegacyWebmMeta(legacyErr(rd))
+                val state = MutableState(meta)
+                val rc = parseLegacyTracks(body, state)
+                if (rc != PROBE_OK) return LegacyWebmMeta(rc)
+                meta = state.value
+                haveTracks = true
+            }
+            0x18538067L -> return LegacyWebmMeta(PROBE_INVALID)
+            else -> {}
+        }
+        pos = h.end
+    }
+    if (!haveInfo || !haveTracks) return LegacyWebmMeta(PROBE_INVALID)
+    if (spans.isEmpty()) return LegacyWebmMeta(PROBE_INVALID)
+    val firstRc = validateLegacyCluster(rd, spans.first().first, spans.first().second, meta.trackNumber)
+    if (firstRc != PROBE_OK) return LegacyWebmMeta(firstRc)
+    if (spans.last() != spans.first()) {
+        val lastRc = validateLegacyCluster(rd, spans.last().first, spans.last().second, meta.trackNumber)
+        if (lastRc != PROBE_OK) return LegacyWebmMeta(lastRc)
+    }
     var frames48 = 0L
-    if (haveDuration && durationUnits > 0.0) {
-        val durMsD = durationUnits * timecodeScale.toDouble() / 1.0e6
+    if (info.haveDuration && info.durationUnits > 0.0) {
+        val durMsD = info.durationUnits * info.timecodeScale.toDouble() / 1.0e6
         if (durMsD.isFinite() && durMsD > 0.0) {
             val durMs = minOf(durMsD.toLong(), 24L * 3600 * 1000)
             frames48 = durMs * 48
         }
     }
-    return LegacyWebmMeta(PROBE_OK, frames48)
+    return meta.copy(rc = PROBE_OK, frames48 = frames48)
 }
 
 private fun rejectAncestorLinks(file: Path): Boolean {
@@ -329,7 +593,8 @@ private fun rejectAncestorLinks(file: Path): Boolean {
     while (p != null) {
         try {
             val at = Files.readAttributes(p, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-            if (!at.isDirectory || at.isSymbolicLink || Files.isSymbolicLink(p)) return false
+            // Windows junctions are reported as isOther (not isSymbolicLink) by Java NIO.
+            if (!at.isDirectory || at.isSymbolicLink || at.isOther || Files.isSymbolicLink(p)) return false
         } catch (_: Throwable) {
             return false
         }
@@ -338,9 +603,8 @@ private fun rejectAncestorLinks(file: Path): Boolean {
     return true
 }
 
-// Fixed-path legacy WebM validation used ONLY when a stale DLL lacks the new probe symbol (M1). It rejects
-// ancestor links, verifies the container/tracks/duration, feeds header+leading cluster ranges through the old
-// host-track API, requires an actual Opus decode, and classifies non-EBML garbage separately from ISO-BMFF.
+// Fixed-path stale-DLL validation: bounded structural EBML/WebM check only (R19). It never calls the old
+// hostTrackDecode/first-missing loop and never trusts a stale decoder's silence substitution.
 private fun legacyWebmProbe(file: Path, rawPath: String, expectedBytes: Long): CachedAudioProbe {
     @Suppress("UNUSED_VARIABLE")
     val ignored = rawPath
@@ -348,7 +612,7 @@ private fun legacyWebmProbe(file: Path, rawPath: String, expectedBytes: Long): C
     try {
         if (!rejectAncestorLinks(file)) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
         val attrs = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        if (!attrs.isRegularFile || attrs.isSymbolicLink) {
+        if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther) {
             return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
         }
         val size = attrs.size()
@@ -360,83 +624,20 @@ private fun legacyWebmProbe(file: Path, rawPath: String, expectedBytes: Long): C
         )
         channel = ch
         if (ch.size() != expectedBytes) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-        val prefixLen = minOf(size, 8L * 1024 * 1024).toInt()
-        val prefix = ByteArray(prefixLen)
-        ch.position(0L)
-        val pb = ByteBuffer.wrap(prefix)
-        var readPrefix = 0
-        while (readPrefix < prefixLen) {
-            val n = ch.read(pb)
-            if (n <= 0) return CachedAudioProbe(0, 0, 0, 0, PROBE_IO)
-            readPrefix += n
-        }
-        if (prefixLen < 8) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-        val isEbml = prefix[0] == 0x1A.toByte() && prefix[1] == 0x45.toByte() &&
-            prefix[2] == 0xDF.toByte() && prefix[3] == 0xA3.toByte()
+        if (!rejectAncestorLinks(file)) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
+        val rd = LegacyReader(ch, size)
+        val magic = rd.read(0L, minOf(8L, size).toInt()) ?: return CachedAudioProbe(0, 0, 0, 0, legacyErr(rd))
+        if (magic.size < 8) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
+        val isEbml = magic[0] == 0x1A.toByte() && magic[1] == 0x45.toByte() &&
+            magic[2] == 0xDF.toByte() && magic[3] == 0xA3.toByte()
         if (!isEbml) {
-            val t = String(prefix, 4, 4, Charsets.ISO_8859_1)
+            val t = String(magic, 4, 4, Charsets.ISO_8859_1)
             val iso = t == "ftyp" || t == "free" || t == "skip" || t == "styp" || t == "sidx"
             return CachedAudioProbe(0, 0, 0, 0, if (iso) PROBE_RUNTIME_MISSING else PROBE_INVALID)
         }
-        val meta = scanLegacyWebmHeader(prefix, size)
+        val meta = scanLegacyWebm(rd)
         if (meta.rc != PROBE_OK) return CachedAudioProbe(0, 0, 0, 0, meta.rc)
-        val handle = try {
-            XCoreNative.hostTrackCreate(size, 0L)
-        } catch (_: LinkageError) {
-            return CachedAudioProbe(0, 0, 0, 0, PROBE_RUNTIME_MISSING)
-        }
-        if (handle == 0L) return CachedAudioProbe(0, 0, 0, 0, PROBE_RUNTIME_MISSING)
-        try {
-            val info = LongArray(11)
-            val range = LongArray(2)
-            var steps = 0
-            var fed = 0L
-            var decoded = 0L
-            while (steps < 4096) {
-                XCoreNative.trackInfo(handle, info)
-                if (info[1] != 0L) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-                if (info[0] != 0L) {
-                    decoded = XCoreNative.hostTrackDecode(handle, 0, 960)
-                    if (decoded > 0) break
-                }
-                if (!XCoreNative.trackNextFetch(handle, 65536, range)) {
-                    return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-                }
-                val from = range[0]
-                val to = range[1]
-                if (from < 0 || to <= from || to > size || to - from > (4L * 1024 * 1024)) {
-                    return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-                }
-                val len = (to - from).toInt()
-                val buf = ByteArray(len)
-                ch.position(from)
-                val bb = ByteBuffer.wrap(buf)
-                var read = 0
-                while (read < len) {
-                    val n = ch.read(bb)
-                    if (n <= 0) return CachedAudioProbe(0, 0, 0, 0, PROBE_IO)
-                    read += n
-                }
-                val rc = XCoreNative.trackFeed(handle, from, buf, 0, len)
-                if (rc != 0) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-                fed += len
-                if (fed > 16L * 1024 * 1024) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-                steps++
-            }
-            if (decoded <= 0) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-            XCoreNative.trackInfo(handle, info)
-            if (info[0] == 0L || info[1] != 0L) return CachedAudioProbe(0, 0, 0, 0, PROBE_INVALID)
-            val channels = info[3].toInt()
-            if (channels != 1 && channels != 2) return CachedAudioProbe(0, 0, 0, 0, PROBE_UNSUPPORTED)
-            return CachedAudioProbe(WEBM_OPUS, 48_000, channels, meta.frames48, PROBE_OK)
-        } finally {
-            try {
-                XCoreNative.trackRelease(handle)
-            } catch (_: Throwable) {
-            }
-        }
-    } catch (_: LinkageError) {
-        return CachedAudioProbe(0, 0, 0, 0, PROBE_RUNTIME_MISSING)
+        return CachedAudioProbe(WEBM_OPUS, 48_000, meta.channels, meta.frames48, PROBE_OK)
     } catch (_: java.nio.file.NoSuchFileException) {
         return CachedAudioProbe(0, 0, 0, 0, PROBE_IO)
     } catch (_: java.nio.file.AccessDeniedException) {

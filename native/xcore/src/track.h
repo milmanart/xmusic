@@ -112,6 +112,14 @@ private:
     void publish_aac_end_locked(int64_t exact);
     void mark_error_locked(int code, const char* msg);
     bool ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done);
+    // Page-aware retention policy shared by feed, fetch, worker eviction and probe (R4/R5).
+    bool fits_pages_locked(int64_t a, int64_t b) const;
+    bool mp4_playhead_window_span_locked(int64_t cursor, int64_t* a, int64_t* b);
+    void apply_feed_retention_locked(int64_t fed_a, int64_t fed_b);
+    void apply_mp4_eviction_locked(int64_t cursor);
+    void set_mp4_pin_locked(int64_t a, int64_t b);
+    void note_mp4_need_locked(const Need& n);
+    void clear_mp4_pin_locked();
     size_t cluster_for_sample_locked(int64_t s) const;
     int64_t cluster_start_locked(size_t i) const;
     bool ensure_parsed_locked(size_t i);
@@ -139,6 +147,9 @@ private:
     // MP4/AAC state (decoder thread, under mu_)
     int64_t mp4_need_from_ = 0;
     int64_t mp4_need_to_ = 0;
+    bool mp4_pin_valid_ = false;
+    int64_t mp4_pin_from_ = 0;
+    int64_t mp4_pin_to_ = 0;
     bool aac_dec_valid_ = false;
     bool aac_stream_done_ = false;
     bool aac_pending_au_ = false;

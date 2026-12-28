@@ -94,6 +94,10 @@ void aac_test_set_negotiated_rate_delta(int delta);
 bool aac_test_normalize_alignment(uint32_t cb_alignment, uint32_t* out_flags);
 int aac_test_input_info_calls();
 int aac_test_last_input_alignment();
+void aac_test_set_fail_after_media_type(bool on);
+void aac_test_set_process_output_failure(int64_t hr);
+void aac_test_set_process_input_failure(int64_t hr);
+void aac_test_force_stream_change_once();
 #endif
 
 }  // namespace xc

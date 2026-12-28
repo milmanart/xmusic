@@ -93,11 +93,22 @@ public:
     bool presentation_length_exact() const;
     bool has_edit_trim() const;
     int64_t trim_origin_ticks() const;
-    // Ordinal (0-based) of the AU returned by the last locate/locate_media_tick/next, or -1 when unknown.
+    // Ordinal (0-based AU index on the LC 1024-sample grid from media tick 0) of the last returned AU,
+    // or -1 when unknown.
     int64_t last_au_ordinal() const;
+    // Absolute source frame position of the last returned AU on the stable LC grid, or -1 when unknown.
+    int64_t last_au_source_pos() const;
+    // Current in-progress box/AU byte extent that must stay resident until parsed/consumed.
+    bool active_pin(int64_t* from, int64_t* to) const;
+    // Reconciles a deferred fragmented iTunSMPB candidate against the proven end after a sequential EOF
+    // decode. Returns Invalid when delay+original+padding disagrees with the media length.
+    ReadResult reconcile_fragmented_eof(int64_t total_end_ticks, int64_t* out_frames48, int64_t* out_end_ticks);
+    bool has_deferred_itun_trim() const;
+    int64_t fragmented_total_end_ticks() const;
     int64_t media_frames48() const;  // exact presented media frames (excluding lead silence)
     int64_t total_frames48() const;  // lead silence + presented media
     int64_t au_count() const;        // progressive count, or known count for fragmented (-1 if unknown)
+    // True once fragment discovery/validation (or sequential next) has reached the physical end.
     bool eof() const;
 
 private:
@@ -113,6 +124,11 @@ bool mp4_frames48_to_ticks(int64_t frames, uint32_t timescale, int64_t* out);
 // Test-only: lower the retained index budget to exercise LRU eviction without multi-hundred-thousand-AU
 // fixtures. Never compiled into the JNI shared library.
 void mp4_test_set_index_budget(int64_t bytes);
+// Test-only counters for parser work/box/allocation bounds. Never compiled into the JNI shared library.
+uint64_t mp4_test_reset_counters();
+uint64_t mp4_test_last_work_ops();
+int64_t mp4_test_box_count();
+int64_t mp4_test_last_trun_reserve_bytes();
 #endif
 
 }  // namespace xc
