@@ -64,6 +64,30 @@ class XCoreEqDeviceTest {
     }
 
     @Test
+    fun repeatedEngineCreateDestroyAndEqToggles() {
+        requireNativeLibrary()
+        repeat(12) { i ->
+            val engine = createAudioEngine()
+            try {
+                when (i % 3) {
+                    0 -> {
+                        assertTrue(engine.setEqProfile(EqProfile.preset(EqPresets.BASS)))
+                        assertTrue(engine.setEqProfile(EqProfile.preset(EqPresets.FLAT)))
+                    }
+                    1 -> {
+                        if (i % 6 == 1) engine.listOutputDevices()
+                        assertTrue(engine.setOutputDevice("non-existent-device-id"))
+                        assertTrue(engine.setOutputDevice(null))
+                    }
+                    else -> assertFalse(engine.setEqTaps(FloatArray(123)))
+                }
+            } finally {
+                engine.close()
+            }
+        }
+    }
+
+    @Test
     fun setEqProfileAppliesAndClearsWithoutError() {
         requireNativeLibrary()
         val engine = createAudioEngine()

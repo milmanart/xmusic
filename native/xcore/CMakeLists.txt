@@ -30,6 +30,24 @@ set(XCORE_SOURCES
     src/miniaudio_impl.c
 )
 
+# Rely on explicit header dependencies for the Ninja/MSVC build: localized /showIncludes output makes the
+# compiler-generated dependency prefix unreliable on some machines, which otherwise leaves stale objects with a
+# mismatched class layout (e.g. xc_engine_create allocating an old sizeof(Engine)).
+set(XCORE_HEADERS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/xcore.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/eq_fir.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/track.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bytestore.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/pcmstore.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/intervals.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/webm.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/mdx_stft.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio/miniaudio.h"
+)
+set_source_files_properties(${XCORE_SOURCES} PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS}")
+set_source_files_properties(tests/xcore_tests.cpp PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS}")
+
 # Shared target setup for the core library (used by xcore and, with desktop JNI, by the static test core).
 function(xcore_configure_target tgt)
     target_include_directories(${tgt} PUBLIC include PRIVATE src third_party/miniaudio)
@@ -50,8 +68,10 @@ function(xcore_configure_target tgt)
 endfunction()
 
 if(XCORE_ANDROID_JNI)
+    set_source_files_properties(android/xcore_jni.cpp PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS}")
     add_library(xcore SHARED ${XCORE_SOURCES} android/xcore_jni.cpp)
 elseif(XCORE_DESKTOP_JNI)
+    set_source_files_properties(desktop/xcore_jni_desktop.cpp PROPERTIES OBJECT_DEPENDS "${XCORE_HEADERS}")
     add_library(xcore SHARED ${XCORE_SOURCES} desktop/xcore_jni_desktop.cpp)
     # JNI headers: JAVA_HOME (CMake variable or environment) first, then FindJNI.
     set(_xcore_java_home "$ENV{JAVA_HOME}")
