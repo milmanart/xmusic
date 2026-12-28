@@ -492,6 +492,8 @@ class TrackMetadataMergeTest {
     @Test
     fun cyrillicViewCountRowsAndSpacedSeparatorsAreDropped() {
         assertTrue(completeSong(artists = listOf("12 просмотров"), artistIds = listOf("UC_views")).needsRepair())
+        assertTrue(completeSong(artists = listOf("2 миллиона просмотров"), artistIds = listOf("UC_views")).needsRepair())
+        assertTrue(completeSong(artists = listOf("2 тысячи просмотров"), artistIds = listOf("UC_views")).needsRepair())
         assertTrue(
             completeSong(
                 artists = listOf("Отметок \"Нравится\": 77 тыс."),
@@ -499,6 +501,8 @@ class TrackMetadataMergeTest {
             ).needsRepair(),
         )
         assertTrue(isPlaceholderArtistName("12 просмотров"))
+        assertTrue(isPlaceholderArtistName("2 миллиона просмотров"))
+        assertTrue(isPlaceholderArtistName("2 тысячи просмотров"))
         val song = Song(
             videoId = "vid00000001",
             title = "T",
@@ -567,6 +571,25 @@ class TrackMetadataMergeTest {
 
         val valid = invalidPath.copy(thumb = "https://i.ytimg.com/vi/x/hq.jpg")
         assertEquals("https://i.ytimg.com/vi/x/hq.jpg", base.mergeMissing(valid).thumb)
+    }
+
+    @Test
+    fun malformedShortCatalogNamesNeverAttachIdsToCleanedDisplayNames() {
+        val thumb = "https://lh3.googleusercontent.com/img"
+        val malformedArtist = Song(
+            "vid00000001", "T", listOf("Alex\uD83D"), listOf("UC_x"), 1000,
+            thumb = thumb, album = "Al\uD83D", albumId = "MPREb_bad",
+        )
+        val plain = Song("vid00000001", "T", listOf("Alex"), emptyList(), 1000, thumb = thumb, album = "Al", albumId = null)
+        assertTrue(plain.mergeMissing(malformedArtist).artistIds.isEmpty())
+        assertNull(plain.mergeMissing(malformedArtist).albumId)
+
+        val empty = Song("vid00000002", "vid00000002", emptyList(), emptyList(), 0)
+        val adopted = empty.mergeMissing(malformedArtist.copy(videoId = "vid00000002"))
+        assertEquals(listOf("Alex"), adopted.artists)
+        assertTrue(adopted.artistIds.isEmpty(), "changed display key must drop the malformed artist ID")
+        assertEquals("Al", adopted.album)
+        assertNull(adopted.albumId, "changed display key must drop the malformed album ID")
     }
 
     @Test

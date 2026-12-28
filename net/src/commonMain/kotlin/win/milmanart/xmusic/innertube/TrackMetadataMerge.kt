@@ -21,7 +21,7 @@ private const val SEPARATOR_CHARS = ",，、&＆/／|｜;；:：·•・･~～-
 private const val COUNT_LABEL =
     """(?:likes?|views?|отметок(?:\s*["«]?нравится["»]?)?|нравится|просмотр(?:ов|ам|ами|ах|ы|а|у|ом|е)?|лайк(?:ов|ам|ами|ах|и|а|у|ом|е)?|j['’]aime|me gusta|mi piace|いいね|再生回数|좋아요|조회수)"""
 private const val COUNT_TOKEN =
-    """\d[\d\s\u00a0.,]*?[kKmMbB]?(?:\s*(?:тыс\.?|тысяч[аи]?|млн|миллион\w*|млрд|million|billion))?"""
+    """\d[\d\s\u00a0.,]*?[kKmMbB]?(?:\s*(?:тыс\.?|тысяч(?:а|и|у|ей|ами|ах)?|млн|миллион(?:а|ов|у|ом|е|ы|ами|ах)?|млрд|миллиард(?:а|ов|у|ом|е|ы|ами|ах)?|millions?|billions?))?"""
 
 /** Whole YouTube count rows ("Likes: 12K", "12 likes", «Отметок "Нравится": 77 тыс.»), never `10K.Caash`. */
 private val COUNT_ROW = Regex(
@@ -284,9 +284,11 @@ fun Song.mergeMissing(candidate: Song): Song {
         candidateAmbiguous,
     )
     val mergedPairs: List<ArtistPair> = if (ownPairs.isEmpty()) {
-        // Adopted display names are bounded; clipped names cannot keep an ID for their truncated display text.
+        // Adopted display names are bounded/cleaned; lossy display names cannot keep an ID for changed text.
         candidatePairs.map { pair ->
-            if (pair.key.length >= MAX_ARTIST_CHARS) pair.copy(id = "") else pair
+            val displayKey = normalizeCatalogMatchKey(pair.name)
+            val lossy = pair.key.length >= MAX_ARTIST_CHARS || displayKey != pair.key
+            if (lossy) pair.copy(id = "") else pair
         }
     } else {
         val candidateIds = candidateIdsByName(candidatePairs, candidateAmbiguous)
@@ -317,6 +319,10 @@ fun Song.mergeMissing(candidate: Song): Song {
     val candidateAlbumId = validCatalogId(candidate.albumId)
     val ownAlbumKey = normalizeCatalogMatchKey(album)
     val candidateAlbumKey = normalizeCatalogMatchKey(candidate.album)
+    val candidateAlbumDisplayKey = normalizeCatalogMatchKey(candidateAlbum)
+    // A bounded/cleaned display album may differ from the original raw name; then its ID is not safe to adopt.
+    val candidateAlbumStable = candidateAlbum != null && candidateAlbumKey != null &&
+        candidateAlbumKey == candidateAlbumDisplayKey
     val newAlbum: String?
     val newAlbumId: String?
     when {
@@ -326,12 +332,12 @@ fun Song.mergeMissing(candidate: Song): Song {
         }
         ownAlbum == null && ownAlbumId == null -> {
             newAlbum = candidateAlbum
-            newAlbumId = if (candidateAlbum != null) candidateAlbumId else null
+            newAlbumId = if (candidateAlbumStable && candidateAlbumId != null) candidateAlbumId else null
         }
         ownAlbum == null -> {
-            // Existing ID is preserved; a candidate name is accepted only when its ID matches.
+            // Existing ID is preserved; a candidate name is accepted only when stable and its ID matches.
             newAlbumId = ownAlbumId
-            newAlbum = if (candidateAlbum != null && candidateAlbumId != null && candidateAlbumId == ownAlbumId) {
+            newAlbum = if (candidateAlbumStable && candidateAlbumId != null && candidateAlbumId == ownAlbumId) {
                 candidateAlbum
             } else {
                 null
