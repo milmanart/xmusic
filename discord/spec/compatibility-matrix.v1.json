@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "updated": "2026-12-28",
+  "notes": "Conservative static compatibility pins for xMusic Discord inventory. Unknown builds stay UNKNOWN/UNSUPPORTED; no live Discord/Vencord/PhoeCord installation was verified when this matrix was authored.",
+  "discord": {
+    "electronRoots": ["Discord", "DiscordPTB", "DiscordCanary"],
+    "electronChannelByDir": { "Discord": "STABLE", "DiscordPTB": "PTB", "DiscordCanary": "CANARY" },
+    "electronExecutables": { "Discord": "Discord.exe", "DiscordPTB": "DiscordPTB.exe", "DiscordCanary": "DiscordCanary.exe" },
+    "versionDirPrefix": "app-",
+    "requiredElectronResource": "resources/app.asar",
+    "phoenixDirPrefixes": ["phoenix-", "DiscordPhoenix/app"],
+    "phoenixExecutableNames": ["Discord.exe"],
+    "maxVersionEntriesPerChannel": 32,
+    "maxProcessRecords": 4096,
+    "maxPipeNames": 64,
+    "maxConfigBytes": 1048576,
+    "maxBootstrapBytes": 65536,
+    "maxPluginPackageBytes": 8388608
+  },
+  "phoecord": {
+    "cliRelative": ["PhoeCord", "phoecord.exe"],
+    "dataRelative": ["phoecord"],
+    "pluginId": "xmusic_only_presence",
+    "pluginFiles": [
+      "plugin.toml",
+      "plugin.wasm",
+      "LICENSE",
+      "README.md",
+      "i18n/en.ftl",
+      "i18n/ru.ftl"
+    ],
+    "legacyPackageHashes": {
+      "plugin.wasm": "ea87f22011c2357bd1785c4a22b63b037a8245dd2d97a62a709a9cabb989e0c5"
+    },
+    "support": {
+      "phoenix": "NO_LOCAL_HOOK",
+      "electron": "UNSUPPORTED_NETWORK_TRANSPORT"
+    }
+  },
+  "vencord": {
+    "pluginDirName": "xmusicOnlyPresence",
+    "pluginName": "XMusicOnlyPresence",
+    "roamingRelative": ["Vencord"],
+    "distPatcher": "dist/patcher.js",
+    "settings": "settings/settings.json",
+    "checkoutMarkers": ["package.json", "pnpm-lock.yaml", "src/plugins", "scripts/build"],
+    "requiredPackageName": "vencord",
+    "userpluginsRelative": "src/userplugins",
+    "unsupportedPrebuilt": true
+  }
+}

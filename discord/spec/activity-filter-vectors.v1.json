@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "bundledAppId": "1576693200893120772",
+  "maxUint64": "18446744073709551615",
+  "prefValidation": [
+    { "raw": "1576693200893120772", "ok": true, "id": "1576693200893120772" },
+    { "raw": " 12345678901234567890 ", "ok": true, "id": "12345678901234567890" },
+    { "raw": "1", "ok": true, "id": "1" },
+    { "raw": "18446744073709551615", "ok": true, "id": "18446744073709551615" },
+    { "raw": "", "ok": true, "id": "1576693200893120772" },
+    { "raw": "   ", "ok": true, "id": "1576693200893120772" },
+    { "raw": "0", "ok": false },
+    { "raw": "0123", "ok": false },
+    { "raw": "18446744073709551616", "ok": false },
+    { "raw": "-1", "ok": false },
+    { "raw": "+1", "ok": false },
+    { "raw": "1.0", "ok": false },
+    { "raw": "1 2", "ok": false },
+    { "raw": "١٢٣", "ok": false },
+    { "raw": "１２３", "ok": false }
+  ],
+  "activityCanonical": [
+    { "activityId": "1576693200893120772", "ok": true, "id": "1576693200893120772" },
+    { "activityId": "1", "ok": true, "id": "1" },
+    { "activityId": "18446744073709551615", "ok": true, "id": "18446744073709551615" },
+    { "activityId": 1576693200893120772, "ok": false },
+    { "activityId": "0", "ok": false },
+    { "activityId": "0123", "ok": false },
+    { "activityId": "18446744073709551616", "ok": false },
+    { "activityId": " 1576693200893120772 ", "ok": false },
+    { "activityId": "-1", "ok": false },
+    { "activityId": null, "ok": false }
+  ],
+  "cases": [
+    {
+      "name": "default keeps xmusic listening and genuine custom status only",
+      "allowedAppId": "1576693200893120772",
+      "keepCustomStatus": true,
+      "activities": [
+        { "type": 2, "application_id": "1576693200893120772", "name": "xMusic" },
+        { "type": 4, "id": "custom", "name": "Custom Status", "state": "hello" },
+        { "type": 0, "application_id": "some-game", "name": "Game" },
+        { "type": 2, "application_id": "spotify:1", "name": "Spotify" },
+        { "type": 2, "application_id": "999999999999999999", "name": "Other RPC" },
+        { "type": 1, "name": "Stream" },
+        { "type": 3, "name": "Watch" },
+        { "type": 5, "name": "Compete" },
+        { "type": 6, "name": "Hang" }
+      ],
+      "expected": [0, 1]
+    },
+    {
+      "name": "invalid override blocks listening but keeps valid custom status policy",
+      "allowedAppId": "0",
+      "keepCustomStatus": true,
+      "activities": [
+        { "type": 2, "application_id": "1576693200893120772", "name": "xMusic" },
+        { "type": 4, "id": "custom", "name": "Custom Status" },
+        { "type": 0, "name": "Game" }
+      ],
+      "expected": [1]
+    },
+    {
+      "name": "strict custom status false drops custom status and keeps xmusic",
+      "allowedAppId": "1576693200893120772",
+      "keepCustomStatus": false,
+      "activities": [
+        { "type": 2, "application_id": "1576693200893120772", "name": "xMusic" },
+        { "type": 4, "id": "custom", "name": "Custom Status" }
+      ],
+      "expected": [0]
+    },
+    {
+      "name": "spoofed custom status is dropped",
+      "allowedAppId": "1576693200893120772",
+      "keepCustomStatus": true,
+      "activities": [
+        { "type": 4, "application_id": "1576693200893120772", "name": "Custom Status" },
+        { "type": 4, "id": "custom", "name": "Custom Status", "application_id": "123" },
+        { "type": 4, "id": "other", "name": "Other" },
+        { "type": 4, "id": "custom", "name": "Custom Status", "emoji": { "name": "x" } }
+      ],
+      "expected": [3]
+    },
+    {
+      "name": "custom override replaces bundled id",
+      "allowedAppId": " 12345678901234567890 ",
+      "keepCustomStatus": true,
+      "activities": [
+        { "type": 2, "application_id": "1576693200893120772" },
+        { "type": 2, "application_id": "12345678901234567890" },
+        { "type": 2, "application_id": 12345678901234567890 }
+      ],
+      "expected": [1]
+    },
+    {
+      "name": "malformed entries and empty list",
+      "allowedAppId": "1576693200893120772",
+      "keepCustomStatus": true,
+      "activities": [
+        null,
+        "xMusic",
+        42,
+        [],
+        {},
+        { "type": "2", "application_id": "1576693200893120772" },
+        { "type": 2, "application_id": 1576693200893120772 },
+        { "type": 2, "application_id": "1576693200893120772", "name": "xMusic" }
+      ],
+      "expected": [7]
+    }
+  ]
+}
