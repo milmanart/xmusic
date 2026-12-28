@@ -1,6 +1,9 @@
 package win.milmanart.xmusic.desktop
 
 import java.util.LinkedHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -46,7 +49,13 @@ private const val NEGATIVE_TTL_MS = 30L * 1000L
 private const val REQUEST_TIMEOUT_MS = 5_000L
 private const val MAX_ACTIVE_REQUESTS = 2
 private const val MAX_INFLIGHT_OWNERS = 16
+private const val MAX_ADMISSION_WAITERS = 16
 private const val CLOSE_JOIN_TIMEOUT_MS = 2_000L
+
+/** Independent daemon dispatch for potentially blocking cancellation handlers. */
+private val SIGNAL_EXECUTOR: ExecutorService = Executors.newCachedThreadPool { runnable ->
+    Thread(runnable, "xmusic-enricher-signal").apply { isDaemon = true }
+}
 
 private data class Session(
     val generation: Long,
@@ -82,14 +91,19 @@ private class Inflight<T>(
     var settled: Boolean = false,
 )
 
+private class SlotWaiter {
+    val deferred = CompletableDeferred<Unit>()
+    var granted: Boolean = false
+}
+
 private sealed interface Ready<out T> {
     data class Hit<T>(val value: T?, val key: RequestKey) : Ready<T>
     data class Pending<T>(val request: Inflight<T>) : Ready<T>
-    data class WaitSlot(val waiter: CompletableDeferred<Unit>) : Ready<Nothing>
+    data class WaitSlot(val waiter: SlotWaiter) : Ready<Nothing>
     data object Done : Ready<Nothing>
 }
 
-/** Lock-detached work to signal only after the monitor is released. */
+/** Lock-detached work. Waiters are completed directly; cancellations dispatch independently off-thread. */
 private class Signals {
     val requests = ArrayList<Inflight<*>>()
     val waiters = ArrayList<CompletableDeferred<Unit>>()
@@ -100,14 +114,39 @@ private class Signals {
         val pendingRequests = requests.toList()
         requests.clear()
         for (waiter in pendingWaiters) waiter.complete(Unit)
+        for (request in pendingRequests) request.deferred.complete(Outcome.Cancelled)
         for (request in pendingRequests) {
-            request.deferred.complete(Outcome.Cancelled)
-            request.job?.cancel()
+            SIGNAL_EXECUTOR.execute {
+                try {
+                    request.job?.cancel()
+                } catch (_: Throwable) {
+                    // A blocking or failing cancellation handler must not stall other signals.
+                }
+            }
         }
     }
 }
 
-private class PrimaryArtistSlot(val index: Int, val name: String)
+/** Catalog song plus ambiguity/clipping evidence from the entire raw artist input (before the display cap). */
+private data class CatalogSong(
+    val song: Song,
+    val ambiguousArtistKeys: Set<String>,
+    val clippedDisplayKeys: Set<String>,
+)
+
+/** Sanitized artist profile plus full raw-name comparison evidence carried through cache and fallback. */
+private data class CatalogArtist(
+    val artist: TrackArtist,
+    val nameKey: String?,
+    val nameEvidenceValid: Boolean,
+)
+
+private class PrimaryArtistSlot(
+    val index: Int,
+    val name: String,
+    val key: String,
+    val evidenceValid: Boolean,
+)
 
 private fun cleanBounded(raw: String?, max: Int): String? {
     if (raw == null || max <= 0) return null
@@ -134,7 +173,34 @@ private fun cleanBounded(raw: String?, max: Int): String? {
     return text.ifEmpty { null }
 }
 
-private fun sanitizeSong(raw: Song): Song? {
+private fun ambiguousArtistKeys(rawNames: List<String>): Set<String> {
+    val counts = HashMap<String, Int>()
+    for (rawName in rawNames) {
+        if (isPlaceholderArtistName(rawName)) continue
+        val key = normalizeCatalogMatchKey(rawName) ?: continue
+        counts[key] = (counts[key] ?: 0) + 1
+    }
+    val out = HashSet<String>()
+    for ((key, count) in counts) if (count > 1) out += key
+    return out
+}
+
+private fun clippedDisplayArtistKeys(rawNames: List<String>): Set<String> {
+    val out = HashSet<String>()
+    for (rawName in rawNames) {
+        if (isPlaceholderArtistName(rawName)) continue
+        val fullKey = normalizeCatalogMatchKey(rawName) ?: continue
+        if (fullKey.length < MAX_ARTIST_CHARS) continue
+        val displayKey = normalizeCatalogMatchKey(cleanBounded(rawName, MAX_ARTIST_CHARS)) ?: continue
+        if (displayKey != fullKey) out += displayKey
+    }
+    return out
+}
+
+private fun sanitizeSong(
+    raw: Song,
+    ambiguousKeys: Set<String> = ambiguousArtistKeys(raw.artists),
+): Song? {
     val videoId = validCatalogId(raw.videoId, MAX_ID_CHARS) ?: return null
     val title = cleanBounded(raw.title, MAX_TITLE_CHARS) ?: ""
     val alignedIds = raw.artistIds.isNotEmpty() && raw.artistIds.size == raw.artists.size
@@ -146,9 +212,14 @@ private fun sanitizeSong(raw: Song): Song? {
         val name = cleanBounded(rawName, MAX_ARTIST_CHARS) ?: continue
         if (isPlaceholderArtistName(rawName)) continue
         // Names at/over the display limit may be clipped; never use them as exact identity evidence.
-        val clipped = (normalizeCatalogMatchKey(rawName)?.length ?: 0) >= MAX_ARTIST_CHARS
+        val key = normalizeCatalogMatchKey(rawName) ?: continue
+        val clipped = key.length >= MAX_ARTIST_CHARS
         names += name
-        ids += if (alignedIds && !clipped) validCatalogId(raw.artistIds[i], MAX_ID_CHARS).orEmpty() else ""
+        ids += if (alignedIds && !clipped && key !in ambiguousKeys) {
+            validCatalogId(raw.artistIds[i], MAX_ID_CHARS).orEmpty()
+        } else {
+            ""
+        }
     }
     val artistIds = if (ids.any { it.isNotEmpty() }) ids else emptyList()
     val album = cleanBounded(raw.album, MAX_ALBUM_CHARS)
@@ -166,7 +237,14 @@ private fun sanitizeSong(raw: Song): Song? {
     )
 }
 
-private fun sanitizeArtist(raw: TrackArtist): TrackArtist {
+private fun sanitizeCatalogSong(raw: Song): CatalogSong? {
+    val ambiguous = ambiguousArtistKeys(raw.artists)
+    val clippedDisplays = clippedDisplayArtistKeys(raw.artists)
+    val song = sanitizeSong(raw, ambiguous) ?: return null
+    return CatalogSong(song, ambiguous, clippedDisplays)
+}
+
+private fun sanitizeCatalogArtist(raw: TrackArtist): CatalogArtist {
     val songs = raw.songs.asSequence()
         .mapNotNull { sanitizeSong(it) }
         .filter { it.videoId.isNotBlank() }
@@ -201,25 +279,20 @@ private fun sanitizeArtist(raw: TrackArtist): TrackArtist {
             )
         }
     }
-    return TrackArtist(
+    val profileNameAllowed = raw.name != null && !isPlaceholderArtistName(raw.name)
+    val name = if (profileNameAllowed) cleanBounded(raw.name, MAX_ARTIST_CHARS) else null
+    val nameKey = if (profileNameAllowed) normalizeCatalogMatchKey(raw.name) else null
+    val nameEvidenceValid = name != null && nameKey != null && nameKey.length < MAX_ARTIST_CHARS
+    val artist = TrackArtist(
         portrait = cleanCatalogArtworkUrl(raw.portrait, MAX_THUMB_CHARS),
         description = cleanBounded(raw.description, MAX_DESCRIPTION_CHARS),
-        name = cleanBounded(raw.name, MAX_ARTIST_CHARS),
+        name = name,
         audience = cleanBounded(raw.audience, MAX_AUDIENCE_CHARS),
         songs = songs,
         shelves = shelves,
         allSongsId = null,
     )
-}
-
-private fun sameNormalizedName(a: String?, b: String?): Boolean {
-    val left = cleanBounded(a, MAX_ARTIST_CHARS) ?: return false
-    val right = cleanBounded(b, MAX_ARTIST_CHARS) ?: return false
-    // A value at the display limit may have been clipped; such values are ineligible as identity proof.
-    if (left.length >= MAX_ARTIST_CHARS || right.length >= MAX_ARTIST_CHARS) return false
-    val leftKey = normalizeCatalogMatchKey(a) ?: return false
-    val rightKey = normalizeCatalogMatchKey(b) ?: return false
-    return leftKey == rightKey
+    return CatalogArtist(artist, nameKey, nameEvidenceValid)
 }
 
 /** Primary (first real) artist slot when that artist has no channel ID. */
@@ -230,15 +303,20 @@ private fun primaryArtistMissingId(song: Song): PrimaryArtistSlot? {
         val name = cleanBounded(rawName, MAX_ARTIST_CHARS) ?: continue
         if (isPlaceholderArtistName(rawName)) continue
         val id = if (song.artistIds.isNotEmpty()) validCatalogId(song.artistIds[i], MAX_ID_CHARS) else null
-        return if (id == null) PrimaryArtistSlot(i, name) else null
+        if (id != null) return null
+        val key = normalizeCatalogMatchKey(rawName) ?: return null
+        return PrimaryArtistSlot(
+            index = i,
+            name = name,
+            key = key,
+            evidenceValid = key.length < MAX_ARTIST_CHARS,
+        )
     }
     return null
 }
 
-/** True when [song] repeats the same normalized artist name, making a single-name fallback ambiguous. */
-private fun artistNameAmbiguous(name: String, song: Song?): Boolean {
-    if (song == null) return false
-    val key = normalizeCatalogMatchKey(name) ?: return true
+/** True when [song] repeats the same normalized artist key, making a single-name fallback ambiguous. */
+private fun artistKeyAmbiguous(key: String, song: Song): Boolean {
     var matches = 0
     for (rawName in song.artists) {
         if (isPlaceholderArtistName(rawName)) continue
@@ -247,21 +325,18 @@ private fun artistNameAmbiguous(name: String, song: Song?): Boolean {
     return matches > 1
 }
 
-private fun fillPrimaryArtistId(song: Song, slot: PrimaryArtistSlot, id: String): Song {
-    if (slot.index !in song.artists.indices) return song
-    val ids = when {
-        song.artistIds.isEmpty() -> MutableList(song.artists.size) { "" }
-        song.artistIds.size == song.artists.size -> song.artistIds.toMutableList()
-        else -> return song
-    }
-    if (validCatalogId(ids[slot.index], MAX_ID_CHARS) != null) return song
-    ids[slot.index] = id
-    return song.copy(artistIds = ids)
-}
+private fun isCatalogStaleFailure(error: Exception): Boolean =
+    error::class.simpleName == "CatalogStaleException" || error.message == "catalog_stale"
 
 /**
  * Raw metadata and artist-preview cache with single-flight and bounded resources.
  * Calls are serialized only for short bookkeeping; network lambdas run on an owned IO child scope.
+ *
+ * The trailing bound callbacks are optional and additive. When F wires them, each receives the
+ * captured request session's `(id, generation, language)` from the original admission, so B can
+ * validate the expected catalog generation against its request snapshot and bind the explicit
+ * language without reading live credentials/language after a dispatcher hop. Existing 7-argument
+ * constructors remain source-compatible.
  */
 internal class DesktopTrackEnricher(
     scope: CoroutineScope,
@@ -271,24 +346,30 @@ internal class DesktopTrackEnricher(
     private val artist: suspend (String) -> TrackArtist?,
     private val findArtist: suspend (String) -> String?,
     private val nowMs: () -> Long,
+    private val boundLookup: (suspend (videoId: String, generation: Long, language: String) -> Song?)? = null,
+    private val boundArtist: (suspend (artistId: String, generation: Long, language: String) -> TrackArtist?)? = null,
+    private val boundFindArtist: (suspend (name: String, generation: Long, language: String) -> String?)? = null,
 ) : TrackMetadataEnricher {
     private val lock = Any()
     private val parentJob = SupervisorJob(scope.coroutineContext[Job])
     private val workScope = CoroutineScope(scope.coroutineContext + parentJob + Dispatchers.IO)
     private val permits = Semaphore(MAX_ACTIVE_REQUESTS)
+    private val closeStarted = AtomicBoolean(false)
 
     private var epoch = 0L
     private var lastGeneration: Long? = null
     private var lastLanguage: String? = null
     private var languageRevision = 0L
+    @Volatile
     private var closed = false
 
-    private val songCache = LinkedHashMap<CacheKey, CacheEntry<Song>>(16, 0.75f, true)
-    private val artistCache = LinkedHashMap<CacheKey, CacheEntry<TrackArtist>>(16, 0.75f, true)
-    private val songInflight = HashMap<RequestKey, Inflight<Song>>()
-    private val artistInflight = HashMap<RequestKey, Inflight<TrackArtist>>()
+    private val songCache = LinkedHashMap<CacheKey, CacheEntry<CatalogSong>>(16, 0.75f, true)
+    private val artistCache = LinkedHashMap<CacheKey, CacheEntry<CatalogArtist>>(16, 0.75f, true)
+    private val songInflight = HashMap<RequestKey, Inflight<CatalogSong>>()
+    private val artistInflight = HashMap<RequestKey, Inflight<CatalogArtist>>()
     private val searchInflight = HashMap<RequestKey, Inflight<String>>()
-    private val slotWaiters = ArrayDeque<CompletableDeferred<Unit>>()
+    private val slotWaiters = ArrayDeque<SlotWaiter>()
+    private var pendingGrants = 0
 
     private fun languageKey(): String = language().trim().lowercase()
 
@@ -358,8 +439,29 @@ internal class DesktopTrackEnricher(
         map.clear()
     }
 
+    /** Wakes all queued waiters (session reset/rotation/close); they re-enter and observe the new state. */
     private fun drainSlotWaitersLocked(signals: Signals) {
-        while (slotWaiters.isNotEmpty()) signals.waiters += slotWaiters.removeFirst()
+        while (slotWaiters.isNotEmpty()) {
+            val waiter = slotWaiters.removeFirst()
+            if (!waiter.granted) {
+                waiter.granted = true
+                pendingGrants += 1
+                signals.waiters += waiter.deferred
+            }
+        }
+    }
+
+    /** Grants wakeups only for free owner capacity, bounding wakeups per completion. */
+    private fun wakeSlotWaitersLocked(signals: Signals) {
+        var capacity = MAX_INFLIGHT_OWNERS - inflightCountLocked() - pendingGrants
+        while (capacity > 0 && slotWaiters.isNotEmpty()) {
+            val waiter = slotWaiters.removeFirst()
+            if (waiter.granted) continue
+            waiter.granted = true
+            pendingGrants += 1
+            signals.waiters += waiter.deferred
+            capacity -= 1
+        }
     }
 
     private fun detachAllInflightLocked(signals: Signals) {
@@ -385,24 +487,50 @@ internal class DesktopTrackEnricher(
         }
     }
 
-    private suspend fun <T> request(
+    private fun releaseSlotWaiter(waiter: SlotWaiter) {
+        val signals = Signals()
+        synchronized(lock) {
+            slotWaiters.remove(waiter)
+            if (waiter.granted) {
+                waiter.granted = false
+                if (pendingGrants > 0) pendingGrants -= 1
+            }
+            wakeSlotWaitersLocked(signals)
+        }
+        signals.fire()
+    }
+
+    private suspend fun <R, T> request(
         id: String,
         cache: LinkedHashMap<CacheKey, CacheEntry<T>>?,
         inflight: HashMap<RequestKey, Inflight<T>>,
         maxEntries: Int,
-        expectedSession: Session? = null,
-        fetch: suspend () -> T?,
-        sanitize: (T) -> T?,
+        expectedSession: Session,
+        fetch: suspend (Session) -> R?,
+        sanitize: (R) -> T?,
     ): T? {
+        var pendingGrant: SlotWaiter? = null
         while (true) {
-            currentCoroutineContext().ensureActive()
+            try {
+                currentCoroutineContext().ensureActive()
+            } catch (e: CancellationException) {
+                pendingGrant?.let { releaseSlotWaiter(it); pendingGrant = null }
+                throw e
+            }
             val signals = Signals()
             val ready: Ready<T> = synchronized(lock) {
-                if (closed || !parentJob.isActive) {
+                pendingGrant?.let { grant ->
+                    if (grant.granted) {
+                        grant.granted = false
+                        if (pendingGrants > 0) pendingGrants -= 1
+                    }
+                    pendingGrant = null
+                }
+                val decision: Ready<T> = if (closed || !parentJob.isActive) {
                     Ready.Done
                 } else {
                     val session = syncLocked(signals)
-                    if (expectedSession != null && session != expectedSession) {
+                    if (session != expectedSession) {
                         Ready.Done
                     } else {
                         val cacheKey = CacheKey(session.generation, session.language, session.epoch, id)
@@ -417,9 +545,13 @@ internal class DesktopTrackEnricher(
                                 existing.waiters += 1
                                 Ready.Pending(existing)
                             } else if (inflightCountLocked() >= MAX_INFLIGHT_OWNERS) {
-                                val waiter = CompletableDeferred<Unit>()
-                                slotWaiters.addLast(waiter)
-                                Ready.WaitSlot(waiter)
+                                if (slotWaiters.size + pendingGrants >= MAX_ADMISSION_WAITERS) {
+                                    Ready.Done
+                                } else {
+                                    val waiter = SlotWaiter()
+                                    slotWaiters.addLast(waiter)
+                                    Ready.WaitSlot(waiter)
+                                }
                             } else {
                                 val created = Inflight<T>(
                                     requestKey = requestKey,
@@ -438,6 +570,8 @@ internal class DesktopTrackEnricher(
                         }
                     }
                 }
+                wakeSlotWaitersLocked(signals)
+                decision
             }
             signals.fire()
             when (ready) {
@@ -448,11 +582,14 @@ internal class DesktopTrackEnricher(
                     return ready.value
                 }
                 is Ready.WaitSlot -> {
+                    val waiter = ready.waiter
                     try {
-                        ready.waiter.await()
-                    } finally {
-                        synchronized(lock) { slotWaiters.remove(ready.waiter) }
+                        waiter.deferred.await()
+                    } catch (e: CancellationException) {
+                        releaseSlotWaiter(waiter)
+                        throw e
                     }
+                    pendingGrant = waiter
                     continue
                 }
                 is Ready.Pending -> {
@@ -477,17 +614,17 @@ internal class DesktopTrackEnricher(
         }
     }
 
-    private suspend fun <T> execute(
+    private suspend fun <R, T> execute(
         request: Inflight<T>,
         cache: LinkedHashMap<CacheKey, CacheEntry<T>>?,
         inflight: HashMap<RequestKey, Inflight<T>>,
         maxEntries: Int,
-        fetch: suspend () -> T?,
-        sanitize: (T) -> T?,
+        fetch: suspend (Session) -> R?,
+        sanitize: (R) -> T?,
     ) {
         var outcome: Outcome<T> = Outcome.Cancelled
         try {
-            val raw: T? = permits.withPermit {
+            val raw: R? = permits.withPermit {
                 val signals = Signals()
                 val current = synchronized(lock) {
                     val live = syncLocked(signals)
@@ -497,7 +634,7 @@ internal class DesktopTrackEnricher(
                 signals.fire()
                 if (!current) throw CancellationException("stale session")
                 currentCoroutineContext().ensureActive()
-                withTimeoutOrNull(REQUEST_TIMEOUT_MS) { fetch() }
+                withTimeoutOrNull(REQUEST_TIMEOUT_MS) { fetch(request.session) }
             }
             currentCoroutineContext().ensureActive()
             val sanitized = if (raw == null) null else sanitize(raw)
@@ -505,8 +642,8 @@ internal class DesktopTrackEnricher(
         } catch (e: CancellationException) {
             outcome = Outcome.Cancelled
             throw e
-        } catch (_: Exception) {
-            outcome = Outcome.Negative
+        } catch (e: Exception) {
+            outcome = if (isCatalogStaleFailure(e)) Outcome.Cancelled else Outcome.Negative
         } finally {
             finish(request, cache, inflight, maxEntries, outcome)
         }
@@ -543,7 +680,7 @@ internal class DesktopTrackEnricher(
                     Outcome.Cancelled -> Unit
                 }
             }
-            drainSlotWaitersLocked(signals)
+            wakeSlotWaitersLocked(signals)
         }
         signals.fire()
         request.deferred.complete(finalOutcome)
@@ -559,7 +696,7 @@ internal class DesktopTrackEnricher(
             request.settled = true
             if (inflight[request.requestKey] === request) inflight.remove(request.requestKey)
             signals.requests += request
-            drainSlotWaitersLocked(signals)
+            wakeSlotWaitersLocked(signals)
         }
         // A lazy child can complete synchronously on creation/cancel while the caller still holds the monitor.
         if (Thread.holdsLock(lock)) {
@@ -580,7 +717,7 @@ internal class DesktopTrackEnricher(
                 request.settled = true
                 if (inflight[request.requestKey] === request) inflight.remove(request.requestKey)
                 signals.requests += request
-                drainSlotWaitersLocked(signals)
+                wakeSlotWaitersLocked(signals)
                 detached = true
             }
         }
@@ -590,13 +727,16 @@ internal class DesktopTrackEnricher(
     private suspend fun findArtistId(name: String, session: Session): String? {
         val query = cleanBounded(name, MAX_ARTIST_CHARS) ?: return null
         val key = normalizeCatalogMatchKey(name) ?: return null
-        return request(
+        val bound = boundFindArtist
+        return request<String, String>(
             id = key,
             cache = null,
             inflight = searchInflight,
             maxEntries = 0,
             expectedSession = session,
-            fetch = { findArtist(query) },
+            fetch = { captured ->
+                if (bound != null) bound(query, captured.generation, captured.language) else findArtist(query)
+            },
             sanitize = { validCatalogId(it, MAX_ID_CHARS) },
         )
     }
@@ -606,43 +746,67 @@ internal class DesktopTrackEnricher(
         val videoId = validCatalogId(song.videoId, MAX_ID_CHARS) ?: return null
         if (!song.needsRepair()) return null
         val session = currentSession() ?: return null
-
-        val raw = request(
+        val boundLookupFn = boundLookup
+        val raw = request<Song, CatalogSong>(
             id = videoId,
             cache = songCache,
             inflight = songInflight,
             maxEntries = SONG_CACHE_MAX,
             expectedSession = session,
-            fetch = {
-                val candidate = lookup(videoId)
+            fetch = { captured ->
+                val candidate = if (boundLookupFn != null) {
+                    boundLookupFn(videoId, captured.generation, captured.language)
+                } else {
+                    lookup(videoId)
+                }
                 if (candidate != null && candidate.videoId.trim() == videoId) candidate else null
             },
-            sanitize = { sanitizeSong(it) },
+            sanitize = { sanitizeCatalogSong(it) },
         )
         if (!sessionStillCurrent(session)) return null
-        var merged = if (raw != null) song.mergeMissing(raw) else song
+        val rawSong = raw?.song
+        var merged = if (rawSong != null) song.mergeMissing(rawSong) else song
 
         val primary = primaryArtistMissingId(merged)
         if (primary != null) {
-            val ambiguous = artistNameAmbiguous(primary.name, merged) || artistNameAmbiguous(primary.name, raw)
-            val eligible = primary.name.length < MAX_ARTIST_CHARS
-            if (!ambiguous && eligible) {
+            val rawAmbiguous = raw?.ambiguousArtistKeys?.contains(primary.key) == true ||
+                raw?.clippedDisplayKeys?.contains(primary.key) == true
+            val ambiguous = rawAmbiguous || artistKeyAmbiguous(primary.key, merged)
+            if (!ambiguous && primary.evidenceValid) {
                 if (!sessionStillCurrent(session)) return null
                 val foundId = findArtistId(primary.name, session)
                 if (!sessionStillCurrent(session)) return null
                 if (foundId != null) {
-                    val profile = request(
+                    val boundArtistFn = boundArtist
+                    val profile = request<TrackArtist, CatalogArtist>(
                         id = foundId,
                         cache = artistCache,
                         inflight = artistInflight,
                         maxEntries = ARTIST_CACHE_MAX,
                         expectedSession = session,
-                        fetch = { artist(foundId) },
-                        sanitize = { sanitizeArtist(it) },
+                        fetch = { captured ->
+                            if (boundArtistFn != null) {
+                                boundArtistFn(foundId, captured.generation, captured.language)
+                            } else {
+                                artist(foundId)
+                            }
+                        },
+                        sanitize = { sanitizeCatalogArtist(it) },
                     )
                     if (!sessionStillCurrent(session)) return null
-                    if (profile != null && sameNormalizedName(profile.name, primary.name)) {
-                        merged = fillPrimaryArtistId(merged, primary, foundId)
+                    if (
+                        profile != null && profile.nameEvidenceValid &&
+                        profile.nameKey != null && profile.nameKey == primary.key
+                    ) {
+                        // Common merge cleanup also sanitizes the original row (title/credits) on fallback changes.
+                        merged = merged.mergeMissing(
+                            Song(
+                                videoId = merged.videoId,
+                                title = "",
+                                artists = listOf(primary.name),
+                                artistIds = listOf(foundId),
+                            ),
+                        )
                     }
                 }
             }
@@ -655,14 +819,19 @@ internal class DesktopTrackEnricher(
     override suspend fun preview(artistId: String): TrackArtist? {
         currentCoroutineContext().ensureActive()
         val id = validCatalogId(artistId, MAX_ID_CHARS) ?: return null
-        return request(
+        val session = currentSession() ?: return null
+        val bound = boundArtist
+        return request<TrackArtist, CatalogArtist>(
             id = id,
             cache = artistCache,
             inflight = artistInflight,
             maxEntries = ARTIST_CACHE_MAX,
-            fetch = { artist(id) },
-            sanitize = { sanitizeArtist(it) },
-        )
+            expectedSession = session,
+            fetch = { captured ->
+                if (bound != null) bound(id, captured.generation, captured.language) else artist(id)
+            },
+            sanitize = { sanitizeCatalogArtist(it) },
+        )?.artist
     }
 
     /** Drops every cached/in-flight song and artist entry (account rotation or an explicit refresh). */
@@ -685,23 +854,24 @@ internal class DesktopTrackEnricher(
 
     /** Cancels owned work and waits boundedly for cooperative children; idempotent. */
     suspend fun closeAndJoin() {
+        if (!closeStarted.compareAndSet(false, true)) return
+        val deadlineNs = System.nanoTime() + CLOSE_JOIN_TIMEOUT_MS * 1_000_000L
+        closed = true
         val signals = Signals()
-        val alreadyClosed = synchronized(lock) {
-            if (closed) {
-                true
-            } else {
-                closed = true
-                lastGeneration = generation()
-                resetLocked(signals)
-                false
-            }
-        }
-        if (alreadyClosed) return
         val done = CompletableDeferred<Unit>()
         val worker = Thread({
             try {
+                synchronized(lock) {
+                    resetLocked(signals)
+                }
                 signals.fire()
-                parentJob.cancel()
+                SIGNAL_EXECUTOR.execute {
+                    try {
+                        parentJob.cancel()
+                    } catch (_: Throwable) {
+                        // Isolated from the closing deadline.
+                    }
+                }
                 runBlocking { parentJob.join() }
             } catch (_: Throwable) {
                 // Closing stays bounded even if a handler blocks or fails.
@@ -711,6 +881,9 @@ internal class DesktopTrackEnricher(
         }, "xmusic-enricher-close")
         worker.isDaemon = true
         worker.start()
-        withTimeoutOrNull(CLOSE_JOIN_TIMEOUT_MS) { done.await() }
+        val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+        if (remainingMs > 0) {
+            withTimeoutOrNull(remainingMs) { done.await() }
+        }
     }
 }
