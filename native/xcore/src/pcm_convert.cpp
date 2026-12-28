@@ -112,9 +112,9 @@ bool AbsolutePcmResampler::configure(int in_rate) {
     direct_ = false;
     const int64_t g = gcd_i64(in_rate, 48000);
     phases_ = static_cast<int>(48000 / g);
-    if (phases_ <= 0 || phases_ > 48000) {
+    if (phases_ <= 0 || phases_ > 1024) {
         phases_ = 0;
-        return true;  // fallback per-frame kernel
+        return true;  // bounded kernel table; fallback per-frame kernel for odd coprime rates
     }
     kernels_.resize(static_cast<size_t>(phases_) * kTaps);
     for (int p = 0; p < phases_; ++p) {

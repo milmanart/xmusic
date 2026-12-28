@@ -90,18 +90,96 @@ int Track::feed(int64_t offset, const uint8_t* data, size_t len) {
             bytes_.write(offset, data, len);
             if (!header_done_.load(std::memory_order_acquire)) try_header_locked();
             if (!error_ && kind_.load(std::memory_order_acquire) == kKindMp4 &&
-                bytes_.length() > kMaxResidentBytes) {
-                // Keep sparse long-stream MP4 resident pages within the compressed working-set cap.
-                int64_t P = playhead.load(std::memory_order_relaxed);
-                if (P < 0) P = 0;
-                const int64_t lead = mp4_.info().lead_silence_frames48;
-                const int64_t mediaP = P > lead ? P - lead : 0;
-                int64_t a = 0, b = 0;
-                const int64_t from_f = mediaP > kLongWindowBehind ? mediaP - kLongWindowBehind : 0;
-                if (mp4_.au_byte_span(bytes_, from_f, mediaP + kLongWindowAhead, &a, &b)) {
-                    if (b > a + kMaxResidentBytes) b = a + kMaxResidentBytes;
-                    bytes_.evict_outside(a, b);
+                bytes_.resident() > kMaxResidentBytes) {
+                // H-E: keep resident pages within the compressed working-set cap in every role (pre-ready box
+                // scan, linear fragment walk, preload and long-stream playback). The retained interval always
+                // includes the just-fed range, so feed() can never evict the page it just wrote.
+                const int64_t L = bytes_.length();
+                const int64_t fed_a = std::max<int64_t>(0, offset);
+                const int64_t fed_len = static_cast<int64_t>(
+                    std::min<size_t>(len, static_cast<size_t>(std::max<int64_t>(0, L - fed_a))));
+                const int64_t fed_b = fed_a + fed_len;
+                int64_t keep_a = fed_a, keep_b = std::max(fed_b, fed_a + 1);
+                bool have_span = false;
+                constexpr int64_t kMargin = 8ll << 20;  // covers a max 4 MiB moof plus split fills/metadata
+                const int64_t cap = kMaxResidentBytes - ByteStore::kPage;
+                if (header_done_.load(std::memory_order_acquire)) {
+                    int64_t P = playhead.load(std::memory_order_relaxed);
+                    if (P < 0) P = 0;
+                    if (P > kMaxFrames24h) P = kMaxFrames24h;
+                    const Mp4Info& mi = mp4_.info();
+                    const int64_t lead = mi.lead_silence_frames48;
+                    const int64_t mediaP = P > lead ? P - lead : 0;
+                    const int64_t rate = mi.sample_rate > 0 ? mi.sample_rate : 48000;
+                    const int64_t preroll = (4 * 1024 * 48000 + rate - 1) / rate + 1088;
+                    int64_t a = 0, b = 0;
+                    int64_t from_f = mediaP > kLongWindowBehind ? mediaP - kLongWindowBehind : 0;
+                    int64_t to_f = std::min<int64_t>(kMaxFrames24h, mediaP + kLongWindowAhead);
+                    bool span_ok = mp4_.au_byte_span(bytes_, from_f, to_f, &a, &b) && b > a;
+                    // H-E: if the 60 s behind + 300 s ahead span exceeds the byte cap, shrink the ahead window
+                    // (or drop the behind segment) around the current preroll rather than clamping only the end
+                    // in a way that lets feed() evict the range it just wrote.
+                    if (span_ok && b - a > cap) {
+                        from_f = mediaP > preroll ? mediaP - preroll : 0;
+                        to_f = std::min<int64_t>(kMaxFrames24h, mediaP + kLongWindowAhead);
+                        for (int iter = 0; iter < 24; ++iter) {
+                            if (!mp4_.au_byte_span(bytes_, from_f, to_f, &a, &b) || b <= a) {
+                                span_ok = false;
+                                break;
+                            }
+                            if (b - a <= cap) break;
+                            const int64_t mid = from_f + (to_f - from_f) / 2;
+                            if (mid <= from_f) break;
+                            to_f = mid;
+                        }
+                        span_ok = span_ok && b > a && b - a <= cap;
+                    }
+                    if (span_ok) {
+                        keep_a = a;
+                        keep_b = b;
+                        have_span = true;
+                    }
                 }
+                if (!have_span) {
+                    keep_a = fed_a;
+                    keep_b = std::max(fed_b, fed_a + 1);
+                }
+                if (fed_b > fed_a) {
+                    const int64_t union_a = std::min(keep_a, fed_a);
+                    const int64_t union_b = std::max(keep_b, fed_b);
+                    if (union_b - union_a <= cap || !have_span) {
+                        keep_a = union_a;
+                        keep_b = union_b;
+                    }
+                }
+                if (keep_b - keep_a > cap) {
+                    // Anchor the bounded window on the just-fed range so newest data is never evicted.
+                    int64_t start = fed_a > kMargin ? fed_a - kMargin : 0;
+                    if (start + cap < fed_b) start = fed_b > cap ? fed_b - cap : 0;
+                    if (start + cap > L) start = std::max<int64_t>(0, L - cap);
+                    keep_a = start;
+                    keep_b = std::min(L, start + cap);
+                } else {
+                    const int64_t extra = cap - (keep_b - keep_a);
+                    int64_t want_a = std::max<int64_t>(0, keep_a - std::min<int64_t>(kMargin, extra));
+                    int64_t want_b = std::min(L, keep_b + std::min<int64_t>(kMargin, extra - (keep_a - want_a)));
+                    if (want_b - want_a > cap) want_b = std::min(L, want_a + cap);
+                    if (want_b < keep_b) {
+                        want_b = keep_b;
+                        want_a = std::max<int64_t>(0, want_b - cap);
+                    }
+                    // Prefer the computed playhead span when the just-fed range does not fit at its margin;
+                    // next_fetch's byte-capped window keeps normal requests inside that span.
+                    if (!(fed_a >= want_a && fed_b <= want_b)) {
+                        if (std::max(want_b, fed_b) - std::min(want_a, fed_a) <= cap) {
+                            want_a = std::min(want_a, fed_a);
+                            want_b = std::max(want_b, fed_b);
+                        }
+                    }
+                    keep_a = want_a;
+                    keep_b = want_b;
+                }
+                bytes_.evict_outside(keep_a, keep_b);
             }
         }
         rc = error_ ? (error_code_ ? error_code_ : XC_ERR_FORMAT) : XC_OK;
@@ -245,12 +323,16 @@ bool Track::try_header_mp4_locked() {
         const int64_t exact_total = aac_lead_frames_ + aac_media_frames_;
         cap = exact_total + 10 * 48000;
     } else {
-        // Safe upper bound for an unknown fragmented presentation length: AAC cannot use less than ~8 kbit/s;
-        // reserve the full 24 h supported timeline ceiling if the resource is large enough. This is a capacity
-        // bound only, never a premature duration clamp; exact end is published at EOF.
+        // Safe upper bound for an unknown fragmented presentation length (M-C): allow down to ~1.5 kbit/s
+        // (L*256, still clamped to 24 h) so low-bitrate/silent fragmented AAC does not hit a premature PCM
+        // capacity error. This is a capacity bound only; TrackInfo reports the provisional mvhd/mehd/sidx
+        // duration until exact EOF publication.
         const int64_t L = bytes_.length();
         int64_t bound = 48000;
-        if (L > 0 && L <= INT64_MAX / 48) bound = L * 48 + 48000;
+        if (L > 0) {
+            if (L > kMaxFrames24h / 256) bound = kMaxFrames24h;
+            else bound = L * 256 + 48000;
+        }
         if (bound < exact_media + 10 * 48000 && exact_media > 0 && exact_media < kMaxFrames24h) {
             bound = exact_media + 10 * 48000;
         }
@@ -341,6 +423,7 @@ bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
     const Mp4Info& mi = mp4_.info();
     int64_t P = playhead.load(std::memory_order_relaxed);
     if (P < 0) P = 0;
+    if (P > kMaxFrames24h) P = kMaxFrames24h;
     const int64_t lead = mi.lead_silence_frames48;
     const int64_t mediaP = P > lead ? P - lead : 0;
     const int64_t rate = mi.sample_rate > 0 ? mi.sample_rate : 48000;
@@ -376,6 +459,19 @@ bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
     }
     cur_to = clamp_limit(cur_to);
     if (cur_to < cur_from) cur_to = cur_from;
+    if (long_stream && cur_to > cur_from) {
+        // H-E: cap the long-stream prefetch window by compressed bytes so feed() eviction never discards
+        // pages that the current fetch window still expects. Leave headroom for metadata/moofs and page 0.
+        const int64_t byte_limit = kMaxResidentBytes - (8ll << 20) - ByteStore::kPage;
+        for (int iter = 0; iter < 24 && cur_to > cur_from; ++iter) {
+            int64_t a = 0, b = 0;
+            if (!mp4_.au_byte_span(bytes_, cur_from, cur_to, &a, &b)) break;
+            if (b - a <= byte_limit) break;
+            const int64_t mid = cur_from + (cur_to - cur_from) / 2;
+            if (mid <= cur_from) break;
+            cur_to = mid;
+        }
+    }
     auto probe_window = [&](int64_t from_f, int64_t to_f, bool* terminal) -> bool {
         *terminal = false;
         if (to_f <= from_f) return false;
@@ -489,7 +585,11 @@ bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* 
     }
     if (need >= lead) return true;
     const int64_t block_start = (need / PcmStore::kBlock) * PcmStore::kBlock;
-    const int64_t e = std::min<int64_t>(lead, to);
+    int64_t rounded_to = to;
+    if (to <= INT64_MAX - PcmStore::kBlock) {
+        rounded_to = ((to + PcmStore::kBlock - 1) / PcmStore::kBlock) * PcmStore::kBlock;
+    }
+    const int64_t e = std::min<int64_t>(lead, rounded_to);
     int64_t s = block_start;
     std::vector<int16_t> zeros(48000 * 2, 0);
     while (s < e) {
@@ -561,7 +661,9 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             need_reset = true;
         } else if (aac_next_out48_ < 0) {
             if (block_start_track != aac_discard_below_) need_reset = true;
-        } else if (need < aac_next_out48_ - PcmStore::kBlock || need > aac_next_out48_ + 2 * kSampleRate) {
+        } else if (need < aac_next_out48_ || need > aac_next_out48_ + 2 * kSampleRate) {
+            // orig.first_missing reports exact written frames (not block-rounded readiness), so any need
+            // before the produced cursor is a real backward hole and must reset immediately (L-D).
             need_reset = true;
         }
         if (need_reset) {
@@ -889,6 +991,11 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
 
 void Track::forget_bytes_for_test(int64_t a, int64_t b) { bytes_.forget(a, b); }
 
+bool Track::has_error() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return error_;
+}
+
 int64_t Track::host_decode(int64_t from, int64_t to, int max_packets) {
     if (from < 0) from = 0;
     if (to <= from) return to;
@@ -916,6 +1023,8 @@ void Track::evict_range(int64_t keep_from, int64_t keep_to) {
 
 void Track::evict(int64_t cursor) {
     if (!ready.load(std::memory_order_acquire)) return;
+    if (cursor < 0) cursor = 0;
+    if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
     if (role.load(std::memory_order_relaxed) == kRoleNext) {
         orig.evict_outside(0, 15 * kSampleRate, &sh_->retirer, &sh_->gen);
         return;
@@ -962,7 +1071,18 @@ void Track::info(xc_track_info* out) {
         out->pre_skip = h_.pre_skip;
         out->clusters = static_cast<int32_t>(h_.clusters.size());
     }
-    out->duration_samples = out->header_ready ? end_samples.load(std::memory_order_relaxed) : 0;
+    int64_t reported_end = out->header_ready ? end_samples.load(std::memory_order_relaxed) : 0;
+    if (out->header_ready && kind_.load(std::memory_order_acquire) == kKindMp4 && !aac_length_proven_ &&
+        !exact_end_) {
+        // M-C: report the provisional mvhd/mehd/sidx duration while capacity end_samples remains a safe
+        // sentinel for decode/mixer completion until EOF.
+        const Mp4Info& mi = mp4_.info();
+        if (mi.presentation_frames48 > 0) {
+            const int64_t provisional = mi.lead_silence_frames48 + mi.presentation_frames48;
+            if (provisional > 0 && provisional <= kMaxFrames24h) reported_end = provisional;
+        }
+    }
+    out->duration_samples = reported_end;
     out->content_length = bytes_.length();
     out->bytes_resident = bytes_.resident();
     out->pcm_bytes = orig.bytes() + inst.bytes() + host_inst.bytes();

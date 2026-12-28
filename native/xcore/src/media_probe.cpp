@@ -19,6 +19,7 @@
 #include "pcm_convert.h"
 #include "webm.h"
 
+#if defined(_WIN32)
 namespace xc {
 namespace {
 std::mutex g_probe_mu;
@@ -30,17 +31,16 @@ int g_last_mask = kDecoderWebmOpus;
 
 int compute_mask_fresh() {
     int mask = kDecoderWebmOpus;
-#if defined(_WIN32)
     try {
         // Fresh MTA verification on both target rates; no permanent latch.
         if (aac_probe_lc(48000) && aac_probe_lc(44100)) mask |= kDecoderMp4Lc;
     } catch (...) {
     }
-#endif
     return mask;
 }
 }  // namespace
 }  // namespace xc
+#endif
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 namespace xc {
@@ -336,9 +336,11 @@ TrackScanResult scan_webm_tracks(const ByteStore& store, const WebmHeader& h) {
                                 return res;
                             }
                             track_type = static_cast<int>(ebml::read_uint(body.data() + q + ch.len, static_cast<size_t>(ch.size)));
-                        } else if (ch.id == 0x86) {  // CodecID
-                            codec.assign(reinterpret_cast<const char*>(body.data() + q + ch.len),
-                                         static_cast<size_t>(ch.size));
+                        } else if (ch.id == 0x86) {  // CodecID (trailing NUL padding tolerated like webm.cpp)
+                            size_t cn = static_cast<size_t>(ch.size);
+                            const char* cp = reinterpret_cast<const char*>(body.data() + q + ch.len);
+                            while (cn > 0 && cp[cn - 1] == '\0') --cn;
+                            codec.assign(cp, cn);
                         }
                         q = cend;
                     }
@@ -413,7 +415,13 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 if (!read_into_store(h, size, store, pos, chunk_end)) return kProbeIo;
                 if (!ebml_header_at_store(store, pos, &eh, &el_end)) return kProbeInvalid;
             }
-            if (eh.id != ebml::kCluster) return kProbeInvalid;
+            if (eh.id != ebml::kCluster) {
+                // Valid top-level Segment children after the last cluster (Cues/Tags/Void/SeekHead) are
+                // skipped; only malformed/truncated elements fail.
+                if (eh.size == ebml::kUnknownSize || el_end <= pos || el_end > size) return kProbeInvalid;
+                pos = el_end;
+                continue;
+            }
             found.push_back(pos);
             if (eh.size == ebml::kUnknownSize) break;
             if (el_end <= pos) return kProbeInvalid;
@@ -493,28 +501,43 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
     std::vector<int16_t> pcm(5760 * 2);
     std::vector<uint8_t> pkt;
     try {
-        // Decode first cluster packets until presentation frames cover block 0 (pre_skip removed).
+        // Decode first-block packets across up to 16 leading clusters until presentation frames cover block 0
+        // (pre_skip removed); a valid first cluster may hold fewer than 960 post-skip frames (M-E).
         int64_t decoded = 0;
-        for (const auto& pk : first_c.packets) {
-            if (pk.size == 0 || pk.size > (1u << 20) || pk.offset < 0 ||
-                static_cast<int64_t>(pk.size) > size - pk.offset) {
-                decode_ok = false;
-                break;
+        for (size_t ci = 0; ci < cluster_offsets.size() && ci < 16 && !decode_ok; ++ci) {
+            Cluster cl;
+            if (ci == 0) {
+                cl = first_c;
+            } else {
+                bool cok = false;
+                const int crc = load_cluster(cluster_offsets[ci], &cl, &cok);
+                if (crc != kProbeOk) {
+                    opus_decoder_destroy(dec);
+                    return crc;
+                }
+                if (!cok || cl.packets.empty()) break;
             }
-            pkt.resize(pk.size);
-            if (!read_file_exact(h, size, pk.offset, pkt.data(), pkt.size())) {
-                decode_ok = false;
-                break;
-            }
-            const int n = opus_decode(dec, pkt.data(), static_cast<opus_int32>(pkt.size()), pcm.data(), 5760, 0);
-            if (n <= 0) {
-                decode_ok = false;
-                break;
-            }
-            decoded += n;
-            if (decoded - wh.pre_skip >= 960) {
-                decode_ok = true;
-                break;
+            for (const auto& pk : cl.packets) {
+                if (pk.size == 0 || pk.size > (1u << 20) || pk.offset < 0 ||
+                    static_cast<int64_t>(pk.size) > size - pk.offset) {
+                    decode_ok = false;
+                    break;
+                }
+                pkt.resize(pk.size);
+                if (!read_file_exact(h, size, pk.offset, pkt.data(), pkt.size())) {
+                    decode_ok = false;
+                    break;
+                }
+                const int n = opus_decode(dec, pkt.data(), static_cast<opus_int32>(pk.size), pcm.data(), 5760, 0);
+                if (n <= 0) {
+                    decode_ok = false;
+                    break;
+                }
+                decoded += n;
+                if (decoded - wh.pre_skip >= 960) {
+                    decode_ok = true;
+                    break;
+                }
             }
         }
         if (!decode_ok) {
@@ -779,6 +802,63 @@ int probe_mp4_verify(HANDLE h, int64_t size, xc_media_probe* out) {
     const int64_t last_block_start = ((media_frames - 1) / 960) * 960;
     e = decode_coverage(last_block_start, media_frames);
     if (e != kProbeOk) return e;
+    // M5/M-E: verify the first and last presented AUs standalone in fresh decoder contexts. A decoder may
+    // conceal a damaged AU in the middle/end of a sequential stream and still emit frame-count-sized output;
+    // starting a fresh context directly on a corrupt endpoint AU fails the frame-count consistency check.
+    auto verify_endpoint_alone = [&](int64_t media_tick) -> int {
+        AccessUnit eau;
+        for (;;) {
+            ReadResult r = idx.locate_media_tick(store, media_tick, eau, need);
+            if (r == ReadResult::NeedBytes) {
+                int fe = fill(need, &total_read);
+                if (fe != kProbeOk) return fe;
+                continue;
+            }
+            if (r == ReadResult::Unsupported) return kProbeUnsupported;
+            if (r != ReadResult::Ready) return kProbeInvalid;
+            break;
+        }
+        std::vector<uint8_t> eb;
+        int re = read_au(eau, eb);
+        if (re != kProbeOk) return re;
+        DecoderContext ectx;
+        std::string eerr;
+        if (!ectx.configure(cfg, info.trim_start_ticks, info.timescale, 0, &eerr)) {
+            const DecoderErrorKind k = ectx.error_kind();
+            if (k == DecoderErrorKind::Unsupported) return kProbeUnsupported;
+            if (k == DecoderErrorKind::Invalid) return kProbeInvalid;
+            return kProbeRuntimeMissing;
+        }
+        const int64_t eord = idx.last_au_ordinal();
+        const int64_t esrc = eord >= 0 ? eord * 1024 : -1;
+        std::vector<int16_t> epcm;
+        int64_t estart = 0;
+        bool egot = false;
+        if (!ectx.decode_au(eb.data(), static_cast<uint32_t>(eb.size()), eau.dts, eau.duration, info.timescale,
+                            esrc, epcm, &estart, &egot)) {
+            const DecoderErrorKind k = ectx.error_kind();
+            if (k == DecoderErrorKind::Runtime) return kProbeRuntimeMissing;
+            if (k == DecoderErrorKind::Unsupported) return kProbeUnsupported;
+            return kProbeInvalid;
+        }
+        std::vector<int16_t> etail;
+        int64_t etstart = 0;
+        bool etgot = false;
+        if (!ectx.finish(etail, &etstart, &etgot)) {
+            const DecoderErrorKind k = ectx.error_kind();
+            if (k == DecoderErrorKind::Runtime) return kProbeRuntimeMissing;
+            if (k == DecoderErrorKind::Unsupported) return kProbeUnsupported;
+            return kProbeInvalid;
+        }
+        const int64_t produced = static_cast<int64_t>((epcm.size() + etail.size()) / 2);
+        return produced > 0 ? kProbeOk : kProbeInvalid;
+    };
+    e = verify_endpoint_alone(info.trim_start_ticks);
+    if (e != kProbeOk) return e;
+    const int64_t last_presented_tick =
+        info.presentation_end_ticks > info.trim_start_ticks ? info.presentation_end_ticks - 1 : info.trim_start_ticks;
+    e = verify_endpoint_alone(last_presented_tick);
+    if (e != kProbeOk) return e;
 
     out->kind = kDecoderMp4Lc;
     out->rate = info.sample_rate;
@@ -828,7 +908,7 @@ extern "C" int xc_probe_cached_audio(const wchar_t* path, int64_t expected_bytes
     // Split parent directory from the normalized path.
     const size_t slash = norm.find_last_of(L'\\');
     if (slash == std::wstring::npos || slash < 2) return kProbeInvalid;
-    const std::wstring parent = norm.substr(0, slash);
+    const std::wstring parent = slash == 2 ? norm.substr(0, 3) : norm.substr(0, slash);
     try {
         FileHandle parent_h;
         parent_h.h = CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -843,14 +923,16 @@ extern "C" int xc_probe_cached_audio(const wchar_t* path, int64_t expected_bytes
         }
         FileHandle f;
         f.h = CreateFileW(norm.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (f.h == INVALID_HANDLE_VALUE) return kProbeIo;
         if (GetFileType(f.h) != FILE_TYPE_DISK) return kProbeInvalid;
         BY_HANDLE_FILE_INFORMATION finfo{};
         if (!GetFileInformationByHandle(f.h, &finfo)) return kProbeIo;
-        if (finfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        constexpr DWORD kCloudRecallAttrs = FILE_ATTRIBUTE_OFFLINE | 0x00400000u | 0x00040000u;
+        if (finfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | kCloudRecallAttrs)) {
             return kProbeInvalid;
         }
+        if (finfo.nNumberOfLinks != 1) return kProbeInvalid;  // reject hardlinks aliasing files outside staging
         if (finfo.dwVolumeSerialNumber != pinfo.dwVolumeSerialNumber) return kProbeInvalid;
         // Open without following the final reparse point and prove the handle resolves to the exact requested
         // normalized path (no intermediate junction/symlink alias) under the same parent identity.

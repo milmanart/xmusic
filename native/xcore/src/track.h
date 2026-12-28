@@ -88,6 +88,7 @@ public:
     void evict_range(int64_t keep_from, int64_t keep_to);
     // Test hook: marks a byte range as missing, as eviction of a long stream does.
     void forget_bytes_for_test(int64_t a, int64_t b);
+    bool has_error() const;
 
     // ---- shared with the audio callback ----
     std::atomic<bool> ready{false};        // header parsed, stores initialized

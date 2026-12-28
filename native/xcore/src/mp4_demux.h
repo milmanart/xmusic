@@ -109,4 +109,10 @@ private:
 bool mp4_ticks_to_frames48(int64_t ticks, uint32_t timescale, int64_t* out);
 bool mp4_frames48_to_ticks(int64_t frames, uint32_t timescale, int64_t* out);
 
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+// Test-only: lower the retained index budget to exercise LRU eviction without multi-hundred-thousand-AU
+// fixtures. Never compiled into the JNI shared library.
+void mp4_test_set_index_budget(int64_t bytes);
+#endif
+
 }  // namespace xc
