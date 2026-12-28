@@ -179,6 +179,7 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
 }
 
 Engine::~Engine() {
+    sh_->cancel.store(true, std::memory_order_release);  // abort local seeks/reads at the next bounded read
     sh_->set_wake(nullptr);
     quit_.store(true, std::memory_order_release);
     {
@@ -205,12 +206,19 @@ Engine::~Engine() {
 #endif
     if (dec_thread_.joinable()) dec_thread_.join();
     if (eq_thread_.joinable()) eq_thread_.join();
-    std::lock_guard<std::mutex> lk(mu_);
-    stop_locked();
-    tap_active_.store(nullptr, std::memory_order_release);
-    held_.clear();
-    sh_->callback_idle.store(true);
-    sh_->retirer.collect(~0ull, true);
+    std::vector<std::shared_ptr<Track>> drop;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_locked();
+        tap_active_.store(nullptr, std::memory_order_release);
+        drop.swap(held_);
+        for (auto& g : garbage_) drop.push_back(std::move(g));
+        garbage_.clear();
+        sh_->callback_idle.store(true);
+        sh_->retirer.collect(~0ull, true);
+    }
+    // Destroy tracks (which join their cancellable preparation workers) outside the control mutex.
+    drop.clear();
     if (ctx_inited_) {
         ma_context_uninit(&ctx_);
         ctx_inited_ = false;
@@ -1277,9 +1285,19 @@ void Engine::render_mixer(float* out, uint32_t frames) {
         if (cb_.cursor >= end) {
             Track* nx = cb_.next;
             if (nx && cb_.state == XC_PLAYING) {
-                const int64_t nx_end = nx->end_samples.load(std::memory_order_acquire);
-                const int64_t head = std::min(ms(kStartAheadMs), nx_end);
-                if (nx->ready.load(std::memory_order_acquire) && nx->orig.ready_run(0, head) >= head) {
+                // Acquire readiness first, then read the positive declared end: Track publishes metadata/end
+                // before ready with release ordering, so an unready track must never compute a zero head and
+                // be promoted without any decodable PCM.
+                int64_t nx_end = 0;
+                bool promotable = false;
+                if (nx->ready.load(std::memory_order_acquire)) {
+                    nx_end = nx->end_samples.load(std::memory_order_acquire);
+                    if (nx_end > 0) {
+                        const int64_t head = std::min(ms(kStartAheadMs), nx_end);
+                        promotable = head > 0 && nx->orig.ready_run(0, head) >= head;
+                    }
+                }
+                if (promotable) {
                     // Gapless: the next track continues on the very next sample.
                     t->role.store(kRoleNone);
                     cb_.cur = nx;
@@ -1293,8 +1311,10 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                     cb_.primed = false;
                     nx->role.store(kRoleCurrent);
                     nx->playhead.store(0);
-                    // A gapless track switch is a track boundary for the EQ pipeline too: reset FIR history/tails.
-                    eq_reset_req_.fetch_add(1, std::memory_order_acq_rel);
+                    // Gapless tracks form one continuous playback stream: keep the EQ pipeline generation
+                    // running so buffered tail samples are not discarded and no latency gap is inserted at
+                    // the boundary. The FIR history flows continuously; explicit seeks/track switches still
+                    // bump eq_reset_req_ and reset the FIR state.
                     set_buffering(false, nx);
                     push_event(XC_EV_TRACK_CHANGED, 0, nx->id);
                     continue;
@@ -1733,6 +1753,7 @@ void Engine::housekeeping_locked_at(int64_t now) {
         std::shared_ptr<Track> sp = *it;
         sp->role.store(kRoleNone);
         sh_->retirer.retire([sp] {}, gen);  // the callback may still hold the raw pointer for a moment
+        garbage_.push_back(std::move(sp));  // destroy/join its preparation worker outside mu_
         it = held_.erase(it);
     }
 }
@@ -1751,6 +1772,7 @@ void Engine::decoder_main() {
     while (!quit_.load()) {
         try {
             std::vector<std::shared_ptr<Track>> tracks;
+            std::vector<std::shared_ptr<Track>> garbage;
             {
                 std::lock_guard<std::mutex> lk(mu_);
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
@@ -1759,7 +1781,13 @@ void Engine::decoder_main() {
                 housekeeping_locked();
 #endif
                 tracks = held_;
+                garbage.swap(garbage_);
             }
+            // Retire/join preparation workers outside the control mutex.
+            garbage.clear();
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (test_worker_mta_failed_.load(std::memory_order_acquire)) worker_failed = true;
+#endif
             if (worker_failed) {
                 aac_ctxs.clear();
             } else {
@@ -1827,11 +1855,23 @@ void Engine::decoder_main() {
                     }
                     // L-A: release the MFT/MF lease as soon as a track enters a terminal error state.
                     if (aac && t->has_error()) aac_ctxs.erase(t->id);
+                } catch (const std::bad_alloc&) {
+                    if (t->is_local()) {
+                        // Fail only the offending local track; other tracks (local/WebM/MP4) stay playable.
+                        t->mark_worker_error(XC_ERR_STATE, "track worker allocation failure");
+                    } else {
+                        worker_failed = true;
+                        aac_ctxs.clear();
+                    }
                 } catch (...) {
-                    // H3: no exception may escape the worker loop; fail this worker's AAC capability and
-                    // keep WebM tracks usable.
-                    worker_failed = true;
-                    aac_ctxs.clear();
+                    if (t->is_local()) {
+                        t->mark_worker_error(XC_ERR_FORMAT, "track worker exception");
+                    } else {
+                        // H3: no exception may escape the worker loop; fail this worker's AAC capability and
+                        // keep WebM tracks usable.
+                        worker_failed = true;
+                        aac_ctxs.clear();
+                    }
                 }
             }
             sh_->retirer.collect(sh_->gen.load(std::memory_order_acquire), sh_->callback_idle.load());
@@ -1899,8 +1939,13 @@ void Engine::test_set_pub_playing(bool silent) {
 }
 
 void Engine::test_run_housekeeping_at(int64_t fake_now_ms) {
-    std::lock_guard<std::mutex> lk(mu_);
-    housekeeping_locked_at(fake_now_ms);
+    std::vector<std::shared_ptr<Track>> garbage;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        housekeeping_locked_at(fake_now_ms);
+        garbage.swap(garbage_);
+    }
+    garbage.clear();
 }
 
 void Engine::test_set_fake_latency_base_ms(int32_t ms) {

@@ -1,6 +1,7 @@
 #include "track.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -27,10 +28,15 @@ struct LocalTrackState {
     int64_t length48 = 0;
     std::unique_ptr<LocalDecoder> decoder;
     std::shared_ptr<AdtsIndex> adts_index;
-    // Decoder-thread state (under Track::mu_).
+    // Decoder-thread state is worker-owned and serialized only by decode_mu. info()/next_fetch() never take
+    // decode_mu; they only take the short Track::mu_ snapshot lock, so seeks/long local reads cannot stall
+    // control calls or current playback.
+    std::mutex decode_mu;
     bool dec_valid = false;
     int64_t next_out48 = 0;
     std::vector<int16_t> pcm_chunk;
+    bool ctx_bound = false;
+    uint64_t ctx_instance = 0;
 };
 
 namespace {
@@ -59,6 +65,19 @@ bool track_checked_add(int64_t a, int64_t b, int64_t* out) {
     if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
     *out = a + b;
     return true;
+}
+
+int local_status_to_err(LocalStatus st) {
+    switch (st) {
+        case LocalStatus::Io:
+            return XC_ERR_IO;
+        case LocalStatus::Runtime:
+            return XC_ERR_STATE;
+        case LocalStatus::Unsupported:
+            return XC_ERR_UNSUPPORTED;
+        default:
+            return XC_ERR_FORMAT;
+    }
 }
 
 // Converts a source-frame count to media ticks (nearest) with checked quotient/remainder arithmetic.
@@ -117,9 +136,17 @@ Track::Track(int64_t id_, std::shared_ptr<Shared> sh, const std::wstring& local_
 Track::~Track() {
     if (local_) {
         cancel_prepare_.store(true, std::memory_order_release);
-        if (local_->prepare_thread.joinable()) local_->prepare_thread.join();
+        if (local_->prepare_thread.joinable()) {
+            try {
+                local_->prepare_thread.join();
+            } catch (...) {
+            }
+        }
         if (local_->decoder) {
-            local_->decoder->release_backend();
+            try {
+                local_->decoder->release_backend();
+            } catch (...) {
+            }
             local_->decoder.reset();
         }
         local_->adts_index.reset();
@@ -131,9 +158,24 @@ Track::~Track() {
 
 void Track::mark_error_locked(int code, const char* msg) {
     if (!error_) {
+        // Set the scalar state first; the message copy is best-effort and never allowed to escape a worker
+        // thread or turn a terminal error into a new allocation failure.
         error_ = true;
         error_code_ = code;
-        error_msg_ = msg ? msg : "track error";
+        try {
+            error_msg_ = msg ? msg : "track error";
+        } catch (...) {
+        }
+    }
+}
+
+void Track::mark_worker_error(int code, const char* msg) noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(mu_);
+        mark_error_locked(code, msg);
+    } catch (...) {
+        error_ = true;
+        error_code_ = code;
     }
 }
 
@@ -1127,10 +1169,18 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
 }
 bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
     if (!ready.load(std::memory_order_acquire)) return false;
+    if (kind_.load(std::memory_order_acquire) == kKindLocal) {
+        // Local decoding uses worker-owned state (LocalTrackState::decode_mu); only a short snapshot check is
+        // taken under the control mutex so info()/next_fetch() never wait on seeks or long local reads.
+        {
+            std::lock_guard<std::mutex> short_lk(mu_);
+            if (error_) return false;
+        }
+        return decode_some_local_locked(from, to, max_packets, ctx);
+    }
     std::lock_guard<std::mutex> lk(mu_);
     if (error_) return false;
     const int kind = kind_.load(std::memory_order_acquire);
-    if (kind == kKindLocal) return decode_some_local_locked(from, to, max_packets, ctx);
     if (kind == kKindMp4) {
         return decode_some_mp4_locked(from, to, max_packets, ctx);
     }
@@ -1395,12 +1445,18 @@ void Track::local_prepare_main() {
     int64_t frames48 = 0;
     std::unique_ptr<LocalDecoder> prepared;
     std::shared_ptr<AdtsIndex> adts;
-#if defined(_WIN32)
+    int code = XC_ERR_FORMAT;
+    const char* msg = "invalid local audio";
+    bool stores_ready = false;
+    const auto cancelled = [&] {
+        return cancel_prepare_.load(std::memory_order_acquire) || sh_->cancel.load(std::memory_order_acquire);
+    };
     try {
+#if defined(_WIN32)
         ls.reader = std::make_unique<LocalReader>();
-        ls.reader->set_cancel_flag(&cancel_prepare_);
+        ls.reader->set_cancel_flags(&cancel_prepare_, &sh_->cancel);
         st = ls.reader->open_private(ls.path.c_str(), ls.expected_bytes);
-        if (st == LocalStatus::Ok && !cancel_prepare_.load(std::memory_order_acquire)) {
+        if (st == LocalStatus::Ok && !cancelled()) {
             if (ls.expected_kind == kDecoderAdtsLc) {
                 st = adts_parse_reader(*ls.reader, &adts);
                 if (st == LocalStatus::Ok && adts) {
@@ -1408,7 +1464,7 @@ void Track::local_prepare_main() {
                     rate = adts->sample_rate;
                     ch = adts->channels;
                     frames48 = adts->frames48;
-                    if (!cancel_prepare_.load(std::memory_order_acquire)) {
+                    if (!cancelled()) {
                         // Bounded endpoint verification on this preparation worker inside its own checked MTA
                         // scope; the temporary decoder (and its MF session) is destroyed before the scope exits.
                         // The rendering decoder is created lazily on decoder_main with the immutable index and
@@ -1426,7 +1482,7 @@ void Track::local_prepare_main() {
             } else {
                 prepared = std::make_unique<LocalDecoder>();
                 st = prepared->open(*ls.reader, ls.expected_kind);
-                if (st == LocalStatus::Ok && !cancel_prepare_.load(std::memory_order_acquire)) {
+                if (st == LocalStatus::Ok && !cancelled()) {
                     st = local_validate_decoder(*prepared);
                     if (st == LocalStatus::Ok) {
                         kind = prepared->kind();
@@ -1437,160 +1493,240 @@ void Track::local_prepare_main() {
                 }
             }
         }
+#else
+        st = LocalStatus::Unsupported;
+#endif
+        if (prepared && st != LocalStatus::Ok) {
+            prepared->release_backend();
+            prepared.reset();
+        }
+        if (!cancelled()) {
+            switch (st) {
+                case LocalStatus::Ok:
+                    code = 0;
+                    msg = nullptr;
+                    break;
+                case LocalStatus::Unsupported:
+                    code = XC_ERR_UNSUPPORTED;
+                    msg = "unsupported local audio";
+                    break;
+                case LocalStatus::Runtime:
+                    code = XC_ERR_STATE;
+                    msg = "local decoder runtime unavailable";
+                    break;
+                case LocalStatus::Io:
+                    code = XC_ERR_IO;
+                    msg = "local file I/O error";
+                    break;
+                case LocalStatus::Invalid:
+                case LocalStatus::Error:
+                case LocalStatus::Eof:
+                default:
+                    code = XC_ERR_FORMAT;
+                    msg = "invalid local audio";
+                    break;
+            }
+            if (st == LocalStatus::Ok && (frames48 <= 0 || frames48 > kMaxFrames24h)) {
+                st = LocalStatus::Invalid;
+                code = XC_ERR_FORMAT;
+                msg = "invalid local duration";
+            }
+            if (st == LocalStatus::Ok) {
+                try {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                    if (local_test_take_track_store_failure()) throw std::bad_alloc();
+#endif
+                    orig.init(frames48);
+                    inst.init(frames48);
+                    host_inst.init(frames48);
+                    orig.set_end(frames48);
+                    inst.set_end(frames48);
+                    host_inst.set_end(frames48);
+                    stores_ready = true;
+                } catch (...) {
+                    st = LocalStatus::Runtime;
+                    code = XC_ERR_STATE;
+                    msg = "local PCM store allocation failed";
+                }
+            }
+        }
     } catch (const std::bad_alloc&) {
         st = LocalStatus::Runtime;
+        code = XC_ERR_STATE;
+        msg = "local prepare allocation failure";
     } catch (...) {
         st = LocalStatus::Invalid;
+        code = XC_ERR_FORMAT;
+        msg = "local prepare exception";
     }
-#else
-    st = LocalStatus::Unsupported;
-#endif
-    if (cancel_prepare_.load(std::memory_order_acquire)) return;
-    if (prepared && st != LocalStatus::Ok) {
-        prepared->release_backend();
-        prepared.reset();
-    }
-    int code = 0;
-    const char* msg = nullptr;
-    switch (st) {
-        case LocalStatus::Ok:
-            break;
-        case LocalStatus::Unsupported:
-            code = XC_ERR_FORMAT;
-            msg = "unsupported local audio";
-            break;
-        case LocalStatus::Runtime:
-            code = XC_ERR_STATE;
-            msg = "local decoder runtime unavailable";
-            break;
-        case LocalStatus::Io:
-            code = XC_ERR_STATE;
-            msg = "local file I/O error";
-            break;
-        case LocalStatus::Invalid:
-        case LocalStatus::Error:
-        case LocalStatus::Eof:
-        default:
-            code = XC_ERR_FORMAT;
-            msg = "invalid local audio";
-            break;
-    }
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (cancel_prepare_.load(std::memory_order_acquire)) return;
-        if (st != LocalStatus::Ok) {
-            mark_error_locked(code, msg);
-        } else if (frames48 <= 0 || frames48 > kMaxFrames24h) {
-            mark_error_locked(XC_ERR_FORMAT, "invalid local duration");
-        } else {
-            orig.init(frames48);
-            inst.init(frames48);
-            host_inst.init(frames48);
-            orig.set_end(frames48);
-            inst.set_end(frames48);
-            host_inst.set_end(frames48);
-            ls.local_kind = kind;
-            ls.rate = rate;
-            ls.channels = ch;
-            ls.length48 = frames48;
-            ls.adts_index = std::move(adts);
-            if (prepared) ls.decoder = std::move(prepared);
-            ls.dec_valid = false;
-            ls.next_out48 = 0;
-            local_is_adts_.store(kind == kDecoderAdtsLc, std::memory_order_release);
-            end_samples.store(frames48, std::memory_order_release);
-            clear_mp4_pin_locked();
-            header_done_.store(true, std::memory_order_release);
-            ready.store(true, std::memory_order_release);
+    if (cancelled()) return;
+    if (st != LocalStatus::Ok || !stores_ready) {
+        if (prepared) {
+            try {
+                prepared->release_backend();
+            } catch (...) {
+            }
+            prepared.reset();
+        }
+        adts.reset();
+        if (ls.reader) {
+            try {
+                ls.reader->close();
+            } catch (...) {
+            }
+            ls.reader.reset();
         }
     }
-    sh_->wake();
+    try {
+        bool publish_ok = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (cancelled()) return;
+            if (st != LocalStatus::Ok || !stores_ready) {
+                mark_error_locked(code ? code : XC_ERR_FORMAT, msg ? msg : "invalid local audio");
+            } else {
+                ls.local_kind = kind;
+                ls.rate = rate;
+                ls.channels = ch;
+                ls.length48 = frames48;
+                ls.adts_index = std::move(adts);
+                if (prepared) ls.decoder = std::move(prepared);
+                ls.dec_valid = false;
+                ls.next_out48 = 0;
+                local_is_adts_.store(kind == kDecoderAdtsLc, std::memory_order_release);
+                end_samples.store(frames48, std::memory_order_release);
+                clear_mp4_pin_locked();
+                header_done_.store(true, std::memory_order_release);
+                ready.store(true, std::memory_order_release);
+                publish_ok = true;
+            }
+        }
+        (void)publish_ok;
+    } catch (...) {
+        mark_worker_error(XC_ERR_STATE, "local prepare publish failure");
+    }
+    try {
+        sh_->wake();
+    } catch (...) {
+    }
 }
 
 bool Track::decode_some_local_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
     if (!local_) return false;
     LocalTrackState& ls = *local_;
-    if (ls.local_kind == kDecoderAdtsLc && !ls.decoder) {
-        // Lazy rendering decoder on decoder_main: reuses the bounded immutable index parsed on the preparation
-        // worker (no container rescan / decoder_main index monopolisation) and decoder_main's per-track context.
-        if (!ls.reader || !ls.adts_index) {
-            mark_error_locked(XC_ERR_STATE, "ADTS decoder source missing");
-            return false;
-        }
-        auto dec = std::make_unique<LocalDecoder>();
-        LocalStatus ost = dec->open_adts_with_index(*ls.reader, ls.adts_index);
-        if (ost != LocalStatus::Ok) {
-            mark_error_locked(ost == LocalStatus::Runtime ? XC_ERR_STATE : XC_ERR_FORMAT, "ADTS decoder init failed");
-            return false;
-        }
-        ls.decoder = std::move(dec);
-        ls.dec_valid = false;
-    }
-    if (!ls.decoder) return false;
-    if (ls.local_kind == kDecoderAdtsLc) ls.decoder->bind_external_aac_context(ctx);
-    const int64_t end = end_samples.load(std::memory_order_relaxed);
-    to = std::min(to, end);
-    from = std::max<int64_t>(0, from);
-    if (from >= to) return false;
-    int64_t need = orig.first_missing(from, to);
-    if (need >= to) return false;
-    const int64_t block_start = (need / PcmStore::kBlock) * PcmStore::kBlock;
-    bool need_seek = !ls.dec_valid;
-    if (!need_seek) {
-        if (need < ls.next_out48) need_seek = true;  // backward hole / seek / eviction
-        else if (need > ls.next_out48 + 2 * kSampleRate) need_seek = true;  // far forward jump
-    }
-    if (need_seek) {
-        const LocalStatus st = ls.decoder->seek(block_start);
-        if (st != LocalStatus::Ok) {
-            mark_error_locked((st == LocalStatus::Io || st == LocalStatus::Runtime) ? XC_ERR_STATE : XC_ERR_FORMAT,
-                              "local seek failed");
-            return false;
-        }
-        ls.dec_valid = true;
-        ls.next_out48 = block_start;
-    }
-    if (max_packets <= 0) max_packets = 1;
-    const int64_t chunk_frames = 4800;  // 100 ms bounding one decoder/read step
-    if (ls.pcm_chunk.size() < static_cast<size_t>(chunk_frames) * 2) {
-        ls.pcm_chunk.assign(static_cast<size_t>(chunk_frames) * 2, 0);
-    }
-    int done = 0;
-    bool wrote = false;
-    while (done < max_packets) {
-        if (ls.next_out48 >= end) break;
-        if (ls.next_out48 >= to && orig.first_missing(from, to) >= to) break;
-        size_t want = static_cast<size_t>(std::min<int64_t>(chunk_frames, end - ls.next_out48));
-        size_t produced = 0;
-        const LocalStatus st = ls.decoder->read(ls.pcm_chunk.data(), want, &produced);
-        ++done;
-        if (st == LocalStatus::Ok && produced > 0) {
-            if (produced > want) {
-                mark_error_locked(XC_ERR_STATE, "local decoder overproduced");
+    try {
+        std::lock_guard<std::mutex> dlk(ls.decode_mu);
+        if (sh_->cancel.load(std::memory_order_acquire)) return false;
+        if (ls.local_kind == kDecoderAdtsLc) {
+            if (!ctx) {
+                // Rendering requires decoder_main's per-track context; never create a private MF context here
+                // (probes/preparation validation own contexts only inside their checked MTA scopes).
+                mark_worker_error(XC_ERR_STATE, "decoder context unavailable");
                 return false;
             }
-            if (!orig.write(ls.next_out48, ls.pcm_chunk.data(), static_cast<int64_t>(produced))) {
-                mark_error_locked(XC_ERR_STATE, "PCM store write failed");
+            if (!ls.decoder) {
+                if (!ls.reader || !ls.adts_index) {
+                    mark_worker_error(XC_ERR_STATE, "ADTS decoder source missing");
+                    return false;
+                }
+                auto dec = std::make_unique<LocalDecoder>();
+                LocalStatus ost = dec->open_adts_with_index(*ls.reader, ls.adts_index, true);
+                if (ost != LocalStatus::Ok) {
+                    mark_worker_error(local_status_to_err(ost), "ADTS decoder init failed");
+                    return false;
+                }
+                ls.decoder = std::move(dec);
+                ls.dec_valid = false;
+            }
+            if (ls.decoder->bind_external_aac_context(ctx)) ls.dec_valid = false;
+        }
+        if (!ls.decoder) return false;
+        const int64_t end = end_samples.load(std::memory_order_relaxed);
+        to = std::min(to, end);
+        from = std::max<int64_t>(0, from);
+        if (from >= to) return false;
+        int64_t need = orig.first_missing(from, to);
+        if (need >= to) return false;
+        const int64_t block_start = (need / PcmStore::kBlock) * PcmStore::kBlock;
+        bool need_seek = !ls.dec_valid;
+        if (!need_seek) {
+            if (need < ls.next_out48) need_seek = true;  // backward hole / seek / eviction
+            else if (need > ls.next_out48 + 2 * kSampleRate) need_seek = true;  // far forward jump
+        }
+        if (need_seek) {
+            if (sh_->cancel.load(std::memory_order_acquire)) return false;
+            const LocalStatus st = ls.decoder->seek(block_start);
+            if (st != LocalStatus::Ok) {
+                if (sh_->cancel.load(std::memory_order_acquire)) return false;
+                mark_worker_error(local_status_to_err(st), "local seek failed");
                 return false;
             }
-            ls.next_out48 += static_cast<int64_t>(produced);
-            wrote = true;
+            ls.dec_valid = true;
+            ls.next_out48 = block_start;
+        }
+        if (max_packets <= 0) max_packets = 1;
+        const int64_t chunk_frames = 4800;  // 100 ms bounding one decoder/read step
+        if (ls.pcm_chunk.size() < static_cast<size_t>(chunk_frames) * 2) {
+            ls.pcm_chunk.assign(static_cast<size_t>(chunk_frames) * 2, 0);
+        }
+        const int64_t playhead_snapshot = playhead.load(std::memory_order_relaxed);
+        const int role_snapshot = role.load(std::memory_order_relaxed);
+        const auto t0 = std::chrono::steady_clock::now();
+        int done = 0;
+        bool wrote = false;
+        while (done < max_packets) {
+            if (done > 0) {
+                // Recheck cancellation/seek/role between chunks and bound wall time; stale continuation work
+                // is discarded and decoder_main re-evaluates the new window on the next pass.
+                if (sh_->cancel.load(std::memory_order_acquire)) break;
+                if (playhead.load(std::memory_order_relaxed) != playhead_snapshot) break;
+                if (role.load(std::memory_order_relaxed) != role_snapshot) break;
+                const auto ms_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - t0)
+                                            .count();
+                if (ms_elapsed >= 8) break;
+            }
+            if (ls.next_out48 >= end) break;
             if (ls.next_out48 >= to && orig.first_missing(from, to) >= to) break;
-            continue;
-        }
-        if (st == LocalStatus::Eof || (st == LocalStatus::Ok && produced == 0)) {
-            // A valid declared interval shorter than the index length is corruption, never a silent spin.
-            if (ls.next_out48 < end) {
-                mark_error_locked(XC_ERR_FORMAT, "local audio shorter than declared length");
-                return false;
+            size_t want = static_cast<size_t>(std::min<int64_t>(chunk_frames, end - ls.next_out48));
+            size_t produced = 0;
+            const LocalStatus st = ls.decoder->read(ls.pcm_chunk.data(), want, &produced);
+            ++done;
+            if (st == LocalStatus::Ok && produced > 0) {
+                if (sh_->cancel.load(std::memory_order_acquire)) break;
+                if (produced > want) {
+                    mark_worker_error(XC_ERR_STATE, "local decoder overproduced");
+                    return false;
+                }
+                if (!orig.write(ls.next_out48, ls.pcm_chunk.data(), static_cast<int64_t>(produced))) {
+                    mark_worker_error(XC_ERR_STATE, "PCM store write failed");
+                    return false;
+                }
+                ls.next_out48 += static_cast<int64_t>(produced);
+                wrote = true;
+                if (ls.next_out48 >= to && orig.first_missing(from, to) >= to) break;
+                continue;
             }
-            break;
+            if (sh_->cancel.load(std::memory_order_acquire)) break;
+            if (st == LocalStatus::Eof || (st == LocalStatus::Ok && produced == 0)) {
+                // A valid declared interval shorter than the index length is corruption, never a silent spin.
+                if (ls.next_out48 < end) {
+                    mark_worker_error(XC_ERR_FORMAT, "local audio shorter than declared length");
+                    return false;
+                }
+                break;
+            }
+            mark_worker_error(local_status_to_err(st), "local decode failed");
+            return false;
         }
-        mark_error_locked((st == LocalStatus::Io || st == LocalStatus::Runtime) ? XC_ERR_STATE : XC_ERR_FORMAT,
-                          "local decode failed");
+        return done > 0 || wrote;
+    } catch (const std::bad_alloc&) {
+        mark_worker_error(XC_ERR_STATE, "local decode allocation failure");
+        return false;
+    } catch (...) {
+        mark_worker_error(XC_ERR_FORMAT, "local decode exception");
         return false;
     }
-    return done > 0 || wrote;
 }
 
 }  // namespace xc

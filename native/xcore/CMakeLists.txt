@@ -21,6 +21,11 @@ else()
     set(_xcore_with_vorbis_default OFF)
 endif()
 option(XCORE_WITH_VORBIS "Build the reviewed vendored Windows Ogg Vorbis decoder" ${_xcore_with_vorbis_default})
+# Re-run configure (and re-verify provenance hashes) whenever vendored inputs change in an incremental build.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_xcore_stb_vorbis_header}"
+    "${_xcore_stb_vorbis_dir}/LICENSE"
+    "${_xcore_stb_vorbis_dir}/PROVENANCE.md")
 if(XCORE_WITH_VORBIS AND WIN32)
     if(NOT EXISTS "${_xcore_stb_vorbis_header}")
         message(FATAL_ERROR "XCORE_WITH_VORBIS=ON requires ${_xcore_stb_vorbis_header}")

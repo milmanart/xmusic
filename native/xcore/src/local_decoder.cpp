@@ -38,6 +38,11 @@ std::atomic<int64_t> g_test_mapping_bytes{0};
 std::atomic<int> g_test_active_opus{0};
 std::atomic<int> g_test_active_vorbis{0};
 std::atomic<int> g_test_total_readers{0};
+std::atomic<int64_t> g_test_index_current{0};
+std::atomic<int64_t> g_test_index_peak{0};
+std::atomic<int> g_test_miniaudio_fail_mask{0};
+std::atomic<bool> g_test_fail_track_store{false};
+std::atomic<bool> g_test_fail_playback{false};
 #else
 inline void local_test_unused_() {}
 #endif
@@ -81,6 +86,20 @@ inline void stat_vorbis(int delta) {
     (void)delta;
 #endif
 }
+inline void stat_index_add(int64_t bytes) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    local_test_index_add(bytes);
+#else
+    (void)bytes;
+#endif
+}
+inline void stat_index_sub(int64_t bytes) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    local_test_index_sub(bytes);
+#else
+    (void)bytes;
+#endif
+}
 
 inline int64_t floor_frames48(int64_t src_frames, int rate) {
     if (src_frames < 0 || rate <= 0) return 0;
@@ -93,6 +112,23 @@ inline int64_t floor_frames48(int64_t src_frames, int rate) {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 void local_test_vorbis_opened() { stat_vorbis(1); }
 void local_test_vorbis_closed() { stat_vorbis(-1); }
+void local_test_index_add(int64_t bytes) {
+    if (bytes <= 0) return;
+    const int64_t cur = g_test_index_current.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    int64_t peak = g_test_index_peak.load(std::memory_order_relaxed);
+    while (cur > peak && !g_test_index_peak.compare_exchange_weak(peak, cur, std::memory_order_relaxed)) {
+    }
+}
+void local_test_index_sub(int64_t bytes) {
+    if (bytes <= 0) return;
+    g_test_index_current.fetch_sub(bytes, std::memory_order_relaxed);
+}
+bool local_test_take_track_store_failure() {
+    return g_test_fail_track_store.exchange(false, std::memory_order_acq_rel);
+}
+bool local_test_take_playback_failure() {
+    return g_test_fail_playback.exchange(false, std::memory_order_acq_rel);
+}
 namespace local_test {
 void reset_stats() {
     g_test_active_readers.store(0, std::memory_order_relaxed);
@@ -101,6 +137,12 @@ void reset_stats() {
     g_test_active_opus.store(0, std::memory_order_relaxed);
     g_test_active_vorbis.store(0, std::memory_order_relaxed);
     g_test_total_readers.store(0, std::memory_order_relaxed);
+    g_test_index_current.store(0, std::memory_order_relaxed);
+    g_test_index_peak.store(0, std::memory_order_relaxed);
+    g_test_miniaudio_fail_mask.store(0, std::memory_order_relaxed);
+    g_test_fail_track_store.store(false, std::memory_order_relaxed);
+    g_test_fail_playback.store(false, std::memory_order_relaxed);
+    set_vorbis_selftest_failure(false);
 }
 int active_readers() { return g_test_active_readers.load(std::memory_order_relaxed); }
 int active_mappings() { return g_test_active_mappings.load(std::memory_order_relaxed); }
@@ -108,6 +150,14 @@ int64_t mapping_bytes() { return g_test_mapping_bytes.load(std::memory_order_rel
 int active_opus_decoders() { return g_test_active_opus.load(std::memory_order_relaxed); }
 int active_vorbis_decoders() { return g_test_active_vorbis.load(std::memory_order_relaxed); }
 int total_readers_opened() { return g_test_total_readers.load(std::memory_order_relaxed); }
+int64_t active_index_bytes() { return g_test_index_current.load(std::memory_order_relaxed); }
+int64_t peak_index_bytes() { return g_test_index_peak.load(std::memory_order_relaxed); }
+void set_miniaudio_backend_failure(int kind, bool on) {
+    if (on) g_test_miniaudio_fail_mask.fetch_or(kind, std::memory_order_relaxed);
+    else g_test_miniaudio_fail_mask.fetch_and(~kind, std::memory_order_relaxed);
+}
+void fail_next_track_store_init(bool on) { g_test_fail_track_store.store(on, std::memory_order_release); }
+void fail_next_local_playback(bool on) { g_test_fail_playback.store(on, std::memory_order_release); }
 }  // namespace local_test
 #endif
 
@@ -120,7 +170,8 @@ struct LocalReader::Impl {
     int64_t size = 0;
     void* mapping = nullptr;
     int64_t map_bytes = 0;
-    const std::atomic<bool>* cancel = nullptr;
+    const std::atomic<bool>* cancel_prepare = nullptr;
+    const std::atomic<bool>* cancel_shared = nullptr;
     std::mutex io_mu;
     std::vector<uint8_t> cache;
     int64_t cache_off = 0;
@@ -130,7 +181,84 @@ struct LocalReader::Impl {
     Impl() : cache(64 * 1024) {}
 };
 
+extern "C" int xc_ma_has_wav(void);
+extern "C" int xc_ma_has_flac(void);
+extern "C" int xc_ma_has_mp3(void);
+
 namespace {
+
+// ---------------------------------------------------------------------------------------------------------
+// Miniaudio backend capability probes (fresh forced-format decode of tiny in-tree streams)
+// ---------------------------------------------------------------------------------------------------------
+bool miniaudio_kind_compiled(int kind) {
+    switch (kind) {
+        case kDecoderWav:
+            return xc_ma_has_wav() != 0;
+        case kDecoderFlac:
+            return xc_ma_has_flac() != 0;
+        case kDecoderMp3:
+            return xc_ma_has_mp3() != 0;
+        default:
+            return false;
+    }
+}
+
+bool miniaudio_tiny_decode(int kind) {
+    if (!miniaudio_kind_compiled(kind)) return false;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (g_test_miniaudio_fail_mask.load(std::memory_order_relaxed) & kind) return false;
+#endif
+    static const uint8_t kWav[] = {
+        0x52,0x49,0x46,0x46,0x44,0x00,0x00,0x00,0x57,0x41,0x56,0x45,0x66,0x6d,0x74,0x20,
+        0x10,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x80,0xbb,0x00,0x00,0x00,0x77,0x01,0x00,
+        0x02,0x00,0x10,0x00,0x64,0x61,0x74,0x61,0x20,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    };
+    static const uint8_t kFlac[] = {
+        0x66,0x4c,0x61,0x43,0x80,0x00,0x00,0x22,0x00,0x10,0x00,0x10,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x0b,0xb8,0x00,0xf0,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xf8,0x60,0x08,0x00,0x0f,
+        0x96,0x02,0x6c,0x20,0x79,0x60,0x86,0xa0,0x93,0xe0,0x6c,0x20,0x79,0x60,0x86,0xa0,
+        0x93,0xe0,0x6c,0x20,0x79,0x60,0x86,0xa0,0x93,0xe0,0x6c,0x20,0x79,0x60,0x86,0xa0,
+        0x93,0xe0,0x0f,0x31,
+    };
+    uint8_t mp3[768] = {};
+    for (int f = 0; f < 2; ++f) {
+        uint8_t* p = mp3 + f * 384;
+        p[0] = 0xFF;
+        p[1] = 0xFB;  // MPEG-1 Layer III, no CRC
+        p[2] = 0x94;  // 128 kbps, 48 kHz
+        p[3] = 0xC4;  // mono, original
+    }
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+    ma_encoding_format enc = ma_encoding_format_unknown;
+    if (kind == kDecoderWav) {
+        data = kWav;
+        len = sizeof(kWav);
+        enc = ma_encoding_format_wav;
+    } else if (kind == kDecoderFlac) {
+        data = kFlac;
+        len = sizeof(kFlac);
+        enc = ma_encoding_format_flac;
+    } else if (kind == kDecoderMp3) {
+        data = mp3;
+        len = sizeof(mp3);
+        enc = ma_encoding_format_mp3;
+    } else {
+        return false;
+    }
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_s16, 2, 48000);
+    cfg.encodingFormat = enc;
+    ma_decoder dec{};
+    if (ma_decoder_init_memory(data, len, &cfg, &dec) != MA_SUCCESS) return false;
+    int16_t buf[64 * 2] = {};
+    ma_uint64 got = 0;
+    const ma_result r = ma_decoder_read_pcm_frames(&dec, buf, 32, &got);
+    ma_decoder_uninit(&dec);
+    return (r == MA_SUCCESS || r == MA_AT_END) && got > 0;
+}
 
 // ---------------------------------------------------------------------------------------------------------
 // LocalReader (Windows helpers)
@@ -393,10 +521,22 @@ LocalStatus parse_mp3(LocalReader& r, Mp3Info* out) {
         if ((h[6] & 0x80) || (h[7] & 0x80) || (h[8] & 0x80) || (h[9] & 0x80)) return LocalStatus::Invalid;
         const int64_t tag_size = (static_cast<int64_t>(h[6]) << 21) | (static_cast<int64_t>(h[7]) << 14) |
                                  (static_cast<int64_t>(h[8]) << 7) | static_cast<int64_t>(h[9]);
+        const bool footer = (h[5] & 0x10) != 0;
+        if (footer && h[3] != 4) return LocalStatus::Invalid;  // footer flag is defined for ID3v2.4 only
         int64_t skip = 10 + tag_size;
-        if (h[5] & 0x10) skip += 10;  // footer
+        if (skip > size - pos) return LocalStatus::Invalid;
+        if (footer) {
+            if (skip > size - pos - 10) return LocalStatus::Invalid;
+            uint8_t f[10];
+            if (!r.read_at(pos + 10 + tag_size, f, 10)) return LocalStatus::Io;
+            if (f[0] != '3' || f[1] != 'D' || f[2] != 'I' || f[3] != h[3] || f[4] != h[4] || f[5] != h[5] ||
+                f[6] != h[6] || f[7] != h[7] || f[8] != h[8] || f[9] != h[9]) {
+                return LocalStatus::Invalid;  // mirrored footer identifier/version/flags/size must match header
+            }
+            skip += 10;
+        }
         id3_total += skip;
-        if (id3_total > (4ll << 20) || skip > size - pos) return LocalStatus::Invalid;
+        if (id3_total > (4ll << 20)) return LocalStatus::Invalid;
         pos += skip;
     }
     if (pos >= size) return LocalStatus::Invalid;
@@ -458,7 +598,11 @@ LocalStatus parse_mp3(LocalReader& r, Mp3Info* out) {
                         if (off + 4 > avail) return LocalStatus::Invalid;
                         off += 4;
                     }
-                    if (off + 1 <= avail && p[off] != 0 && off + 24 <= avail) {
+                    // dr_mp3 applies LAME delay/padding only when the full 36-byte extension fits inside the
+                    // Xing/Info frame (frameBytes >= LAME_start + 36). Reject an incomplete nonzero extension
+                    // instead of letting the parser trim while dr_mp3 keeps the metadata frame.
+                    if (off < avail && p[off] != 0) {
+                        if (off + 36 > avail) return LocalStatus::Invalid;
                         const int delay = (static_cast<int>(p[off + 21]) << 4 | (p[off + 22] >> 4)) + (528 + 1);
                         int padding = ((static_cast<int>(p[off + 22]) & 0x0F) << 8 | p[off + 23]) - (528 + 1);
                         if (padding < 0) padding = 0;
@@ -539,14 +683,26 @@ public:
     MaBackend(LocalReader& reader, int kind) : reader_(reader), kind_(kind) {}
     ~MaBackend() override { uninit(); }
 
-    LocalStatus open_wav(const WavInfo& w) { return open_common(ma_encoding_format_wav, w.channels, w.rate, w.frames48, 0); }
-    LocalStatus open_flac(const FlacInfo& f) { return open_common(ma_encoding_format_flac, f.channels, f.rate, f.frames48, 0); }
+    LocalStatus open_wav(const WavInfo& w) {
+        return open_common(ma_encoding_format_wav, w.channels, w.rate, w.src_frames, w.frames48, 0, reader_.size(),
+                           false, 0);
+    }
+    LocalStatus open_flac(const FlacInfo& f) {
+        return open_common(ma_encoding_format_flac, f.channels, f.rate, f.src_frames, f.frames48, 0, reader_.size(),
+                           false, 0);
+    }
     LocalStatus open_mp3(const Mp3Info& m) {
-        mp3_drop_out_ = m.drop_out_frames;
-        return open_common(ma_encoding_format_mp3, m.channels, m.rate, m.frames48, m.view_start, m.view_len, true);
+        // Reliable Xing/LAME: dr_mp3 consumes the metadata frame and applies delay/padding trim itself, so its
+        // output timeline is already the trimmed source timeline. Unreliable Xing: the parser skipped the
+        // metadata frame so dr_mp3 decodes raw audio frames; G owns the trim (skip delay at the start and
+        // limit presentation length to trimmed_src_frames so padding is never exposed).
+        const int64_t trim_start = m.self_trim ? m.delay_frames : 0;
+        return open_common(ma_encoding_format_mp3, m.channels, m.rate, m.trimmed_src_frames, m.frames48,
+                           m.view_start, m.view_len, true, trim_start);
     }
 
     LocalStatus seek(int64_t frame48) override {
+        if (failed_) return last_error_;
         if (!inited_) return LocalStatus::Invalid;
         if (frame48 < 0) return LocalStatus::Error;
         if (frame48 > declared48_) {
@@ -555,34 +711,103 @@ public:
         }
         if (frame48 == declared48_) {
             pos48_ = declared48_;
+            src_buf_.clear();
+            src_head_ = 0;
+            src_count_ = 0;
+            src_base_ = declared48_;
+            src_eof_ = true;
             return LocalStatus::Ok;
         }
-        const int64_t raw_target = frame48 + mp3_drop_out_;
-        if (raw_target > INT64_MAX / 2) return LocalStatus::Error;
-        if (ma_decoder_seek_to_pcm_frame(&dec_, static_cast<ma_uint64>(raw_target)) != MA_SUCCESS) {
-            return LocalStatus::Error;
+        // Decode at the source rate/channels and convert once on the absolute 48 kHz presentation grid.
+        // The source anchor is aligned to the exact filter-support start, so no resampler phase/history
+        // state is carried from a previous position; the resampler kernel is evaluated at the exact
+        // absolute fractional phase u(f) = f * rate / 48000.
+        const int64_t u = (frame48 * static_cast<int64_t>(rate_)) / 48000;
+        int64_t start = u - AbsolutePcmResampler::kHalfTaps - 2;
+        if (start < 0) start = 0;
+        if (start >= src_total_) start = src_total_ > 0 ? src_total_ - 1 : 0;
+        const int64_t raw_target = trim_start_ + start;
+        if (raw_target < 0 || raw_target > INT64_MAX / 2) return LocalStatus::Error;
+        io_failed_ = false;
+        const ma_result r = ma_decoder_seek_to_pcm_frame(&dec_, static_cast<ma_uint64>(raw_target));
+        if (r != MA_SUCCESS) {
+            return fail(io_failed_ ? LocalStatus::Io : LocalStatus::Error);
         }
+        raw_next_ = raw_target;
+        src_base_ = start;
+        src_buf_.clear();
+        src_head_ = 0;
+        src_count_ = 0;
+        src_eof_ = false;
         pos48_ = frame48;
         return LocalStatus::Ok;
     }
 
     LocalStatus read(int16_t* stereo, size_t frames, size_t* produced) override {
         if (produced) *produced = 0;
+        if (failed_) return last_error_;
         if (!inited_ || !stereo) return LocalStatus::Error;
         if (pos48_ >= declared48_) return LocalStatus::Eof;
         if (frames == 0) return LocalStatus::Ok;
         size_t want = frames;
         const int64_t remain = declared48_ - pos48_;
         if (static_cast<int64_t>(want) > remain) want = static_cast<size_t>(remain);
-        if (want > (1u << 20)) want = 1u << 20;
-        ma_uint64 got = 0;
-        const ma_result res = ma_decoder_read_pcm_frames(&dec_, stereo, static_cast<ma_uint64>(want), &got);
-        if (got > want) got = want;
-        if (produced) *produced = static_cast<size_t>(got);
-        pos48_ += static_cast<int64_t>(got);
-        if (res != MA_SUCCESS && res != MA_AT_END) return LocalStatus::Error;
-        if (got == 0) return LocalStatus::Eof;
-        return LocalStatus::Ok;
+        if (want > 4096) want = 4096;  // bounded work per read call
+        size_t out = 0;
+        while (out < want) {
+            const int64_t f = pos48_ + static_cast<int64_t>(out);
+            const int64_t u = (f * static_cast<int64_t>(rate_)) / 48000;
+            const int64_t need_min = std::max<int64_t>(0, u - AbsolutePcmResampler::kHalfTaps - 1);
+            const int64_t need_max = u + AbsolutePcmResampler::kHalfTaps + 2;
+            if (src_base_ < need_min) {
+                const int64_t drop = std::min<int64_t>(need_min - src_base_, src_count_);
+                if (drop > 0) drop_frames(drop);
+            }
+            while (!src_eof_ && src_base_ + src_count_ <= need_max && src_count_ < 8192) {
+                if (src_head_ >= 2048) compact_source();
+                const size_t chunk = 2048;
+                int16_t raw_tmp[chunk * 2];
+                ma_uint64 got = 0;
+                io_failed_ = false;
+                const ma_result res = ma_decoder_read_pcm_frames(&dec_, raw_tmp, static_cast<ma_uint64>(chunk), &got);
+                if (got > chunk) got = chunk;
+                if (res != MA_SUCCESS && res != MA_AT_END) {
+                    return fail(io_failed_ ? LocalStatus::Io : LocalStatus::Error);
+                }
+                if (got == 0) {
+                    src_eof_ = true;
+                    break;
+                }
+                const int64_t next_pres = src_base_ + src_count_;
+                const int64_t append = std::min<int64_t>(static_cast<int64_t>(got), src_total_ - next_pres);
+                if (append > 0) {
+                    append_stereo(raw_tmp, static_cast<size_t>(append));
+                    src_count_ += append;
+                }
+                raw_next_ += static_cast<int64_t>(got);
+                if (res == MA_AT_END || got < static_cast<ma_uint64>(chunk) || append < static_cast<int64_t>(got) ||
+                    next_pres + append >= src_total_) {
+                    src_eof_ = true;
+                }
+            }
+            if (src_base_ + src_count_ <= need_max && src_base_ + src_count_ < src_total_) {
+                // Declared presentation length exceeds the decoded source: corruption, never silent tail.
+                if (src_eof_) return fail(LocalStatus::Invalid);
+                continue;
+            }
+            int16_t pair[2] = {0, 0};
+            const int16_t* src_ptr = src_buf_.empty() ? nullptr : src_buf_.data() + src_head_ * 2;
+            if (!resampler_.frame(f, 0.0, src_ptr, src_base_, src_count_, pair)) {
+                return fail(LocalStatus::Error);
+            }
+            stereo[out * 2] = pair[0];
+            stereo[out * 2 + 1] = pair[1];
+            ++out;
+        }
+        if (src_head_ >= 4096) compact_source();
+        pos48_ += static_cast<int64_t>(out);
+        if (produced) *produced = out;
+        return out > 0 ? LocalStatus::Ok : LocalStatus::Eof;
     }
 
     int rate() const { return rate_; }
@@ -590,39 +815,94 @@ public:
     int64_t length48() const { return declared48_; }
 
 private:
+    LocalStatus fail(LocalStatus st) {
+        failed_ = true;
+        last_error_ = st;
+        return st;
+    }
     void uninit() {
         if (inited_) {
             ma_decoder_uninit(&dec_);
             inited_ = false;
         }
     }
+    void append_stereo(const int16_t* raw, size_t frames) {
+        const size_t base = src_buf_.size();
+        src_buf_.resize(base + frames * 2);
+        int16_t* dst = src_buf_.data() + base;
+        if (channels_ == 2) {
+            std::memcpy(dst, raw, frames * 2 * sizeof(int16_t));
+        } else {
+            for (size_t i = 0; i < frames; ++i) {
+                dst[i * 2] = raw[i];
+                dst[i * 2 + 1] = raw[i];
+            }
+        }
+    }
+    void drop_frames(int64_t n) {
+        if (n <= 0) return;
+        src_head_ += static_cast<size_t>(n);
+        src_base_ += n;
+        src_count_ -= n;
+        if (src_count_ <= 0) {
+            src_buf_.clear();
+            src_head_ = 0;
+            src_count_ = 0;
+        }
+    }
+    void compact_source() {
+        if (src_head_ == 0) return;
+        if (src_count_ <= 0) {
+            src_buf_.clear();
+            src_head_ = 0;
+            src_count_ = 0;
+            return;
+        }
+        const size_t keep = static_cast<size_t>(src_count_);
+        std::memmove(src_buf_.data(), src_buf_.data() + src_head_ * 2, keep * 2 * sizeof(int16_t));
+        src_buf_.resize(keep * 2);
+        src_head_ = 0;
+    }
 
-    LocalStatus open_common(ma_encoding_format enc, int channels, int rate, int64_t frames48, int64_t view_start,
-                            int64_t view_len = -1, bool seek_points = false) {
+    LocalStatus open_common(ma_encoding_format enc, int channels, int rate, int64_t src_total,
+                            int64_t frames48, int64_t view_start, int64_t view_len, bool seek_points,
+                            int64_t trim_start) {
         uninit();
+        failed_ = false;
+        last_error_ = LocalStatus::Ok;
         channels_ = channels;
         rate_ = rate;
         declared48_ = frames48;
         pos48_ = 0;
-        if (view_len >= 0) {
-            view_start_ = view_start;
-            view_len_ = view_len;
-        } else {
-            view_start_ = 0;
-            view_len_ = reader_.size();
-        }
-        if (view_start_ < 0 || view_len_ <= 0 || view_start_ > reader_.size() ||
-            view_len_ > reader_.size() - view_start_) {
+        src_total_ = src_total;
+        trim_start_ = trim_start;
+        raw_next_ = 0;
+        src_base_ = 0;
+        src_buf_.clear();
+        src_head_ = 0;
+        src_count_ = 0;
+        src_eof_ = false;
+        if ((channels != 1 && channels != 2) || rate <= 0 || src_total <= 0 || frames48 <= 0 || trim_start < 0) {
             return LocalStatus::Invalid;
         }
+        if (view_len <= 0 || view_start < 0 || view_start > reader_.size() ||
+            view_len > reader_.size() - view_start) {
+            return LocalStatus::Invalid;
+        }
+        view_start_ = view_start;
+        view_len_ = view_len;
         view_pos_ = 0;
-        ma_decoder_config cfg = ma_decoder_config_init(ma_format_s16, 2, 48000);
+        if (!resampler_.configure(rate)) return LocalStatus::Runtime;
+        src_buf_.reserve(16384 * 2);
+        ma_decoder_config cfg =
+            ma_decoder_config_init(ma_format_s16, static_cast<ma_uint32>(channels), static_cast<ma_uint32>(rate));
         cfg.encodingFormat = enc;
         cfg.seekPointCount = seek_points ? 64 : 0;
+        io_failed_ = false;
         const ma_result r = ma_decoder_init(&MaBackend::read_cb, &MaBackend::seek_cb, this, &cfg, &dec_);
         if (r != MA_SUCCESS) return LocalStatus::Invalid;
         inited_ = true;
-        // Obtain the input format before conversion and verify it matches the validated container header.
+        // Verify the decoder's native input format matches the validated container header.
         ma_format in_fmt = ma_format_unknown;
         ma_uint32 in_ch = 0, in_rate = 0;
         if (ma_data_source_get_data_format(dec_.pBackend, &in_fmt, &in_ch, &in_rate, nullptr, 0) != MA_SUCCESS) {
@@ -633,7 +913,7 @@ private:
             uninit();
             return LocalStatus::Invalid;
         }
-        return LocalStatus::Ok;
+        return seek(0);
     }
 
     static ma_result read_cb(ma_decoder* d, void* out, size_t bytes, size_t* got) {
@@ -645,7 +925,10 @@ private:
         size_t want = bytes;
         if (static_cast<int64_t>(want) > remain) want = static_cast<size_t>(remain);
         if (want == 0) return MA_AT_END;
-        if (!self->reader_.read_at(self->view_start_ + self->view_pos_, out, want)) return MA_ERROR;
+        if (!self->reader_.read_at(self->view_start_ + self->view_pos_, out, want)) {
+            self->io_failed_ = true;
+            return MA_ERROR;
+        }
         self->view_pos_ += static_cast<int64_t>(want);
         if (got) *got = want;
         return MA_SUCCESS;
@@ -669,11 +952,22 @@ private:
     int rate_ = 0;
     int channels_ = 0;
     int64_t declared48_ = 0;
+    int64_t src_total_ = 0;   // presentation source frames (trimmed domain)
+    int64_t trim_start_ = 0;  // raw decoder frames skipped before presentation source 0
     int64_t pos48_ = 0;
+    int64_t raw_next_ = 0;
     int64_t view_start_ = 0;
     int64_t view_len_ = 0;
     int64_t view_pos_ = 0;
-    int64_t mp3_drop_out_ = 0;
+    AbsolutePcmResampler resampler_;
+    std::vector<int16_t> src_buf_;
+    size_t src_head_ = 0;
+    int64_t src_base_ = 0;
+    int64_t src_count_ = 0;
+    bool src_eof_ = false;
+    bool failed_ = false;
+    LocalStatus last_error_ = LocalStatus::Ok;
+    bool io_failed_ = false;
     ma_decoder dec_{};
     bool inited_ = false;
 };
@@ -681,21 +975,24 @@ private:
 // ---- ADTS ----
 class AdtsBackend : public Backend {
 public:
-    AdtsBackend(LocalReader& reader, std::shared_ptr<AdtsIndex> idx)
-        : reader_(reader), idx_(std::move(idx)) {}
+    AdtsBackend(LocalReader& reader, std::shared_ptr<AdtsIndex> idx, bool external_only)
+        : reader_(reader), idx_(std::move(idx)), external_only_(external_only) {}
     ~AdtsBackend() override = default;
 
-    void bind_external(DecoderContext* ctx) {
-        if (ctx && external_ctx_ == ctx) return;  // already bound: keep stream/configuration state
+    bool bind_external(DecoderContext* ctx) {
+        const uint64_t inst = ctx ? ctx->instance_id() : 0;
+        if (ctx == external_ctx_ && inst == bound_instance_) return false;  // unchanged
         external_ctx_ = ctx;
-        ctx_used_ = false;
-        // A different decoder_main context resets the cached configuration/stream position state.
+        bound_instance_ = inst;
+        // A different context (or a replacement object reusing the same address) invalidates all pending
+        // PCM/seek/configuration state; the caller must re-seek because its stream cursor is stale too.
         configured_ = false;
-        bound_instance_ = 0;
+        configured_instance_ = 0;
         error_ = LocalStatus::Ok;
         finished_ = false;
         next_au_ = 0;
         pending_clear();
+        return true;
     }
 
     LocalStatus seek(int64_t frame48) override {
@@ -706,10 +1003,13 @@ public:
             return LocalStatus::Eof;
         }
         DecoderContext* ctx = context();
-        if (!ctx) return LocalStatus::Runtime;
-        if (ctx->configured() && bound_instance_ == ctx->instance_id()) {
+        if (!ctx) {
+            error_ = LocalStatus::Runtime;
+            return error_;
+        }
+        const uint64_t inst = ctx->instance_id();
+        if (ctx->configured() && configured_instance_ == inst) {
             ctx->reset();
-            configured_ = true;
         } else {
             AacConfig cfg;
             cfg.sample_rate = idx_->sample_rate;
@@ -718,11 +1018,13 @@ public:
             cfg.asc_len = static_cast<uint32_t>(idx_->asc_len);
             std::string err;
             if (!ctx->configure(cfg, 0, static_cast<uint32_t>(idx_->sample_rate), idx_->frames48, &err)) {
-                return map_ctx_error(ctx);
+                error_ = map_ctx_error(ctx);
+                return error_;
             }
-            bound_instance_ = ctx->instance_id();
-            configured_ = true;
+            configured_instance_ = inst;
         }
+        configured_ = true;
+        error_ = LocalStatus::Ok;
         pending_clear();
         pos_ = frame48;
         finished_ = false;
@@ -749,7 +1051,10 @@ public:
         if (pos_ >= length) return LocalStatus::Eof;
         if (frames == 0) return LocalStatus::Ok;
         DecoderContext* ctx = context();
-        if (!ctx) return LocalStatus::Runtime;
+        if (!ctx) {
+            error_ = LocalStatus::Runtime;
+            return error_;
+        }
         if (!configured_) {
             LocalStatus s = seek(pos_);
             if (s != LocalStatus::Ok && s != LocalStatus::Eof) return s;
@@ -788,6 +1093,7 @@ public:
             owned_ctx_.reset();
         }
         configured_ = false;
+        configured_instance_ = 0;
     }
 
     int rate() const { return idx_ ? idx_->sample_rate : 0; }
@@ -797,6 +1103,7 @@ public:
 private:
     DecoderContext* context() {
         if (external_ctx_) return external_ctx_;
+        if (external_only_) return nullptr;  // rendering path never creates a private/MF context
         if (!owned_ctx_) owned_ctx_ = std::make_unique<DecoderContext>();
         return owned_ctx_.get();
     }
@@ -838,12 +1145,12 @@ private:
             pending_off_ = 0;
         }
     }
-    void append_chunk(const std::vector<int16_t>& chunk, int64_t start48) {
-        if (chunk.empty()) return;
+    bool append_chunk(const std::vector<int16_t>& chunk, int64_t start48) {
+        if (chunk.empty()) return true;
         const int64_t chunk_frames = static_cast<int64_t>(chunk.size() / 2);
         const int64_t end48 = start48 + chunk_frames;
         const int64_t drop_before = discard_below_;
-        if (end48 <= drop_before) return;
+        if (end48 <= drop_before) return true;
         size_t src_off = 0;
         int64_t s = start48;
         if (s < drop_before) {
@@ -859,13 +1166,15 @@ private:
         } else {
             const int64_t expected = pending_start_ + static_cast<int64_t>(pending_.size() / 2);
             if (s != expected) {
-                // Non-contiguous chunk: restart pending at the chunk's true start.
-                pending_.clear();
-                pending_off_ = 0;
-                pending_start_ = s;
+                // A discontinuity after preroll would silently relabel pending PCM under the old cursor;
+                // fail the stream as corrupt instead (e.g., context/grid change mid-read).
+                pending_clear();
+                error_ = LocalStatus::Invalid;
+                return false;
             }
         }
         pending_.insert(pending_.end(), chunk.begin() + static_cast<std::ptrdiff_t>(src_off * 2), chunk.end());
+        return true;
     }
     bool fill(DecoderContext* ctx) {
         // Decode bounded AUs until at least one block is queued (or finished).
@@ -881,7 +1190,7 @@ private:
                     return false;
                 }
                 finished_ = true;
-                if (got) append_chunk(chunk, start);
+                if (got && !append_chunk(chunk, start)) return false;
                 return true;
             }
             const AdtsFrame& f = idx_->frames[static_cast<size_t>(next_au_)];
@@ -905,7 +1214,7 @@ private:
                 return false;
             }
             ++next_au_;
-            if (got) append_chunk(chunk, start);
+            if (got && !append_chunk(chunk, start)) return false;
         }
         return true;
     }
@@ -914,8 +1223,10 @@ private:
     std::shared_ptr<AdtsIndex> idx_;
     std::unique_ptr<DecoderContext> owned_ctx_;
     DecoderContext* external_ctx_ = nullptr;
+    bool external_only_ = false;
     bool configured_ = false;
     uint64_t bound_instance_ = 0;
+    uint64_t configured_instance_ = 0;
     bool ctx_used_ = false;
     int64_t pos_ = 0;
     int64_t next_au_ = 0;
@@ -948,7 +1259,7 @@ public:
         stat_opus(1);
         gain_ = std::pow(10.0, static_cast<double>(info_.output_gain_q8) / (20.0 * 256.0));
         pcm_f32_.assign(5760 * static_cast<size_t>(info_.channels), 0.f);
-        pr_ = std::make_unique<OggPacketReader>(reader_, stream_);
+        pr_ = std::make_unique<OggPacketReader>(reader_, reader_.size());
         length_ = info_.length_frames48;
         // Initial position: presentation frame 0.
         LocalStatus s = position_at(0);
@@ -1027,52 +1338,35 @@ private:
             eof_ = true;
             return frame48 == length_ ? LocalStatus::Ok : LocalStatus::Eof;
         }
+        if (stream_.anchors.empty()) {
+            error_ = LocalStatus::Invalid;
+            return error_;
+        }
         opus_decoder_ctl(dec_, OPUS_RESET_STATE);
         const int64_t raw_target = static_cast<int64_t>(info_.pre_skip) + frame48;
         discard_raw_ = raw_target;
-        // Find the page containing the preroll sample (>= 80 ms before target when possible) and step
-        // back to the page that starts a complete packet.
+        // RFC 7845 4.6: begin decoding at least 3840 samples (80 ms) before the target. Pick the last
+        // sparse anchor at or before that point by binary search; anchor spacing bounds preroll work.
         const int64_t pre_target = raw_target > 3840 ? raw_target - 3840 : 0;
-        size_t q = stream_.pages.size();
-        for (size_t i = 0; i < stream_.pages.size(); ++i) {
-            const auto& pg = stream_.pages[i];
-            if (pg.granule >= 0 && pg.granule > pre_target) {
-                q = i;
-                break;
-            }
+        size_t lo = 0, hi = stream_.anchors.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (stream_.anchors[mid].sample <= pre_target) lo = mid + 1;
+            else hi = mid;
         }
-        if (q >= stream_.pages.size()) {
-            // Target is at/after the last page (only possible for frame48 == 0 with empty audio, rejected earlier).
-            q = stream_.pages.size() - 1;
-        }
-        while (q > 0 && stream_.pages[q].continued) --q;
-        if (!pr_->reset(q)) {
+        const OggSeekAnchor& a = stream_.anchors[lo > 0 ? lo - 1 : 0];
+        if (!pr_->reset_anchor(a)) {
             error_ = LocalStatus::Io;
             return error_;
         }
-        // Skip header packets (global indices 0,1) if the reset page contains them.
-        while (true) {
-            bool io = false;
-            if (!pr_->next(&pkt_, 1u << 20, &io)) {
-                if (io) {
-                    error_ = LocalStatus::Io;
-                    return error_;
-                }
-                error_ = LocalStatus::Invalid;
-                return error_;
-            }
-            if (pr_->last_index() < 2) continue;
-            pending_packet_ = true;
-            break;
-        }
-        cur_raw_ = stream_.pages[q].start_sample;
+        cur_raw_ = a.sample;
         ready_ = true;
         return LocalStatus::Ok;
     }
 
     bool decode_next() {
         if (eof_) return false;
-        if (cur_raw_ >= info_.final_granule) {
+        if (cur_raw_ >= info_.normalized_final_granule) {
             eof_ = true;
             return false;
         }
@@ -1083,7 +1377,7 @@ private:
                 bool io = false;
                 if (!pr_->next(&pkt_, 1u << 20, &io)) {
                     if (io) error_ = LocalStatus::Io;
-                    else if (cur_raw_ < info_.final_granule) error_ = LocalStatus::Invalid;
+                    else if (cur_raw_ < info_.normalized_final_granule) error_ = LocalStatus::Invalid;
                     eof_ = true;
                     return false;
                 }
@@ -1115,7 +1409,7 @@ private:
             // Convert the complete decoded packet to 48 kHz stereo s16 through A's converter.
             pcm_s16_.clear();
             pcm_float_to_s16_stereo(pcm_f32_.data(), info_.channels, static_cast<size_t>(got), pcm_s16_);
-            const int64_t valid_end = std::min<int64_t>(pkt_end, info_.final_granule);
+            const int64_t valid_end = std::min<int64_t>(pkt_end, info_.normalized_final_granule);
             if (valid_end <= pkt_start) continue;
             int64_t start = pkt_start;
             const int64_t skip_before = discard_raw_;
@@ -1128,7 +1422,7 @@ private:
             pcm_pos_ = 0;
         }
         eof_ = true;
-        if (cur_raw_ < info_.final_granule) error_ = LocalStatus::Invalid;
+        if (cur_raw_ < info_.normalized_final_granule) error_ = LocalStatus::Invalid;
         return false;
     }
 
@@ -1165,13 +1459,17 @@ public:
         size_t len = 0;
         LocalStatus ms = reader_.map_readonly(&data, &len);
         if (ms != LocalStatus::Ok) return ms;
-        bool fault = false;
         int rate = 0, ch = 0;
         int64_t total = 0;
-        h_ = vorbis_open_memory(data, len, &rate, &ch, &total, &fault);
-        if (!h_) {
+        VorbisResult vst = VorbisResult::Invalid;
+        h_ = vorbis_open_memory(data, len, &rate, &ch, &total, &vst);
+        if (!h_ || vst != VorbisResult::Ok) {
+            if (h_) {
+                vorbis_close(h_);
+                h_ = nullptr;
+            }
             reader_.unmap();
-            return fault ? LocalStatus::Io : LocalStatus::Invalid;
+            return map_vorbis_status(vst);
         }
         if (rate != info_.sample_rate || ch != info_.channels || total <= 0 || total != info_.final_granule) {
             close_all(true);
@@ -1187,13 +1485,12 @@ public:
         }
         src_buf_.reserve(16384 * 2);
         pos48_ = 0;
-        need_init_ = true;
         // Initial seek to 0 (stb pull API).
         return seek(0);
     }
 
     LocalStatus seek(int64_t frame48) override {
-        if (failed_) return LocalStatus::Error;
+        if (failed_) return last_error_ != LocalStatus::Ok ? last_error_ : LocalStatus::Error;
         if (!h_) return LocalStatus::Invalid;
         if (frame48 < 0) return LocalStatus::Error;
         if (frame48 > length_) {
@@ -1208,24 +1505,26 @@ public:
         int64_t start = u - AbsolutePcmResampler::kHalfTaps - 2;
         if (start < 0) start = 0;
         if (start >= total_src_) start = total_src_ > 0 ? total_src_ - 1 : 0;
-        bool fault = false;
-        if (!vorbis_seek(h_, start, &fault)) {
-            error(LocalStatus::Io);
-            return LocalStatus::Io;
+        const VorbisResult vr = vorbis_seek(h_, start);
+        if (vr != VorbisResult::Ok) {
+            const LocalStatus ls = map_vorbis_status(vr);
+            error(ls);
+            return ls;
         }
         src_base_ = start;
         src_buf_.clear();
+        src_head_ = 0;
         src_count_ = 0;
         src_eof_ = false;
         pos48_ = frame48;
-        need_init_ = false;
         return LocalStatus::Ok;
     }
 
     LocalStatus read(int16_t* stereo, size_t frames, size_t* produced) override {
         if (produced) *produced = 0;
-        if (!h_ || !stereo) return failed_ ? LocalStatus::Error : LocalStatus::Invalid;
-        if (failed_) return LocalStatus::Error;
+        if (!h_ || !stereo) return failed_ ? (last_error_ != LocalStatus::Ok ? last_error_ : LocalStatus::Error)
+                                           : LocalStatus::Invalid;
+        if (failed_) return last_error_ != LocalStatus::Ok ? last_error_ : LocalStatus::Error;
         if (pos48_ >= length_) return LocalStatus::Eof;
         if (frames == 0) return LocalStatus::Ok;
         // Bounded output chunk keeps the sliding source window/scratch allocation bounded for any caller.
@@ -1239,36 +1538,26 @@ public:
             const int64_t need_max = u + AbsolutePcmResampler::kHalfTaps + 2;
             if (src_base_ < need_min) {
                 const int64_t drop = std::min<int64_t>(need_min - src_base_, src_count_);
-                if (drop > 0) {
-                    const size_t keep = static_cast<size_t>(src_count_ - drop);
-                    if (keep > 0) {
-                        std::memmove(src_buf_.data(), src_buf_.data() + static_cast<size_t>(drop) * 2,
-                                     keep * 2 * sizeof(int16_t));
-                    }
-                    src_buf_.resize(keep * 2);
-                    src_base_ += drop;
-                    src_count_ -= drop;
-                }
+                if (drop > 0) drop_frames(drop);
             }
-            // Refill source buffer until it covers need_max or EOF.
+            // Refill source buffer until it covers need_max or EOF. Compaction is amortized per refill/read
+            // call, never a per-output-frame memmove.
             while (!src_eof_ && src_base_ + src_count_ <= need_max && src_count_ < 8192) {
+                if (src_head_ >= 2048) compact_source();
                 const size_t chunk = 2048;
                 int16_t tmp[2048 * 2];
-                bool fault = false;
-                const int got = vorbis_read_s16(h_, tmp, static_cast<int>(chunk), channels_, &fault);
-                if (got < 0 || fault) {
-                    error(LocalStatus::Io);
-                    return LocalStatus::Io;
+                VorbisResult rst = VorbisResult::Invalid;
+                const int got = vorbis_read_s16(h_, tmp, static_cast<int>(chunk), channels_, &rst);
+                if (got < 0 || rst != VorbisResult::Ok) {
+                    const LocalStatus ls = map_vorbis_status(rst);
+                    error(ls);
+                    return ls;
                 }
                 if (got == 0) {
                     src_eof_ = true;
                     break;
                 }
-                const size_t ins = tmp_to_stereo(tmp, static_cast<size_t>(got));
-                if (ins == 0) {
-                    error(LocalStatus::Error);
-                    return LocalStatus::Error;
-                }
+                append_stereo(tmp, static_cast<size_t>(got));
                 src_count_ += static_cast<int64_t>(got);
                 if (got < static_cast<int>(chunk)) src_eof_ = true;
                 if (src_base_ + src_count_ > total_src_) {
@@ -1285,7 +1574,8 @@ public:
                 continue;
             }
             int16_t pair[2] = {0, 0};
-            if (!resampler_.frame(f, 0.0, src_buf_.data(), src_base_, src_count_, pair)) {
+            const int16_t* src_ptr = src_buf_.data() + src_head_ * 2;
+            if (!resampler_.frame(f, 0.0, src_ptr, src_base_, src_count_, pair)) {
                 error(LocalStatus::Error);
                 return LocalStatus::Error;
             }
@@ -1293,6 +1583,7 @@ public:
             stereo[out * 2 + 1] = pair[1];
             ++out;
         }
+        if (src_head_ >= 4096) compact_source();
         pos48_ += static_cast<int64_t>(out);
         if (produced) *produced = out;
         return out > 0 ? LocalStatus::Ok : LocalStatus::Eof;
@@ -1305,8 +1596,21 @@ public:
     int64_t length48() const { return length_; }
 
 private:
-    size_t tmp_to_stereo(const int16_t* tmp, size_t frames) {
-        // tmp holds `frames` interleaved at channels_ (1 or 2); append as stereo s16 to src_buf_.
+    static LocalStatus map_vorbis_status(VorbisResult vr) {
+        switch (vr) {
+            case VorbisResult::Ok:
+                return LocalStatus::Ok;
+            case VorbisResult::Io:
+                return LocalStatus::Io;
+            case VorbisResult::Runtime:
+                return LocalStatus::Runtime;
+            case VorbisResult::Invalid:
+            default:
+                return LocalStatus::Invalid;
+        }
+    }
+    void append_stereo(const int16_t* tmp, size_t frames) {
+        // tmp holds `frames` interleaved at channels_ (1 or 2); append as stereo s16 at the vector end.
         const size_t base = src_buf_.size();
         src_buf_.resize(base + frames * 2);
         int16_t* dst = src_buf_.data() + base;
@@ -1318,15 +1622,45 @@ private:
                 dst[i * 2 + 1] = tmp[i];
             }
         }
-        return frames;
     }
-    void error(LocalStatus st) { failed_ = true; last_error_ = st; close_all(true); }
+    void drop_frames(int64_t n) {
+        if (n <= 0) return;
+        src_head_ += static_cast<size_t>(n);
+        src_base_ += n;
+        src_count_ -= n;
+        if (src_count_ <= 0) {
+            src_buf_.clear();
+            src_head_ = 0;
+            src_count_ = 0;
+        }
+    }
+    void compact_source() {
+        if (src_head_ == 0) return;
+        if (src_count_ <= 0) {
+            src_buf_.clear();
+            src_head_ = 0;
+            src_count_ = 0;
+            return;
+        }
+        const size_t keep = static_cast<size_t>(src_count_);
+        std::memmove(src_buf_.data(), src_buf_.data() + src_head_ * 2, keep * 2 * sizeof(int16_t));
+        src_buf_.resize(keep * 2);
+        src_head_ = 0;
+    }
+    void error(LocalStatus st) {
+        failed_ = true;
+        last_error_ = st;
+        close_all(true);
+    }
     void close_all(bool unmap) {
         if (h_) {
             vorbis_close(h_);
             h_ = nullptr;
         }
         if (unmap) reader_.unmap();
+        src_buf_.clear();
+        src_head_ = 0;
+        src_count_ = 0;
     }
 
     LocalReader& reader_;
@@ -1339,10 +1673,10 @@ private:
     int64_t length_ = 0;
     int64_t pos48_ = 0;
     std::vector<int16_t> src_buf_;
+    size_t src_head_ = 0;
     int64_t src_base_ = 0;
     int64_t src_count_ = 0;
     bool src_eof_ = false;
-    bool need_init_ = false;
     bool failed_ = false;
     LocalStatus last_error_ = LocalStatus::Ok;
 };
@@ -1391,8 +1725,10 @@ void LocalReader::adopt_borrowed(void* os_handle, int64_t size) {
     impl_->counted = true;
 }
 
-void LocalReader::set_cancel_flag(const std::atomic<bool>* flag) {
-    if (impl_) impl_->cancel = flag;
+void LocalReader::set_cancel_flags(const std::atomic<bool>* prepare, const std::atomic<bool>* shared) {
+    if (!impl_) return;
+    impl_->cancel_prepare = prepare;
+    impl_->cancel_shared = shared;
 }
 
 void LocalReader::close() {
@@ -1421,7 +1757,10 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
     if (!dst || !is_open()) return false;
     if (offset < 0 || offset > impl_->size || static_cast<int64_t>(len) > impl_->size - offset) return false;
     std::lock_guard<std::mutex> lk(impl_->io_mu);
-    if (impl_->cancel && impl_->cancel->load(std::memory_order_acquire)) return false;
+    if ((impl_->cancel_prepare && impl_->cancel_prepare->load(std::memory_order_acquire)) ||
+        (impl_->cancel_shared && impl_->cancel_shared->load(std::memory_order_acquire))) {
+        return false;
+    }
     if (impl_->cache_valid && offset >= impl_->cache_off &&
         offset + static_cast<int64_t>(len) <= impl_->cache_off + static_cast<int64_t>(impl_->cache_len)) {
         std::memcpy(dst, impl_->cache.data() + (offset - impl_->cache_off), len);
@@ -1431,7 +1770,10 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
     if (len >= impl_->cache.size() / 2) {
         size_t done = 0;
         while (done < len) {
-            if (impl_->cancel && impl_->cancel->load(std::memory_order_acquire)) return false;
+            if ((impl_->cancel_prepare && impl_->cancel_prepare->load(std::memory_order_acquire)) ||
+                (impl_->cancel_shared && impl_->cancel_shared->load(std::memory_order_acquire))) {
+                return false;
+            }
             LARGE_INTEGER pos{};
             pos.QuadPart = offset + static_cast<int64_t>(done);
             if (!SetFilePointerEx(impl_->handle, pos, nullptr, FILE_BEGIN)) return false;
@@ -1503,6 +1845,7 @@ struct LocalDecoder::Impl {
     int rate = 0;
     int channels = 0;
     int64_t length48 = 0;
+    int64_t index_bytes = 0;
     std::shared_ptr<AdtsIndex> adts;
     std::unique_ptr<Backend> backend;
     AdtsBackend* adts_backend = nullptr;
@@ -1513,6 +1856,10 @@ LocalDecoder::~LocalDecoder() { release_backend(); }
 
 void LocalDecoder::release_backend() {
     if (!impl_) return;
+    if (impl_->index_bytes > 0) {
+        stat_index_sub(impl_->index_bytes);
+        impl_->index_bytes = 0;
+    }
     if (impl_->backend) {
         impl_->backend->release();
         impl_->backend.reset();
@@ -1520,7 +1867,8 @@ void LocalDecoder::release_backend() {
     impl_->adts_backend = nullptr;
 }
 
-LocalStatus LocalDecoder::open_adts_with_index(LocalReader& reader, std::shared_ptr<AdtsIndex> index) {
+LocalStatus LocalDecoder::open_adts_with_index(LocalReader& reader, std::shared_ptr<AdtsIndex> index,
+                                               bool external_context_only) {
     release_backend();
     if (!index || !reader.is_open()) return LocalStatus::Invalid;
     impl_->reader = &reader;
@@ -1529,7 +1877,13 @@ LocalStatus LocalDecoder::open_adts_with_index(LocalReader& reader, std::shared_
     impl_->channels = index->channels;
     impl_->length48 = index->frames48;
     impl_->adts = index;
-    auto b = std::make_unique<AdtsBackend>(reader, index);
+    const int64_t idx_bytes =
+        static_cast<int64_t>(sizeof(AdtsIndex) + index->frames.capacity() * sizeof(AdtsFrame));
+    if (idx_bytes > 0) {
+        impl_->index_bytes = idx_bytes;
+        stat_index_add(idx_bytes);
+    }
+    auto b = std::make_unique<AdtsBackend>(reader, index, external_context_only);
     impl_->adts_backend = b.get();
     impl_->backend = std::move(b);
     if (impl_->length48 <= 0 || impl_->length48 > kMaxFrames24h) {
@@ -1539,8 +1893,9 @@ LocalStatus LocalDecoder::open_adts_with_index(LocalReader& reader, std::shared_
     return LocalStatus::Ok;
 }
 
-void LocalDecoder::bind_external_aac_context(DecoderContext* ctx) {
-    if (impl_ && impl_->adts_backend) impl_->adts_backend->bind_external(ctx);
+bool LocalDecoder::bind_external_aac_context(DecoderContext* ctx) {
+    if (impl_ && impl_->adts_backend) return impl_->adts_backend->bind_external(ctx);
+    return false;
 }
 
 LocalStatus LocalDecoder::open(LocalReader& reader, int expected_kind) {
@@ -1594,23 +1949,44 @@ LocalStatus LocalDecoder::open(LocalReader& reader, int expected_kind) {
     if (mn >= 4 && std::memcmp(magic, "ADIF", 4) == 0) return LocalStatus::Unsupported;
     if (mn >= 2 && magic[0] == 0x56 && (magic[1] & 0xE0) == 0xE0) return LocalStatus::Unsupported;  // LOAS/LATM
     if (mn >= 4 && std::memcmp(magic, "OggS", 4) == 0) {
-        OggStream stream;
-        LocalStatus st = ogg_parse_stream(reader, 3, &stream);
+        std::vector<uint8_t> first;
+        LocalStatus st = ogg_peek_first_packet(reader, &first);
         if (st != LocalStatus::Ok) return st;
-        if (stream.headers.empty()) return LocalStatus::Invalid;
-        const auto& h0 = stream.headers[0];
         int kind = 0;
-        if (h0.size() >= 8 && std::memcmp(h0.data(), "OpusHead", 8) == 0) kind = kDecoderOggOpus;
-        else if (h0.size() >= 7 && h0[0] == 1 && std::memcmp(h0.data() + 1, "vorbis", 6) == 0) kind = kDecoderOggVorbis;
-        else return LocalStatus::Unsupported;
+        if (first.size() >= 8 && std::memcmp(first.data(), "OpusHead", 8) == 0) kind = kDecoderOggOpus;
+        else if (first.size() >= 7 && first[0] == 1 && std::memcmp(first.data() + 1, "vorbis", 6) == 0) {
+            kind = kDecoderOggVorbis;
+        } else {
+            return LocalStatus::Unsupported;
+        }
         if (expected_kind != 0 && expected_kind != kind) return LocalStatus::Invalid;
+        OggStream stream;
+        st = ogg_parse_stream(reader, kind == kDecoderOggOpus ? 2 : 3, &stream);
+        if (st != LocalStatus::Ok) return st;
+        auto account_stream = [&] {
+            const int64_t idx_bytes = static_cast<int64_t>(stream.index_bytes());
+            if (idx_bytes > 0) {
+                impl_->index_bytes = idx_bytes;
+                stat_index_add(idx_bytes);
+            }
+        };
+        auto drop_stream_account = [&] {
+            if (impl_->index_bytes > 0) {
+                stat_index_sub(impl_->index_bytes);
+                impl_->index_bytes = 0;
+            }
+        };
         if (kind == kDecoderOggOpus) {
             OggOpusInfo info;
             st = ogg_validate_opus(reader, stream, &info);
             if (st != LocalStatus::Ok) return st;
+            account_stream();
             auto b = std::make_unique<OpusBackend>(reader, std::move(stream), info);
             st = b->open();
-            if (st != LocalStatus::Ok) return st;
+            if (st != LocalStatus::Ok) {
+                release_backend();
+                return st;
+            }
             impl_->kind = kind;
             impl_->rate = 48000;
             impl_->channels = info.channels;
@@ -1621,10 +1997,24 @@ LocalStatus LocalDecoder::open(LocalReader& reader, int expected_kind) {
         OggVorbisInfo info;
         st = ogg_validate_vorbis(stream, &info);
         if (st != LocalStatus::Ok) return st;
-        if (!vorbis_compiled()) return LocalStatus::Unsupported;
+        account_stream();
+        if (!vorbis_compiled()) {
+            drop_stream_account();
+            return LocalStatus::Unsupported;
+        }
+        // Fresh runtime capability check (never cached): a transient backend failure is reported as Runtime
+        // by probe/preparation and becomes recoverable on the next probe/mask refresh.
+        if (!vorbis_self_test()) {
+            drop_stream_account();
+            return LocalStatus::Runtime;
+        }
         auto b = std::make_unique<VorbisBackend>(reader, info);
         st = b->open();
-        if (st != LocalStatus::Ok) return st;
+        if (st != LocalStatus::Ok) {
+            drop_stream_account();
+            return st;
+        }
+        drop_stream_account();  // OggStream headers are released when open() returns; the mapped view persists
         impl_->kind = kind;
         impl_->rate = info.sample_rate;
         impl_->channels = info.channels;
@@ -1671,6 +2061,9 @@ LocalStatus LocalDecoder::seek(int64_t frame48) {
 LocalStatus LocalDecoder::read(int16_t* stereo, size_t frames, size_t* produced) {
     if (produced) *produced = 0;
     if (!impl_ || !impl_->backend) return LocalStatus::Invalid;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (local_test_take_playback_failure()) throw std::bad_alloc();
+#endif
     return impl_->backend->read(stereo, frames, produced);
 }
 
@@ -1728,18 +2121,43 @@ LocalStatus adts_parse_reader(LocalReader& reader, std::shared_ptr<AdtsIndex>* o
 bool local_kind_supported(int kind) {
     switch (kind) {
         case kDecoderAdtsLc:
+            return true;  // MF-LC availability is verified by the worker/probe and advertised via the mask
         case kDecoderWav:
         case kDecoderFlac:
         case kDecoderMp3:
+            return miniaudio_kind_compiled(kind);
         case kDecoderOggOpus:
-            return true;
-        case kDecoderOggVorbis: {
-            static const bool ok = vorbis_compiled() && vorbis_self_test();
-            return ok;
-        }
+            return true;  // libopus is linked on Windows; fresh runtime probes decide mask publication
+        case kDecoderOggVorbis:
+            return vorbis_compiled();  // reviewed header compiled; fresh self-test gates mask and worker
         default:
             return false;
     }
+}
+
+bool local_miniaudio_backend_probe(int kind) { return miniaudio_tiny_decode(kind); }
+
+bool local_ogg_opus_probe() {
+    int err = OPUS_OK;
+    OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &err);
+    if (!enc || err != OPUS_OK) {
+        if (enc) opus_encoder_destroy(enc);
+        return false;
+    }
+    int16_t pcm_in[960 * 2] = {};
+    uint8_t pkt[4000] = {};
+    const int n = opus_encode(enc, pcm_in, 960, pkt, static_cast<opus_int32>(sizeof(pkt)));
+    opus_encoder_destroy(enc);
+    if (n <= 0) return false;
+    OpusDecoder* dec = opus_decoder_create(48000, 2, &err);
+    if (!dec || err != OPUS_OK) {
+        if (dec) opus_decoder_destroy(dec);
+        return false;
+    }
+    int16_t pcm_out[960 * 2] = {};
+    const int got = opus_decode(dec, pkt, n, pcm_out, 960, 0);
+    opus_decoder_destroy(dec);
+    return got == 960;
 }
 
 LocalStatus local_validate_decoder(LocalDecoder& dec) {
@@ -1793,7 +2211,7 @@ LocalReader::LocalReader() : impl_(new Impl()) {}
 LocalReader::~LocalReader() {}
 LocalStatus LocalReader::open_private(const wchar_t*, int64_t) { return LocalStatus::Unsupported; }
 void LocalReader::adopt_borrowed(void*, int64_t) {}
-void LocalReader::set_cancel_flag(const std::atomic<bool>*) {}
+void LocalReader::set_cancel_flags(const std::atomic<bool>*, const std::atomic<bool>*) {}
 void LocalReader::close() {}
 bool LocalReader::is_open() const { return false; }
 int64_t LocalReader::size() const { return 0; }
@@ -1807,10 +2225,10 @@ LocalDecoder::LocalDecoder() : impl_(new Impl()) {}
 LocalDecoder::~LocalDecoder() {}
 void LocalDecoder::release_backend() {}
 LocalStatus LocalDecoder::open(LocalReader&, int) { return LocalStatus::Unsupported; }
-LocalStatus LocalDecoder::open_adts_with_index(LocalReader&, std::shared_ptr<AdtsIndex>) {
+LocalStatus LocalDecoder::open_adts_with_index(LocalReader&, std::shared_ptr<AdtsIndex>, bool) {
     return LocalStatus::Unsupported;
 }
-void LocalDecoder::bind_external_aac_context(DecoderContext*) {}
+bool LocalDecoder::bind_external_aac_context(DecoderContext*) { return false; }
 LocalStatus LocalDecoder::seek(int64_t) { return LocalStatus::Unsupported; }
 LocalStatus LocalDecoder::read(int16_t*, size_t, size_t* produced) {
     if (produced) *produced = 0;
@@ -1824,23 +2242,14 @@ int LocalDecoder::preroll_frames() const { return 0; }
 std::shared_ptr<AdtsIndex> LocalDecoder::adts_index() const { return nullptr; }
 int local_sniff_kind(LocalReader&) { return 0; }
 bool local_kind_supported(int) { return false; }
+bool local_miniaudio_backend_probe(int) { return false; }
+bool local_ogg_opus_probe() { return false; }
 LocalStatus adts_parse_reader(LocalReader&, std::shared_ptr<AdtsIndex>*) { return LocalStatus::Unsupported; }
 
 LocalStatus local_validate_decoder(LocalDecoder&) { return LocalStatus::Unsupported; }
 
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-void local_test_vorbis_opened() {}
-void local_test_vorbis_closed() {}
-namespace local_test {
-void reset_stats() {}
-int active_readers() { return 0; }
-int active_mappings() { return 0; }
-int64_t mapping_bytes() { return 0; }
-int active_opus_decoders() { return 0; }
-int active_vorbis_decoders() { return 0; }
-int total_readers_opened() { return 0; }
-}  // namespace local_test
-#endif
+// Test hooks/counters are defined once above (outside the _WIN32 guard) so the portable JNI and standalone
+// non-Windows test configurations share the exact same definitions without duplicate symbols.
 
 #endif  // _WIN32
 

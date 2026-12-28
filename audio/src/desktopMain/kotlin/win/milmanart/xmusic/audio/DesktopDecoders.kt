@@ -32,6 +32,15 @@ private const val PROBE_MAX_BYTES: Long = 8L * 1024 * 1024 * 1024
 private const val LOCAL_TRACK_MAX_BYTES: Long = 128L * 1024 * 1024
 private const val PROBE_SYMBOL_MISSING: Int = -1
 
+/** Local cached-file decoder bits; cleared from masks/probes if a stale DLL lacks trackCreateCached. */
+internal const val LOCAL_DECODER_BITS: Int = ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
+
+/** Desktop-only typed error causes mirrored from native TrackInfo.error (XC_ERR_* values). */
+const val LOCAL_ERROR_INVALID: Int = -4
+const val LOCAL_ERROR_IO: Int = -5
+const val LOCAL_ERROR_UNSUPPORTED: Int = -6
+const val LOCAL_ERROR_RUNTIME: Int = -2
+
 /** Typed local cached-playback failure (mandatory local decoder unavailable, invalid file or unsupported kind). */
 class LocalDecoderException(message: String) : Exception(message)
 
@@ -116,22 +125,33 @@ internal class DecoderProbeBackend(
 
     fun mask(): Int {
         if (symbolMissing) return WEBM_OPUS
-        return try {
+        val raw = try {
             maskFn()
         } catch (t: LinkageError) {
             latchMissing(t)
             WEBM_OPUS
         }
+        // Mixed/stale DLL: a missing trackCreateCached symbol disables local cached playback even if the
+        // mask export still advertises local bits; WebM/MP4 capability stays usable.
+        return if (LocalTrackCreateSeam.symbolMissing) raw and LOCAL_DECODER_BITS.inv() else raw
     }
 
     fun probe(path: String, expectedBytes: Long, out: LongArray): Int {
         if (symbolMissing) return PROBE_SYMBOL_MISSING
-        return try {
+        val rc = try {
             probeFn(path, expectedBytes, out)
         } catch (t: LinkageError) {
             latchMissing(t)
             PROBE_SYMBOL_MISSING
         }
+        if (rc == PROBE_OK && LocalTrackCreateSeam.symbolMissing) {
+            val kind = if (out.isNotEmpty()) out[0].toInt() else 0
+            if ((kind and LOCAL_DECODER_BITS) != 0) {
+                for (i in out.indices) out[i] = 0L
+                return PROBE_RUNTIME_MISSING
+            }
+        }
+        return rc
     }
 }
 
@@ -165,12 +185,25 @@ fun probeCachedAudio(file: Path, expectedBytes: Long): CachedAudioProbe =
     probeCachedAudio(file, expectedBytes, NativeDecoderBackend)
 
 /**
+ * Returns the bounded desktop-only last error cause for a local cached track (0 when ok or non-local), so I can
+ * distinguish invalid (-4), I/O (-5), unsupported (-6) and runtime-missing (-2) after TrackInfo.error turns true
+ * instead of deleting a good cached row from the Boolean alone.
+ */
+fun localTrackErrorCode(track: AudioTrack): Int = xcoreTrackErrorCode(track)
+
+/**
  * Creates a local cached-file track for WAV/FLAC/MP3/ADTS-LC/Ogg-Opus/Ogg-Vorbis through the existing private
  * [XCoreEngine] native handle under its lock. Only a derived private cache [file] is accepted (never a source
  * library path). Returns the engine's usual track handle; throws [LocalDecoderException] when mandatory local
  * playback cannot be provided (unsupported kind/argument, closed/unknown engine, missing old-DLL symbol or
  * rejected source). File validation/indexing runs on the native preparation worker and surfaces as
  * TrackInfo.error after header polling.
+ *
+ * Contract for I: probeDesktopDecoders(engine) + probeCachedAudio are authoritative. I must check the current
+ * mask and a matching probe bit before calling this factory. Compile-time-unavailable or invalid kinds throw
+ * synchronously; a compiled kind whose runtime capability disappeared (ADTS when MF LC is unavailable, or a
+ * transient Vorbis backend failure) may still return a handle whose worker reports TrackInfo.error with a typed
+ * `localTrackErrorCode(track)` cause (never fall back to WebM range feeding for it).
  */
 fun createCachedAudioTrack(engine: AudioEngine, file: Path, expectedBytes: Long, kind: Int): AudioTrack {
     if (kind != ADTS_LC && kind != WAV && kind != FLAC && kind != MP3 && kind != OGG_OPUS && kind != OGG_VORBIS) {

@@ -77,6 +77,7 @@ internal object XCoreNative {
     external fun trackFeed(t: Long, offset: Long, data: ByteArray, off: Int, len: Int): Int
     external fun trackNextFetch(t: Long, maxLen: Int, out: LongArray): Boolean
     external fun trackSetFetchLimitMs(t: Long, ms: Long)
+    external fun trackErrorCode(t: Long): Int
     external fun trackInfo(t: Long, out: LongArray)
     external fun trackReadBytes(t: Long, offset: Long, dst: ByteArray, len: Int): Int
     external fun trackClusterAt(t: Long, sample: Long, out: LongArray): Boolean

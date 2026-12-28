@@ -38,17 +38,25 @@ int compute_mask_fresh() {
         if (aac_probe_lc(48000) && aac_probe_lc(44100)) mask |= kDecoderMp4Lc | kDecoderAdtsLc;
     } catch (...) {
     }
-    // Built-in miniaudio decoders compiled in the Windows decoding TU (no runtime dependency).
-    mask |= kDecoderWav | kDecoderFlac | kDecoderMp3;
+    // Every local bit is derived from a compiled and freshly initialized forced-format decode; nothing is
+    // advertised unconditionally or cached across calls.
     try {
-        int e = 0;
-        OpusDecoder* d = opus_decoder_create(48000, 2, &e);
-        if (d && e == OPUS_OK) mask |= kDecoderOggOpus;
-        if (d) opus_decoder_destroy(d);
+        if (local_miniaudio_backend_probe(kDecoderWav)) mask |= kDecoderWav;
     } catch (...) {
     }
     try {
-        // Vorbis only when the reviewed vendored header is compiled and the pull backend initializes/decodes.
+        if (local_miniaudio_backend_probe(kDecoderFlac)) mask |= kDecoderFlac;
+    } catch (...) {
+    }
+    try {
+        if (local_miniaudio_backend_probe(kDecoderMp3)) mask |= kDecoderMp3;
+    } catch (...) {
+    }
+    try {
+        if (local_ogg_opus_probe()) mask |= kDecoderOggOpus;
+    } catch (...) {
+    }
+    try {
         if (vorbis_compiled() && vorbis_self_test()) mask |= kDecoderOggVorbis;
     } catch (...) {
     }
@@ -95,7 +103,21 @@ extern "C" uint32_t xc_decoder_mask(void) {
     g_probe_in_progress = true;
     const uint64_t seq = ++g_probe_running_seq;
     lk.unlock();
-    const int mask = compute_mask_fresh();
+    // Capability verification (MF MFT, miniaudio backends, libopus, stb_vorbis self-test) runs on an owned
+    // worker thread so callers never execute runtime probes on a control/engine lock or UI thread.
+    int mask = kDecoderWebmOpus;
+    try {
+        std::thread th([&] {
+            try {
+                mask = compute_mask_fresh();
+            } catch (...) {
+                mask = kDecoderWebmOpus;
+            }
+        });
+        th.join();
+    } catch (...) {
+        mask = kDecoderWebmOpus;
+    }
     lk.lock();
     g_last_mask = mask;
     g_probe_completed_seq = seq;
@@ -1107,44 +1129,54 @@ int probe_local_file(HANDLE h, int64_t size, xc_media_probe* out) {
     Result result;
     try {
         std::thread th([&] {
-            MtaThreadScope scope;
-            (void)scope;
-            LocalReader reader;
-            reader.adopt_borrowed(h, size);
-            LocalDecoder dec;
-            LocalStatus st = dec.open(reader, 0);
-            if (st == LocalStatus::Ok) {
-                if (dec.kind() == kDecoderAdtsLc && !scope.ok()) {
-                    st = LocalStatus::Runtime;
-                } else {
-                    st = local_validate_decoder(dec);
+            // The complete worker body is wrapped: an escaping allocation/decoder exception would call
+            // std::terminate and take down the desktop process.
+            try {
+                MtaThreadScope scope;
+                (void)scope;
+                LocalReader reader;
+                reader.adopt_borrowed(h, size);
+                LocalDecoder dec;
+                LocalStatus st = dec.open(reader, 0);
+                if (st == LocalStatus::Ok) {
+                    if (dec.kind() == kDecoderAdtsLc && !scope.ok()) {
+                        st = LocalStatus::Runtime;
+                    } else {
+                        st = local_validate_decoder(dec);
+                    }
                 }
-            }
-            if (st != LocalStatus::Ok) {
-                if (st == LocalStatus::Unsupported) result.rc = kProbeUnsupported;
-                else if (st == LocalStatus::Runtime) result.rc = kProbeRuntimeMissing;
-                else if (st == LocalStatus::Io) result.rc = kProbeIo;
-                else result.rc = kProbeInvalid;
+                if (st != LocalStatus::Ok) {
+                    if (st == LocalStatus::Unsupported) result.rc = kProbeUnsupported;
+                    else if (st == LocalStatus::Runtime) result.rc = kProbeRuntimeMissing;
+                    else if (st == LocalStatus::Io) result.rc = kProbeIo;
+                    else result.rc = kProbeInvalid;
+                    dec.release_backend();
+                    reader.unmap();
+                    return;
+                }
+                const int kind = dec.kind();
+                const int rate = dec.rate();
+                const int channels = dec.channels();
+                const int64_t frames48 = dec.length_frames48();
+                if (kind == 0 || (kind & (kind - 1)) != 0 || rate <= 0 || (channels != 1 && channels != 2) ||
+                    frames48 <= 0) {
+                    result.rc = kProbeInvalid;
+                } else {
+                    result.probe.kind = kind;
+                    result.probe.rate = rate;
+                    result.probe.channels = channels;
+                    result.probe.frames48 = frames48;
+                    result.rc = kProbeOk;
+                }
                 dec.release_backend();
                 reader.unmap();
-                return;
-            }
-            const int kind = dec.kind();
-            const int rate = dec.rate();
-            const int channels = dec.channels();
-            const int64_t frames48 = dec.length_frames48();
-            if (kind == 0 || (kind & (kind - 1)) != 0 || rate <= 0 || (channels != 1 && channels != 2) ||
-                frames48 <= 0) {
+            } catch (const std::bad_alloc&) {
+                result.probe = xc_media_probe{};
+                result.rc = kProbeRuntimeMissing;
+            } catch (...) {
+                result.probe = xc_media_probe{};
                 result.rc = kProbeInvalid;
-            } else {
-                result.probe.kind = kind;
-                result.probe.rate = rate;
-                result.probe.channels = channels;
-                result.probe.frames48 = frames48;
-                result.rc = kProbeOk;
             }
-            dec.release_backend();
-            reader.unmap();
         });
         th.join();
     } catch (...) {
