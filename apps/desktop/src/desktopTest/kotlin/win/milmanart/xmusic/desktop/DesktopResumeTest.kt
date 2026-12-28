@@ -739,7 +739,12 @@ class DesktopResumeTest {
                 assertTrue(awaitTrue { signal.isCompleted }, "pending park should read the record")
                 openEngine.release.complete(Unit)
                 assertFalse(withTimeout(5_000) { restore.await() }, "opening selection must win against a pending park")
-                assertTrue(awaitTrue { openEngine.createTrackCalls.get() >= 1 }, "competing open must proceed")
+                // createTrackCalls increments before the open completes; wait for its terminal outcome so the
+                // Resolving -> Error transition cannot race this assertion under load.
+                assertTrue(
+                    awaitTrue(5_000) { openEngine.createTrackCalls.get() >= 1 && openPlayer.ui.value.load is Load.Error },
+                    "competing open must proceed and reach its error state",
+                )
                 assertEquals(openQueue.map { it.videoId }, openPlayer.ui.value.queue.map { it.videoId })
                 assertEquals(0, openPlayer.ui.value.index)
                 assertEquals("o1", openPlayer.ui.value.current?.videoId)
