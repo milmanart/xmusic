@@ -189,6 +189,14 @@ private data class Route(
     val selectionMeta: SelectionMeta? = null,
 )
 
+/** Live desktop host bindings for playback-quality popovers and previews; null on legacy/mobile hosts. */
+internal data class DesktopPlaybackUi(
+    val bindings: DesktopUiBindings,
+    val openSound: () -> Unit,
+)
+
+internal val LocalDesktopPlaybackUi = staticCompositionLocalOf<DesktopPlaybackUi?> { null }
+
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun App(
@@ -614,11 +622,20 @@ fun App(
         val focusManager = LocalFocusManager.current
         var restoreVolume by remember { mutableFloatStateOf(0.5f) }
         LaunchedEffect(ui.volume) { if (ui.volume > 0.02f) restoreVolume = ui.volume }
+        // Current host bindings and navigation for popovers; updated every recomposition (incl. account generation).
+        val liveDesktop by rememberUpdatedState(desktop)
+        val openSound by rememberUpdatedState<() -> Unit> {
+            expanded = false
+            openSettingsTab(SettingsTab.PLAYBACK)
+            route = Route(Page.SETTINGS)
+        }
+        val desktopPlaybackUi = liveDesktop?.let { DesktopPlaybackUi(bindings = it, openSound = openSound) }
         CompositionLocalProvider(
             LocalChrome provides chrome,
             LocalShortcutState provides shortcuts,
             LocalRootFocus provides rootFocus,
             LocalTrackInteractions provides trackInteractions,
+            LocalDesktopPlaybackUi provides desktopPlaybackUi,
             LocalHotkeyRecorder provides hotkeyRecorder,
         ) {
             SharedTransitionLayout {

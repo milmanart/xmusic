@@ -25,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,7 +40,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.innertube.Song
@@ -115,36 +118,51 @@ fun NowPlayingPane(
                     }
                 }
             } else {
+                val localOnly = ui.queueContext == "downloads"
                 val artistId = song.artistIds.firstOrNull { it.isNotBlank() }
+                val desktopPlayback = LocalDesktopPlaybackUi.current
+                val previewLoader = desktopPlayback?.bindings?.previewArtist
+                val previewLoaderState = rememberUpdatedState(previewLoader)
+                val sessionGeneration = desktopPlayback?.bindings?.account?.sessionGeneration ?: 0L
+                val language = Lang.current
                 val interactions = LocalTrackInteractions.current
-                val legacyLoadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn, interactions == null) {
+                val legacyLoadedMedia by produceState<TrackMedia?>(null, song.videoId, signedIn, interactions == null, localOnly) {
                     value = null
-                    if (interactions == null) {
+                    if (interactions == null && !localOnly) {
                         value = optionalTrackData { player.trackMedia(song.videoId) } ?: TrackMedia()
                     }
                 }
-                if (interactions != null) {
+                if (interactions != null && !localOnly) {
                     LaunchedEffect(song.videoId, interactions, signedIn) { interactions.requestMedia(song.videoId) }
                 }
                 val loadedMedia: TrackMedia? = if (interactions != null) interactions.media(song.videoId) else legacyLoadedMedia
                 val media = loadedMedia ?: TrackMedia()
-                val artist by produceState<TrackArtist?>(null, artistId, activeTab) {
-                    if (activeTab != NowPlayingTab.INFO || artistId == null) {
-                        if (artistId == null) value = null
-                        return@produceState
+                val artist by produceState<TrackArtist?>(null, artistId, sessionGeneration, language, activeTab, localOnly, previewLoader != null) {
+                    value = null
+                    if (activeTab != NowPlayingTab.INFO || artistId == null || localOnly) return@produceState
+                    val loader = previewLoaderState.value
+                    value = if (loader != null) {
+                        try {
+                            loader(artistId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    } else {
+                        optionalTrackData { player.trackArtist(artistId) }
                     }
-                    value = optionalTrackData { player.trackArtist(artistId) }
                 }
                 var likeOverride by remember(song.videoId, signedIn) { mutableStateOf<Boolean?>(null) }
                 var likeBusy by remember(song.videoId, signedIn) { mutableStateOf(false) }
                 var likeMessage by remember(song.videoId) { mutableStateOf<String?>(null) }
-                val liked = likeOverride ?: media.liked
+                val liked = if (interactions != null) interactions.likeState(song.videoId).liked == true else likeOverride ?: media.liked
                 var preferVideo by remember { mutableStateOf(false) }
                 var failedClip by remember(song.videoId) { mutableStateOf(false) }
                 val clipId = media.clipId.takeIf { videoEnabled && preferVideo && !failedClip }
-                val clip by produceState<TrackClip?>(null, clipId) {
+                val clip by produceState<TrackClip?>(null, clipId, localOnly) {
                     value = null
-                    if (clipId != null) {
+                    if (clipId != null && !localOnly) {
                         value = optionalTrackData { player.trackClip(clipId) }
                         if (value == null) failedClip = true
                     }
@@ -282,9 +300,9 @@ fun NowPlayingPane(
                             RemotePlaybackLabel(remoteDevice, onOpenDevices, Modifier.padding(top = 4.dp))
                         }
                         val focus = ui.focusBadge?.takeIf { ui.vocalOff }
-                        if (ui.badge != null || focus != null) {
+                        if (ui.badge != null || ui.details != null || focus != null) {
                             FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                ui.badge?.let { QualityBadge(it, ui.premium) }
+                                PlaybackQualityBadge(ui, "now-playing")
                                 focus?.let { QualityBadge(it, ui.vocalReady) }
                             }
                         }
@@ -412,6 +430,7 @@ fun NowPlayingPane(
                                 mediaReady = loadedMedia != null,
                                 translationEnabled = translationEnabled,
                                 modifier = Modifier.fillMaxSize().testTag("side-pane-lyrics"),
+                                localOnly = localOnly,
                             )
                             NowPlayingTab.INFO -> Column(
                                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("side-pane-info"),
@@ -430,6 +449,7 @@ fun NowPlayingPane(
                                             preferVideo = true
                                         }
                                     } else null,
+                                    localOnly = localOnly,
                                 )
                             }
                         }

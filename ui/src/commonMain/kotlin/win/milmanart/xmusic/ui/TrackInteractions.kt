@@ -89,6 +89,9 @@ internal class TrackInteractions(
         if (!force && current?.liked != null) return
         if (readJobs[id]?.isActive == true) return
         val startRevision = current?.revision ?: 0L
+        // A GET started during a pending write must never overwrite the optimistic or committed mark even when the
+        // success path keeps the same revision. Pending-at-start and pending-at-commit both invalidate the like part.
+        val pendingAtStart = current?.pending == true
         val job = scope.launch {
             val loaded = try {
                 readMedia(id)
@@ -101,17 +104,20 @@ internal class TrackInteractions(
             if (loaded != null) {
                 val now = entries[id]
                 val nowRevision = now?.revision ?: 0L
-                if (nowRevision == startRevision) {
-                    val merged = (now ?: Entry()).copy(
-                        liked = loaded.liked,
-                        media = loaded,
-                        pending = now?.pending ?: false,
-                    )
+                val pendingAtCommit = now?.pending == true
+                val applyLike = nowRevision == startRevision && !pendingAtStart && !pendingAtCommit
+                if (now != null && applyLike) {
+                    val merged = now.copy(liked = loaded.liked, media = loaded)
                     entries[id] = merged
-                    if (merged.liked != null && !merged.pending) markCompleted(id)
+                    if (merged.liked != null) markCompleted(id)
                 } else if (now != null) {
-                    // A late GET never overrides a choice the user already made; metadata may still attach.
-                    entries[id] = now.copy(media = loaded)
+                    // A late/stale GET never overrides a choice the user already made; metadata may still attach.
+                    val keepLiked = now.liked
+                    entries[id] = now.copy(media = if (keepLiked != null) loaded.copy(liked = keepLiked) else loaded)
+                } else if (applyLike) {
+                    val merged = Entry(liked = loaded.liked, media = loaded)
+                    entries[id] = merged
+                    if (merged.liked != null) markCompleted(id)
                 }
             }
             // Failure keeps the mark unknown and never turns it into "not liked"; no notice is shown for a read.
@@ -133,7 +139,12 @@ internal class TrackInteractions(
         if (current.pending) return
         val next = !previous
         val rev = current.revision + 1L
-        entries[id] = current.copy(liked = next, pending = true, revision = rev)
+        entries[id] = current.copy(
+            liked = next,
+            pending = true,
+            revision = rev,
+            media = current.media?.copy(liked = next),
+        )
         completedOrder.remove(id)
         val job = scope.launch {
             val ok = try {
@@ -147,11 +158,16 @@ internal class TrackInteractions(
             val now = entries[id]
             if (now == null || now.revision != rev) return@launch
             if (ok) {
-                entries[id] = now.copy(liked = next, pending = false)
+                entries[id] = now.copy(liked = next, pending = false, media = now.media?.copy(liked = next))
                 markCompleted(id)
                 onLibraryInvalidated()
             } else {
-                entries[id] = now.copy(liked = previous, pending = false, revision = now.revision + 1L)
+                entries[id] = now.copy(
+                    liked = previous,
+                    pending = false,
+                    revision = now.revision + 1L,
+                    media = now.media?.copy(liked = previous),
+                )
                 markCompleted(id)
                 onNotice(tr("Не удалось изменить отметку", "Couldn't update the like"))
             }
