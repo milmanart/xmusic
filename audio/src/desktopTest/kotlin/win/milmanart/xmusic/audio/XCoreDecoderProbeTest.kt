@@ -111,8 +111,8 @@ class XCoreDecoderProbeTest {
                 val mandatoryLocal = WAV or FLAC or MP3 or OGG_OPUS
                 assertEquals(mandatoryLocal, mask and mandatoryLocal, "Windows local decoder bits missing, mask=$mask")
                 assertEquals(
-                    mask and MP4_LC,
-                    mask and ADTS_LC,
+                    (mask and MP4_LC) != 0,
+                    (mask and ADTS_LC) != 0,
                     "ADTS must follow proven MF LC availability, mask=$mask",
                 )
                 if (requireFull) {
