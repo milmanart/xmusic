@@ -166,7 +166,7 @@ data class SearchResults(
 
 enum class Quality { AUTO, HIGH, LOW }
 
-/** A resolved audio stream (Opus in WebM). URL and timings are only valid for this session. */
+/** A resolved audio stream. URL and timings are only valid for this session. */
 data class StreamInfo(
     val videoId: String,
     val itag: Int,
@@ -180,9 +180,46 @@ data class StreamInfo(
     val availableAtMs: Long,     // wall clock; googlevideo answers 403 until YouTube's ad slot has passed
     val expiresAtMs: Long,
     val loudnessDb: Double?,
+    val codec: String = "opus",
+    val container: String = "webm",
+    val sampleRateHz: Int = 0,
+    val profile: String = "",
+    val best: AudioFormat? = null,
+    val lastModified: String? = null,
 ) {
-    /** «Opus 160»: the player badge, same text as on the PC. */
-    val label: String get() = if (client == "offline") "Offline" else if (kbps > 0) "Opus $kbps" else "Opus"
+    val format: AudioFormat
+        get() = AudioFormat(
+            codec = codec,
+            container = container,
+            itag = itag,
+            kbps = kbps,
+            sampleRateHz = sampleRateHz,
+            profile = profile,
+        )
+
+    val identity: FileIdentity
+        get() = FileIdentity(
+            videoId = videoId,
+            itag = itag,
+            codec = codec,
+            container = container,
+            profile = profile,
+            contentLength = contentLength,
+            indexEnd = indexEnd,
+            lastModified = lastModified,
+        )
+
+    val premium: Boolean get() = format.premium
+    val mbHour: Int? get() = format.mbHour
+
+    /** Codec-aware player badge; offline and existing Opus labels are preserved. */
+    val label: String
+        get() = if (client == "offline") {
+            "Offline"
+        } else {
+            val name = format.displayCodec
+            if (kbps > 0) "$name $kbps" else name
+        }
 }
 
 class InnerTubeException(
