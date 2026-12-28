@@ -1784,7 +1784,7 @@ void Engine::decoder_main() {
             for (auto& t : tracks) {
                 const int role = t->role.load();
                 DecoderContext* ctx = nullptr;
-                if (t->is_mp4() && !worker_failed) {
+                if (t->is_mp4() && !worker_failed && !t->has_error()) {
                     try {
                         auto& slot = aac_ctxs[t->id];
                         if (!slot) slot.reset(new DecoderContext());
@@ -1796,14 +1796,21 @@ void Engine::decoder_main() {
                     }
                 }
                 try {
+                    constexpr int64_t kMaxTimelineFrames = 24ll * 3600 * 48000;
                     if (role == kRoleCurrent) {
-                        const int64_t p = t->playhead.load(std::memory_order_relaxed);
-                        worked |= t->decode_some(p, p + kLookahead, 50, ctx);
+                        int64_t p = t->playhead.load(std::memory_order_relaxed);
+                        if (p < 0) p = 0;
+                        if (p > kMaxTimelineFrames) p = kMaxTimelineFrames;
+                        const int64_t decode_to =
+                            p <= kMaxTimelineFrames - kLookahead ? p + kLookahead : kMaxTimelineFrames;
+                        worked |= t->decode_some(p, decode_to, 50, ctx);
                         t->evict(p);
                     } else if (role == kRoleNext && !worked) {
                         worked |= t->decode_some(0, kNextHead, 25, ctx);
                         t->evict(0);
                     }
+                    // L-A: release the MFT/MF lease as soon as a track enters a terminal error state.
+                    if (t->is_mp4() && t->has_error()) aac_ctxs.erase(t->id);
                 } catch (...) {
                     // H3: no exception may escape the worker loop; fail this worker's AAC capability and
                     // keep WebM tracks usable.

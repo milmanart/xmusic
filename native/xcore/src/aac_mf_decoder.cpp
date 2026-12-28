@@ -38,6 +38,8 @@ std::atomic<int> g_transforms_active{0};
 std::atomic<int> g_samples_active{0};
 std::atomic<int> g_buffers_active{0};
 std::atomic<int> g_module_loaded{0};
+std::atomic<int> g_input_info_calls{0};
+std::atomic<int> g_last_input_alignment{0};
 thread_local int t_mta_depth = 0;
 
 template <typename T>
@@ -274,12 +276,34 @@ bool SampleRef::create(MfApi& api) {
     return true;
 }
 
+bool normalize_mf_alignment_flags(uint32_t cb_alignment, uint32_t* flags) {
+    if (!flags) return false;
+    if (cb_alignment == 0) {
+        *flags = 0;  // no alignment requirement
+        return true;
+    }
+    if (cb_alignment > (1u << 20)) return false;
+    if ((cb_alignment & (cb_alignment - 1)) == 0) {
+        // Power-of-two byte count (cbAlignment documented as bytes in MFT stream info).
+        // 1 is treated as MF_2_BYTE_ALIGNMENT mask per the MF alignment-flag convention.
+        *flags = cb_alignment == 1 ? 1u : cb_alignment - 1u;
+        return true;
+    }
+    if ((cb_alignment & (cb_alignment + 1)) == 0) {
+        *flags = cb_alignment;  // already a (2^k - 1) MF_*_ALIGNMENT flag mask
+        return true;
+    }
+    return false;
+}
+
 bool BufferRef::create(MfApi& api, DWORD cap, DWORD alignment) {
     reset();
+    uint32_t flags = 0;
+    if (!normalize_mf_alignment_flags(alignment, &flags)) return false;
     HRESULT hr = E_FAIL;
-    if (alignment > 1) {
+    if (flags != 0) {
         if (!api.create_aligned_buffer) return false;
-        hr = api.create_aligned_buffer(cap, alignment, &p);
+        hr = api.create_aligned_buffer(cap, flags, &p);
     } else {
         hr = api.create_buffer(cap, &p);
     }
@@ -401,7 +425,7 @@ struct MfState {
     }
 
     bool select_output_type() {
-        const UINT32 want_rate = static_cast<UINT32>(cfg.sample_rate + g_rate_delta.load(std::memory_order_acquire));
+        const UINT32 want_rate = static_cast<UINT32>(cfg.sample_rate);
         auto pick = [&](bool want_pcm16) -> IMFMediaType* {
             for (DWORD i = 0;; ++i) {
                 IMFMediaType* mt = nullptr;
@@ -449,7 +473,9 @@ struct MfState {
             set_err(DecoderErrorKind::Unsupported, "unsupported negotiated PCM subtype");
             return false;
         }
-        if (rate != static_cast<UINT32>(cfg.sample_rate) || ch != static_cast<UINT32>(cfg.channels)) {
+        if (rate != want_rate || ch != static_cast<UINT32>(cfg.channels) ||
+            g_rate_delta.load(std::memory_order_acquire) != 0) {
+            // Test hook g_rate_delta simulates a mid-stream negotiated rate change (M2 branch coverage).
             set_err(DecoderErrorKind::Unsupported, "negotiated rate/channel change invalidates timeline");
             return false;
         }
@@ -647,6 +673,13 @@ struct MfState {
             return false;
         }
         const bool have_dur = ticks_to_100ns(duration_ticks, timescale, &dur);
+        MFT_INPUT_STREAM_INFO isi{};
+        if (FAILED(mft->GetInputStreamInfo(0, &isi))) {
+            set_err(DecoderErrorKind::Runtime, "GetInputStreamInfo failed");
+            return false;
+        }
+        g_input_info_calls.fetch_add(1, std::memory_order_acq_rel);
+        g_last_input_alignment.store(static_cast<int>(isi.cbAlignment), std::memory_order_release);
         for (int attempt = 0; attempt < 8; ++attempt) {
             SampleRef sample;
             if (!sample.create(g_api)) {
@@ -654,8 +687,9 @@ struct MfState {
                 return false;
             }
             BufferRef mb;
-            if (!mb.create(g_api, len, 0)) {
-                set_err(DecoderErrorKind::Runtime, "MFCreateMemoryBuffer failed");
+            const DWORD cap = std::max<DWORD>(len, isi.cbSize);
+            if (cap == 0 || cap > (4u << 20) || !mb.create(g_api, cap, isi.cbAlignment)) {
+                set_err(DecoderErrorKind::Runtime, "MFCreateMemoryBuffer/aligned failed");
                 return false;
             }
             {
@@ -831,6 +865,11 @@ int aac_test_active_transforms() { return g_transforms_active.load(std::memory_o
 int aac_test_active_samples() { return g_samples_active.load(std::memory_order_acquire); }
 int aac_test_active_buffers() { return g_buffers_active.load(std::memory_order_acquire); }
 void aac_test_set_negotiated_rate_delta(int delta) { g_rate_delta.store(delta, std::memory_order_release); }
+bool aac_test_normalize_alignment(uint32_t cb_alignment, uint32_t* out_flags) {
+    return normalize_mf_alignment_flags(cb_alignment, out_flags);
+}
+int aac_test_input_info_calls() { return g_input_info_calls.load(std::memory_order_acquire); }
+int aac_test_last_input_alignment() { return g_last_input_alignment.load(std::memory_order_acquire); }
 #endif
 
 struct DecoderContext::Impl {
@@ -1126,6 +1165,12 @@ int aac_test_active_transforms() { return 0; }
 int aac_test_active_samples() { return 0; }
 int aac_test_active_buffers() { return 0; }
 void aac_test_set_negotiated_rate_delta(int) {}
+bool aac_test_normalize_alignment(uint32_t, uint32_t* out_flags) {
+    if (out_flags) *out_flags = 0;
+    return false;
+}
+int aac_test_input_info_calls() { return 0; }
+int aac_test_last_input_alignment() { return 0; }
 #endif
 
 struct DecoderContext::Impl {

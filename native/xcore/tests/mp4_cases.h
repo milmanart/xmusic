@@ -55,6 +55,8 @@ struct Mp4Options {
     bool malformed_edts = false;
     bool truncate_trun = false;
     bool explicit_base_negative = false;
+    bool omit_tfdt_after_first = false;
+    bool trun_spike = false;
     bool zero_mvhd_duration = false;
     bool understated_mvhd_duration = false;
     bool bad_itun_padding = false;
@@ -156,7 +158,9 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         if (md_ts == static_cast<uint32_t>(rate)) return frames;
         const int64_t q = frames / rate;
         const int64_t r = frames % rate;
-        return q * static_cast<int64_t>(md_ts) + r * static_cast<int64_t>(md_ts) / rate;
+        // Nearest-rounded cumulative media ticks (works for coarse timescales such as 1000).
+        return q * static_cast<int64_t>(md_ts) +
+               (r * static_cast<int64_t>(md_ts) + static_cast<int64_t>(rate) / 2) / rate;
     };
     const int64_t total_decode = static_cast<int64_t>(n) * 1024;
     const int64_t total_decode_md = md_ticks(total_decode);
@@ -300,20 +304,23 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
                     // stts (two runs to exercise runs)
                     {
                         std::vector<uint8_t> st;
-                        int runs = 0;
-                        if (n == 1) {
-                            u32(st, 1);
-                            u32(st, 1); u32(st, static_cast<uint32_t>(md_ticks(1024)));
-                            runs = 1;
-                        } else {
-                            const int first = n / 2;
-                            const int second = n - first;
-                            u32(st, 2);
-                            u32(st, static_cast<uint32_t>(first)); u32(st, static_cast<uint32_t>(md_ticks(1024)));
-                            u32(st, static_cast<uint32_t>(second)); u32(st, static_cast<uint32_t>(md_ticks(1024)));
-                            runs = 2;
+                        // Variable per-AU ticks for coarse non-divisible timescales; grouped into runs.
+                        std::vector<std::pair<uint32_t, uint32_t>> stts_runs;
+                        for (int i = 0; i < n; ++i) {
+                            const int64_t t0 = md_ticks(static_cast<int64_t>(i) * 1024);
+                            const int64_t t1 = md_ticks(static_cast<int64_t>(i + 1) * 1024);
+                            const uint32_t delta = static_cast<uint32_t>(t1 - t0);
+                            if (!stts_runs.empty() && stts_runs.back().second == delta) {
+                                ++stts_runs.back().first;
+                            } else {
+                                stts_runs.push_back({1u, delta});
+                            }
                         }
-                        (void)runs;
+                        u32(st, static_cast<uint32_t>(stts_runs.size()));
+                        for (const auto& rr : stts_runs) {
+                            u32(st, rr.first);
+                            u32(st, rr.second);
+                        }
                         append(stbl, fullbox("stts", 0, 0, st));
                     }
                     // stsc
@@ -613,18 +620,26 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         const uint32_t tf_flags = 0x000002u | (opt.explicit_base_offset ? 0x000001u : 0x020000u);
         std::vector<uint8_t> traf_payload;
         append(traf_payload, fullbox("tfhd", 0, tf_flags, tfp));
-        if (opt.older_tfdt_v0) {
-            std::vector<uint8_t> td;
-            u32(td, static_cast<uint32_t>(fd.dts));
-            append(traf_payload, fullbox("tfdt", 0, 0, td));
-        } else {
-            std::vector<uint8_t> td;
-            u64(td, static_cast<uint64_t>(fd.dts));
-            append(traf_payload, fullbox("tfdt", 1, 0, td));
+        if (!(opt.omit_tfdt_after_first && fi > 0)) {
+            if (opt.older_tfdt_v0) {
+                std::vector<uint8_t> td;
+                u32(td, static_cast<uint32_t>(fd.dts));
+                append(traf_payload, fullbox("tfdt", 0, 0, td));
+            } else {
+                std::vector<uint8_t> td;
+                u64(td, static_cast<uint64_t>(fd.dts));
+                append(traf_payload, fullbox("tfdt", 1, 0, td));
+            }
         }
         const bool use_durations = opt.trun_durations_on_odd && (fi % 2 == 1);
         auto make_trun = [&](int run_count, int run_first_au, bool has_data_offset, int64_t off,
                              bool durations) {
+            if (opt.trun_spike) {
+                std::vector<uint8_t> sp;
+                u32(sp, 1000000);
+                u32(sp, static_cast<uint32_t>(static_cast<int32_t>(off)));
+                return truncate_box(fullbox("trun", 0, 0x000001u, sp));
+            }
             std::vector<uint8_t> tp;
             const uint32_t flags = (has_data_offset ? 0x000001u : 0u) | 0x000200u | (durations ? 0x000100u : 0u);
             u32(tp, static_cast<uint32_t>(run_count));
@@ -664,8 +679,14 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         mdat_payload.reserve(static_cast<size_t>(payload_len));
         for (int j = 0; j < fd.count; ++j) append(mdat_payload, f.aus[fd.first + j]);
         std::vector<uint8_t> mdat;
-        u32(mdat, static_cast<uint32_t>(8 + payload_len));
-        raw(mdat, "mdat");
+        if (opt.extended_mdat) {
+            u32(mdat, 1);
+            raw(mdat, "mdat");
+            u64(mdat, static_cast<uint64_t>(16 + payload_len));
+        } else {
+            u32(mdat, static_cast<uint32_t>(8 + payload_len));
+            raw(mdat, "mdat");
+        }
         append(mdat, mdat_payload);
         fd.mdat = mdat;
         std::vector<uint8_t> placeholder = build_moof_for(fi, fd, 0, 0, 0);
@@ -722,15 +743,16 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         const int64_t moof_off = static_cast<int64_t>(out.size());
         std::vector<uint8_t> probe = build_moof_for(fi, fd, 0, 0, 0);
         const int64_t moof_size = static_cast<int64_t>(probe.size());
-        const int64_t mdat_payload_start = moof_off + moof_size + 8;
+        const int64_t mdat_hdr_len = opt.extended_mdat ? 16 : 8;
+        const int64_t mdat_payload_start = moof_off + moof_size + mdat_hdr_len;
         int64_t base_value = moof_off;
-        int64_t data_offset = moof_size + 8;
+        int64_t data_offset = moof_size + mdat_hdr_len;
         if (opt.explicit_base_offset && opt.explicit_base_negative) {
             base_value = mdat_payload_start + 16;
             data_offset = -16;
         }
         std::vector<uint8_t> moof = build_moof_for(fi, fd, moof_off, base_value, data_offset);
-        const int64_t actual_mdat_start = moof_off + static_cast<int64_t>(moof.size()) + 8;
+        const int64_t actual_mdat_start = moof_off + static_cast<int64_t>(moof.size()) + mdat_hdr_len;
         for (int j = 0; j < fd.count; ++j) {
             const int idx = fd.first + j;
             const int64_t local_off = au_pos[idx] - au_pos[fd.first];
