@@ -117,12 +117,26 @@ internal fun inspectCached(
 ): AudioFormat? = (inspectCachedDetailed(path, bytes, expected, mask, probe) as? CachedInspectResult.Valid)?.format
 
 /**
- * Canonical real path for the native probe. The Windows cached probe normalizes handles with
- * GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED); an unexpanded 8.3 short staging-root alias (for example
- * RUNNER~1 under %TEMP%) would fail closed against it, so every probe call uses the real path when available.
+ * Canonical path for the native probe without resolving the candidate leaf (and thus without erasing
+ * final/intermediate link evidence). When [trustedRoot] is supplied only that root is normalized via
+ * toRealPath() (fixing 8.3 short staging-root aliases) and the original child components are kept.
  */
-internal fun canonicalProbePath(path: Path): Path =
-    runCatching { path.toRealPath() }.getOrElse { path.toAbsolutePath().normalize() }
+internal fun canonicalProbePath(path: Path, trustedRoot: Path? = null): Path {
+    val normalized = path.toAbsolutePath().normalize()
+    if (trustedRoot != null) {
+        val root = trustedRoot.toAbsolutePath().normalize()
+        if (normalized.startsWith(root)) {
+            val realRoot = runCatching { root.toRealPath() }.getOrElse { root }
+            val relative = runCatching { root.relativize(normalized) }.getOrNull()
+            if (relative != null && relative.nameCount > 0) return realRoot.resolve(relative)
+            return realRoot
+        }
+    }
+    val parent = normalized.parent ?: return normalized
+    val realParent = runCatching { parent.toRealPath() }.getOrElse { parent }
+    val name = normalized.fileName ?: return realParent
+    return realParent.resolve(name)
+}
 
 /** Public entry point using the native xcore cached-file probe (injected probe used by tests/internal callers). */
 fun inspectCached(path: Path, bytes: Long, expected: AudioFormat?, mask: Int): AudioFormat? =

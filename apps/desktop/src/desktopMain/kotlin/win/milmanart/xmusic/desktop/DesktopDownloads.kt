@@ -94,6 +94,10 @@ private val DEFAULT_CACHED_PROBE: (Path, Long) -> CachedAudioProbe = { file, len
     probeCachedAudio(canonicalProbePath(file), length)
 }
 
+private fun cachedProbeFor(root: Path): (Path, Long) -> CachedAudioProbe = { file, length ->
+    probeCachedAudio(canonicalProbePath(file, root), length)
+}
+
 /**
  * Desktop [Downloads] backed by the isolated profile directory:
  *
@@ -794,7 +798,7 @@ class DesktopDownloads(
                 mask,
             )
         } else {
-            val probe = cachedProbe ?: DEFAULT_CACHED_PROBE
+            val probe = cachedProbe ?: cachedProbeFor(directory)
             inspectCachedDetailed(path, bytes, expected, mask, probe)
         }
         if (result is CachedInspectResult.Failed && result.reason == CachedFormatFailure.RUNTIME_MISSING) {
