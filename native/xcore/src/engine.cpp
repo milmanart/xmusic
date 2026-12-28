@@ -1780,11 +1780,26 @@ void Engine::decoder_main() {
                              [](const std::shared_ptr<Track>& a, const std::shared_ptr<Track>& b) {
                                  return a->role.load() == kRoleCurrent && b->role.load() != kRoleCurrent;
                              });
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            {
+                std::unique_lock<std::mutex> gl(test_worker_gate_mu_);
+                if (test_worker_gate_armed_ && !tracks.empty()) {
+                    test_worker_gate_entered_ = true;
+                    test_worker_gate_cv_.notify_all();
+                    test_worker_gate_cv_.wait(gl, [this] { return test_worker_gate_open_ || quit_.load(); });
+                }
+            }
+#endif
             bool worked = false;
             for (auto& t : tracks) {
+                // R14: acquire readiness first and defer unready tracks for this pass. Once ready is
+                // observed, kind and header state are immutable (published before ready with release
+                // ordering), so selecting the kind/context afterwards cannot race header publication.
+                if (!t->ready.load(std::memory_order_acquire)) continue;
                 const int role = t->role.load();
+                const bool mp4 = t->is_mp4();
                 DecoderContext* ctx = nullptr;
-                if (t->is_mp4() && !worker_failed && !t->has_error()) {
+                if (mp4 && !worker_failed && !t->has_error()) {
                     try {
                         auto& slot = aac_ctxs[t->id];
                         if (!slot) slot.reset(new DecoderContext());
@@ -1810,7 +1825,7 @@ void Engine::decoder_main() {
                         t->evict(0);
                     }
                     // L-A: release the MFT/MF lease as soon as a track enters a terminal error state.
-                    if (t->is_mp4() && t->has_error()) aac_ctxs.erase(t->id);
+                    if (mp4 && t->has_error()) aac_ctxs.erase(t->id);
                 } catch (...) {
                     // H3: no exception may escape the worker loop; fail this worker's AAC capability and
                     // keep WebM tracks usable.
@@ -1842,6 +1857,25 @@ void Engine::decoder_main() {
 }
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void Engine::test_worker_gate_arm(bool on) {
+    std::lock_guard<std::mutex> lk(test_worker_gate_mu_);
+    test_worker_gate_armed_ = on;
+    test_worker_gate_entered_ = false;
+    test_worker_gate_open_ = !on;
+    test_worker_gate_cv_.notify_all();
+}
+bool Engine::test_wait_worker_gate_entered(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(test_worker_gate_mu_);
+    return test_worker_gate_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                         [this] { return test_worker_gate_entered_ || quit_.load(); });
+}
+void Engine::test_worker_gate_release() {
+    std::lock_guard<std::mutex> lk(test_worker_gate_mu_);
+    test_worker_gate_open_ = true;
+    test_worker_gate_entered_ = false;
+    test_worker_gate_cv_.notify_all();
+}
+
 void Engine::test_set_fake_device(bool on) {
     std::lock_guard<std::mutex> lk(mu_);
     test_fake_device_ = on;

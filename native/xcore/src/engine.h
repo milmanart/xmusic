@@ -252,6 +252,9 @@ public:
     std::string test_effective_device_id();
     // Disable the decoder thread's real-clock housekeeping in deterministic fake-clock tests.
     void test_set_auto_housekeeping(bool on) { test_auto_housekeeping_.store(on, std::memory_order_release); }
+    void test_worker_gate_arm(bool on);
+    bool test_wait_worker_gate_entered(int timeout_ms);
+    void test_worker_gate_release();
 #endif
 
 private:
@@ -419,6 +422,11 @@ private:
     std::atomic<int> test_start_attempts_{0};
     int32_t test_fake_latency_base_ms_ = -1;
     std::atomic<bool> test_auto_housekeeping_{true};
+    std::mutex test_worker_gate_mu_;
+    std::condition_variable test_worker_gate_cv_;
+    bool test_worker_gate_armed_ = false;
+    bool test_worker_gate_entered_ = false;
+    bool test_worker_gate_open_ = true;
     // Blocked callback gate (emulates a stalled audio callback that resumes during stop).
     std::atomic<int> test_render_inflight_{0};
     std::mutex test_gate_mu_;

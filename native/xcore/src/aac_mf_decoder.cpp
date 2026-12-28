@@ -40,6 +40,12 @@ std::atomic<int> g_buffers_active{0};
 std::atomic<int> g_module_loaded{0};
 std::atomic<int> g_input_info_calls{0};
 std::atomic<int> g_last_input_alignment{0};
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+std::atomic<int> g_test_fail_after_media_type{0};
+std::atomic<int64_t> g_test_process_output_fail{0};
+std::atomic<int64_t> g_test_process_input_fail{0};
+std::atomic<int> g_test_force_stream_change{0};
+#endif
 thread_local int t_mta_depth = 0;
 
 template <typename T>
@@ -316,6 +322,36 @@ bool BufferRef::create(MfApi& api, DWORD cap, DWORD alignment) {
     return true;
 }
 
+// R16: preserve the HRESULT category so runtime/allocation/platform failures are not misclassified as
+// bad media. Both playback and cached-probe endpoint paths use the resulting DecoderErrorKind mapping.
+DecoderErrorKind kind_for_hresult(HRESULT hr) {
+    if (hr == E_OUTOFMEMORY || hr == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY) || hr == E_FAIL ||
+        hr == E_UNEXPECTED || hr == E_NOINTERFACE || hr == E_NOTIMPL || hr == REGDB_E_CLASSNOTREG ||
+        hr == CO_E_NOTINITIALIZED || hr == MF_E_SHUTDOWN || hr == MF_E_PLATFORM_NOT_INITIALIZED ||
+        hr == MF_E_INVALIDREQUEST) {
+        return DecoderErrorKind::Runtime;
+    }
+    if (hr == MF_E_INVALIDMEDIATYPE || hr == MF_E_INVALIDTYPE || hr == MF_E_TRANSFORM_TYPE_NOT_SET ||
+        hr == MF_E_NO_MORE_TYPES || hr == MF_E_TOPO_CODEC_NOT_FOUND || hr == MF_E_INVALID_FORMAT) {
+        return DecoderErrorKind::Unsupported;
+    }
+    return DecoderErrorKind::Invalid;
+}
+
+bool grid_src_to_ticks(int64_t src_frames, uint32_t timescale, int rate, int64_t* out) {
+    if (!out || timescale == 0 || rate <= 0 || src_frames < 0) return false;
+    const int64_t q = src_frames / rate;
+    const int64_t r = src_frames % rate;
+    if (q > INT64_MAX / static_cast<int64_t>(timescale)) return false;
+    const int64_t qv = q * static_cast<int64_t>(timescale);
+    const int64_t rv = r * static_cast<int64_t>(timescale);
+    int64_t add = rv / rate;
+    if ((rv % rate) * 2 >= rate) ++add;
+    if (qv > INT64_MAX - add) return false;
+    *out = qv + add;
+    return true;
+}
+
 bool ticks_to_100ns(int64_t ticks, uint32_t timescale, LONGLONG* out) {
     if (!out || timescale == 0 || ticks < 0) return false;
     const int64_t q = ticks / timescale;
@@ -516,26 +552,42 @@ struct MfState {
         }
         mft = t;
         g_transforms_active.fetch_add(1, std::memory_order_acq_rel);
-        ComPtr<IMFMediaType> in_mt;
-        if (!build_input_type(in_mt)) {
-            set_err(DecoderErrorKind::Runtime, "MFCreateMediaType AAC input failed");
-            fail_stream();
-            return false;
-        }
-        hr = mft->SetInputType(0, in_mt.get(), 0);
-        if (FAILED(hr)) {
-            set_err(DecoderErrorKind::Unsupported, "SetInputType AAC failed");
-            fail_stream();
-            return false;
-        }
-        if (!select_output_type()) {
-            fail_stream();
-            return false;
-        }
-        hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-        if (SUCCEEDED(hr)) hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-        if (FAILED(hr)) {
-            set_err(DecoderErrorKind::Runtime, "MF streaming messages failed");
+        // R15: every local COM object lives inside this scope and unwinds BEFORE fail_stream releases
+        // the transform and the process MF lease/ module handle.
+        bool setup_ok = false;
+        {
+            ComPtr<IMFMediaType> in_mt;
+            if (!build_input_type(in_mt)) {
+                set_err(DecoderErrorKind::Runtime, "MFCreateMediaType AAC input failed");
+                setup_ok = false;
+            } else {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                if (g_test_fail_after_media_type.exchange(0, std::memory_order_acq_rel) != 0) {
+                    set_err(DecoderErrorKind::Runtime, "injected media type setup failure");
+                    setup_ok = false;
+                } else
+#endif
+                {
+                    hr = mft->SetInputType(0, in_mt.get(), 0);
+                    if (FAILED(hr)) {
+                        set_err(DecoderErrorKind::Unsupported, "SetInputType AAC failed");
+                        setup_ok = false;
+                    } else if (!select_output_type()) {
+                        setup_ok = false;
+                    } else {
+                        hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                        if (SUCCEEDED(hr)) hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                        if (FAILED(hr)) {
+                            set_err(kind_for_hresult(hr), "MF streaming messages failed");
+                            setup_ok = false;
+                        } else {
+                            setup_ok = true;
+                        }
+                    }
+                }
+            }
+        }  // all local COM media types released here, before the lease can drop
+        if (!setup_ok) {
             fail_stream();
             return false;
         }
@@ -613,7 +665,13 @@ struct MfState {
                 ob.pSample = provided.get();
             }
             DWORD status = 0;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            const int64_t injected_out = g_test_process_output_fail.exchange(0, std::memory_order_acq_rel);
+            HRESULT hr = injected_out != 0 ? static_cast<HRESULT>(injected_out)
+                                           : mft->ProcessOutput(0, 1, &ob, &status);
+#else
             HRESULT hr = mft->ProcessOutput(0, 1, &ob, &status);
+#endif
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
                 if (ob.pSample && ob.pSample != provided.get()) ob.pSample->Release();
                 if (ob.pEvents) ob.pEvents->Release();
@@ -635,7 +693,7 @@ struct MfState {
                 if (ob.pSample && ob.pSample != provided.get()) ob.pSample->Release();
                 if (ob.pEvents) ob.pEvents->Release();
                 provided.reset();
-                set_err(DecoderErrorKind::Invalid, "ProcessOutput failed");
+                set_err(kind_for_hresult(hr), "ProcessOutput failed");
                 return false;
             }
             bool ok = true;
@@ -722,16 +780,27 @@ struct MfState {
                 set_err(DecoderErrorKind::Runtime, "SetUINT32 clean point failed");
                 return false;
             }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            const int64_t injected_in = g_test_process_input_fail.exchange(0, std::memory_order_acq_rel);
+            HRESULT hr = injected_in != 0 ? static_cast<HRESULT>(injected_in)
+                                          : mft->ProcessInput(0, sample.get(), 0);
+#else
             HRESULT hr = mft->ProcessInput(0, sample.get(), 0);
+#endif
             sample.reset();
             if (hr == MF_E_NOTACCEPTING) {
                 if (!pull_output(out)) return false;
                 continue;
             }
             if (FAILED(hr)) {
-                set_err(DecoderErrorKind::Invalid, "ProcessInput failed");
+                set_err(kind_for_hresult(hr), "ProcessInput failed");
                 return false;
             }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (g_test_force_stream_change.exchange(0, std::memory_order_acq_rel) != 0) {
+                if (!select_output_type()) return false;
+            }
+#endif
             return pull_output(out);
         }
         set_err(DecoderErrorKind::Invalid, "ProcessInput NOTACCEPTING bounded");
@@ -870,6 +939,18 @@ bool aac_test_normalize_alignment(uint32_t cb_alignment, uint32_t* out_flags) {
 }
 int aac_test_input_info_calls() { return g_input_info_calls.load(std::memory_order_acquire); }
 int aac_test_last_input_alignment() { return g_last_input_alignment.load(std::memory_order_acquire); }
+void aac_test_set_fail_after_media_type(bool on) {
+    g_test_fail_after_media_type.store(on ? 1 : 0, std::memory_order_release);
+}
+void aac_test_set_process_output_failure(int64_t hr) {
+    g_test_process_output_fail.store(hr, std::memory_order_release);
+}
+void aac_test_set_process_input_failure(int64_t hr) {
+    g_test_process_input_fail.store(hr, std::memory_order_release);
+}
+void aac_test_force_stream_change_once() {
+    g_test_force_stream_change.store(1, std::memory_order_release);
+}
 #endif
 
 struct DecoderContext::Impl {
@@ -1069,10 +1150,38 @@ bool DecoderContext::decode_au(const uint8_t* data, uint32_t len, int64_t dts_ti
     }
     int64_t au_src = source_frame_pos >= 0 ? source_frame_pos : tick_src;
     if (au_src < 0 || au_src > 86400LL * impl_->cfg.sample_rate || tick_src < 0 ||
-        dts_ticks < 0 || dts_ticks > 86400LL * static_cast<int64_t>(ts)) {
+        dts_ticks < 0 || dts_ticks > 86400LL * static_cast<int64_t>(ts) || duration_ticks <= 0 ||
+        duration_ticks > 86400LL * static_cast<int64_t>(ts) ||
+        dts_ticks > 86400LL * static_cast<int64_t>(ts) - duration_ticks) {
         impl_->error = "source frame out of range";
         impl_->error_kind = DecoderErrorKind::Invalid;
         return false;
+    }
+    // R9/R10: a known source position is an integral AU index on the stable LC grid; cumulative DTS and
+    // duration must agree with that grid within the documented one-tick rounding allowance. Fallback
+    // timestamp-derived positions are also checked against the AU end grid so an advertised duration
+    // cannot cut the payload short or skip samples.
+    {
+        int64_t g_start = 0, g_end = 0;
+        if (!grid_src_to_ticks(au_src, ts, impl_->cfg.sample_rate, &g_start) ||
+            !grid_src_to_ticks(au_src + 1024, ts, impl_->cfg.sample_rate, &g_end)) {
+            impl_->error = "source grid overflow";
+            impl_->error_kind = DecoderErrorKind::Invalid;
+            return false;
+        }
+        if (source_frame_pos >= 0 && (source_frame_pos % 1024) != 0) {
+            impl_->error = "source position off AAC grid";
+            impl_->error_kind = DecoderErrorKind::Invalid;
+            return false;
+        }
+        const int64_t dstart = dts_ticks > g_start ? dts_ticks - g_start : g_start - dts_ticks;
+        const int64_t dend = (dts_ticks + duration_ticks) > g_end ? (dts_ticks + duration_ticks) - g_end
+                                                                   : g_end - (dts_ticks + duration_ticks);
+        if (dts_ticks + duration_ticks < dts_ticks || dstart > 1 || dend > 1) {
+            impl_->error = "source grid/timestamp mismatch";
+            impl_->error_kind = DecoderErrorKind::Invalid;
+            return false;
+        }
     }
     if (impl_->last_input_src >= 0) {
         // Anchor the stream grid to cumulative decoded frame counts (H13). Exact AU ordinals must be
@@ -1171,6 +1280,10 @@ bool aac_test_normalize_alignment(uint32_t, uint32_t* out_flags) {
 }
 int aac_test_input_info_calls() { return 0; }
 int aac_test_last_input_alignment() { return 0; }
+void aac_test_set_fail_after_media_type(bool) {}
+void aac_test_set_process_output_failure(int64_t) {}
+void aac_test_set_process_input_failure(int64_t) {}
+void aac_test_force_stream_change_once() {}
 #endif
 
 struct DecoderContext::Impl {

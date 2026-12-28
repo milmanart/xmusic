@@ -1,6 +1,7 @@
 // Cached-file media probe (desktop): decoder mask and private-file validation.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "xcore.h"
@@ -25,5 +26,14 @@ enum ProbeError : int {
     kProbeRuntimeMissing = 3,
     kProbeIo = 4,
 };
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+// Test-only counters for probe peak compressed-store residency and work bound. Never compiled into
+// the JNI shared library.
+void probe_test_reset_stats();
+int64_t probe_test_peak_resident();
+int64_t probe_test_ops();
+bool probe_test_parent_dir(const wchar_t* norm, wchar_t* out, size_t cap);
+#endif
 
 }  // namespace xc

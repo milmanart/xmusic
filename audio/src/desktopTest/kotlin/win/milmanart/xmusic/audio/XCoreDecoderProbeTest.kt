@@ -17,6 +17,15 @@ import kotlin.test.fail
  * xcore_tests executable controlled by XMUSIC_TEST_MEDIA_DIR.
  */
 class XCoreDecoderProbeTest {
+    private fun fullRigRequired(): Boolean {
+        fun flag(name: String): Boolean {
+            val v = System.getProperty(name) ?: System.getenv(name) ?: return false
+            return v.equals("true", ignoreCase = true) || v == "1"
+        }
+        return flag("xmusic.require.fullRig") || flag("xmusic.require.lc") ||
+            flag("XMUSIC_REQUIRE_FULL_RIG") || flag("XMUSIC_REQUIRE_LC")
+    }
+
     private fun xcoreDir(): File {
         val rawDir = System.getProperty("xmusic.xcore.dir")?.trim()?.takeIf { it.isNotEmpty() }
             ?: fail(
@@ -96,14 +105,15 @@ class XCoreDecoderProbeTest {
             assertTrue((mask and WEBM_OPUS) != 0, "legacy WebM must be reported, mask=$mask")
             assertEquals(0, mask and MP4_HE, "HE must stay disabled without a verified HE fixture, mask=$mask")
             assertEquals(0, mask and (ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS), "3b bits not set")
+            val requireFull = fullRigRequired()
             if (isWindows) {
-                val requireLc = System.getProperty("xmusic.require.lc")?.equals("true", ignoreCase = true) == true
                 if ((mask and MP4_LC) == 0) {
-                    if (requireLc) fail("required MP4_LC gate failed on Windows host, mask=$mask")
+                    if (requireFull) fail("required full-rig/MP4_LC gate failed on Windows host, mask=$mask")
                     println("SKIP required-LC mask gate on this Windows host (MF LC unavailable, mask=$mask)")
                 }
             } else {
                 assertEquals(WEBM_OPUS, mask)
+                if (requireFull) fail("full-rig acceptance cannot run on non-Windows host, mask=$mask")
             }
 
             // Invalid path/size combinations are rejected before touching a decoder.
@@ -112,11 +122,19 @@ class XCoreDecoderProbeTest {
             assertEquals(PROBE_INVALID, probeCachedAudio(tmpFile, 0, NativeDecoderBackend).error)
             assertEquals(PROBE_INVALID, probeCachedAudio(tmpFile, -1, NativeDecoderBackend).error)
             assertEquals(PROBE_INVALID, probeCachedAudio(tmpFile, 8L * 1024 * 1024 * 1024 + 1, NativeDecoderBackend).error)
-            assertEquals(PROBE_INVALID, probeCachedAudio(tmpFile, size + 1, NativeDecoderBackend).error)
+            // R22: Windows native probe rejects wrong sizes/directories as invalid; the portable JNI stub
+            // reports runtime-missing (3) because no native file probe exists there.
+            val backendCheckCode = if (isWindows) PROBE_INVALID else PROBE_RUNTIME_MISSING
+            assertEquals(backendCheckCode, probeCachedAudio(tmpFile, size + 1, NativeDecoderBackend).error)
             assertEquals(0, probeCachedAudio(tmpFile, size + 1, NativeDecoderBackend).kind)
-            assertEquals(PROBE_INVALID, probeCachedAudio(tmpDir, 1, NativeDecoderBackend).error)
+            assertEquals(backendCheckCode, probeCachedAudio(tmpDir, 1, NativeDecoderBackend).error)
             val missing = probeCachedAudio(tmpDir.resolve("missing.mp4"), 16, NativeDecoderBackend)
-            assertTrue(missing.error in PROBE_INVALID..PROBE_IO && missing.kind == 0, "missing file: $missing")
+            if (isWindows) {
+                assertTrue(missing.error in PROBE_INVALID..PROBE_IO && missing.kind == 0, "missing file: $missing")
+            } else {
+                assertEquals(PROBE_RUNTIME_MISSING, missing.error)
+                assertEquals(0, missing.kind)
+            }
             // H16 path forms rejected before filesystem access.
             assertEquals(PROBE_INVALID, probeCachedAudio(Path.of("relative.webm"), 8, NativeDecoderBackend).error)
             assertEquals(PROBE_INVALID, probeCachedAudio(Path.of("C:\\foo\\..\\bar.webm"), 8, NativeDecoderBackend).error)
@@ -176,6 +194,7 @@ class XCoreDecoderProbeTest {
         requireNativeLibrary()
         val os = System.getProperty("os.name").orEmpty()
         if (!os.contains("Win", ignoreCase = true)) {
+            if (fullRigRequired()) fail("full-rig fixture probe gate requires Windows native probe")
             println("SKIP desktop file-probe fixtures: non-Windows native probe/file writer unavailable")
             return
         }
@@ -189,8 +208,26 @@ class XCoreDecoderProbeTest {
         try {
             val (code, logText) = runProcess(listOf(exe.absolutePath), mapOf("XMUSIC_TEST_MEDIA_DIR" to media.toString()), work.toFile())
             assertEquals(0, code, "fixture writer failed: $logText")
-            val realLcAvailable = !logText.contains("SKIP real-LC")
+            val realLcAvailable = !logText.contains("SKIP real-LC") && !logText.contains("real-LC encoder unavailable")
+            if (fullRigRequired() && !realLcAvailable) {
+                fail("full-rig mode requires all four real-LC encoder fixture pairs: $logText")
+            }
             if (!realLcAvailable) println("SKIP real-LC MP4 fixture gate: $logText")
+            val probeMask0 = createAudioEngine().let { e ->
+                try {
+                    probeDesktopDecoders(e)
+                } finally {
+                    e.close()
+                }
+            }
+            val decoderLc = (probeMask0 and MP4_LC) != 0
+            if (fullRigRequired() && !decoderLc) {
+                fail("full-rig mode requires MF MP4_LC decoder mask, mask=$probeMask0")
+            }
+            val canRunMp4DecodeFixtures = realLcAvailable && decoderLc
+            if (realLcAvailable && !decoderLc) {
+                println("SKIP positive real-LC MP4 probes: decoder mask lacks MP4_LC ($probeMask0)")
+            }
 
             val toneWebm = media.resolve("tone_opus.webm")
             val corruptWebm = media.resolve("corrupt_opus.webm")
@@ -232,6 +269,37 @@ class XCoreDecoderProbeTest {
             val legacyVideo = probeCachedAudio(videoWebm, Files.size(videoWebm), stale)
             assertEquals(PROBE_UNSUPPORTED, legacyVideo.error, "legacy video+opus WebM: $legacyVideo")
             assertEquals(0, legacyVideo.kind)
+            // R19: stale-DLL validation is a bounded structural EBML check (never the old unbounded host
+            // decode loop). Delayed first packet returns promptly; silent valid stream passes; a payload
+            // damaged behind a valid Opus framing header is an explicit structural-check limitation.
+            val delayedWebm = media.resolve("delayed_opus.webm")
+            val damagedWebm = media.resolve("header_damaged_opus.webm")
+            val silentWebm = media.resolve("silent_opus.webm")
+            for (f in listOf(delayedWebm, damagedWebm, silentWebm)) {
+                assertTrue(Files.isRegularFile(f), "legacy WebM fixture missing: $f")
+            }
+            val legacyDelayed = probeCachedAudio(delayedWebm, Files.size(delayedWebm), stale)
+            assertEquals(PROBE_OK, legacyDelayed.error, "legacy delayed first packet: $legacyDelayed")
+            assertEquals(WEBM_OPUS, legacyDelayed.kind)
+            val legacyDamaged = probeCachedAudio(damagedWebm, Files.size(damagedWebm), stale)
+            assertEquals(PROBE_OK, legacyDamaged.error, "legacy header-valid damaged payload (limitation): $legacyDamaged")
+            assertEquals(WEBM_OPUS, legacyDamaged.kind)
+            val legacySilent = probeCachedAudio(silentWebm, Files.size(silentWebm), stale)
+            assertEquals(PROBE_OK, legacySilent.error, "legacy valid silent stream: $legacySilent")
+            assertEquals(WEBM_OPUS, legacySilent.kind)
+            // R17: legacy route rejects a junction above the immediate parent (nested ancestor walk).
+            val legacyOutside = Files.createDirectories(work.resolve("legacy-outside").resolve("sub"))
+            Files.copy(toneWebm, legacyOutside.resolve("deep.webm"))
+            val legacyLink = work.resolve("legacy-junction")
+            if (makeJunction(legacyLink, work.resolve("legacy-outside"))) {
+                val viaDeepLink = legacyLink.resolve("sub").resolve("deep.webm")
+                val ljr = probeCachedAudio(viaDeepLink, Files.size(viaDeepLink), stale)
+                assertEquals(PROBE_INVALID, ljr.error, "legacy nested junction must be rejected: $ljr")
+                assertEquals(0, ljr.kind)
+                runProcess(listOf("cmd.exe", "/c", "rmdir", legacyLink.toString()))
+            } else {
+                println("SKIP legacy nested junction check: mklink /J unavailable")
+            }
             val legacyMp4 = probeCachedAudio(tone48.let { if (Files.exists(it)) it else toneWebm }, 100)
             assertTrue(legacyMp4.error > 0)
             if (realLcAvailable) {
@@ -239,6 +307,8 @@ class XCoreDecoderProbeTest {
                 val legacyMp4Real = probeCachedAudio(tone48, Files.size(tone48), stale)
                 assertEquals(PROBE_RUNTIME_MISSING, legacyMp4Real.error, "legacy MP4: $legacyMp4Real")
                 assertEquals(0, legacyMp4Real.kind)
+            }
+            if (canRunMp4DecodeFixtures) {
                 for (f in listOf(tone48, tone44, frag48, fragNoSidx)) {
                     assertTrue(Files.isRegularFile(f), "MP4 fixture missing: $f")
                 }
@@ -281,15 +351,22 @@ class XCoreDecoderProbeTest {
                 Files.move(renameFail, renameAfterFail, StandardCopyOption.ATOMIC_MOVE)
                 assertEquals(PROBE_OK, probeCachedAudio(renameAfterFail, Files.size(renameAfterFail)).error)
 
-                // M-A: hardlink inside staging to another file must be rejected.
+                // M-A: hardlink inside staging to another file must be rejected. R25: only the expected
+                // link-creation failure is caught; the rejection assertions live outside the catch.
                 val hardlink = media.resolve("hardlink-tone.mp4")
+                var hardlinkCreated = false
                 try {
                     Files.createLink(hardlink, renameAfterFail)
+                    hardlinkCreated = true
+                } catch (_: UnsupportedOperationException) {
+                    println("SKIP hardlink probe check: Files.createLink unsupported")
+                } catch (_: java.io.IOException) {
+                    println("SKIP hardlink probe check: Files.createLink failed")
+                }
+                if (hardlinkCreated) {
                     val hr = probeCachedAudio(hardlink, Files.size(hardlink))
                     assertEquals(PROBE_INVALID, hr.error, "hardlink must be rejected: $hr")
                     assertEquals(0, hr.kind)
-                } catch (_: Throwable) {
-                    println("SKIP hardlink probe check: Files.createLink unavailable")
                 }
 
                 val outside = Files.createDirectory(work.resolve("outside-target"))
@@ -315,14 +392,15 @@ class XCoreDecoderProbeTest {
                 firstEngine.close()
             }
             assertTrue((mask and WEBM_OPUS) != 0)
-            if (realLcAvailable) assertTrue((mask and MP4_LC) != 0)
+            if (fullRigRequired()) assertTrue((mask and MP4_LC) != 0, "full-rig mask lacks MP4_LC: $mask")
+            if (decoderLc) assertTrue((mask and MP4_LC) != 0)
             assertEquals(0, probeDesktopDecoders(firstEngine))
             repeat(50) { i ->
                 val e = createAudioEngine()
                 try {
                     val m = probeDesktopDecoders(e)
                     assertTrue((m and WEBM_OPUS) != 0, "mask missing WebM in round $i: $m")
-                    if (realLcAvailable) assertEquals(mask, m, "mask changed in round $i")
+                    if (decoderLc) assertEquals(mask, m, "mask changed in round $i")
                     if (i % 5 == 0) {
                         val p = probeCachedAudio(toneWebm, Files.size(toneWebm))
                         assertEquals(PROBE_OK, p.error, "round $i webm probe: $p")
@@ -344,6 +422,7 @@ class XCoreDecoderProbeTest {
         requireNativeLibrary()
         val os = System.getProperty("os.name").orEmpty()
         if (!os.contains("Win", ignoreCase = true)) {
+            if (fullRigRequired()) fail("full-rig fixture-writer gate requires Windows")
             println("SKIP fixture-writer checks: non-Windows")
             return
         }
