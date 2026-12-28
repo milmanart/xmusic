@@ -71,11 +71,14 @@ fun createDesktopConnectSession(
     },
 ): DesktopConnectSession {
     val secrets = secretsFactory(profileDir, config.endpointId)
-    val http = httpFactory()
+    var http: HttpClient? = null
     var client: ConnectClient? = null
     try {
+        // Create the HTTP client inside the guarded section so a factory failure still closes the owned store.
+        val createdHttp = httpFactory()
+        http = createdHttp
         val created = ConnectClient(
-            http = http,
+            http = createdHttp,
             secrets = secrets,
             prefs = prefs,
             device = { desktopDeviceInfo(prefs, version) },
@@ -99,10 +102,10 @@ fun createDesktopConnectSession(
         created.capsProvider = capsProvider
         attach(created)
         created.start()
-        return DesktopConnectSession(config = config, secrets = secrets, http = http, client = created)
+        return DesktopConnectSession(config = config, secrets = secrets, http = createdHttp, client = created)
     } catch (t: Throwable) {
         runCatching { client?.close() }
-        runCatching { http.close() }
+        runCatching { http?.close() }
         runCatching { secrets.close() }
         throw t
     }

@@ -4,6 +4,7 @@ import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef
 import com.sun.jna.platform.win32.WinUser
+import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 import java.awt.GraphicsEnvironment
@@ -35,6 +36,9 @@ class AwtTrayController(
 ) : TrayController, AutoCloseable {
     @Volatile private var icon: TrayIcon? = null
     @Volatile private var closed = false
+    @Volatile private var playItem: MenuItem? = null
+    @Volatile private var nextItem: MenuItem? = null
+    @Volatile private var prevItem: MenuItem? = null
 
     override val isSupported: Boolean
         get() = runCatching { !GraphicsEnvironment.isHeadless() && SystemTray.isSupported() }.getOrDefault(false)
@@ -67,20 +71,27 @@ class AwtTrayController(
                 val showItem = MenuItem(tr("Открыть xMusic", "Show xMusic"))
                 showItem.addActionListener { runCatching { onShow() } }
                 menu.add(showItem)
+                val initialLabels = trayMenuLabels(playing = false, lang = Lang.current)
+                var createdPlay: MenuItem? = null
+                var createdNext: MenuItem? = null
+                var createdPrev: MenuItem? = null
                 if (onTogglePlay != null) {
-                    val item = MenuItem(tr("Воспроизведение / пауза", "Play / pause"))
+                    val item = MenuItem(initialLabels.playPause)
                     item.addActionListener { runCatching { onTogglePlay() } }
                     menu.add(item)
+                    createdPlay = item
                 }
                 if (onPrev != null) {
-                    val item = MenuItem(tr("Предыдущий трек", "Previous track"))
+                    val item = MenuItem(initialLabels.prev)
                     item.addActionListener { runCatching { onPrev() } }
                     menu.add(item)
+                    createdPrev = item
                 }
                 if (onNext != null) {
-                    val item = MenuItem(tr("Следующий трек", "Next track"))
+                    val item = MenuItem(initialLabels.next)
                     item.addActionListener { runCatching { onNext() } }
                     menu.add(item)
+                    createdNext = item
                 }
                 menu.addSeparator()
                 val quitItem = MenuItem(tr("Выйти из xMusic", "Quit xMusic"))
@@ -90,6 +101,9 @@ class AwtTrayController(
                 created.addActionListener { runCatching { onShow() } }
                 tray.add(created)
                 icon = created
+                playItem = createdPlay
+                nextItem = createdNext
+                prevItem = createdPrev
             } catch (t: Throwable) {
                 xlog("desktop: tray installation failed (${t::class.simpleName})")
                 icon?.let { current -> runCatching { SystemTray.getSystemTray().remove(current) } }
@@ -106,10 +120,28 @@ class AwtTrayController(
         if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
     }
 
+    override fun updateMenu(playing: Boolean, canNext: Boolean, lang: String) {
+        val task = Runnable {
+            runCatching {
+                val labels = trayMenuLabels(playing, lang)
+                playItem?.label = labels.playPause
+                nextItem?.let { item ->
+                    item.label = labels.next
+                    item.isEnabled = canNext
+                }
+                prevItem?.label = labels.prev
+            }
+        }
+        if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
+    }
+
     override fun uninstall() {
         val task = Runnable {
             val current = icon
             icon = null
+            playItem = null
+            nextItem = null
+            prevItem = null
             if (current != null) runCatching { SystemTray.getSystemTray().remove(current) }
         }
         if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }

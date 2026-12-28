@@ -36,11 +36,13 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -49,12 +51,20 @@ import kotlinx.serialization.json.put
 import win.milmanart.xmusic.AppLanguage
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.player.PlayerUi
+import win.milmanart.xmusic.personalization.HomeRecommendationUi
+import win.milmanart.xmusic.personalization.HomeSessionCoordinator
+import win.milmanart.xmusic.personalization.Telemetry
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.App
 import win.milmanart.xmusic.ui.BackupPasswordDialog
 import win.milmanart.xmusic.ui.DarkX
+import win.milmanart.xmusic.ui.DesktopAccountUi
+import win.milmanart.xmusic.ui.DesktopAudioUi
+import win.milmanart.xmusic.ui.DesktopUiBindings
 import win.milmanart.xmusic.ui.IconBtn
 import win.milmanart.xmusic.ui.LightX
 import win.milmanart.xmusic.ui.LocalX
@@ -64,6 +74,8 @@ import win.milmanart.xmusic.ui.PersonalizationSettingsCard
 import win.milmanart.xmusic.ui.WindowKeyDispatcher
 import win.milmanart.xmusic.ui.XIcons
 import win.milmanart.xmusic.ui.XTheme
+import win.milmanart.xmusic.ui.YtSyncOfferUi
+import win.milmanart.xmusic.ui.canGoNext
 import win.milmanart.xmusic.ui.glass
 import win.milmanart.xmusic.ui.t
 import java.awt.Color as AwtColor
@@ -123,14 +135,15 @@ internal const val DESKTOP_CLEANUP_SHUTDOWN_TIMEOUT_MS = DesktopGraph.DEFAULT_SH
 /**
  * Entry point `win.milmanart.xmusic.desktop.MainKt` of the unified desktop client.
  *
- * Default launch: guest catalog (no account, `updates = null`, no sign-in callbacks), durable offline downloads,
- * auto-save/resume of the queue, single-instance guard on the resolved profile, Windows tray/Prev/tooltip +
- * opt-in global hotkeys + sleep inhibition + SMTC media session + suspend/resume handling, and durable local
- * personalization (SQLite history, Home recommendations, shadow models, encrypted backup export/import, action log
- * export). Connect is opt-in (profile settings or `XMUSIC_CONNECT_URL`, absent by default); personalization sync/
- * analytics upload start only when that session is ready, and no production broker or update endpoint is compiled
- * in. Smoke mode opens its own disposable profile before anything else, disables Connect, resume and OS integration,
- * starts on an empty Search page and exits with one metrics line.
+ * Default launch: guest catalog with opt-in, separate Connect and YouTube Music sessions (`updates = null`), durable
+ * offline downloads, audio device/EQ restoration, auto-save/resume of the queue, single-instance guard on the
+ * resolved profile, Windows tray/Prev/tooltip + controlled global hotkeys + sleep inhibition + SMTC media session +
+ * suspend/resume handling, dynamic window title/DWM theme and durable local personalization (SQLite history, Home
+ * recommendations with desktop mood ranking, shadow models, encrypted backup export/import, action log export).
+ * Connect is opt-in (profile settings or `XMUSIC_CONNECT_URL`, absent by default); personalization sync/analytics
+ * upload start only when that session is ready, and no production broker or update endpoint is compiled in. Smoke
+ * mode opens its own disposable profile before anything else, disables Connect, resume, auth, Deno, device selection,
+ * DWM and OS integration, starts on an empty Search page and exits with one metrics line.
  */
 fun main(args: Array<String>) {
     // Captured as early as possible for first-frame / uptime metrics.
@@ -247,6 +260,7 @@ private fun runDesktopApp(
                         connectConfig = if (smoke) DesktopConnectConfig.Disabled else null,
                         integrationFactory = { if (smoke) DesktopIntegration.noop() else DesktopIntegration.forCurrentOs() },
                         restoreResume = !smoke,
+                        smoke = smoke,
                     )
                 }
             } catch (t: Throwable) {
@@ -402,6 +416,12 @@ private fun DesktopApplicationContent(
     val windowIcon = remember { loadWindowIcon() }
     val keyDispatcher = remember { WindowKeyDispatcher() }
     val awtWindowRef = remember { AtomicReference<ComposeWindow?>(null) }
+    val playerUi by graph.player.ui.collectAsState()
+    val sampleSystemDark = DesktopOs.current() == DesktopOs.WINDOWS && !smoke
+    var themePref by remember(graph) { mutableStateOf(graph.prefs.get("ui.theme") ?: "system") }
+    var sampledSystemDark by remember(graph) { mutableStateOf<Boolean?>(null) }
+    val systemDarkForUi: Boolean? = if (sampleSystemDark) sampledSystemDark else null
+    val effectiveDark = desktopEffectiveDark(themePref, sampledSystemDark ?: true)
 
     fun requestClose() {
         // Close-to-tray needs both the explicit user preference and a really installed tray icon;
@@ -421,7 +441,7 @@ private fun DesktopApplicationContent(
     Window(
         onCloseRequest = { requestClose() },
         state = windowState,
-        title = "xMusic",
+        title = desktopWindowTitle(playerUi),
         icon = windowIcon,
         onPreviewKeyEvent = keyDispatcher::dispatch,
     ) {
@@ -437,16 +457,40 @@ private fun DesktopApplicationContent(
             val windowListener = object : WindowAdapter() {
                 override fun windowIconified(e: WindowEvent?) { sampleWindowVisibility(graph, composeWindowRef) }
                 override fun windowDeiconified(e: WindowEvent?) { sampleWindowVisibility(graph, composeWindowRef) }
-                // Ordinary focus gain refreshes network/Connect only; never starts a new Home session.
-                override fun windowGainedFocus(e: WindowEvent?) { graph.onForeground() }
+            }
+            // Ordinary focus gain refreshes network/Connect only; never starts a new Home session.
+            val focusListener = object : WindowAdapter() {
+                override fun windowGainedFocus(e: WindowEvent?) {
+                    graph.onForeground()
+                    if (sampleSystemDark) {
+                        scope.launch {
+                            val dark = withContext(Dispatchers.IO) { isWindowsSystemDark() }
+                            sampledSystemDark = dark
+                        }
+                    }
+                }
             }
             composeWindowRef.addComponentListener(componentListener)
             composeWindowRef.addWindowListener(windowListener)
+            composeWindowRef.addWindowFocusListener(focusListener)
             onDispose {
                 instanceLock?.setActivateHandler(null)
                 composeWindowRef.removeComponentListener(componentListener)
                 composeWindowRef.removeWindowListener(windowListener)
+                composeWindowRef.removeWindowFocusListener(focusListener)
                 if (awtWindowRef.get() === composeWindowRef) awtWindowRef.set(null)
+            }
+        }
+        // Sample Windows' system theme off the EDT on focus and while the window is visible (2 s registry cache).
+        LaunchedEffect(composeWindowRef, sampleSystemDark) {
+            if (!sampleSystemDark) return@LaunchedEffect
+            while (isActive) {
+                val visible = runCatching { composeWindowRef.isVisible && !composeWindowRef.isMinimized }.getOrDefault(false)
+                if (visible) {
+                    val dark = withContext(Dispatchers.IO) { isWindowsSystemDark() }
+                    sampledSystemDark = dark
+                }
+                delay(1_000)
             }
         }
         // OS integration activation is skipped in smoke runs (nothing registered with the OS).
@@ -457,9 +501,9 @@ private fun DesktopApplicationContent(
                 integration.tray.install(
                     onShow = { runCatching { restoreMainWindow(graph, composeWindowRef) } },
                     onQuit = { SwingUtilities.invokeLater { exitOnce() } },
-                    onTogglePlay = { graph.player.toggle() },
-                    onNext = { graph.player.next() },
-                    onPrev = { graph.player.prev() },
+                    onTogglePlay = { graph.trayTogglePlay() },
+                    onNext = { graph.trayNext() },
+                    onPrev = { graph.trayPrev() },
                 )
             }
             if (integration.tray.isInstalled) {
@@ -468,24 +512,27 @@ private fun DesktopApplicationContent(
                         .distinctUntilChanged()
                         .collect { tip -> runCatching { integration.tray.setTooltip(tip) } }
                 }
-            }
-            // Global hotkeys are opt-in (prefs.json: hotkeys.enabled=1) to avoid surprising system-wide grabs.
-            // Registration waits on the message-loop thread, so keep it off the Compose/EDT thread.
-            if (graph.prefs.get("hotkeys.enabled") == "1") {
-                withContext(Dispatchers.IO) {
-                    integration.hotkeys.register(
-                        DESKTOP_HOTKEYS.mapValues { (_, action) -> action(graph.player) },
-                    )
+                launch {
+                    combine(graph.player.ui, snapshotFlow { Lang.current }) { ui, lang ->
+                        Triple(ui.playing && ui.wantPlay, canGoNext(ui), lang)
+                    }
+                        .distinctUntilChanged()
+                        .collect { (playing, canNext, lang) ->
+                            runCatching { integration.tray.updateMenu(playing, canNext, lang) }
+                        }
                 }
             }
             graph.refreshIntegrationCapabilities()
         }
-        val savedTheme = remember(graph) { graph.prefs.get("ui.theme") ?: "system" }
-        LaunchedEffect(composeWindowRef, savedTheme) {
+        LaunchedEffect(composeWindowRef, themePref, sampledSystemDark) {
             composeWindowRef.minimumSize = Dimension(DesktopWindowSize.MIN_WIDTH, DesktopWindowSize.MIN_HEIGHT)
-            // Match AWT window background to the theme to eliminate white flash on launch/resize.
-            val bgColor = if (savedTheme == "light") LightX.bg else DarkX.bg
+            // Match AWT window background to the theme and apply the Windows title bar theme (best effort).
+            val dark = desktopEffectiveDark(themePref, sampledSystemDark ?: true)
+            val bgColor = if (dark) DarkX.bg else LightX.bg
             composeWindowRef.background = AwtColor(bgColor.toArgb(), true)
+            if (!smoke && DesktopOs.current() == DesktopOs.WINDOWS) {
+                runCatching { applyWindowTheme(composeWindowRef, dark) }
+            }
         }
         // Re-publish localized capability messages immediately when the user switches language in Settings.
         LaunchedEffect(Lang.current) {
@@ -545,6 +592,73 @@ private fun DesktopApplicationContent(
         val homeRec = homeRecState.value
         val shadowMetrics = shadowMetricsState.value
         val lastSnapshot = lastSnapshotState.value
+
+        // Desktop mood enrichment: keyed by the live Home boundary and live inputs (no progress ticks). A key change
+        // immediately resets the previous map; while the first calculation is pending the UI gets a neutral state so
+        // temporary-order impressions are never recorded.
+        val connectUiFlowForMood = remember(graph) { graph.connect?.ui ?: MutableStateFlow(ConnectUi()) }
+        val connectUiForMood by connectUiFlowForMood.collectAsState()
+        val moodDeviceKey = if (graph.connect != null && connectUiForMood.linked) {
+            connectUiForMood.deviceId.orEmpty()
+        } else {
+            "local-desktop"
+        }
+        val moodKey = DesktopMoodWiringKey(
+            home = currentHome,
+            generation = generation,
+            ready = homeRec.ready,
+            sessionId = homeRec.sessionId,
+            predictionId = homeRec.predictionId,
+            historyEnabled = historyStatus.enabled,
+            storageHealthy = historyStatus.persistent && !historyStatus.failed,
+            deviceKey = moodDeviceKey,
+            focusMode = playerUi.vocalOff,
+        )
+        val desktopProbsState = remember(moodKey) { mutableStateOf<Map<String, Double>?>(null) }
+        val moodSettledState = remember(moodKey) { mutableStateOf(false) }
+        LaunchedEffect(moodKey) {
+            val key = moodKey
+            val targetHome = key.home
+            if (!key.historyEnabled || !key.storageHealthy || !key.ready || key.predictionId == null) {
+                moodSettledState.value = true
+                return@LaunchedEffect
+            }
+            val recNow = targetHome.ui.value
+            if (recNow.predictionId != key.predictionId || recNow.sessionId != key.sessionId) {
+                // The live recommendation already moved past this key; the next key will start a fresh calculation.
+                return@LaunchedEffect
+            }
+            val probs = withContext(Dispatchers.IO) {
+                graph.personalization.desktopMood(targetHome, key.generation, key.focusMode)
+            }
+            if (!isActive) return@LaunchedEffect
+            val liveHome = graph.personalization.home.value
+            val liveStatus = graph.personalization.status.value
+            if (liveHome !== targetHome || liveStatus.generation != key.generation) return@LaunchedEffect
+            val liveRec = liveHome.ui.value
+            if (!liveRec.ready || liveRec.predictionId != key.predictionId || liveRec.sessionId != key.sessionId) {
+                return@LaunchedEffect
+            }
+            if (!liveStatus.enabled || !liveStatus.persistent || liveStatus.failed) return@LaunchedEffect
+            val currentConnect = graph.connect?.ui?.value
+            val currentDevice = if (graph.connect != null && currentConnect?.linked == true) {
+                currentConnect.deviceId.orEmpty()
+            } else {
+                "local-desktop"
+            }
+            if (currentDevice != key.deviceKey || graph.player.ui.value.vocalOff != key.focusMode) {
+                return@LaunchedEffect
+            }
+            desktopProbsState.value = probs
+            moodSettledState.value = true
+        }
+        val moodSettled = moodSettledState.value
+        val desktopProbs = desktopProbsState.value
+        val homeRecForUi: HomeRecommendationUi? = if (!moodSettled) {
+            null
+        } else {
+            DesktopMoodScorer.applyToRecommendation(homeRec, desktopProbs.orEmpty())
+        }
 
         var observedPendingGen by remember(historyStatus.generation) {
             mutableStateOf(
@@ -640,11 +754,63 @@ private fun DesktopApplicationContent(
             )
         }
 
+        // Live host bindings for the shared desktop UI contract.
+        val audioState by graph.audioSettings.state.collectAsState()
+        val accounts = graph.accounts
+        val accountUiFlow = remember(graph) { accounts?.accountUi ?: MutableStateFlow(DesktopAccountUi()) }
+        val accountUiValue by accountUiFlow.collectAsState()
+        val keysUiState by graph.hotkeyController.keysUi.collectAsState()
+        val playbackQuality by graph.playbackQuality.collectAsState()
+        val ytSyncOfferFlow = remember(graph) { accounts?.ytSyncOffer ?: MutableStateFlow(YtSyncOfferUi()) }
+        val ytSyncOffer by ytSyncOfferFlow.collectAsState()
+        val audioControlsAvailable = graph.engine !is UnavailableAudioEngine && !smoke
+        val openExternal: (String) -> Unit = remember(graph, scope) {
+            { raw ->
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        openCatalogLink(raw) { url -> openExternalUrl(url) }
+                    }
+                    if (!ok) graph.player.showToast(tr("Не удалось открыть ссылку", "Could not open link"))
+                }
+            }
+        }
+        val desktopBindings = DesktopUiBindings(
+            audio = DesktopAudioUi(
+                outputDevices = audioState.outputDevices,
+                selectedOutputDeviceId = audioState.selectedOutputDeviceId,
+                deviceBusy = audioState.deviceBusy,
+                deviceNotice = audioState.deviceNotice,
+                onRefreshDevices = if (audioControlsAvailable) ({ graph.audioSettings.refreshDevices() }) else null,
+                onSelectOutputDevice = if (audioControlsAvailable) {
+                    ({ id: String? -> graph.audioSettings.selectDevice(id) })
+                } else null,
+                eqProfile = audioState.eqProfile,
+                onEqProfileChange = if (audioState.eqState is FeatureState.Ready) {
+                    ({ profile -> graph.audioSettings.changeEq(profile) })
+                } else null,
+                onRetryEq = if (audioControlsAvailable) ({ graph.audioSettings.retryEq() }) else null,
+            ),
+            account = accountUiValue,
+            hotkeys = if (graph.integration.hotkeys.isSupported && !smoke) keysUiState else null,
+            quality = playbackQuality,
+            onQualityChange = { q: Quality ->
+                if (q != graph.player.quality) graph.player.setQuality(q, applyNow = true)
+            },
+            onOpenExternalLink = openExternal,
+            onThemeChanged = { next -> themePref = next },
+            systemDark = systemDarkForUi,
+        )
+        val googleSignInCallback: (suspend (String?) -> Result<String>)? = if (
+            accounts != null && graph.connect != null && accounts.googleConfigured
+        ) {
+            { nonce -> accounts.signInWithGoogle(nonce) }
+        } else null
+
         var bannerDismissed by remember { mutableStateOf(false) }
         val engineReason = graph.audioEngineUnavailableReason
         Column(Modifier.fillMaxSize()) {
             if (engineReason != null && !bannerDismissed) {
-                XTheme(savedTheme) {
+                XTheme(if (effectiveDark) "dark" else "light") {
                     AudioEngineUnavailableBanner(
                         reason = engineReason,
                         onDismiss = { bannerDismissed = true },
@@ -659,6 +825,11 @@ private fun DesktopApplicationContent(
                     version = DesktopGraph.APP_VERSION,
                     updates = null,
                     connect = graph.connect,
+                    onGoogleSignIn = googleSignInCallback,
+                    ytSyncOffer = ytSyncOffer,
+                    onShowYtSyncQr = accounts?.let { a -> { a.showQr() } },
+                    onRefreshYtSyncQr = accounts?.let { a -> { a.refreshQr() } },
+                    onCloseYtSyncQr = accounts?.let { a -> { a.cancelQr() } },
                     onCopyText = ::copyToDesktopClipboard,
                     // Honest capability snapshot: the UI hides/blocks features that are not usable in this slice.
                     capabilities = graph.capabilities,
@@ -666,41 +837,45 @@ private fun DesktopApplicationContent(
                     // Smoke runs open Search (empty query) so no catalog request fires on boot.
                     initialPage = if (smoke) Page.SEARCH else Page.HOME,
                     desktopSettingsCard = { DesktopSettingsCard(graph) },
-                    homeRec = homeRec,
+                    homeRec = homeRecForUi,
                     onRecImpression = { pid ->
-                        val target = currentHome
-                        val targetGen = generation
-                        val live = graph.personalization.home.value
-                        if (target === live &&
-                            graph.personalization.status.value.generation == targetGen &&
-                            live.ui.value.predictionId == pid
-                        ) {
-                            graph.personalization.launch {
-                                val now = graph.personalization.home.value
-                                if (now === target &&
-                                    graph.personalization.status.value.generation == targetGen &&
-                                    now.ui.value.predictionId == pid
-                                ) {
-                                    now.markImpression(pid)
+                        if (moodSettled) {
+                            val target = currentHome
+                            val targetGen = generation
+                            val live = graph.personalization.home.value
+                            if (target === live &&
+                                graph.personalization.status.value.generation == targetGen &&
+                                live.ui.value.predictionId == pid
+                            ) {
+                                graph.personalization.launch {
+                                    val now = graph.personalization.home.value
+                                    if (now === target &&
+                                        graph.personalization.status.value.generation == targetGen &&
+                                        now.ui.value.predictionId == pid
+                                    ) {
+                                        now.markImpression(pid)
+                                    }
                                 }
                             }
                         }
                     },
                     onMoodChipsVisible = { sid, items ->
-                        val target = currentHome
-                        val targetGen = generation
-                        val live = graph.personalization.home.value
-                        if (target === live &&
-                            graph.personalization.status.value.generation == targetGen &&
-                            live.ui.value.sessionId == sid
-                        ) {
-                            graph.personalization.launch {
-                                val now = graph.personalization.home.value
-                                if (now === target &&
-                                    graph.personalization.status.value.generation == targetGen &&
-                                    now.ui.value.sessionId == sid
-                                ) {
-                                    graph.personalization.recordMoodImpressions(sid, items)
+                        if (moodSettled) {
+                            val target = currentHome
+                            val targetGen = generation
+                            val live = graph.personalization.home.value
+                            if (target === live &&
+                                graph.personalization.status.value.generation == targetGen &&
+                                live.ui.value.sessionId == sid
+                            ) {
+                                graph.personalization.launch {
+                                    val now = graph.personalization.home.value
+                                    if (now === target &&
+                                        graph.personalization.status.value.generation == targetGen &&
+                                        now.ui.value.sessionId == sid
+                                    ) {
+                                        graph.personalization.recordMoodImpressions(sid, items)
+                                    }
                                 }
                             }
                         }
@@ -811,11 +986,25 @@ private fun DesktopApplicationContent(
                             lastSnapshot = lastSnapshot,
                         )
                     },
+                    desktop = desktopBindings,
                 )
             }
         }
     }
 }
+
+/** Live inputs that define one desktop mood calculation boundary (never includes player progress). */
+internal data class DesktopMoodWiringKey(
+    val home: HomeSessionCoordinator,
+    val generation: Long,
+    val ready: Boolean,
+    val sessionId: String?,
+    val predictionId: String?,
+    val historyEnabled: Boolean,
+    val storageHealthy: Boolean,
+    val deviceKey: String,
+    val focusMode: Boolean,
+)
 
 /** Copies plain text to the desktop system clipboard; safely returns false in headless environments. */
 internal fun copyToDesktopClipboard(text: String): Boolean {

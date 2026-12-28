@@ -2,12 +2,15 @@ package win.milmanart.xmusic.desktop
 
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.websocket.WebSockets
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -79,7 +82,13 @@ class DesktopYtSyncTest {
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
         private val received = Collections.synchronizedList(ArrayList<JsonObject>())
         private val conns = Collections.synchronizedList(ArrayList<Conn>())
+        private val sockets = Collections.synchronizedList(ArrayList<Socket>())
         @Volatile var onYtSyncReq: ((JsonObject, Conn) -> Unit)? = null
+
+        fun dropConnections() {
+            val snapshot = synchronized(sockets) { sockets.toList() }
+            for (s in snapshot) runCatching { s.close() }
+        }
 
         class Conn internal constructor(private val output: OutputStream) {
             private val writeLock = Any()
@@ -114,6 +123,7 @@ class DesktopYtSyncTest {
             var conn: Conn? = null
             try {
                 socket.tcpNoDelay = true
+                sockets.add(socket)
                 val input = socket.getInputStream()
                 val output = socket.getOutputStream()
                 val headers = readHeaders(input)
@@ -172,6 +182,7 @@ class DesktopYtSyncTest {
             } catch (_: Throwable) {
             } finally {
                 if (conn != null) conns.remove(conn)
+                sockets.remove(socket)
                 runCatching { socket.close() }
             }
         }
@@ -444,6 +455,254 @@ class DesktopYtSyncTest {
 
                 // A non-QR string fails cleanly without touching Connect.
                 assertTrue(host.receiveFromUri("not-a-qr").isFailure)
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun offerExpiryWipesKeyAndDropsUri() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val cookies = "__Secure-3PAPISID=abc; SAPISID=def"
+                val host = DesktopYtSyncHost(client, scope, { cookies }, { true })
+                host.start()
+                var now = 1_000_000L
+                host.nowMs = { now }
+                host.show()
+                val shown = host.ui.value
+                val uri = assertNotNull(shown.uri)
+                val payload = assertNotNull(parseYtSyncUri(uri))
+                val key = assertNotNull(host.activeOfferKeyForTest())
+                assertTrue(shown.remainingSec in 179..180)
+                assertTrue(key.any { it != 0.toByte() })
+
+                now += 180_001L
+                assertTrue(
+                    awaitTrue(3_500) {
+                        host.ui.value.uri == null && host.ui.value.remainingSec == 0 &&
+                            host.activeOfferKeyForTest() == null
+                    },
+                    "expiry must drop the URI and wipe the active key: ${host.ui.value}",
+                )
+                assertTrue(key.all { it == 0.toByte() }, "expired offer key must be zeroed")
+                assertTrue(host.ui.value.error == null, "expiry shows the plain expired state")
+
+                // A request for the expired offer is refused without sealing or returning key material.
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.req")
+                    put("from", "phone1")
+                    put("id", 7)
+                    put("sid", payload.sid)
+                    put("challenge", "late-challenge")
+                })
+                assertTrue(awaitTrue(5_000) { broker.framesOfType("yt.sync.res").isNotEmpty() })
+                val res = broker.framesOfType("yt.sync.res").last()
+                assertEquals("expired", res["error"]?.jsonPrimitive?.contentOrNull)
+                assertNull(res["nonce"]?.jsonPrimitive?.contentOrNull)
+                assertNull(res["ct"]?.jsonPrimitive?.contentOrNull)
+
+                // A new offer after expiry stays alive: the old ticker never clears it.
+                host.show()
+                val newUri = assertNotNull(host.ui.value.uri)
+                assertTrue(newUri != uri)
+                val liveKey = assertNotNull(host.activeOfferKeyForTest())
+                assertTrue(liveKey.any { it != 0.toByte() })
+                delay(1_200)
+                assertEquals(newUri, host.ui.value.uri, "old expired ticker must not clear a new offer")
+                assertNotNull(host.activeOfferKeyForTest())
+                assertTrue(host.ui.value.remainingSec > 0)
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun wrongPeerAndEarlyAckIgnored() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val cookies = "__Secure-3PAPISID=abc; SAPISID=def"
+                val host = DesktopYtSyncHost(client, scope, { cookies }, { true })
+                host.start()
+                host.show()
+                val parsed = assertNotNull(parseYtSyncUri(assertNotNull(host.ui.value.uri)))
+                val key = assertNotNull(host.activeOfferKeyForTest())
+
+                // Early ACK before any phone request is ignored.
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.ack")
+                    put("from", "phone1")
+                    put("sid", parsed.sid)
+                    put("ok", true)
+                })
+                delay(300)
+                assertFalse(host.ui.value.done, "early ACK must not complete an unsent offer")
+                assertNotNull(host.ui.value.uri)
+                assertTrue(key.any { it != 0.toByte() })
+
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.req")
+                    put("from", "phone1")
+                    put("id", 21)
+                    put("sid", parsed.sid)
+                    put("challenge", "ch-21")
+                })
+                assertTrue(awaitTrue(5_000) { broker.framesOfType("yt.sync.res").isNotEmpty() && host.ui.value.sent })
+
+                // Wrong peer ACK is ignored.
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.ack")
+                    put("from", "intruder")
+                    put("sid", parsed.sid)
+                    put("ok", true)
+                })
+                delay(250)
+                assertFalse(host.ui.value.done, "ACK from another device must be ignored")
+                assertNotNull(host.ui.value.uri)
+
+                // Wrong sid from the expected peer is ignored.
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.ack")
+                    put("from", "phone1")
+                    put("sid", "different-sid")
+                    put("ok", true)
+                })
+                delay(250)
+                assertFalse(host.ui.value.done, "ACK with a different sid must be ignored")
+                assertNotNull(host.ui.value.uri)
+
+                // Matching ACK completes the offer and removes its material.
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.ack")
+                    put("from", "phone1")
+                    put("sid", parsed.sid)
+                    put("ok", true)
+                })
+                assertTrue(awaitTrue(2_000) { host.ui.value.done })
+                assertNull(host.ui.value.uri)
+                assertNull(host.activeOfferKeyForTest())
+                assertTrue(key.all { it == 0.toByte() }, "completed offer key must be wiped")
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun refreshAndDisconnectRetireOldOffer() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val cookies = "__Secure-3PAPISID=abc; SAPISID=def"
+                val host = DesktopYtSyncHost(client, scope, { cookies }, { true })
+                host.start()
+                host.show()
+                val firstUri = assertNotNull(host.ui.value.uri)
+                val first = assertNotNull(parseYtSyncUri(firstUri))
+                val firstKey = assertNotNull(host.activeOfferKeyForTest())
+
+                // Refresh replaces the offer and wipes the previous key.
+                host.show()
+                val secondUri = assertNotNull(host.ui.value.uri)
+                val second = assertNotNull(parseYtSyncUri(secondUri))
+                assertTrue(secondUri != firstUri)
+                assertTrue(first.sid != second.sid)
+                assertTrue(firstKey.all { it == 0.toByte() }, "refresh must wipe old key")
+                val secondKey = assertNotNull(host.activeOfferKeyForTest())
+                assertTrue(secondKey.any { it != 0.toByte() })
+
+                // Requests against the retired first offer are refused.
+                broker.push(buildJsonObject {
+                    put("t", "yt.sync.req")
+                    put("from", "phone1")
+                    put("id", 31)
+                    put("sid", first.sid)
+                    put("challenge", "old")
+                })
+                assertTrue(awaitTrue(5_000) { broker.framesOfType("yt.sync.res").isNotEmpty() })
+                assertEquals("expired", broker.framesOfType("yt.sync.res").last()["error"]?.jsonPrimitive?.contentOrNull)
+
+                // Losing the Connect session/identity retires the live offer and wipes its key.
+                broker.dropConnections()
+                assertTrue(
+                    awaitTrue(4_000) { host.ui.value.uri == null && host.activeOfferKeyForTest() == null },
+                    "disconnect must retire the active offer: ${host.ui.value}",
+                )
+                assertTrue(secondKey.all { it == 0.toByte() }, "retired offer key must be zeroed")
+            } finally {
+                scope.cancel()
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun receiveRefusesChangedTicketAndRedactsFailure() = runBlocking {
+        YtSyncTestBroker().use { broker ->
+            val (client, http) = connectPc(broker)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                var applied = 0
+                val host = DesktopYtSyncHost(
+                    connect = client,
+                    scope = scope,
+                    cookiesProvider = { null },
+                    onCookiesReceived = { applied++; true },
+                )
+                broker.onYtSyncReq = { msg, conn ->
+                    val id = msg["id"]?.jsonPrimitive?.intOrNull ?: 0
+                    val sid = msg["sid"]?.jsonPrimitive?.contentOrNull ?: ""
+                    conn.send(buildJsonObject {
+                        put("re", id)
+                        put("t", "yt.sync.res")
+                        put("from", "phone1")
+                        put("sid", sid)
+                        put("error", "SAPISID=SUPER_SECRET_LEAK_FROM_PHONE")
+                    })
+                }
+                val offer = createYtSyncOffer("phone1")
+                val result = host.receiveFromUri(offer.uri)
+                assertTrue(result.isFailure)
+                assertEquals(0, applied, "failed receive must never apply cookies")
+                val message = result.exceptionOrNull()?.message.orEmpty()
+                assertFalse("SAPISID" in message || "SUPER_SECRET" in message || "LEAK" in message, "raw peer text leaked: $message")
+                assertTrue(awaitTrue(2_000) { broker.framesOfType("yt.sync.ack").isNotEmpty() })
+                val ack = broker.framesOfType("yt.sync.ack").last()
+                assertEquals("failed", ack["error"]?.jsonPrimitive?.contentOrNull, "ACK carries only a stable category")
+                assertFalse("SUPER_SECRET" in ack.toString() || "SAPISID" in ack.toString())
+
+                // Changing the Connect ticket while the request is in flight refuses to apply the session.
+                val reqReceived = CompletableDeferred<Unit>()
+                broker.onYtSyncReq = { _, _ -> reqReceived.complete(Unit) }
+                val oldTicket = client.syncSession.value
+                assertNotNull(oldTicket)
+                val pending = async { host.receiveFromUri(createYtSyncOffer("phone1").uri) }
+                withTimeout(3_000) { reqReceived.await() }
+                broker.dropConnections()
+                assertTrue(
+                    awaitTrue(5_000) {
+                        val cur = client.syncSession.value
+                        cur != null && cur !== oldTicket && client.ui.value.ready
+                    },
+                    "Connect should reconnect with a new ticket",
+                )
+                val changed = withTimeout(5_000) { pending.await() }
+                assertTrue(changed.isFailure)
+                assertEquals(0, applied, "ticket change must not apply a session")
             } finally {
                 scope.cancel()
                 client.close()

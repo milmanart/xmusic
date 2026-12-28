@@ -93,6 +93,9 @@ class DesktopGraphLifecycleTest {
             return delegate.pollEvent()
         }
         override fun stopDevice() = delegate.stopDevice()
+        override fun listOutputDevices() = delegate.listOutputDevices()
+        override fun setOutputDevice(deviceId: String?): Boolean = delegate.setOutputDevice(deviceId)
+        override fun setEqTaps(taps: FloatArray?): Boolean = delegate.setEqTaps(taps)
         override fun close() {
             closeCalls.incrementAndGet()
             delegate.close()
@@ -330,7 +333,6 @@ class DesktopGraphLifecycleTest {
                 assertEquals("Local WebM/Opus", downloadsCap.detail)
 
                 val expectedReasons = mapOf(
-                    FeatureKey.EQUALIZER to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.FOCUS_LOCAL to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.FOCUS_NPU to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.FOCUS_GPU to ReasonCode.ADAPTER_NOT_WIRED,
@@ -338,7 +340,7 @@ class DesktopGraphLifecycleTest {
                     FeatureKey.AUDIO_MOOD to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.AUDIO_FEATURES to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.CONNECT_SYNC to ReasonCode.DISABLED_BY_USER,
-                    FeatureKey.YOUTUBE_SIGN_IN to ReasonCode.ADAPTER_NOT_WIRED,
+                    FeatureKey.YOUTUBE_SIGN_IN to ReasonCode.DISABLED_BY_USER,
                     FeatureKey.TRACK_VIDEO to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.SUBTITLE_TRANSLATION to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.UPDATES to ReasonCode.NOT_IMPLEMENTED,
@@ -353,10 +355,15 @@ class DesktopGraphLifecycleTest {
                         FeatureKey.AUDIO_ENGINE,
                         FeatureKey.OFFLINE_DOWNLOADS,
                         FeatureKey.PERSONALIZATION_SYNC,
+                        FeatureKey.EQUALIZER,
                     ),
                     expectedReasons.keys,
                     "test table must cover every dynamic key",
                 )
+                // Working xcore: the EQ FIR path is Ready; a fresh profile without Connect reports sign-in honestly.
+                val eqState = snapshot[FeatureKey.EQUALIZER]
+                assertIs<FeatureState.Ready>(eqState, "EQUALIZER should be Ready with the real xcore FIR: $eqState")
+                assertEquals("xcore-fir-4096", eqState.detail)
                 // A fresh desktop profile is not paired with Connect: history is local-only, sync is unavailable.
                 val personalizationSync = assertIs<FeatureState.Unavailable>(
                     snapshot[FeatureKey.PERSONALIZATION_SYNC],
@@ -411,6 +418,8 @@ class DesktopGraphLifecycleTest {
                 assertEquals(1, firstEngine.closeCalls.get(), "engine.close() must be called exactly once")
                 assertFalse(graph.audioEngineAvailable, "closed real engine is no longer usable")
                 assertIs<FeatureState.Unknown>(graph.capabilities.get(FeatureKey.AUDIO_ENGINE))
+                assertIs<FeatureState.Unknown>(graph.capabilities.get(FeatureKey.EQUALIZER))
+                assertIs<FeatureState.Unknown>(graph.capabilities.get(FeatureKey.YOUTUBE_SIGN_IN))
                 assertNull(graph.secrets.get(), "session secret must be cleared on shutdown")
                 assertTrue(graph.integration.isClosed)
                 assertEquals(PlayState.STOPPED, firstEngine.status().state)

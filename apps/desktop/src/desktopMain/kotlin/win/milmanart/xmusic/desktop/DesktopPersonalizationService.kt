@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -650,6 +651,56 @@ class DesktopPersonalizationService(
         val gen = local.await().getOrThrow()
         pumpDone.await()
         return gen
+    }
+
+    /**
+     * Protected desktop mood read for Home ranking: checks the live coordinator boundary, committed history state,
+     * persistent healthy storage, consent/scope stamp and a registered reader lease before and after the read, and
+     * runs the scoring on IO outside the writer state lock. Returns null when the boundary became stale or closed.
+     */
+    internal suspend fun desktopMood(
+        expectedHome: HomeSessionCoordinator,
+        expectedGeneration: Long,
+        focusMode: Boolean,
+    ): Map<String, Double>? {
+        if (!canStartReader() || !isPersistent || !historyEnabled()) return null
+        if (_home.value !== expectedHome || _status.value.generation != expectedGeneration) return null
+        val stamp = captureOwnerStamp() ?: return null
+        val lease = readerState.begin() ?: return null
+        try {
+            if (!isOwnerAndConsentStampCurrent(stamp)) return null
+            val barrier = CompletableDeferred<Result<Unit>>()
+            val accepted = synchronized(stateLock) {
+                if (!canStartReader()) false
+                else writer.tryOffer { barrier.complete(Result.success(Unit)) }
+            }
+            if (!accepted) return null
+            barrier.await().getOrNull() ?: return null
+            if (!canStartReader() || !isPersistent || !historyEnabled()) return null
+            if (!isOwnerAndConsentStampCurrent(stamp)) return null
+            if (_home.value !== expectedHome || _status.value.generation != expectedGeneration) return null
+            val sqlite = sqliteStore ?: return null
+            if (!sqlite.usable) return null
+            val deviceId = linkedOrLocalDeviceId()
+            val probs = withContext(Dispatchers.IO) {
+                DesktopMoodScorer.scoreMoodProbs(
+                    store = store,
+                    ownDeviceId = deviceId,
+                    focusMode = focusMode,
+                )
+            }
+            if (!canStartReader() || !isPersistent || !historyEnabled()) return null
+            if (!isOwnerAndConsentStampCurrent(stamp)) return null
+            if (_home.value !== expectedHome || _status.value.generation != expectedGeneration) return null
+            if (linkedOrLocalDeviceId() != deviceId) return null
+            return probs
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            lease.release()
+        }
     }
 
     /** Encrypted snapshot export; runs outside the FIFO after a barrier with a registered reader lease. */

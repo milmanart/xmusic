@@ -11,6 +11,7 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.YouTubeAccountInfo
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
@@ -25,6 +26,7 @@ data class YouTubeAuthState(
 )
 
 internal const val MAX_YOUTUBE_COOKIE_BYTES = 32 * 1024
+internal const val PREF_YOUTUBE_CLEAR_PENDING = "youtube.clear_pending"
 
 /** Removes control characters, trims and enforces the 32 KiB cookie-header limit. Returns null when unusable. */
 internal fun sanitizeCookieHeader(raw: String): String? {
@@ -59,7 +61,9 @@ internal fun hasSapisidCookie(cookie: String?): Boolean {
  * Orchestrates the YouTube Music session on desktop:
  * - cookies persist only through the dedicated DPAPI store (`DesktopSecretStores.youtubeSession`, purpose `youtube`);
  * - a 401 from an authorized call clears only YouTube credentials and raises a localized notice;
- * - [signOutAll] clears both YouTube and (when configured) the Connect account.
+ * - [signOutAllChecked] clears both YouTube and (when configured) the Connect account and reports the real result;
+ * - every refresh/apply carries an operation number so cancellation, 401, sign-out or a newer session can never
+ *   let an older verification publish or leave an unverified session on disk.
  */
 class DesktopYouTubeAuth(
     private val yt: InnerTube,
@@ -67,6 +71,7 @@ class DesktopYouTubeAuth(
     private val solver: DesktopJsSolver,
     private val scope: CoroutineScope,
     private val connect: ConnectClient? = null,
+    private val prefs: Prefs? = null,
 ) {
     private val _state = MutableStateFlow(YouTubeAuthState())
     val state: StateFlow<YouTubeAuthState> = _state.asStateFlow()
@@ -76,37 +81,108 @@ class DesktopYouTubeAuth(
     val notice: StateFlow<String?> = _notice.asStateFlow()
     var onNotice: ((String) -> Unit)? = null
 
+    /** Serializes short in-memory/secret-store state transitions; never held across HTTP or user callbacks. */
+    private val stateLock = Any()
+    private var opSeq = 0L
+    private var activeApplyOp: Long? = null
+
+    /** Monotonic session boundary: increases on every started/cleared YouTube session. */
+    @Volatile
+    var sessionEpoch: Long = 0L
+        private set
+
     init {
         yt.onUnauthorized = { onSessionUnauthorized() }
     }
 
+    private fun nextOpLocked(): Long {
+        opSeq += 1
+        return opSeq
+    }
+
+    private fun invalidateOpsLocked() {
+        opSeq += 1
+        activeApplyOp = null
+    }
+
+    private fun isApplyCurrentLocked(op: Long): Boolean = activeApplyOp == op && opSeq == op
+
+    private fun saveClearPendingMarkerLocked(): Boolean {
+        val p = prefs ?: return false
+        return runCatching {
+            p.put(PREF_YOUTUBE_CLEAR_PENDING, "1")
+            p.get(PREF_YOUTUBE_CLEAR_PENDING) == "1"
+        }.getOrDefault(false)
+    }
+
+    private fun clearPendingMarkerLocked() {
+        runCatching { prefs?.put(PREF_YOUTUBE_CLEAR_PENDING, null) }
+    }
+
+    private fun expiredMessage(): String =
+        tr("Сессия YouTube Music истекла — войдите снова", "YouTube Music session expired — sign in again")
+
+    private fun couldNotConfirmMessage(): String =
+        tr("Не удалось подтвердить вход в YouTube Music", "Could not confirm YouTube Music sign-in")
+
+    private fun couldNotRemoveSavedMessage(): String =
+        tr(
+            "Не удалось удалить сохранённую сессию — после перезапуска вход может восстановиться",
+            "Could not remove the saved session — sign-in may return after restart",
+        )
+
     /** Loads persisted YouTube cookies (if valid) and refreshes account + Premium in the background. */
     suspend fun restore() {
-        val stored = secrets.get()
-        val sanitized = stored?.let(::sanitizeCookieHeader)
-        if (sanitized == null || !hasSapisidCookie(sanitized)) {
-            if (stored != null) runCatching { secrets.clear() }
-            yt.setCookie(null)
-            _state.value = YouTubeAuthState()
-            return
+        var launchOp: Long? = null
+        synchronized(stateLock) {
+            // A failed durable sign-out is retried before any restore: never resurrect a session marked for deletion.
+            if (prefs?.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") {
+                val cleared = runCatching { secrets.clear() }
+                if (cleared.isSuccess) {
+                    clearPendingMarkerLocked()
+                } else {
+                    invalidateOpsLocked()
+                    yt.setCookie(null)
+                    _state.value = YouTubeAuthState()
+                    return
+                }
+            }
+            val stored = runCatching { secrets.get() }.getOrNull()
+            val sanitized = stored?.let(::sanitizeCookieHeader)
+            if (sanitized == null || !hasSapisidCookie(sanitized)) {
+                if (stored != null) runCatching { secrets.clear() }
+                invalidateOpsLocked()
+                yt.setCookie(null)
+                _state.value = YouTubeAuthState()
+                return
+            }
+            // An in-flight QR/new-session apply owns the boundary; never race it with a restore.
+            if (activeApplyOp != null) return
+            val op = nextOpLocked()
+            launchOp = op
+            sessionEpoch += 1
+            yt.setCookie(sanitized)
+            _state.value = YouTubeAuthState(signedIn = true, loading = true, sessionExpiredNotice = false)
         }
-        yt.setCookie(sanitized)
-        _state.update {
-            YouTubeAuthState(
-                signedIn = true,
-                account = it.account,
-                premium = it.premium,
-                loading = true,
-                sessionExpiredNotice = false,
-            )
+        val op = launchOp ?: return
+        scope.launch {
+            try {
+                refreshAccountAndPremium(op)
+            } catch (ce: CancellationException) {
+                synchronized(stateLock) {
+                    if (op == opSeq && _state.value.signedIn) {
+                        _state.update { it.copy(loading = false) }
+                    }
+                }
+                throw ce
+            }
         }
-        scope.launch { refreshAccountAndPremium() }
     }
 
     /** Alias used by the desktop startup wiring. */
     suspend fun restoreOnStart() = restore()
 
-    private suspend fun refreshAccountAndPremium() {
+    private suspend fun refreshAccountAndPremium(op: Long) {
         val info = try {
             yt.accountInfo()
         } catch (e: CancellationException) {
@@ -114,9 +190,15 @@ class DesktopYouTubeAuth(
         } catch (_: Exception) {
             null
         }
-        if (!_state.value.signedIn) return
+        val stillCurrent = synchronized(stateLock) { op == opSeq && _state.value.signedIn }
+        if (!stillCurrent) return
         if (info == null) {
-            _state.update { it.copy(loading = false) }
+            // Keep the usable session: a network failure loading the name only clears the progress flag.
+            synchronized(stateLock) {
+                if (op == opSeq && _state.value.signedIn) {
+                    _state.update { it.copy(loading = false) }
+                }
+            }
             return
         }
         val premium = try {
@@ -126,69 +208,118 @@ class DesktopYouTubeAuth(
         } catch (_: Exception) {
             false
         }
-        if (!_state.value.signedIn) return
-        _state.update { it.copy(account = info, premium = premium, loading = false) }
+        synchronized(stateLock) {
+            if (op != opSeq || !_state.value.signedIn) return
+            // A confirmed true from the probe (or an earlier result) raises the badge; false never downgrades it.
+            val mergedPremium = _state.value.premium || premium
+            _state.update { it.copy(account = info, premium = mergedPremium, loading = false) }
+        }
     }
 
     /**
-     * Validates, persists and applies a YouTube Music cookie header. The account is verified through
-     * `account/account_menu`; on rejection the previous credentials are rolled back.
+     * Validates, verifies and persists a YouTube Music cookie header. The account is verified through
+     * `account/account_menu` and the new session is confirmed before the cookie is written to the secret store;
+     * on any failure, cancellation or 401 the attempt is rolled back without touching a newer session.
      */
     suspend fun applyCookies(rawCookieHeader: String): Result<YouTubeAccountInfo?> {
         val sanitized = sanitizeCookieHeader(rawCookieHeader)
         if (sanitized == null || !hasSapisidCookie(sanitized)) {
             return Result.failure(
                 IllegalArgumentException(
-                    tr("Куки YouTube Music не найдены или неполные", "YouTube Music cookies are missing or incomplete"),
+                    tr("Данные YouTube Music неполные или отсутствуют", "YouTube Music cookies are missing or incomplete"),
                 ),
             )
         }
-        _state.update { it.copy(loading = true) }
-        val persisted = runCatching { secrets.put(sanitized) }
-        if (persisted.isFailure) {
-            _state.update { it.copy(loading = false) }
-            return Result.failure(persisted.exceptionOrNull() ?: IllegalStateException("secret store failed"))
+        val op: Long
+        synchronized(stateLock) {
+            if (_state.value.signedIn || activeApplyOp != null) {
+                return Result.failure(
+                    IllegalStateException(
+                        tr("Уже выполнен вход в YouTube Music", "YouTube Music is already signed in"),
+                    ),
+                )
+            }
+            op = nextOpLocked()
+            activeApplyOp = op
+            _state.value = YouTubeAuthState(loading = true, sessionExpiredNotice = false)
+            yt.setCookie(sanitized)
         }
-        yt.setCookie(sanitized)
-        val info = try {
-            yt.accountInfo()
+        try {
+            val info = try {
+                yt.accountInfo()
+            } catch (e: CancellationException) {
+                cleanupApply(op)
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (info == null) {
+                cleanupApply(op)
+                return Result.failure(IllegalStateException(couldNotConfirmMessage()))
+            }
+            if (!synchronized(stateLock) { isApplyCurrentLocked(op) }) {
+                cleanupApply(op)
+                return Result.failure(IllegalStateException(tr("Вход отменён", "Sign-in cancelled")))
+            }
+            val premium = try {
+                yt.probePremium()
+            } catch (e: CancellationException) {
+                cleanupApply(op)
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            var putError: Throwable? = null
+            val committed = synchronized(stateLock) {
+                if (!isApplyCurrentLocked(op)) {
+                    false
+                } else {
+                    val persisted = runCatching { secrets.put(sanitized) }
+                    if (persisted.isFailure) {
+                        putError = persisted.exceptionOrNull()
+                        activeApplyOp = null
+                        opSeq += 1
+                        yt.setCookie(null)
+                        _state.value = YouTubeAuthState(sessionExpiredNotice = _state.value.sessionExpiredNotice)
+                        false
+                    } else {
+                        activeApplyOp = null
+                        sessionEpoch += 1
+                        _state.value = YouTubeAuthState(
+                            signedIn = true,
+                            account = info,
+                            premium = premium,
+                            loading = false,
+                            sessionExpiredNotice = false,
+                        )
+                        true
+                    }
+                }
+            }
+            if (!committed) {
+                cleanupApply(op)
+                return Result.failure(putError ?: IllegalStateException(couldNotConfirmMessage()))
+            }
+            publishNotice(tr("YouTube Music синхронизирован", "YouTube Music synced"))
+            return Result.success(info)
         } catch (e: CancellationException) {
-            rollbackVerification()
+            cleanupApply(op)
             throw e
-        } catch (_: Exception) {
-            null
+        } catch (t: Throwable) {
+            cleanupApply(op)
+            return Result.failure(t)
         }
-        if (info == null) {
-            rollbackVerification()
-            return Result.failure(
-                IllegalStateException(
-                    tr("Не удалось подтвердить вход в YouTube Music", "Could not confirm YouTube Music sign-in"),
-                ),
-            )
-        }
-        val premium = try {
-            yt.probePremium()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            false
-        }
-        _state.value = YouTubeAuthState(
-            signedIn = true,
-            account = info,
-            premium = premium,
-            loading = false,
-            sessionExpiredNotice = false,
-        )
-        publishNotice(tr("YouTube Music синхронизирован", "YouTube Music synced"))
-        return Result.success(info)
     }
 
-    private fun rollbackVerification() {
-        yt.setCookie(null)
-        runCatching { secrets.clear() }
-        _state.update {
-            YouTubeAuthState(sessionExpiredNotice = it.sessionExpiredNotice)
+    /** Rolls back only this attempt; an invalidated op (401/sign-out/newer session) is never touched. */
+    private fun cleanupApply(op: Long) {
+        synchronized(stateLock) {
+            if (!isApplyCurrentLocked(op)) return
+            activeApplyOp = null
+            opSeq += 1
+            yt.setCookie(null)
+            val expired = _state.value.sessionExpiredNotice
+            _state.value = YouTubeAuthState(loading = false, sessionExpiredNotice = expired)
         }
     }
 
@@ -201,18 +332,70 @@ class DesktopYouTubeAuth(
     /** Applies cookies received through E2E QR sync (`yt.sync.res`); true when verified and persisted. */
     suspend fun applySyncedCookies(rawCookieHeader: String): Boolean = applyCookies(rawCookieHeader).isSuccess
 
-    /** Clears only the YouTube Music session; Connect (if any) stays linked. */
-    suspend fun signOut() {
-        clearYouTubeSession(notice = false)
+    private fun clearYoutubeSession(notice: Boolean): Result<Unit> {
+        var clearFailed = false
+        synchronized(stateLock) {
+            invalidateOpsLocked()
+            yt.setCookie(null)
+            sessionEpoch += 1
+            _state.value = YouTubeAuthState(sessionExpiredNotice = notice)
+            val cleared = runCatching { secrets.clear() }
+            if (cleared.isFailure) {
+                clearFailed = true
+                saveClearPendingMarkerLocked()
+            } else {
+                clearPendingMarkerLocked()
+            }
+            if (!notice) _notice.value = null
+        }
+        if (notice) publishNotice(expiredMessage())
+        return if (clearFailed) {
+            Result.failure(IllegalStateException(couldNotRemoveSavedMessage()))
+        } else {
+            Result.success(Unit)
+        }
     }
 
-    /** Full sign-out: clears YouTube cookies and (when configured) unlinks the Connect account. */
-    suspend fun signOutAll() {
-        signOut()
-        val c = connect ?: return
-        runCatching { c.signOut() }.onFailure {
-            xlog("desktop: Connect sign-out failed (${it::class.simpleName})")
+    /** Clears only the YouTube Music session; Connect (if any) stays linked. */
+    suspend fun signOut() {
+        clearYoutubeSession(notice = false)
+    }
+
+    /**
+     * Full sign-out with an honest result: clears YouTube (marking a failed deletion for the next start) and
+     * unlinks Connect when configured. Kept separate from [signOutAll] for compatibility.
+     */
+    internal suspend fun signOutAllChecked(): Result<Unit> {
+        val youtube = clearYoutubeSession(notice = false)
+        val c = connect ?: return youtube
+        val connectResult = try {
+            c.signOut()
+            val ui = c.ui.value
+            if (ui.signOutPending) {
+                Result.failure(IllegalStateException("Connect sign-out pending"))
+            } else if (ui.linked) {
+                Result.failure(IllegalStateException("Connect is still linked"))
+            } else {
+                Result.success(Unit)
+            }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            xlog("desktop: Connect sign-out failed (${t::class.simpleName})")
+            Result.failure(t)
         }
+        return if (youtube.isSuccess && connectResult.isSuccess) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                youtube.exceptionOrNull() ?: connectResult.exceptionOrNull() ?: IllegalStateException("sign-out failed"),
+            )
+        }
+    }
+
+    /** Compatibility wrapper: attempts the full sign-out once and ignores the boolean result. */
+    suspend fun signOutAll() {
+        signOutAllChecked()
     }
 
     /**
@@ -220,19 +403,23 @@ class DesktopYouTubeAuth(
      * localized "session expired" notice.
      */
     fun onSessionUnauthorized() {
-        clearYouTubeSession(notice = true)
-        publishNotice(tr("Сессия YouTube Music истекла — войдите снова", "YouTube Music session expired — sign in again"))
+        synchronized(stateLock) {
+            invalidateOpsLocked()
+            yt.setCookie(null)
+            sessionEpoch += 1
+            _state.value = YouTubeAuthState(sessionExpiredNotice = true)
+            val cleared = runCatching { secrets.clear() }
+            if (cleared.isFailure) {
+                saveClearPendingMarkerLocked()
+            } else {
+                clearPendingMarkerLocked()
+            }
+        }
+        publishNotice(expiredMessage())
     }
 
     /** Alias matching the earlier audit contract. */
     fun onSessionExpired() = onSessionUnauthorized()
-
-    private fun clearYouTubeSession(notice: Boolean) {
-        yt.setCookie(null)
-        runCatching { secrets.clear() }
-        _state.value = YouTubeAuthState(sessionExpiredNotice = notice)
-        if (!notice) _notice.value = null
-    }
 
     private fun publishNotice(message: String) {
         _notice.value = message
@@ -258,8 +445,8 @@ class DesktopYouTubeAuth(
         !secrets.isPersistent -> FeatureState.Degraded(
             reasonCode = ReasonCode.PLATFORM_UNSUPPORTED,
             message = tr(
-                "Учётные данные YouTube Music не сохраняются на этой системе",
-                "YouTube Music credentials are session-only on this system",
+                "Сеанс действует до закрытия приложения",
+                "This session lasts until you close the app",
             ),
             fallbackDetail = "session-only",
         )
