@@ -261,11 +261,15 @@ private class XCoreTrack(handle: Long) : AudioTrack {
     }
 
     override fun release() {
-        synchronized(lock) {
-            val p = ptr
+        // Swap the handle under the monitor, then release the native reference outside every lock: the final
+        // native drop may join the track's cancellable preparation worker, and no concurrent call can use p
+        // once ptr is cleared (every other method checks ptr under the same monitor).
+        val p = synchronized(lock) {
+            val old = ptr
             ptr = 0L
-            if (p != 0L) XCoreNative.trackRelease(p)
+            old
         }
+        if (p != 0L) XCoreNative.trackRelease(p)
     }
 
     override fun readBytes(offset: Long, dst: ByteArray, len: Int): Int {
@@ -311,7 +315,16 @@ private class XCoreTrack(handle: Long) : AudioTrack {
         val p = ptr
         if (p == 0L || frames <= 0) 0 else XCoreNative.trackOrigRead(p, firstSample, dst, frames)
     }
+
+    /** Bounded desktop-only last error cause (0 when ok/released); mirrors xc_track_info.error. */
+    fun errorCode(): Int = synchronized(lock) {
+        val p = ptr
+        if (p == 0L) 0 else XCoreNative.trackErrorCode(p)
+    }
 }
+
+/** Exact desktop-only error cause for a track (bounded typed code, never raw native text). */
+internal fun xcoreTrackErrorCode(track: AudioTrack): Int = (track as? XCoreTrack)?.errorCode() ?: 0
 
 private val activeEngines: MutableSet<XCoreEngine> =
     Collections.newSetFromMap(ConcurrentHashMap<XCoreEngine, Boolean>())

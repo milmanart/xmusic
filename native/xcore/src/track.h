@@ -27,6 +27,7 @@ struct Shared {
     Retirer retirer;
     std::atomic<uint64_t> gen{0};          // audio callback generation
     std::atomic<bool> callback_idle{true}; // no audio callback can be running
+    std::atomic<bool> cancel{false};       // engine shutdown / teardown cancellation for local reads
 
     // Wakes the decoder thread (no-op once the engine is gone).
     void wake() {
@@ -97,6 +98,8 @@ public:
     // Test hook: marks a byte range as missing, as eviction of a long stream does.
     void forget_bytes_for_test(int64_t a, int64_t b);
     bool has_error() const;
+    // Nonallocating terminal error publication from any worker thread (used by local prepare/decode catches).
+    void mark_worker_error(int code, const char* msg) noexcept;
 
     // ---- shared with the audio callback ----
     std::atomic<bool> ready{false};        // header parsed, stores initialized

@@ -255,6 +255,10 @@ public:
     void test_worker_gate_arm(bool on);
     bool test_wait_worker_gate_entered(int timeout_ms);
     void test_worker_gate_release();
+    // Simulate a decoder-thread MTA that becomes unavailable after local preparation succeeded.
+    void test_set_worker_mta_failed(bool on) {
+        test_worker_mta_failed_.store(on, std::memory_order_release);
+    }
 #endif
 
 private:
@@ -320,6 +324,7 @@ private:
     std::atomic<bool> stopping_{false};  // deliberate stop_locked: suppress "stopped" device notifications
     bool user_stopped_ = false;
     std::vector<std::shared_ptr<Track>> held_;
+    std::vector<std::shared_ptr<Track>> garbage_;  // retired tracks destroyed outside mu_
     int64_t idle_since_ms_ = 0;
 
     // Silent-callback watchdog (R2): remembers the last callback progress generation and reopens a frozen
@@ -422,6 +427,7 @@ private:
     std::atomic<int> test_start_attempts_{0};
     int32_t test_fake_latency_base_ms_ = -1;
     std::atomic<bool> test_auto_housekeeping_{true};
+    std::atomic<bool> test_worker_mta_failed_{false};
     std::mutex test_worker_gate_mu_;
     std::condition_variable test_worker_gate_cv_;
     bool test_worker_gate_armed_ = false;

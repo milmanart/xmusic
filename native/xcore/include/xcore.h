@@ -31,6 +31,8 @@ extern "C" {
 #define XC_ERR_STATE -2
 #define XC_ERR_DEVICE -3
 #define XC_ERR_FORMAT -4
+#define XC_ERR_IO -5          /* local cached-file I/O failure (file removed/denied/in-page fault) */
+#define XC_ERR_UNSUPPORTED -6 /* recognized local media but unsupported codec/profile/container variant */
 
 typedef struct xc_engine xc_engine;
 typedef struct xc_track xc_track;
@@ -71,7 +73,7 @@ typedef struct xc_engine_status {
 
 typedef struct xc_track_info {
     int32_t header_ready;     /* EBML header, Tracks and Cues parsed */
-    int32_t error;            /* XC_ERR_FORMAT if the stream is not Opus/WebM */
+    int32_t error;            /* 0 or typed XC_ERR_FORMAT / XC_ERR_IO / XC_ERR_UNSUPPORTED / XC_ERR_STATE */
     int32_t sample_rate;
     int32_t channels;
     int32_t pre_skip;

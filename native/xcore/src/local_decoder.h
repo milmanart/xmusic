@@ -42,9 +42,9 @@ public:
     LocalStatus open_private(const wchar_t* path, int64_t expected_bytes);
     // Probe/test: borrow an already validated OS handle (never owned/closed here) with a known size.
     void adopt_borrowed(void* os_handle, int64_t size);
-    // Preparation cancellation: while set, bounded reads fail quickly so a track destructor can join the
-    // local preparation worker without waiting for a long index/CRC scan to finish.
-    void set_cancel_flag(const std::atomic<bool>* flag);
+    // Cancellation: while either flag is set, bounded reads fail quickly so a preparation worker can be joined
+    // without waiting for a long index/CRC scan, and engine shutdown/seek cancellation interrupts decoder reads.
+    void set_cancel_flags(const std::atomic<bool>* prepare, const std::atomic<bool>* shared);
     void close();
     bool is_open() const;
     int64_t size() const;
@@ -75,8 +75,13 @@ public:
     LocalStatus open(LocalReader& reader, int expected_kind);
     // Track ADTS rendering: hand over the already parsed bounded index and bind decoder_main's
     // per-track AAC DecoderContext (MF is configured lazily on first seek/read on the decoder thread).
-    LocalStatus open_adts_with_index(LocalReader& reader, std::shared_ptr<AdtsIndex> index);
-    void bind_external_aac_context(DecoderContext* ctx);
+    // external_context_only=true forbids creating a private context on the rendering path (probes and
+    // preparation validation use the default owned context inside a checked MTA scope).
+    LocalStatus open_adts_with_index(LocalReader& reader, std::shared_ptr<AdtsIndex> index,
+                                     bool external_context_only = false);
+    // Returns true when the binding or DecoderContext instance id changed; the caller must invalidate cached
+    // seek/stream state because the previous context/stream position is no longer valid.
+    bool bind_external_aac_context(DecoderContext* ctx);
     LocalStatus seek(int64_t frame48);
     LocalStatus read(int16_t* stereo, size_t frames, size_t* produced);
     int kind() const;
@@ -98,9 +103,13 @@ LocalStatus adts_parse_reader(LocalReader& reader, std::shared_ptr<AdtsIndex>* o
 // Detect one supported local kind by magic (never by suffix). Returns a single kind bit or 0.
 int local_sniff_kind(LocalReader& reader);
 
-// True when this build can initialize the local kind (Windows only; ADTS requires the runtime MF probe later
-// and Vorbis requires the reviewed compiled backend self-test).
+// True when this build can initialize the local kind (Windows only; ADTS/MF and Vorbis self-test runtime
+// checks run fresh on capability probes and the preparation worker, never cached permanently).
 bool local_kind_supported(int kind);
+
+// Fresh capability probes used by xc_decoder_mask (worker thread, no cached results).
+bool local_miniaudio_backend_probe(int kind);  // WAV/FLAC/MP3 tiny forced-format decode
+bool local_ogg_opus_probe();                   // libopus encode/decode round-trip
 
 // Bounded verification used by probe and Track preparation: requires a nonempty first block and a
 // valid end/seek sample on the declared presentation interval.
@@ -113,6 +122,11 @@ bool vorbis_self_test();
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 void local_test_vorbis_opened();
 void local_test_vorbis_closed();
+// Bounded allocation/index diagnostics (separate from mappings and PCM stores).
+void local_test_index_add(int64_t bytes);
+void local_test_index_sub(int64_t bytes);
+bool local_test_take_track_store_failure();
+bool local_test_take_playback_failure();
 namespace local_test {
 void reset_stats();
 int active_readers();
@@ -121,7 +135,13 @@ int64_t mapping_bytes();
 int active_opus_decoders();
 int active_vorbis_decoders();
 int total_readers_opened();
-void set_vorbis_fault_after(int calls);  // inject a leaf failure on the Nth Vorbis backend call (0 = off)
+int64_t active_index_bytes();
+int64_t peak_index_bytes();
+void set_vorbis_fault_after(int calls);       // inject a mapped leaf failure on the Nth backend call (0 = off)
+void set_vorbis_selftest_failure(bool on);    // simulate a transient capability self-test failure
+void set_miniaudio_backend_failure(int kind, bool on);  // independently disable WAV/FLAC/MP3 probing
+void fail_next_track_store_init(bool on);     // inject one store-initialization allocation failure
+void fail_next_local_playback(bool on);       // inject one playback allocation failure
 }  // namespace local_test
 #endif
 

@@ -22,3 +22,28 @@
 #endif
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+
+/* Compile-time backend availability for the Windows local decoder capability probe. */
+#if defined(_WIN32)
+int xc_ma_has_wav(void) {
+#ifdef MA_HAS_WAV
+    return 1;
+#else
+    return 0;
+#endif
+}
+int xc_ma_has_flac(void) {
+#ifdef MA_HAS_FLAC
+    return 1;
+#else
+    return 0;
+#endif
+}
+int xc_ma_has_mp3(void) {
+#ifdef MA_HAS_MP3
+    return 1;
+#else
+    return 0;
+#endif
+}
+#endif

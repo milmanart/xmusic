@@ -219,6 +219,20 @@ static void test_local_wav_flac_mp3() {
     CHECK((mask & static_cast<uint32_t>(kDecoderWav)) != 0);
     CHECK((mask & static_cast<uint32_t>(kDecoderFlac)) != 0);
     CHECK((mask & static_cast<uint32_t>(kDecoderMp3)) != 0);
+    // G1: each miniaudio backend bit is derived from its own fresh forced-format decode probe and can be
+    // withdrawn independently without disturbing other local bits (including Vorbis).
+    {
+        const uint32_t baseline = mask;
+        const int kinds[] = {kDecoderWav, kDecoderFlac, kDecoderMp3};
+        for (int k : kinds) {
+            local_test::set_miniaudio_backend_failure(k, true);
+            const uint32_t m = xc_decoder_mask();
+            CHECK((m & static_cast<uint32_t>(k)) == 0);
+            CHECK((m & ~static_cast<uint32_t>(k)) == (baseline & ~static_cast<uint32_t>(k)));
+            local_test::set_miniaudio_backend_failure(k, false);
+            CHECK(xc_decoder_mask() == baseline);
+        }
+    }
     TempDir tmp;
     CHECK(tmp.ok);
     if (!tmp.ok) return;
@@ -391,6 +405,211 @@ static void test_local_wav_flac_mp3() {
         CHECK(bd.open(br, kDecoderFlac) == LocalStatus::Unsupported);
     }
 
+    // ---- G8: source-rate decode + absolute-grid conversion matrix (sequential and seek PCM identical) ----
+    {
+        const int rates[] = {8000, 12000, 16000, 24000, 44100, 48000, 96000, 192000};
+        for (int rate : rates) {
+            const int frames = std::max(1024, rate / 8) + 37;  // 0.125 s + partial final block
+            const int channels = (rate == 24000 || rate == 44100) ? 2 : 1;
+            auto pcm = gen_pcm(channels, rate, frames);
+            const int64_t expect = floor_frames48(frames, rate);
+            // WAV
+            Bytes wav = build_wav(pcm.data(), channels, rate, frames, 16, 1);
+            const std::wstring wp = tmp.file(L"rate.wav");
+            CHECK(write_bytes(wp, wav));
+            {
+                LocalReader r;
+                CHECK(r.open_private(wp.c_str(), static_cast<int64_t>(wav.size())) == LocalStatus::Ok);
+                LocalDecoder dec;
+                CHECK(dec.open(r, kDecoderWav) == LocalStatus::Ok);
+                CHECK(dec.rate() == rate && dec.channels() == channels);
+                CHECK(dec.length_frames48() == expect);
+                CHECK(local_validate_decoder(dec) == LocalStatus::Ok);
+                std::vector<int16_t> ref;
+                CHECK(static_cast<int64_t>(decode_all(dec, expect, &ref)) == expect);
+                CHECK(ref.size() == static_cast<size_t>(expect) * 2);
+                CHECK(rms(ref) > 5.0);
+                const int64_t seeks[] = {0, 17, expect / 3 + 3, expect > 960 ? expect - 960 : 0,
+                                         expect > 240 ? expect - 240 : 0};
+                for (int64_t pos : seeks) {
+                    if (pos < 0 || pos >= expect) continue;
+                    CHECK(dec.seek(pos) == LocalStatus::Ok);
+                    const size_t n = static_cast<size_t>(std::min<int64_t>(960, expect - pos));
+                    std::vector<int16_t> got(n * 2, 0);
+                    size_t produced = 0;
+                    CHECK(dec.read(got.data(), n, &produced) == LocalStatus::Ok && produced == n);
+                    CHECK(std::memcmp(got.data(), ref.data() + static_cast<size_t>(pos) * 2,
+                                      n * 2 * sizeof(int16_t)) == 0);
+                }
+                CHECK(dec.seek(expect) == LocalStatus::Ok);
+                size_t produced = 3;
+                int16_t one[2];
+                CHECK(dec.read(one, 1, &produced) == LocalStatus::Eof && produced == 0);
+                xc_media_probe pb{};
+                CHECK(probe_path(wp, static_cast<int64_t>(wav.size()), &pb) == kProbeOk);
+                CHECK(pb.kind == kDecoderWav && pb.rate == rate && pb.channels == channels && pb.frames48 == expect);
+            }
+            // FLAC verbatim at the same rate (mono for compact fixtures).
+            {
+                auto fpcm = gen_pcm(1, rate, frames);
+                Bytes flac = build_flac(fpcm.data(), 1, rate, frames, 16);
+                const std::wstring fp = tmp.file(L"rate.flac");
+                CHECK(write_bytes(fp, flac));
+                LocalReader r;
+                CHECK(r.open_private(fp.c_str(), static_cast<int64_t>(flac.size())) == LocalStatus::Ok);
+                LocalDecoder dec;
+                CHECK(dec.open(r, kDecoderFlac) == LocalStatus::Ok);
+                CHECK(dec.rate() == rate && dec.channels() == 1 && dec.length_frames48() == expect);
+                CHECK(local_validate_decoder(dec) == LocalStatus::Ok);
+                std::vector<int16_t> ref;
+                CHECK(static_cast<int64_t>(decode_all(dec, expect, &ref)) == expect);
+                CHECK(rms(ref) > 5.0);
+                const int64_t pos = expect / 2 + 11 < expect ? expect / 2 + 11 : 0;
+                CHECK(dec.seek(pos) == LocalStatus::Ok);
+                const size_t n = static_cast<size_t>(std::min<int64_t>(600, expect - pos));
+                std::vector<int16_t> got(n * 2, 0);
+                size_t produced = 0;
+                CHECK(dec.read(got.data(), n, &produced) == LocalStatus::Ok && produced == n);
+                CHECK(std::memcmp(got.data(), ref.data() + static_cast<size_t>(pos) * 2,
+                                  n * 2 * sizeof(int16_t)) == 0);
+                xc_media_probe pb{};
+                CHECK(probe_path(fp, static_cast<int64_t>(flac.size()), &pb) == kProbeOk);
+                CHECK(pb.kind == kDecoderFlac && pb.rate == rate && pb.channels == 1 && pb.frames48 == expect);
+            }
+        }
+    }
+
+    // ---- G9/G16: ffmpeg/LAME-encoded non-silent MP3 fixtures, real Xing trim, miscounted Xing, and
+    // incomplete LAME extensions rejected rather than delegating different trim ownership ----
+    {
+        struct Mp3RealCase { const uint8_t* data; size_t size; int rate; int channels; int src_frames; const wchar_t* name; };
+        const Mp3RealCase cases[] = {
+            {kMp3Tone44Mono, kMp3Tone44MonoSize, 44100, 1, 11025, L"real44.mp3"},
+            {kMp3Tone48Stereo, kMp3Tone48StereoSize, 48000, 2, 12000, L"real48.mp3"},
+        };
+        for (const auto& c : cases) {
+            Bytes bytes(c.data, c.data + c.size);
+            const std::wstring path = tmp.file(c.name);
+            CHECK(write_bytes(path, bytes));
+            LocalReader r;
+            CHECK(r.open_private(path.c_str(), static_cast<int64_t>(bytes.size())) == LocalStatus::Ok);
+            LocalDecoder dec;
+            CHECK(dec.open(r, kDecoderMp3) == LocalStatus::Ok);
+            CHECK(dec.kind() == kDecoderMp3 && dec.rate() == c.rate && dec.channels() == c.channels);
+            CHECK(dec.length_frames48() == floor_frames48(c.src_frames, c.rate));
+            CHECK(local_validate_decoder(dec) == LocalStatus::Ok);
+            std::vector<int16_t> ref;
+            CHECK(static_cast<int64_t>(decode_all(dec, dec.length_frames48(), &ref)) == dec.length_frames48());
+            CHECK(ref.size() == static_cast<size_t>(dec.length_frames48()) * 2);
+            CHECK(rms(ref) > 100.0);
+            // Both channels carry real audio (stereo) and the trimmed first/last regions are not silence.
+            double rms_l = 0.0, rms_r = 0.0;
+            for (size_t i = 0; i + 1 < ref.size(); i += 2) {
+                rms_l += static_cast<double>(ref[i]) * ref[i];
+                rms_r += static_cast<double>(ref[i + 1]) * ref[i + 1];
+            }
+            CHECK(rms_l > 1.0 && rms_r > 1.0);
+            if (c.channels == 2) {
+                size_t diff = 0;
+                for (size_t i = 0; i + 1 < ref.size(); i += 2) diff += std::abs(ref[i] - ref[i + 1]) > 4 ? 1 : 0;
+                CHECK(diff > 100);
+            }
+            auto region_rms = [&](int64_t a, int64_t b) {
+                double s = 0.0; size_t n = 0;
+                for (int64_t i = a; i < b && i < static_cast<int64_t>(ref.size() / 2); ++i) {
+                    s += static_cast<double>(ref[static_cast<size_t>(i) * 2]) * ref[static_cast<size_t>(i) * 2];
+                    s += static_cast<double>(ref[static_cast<size_t>(i) * 2 + 1]) * ref[static_cast<size_t>(i) * 2 + 1];
+                    n += 2;
+                }
+                return n ? std::sqrt(s / n) : 0.0;
+            };
+            CHECK(region_rms(0, 64) > 20.0);
+            CHECK(region_rms(dec.length_frames48() - 256, dec.length_frames48()) > 20.0);
+            // Seek windows after the source-aligned anchor match the sequential decode (hour-long ML only? no).
+            const int64_t positions[] = {0, 123, dec.length_frames48() / 2 + 7, dec.length_frames48() - 480};
+            for (int64_t pos : positions) {
+                if (pos < 0 || pos >= dec.length_frames48()) continue;
+                CHECK(dec.seek(pos) == LocalStatus::Ok);
+                const size_t n = static_cast<size_t>(std::min<int64_t>(480, dec.length_frames48() - pos));
+                std::vector<int16_t> got(n * 2, 0);
+                size_t produced = 0;
+                CHECK(dec.read(got.data(), n, &produced) == LocalStatus::Ok && produced == n);
+                const int64_t diff = abs_diff_rms(got, ref, 0, static_cast<size_t>(pos), n);
+                const int64_t lim = std::max<int64_t>(2, static_cast<int64_t>(rms(ref) * 0.001));
+                if (diff > lim) std::printf("  mp3 seek drift pos=%lld diff=%lld lim=%lld\n", (long long)pos,
+                                           (long long)diff, (long long)lim);
+                CHECK(diff <= lim);
+            }
+            xc_media_probe pb{};
+            CHECK(probe_path(path, static_cast<int64_t>(bytes.size()), &pb) == kProbeOk);
+            CHECK(pb.kind == kDecoderMp3 && pb.rate == c.rate && pb.channels == c.channels &&
+                  pb.frames48 == dec.length_frames48());
+
+            // Miscounted Xing frames: G skips the metadata frame, owns the delay/padding trim in the source
+            // domain, and must produce the same presentation PCM and length as the reliable path.
+            Bytes bad = bytes;
+            size_t f0 = 0;
+            if (bad.size() >= 10 && bad[0] == 'I' && bad[1] == 'D' && bad[2] == '3') {
+                const size_t sz = (static_cast<size_t>(bad[6]) << 21) | (static_cast<size_t>(bad[7]) << 14) |
+                                  (static_cast<size_t>(bad[8]) << 7) | bad[9];
+                f0 = 10 + sz + ((bad[5] & 0x10) ? 10 : 0);
+            }
+            CHECK(f0 + 4 < bad.size());
+            const uint8_t b1 = bad[f0 + 1], b2 = bad[f0 + 2], b3 = bad[f0 + 3];
+            const int mode = (b3 >> 6) & 3;
+            const int side = ((b1 >> 3) & 3) == 3 ? (mode == 3 ? 17 : 32) : (mode == 3 ? 9 : 17);
+            const int prot = b1 & 1;
+            const size_t tag_off = f0 + 4 + (prot ? 0 : 2) + side;
+            CHECK(tag_off + 12 < bad.size());
+            const bool is_xing = std::memcmp(bad.data() + tag_off, "Xing", 4) == 0 ||
+                                 std::memcmp(bad.data() + tag_off, "Info", 4) == 0;
+            CHECK(is_xing);
+            const uint32_t flags = (static_cast<uint32_t>(bad[tag_off + 4]) << 24) |
+                                   (static_cast<uint32_t>(bad[tag_off + 5]) << 16) |
+                                   (static_cast<uint32_t>(bad[tag_off + 6]) << 8) | bad[tag_off + 7];
+            CHECK((flags & 1) != 0);
+            uint32_t count = (static_cast<uint32_t>(bad[tag_off + 8]) << 24) |
+                             (static_cast<uint32_t>(bad[tag_off + 9]) << 16) |
+                             (static_cast<uint32_t>(bad[tag_off + 10]) << 8) | bad[tag_off + 11];
+            count += 5;
+            bad[tag_off + 8] = static_cast<uint8_t>((count >> 24) & 0xFF);
+            bad[tag_off + 9] = static_cast<uint8_t>((count >> 16) & 0xFF);
+            bad[tag_off + 10] = static_cast<uint8_t>((count >> 8) & 0xFF);
+            bad[tag_off + 11] = static_cast<uint8_t>(count & 0xFF);
+            const std::wstring badp = tmp.file(L"miscounted.mp3");
+            CHECK(write_bytes(badp, bad));
+            LocalReader br;
+            CHECK(br.open_private(badp.c_str(), static_cast<int64_t>(bad.size())) == LocalStatus::Ok);
+            LocalDecoder bdec;
+            CHECK(bdec.open(br, kDecoderMp3) == LocalStatus::Ok);
+            CHECK(bdec.length_frames48() == dec.length_frames48());
+            CHECK(local_validate_decoder(bdec) == LocalStatus::Ok);
+            std::vector<int16_t> bref;
+            CHECK(static_cast<int64_t>(decode_all(bdec, bdec.length_frames48(), &bref)) == bdec.length_frames48());
+            const int64_t bdiff = abs_diff_rms(ref, bref, 0, 0, static_cast<size_t>(dec.length_frames48()));
+            CHECK(bdiff <= std::max<int64_t>(2, static_cast<int64_t>(rms(ref) * 0.001)));
+        }
+    }
+    // Incomplete nonzero LAME extension (36 bytes required by dr_mp3): rejected by G instead of leaving the
+    // metadata frame in the audio stream while G delegates trim.
+    {
+        Mp3Fixture m = build_mp3(1, 48000, 48000, false, false, true, 1105, 200, 0);
+        CHECK(m.xing && m.xing_reliable);
+        // 48 kHz mono 56 kbps => 168-byte frame; LAME extension starts at 4+17+120=141, leaving 27 bytes.
+        Bytes b;
+        const size_t orig_frame = 144 * 128000 / 48000;
+        CHECK(m.bytes.size() > orig_frame);
+        b.insert(b.end(), m.bytes.begin(), m.bytes.begin() + 168);
+        b[2] = static_cast<uint8_t>((b[2] & 0x0F) | (4 << 4));  // bitrate index 4 = 56 kbps
+        b.insert(b.end(), m.bytes.begin() + static_cast<std::ptrdiff_t>(orig_frame), m.bytes.end());
+        const std::wstring p = tmp.file(L"short_lame.mp3");
+        CHECK(write_bytes(p, b));
+        LocalReader r;
+        CHECK(r.open_private(p.c_str(), static_cast<int64_t>(b.size())) == LocalStatus::Ok);
+        LocalDecoder d;
+        CHECK(d.open(r, kDecoderMp3) == LocalStatus::Invalid);
+    }
+
     // ---- MP3: VBR + ID3v2, no Xing (verified frame-count length) ----
     {
         Mp3Fixture m = build_mp3(1, 44100, 44100 * 4 + 317, true, true, false, 0, 0, 0);
@@ -458,13 +677,15 @@ static void test_local_wav_flac_mp3() {
         int16_t blockbuf[960 * 2];
         CHECK(dec.read(blockbuf, 960, &produced) == LocalStatus::Ok && produced == 960);
     }
-    // MP3 bounded ID3v2 with footer flag (v2.4) skipped using synchsafe length + footer bytes.
+    // MP3 bounded ID3v2.4 with a valid mirrored footer (3DI + version/flags/size) skipped exactly; malformed
+    // zero footers, v2.3 footer flags and mismatched footer fields are rejected (G10).
     {
         Mp3Fixture m = build_mp3(1, 48000, 48000, true, false, false, 0, 0, 0);
         Bytes b = m.bytes;
         b[3] = 4;      // ID3v2.4
         b[5] = 0x10;   // footer present
-        b.insert(b.begin() + 10 + 64, 10, 0);  // 10-byte footer inside the bounded ID3 extent
+        Bytes footer = {'3', 'D', 'I', b[3], b[4], b[5], b[6], b[7], b[8], b[9]};
+        b.insert(b.begin() + 10 + 64, footer.begin(), footer.end());
         const std::wstring path = tmp.file(L"id3footer.mp3");
         CHECK(write_bytes(path, b));
         LocalReader reader;
@@ -473,6 +694,35 @@ static void test_local_wav_flac_mp3() {
         CHECK(dec.open(reader, kDecoderMp3) == LocalStatus::Ok);
         CHECK(dec.length_frames48() == m.frames48);
         CHECK(local_validate_decoder(dec) == LocalStatus::Ok);
+        auto expect_bad = [&](const Bytes& bad, const wchar_t* name) {
+            const std::wstring p = tmp.file(name);
+            CHECK(write_bytes(p, bad));
+            LocalReader r;
+            CHECK(r.open_private(p.c_str(), static_cast<int64_t>(bad.size())) == LocalStatus::Ok);
+            LocalDecoder d;
+            CHECK(d.open(r, kDecoderMp3) == LocalStatus::Invalid);
+        };
+        Bytes zero = m.bytes;
+        zero[3] = 4;
+        zero[5] = 0x10;
+        zero.insert(zero.begin() + 10 + 64, 10, 0);
+        expect_bad(zero, L"id3zero.mp3");
+        Bytes v3 = m.bytes;
+        v3[5] = 0x10;  // footer flag is undefined for ID3v2.3
+        v3.insert(v3.begin() + 10 + 64, 10, 0);
+        expect_bad(v3, L"id3v3footer.mp3");
+        Bytes bad_id = b;
+        bad_id[10 + 64] = 'X';
+        expect_bad(bad_id, L"id3badid.mp3");
+        Bytes bad_ver = b;
+        bad_ver[10 + 64 + 3] = 3;
+        expect_bad(bad_ver, L"id3badver.mp3");
+        Bytes bad_size = b;
+        bad_size[10 + 64 + 9] ^= 1;
+        expect_bad(bad_size, L"id3badsize.mp3");
+        Bytes bad_flags = b;
+        bad_flags[10 + 64 + 5] = 0x00;
+        expect_bad(bad_flags, L"id3badflags.mp3");
     }
     // MP3: unreliable Xing frame count -> sparse verified scan + self trim (one trim step, verified length).
     {
@@ -627,6 +877,51 @@ static void test_local_adts_index() {
         }
     }
 
+    // ---- G16: MPEG-2 ID=1 headers, arbitrary CRC bytes ignored, midstream ID change rejected ----
+    {
+        Bytes id1 = build_adts(aus, rate, channels, false, 1, 0, -1, -1, 1);
+        const std::wstring p1 = tmp.file(L"id1.aac");
+        CHECK(write_bytes(p1, id1));
+        LocalReader r1;
+        CHECK(r1.open_private(p1.c_str(), static_cast<int64_t>(id1.size())) == LocalStatus::Ok);
+        std::shared_ptr<AdtsIndex> idx;
+        CHECK(adts_parse_reader(r1, &idx) == LocalStatus::Ok);
+        if (idx) {
+            CHECK(idx->frame_count == 40 && idx->sample_rate == rate && idx->channels == channels);
+            CHECK(idx->frames[0].header_size == 7 && idx->frames[0].payload_size == au_stereo.size());
+        }
+        const bool lc = (xc_decoder_mask() & static_cast<uint32_t>(kDecoderAdtsLc)) != 0;
+        xc_media_probe pb{};
+        CHECK(probe_path(p1, static_cast<int64_t>(id1.size()), &pb) == (lc ? kProbeOk : kProbeRuntimeMissing));
+        if (lc) {
+            CHECK(pb.kind == kDecoderAdtsLc && pb.rate == rate && pb.channels == channels &&
+                  pb.frames48 == expect_frames48);
+        }
+        // CRC presence only changes header size/payload offset. The two CRC bytes are not validated: mutating
+        // them changes nothing about the extracted raw AUs or the probe/decode outcome.
+        Bytes crc = build_adts(aus, rate, channels, true);
+        const int hdr = 9;
+        const size_t stride = static_cast<size_t>(hdr + au_stereo.size());
+        crc[7] ^= 0x5A;
+        crc[8] ^= 0xA5;
+        crc[stride + 7] ^= 0xFF;
+        crc[stride + 8] ^= 0x00;
+        const std::wstring p2 = tmp.file(L"crcbytes.aac");
+        CHECK(write_bytes(p2, crc));
+        LocalReader r2;
+        CHECK(r2.open_private(p2.c_str(), static_cast<int64_t>(crc.size())) == LocalStatus::Ok);
+        std::shared_ptr<AdtsIndex> idx2;
+        CHECK(adts_parse_reader(r2, &idx2) == LocalStatus::Ok);
+        if (idx2) {
+            CHECK(idx2->frame_count == 40 && idx2->frames[0].header_size == 9);
+            CHECK(idx2->frames[0].payload_offset == 9);
+            CHECK(idx2->frames[0].payload_size == au_stereo.size());
+            CHECK(idx2->frames[1].payload_offset == 9 + au_stereo.size() + 9);
+        }
+        xc_media_probe pb2{};
+        CHECK(probe_path(p2, static_cast<int64_t>(crc.size()), &pb2) == (lc ? kProbeOk : kProbeRuntimeMissing));
+    }
+
     // ---- Malformed / unsupported ADTS ----
     {
         Bytes base = build_adts(aus, rate, channels, false);
@@ -652,6 +947,13 @@ static void test_local_adts_index() {
         Bytes trunc = base;
         trunc.pop_back();
         expect_invalid(trunc);
+        // Changing the MPEG ID (ID=0 -> ID=1) midstream.
+        {
+            Bytes b = base;
+            const size_t second = 7 + au_stereo.size();
+            b[second + 1] ^= 0x08;
+            expect_invalid(b);
+        }
         // Changing sample-frequency index inside the extent.
         {
             Bytes b = base;
@@ -716,10 +1018,22 @@ static void test_local_adts_index() {
                     std::vector<int16_t> decoded;
                     CHECK(static_cast<int64_t>(decode_all(dec, expect, &decoded)) == expect);
                     CHECK(rms(decoded) > 5.0);
-                    CHECK(dec.seek(expect / 2 + 9) == LocalStatus::Ok);
+                    const int64_t spos = expect / 2 + 9;
+                    CHECK(dec.seek(spos) == LocalStatus::Ok);
                     int16_t buf[960 * 2];
                     size_t produced = 0;
                     CHECK(dec.read(buf, 960, &produced) == LocalStatus::Ok && produced == 960);
+                    std::vector<int16_t> got(buf, buf + 960 * 2);
+                    const int64_t diff = abs_diff_rms(got, decoded, 0, static_cast<size_t>(spos), 960);
+                    double wsum = 0.0;
+                    for (size_t i = 0; i < 960 * 2; ++i) {
+                        const double v = decoded[static_cast<size_t>(spos) * 2 + i];
+                        wsum += v * v;
+                    }
+                    const double wrms = std::sqrt(wsum / 1920.0);
+                    const int64_t lim = std::max<int64_t>(2, static_cast<int64_t>(wrms * 0.001));
+                    if (diff > lim) std::printf("  adts seek drift diff=%lld lim=%lld\n", (long long)diff, (long long)lim);
+                    CHECK(diff <= lim);
                 }
             }
             xc_media_probe pb{};
@@ -761,6 +1075,166 @@ static void test_local_adts_index() {
                 int64_t nf_from = -1, nf_to = -1;
                 CHECK(!tr->next_fetch(65536, &nf_from, &nf_to));
             }
+        } else if (full_rig_required()) {
+            std::printf("FAIL full-rig ADTS positive fixture unavailable\n");
+            CHECK(false);
+        } else {
+            std::printf("SKIP encoded ADTS positive fixture unavailable\n");
+        }
+    } else if (full_rig_required()) {
+        std::printf("FAIL full-rig ADTS-LC bit unavailable\n");
+        CHECK(false);
+    }
+
+    // ---- G7: rendering ADTS never creates a private MF context; missing decoder-thread context is a late
+    // typed XC_ERR_STATE failure; context instance changes invalidate cached decoder state; held tracks own
+    // no COM/MF state past engine destruction and remain safe when reattached ----
+    if ((xc_decoder_mask() & static_cast<uint32_t>(kDecoderAdtsLc)) != 0) {
+        local_test::reset_stats();
+        Bytes bytes = build_adts(aus, rate, channels, false);
+        const std::wstring path = tmp.file(L"g7.aac");
+        CHECK(write_bytes(path, bytes));
+        // (a) Scoped ADTS decoder with external context binding: pointer/instance changes report changed.
+        {
+            LocalReader r;
+            CHECK(r.open_private(path.c_str(), static_cast<int64_t>(bytes.size())) == LocalStatus::Ok);
+            std::shared_ptr<AdtsIndex> idx;
+            CHECK(adts_parse_reader(r, &idx) == LocalStatus::Ok);
+            MtaThreadScope scope;
+            CHECK(scope.ok());
+            DecoderContext c1, c2;
+            LocalDecoder dec;
+            CHECK(dec.open_adts_with_index(r, idx, true) == LocalStatus::Ok);
+            CHECK(dec.bind_external_aac_context(&c1));
+            CHECK(!dec.bind_external_aac_context(&c1));
+            CHECK(dec.seek(0) == LocalStatus::Ok);
+            int16_t buf[240 * 2];
+            size_t produced = 0;
+            CHECK(dec.read(buf, 240, &produced) == LocalStatus::Ok && produced == 240);
+            CHECK(dec.bind_external_aac_context(&c2));  // distinct instance id invalidates pending state
+            CHECK(!dec.bind_external_aac_context(&c2));
+            CHECK(dec.seek(0) == LocalStatus::Ok);
+            produced = 0;
+            CHECK(dec.read(buf, 240, &produced) == LocalStatus::Ok && produced == 240);
+            // external-only decoder rejects a null context instead of creating a private one.
+            CHECK(dec.bind_external_aac_context(nullptr));
+            produced = 5;
+            CHECK(dec.read(buf, 16, &produced) != LocalStatus::Ok && produced == 0);
+        }
+        CHECK(aac_test_lease_count() == 0 && aac_test_active_transforms() == 0 &&
+              aac_test_active_samples() == 0 && aac_test_active_buffers() == 0);
+        // (b) Track rendering: null context fails terminally with XC_ERR_STATE and no lease leak.
+        std::shared_ptr<Track> held_track;
+        {
+            auto sh = std::make_shared<Shared>();
+            auto tr = std::make_shared<Track>(81, sh, path, static_cast<int64_t>(bytes.size()), kDecoderAdtsLc);
+            xc_track_info ti{};
+            for (int i = 0; i < 15000; ++i) {
+                tr->info(&ti);
+                if (ti.header_ready || ti.error != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ti.header_ready == 1 && ti.error == 0);
+            CHECK(!tr->decode_some(0, static_cast<int64_t>(aus.size()) * 1024, 25, nullptr));
+            tr->info(&ti);
+            CHECK(ti.error == XC_ERR_STATE);
+            CHECK(aac_test_lease_count() == 0 && aac_test_active_transforms() == 0);
+        }
+        // (c) Replacement of the per-track context after partial decode resumes correctly.
+        {
+            auto sh = std::make_shared<Shared>();
+            auto tr = std::make_shared<Track>(82, sh, path, static_cast<int64_t>(bytes.size()), kDecoderAdtsLc);
+            xc_track_info ti{};
+            for (int i = 0; i < 15000; ++i) {
+                tr->info(&ti);
+                if (ti.header_ready || ti.error != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ti.header_ready == 1 && ti.error == 0);
+            MtaThreadScope scope;
+            CHECK(scope.ok());
+            DecoderContext c1, c2;
+            CHECK(tr->decode_some(0, 9600, 1, &c1));
+            CHECK(tr->orig.first_missing(0, 9600) > 0);
+            {
+                // Finish the first window with c1, then switch to c2: the binding change invalidates the
+                // cached cursor and re-seeks/reconfigures without losing already written PCM.
+                for (int i = 0; i < 20 && tr->orig.first_missing(0, 9600) < 9600; ++i) {
+                    (void)tr->decode_some(0, 9600, 1, &c1);
+                }
+                CHECK(tr->orig.first_missing(0, 9600) == 9600);
+            }
+            const int64_t expect_end = static_cast<int64_t>(aus.size()) * 1024 * 48000 / rate;
+            for (int i = 0; i < 2000; ++i) {
+                if (!tr->decode_some(0, expect_end, 25, &c2)) break;
+            }
+            tr->info(&ti);
+            CHECK(ti.error == 0);
+            CHECK(tr->orig.first_missing(0, expect_end) == expect_end);
+        }
+        CHECK(aac_test_lease_count() == 0 && aac_test_active_transforms() == 0 &&
+              aac_test_active_samples() == 0 && aac_test_active_buffers() == 0);
+        // (d) Failed decoder-thread MTA after successful preparation, then retire/reattach a held track.
+        {
+            Engine e(48000, 0);
+            held_track = std::make_shared<Track>(e.next_track_id(), e.shared(), path,
+                                                 static_cast<int64_t>(bytes.size()), kDecoderAdtsLc);
+            xc_track_info ti{};
+            for (int i = 0; i < 15000; ++i) {
+                held_track->info(&ti);
+                if (ti.header_ready || ti.error != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ti.header_ready == 1 && ti.error == 0);
+            e.test_set_worker_mta_failed(true);
+            e.set_track(held_track, 0);
+            bool failed = false;
+            for (int i = 0; i < 2000; ++i) {
+                if (held_track->has_error()) { failed = true; break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(failed);
+            held_track->info(&ti);
+            CHECK(ti.error == XC_ERR_STATE);
+            CHECK(aac_test_lease_count() == 0 && aac_test_active_transforms() == 0);
+            // Retire and reattach the held track: still a late typed error, never a private context.
+            e.set_track(nullptr, 0);
+            e.set_track(held_track, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            held_track->info(&ti);
+            CHECK(ti.error == XC_ERR_STATE);
+            CHECK(aac_test_lease_count() == 0 && aac_test_active_transforms() == 0);
+            // Another local decoder track remains playable on the same worker (only AAC is unavailable).
+            auto pcm = gen_pcm(1, 48000, 9600);
+            Bytes wav = build_wav(pcm.data(), 1, 48000, 9600, 16, 1);
+            const std::wstring wpath = tmp.file(L"g7.wav");
+            CHECK(write_bytes(wpath, wav));
+            auto wavt = std::make_shared<Track>(e.next_track_id(), e.shared(), wpath,
+                                                static_cast<int64_t>(wav.size()), kDecoderWav);
+            for (int i = 0; i < 15000; ++i) {
+                wavt->info(&ti);
+                if (ti.header_ready || ti.error != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ti.header_ready == 1 && ti.error == 0);
+            e.set_track(wavt, 0);
+            bool wav_ok = false;
+            for (int i = 0; i < 3000; ++i) {
+                if (wavt->orig.first_missing(0, 9600) == 9600) { wav_ok = true; break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(wav_ok);
+            e.stop();
+        }
+        // Ownership past engine destruction: the held ADTS track owns no MF/COM context and stays queryable;
+        // releasing it closes its reader.
+        {
+            xc_track_info ti{};
+            held_track->info(&ti);
+            CHECK(ti.error == XC_ERR_STATE);
+            CHECK(aac_test_lease_count() == 0 && aac_test_active_transforms() == 0);
+            held_track.reset();
+            CHECK(local_test::active_readers() == 0);
         }
     }
 
@@ -783,6 +1257,24 @@ static void test_local_adts_index() {
             LocalDecoder dec;
             CHECK(dec.open(r, kDecoderAdtsLc) == LocalStatus::Ok);
             CHECK(local_validate_decoder(dec) == LocalStatus::Runtime);
+        }
+        // G4/G5/G17 async contract: a compiled kind whose runtime capability is unavailable still returns a
+        // handle whose worker publishes the typed runtime-missing cause (XC_ERR_STATE).
+        {
+            xc_engine* xe = xc_engine_create(48000, 0);
+            CHECK(xe != nullptr);
+            if (xe) {
+                xc_track* t = xc_track_create_cached(xe, path.c_str(), static_cast<int64_t>(bytes.size()),
+                                                     kDecoderAdtsLc);
+                CHECK(t != nullptr);
+                if (t) {
+                    xc_track_info ti{};
+                    CHECK(wait_ready(t, &ti));
+                    CHECK(ti.header_ready == 0 && ti.error == XC_ERR_STATE);
+                    xc_track_release(t);
+                }
+                xc_engine_destroy(xe);
+            }
         }
         aac_test_set_factory_failure(false);
         (void)au_mono;
@@ -821,8 +1313,21 @@ static void test_ogg_opus_timeline() {
     {
         LocalReader r;
         CHECK(r.open_private(path.c_str(), static_cast<int64_t>(fx.bytes.size())) == LocalStatus::Ok);
+        // G14: sparse seek anchors are built during validation (2 s stream => anchors every 0.5 s).
+        {
+            OggStream vs;
+            CHECK(ogg_parse_stream(r, 2, &vs) == LocalStatus::Ok);
+            OggOpusInfo oi;
+            CHECK(ogg_validate_opus(r, vs, &oi) == LocalStatus::Ok);
+            CHECK(vs.anchors.size() >= 3 && vs.anchors.size() <= 8);
+            CHECK(vs.anchors.front().sample == 0);
+            CHECK(vs.anchors.front().page_offset > 0 && vs.anchors.front().body_offset > 27);
+            CHECK(oi.granule_origin == 0);
+            CHECK(oi.normalized_final_granule == fx.final_granule);
+        }
         LocalDecoder dec;
-        CHECK(dec.open(r, kDecoderOggOpus) == LocalStatus::Ok);
+        const LocalStatus oost = dec.open(r, kDecoderOggOpus);
+        CHECK(oost == LocalStatus::Ok);
         CHECK(dec.kind() == kDecoderOggOpus);
         CHECK(dec.rate() == 48000 && dec.channels() == 2);
         CHECK(dec.length_frames48() == fx.frames48);
@@ -849,13 +1354,20 @@ static void test_ogg_opus_timeline() {
             if (pos == 0) {
                 CHECK(std::memcmp(got.data(), reference.data(), n * 2 * sizeof(int16_t)) == 0);
             } else {
+                // §3.3: >= 60 dB SNR after preroll against the aligned sequential reference window.
                 const int64_t rms_diff = abs_diff_rms(got, reference, 0, static_cast<size_t>(pos), n);
-                const double ref_rms = rms(reference);
-                if (rms_diff > static_cast<int64_t>(ref_rms * 0.5) + 250) {
-                    std::printf("  opus seek drift pos=%lld rms_diff=%lld ref_rms=%.1f\n", (long long)pos,
-                                (long long)rms_diff, ref_rms);
+                double wsum = 0.0;
+                for (size_t i = 0; i < n * 2; ++i) {
+                    const double v = reference[static_cast<size_t>(pos) * 2 + i];
+                    wsum += v * v;
                 }
-                CHECK(rms_diff <= static_cast<int64_t>(ref_rms * 0.5) + 250);
+                const double window_rms = std::sqrt(wsum / static_cast<double>(n * 2));
+                const int64_t lim = std::max<int64_t>(2, static_cast<int64_t>(window_rms * 0.001));
+                if (rms_diff > lim) {
+                    std::printf("  opus seek drift pos=%lld rms_diff=%lld lim=%lld window_rms=%.1f\n", (long long)pos,
+                                (long long)rms_diff, (long long)lim, window_rms);
+                }
+                CHECK(rms_diff <= lim);
             }
         }
         // Repeated forward/backward seeks do not drift the remaining interval length and never double-subtract
@@ -1048,6 +1560,179 @@ static void test_ogg_opus_timeline() {
             expect_bad(b, LocalStatus::Invalid);
         }
     }
+
+    // ---- G13: 30 ms multi-frame packets, 80 ms packets, cropped granule origin, split tags and illegal
+    // offsets ----
+    {
+        const std::wstring cpath = tmp.file(L"g13.opus");
+        auto expect_open = [&](const Bytes& b, LocalStatus want) {
+            CHECK(!b.empty());
+            CHECK(write_bytes(cpath, b));
+            LocalReader r;
+            CHECK(r.open_private(cpath.c_str(), static_cast<int64_t>(b.size())) == LocalStatus::Ok);
+            LocalDecoder d;
+            CHECK(d.open(r, 0) == want);
+            if (want != LocalStatus::Ok) {
+                xc_media_probe pb{};
+                CHECK(probe_path(cpath, static_cast<int64_t>(b.size()), &pb) != kProbeOk);
+            }
+        };
+        auto decode_stream = [&](const Bytes& b, int channels, int64_t expect_len, std::vector<int16_t>* pcm) {
+            CHECK(!b.empty());
+            CHECK(write_bytes(cpath, b));
+            LocalReader r;
+            CHECK(r.open_private(cpath.c_str(), static_cast<int64_t>(b.size())) == LocalStatus::Ok);
+            LocalDecoder d;
+            const LocalStatus st = d.open(r, kDecoderOggOpus);
+            CHECK(st == LocalStatus::Ok);
+            if (st != LocalStatus::Ok) return;
+            CHECK(d.rate() == 48000 && d.channels() == channels);
+            CHECK(d.length_frames48() == expect_len);
+            CHECK(local_validate_decoder(d) == LocalStatus::Ok);
+            if (pcm) {
+                pcm->clear();
+                CHECK(static_cast<int64_t>(decode_all(d, expect_len, pcm)) == expect_len);
+                CHECK(pcm->size() == static_cast<size_t>(expect_len) * 2);
+                CHECK(rms(*pcm) > 20.0);
+            }
+            xc_media_probe pb{};
+            CHECK(probe_path(cpath, static_cast<int64_t>(b.size()), &pb) == kProbeOk);
+            CHECK(pb.kind == kDecoderOggOpus && pb.channels == channels && pb.frames48 == expect_len);
+        };
+        // 30 ms = three 10 ms frames in one code-3 VBR packet (duration 1440 samples, not a single-frame size).
+        {
+            std::vector<Bytes> raw = opus_encode_packets(2, 480, 6);
+            CHECK(raw.size() == 6);
+            std::vector<Bytes> pk;
+            std::vector<int> dur;
+            for (int i = 0; i < 2; ++i) {
+                std::vector<Bytes> three = {raw[static_cast<size_t>(i * 3)], raw[static_cast<size_t>(i * 3 + 1)],
+                                            raw[static_cast<size_t>(i * 3 + 2)]};
+                Bytes p = opus_pack_code3(three);
+                CHECK(!p.empty());
+                CHECK(opus_packet_get_nb_samples(p.data(), static_cast<opus_int32>(p.size()), 48000) == 1440);
+                pk.push_back(std::move(p));
+                dur.push_back(1440);
+            }
+            OpusCustomOptions opt;
+            opt.channels = 2;
+            opt.pre_skip = 312;
+            OpusFixture cf = build_ogg_opus_custom(pk, dur, 100, 0x30u, opt);
+            const int64_t expect_len = 2880 - 100 - 312;
+            decode_stream(cf.bytes, 2, expect_len, nullptr);
+        }
+        // 80 ms single-frame packets.
+        {
+            std::vector<Bytes> raw = opus_encode_packets(2, 3840, 3);
+            CHECK(raw.size() == 3);
+            std::vector<int> dur;
+            for (const auto& p : raw) dur.push_back(opus_packet_get_nb_samples(p.data(), static_cast<opus_int32>(p.size()), 48000));
+            CHECK(dur[0] == 3840);
+            OpusCustomOptions opt;
+            opt.channels = 2;
+            opt.pre_skip = 312;
+            OpusFixture cf = build_ogg_opus_custom(raw, dur, 200, 0x80u, opt);
+            const int64_t expect_len = 3 * 3840 - 200 - 312;
+            decode_stream(cf.bytes, 2, expect_len, nullptr);
+        }
+        // Cropped initial granule origin: identical decoded PCM and normalized length for origin 0 and > 0.
+        {
+            std::vector<Bytes> raw = opus_encode_packets(2, 1920, 5);
+            CHECK(raw.size() == 5);
+            std::vector<int> dur(5, 1920);
+            OpusCustomOptions plain;
+            plain.channels = 2;
+            plain.pre_skip = 312;
+            OpusFixture f0 = build_ogg_opus_custom(raw, dur, 200, 0x41u, plain);
+            OpusCustomOptions crop = plain;
+            crop.granule_origin = 7777;
+            OpusFixture fc = build_ogg_opus_custom(raw, dur, 200, 0x42u, crop);
+            const int64_t expect_len = 5 * 1920 - 200 - 312;
+            std::vector<int16_t> p0, pc;
+            decode_stream(f0.bytes, 2, expect_len, &p0);
+            decode_stream(fc.bytes, 2, expect_len, &pc);
+            CHECK(p0.size() == pc.size() && !p0.empty());
+            CHECK(std::memcmp(p0.data(), pc.data(), p0.size() * sizeof(int16_t)) == 0);
+            // Single EOS audio page with granule smaller than decoded samples (origin derived as 0) is valid.
+            std::vector<Bytes> one = opus_encode_packets(2, 960, 1);
+            CHECK(one.size() == 1);
+            std::vector<int> one_dur(1, 960);
+            OpusFixture f1 = build_ogg_opus_custom(one, one_dur, 200, 0x43u, plain);
+            decode_stream(f1.bytes, 2, 960 - 200 - 312, nullptr);
+            // Split OpusTags across two pages (finishes its own page) is valid.
+            OpusCustomOptions split = plain;
+            split.tags_split = true;
+            OpusFixture fs = build_ogg_opus_custom(raw, dur, 200, 0x44u, split);
+            decode_stream(fs.bytes, 2, expect_len, nullptr);
+            // Illegal variants.
+            OpusCustomOptions share = plain;
+            share.tags_share_audio = true;
+            expect_open(build_ogg_opus_custom(raw, dur, 200, 0x45u, share).bytes, LocalStatus::Invalid);
+            OpusCustomOptions badtag = plain;
+            badtag.tags_bad_granule = true;
+            expect_open(build_ogg_opus_custom(raw, dur, 200, 0x46u, badtag).bytes, LocalStatus::Invalid);
+            OpusCustomOptions cont = plain;
+            cont.first_audio_continued = true;
+            expect_open(build_ogg_opus_custom(raw, dur, 200, 0x47u, cont).bytes, LocalStatus::Invalid);
+            OpusCustomOptions noeos = plain;
+            noeos.no_eos = true;
+            expect_open(build_ogg_opus_custom(raw, dur, 200, 0x48u, noeos).bytes, LocalStatus::Invalid);
+            OpusCustomOptions small_gran = plain;
+            small_gran.first_granule_too_small = true;
+            expect_open(build_ogg_opus_custom(raw, dur, 200, 0x49u, small_gran).bytes, LocalStatus::Invalid);
+            OpusCustomOptions big_eos = plain;
+            big_eos.eos_granule_override = 5 * 1920 + 100;
+            expect_open(build_ogg_opus_custom(raw, dur, 0, 0x4Au, big_eos).bytes, LocalStatus::Invalid);
+            OpusCustomOptions low_eos = plain;
+            low_eos.eos_granule_override = 5 * 1920 - 3000;  // below previous audio page granule
+            expect_open(build_ogg_opus_custom(raw, dur, 0, 0x4Bu, low_eos).bytes, LocalStatus::Invalid);
+            OpusCustomOptions huge_trim = plain;
+            huge_trim.eos_granule_override = 5 * 1920 - 2500;  // end trim larger than last packet
+            expect_open(build_ogg_opus_custom(raw, dur, 0, 0x4Cu, huge_trim).bytes, LocalStatus::Invalid);
+        }
+        // G14: high page count stream keeps sparse anchors and bounded index memory; seek near end is O(log n).
+        {
+            std::vector<Bytes> raw = opus_encode_packets(1, 480, 300);
+            CHECK(raw.size() == 300);
+            std::vector<int> dur(300, 480);
+            OpusCustomOptions opt;
+            opt.channels = 1;
+            opt.pre_skip = 312;
+            OpusFixture many = build_ogg_opus_custom(raw, dur, 0, 0x60u, opt);
+            CHECK(!many.bytes.empty());
+            const std::wstring mp = tmp.file(L"pages.opus");
+            CHECK(write_bytes(mp, many.bytes));
+            local_test::reset_stats();
+            {
+                LocalReader r;
+                CHECK(r.open_private(mp.c_str(), static_cast<int64_t>(many.bytes.size())) == LocalStatus::Ok);
+                {
+                    OggStream vs;
+                    CHECK(ogg_parse_stream(r, 2, &vs) == LocalStatus::Ok);
+                    OggOpusInfo oi;
+                    CHECK(ogg_validate_opus(r, vs, &oi) == LocalStatus::Ok);
+                    CHECK(vs.anchors.size() >= 4 && vs.anchors.size() <= 12);
+                    CHECK(vs.index_bytes() < 16384);
+                }
+                LocalDecoder d;
+                CHECK(d.open(r, kDecoderOggOpus) == LocalStatus::Ok);
+                CHECK(local_test::active_index_bytes() > 0);
+                CHECK(local_test::peak_index_bytes() >= local_test::active_index_bytes());
+                CHECK(local_test::peak_index_bytes() < 65536);
+                const int64_t tail = d.length_frames48() - 700;
+                CHECK(d.seek(tail) == LocalStatus::Ok);
+                int16_t buf[400 * 2];
+                size_t produced = 0;
+                CHECK(d.read(buf, 400, &produced) == LocalStatus::Ok && produced == 400);
+                CHECK(d.seek(d.length_frames48()) == LocalStatus::Ok);
+                CHECK(local_test::active_opus_decoders() == 1);
+            }
+            CHECK(local_test::active_index_bytes() == 0);
+            CHECK(local_test::active_opus_decoders() == 0);
+            CHECK(local_test::active_readers() == 0);
+            local_test::reset_stats();
+        }
+    }
 #else
     report_skip_or_fail_suite("Ogg Opus timeline gate (Windows only)");
 #endif
@@ -1065,6 +1750,12 @@ static void test_ogg_vorbis_gate() {
     const uint32_t mask = xc_decoder_mask();
     const bool enabled = vorbis_compiled() && vorbis_self_test();
     if (!enabled) {
+        // G17: XMUSIC_REQUIRE_FULL_RIG=1 requires the real Vorbis positive path; the distinct reduced build
+        // (XCORE_WITH_VORBIS=OFF) keeps this unsupported branch.
+        if (full_rig_required()) {
+            std::printf("FAIL full-rig requires the Vorbis positive gate\n");
+            CHECK(false);
+        }
         CHECK((mask & static_cast<uint32_t>(kDecoderOggVorbis)) == 0);
         Bytes vb = build_ogg_vorbis(1, 48000, 9, 1024);
         const std::wstring path = tmp.file(L"unsupported.ogg");
@@ -1084,7 +1775,7 @@ static void test_ogg_vorbis_gate() {
     local_test::reset_stats();
     {
         Bytes vb = build_ogg_vorbis(1, 48000, 9, 1024);
-        const std::wstring path = tmp.file(L"silent48.ogg");
+        const std::wstring path = tmp.file(L"framed48.ogg");
         CHECK(write_bytes(path, vb));
         {
             LocalReader r;
@@ -1122,6 +1813,87 @@ static void test_ogg_vorbis_gate() {
         CHECK(pb.kind == kDecoderOggVorbis && pb.rate == 48000 && pb.channels == 1 && pb.frames48 == 1024);
         // Probe releases its mapping before returning.
         CHECK(local_test::active_mappings() == 0);
+    }
+
+    // ---- G11/G16: ffmpeg/libvorbis-generated non-silent streams (real setup tables + framing bit) ----
+    {
+        struct VorbisRealCase {
+            const uint8_t* data;
+            size_t size;
+            int rate;
+            int channels;
+            int src_frames;
+            const wchar_t* name;
+        };
+        const VorbisRealCase cases[] = {
+            {kVorbisTone44Mono, kVorbisTone44MonoSize, 44100, 1, 11025, L"real44.ogg"},
+            {kVorbisTone48Stereo, kVorbisTone48StereoSize, 48000, 2, 12000, L"real48.ogg"},
+        };
+        for (const auto& c : cases) {
+            Bytes bytes(c.data, c.data + c.size);
+            const std::wstring path = tmp.file(c.name);
+            CHECK(write_bytes(path, bytes));
+            const int64_t expect = floor_frames48(c.src_frames, c.rate);
+            LocalReader r;
+            CHECK(r.open_private(path.c_str(), static_cast<int64_t>(bytes.size())) == LocalStatus::Ok);
+            LocalDecoder dec;
+            CHECK(dec.open(r, kDecoderOggVorbis) == LocalStatus::Ok);
+            CHECK(dec.kind() == kDecoderOggVorbis && dec.rate() == c.rate && dec.channels() == c.channels);
+            CHECK(dec.length_frames48() == expect);
+            CHECK(local_validate_decoder(dec) == LocalStatus::Ok);
+            std::vector<int16_t> ref;
+            CHECK(static_cast<int64_t>(decode_all(dec, expect, &ref)) == expect);
+            CHECK(ref.size() == static_cast<size_t>(expect) * 2);
+            CHECK(rms(ref) > 100.0);
+            double rms_l = 0.0, rms_r = 0.0;
+            for (size_t i = 0; i + 1 < ref.size(); i += 2) {
+                rms_l += static_cast<double>(ref[i]) * ref[i];
+                rms_r += static_cast<double>(ref[i + 1]) * ref[i + 1];
+            }
+            CHECK(rms_l > 1.0 && rms_r > 1.0);
+            if (c.channels == 2) {
+                size_t diff = 0;
+                for (size_t i = 0; i + 1 < ref.size(); i += 2) diff += std::abs(ref[i] - ref[i + 1]) > 4 ? 1 : 0;
+                CHECK(diff > 100);
+            }
+            auto region_rms = [&](int64_t a, int64_t b) {
+                double s = 0.0; size_t n = 0;
+                for (int64_t i = a; i < b && i < static_cast<int64_t>(ref.size() / 2); ++i) {
+                    s += static_cast<double>(ref[static_cast<size_t>(i) * 2]) * ref[static_cast<size_t>(i) * 2];
+                    s += static_cast<double>(ref[static_cast<size_t>(i) * 2 + 1]) * ref[static_cast<size_t>(i) * 2 + 1];
+                    n += 2;
+                }
+                return n ? std::sqrt(s / n) : 0.0;
+            };
+            CHECK(region_rms(0, 64) > 20.0);
+            CHECK(region_rms(expect - 256, expect) > 20.0);
+            const int64_t positions[] = {0, 137, expect / 2 + 5, expect - 500};
+            for (int64_t pos : positions) {
+                if (pos < 0 || pos >= expect) continue;
+                CHECK(dec.seek(pos) == LocalStatus::Ok);
+                const size_t n = static_cast<size_t>(std::min<int64_t>(480, expect - pos));
+                std::vector<int16_t> got(n * 2, 0);
+                size_t produced = 0;
+                CHECK(dec.read(got.data(), n, &produced) == LocalStatus::Ok && produced == n);
+                const int64_t rms_diff = abs_diff_rms(got, ref, 0, static_cast<size_t>(pos), n);
+                double wsum = 0.0;
+                for (size_t i = 0; i < n * 2; ++i) {
+                    const double v = ref[static_cast<size_t>(pos) * 2 + i];
+                    wsum += v * v;
+                }
+                const double window_rms = std::sqrt(wsum / static_cast<double>(n * 2));
+                const int64_t lim = std::max<int64_t>(2, static_cast<int64_t>(window_rms * 0.001));
+                if (rms_diff > lim) {
+                    std::printf("  vorbis seek drift pos=%lld diff=%lld lim=%lld\n", (long long)pos,
+                                (long long)rms_diff, (long long)lim);
+                }
+                CHECK(rms_diff <= lim);
+            }
+            xc_media_probe pb{};
+            CHECK(probe_path(path, static_cast<int64_t>(bytes.size()), &pb) == kProbeOk);
+            CHECK(pb.kind == kDecoderOggVorbis && pb.rate == c.rate && pb.channels == c.channels &&
+                  pb.frames48 == expect);
+        }
     }
 
     // ---- 44.1 kHz stereo via A's absolute-grid converter (non-48k path) ----
@@ -1185,9 +1957,39 @@ static void test_ogg_vorbis_gate() {
         // A WAV opened with auto-detect is still WAV (kind detection is by magic, never suffix).
         LocalDecoder d4;
         CHECK(d4.open(r3, 0) == LocalStatus::Ok && d4.kind() == kDecoderWav);
+
+        // G11: CRC-valid Vorbis with the old malformed setup (zero framing bit) is rejected by the bounded
+        // setup validator in both ogg_validate_vorbis and the full decoder/probe path.
+        Bytes noframe = build_ogg_vorbis(1, 48000, 9, 1024, 0x12345678u, false);
+        const std::wstring p4 = tmp.file(L"noframing.ogg");
+        CHECK(write_bytes(p4, noframe));
+        LocalReader rv;
+        CHECK(rv.open_private(p4.c_str(), static_cast<int64_t>(noframe.size())) == LocalStatus::Ok);
+        {
+            OggStream vs;
+            CHECK(ogg_parse_stream(rv, 3, &vs) == LocalStatus::Ok);  // CRCs/lacing/granules valid
+            OggVorbisInfo vi;
+            CHECK(ogg_validate_vorbis(vs, &vi) == LocalStatus::Invalid);
+        }
+        LocalReader r4;
+        CHECK(r4.open_private(p4.c_str(), static_cast<int64_t>(noframe.size())) == LocalStatus::Ok);
+        LocalDecoder d5;
+        CHECK(d5.open(r4, kDecoderOggVorbis) == LocalStatus::Invalid);
+        xc_media_probe pb_nf{};
+        CHECK(probe_path(p4, static_cast<int64_t>(noframe.size()), &pb_nf) == kProbeInvalid);
+        // Builder parity: the framed variant differs only by the mandatory setup framing bit + page CRC.
+        Bytes framed = build_ogg_vorbis(1, 48000, 9, 1024);
+        CHECK(framed.size() == noframe.size());
+        const std::vector<size_t> foffs = ogg_page_offsets(framed);
+        const std::vector<size_t> noffs = ogg_page_offsets(noframe);
+        CHECK(foffs.size() == 4 && noffs.size() == 4);
+        size_t differing = 0;
+        for (size_t i = 0; i < framed.size(); ++i) differing += framed[i] != noframe[i] ? 1 : 0;
+        CHECK(differing >= 1);
     }
 
-    // ---- In-page/leaf failure: error is typed and the mapping/view is released promptly ----
+    // ---- G15: mapped in-page fault (real EXCEPTION_IN_PAGE_ERROR raised inside the protected stb leaf
+    // call, caught only by the mapped-fault SEH filter) maps to Io and releases the mapping/view promptly ----
     {
         Bytes vb = build_ogg_vorbis(1, 48000, 9, 1024);
         const std::wstring path = tmp.file(L"fault.ogg");
@@ -1203,13 +2005,138 @@ static void test_ogg_vorbis_gate() {
             int16_t buf[128 * 2];
             size_t produced = 0;
             const LocalStatus st = dec.read(buf, 128, &produced);
-            CHECK(st == LocalStatus::Error || st == LocalStatus::Io);
+            CHECK(st == LocalStatus::Io);
             CHECK(produced == 0);
             CHECK(local_test::active_mappings() == 0);
             CHECK(local_test::active_vorbis_decoders() == 0);
         }
         local_test::set_vorbis_fault_after(0);
         CHECK(local_test::active_mappings() == 0);
+    }
+
+    // ---- G12: concurrent first opens, mask/self-test refreshes, probes and seeks on the shared stb table ----
+    {
+        Bytes sb = build_ogg_vorbis(1, 48000, 9, 1024);
+        const std::wstring spath = tmp.file(L"stress.ogg");
+        CHECK(write_bytes(spath, sb));
+        local_test::reset_stats();
+        constexpr int kThreads = 4;
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<int> errors{0};
+        std::vector<std::thread> ths;
+        for (int t = 0; t < kThreads; ++t) {
+            ths.emplace_back([&, t] {
+                ready.fetch_add(1);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                for (int it = 0; it < 12 && errors.load(std::memory_order_relaxed) == 0; ++it) {
+                    const uint32_t m = xc_decoder_mask();
+                    if ((m & static_cast<uint32_t>(kDecoderOggVorbis)) == 0) {
+                        errors.fetch_add(1);
+                        break;
+                    }
+                    LocalReader r;
+                    if (r.open_private(spath.c_str(), static_cast<int64_t>(sb.size())) != LocalStatus::Ok) {
+                        errors.fetch_add(1);
+                        break;
+                    }
+                    LocalDecoder d;
+                    if (d.open(r, kDecoderOggVorbis) != LocalStatus::Ok) {
+                        errors.fetch_add(1);
+                        break;
+                    }
+                    std::vector<int16_t> pcm;
+                    if (static_cast<int64_t>(decode_all(d, 1024, &pcm)) != 1024) {
+                        errors.fetch_add(1);
+                        break;
+                    }
+                    if (d.seek((t * 97 + it * 31) % 800) != LocalStatus::Ok) {
+                        errors.fetch_add(1);
+                        break;
+                    }
+                    int16_t b[128 * 2];
+                    size_t got = 0;
+                    if (d.read(b, 128, &got) != LocalStatus::Ok || got != 128) {
+                        errors.fetch_add(1);
+                        break;
+                    }
+                    if ((it % 3) == 0) {
+                        xc_media_probe pb{};
+                        if (probe_path(spath, static_cast<int64_t>(sb.size()), &pb) != kProbeOk) {
+                            errors.fetch_add(1);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != kThreads) std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (auto& th : ths) th.join();
+        CHECK(errors.load() == 0);
+        CHECK(local_test::active_mappings() == 0);
+        CHECK(local_test::active_vorbis_decoders() == 0);
+        CHECK(local_test::active_readers() == 0);
+        local_test::reset_stats();
+    }
+
+    // ---- G4: transient self-test failure withdraws Vorbis from mask/probe with a typed runtime cause and
+    // recovers fresh on the next probe/mask refresh (nothing is cached permanently) ----
+    {
+        Bytes vb(kVorbisTone44Mono, kVorbisTone44Mono + kVorbisTone44MonoSize);
+        const std::wstring vp = tmp.file(L"transient.ogg");
+        CHECK(write_bytes(vp, vb));
+        local_test::set_vorbis_selftest_failure(true);
+        const uint32_t m0 = xc_decoder_mask();
+        CHECK((m0 & static_cast<uint32_t>(kDecoderOggVorbis)) == 0);
+        CHECK((m0 & static_cast<uint32_t>(kDecoderOggOpus)) != 0);
+        xc_media_probe pb{};
+        CHECK(probe_path(vp, static_cast<int64_t>(vb.size()), &pb) == kProbeRuntimeMissing);
+        {
+            LocalReader r;
+            CHECK(r.open_private(vp.c_str(), static_cast<int64_t>(vb.size())) == LocalStatus::Ok);
+            LocalDecoder d;
+            CHECK(d.open(r, kDecoderOggVorbis) == LocalStatus::Runtime);
+        }
+        {
+            xc_engine* xe = xc_engine_create(48000, 0);
+            CHECK(xe != nullptr);
+            if (xe) {
+                xc_track* t = xc_track_create_cached(xe, vp.c_str(), static_cast<int64_t>(vb.size()),
+                                                     kDecoderOggVorbis);
+                CHECK(t != nullptr);
+                if (t) {
+                    xc_track_info ti{};
+                    CHECK(wait_ready(t, &ti));
+                    CHECK(ti.header_ready == 0 && ti.error == XC_ERR_STATE);
+                    xc_track_release(t);
+                }
+                xc_engine_destroy(xe);
+            }
+        }
+        local_test::set_vorbis_selftest_failure(false);
+        CHECK((xc_decoder_mask() & static_cast<uint32_t>(kDecoderOggVorbis)) != 0);
+        CHECK(probe_path(vp, static_cast<int64_t>(vb.size()), &pb) == kProbeOk);
+        {
+            xc_engine* xe = xc_engine_create(48000, 0);
+            CHECK(xe != nullptr);
+            if (xe) {
+                xc_track* t = xc_track_create_cached(xe, vp.c_str(), static_cast<int64_t>(vb.size()),
+                                                     kDecoderOggVorbis);
+                CHECK(t != nullptr);
+                if (t) {
+                    xc_track_info ti{};
+                    CHECK(wait_ready(t, &ti));
+                    CHECK(ti.header_ready == 1 && ti.error == 0);
+                    CHECK(ti.duration_samples == floor_frames48(11025, 44100));
+                    xc_track_release(t);
+                }
+                xc_engine_destroy(xe);
+            }
+        }
+        CHECK(local_test::active_mappings() == 0 && local_test::active_vorbis_decoders() == 0 &&
+              local_test::active_readers() == 0);
+        local_test::reset_stats();
     }
 #else
     report_skip_or_fail_suite("Ogg Vorbis gate (Windows only)");
@@ -1289,40 +2216,91 @@ static void test_local_handoff_and_delete() {
                 CHECK(first->orig_read(firstLen - 16, tail, 32) == 32);
                 for (int i = 16 * 2; i < 32 * 2; ++i) CHECK(tail[i] == 0);
             }
-            e.play(0);
-            std::vector<float> out(2 * 960);
-            int changed = 0, ended = 0;
-            int64_t changed_id = 0, ended_id = 0;
-            int audible_blocks = 0;
-            bool paused = false;
-            for (int block = 0; block < 12000 && ended == 0; ++block) {
-                e.render(out.data(), 960);
-                int nz = 0;
-                for (float v : out) nz += std::fabs(v) > 1e-5f ? 1 : 0;
-                if (nz > 100) ++audible_blocks;
-                xc_event ev{};
-                while (e.poll_event(&ev)) {
-                    if (ev.type == XC_EV_TRACK_CHANGED) {
-                        ++changed;
-                        changed_id = ev.track_id;
-                    } else if (ev.type == XC_EV_TRACK_ENDED) {
-                        ++ended;
-                        ended_id = ev.track_id;
+            // Sequential reference PCM for both tracks (source-rate decode -> absolute 48 kHz grid).
+            std::vector<int16_t> ref1(static_cast<size_t>(firstLen) * 2), ref2(static_cast<size_t>(secondLen) * 2);
+            CHECK(first->orig_read(0, ref1.data(), firstLen) == firstLen);
+            CHECK(second->orig_read(0, ref2.data(), secondLen) == secondLen);
+            auto run_gapless_render = [&](const char* label) {
+                std::vector<float> out(2 * 960);
+                std::vector<float> all;
+                all.reserve(static_cast<size_t>(firstLen + secondLen + 1920) * 2);
+                int changed = 0, ended = 0;
+                int64_t changed_id = 0, ended_id = 0;
+                int audible_blocks = 0;
+                const int64_t total_frames = firstLen + secondLen;
+                const int max_blocks = static_cast<int>((total_frames + 960) / 960) + 16;
+                for (int block = 0; block < max_blocks && ended == 0; ++block) {
+                    e.render(out.data(), 960);
+                    int nz = 0;
+                    for (float v : out) nz += std::fabs(v) > 1e-5f ? 1 : 0;
+                    if (nz > 100) ++audible_blocks;
+                    all.insert(all.end(), out.begin(), out.end());
+                    xc_event ev{};
+                    while (e.poll_event(&ev)) {
+                        if (ev.type == XC_EV_TRACK_CHANGED) {
+                            ++changed;
+                            changed_id = ev.track_id;
+                        } else if (ev.type == XC_EV_TRACK_ENDED) {
+                            ++ended;
+                            ended_id = ev.track_id;
+                        }
+                    }
+                    // Let the async EQ worker keep up with the manual render loop.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(changed == 1);
+                CHECK(ended == 1);
+                CHECK(changed_id == second->id);
+                CHECK(ended_id == second->id);
+                CHECK(audible_blocks > 100);
+                CHECK(all.size() >= static_cast<size_t>(total_frames) * 2);
+                // Compare every rendered boundary sample from after the 15 ms fade-in through the exact last
+                // sample of the second track: no dropped tail, inserted silence or stale EQ output.
+                size_t mismatches = 0;
+                for (int64_t i = 720; i < total_frames; ++i) {
+                    double el, er;
+                    if (i < firstLen) {
+                        el = ref1[static_cast<size_t>(i) * 2] / 32768.0;
+                        er = ref1[static_cast<size_t>(i) * 2 + 1] / 32768.0;
+                    } else {
+                        const int64_t j = i - firstLen;
+                        el = ref2[static_cast<size_t>(j) * 2] / 32768.0;
+                        er = ref2[static_cast<size_t>(j) * 2 + 1] / 32768.0;
+                    }
+                    const size_t o = static_cast<size_t>(i) * 2;
+                    if (std::fabs(all[o] - el) > 1e-6f || std::fabs(all[o + 1] - er) > 1e-6f) {
+                        if (mismatches < 4) {
+                            std::printf("  render mismatch %s frame=%lld got=(%.6f,%.6f) want=(%.6f,%.6f)\n", label,
+                                        (long long)i, all[o], all[o + 1], el, er);
+                        }
+                        ++mismatches;
                     }
                 }
-                if (changed == 1 && !paused) {
-                    paused = true;
-                    e.pause(0);
-                    e.render(out.data(), 960);
-                    e.play(0);
+                if (mismatches != 0) std::printf("  render mismatches %s: %zu\n", label, mismatches);
+                CHECK(mismatches == 0);
+                e.render(out.data(), 960);
+                for (float v : out) CHECK(std::fabs(v) < 1e-7f);
+            };
+            e.play(0);
+            run_gapless_render("flat");
+            e.stop();
+            // Active EQ path: an identity 64-tap FIR still goes through the FIR worker, routed output and
+            // gapless boundary reset; every boundary sample must match the flat reference.
+            {
+                std::vector<float> taps(64, 0.f);
+                taps[0] = 1.f;
+                CHECK(e.set_eq_ir(taps.data(), 64) == XC_OK);
+                xc_event ev{};
+                while (e.poll_event(&ev)) {
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                e.set_track(first, 0);
+                e.set_next(second);
+                e.play(0);
+                run_gapless_render("eq-active");
+                CHECK(e.test_eq_worker_active());
+                e.stop();
+                CHECK(e.set_eq_ir(nullptr, 0) == XC_OK);
             }
-            CHECK(changed == 1);
-            CHECK(ended == 1);
-            CHECK(changed_id == second->id);
-            CHECK(ended_id == second->id);
-            CHECK(audible_blocks > 100);
             // Exact decoded interval (partial final block included) for both tracks.
             CHECK(first->orig.first_missing(0, firstLen) == firstLen);
             CHECK(second->orig.first_missing(0, secondLen) == secondLen);
@@ -1344,31 +2322,96 @@ static void test_local_handoff_and_delete() {
             CHECK(xc_track_create_cached(xe, aPath.c_str(), aSize, 2) == nullptr);  // MP4 uses sparse loader
             CHECK(xc_track_create_cached(xe, aPath.c_str(), aSize, 9999) == nullptr);
             CHECK(xc_track_create_cached(xe, aPath.c_str(), aSize, kDecoderMp4He) == nullptr);
-            // Wrong expected length -> async typed error, zero header ready.
-            xc_track* tw = xc_track_create_cached(xe, aPath.c_str(), aSize + 1, kDecoderWav);
-            CHECK(tw != nullptr);
-            if (tw) {
+            // G5: typed error causes survive the asynchronous worker and are visible before header_ready.
+            auto expect_async_error = [&](const wchar_t* path, int64_t size, int kind, int want_code) {
+                xc_track* tr = xc_track_create_cached(xe, path, size, kind);
+                CHECK(tr != nullptr);
+                if (!tr) return;
                 xc_track_info ti{};
-                CHECK(wait_ready(tw, &ti));
-                CHECK(ti.header_ready == 0 && ti.error != 0);
-                xc_track_release(tw);
-            }
+                bool saw_early = false;
+                bool done = false;
+                for (int i = 0; i < 15000; ++i) {
+                    CHECK(xc_track_info_get(tr, &ti) == XC_OK);
+                    if (ti.header_ready || ti.error != 0) { done = true; break; }
+                    saw_early = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(done);
+                CHECK(ti.header_ready == 0 && ti.error == want_code);
+                (void)saw_early;
+                xc_track_release(tr);
+            };
+            // Wrong expected length -> async invalid format.
+            expect_async_error(aPath.c_str(), aSize + 1, kDecoderWav, XC_ERR_FORMAT);
             // Wrong kind for a valid WAV signature -> async invalid, never retried.
-            xc_track* tk = xc_track_create_cached(xe, aPath.c_str(), aSize, kDecoderFlac);
-            CHECK(tk != nullptr);
-            if (tk) {
-                xc_track_info ti{};
-                CHECK(wait_ready(tk, &ti));
-                CHECK(ti.header_ready == 0 && ti.error != 0);
-                xc_track_release(tk);
-            }
+            expect_async_error(aPath.c_str(), aSize, kDecoderFlac, XC_ERR_FORMAT);
             // Non-regular path (directory) rejected by worker with a typed error.
-            xc_track* td = xc_track_create_cached(xe, tmp.path.c_str(), 100, kDecoderWav);
-            if (td) {
-                xc_track_info ti{};
-                CHECK(wait_ready(td, &ti));
-                CHECK(ti.header_ready == 0 && ti.error != 0);
-                xc_track_release(td);
+            {
+                xc_track* td = xc_track_create_cached(xe, tmp.path.c_str(), 100, kDecoderWav);
+                CHECK(td != nullptr);
+                if (td) {
+                    xc_track_info ti{};
+                    CHECK(wait_ready(td, &ti));
+                    CHECK(ti.header_ready == 0 && ti.error == XC_ERR_FORMAT);
+                    xc_track_release(td);
+                }
+            }
+            // Missing file -> distinguish I/O failure (-5) from invalid (-4) and runtime (-2).
+            {
+                const std::wstring missing = tmp.file(L"missing.wav");
+                expect_async_error(missing.c_str(), 100, kDecoderWav, XC_ERR_IO);
+                xc_media_probe pb{};
+                CHECK(probe_path(missing, 100, &pb) == kProbeIo);
+            }
+            // Recognized unsupported container variant -> XC_ERR_UNSUPPORTED (-6).
+            {
+                const int frames = 4410;
+                auto pcm = gen_pcm(1, 48000, frames);
+                Bytes alaw = build_wav(pcm.data(), 1, 48000, frames, 16, 1);
+                alaw[20] = 6;
+                alaw[21] = 0;
+                const std::wstring ap = tmp.file(L"unsupported.wav");
+                CHECK(write_bytes(ap, alaw));
+                expect_async_error(ap.c_str(), static_cast<int64_t>(alaw.size()), kDecoderWav, XC_ERR_UNSUPPORTED);
+                xc_media_probe pb{};
+                CHECK(probe_path(ap, static_cast<int64_t>(alaw.size()), &pb) == kProbeUnsupported);
+            }
+            // Hardlink alias rejected by native open path (invalid), writer open denies write sharing (I/O).
+            {
+                const std::wstring alias = tmp.file(L"alias.wav");
+                CHECK(CreateHardLinkW(alias.c_str(), aPath.c_str(), nullptr) != 0);
+                xc_media_probe pb{};
+                CHECK(probe_path(alias, aSize, &pb) == kProbeInvalid);
+                expect_async_error(alias.c_str(), aSize, kDecoderWav, XC_ERR_FORMAT);
+                DeleteFileW(alias.c_str());
+                HANDLE wh = CreateFileW(aPath.c_str(), GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+                CHECK(wh != INVALID_HANDLE_VALUE);
+                if (wh != INVALID_HANDLE_VALUE) {
+                    xc_media_probe pbw{};
+                    CHECK(probe_path(aPath, aSize, &pbw) == kProbeIo);
+                    expect_async_error(aPath.c_str(), aSize, kDecoderWav, XC_ERR_IO);
+                    CloseHandle(wh);
+                }
+            }
+            // Foreign engine track handle rejected (owner identity check).
+            {
+                xc_engine* xe2 = xc_engine_create(48000, 0);
+                CHECK(xe2 != nullptr);
+                if (xe2) {
+                    xc_track* t2 = xc_track_create_cached(xe2, aPath.c_str(), aSize, kDecoderWav);
+                    CHECK(t2 != nullptr);
+                    if (t2) {
+                        xc_track_info ti{};
+                        CHECK(wait_ready(t2, &ti));
+                        CHECK(ti.header_ready == 1 && ti.error == 0);
+                        CHECK(xc_engine_set_track(xe, t2, 0) == XC_ERR_ARG);
+                        CHECK(xc_engine_set_next(xe, t2) == XC_ERR_ARG);
+                        xc_track_release(t2);
+                    }
+                    xc_engine_destroy(xe2);
+                }
             }
             // Valid public entry: ready metadata, no nextFetch, origRead after decoder_main decode.
             xc_track* t = xc_track_create_cached(xe, aPath.c_str(), aSize, kDecoderWav);
@@ -1401,9 +2444,265 @@ static void test_local_handoff_and_delete() {
                 CHECK(nonzero > 20);
                 xc_track_release(t);
             }
+            // G16: release racing preparation (never attached): immediate release cancels/joins the
+            // preparation worker so the reader count returns to its pre-race baseline synchronously.
+            const int reader_baseline = local_test::active_readers();
+            const auto race0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 120; ++i) {
+                xc_track* rt = xc_track_create_cached(xe, aPath.c_str(), aSize, kDecoderWav);
+                CHECK(rt != nullptr);
+                if (!rt) break;
+                xc_track_release(rt);
+                CHECK(local_test::active_readers() == reader_baseline);
+            }
+            CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - race0)
+                      .count() < 4000);
             CHECK(xc_engine_set_track(xe, nullptr, 0) == XC_OK);
             xc_engine_destroy(xe);
         }
+        CHECK(local_test::active_readers() == 0);
+    }
+
+    // ---- G3: injected allocation failures during probe, store setup and playback stay bounded; a sibling
+    // track/decoder remains usable ----
+    {
+        xc_media_probe pb{};
+        local_test::reset_stats();
+        local_test::fail_next_local_playback(true);
+        CHECK(probe_path(aPath, aSize, &pb) == kProbeRuntimeMissing);
+        CHECK(pb.kind == 0);
+        CHECK(local_test::active_readers() == 0 && local_test::active_mappings() == 0);
+        CHECK(probe_path(aPath, aSize, &pb) == kProbeOk && pb.frames48 == aLen);
+        xc_engine* xe = xc_engine_create(48000, 0);
+        CHECK(xe != nullptr);
+        if (xe) {
+            local_test::fail_next_track_store_init(true);
+            xc_track* bad = xc_track_create_cached(xe, aPath.c_str(), aSize, kDecoderWav);
+            CHECK(bad != nullptr);
+            if (bad) {
+                xc_track_info ti{};
+                CHECK(wait_ready(bad, &ti));
+                CHECK(ti.header_ready == 0 && ti.error == XC_ERR_STATE);
+                xc_track_release(bad);
+            }
+            CHECK(local_test::active_readers() == 0);
+            xc_track* tbad = xc_track_create_cached(xe, aPath.c_str(), aSize, kDecoderWav);
+            xc_track* tgood = xc_track_create_cached(xe, bPath.c_str(), bSize, kDecoderWav);
+            CHECK(tbad != nullptr && tgood != nullptr);
+            if (tbad && tgood) {
+                xc_track_info ti{};
+                CHECK(wait_ready(tbad, &ti));
+                CHECK(ti.header_ready == 1 && ti.error == 0);
+                CHECK(wait_ready(tgood, &ti));
+                CHECK(ti.header_ready == 1 && ti.error == 0);
+                local_test::fail_next_local_playback(true);
+                CHECK(xc_engine_set_track(xe, tbad, 0) == XC_OK);
+                bool failed = false;
+                for (int i = 0; i < 3000; ++i) {
+                    CHECK(xc_track_info_get(tbad, &ti) == XC_OK);
+                    if (ti.error != 0) {
+                        failed = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(failed && ti.error == XC_ERR_STATE);
+                CHECK(xc_engine_set_track(xe, tgood, 0) == XC_OK);
+                bool good_ok = false;
+                int16_t pcm[960 * 2] = {};
+                for (int i = 0; i < 5000; ++i) {
+                    if (xc_track_orig_read(tgood, 0, pcm, 960) == 960) {
+                        good_ok = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(good_ok);
+                xc_engine_set_track(xe, nullptr, 0);
+                xc_track_release(tbad);
+                xc_track_release(tgood);
+            }
+            xc_engine_destroy(xe);
+        }
+        CHECK(local_test::active_readers() == 0);
+        local_test::reset_stats();
+    }
+
+    // ---- G6: control polling stays responsive while the decoder worker is gated; rapid slot replacement
+    // and shutdown during decoding remain bounded with zero leaked local resources ----
+    {
+        {
+            Engine e(48000, 0);
+            auto t = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+            xc_track_info ti{};
+            for (int i = 0; i < 15000; ++i) {
+                t->info(&ti);
+                if (ti.header_ready || ti.error != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ti.header_ready == 1 && ti.error == 0);
+            e.test_worker_gate_arm(true);
+            e.set_track(t, 0);
+            CHECK(e.test_wait_worker_gate_entered(3000));
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 200; ++i) {
+                xc_track_info q{};
+                t->info(&q);
+                int64_t f = -1, to = -1;
+                CHECK(!t->next_fetch(65536, &f, &to));
+            }
+            const auto poll_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            CHECK(poll_ms < 250);
+            e.test_worker_gate_release();
+            e.test_worker_gate_arm(false);
+            // Rapid current/next replacement and seeks: final slot pair still decodes cleanly.
+            for (int i = 0; i < 60; ++i) {
+                if (i % 3 == 0) {
+                    e.set_track(t, (i * 37) % 1000);
+                    e.seek((i * 97) % 1000);
+                } else if (i % 2 == 0) {
+                    e.set_track(t, (i * 37) % 1000);
+                }
+                if (i % 4 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            e.set_track(t, 0);
+            bool decoded = false;
+            for (int i = 0; i < 5000; ++i) {
+                if (t->orig.first_missing(0, 9600) == 9600) {
+                    decoded = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(decoded);
+            e.stop();
+        }
+        // Shutdown during an in-progress long local decode: cancel flag aborts bounded reads and join finishes.
+        const int64_t big_frames = 48000ll * 20;
+        auto bigpcm = gen_pcm(1, 48000, static_cast<int>(big_frames));
+        Bytes bigwav = build_wav(bigpcm.data(), 1, 48000, static_cast<int>(big_frames), 16, 1);
+        const std::wstring bp = tmp.file(L"big.wav");
+        CHECK(write_bytes(bp, bigwav));
+        local_test::reset_stats();
+        const auto s0 = std::chrono::steady_clock::now();
+        {
+            xc_engine* xe = xc_engine_create(48000, 0);
+            CHECK(xe != nullptr);
+            if (xe) {
+                xc_track* bt = xc_track_create_cached(xe, bp.c_str(), static_cast<int64_t>(bigwav.size()),
+                                                      kDecoderWav);
+                CHECK(bt != nullptr);
+                if (bt) {
+                    xc_track_info bi{};
+                    CHECK(wait_ready(bt, &bi));
+                    CHECK(bi.header_ready == 1 && bi.error == 0);
+                    CHECK(xc_engine_set_track(xe, bt, 0) == XC_OK);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    xc_track_release(bt);
+                }
+                xc_engine_destroy(xe);
+            }
+        }
+        const auto shutdown_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s0).count();
+        CHECK(shutdown_ms < 3000);
+        CHECK(local_test::active_readers() == 0);
+        CHECK(local_test::active_opus_decoders() == 0);
+        local_test::reset_stats();
+    }
+
+    // ---- G16: mixed sparse (WebM) and local cache slots promote gaplessly in both orders ----
+    {
+        std::vector<uint8_t> wb = tone_webm();
+        for (int order = 0; order < 2; ++order) {
+            Engine e(48000, 0);
+            auto local = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+            auto sparse = std::make_shared<Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(wb.size()), 0);
+            CHECK(sparse->feed(0, wb.data(), wb.size()) == XC_OK);
+            auto first = (order == 0) ? local : sparse;
+            auto second = (order == 0) ? sparse : local;
+            e.set_track(first, 0);
+            e.set_next(second);
+            xc_track_info ia{}, ib{};
+            bool ok = false;
+            for (int i = 0; i < 20000; ++i) {
+                local->info(&ia);
+                sparse->info(&ib);
+                bool local_ok = ia.header_ready && ia.error == 0 &&
+                                local->orig.first_missing(0, aLen) == aLen;
+                bool sparse_need = true;
+                if (ib.header_ready && ib.error == 0) {
+                    const int64_t check_len = std::min<int64_t>(ib.duration_samples, 48000ll * 2);
+                    sparse_need = check_len > 0 && sparse->orig.first_missing(0, check_len) == check_len;
+                } else {
+                    sparse_need = false;
+                }
+                ok = local_ok && sparse_need;
+                if (ok) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ok);
+            e.play(0);
+            int changed = 0, ended = 0;
+            int64_t changed_id = 0, ended_id = 0;
+            std::vector<float> out(2 * 960);
+            for (int block = 0; block < 20000 && ended == 0; ++block) {
+                e.render(out.data(), 960);
+                xc_event ev{};
+                while (e.poll_event(&ev)) {
+                    if (ev.type == XC_EV_TRACK_CHANGED) {
+                        ++changed;
+                        changed_id = ev.track_id;
+                    } else if (ev.type == XC_EV_TRACK_ENDED) {
+                        ++ended;
+                        ended_id = ev.track_id;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(changed == 1 && changed_id == second->id);
+            CHECK(ended == 1 && ended_id == second->id);
+            e.stop();
+        }
+        CHECK(local_test::active_readers() == 0);
+    }
+
+    // ---- G16/G8: post-eviction seek on a resampled 44.1 kHz local track matches sequential PCM ----
+    {
+        auto sh = std::make_shared<Shared>();
+        auto tr = std::make_shared<Track>(91, sh, bPath, bSize, kDecoderWav);
+        xc_track_info ti{};
+        for (int i = 0; i < 15000; ++i) {
+            tr->info(&ti);
+            if (ti.header_ready || ti.error != 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(ti.header_ready == 1 && ti.error == 0);
+        for (int i = 0; i < 2000 && tr->orig.first_missing(0, bLen) < bLen; ++i) {
+            (void)tr->decode_some(0, bLen, 50, nullptr);
+        }
+        CHECK(tr->orig.first_missing(0, bLen) == bLen);
+        std::vector<int16_t> ref(static_cast<size_t>(bLen) * 2);
+        {
+            size_t off = 0;
+            while (static_cast<int64_t>(off) < bLen) {
+                const size_t n = static_cast<size_t>(std::min<int64_t>(960, bLen - static_cast<int64_t>(off)));
+                CHECK(tr->orig_read(static_cast<int64_t>(off), ref.data() + off * 2, n) == n);
+                off += n;
+            }
+        }
+        tr->evict_range(0, 48000);
+        CHECK(tr->orig.first_missing(bLen - 6000, bLen) < bLen);
+        for (int i = 0; i < 1000 && tr->orig.first_missing(bLen - 6000, bLen) < bLen; ++i) {
+            (void)tr->decode_some(bLen - 6000, bLen, 25, nullptr);
+        }
+        CHECK(tr->orig.first_missing(bLen - 6000, bLen) == bLen);
+        std::vector<int16_t> got(5000 * 2);
+        CHECK(tr->orig_read(bLen - 5000, got.data(), 5000) == 5000);
+        CHECK(std::memcmp(got.data(), ref.data() + static_cast<size_t>(bLen - 5000) * 2,
+                          5000 * 2 * sizeof(int16_t)) == 0);
+        tr.reset();
         CHECK(local_test::active_readers() == 0);
     }
 
@@ -1453,6 +2752,83 @@ static void test_local_handoff_and_delete() {
                     CHECK(local_test::mapping_bytes() == 0);
                     CHECK(local_test::active_readers() == 0);
                 }
+                xc_engine_destroy(xe);
+            }
+        }
+        // G16: removal while mapped in the current slot, and ownership past engine destruction.
+        {
+            CHECK(write_bytes(vpath, vb));
+            local_test::reset_stats();
+            xc_engine* xe = xc_engine_create(48000, 0);
+            CHECK(xe != nullptr);
+            if (xe) {
+                xc_track* t = xc_track_create_cached(xe, vpath.c_str(), static_cast<int64_t>(vb.size()),
+                                                     kDecoderOggVorbis);
+                CHECK(t != nullptr);
+                if (t) {
+                    xc_track_info ti{};
+                    CHECK(wait_ready(t, &ti));
+                    CHECK(ti.header_ready == 1 && ti.error == 0);
+                    CHECK(xc_engine_set_track(xe, t, 0) == XC_OK);
+                    int16_t pcm[512 * 2] = {};
+                    bool got = false;
+                    for (int i = 0; i < 5000; ++i) {
+                        if (xc_track_orig_read(t, 0, pcm, 512) == 512) {
+                            got = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    CHECK(got);
+                    CHECK(local_test::active_mappings() == 1);
+                    CHECK(DeleteFileW(vpath.c_str()) != 0);
+                    // Seek/decode through the still-open mapping after delete is pending.
+                    CHECK(xc_engine_seek(xe, 500) == XC_OK);
+                    bool got2 = false;
+                    for (int i = 0; i < 5000; ++i) {
+                        if (xc_track_orig_read(t, 500, pcm, 200) == 200) {
+                            got2 = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    CHECK(got2);
+                    xc_track_release(t);
+                }
+                // The engine still held the current slot reference while attached; destroying/retiring the
+                // engine releases it and zeroes every native local resource.
+                xc_engine_destroy(xe);
+            }
+            CHECK(local_test::active_mappings() == 0);
+            CHECK(local_test::active_vorbis_decoders() == 0);
+            CHECK(local_test::active_readers() == 0);
+            CHECK(GetFileAttributesW(vpath.c_str()) == INVALID_FILE_ATTRIBUTES);
+        }
+        {
+            // Ownership past engine destruction: a held track handle keeps its mapping/decoder alive after
+            // the engine is gone; releasing the handle closes everything.
+            CHECK(write_bytes(vpath, vb));
+            local_test::reset_stats();
+            xc_engine* xe = xc_engine_create(48000, 0);
+            CHECK(xe != nullptr);
+            xc_track* held = xe ? xc_track_create_cached(xe, vpath.c_str(), static_cast<int64_t>(vb.size()),
+                                                         kDecoderOggVorbis)
+                                : nullptr;
+            CHECK(held != nullptr);
+            if (xe && held) {
+                xc_track_info ti{};
+                CHECK(wait_ready(held, &ti));
+                CHECK(ti.header_ready == 1 && ti.error == 0);
+                CHECK(local_test::active_mappings() == 1 && local_test::active_vorbis_decoders() == 1);
+                xc_engine_destroy(xe);
+                xe = nullptr;
+                CHECK(local_test::active_mappings() == 1 && local_test::active_vorbis_decoders() == 1);
+                CHECK(xc_track_info_get(held, &ti) == XC_OK);
+                CHECK(ti.header_ready == 1 && ti.error == 0 && ti.duration_samples == 1024);
+                xc_track_release(held);
+                CHECK(local_test::active_mappings() == 0 && local_test::active_vorbis_decoders() == 0 &&
+                      local_test::active_readers() == 0);
+            } else if (xe) {
                 xc_engine_destroy(xe);
             }
         }

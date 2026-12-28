@@ -321,6 +321,16 @@ JNIEXPORT void JNICALL FN(trackSetFetchLimitMs)(JNIEnv*, jobject, jlong t, jlong
     XC_GUARD((void)0, xc_track_set_fetch_limit_ms(T(t), ms);)
 }
 
+// Bounded desktop-only error cause for a track (0 or typed XC_ERR_FORMAT/IO/UNSUPPORTED/STATE).
+JNIEXPORT jint JNICALL FN(trackErrorCode)(JNIEnv*, jobject, jlong t) {
+    XC_GUARD_STATUS({
+        if (!t) return 0;
+        xc_track_info i{};
+        if (xc_track_info_get(T(t), &i) != XC_OK) return 0;
+        return i.error;
+    })
+}
+
 // out: [headerReady, error, sampleRate, channels, preSkip, clusters, durationSamples, contentLength,
 //       bytesResident, pcmBytes, decodedUntil]
 JNIEXPORT void JNICALL FN(trackInfo)(JNIEnv* env, jobject, jlong t, jlongArray out) {
