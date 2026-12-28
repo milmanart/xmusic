@@ -43,8 +43,21 @@ internal enum class CachedFormatFailure {
         get() = this == UNSUPPORTED || this == RUNTIME_MISSING || this == IO || this == MASK_OFF
 }
 
+/** Probe evidence retained alongside a valid cached format (kind, source rate, channels, 48 kHz frames). */
+internal data class CachedProbeEvidence(
+    val kind: Int,
+    val rate: Int,
+    val channels: Int,
+    val frames48: Long,
+)
+
 internal sealed interface CachedInspectResult {
-    data class Valid(val format: AudioFormat) : CachedInspectResult
+    data class Valid(
+        val format: AudioFormat,
+        val evidence: CachedProbeEvidence? = null,
+        val legacy: Boolean = false,
+    ) : CachedInspectResult
+
     data class Failed(val reason: CachedFormatFailure) : CachedInspectResult
 }
 
@@ -188,9 +201,15 @@ internal fun inspectCachedDetailed(
     val pair = cachedFormatForKind(kind)
         ?: return CachedInspectResult.Failed(CachedFormatFailure.BAD_PROBE)
     if ((mask and kind) == 0) return CachedInspectResult.Failed(CachedFormatFailure.MASK_OFF)
+    val evidence = CachedProbeEvidence(
+        kind = kind,
+        rate = result.rate,
+        channels = result.channels,
+        frames48 = result.frames48,
+    )
     if (expectedNormalized != null) {
         if (expectedKind != kind) return CachedInspectResult.Failed(CachedFormatFailure.KIND_MISMATCH)
-        return CachedInspectResult.Valid(expectedNormalized)
+        return CachedInspectResult.Valid(expectedNormalized, evidence = evidence)
     }
     return CachedInspectResult.Valid(
         AudioFormat(
@@ -201,6 +220,7 @@ internal fun inspectCachedDetailed(
             sampleRateHz = if (result.rate > 0) result.rate else 0,
             profile = pair.profile,
         ),
+        evidence = evidence,
     )
 }
 
@@ -216,7 +236,7 @@ internal fun inspectLegacyWebm(path: Path, expected: AudioFormat, mask: Int): Ca
         Files.newInputStream(path).use { input -> input.readNBytes(DesktopDownloads.HEADER_SCAN_BYTES) }
     }.getOrNull() ?: return CachedInspectResult.Failed(CachedFormatFailure.IO)
     return if (isOpusWebmHeader(header)) {
-        CachedInspectResult.Valid(normalized)
+        CachedInspectResult.Valid(normalized, legacy = true)
     } else {
         CachedInspectResult.Failed(CachedFormatFailure.INVALID)
     }

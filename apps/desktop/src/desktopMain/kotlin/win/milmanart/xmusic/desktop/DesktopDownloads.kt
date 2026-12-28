@@ -1,10 +1,17 @@
 package win.milmanart.xmusic.desktop
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,8 +27,18 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import win.milmanart.xmusic.audio.ADTS_LC
+import win.milmanart.xmusic.audio.AudioEngine
+import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.CachedAudioProbe
+import win.milmanart.xmusic.audio.FLAC
+import win.milmanart.xmusic.audio.LocalDecoderException
+import win.milmanart.xmusic.audio.MP3
+import win.milmanart.xmusic.audio.OGG_OPUS
+import win.milmanart.xmusic.audio.OGG_VORBIS
+import win.milmanart.xmusic.audio.WAV
 import win.milmanart.xmusic.audio.WEBM_OPUS
+import win.milmanart.xmusic.audio.createCachedAudioTrack
 import win.milmanart.xmusic.audio.probeCachedAudio
 import win.milmanart.xmusic.innertube.AudioFormat
 import win.milmanart.xmusic.innertube.FileIdentity
@@ -36,16 +53,16 @@ import win.milmanart.xmusic.player.DownloadState
 import win.milmanart.xmusic.player.DownloadedStream
 import win.milmanart.xmusic.player.Downloads
 import win.milmanart.xmusic.player.FolderState
+import win.milmanart.xmusic.player.FolderStatus
 import win.milmanart.xmusic.player.MONTH_MS
 import win.milmanart.xmusic.player.OfflineFile
 import win.milmanart.xmusic.player.OfflineList
 import win.milmanart.xmusic.player.Plays
 import win.milmanart.xmusic.player.SMART_ADD_PLAYS
 import win.milmanart.xmusic.player.SMART_KEEP_PLAYS
-import win.milmanart.xmusic.player.clampDownloadBudgetBytes
+import win.milmanart.xmusic.player.SaveIssue
 import win.milmanart.xmusic.player.downloadTrackAudio
 import win.milmanart.xmusic.player.downloadTrackAudioDetailed
-import win.milmanart.xmusic.player.rankedDownloads
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 import java.io.EOFException
@@ -66,7 +83,7 @@ enum class DownloadsInitState { LOADING, READY, FAILED }
 private data class DesktopDownloadIndex(
     val version: Int = DesktopDownloads.INDEX_VERSION,
     var smart: Boolean = false,
-    var maxBytes: Long = DOWNLOAD_DEFAULT_MAX_BYTES,
+    var maxBytes: Long = DEFAULT_SMART_BYTES,
     var budgetConfigured: Boolean = false,
     val saved: MutableMap<String, Download> = linkedMapOf(),
     val groups: MutableMap<String, OfflineList> = linkedMapOf(),
@@ -98,6 +115,8 @@ private fun cachedProbeFor(root: Path): (Path, Long) -> CachedAudioProbe = { fil
     probeCachedAudio(canonicalProbePath(file, root), length)
 }
 
+private fun legacyWebmFormat(): AudioFormat = AudioFormat(codec = "opus", container = "webm", itag = 0)
+
 /**
  * Desktop [Downloads] backed by the isolated profile directory:
  *
@@ -108,16 +127,14 @@ private fun cachedProbeFor(root: Path): (Path, Long) -> CachedAudioProbe = { fil
  *   <sha256(videoId)>.*.part   in-flight downloads (removed on failure/cancel and on startup)
  * ```
  *
- * The index is migrated once from v1 (including historical files without a version field) to v2 with explicit
- * per-row format/source and a desktop-only `budgetConfigured` marker; a durable v1 backup is retained. Every saved
- * representation is validated through the injected/native probe before it can be published; temporarily missing
- * decoder support keeps the row (published in `unavailableIds`) instead of deleting the saved copy. One serialized
- * mutation worker on [Dispatchers.IO] performs index changes and transfers; [open] never waits behind a transfer
- * and returns a positional [OfflineFile] reader carrying the stored format/source. Deleting a track that is
- * currently open is deferred until the last reader closes, and an intact pending file can be resurrected without
- * a new transfer.
+ * One mutation owner serializes index writes under a short-lived mutex; folder scans, source copies, network
+ * transfers and probes run outside that mutex and outside the handle lock. Every staged part is revalidated
+ * (generation, source policy, smart state, id/target limits, manual promotion, length/probe) immediately before
+ * commit. A folder match is preferred; the network is used without a folder or only with explicit hybrid consent.
+ * Manual copies are never evicted by smart retention; unavailable-but-valid rows stay pinned/visible until an
+ * explicit replacement or removal succeeds.
  */
-class DesktopDownloads(
+class DesktopDownloads internal constructor(
     profileDir: Path,
     private val downloadAudio: suspend (
         videoId: String,
@@ -144,26 +161,70 @@ class DesktopDownloads(
     private val onDecoderRuntimeFailure: ((AudioFormat) -> Unit)? = null,
     /** Legacy/test-double seam: validate synthetic cached files with the header-only WebM/Opus check. */
     private val legacyWebmOnly: Boolean = false,
+    // ---- W3-I folder worker, settings, IO and clock seams (appended with defaults; old call sites unchanged) ----
+    private val folderSettings: DesktopFolderSettings? = null,
+    private val scanner: DesktopMusicFolderScanner = DesktopMusicFolderScanner(),
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
+    private val monoNowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val localTrackCreator: (AudioEngine, Path, Long, Int) -> AudioTrack = { engine, file, bytes, kind ->
+        createCachedAudioTrack(engine, file, bytes, kind)
+    },
 ) : Downloads, AutoCloseable {
     val directory: Path = profileDir.toAbsolutePath().normalize().resolve(DOWNLOADS_DIR_NAME)
     private val indexFile: Path = directory.resolve(INDEX_FILE_NAME)
     private val recoveryMarker: Path = directory.resolve(RECOVERY_MARKER_NAME)
     private val indexV1Backup: Path = directory.resolve(INDEX_V1_BACKUP_NAME)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
     private val ioJob = SupervisorJob()
-    // A single-lane IO dispatcher gives strict FIFO ordering: init -> submit(block) -> awaitIdle() barrier.
-    private val io = CoroutineScope(ioJob + Dispatchers.IO.limitedParallelism(1))
+    private val ioScope = CoroutineScope(ioJob + ioDispatcher)
+    /** Single mutation owner for db/index transitions and publishing. Never held across scans/reads/transfers. */
     private val lock = Mutex()
     private val handleLock = Any()
+    private val jobLock = Any()
+
+    // ---- handle/publish/generation state (handleLock) ----
     private val activeHandles = HashMap<String, Int>()
     private val pendingDelete = HashMap<String, PendingDelete>()
     private val pendingReplace = HashMap<String, PendingReplace>()
+    private val removingIds = HashSet<String>()
+    private val pendingTrash = ArrayList<PendingTrash>()
+    private val ownedParts = LinkedHashSet<Path>()
     private val fileGeneration = HashMap<String, Long>()
     private var generationCounter = 0L
     private val publishedRows = HashMap<String, Download>()
     private val publishedGeneration = HashMap<String, Long>()
     private val validatedRows = HashMap<String, String>()
     private var rowGenerationCounter = 0L
+    private val idMutexes = HashMap<String, Mutex>()
+
+    // Generation stamps: synchronous invalidation before work is queued; re-checked at commit.
+    private var rootGeneration = 0L
+    private val idGenerations = HashMap<String, Long>()
+    private var idGenerationCounter = 0L
+    private var smartGeneration = 0L
+    private var rankGeneration = 0L
+
+    // Folder policy/index state (handleLock)
+    private var folderRoot: Path? = null
+    private var folderBlockedNoNetwork: Boolean = false
+    private var folderNetworkFallback: Boolean = false
+    private var folderDisplayName: String? = null
+    private var folderStatus: FolderStatus = FolderStatus.NONE
+    private var folderIssue: SaveIssue? = null
+    private var folderIndex: FolderIndex? = null
+    private var folderIndexAtMono: Long = 0L
+    private var folderIndexRootGeneration: Long = -1L
+    private var folderScanJob: Job? = null
+    private var folderScanRootGeneration: Long = -1L
+    private var folderScanGenerationCounter: Long = 0L
+    private var folderActiveScanGeneration: Long = -1L
+
+    // ---- job tracking (jobLock) ----
+    private val tracked = LinkedHashSet<TrackedJob>()
+    private var initJobRef: Job? = null
+    private val initialized = CompletableDeferred<Boolean>()
+
     @Volatile private var activeMask: Int = runCatching { maskProvider() }.getOrDefault(WEBM_OPUS)
     private val useLegacyWebmValidation: Boolean = legacyWebmOnly || (downloadDetailed == null && cachedProbe == null)
     @Volatile private var closed = false
@@ -173,19 +234,66 @@ class DesktopDownloads(
     private val _initState = MutableStateFlow(DownloadsInitState.LOADING)
     val initState: StateFlow<DownloadsInitState> = _initState.asStateFlow()
 
-    private class PendingDelete(val row: Download, val generation: Long)
+    private enum class JobKind {
+        INIT,
+        FOLDER_SCAN,
+        FOLDER_FALLBACK,
+        FOLDER_CLEAR,
+        SAVE_BATCH,
+        SAVE_TRACK,
+        REFRESH_SMART,
+        FINALIZE_REPLACE,
+        REMOVE,
+        SMART_TOGGLE,
+        SET_MAX,
+        HEARD,
+        MAINTENANCE,
+    }
 
-    private class PendingReplace(
+    private class TrackedJob(
+        val kind: JobKind,
+        val id: String?,
+        val rootGen: Long,
+        val smart: Boolean,
+        val smartGen: Long,
+    ) {
+        lateinit var job: Job
+    }
+
+    private class PendingDelete(
+        val row: Download,
+        val generation: Long,
+        var attempts: Int = 0,
+    )
+
+    private class PendingTrash(
+        val path: Path,
+        var attempts: Int = 0,
+    )
+
+    private class StagedPlan(
         val part: Path,
+        val id: String,
         val song: Song,
-        val manual: Boolean,
         val bytes: Long,
         val format: AudioFormat,
         val source: String,
-        val group: String = "",
-        val title: String = "",
+        val manual: Boolean,
+        val idGen: Long,
+        val smartGen: Long,
+        val rootGen: Long,
+        val folderRoot: Path?,
+        val folderIndexGeneration: Long?,
+        val networkRoute: Boolean,
+        val expectedKind: Int = 0,
+        val expectedRate: Int = 0,
+        val expectedFrames48: Long = 0L,
+        val smartBudgetLimit: Long = Long.MAX_VALUE,
+    )
+
+    private class PendingReplace(
+        val plan: StagedPlan,
         val oldRow: Download? = null,
-        val oldPending: PendingDelete? = null,
     )
 
     private sealed interface TrackOutcome {
@@ -194,7 +302,13 @@ class DesktopDownloads(
         data object Failed : TrackOutcome
     }
 
-    private class Staged(val part: Path, val bytes: Long, val format: AudioFormat, val source: String)
+    private class Staged(
+        val part: Path,
+        val bytes: Long,
+        val format: AudioFormat,
+        val source: String,
+        val evidence: CachedProbeEvidence? = null,
+    )
 
     private sealed interface IndexClassification {
         data object Malformed : IndexClassification
@@ -205,17 +319,585 @@ class DesktopDownloads(
 
     private class InvalidIndexException : Exception("invalid downloads index")
 
+    private sealed interface FolderScanOutcome {
+        data class Success(val index: FolderIndex) : FolderScanOutcome
+        data class Failure(val issue: SaveIssue) : FolderScanOutcome
+    }
+
+    private sealed interface FolderIndexLookup {
+        data object NoFolder : FolderIndexLookup
+        data object Blocked : FolderIndexLookup
+        data object Stale : FolderIndexLookup
+        data class Index(
+            val index: FolderIndex,
+            val root: Path,
+            val networkFallback: Boolean,
+        ) : FolderIndexLookup
+
+        data class Unavailable(val issue: SaveIssue, val status: FolderStatus) : FolderIndexLookup
+    }
+
+    private data class FolderPolicySnapshot(
+        val rootGen: Long,
+        val blockedNoNetwork: Boolean,
+        val root: Path?,
+        val networkFallback: Boolean,
+        val status: FolderStatus,
+        val issue: SaveIssue?,
+        val index: FolderIndex?,
+        val indexRootGen: Long,
+        val indexAtMono: Long,
+    )
+
+    private sealed interface FolderAttempt {
+        data class Done(val outcome: TrackOutcome) : FolderAttempt
+        data class Fallback(val issue: SaveIssue) : FolderAttempt
+    }
+
     init {
-        io.launch {
-            val ok = try {
+        val job = newTrackedJob(JobKind.INIT, rootGen = 0L) {
+            var ok = false
+            try {
                 lock.withLock { initializeLocked() }
-                true
+                ok = true
             } catch (t: Throwable) {
                 xlog("downloads: initialization failed (${t::class.simpleName})")
-                runCatching { state.value = DownloadState() }
-                false
+                synchronized(handleLock) { state.value = DownloadState() }
             }
             _initState.value = if (ok) DownloadsInitState.READY else DownloadsInitState.FAILED
+            if (ok) restoreFolderOnInit()
+            initialized.complete(ok)
+        }
+        initJobRef = job
+        job.start()
+    }
+
+    // ---- job tracking / bounded shutdown ----------------------------------------------------------------
+
+    private fun newTrackedJob(
+        kind: JobKind,
+        id: String? = null,
+        rootGen: Long = synchronized(handleLock) { rootGeneration },
+        smart: Boolean = false,
+        smartGen: Long = synchronized(handleLock) { smartGeneration },
+        block: suspend () -> Unit,
+    ): Job {
+        val handle = TrackedJob(kind, id, rootGen, smart, smartGen)
+        val job = ioScope.launch(start = CoroutineStart.LAZY) { block() }
+        handle.job = job
+        job.invokeOnCompletion { synchronized(jobLock) { tracked.remove(handle) } }
+        synchronized(jobLock) {
+            if (closed) {
+                job.cancel()
+            } else {
+                tracked.add(handle)
+            }
+        }
+        return job
+    }
+
+    private fun launchTracked(
+        kind: JobKind,
+        id: String? = null,
+        rootGen: Long = synchronized(handleLock) { rootGeneration },
+        smart: Boolean = false,
+        smartGen: Long = synchronized(handleLock) { smartGeneration },
+        block: suspend () -> Unit,
+    ): Job {
+        val job = newTrackedJob(kind, id, rootGen, smart, smartGen, block)
+        job.start()
+        return job
+    }
+
+    private fun cancelTracked(predicate: (TrackedJob) -> Boolean) {
+        val jobs = synchronized(jobLock) {
+            if (closed && tracked.isEmpty()) emptyList() else tracked.filter(predicate).map { it.job }
+        }
+        jobs.forEach { runCatching { it.cancel() } }
+    }
+
+    private suspend fun awaitReady(): Boolean {
+        if (!initialized.await()) return false
+        return !closed && _initState.value != DownloadsInitState.FAILED
+    }
+
+    private fun reportIo() {
+        runCatching { toast(tr("Ошибка чтения или записи", "Read or write failed")) }
+    }
+
+    private fun reportGenericFailure() {
+        runCatching {
+            toast(tr(
+                "Не удалось сохранить - проверьте соединение и свободное место",
+                "Download failed - check connection and free space",
+            ))
+        }
+    }
+
+    /** Waits until every operation queued so far (including initialization, scans and final commits) has finished. */
+    suspend fun awaitIdle() {
+        while (true) {
+            val jobs = synchronized(jobLock) { tracked.map { it.job } }
+            if (jobs.isEmpty()) break
+            for (job in jobs) job.join()
+            if (synchronized(jobLock) { tracked.isEmpty() }) break
+        }
+        lock.withLock { }
+    }
+
+    /** Waits for initialization to finish and returns its state. */
+    suspend fun awaitInitialized(): DownloadsInitState {
+        initJobRef?.join()
+        return _initState.value
+    }
+
+    // ---- folder state / public folder API ---------------------------------------------------------------
+
+    /** Selects a new music folder (session-only if [folderSettings] is null). Choosing a folder starts fallback off. */
+    fun selectMusicFolder(root: Path) {
+        val normalized: Path = try {
+            root.toAbsolutePath().normalize()
+        } catch (_: Throwable) {
+            return
+        }
+        val gen: Long
+        val leftoverParts = ArrayList<Path>()
+        synchronized(handleLock) {
+            if (closed || _initState.value == DownloadsInitState.FAILED) return
+            rootGeneration++
+            gen = rootGeneration
+            folderScanJob = null
+            folderScanRootGeneration = -1L
+            folderActiveScanGeneration = -1L
+            folderRoot = normalized
+            folderBlockedNoNetwork = false
+            folderNetworkFallback = false
+            folderDisplayName = sanitizeFolderDisplayName(normalized)
+            folderStatus = FolderStatus.SCANNING
+            folderIssue = null
+            folderIndex = null
+            folderIndexAtMono = 0L
+            folderIndexRootGeneration = -1L
+            collectPendingReplacesLocked(leftoverParts)
+            publishFolderStateLocked()
+        }
+        cancelTracked {
+            it.kind == JobKind.FOLDER_SCAN || it.kind == JobKind.FOLDER_FALLBACK ||
+                it.kind == JobKind.SAVE_BATCH || it.kind == JobKind.SAVE_TRACK ||
+                it.kind == JobKind.REFRESH_SMART || it.kind == JobKind.FINALIZE_REPLACE
+        }
+        leftoverParts.forEach { deleteOwnedPart(it) }
+        launchSelectScan(gen, normalized) ?: Unit
+    }
+
+    /** Clears the music folder; cached copies stay. A failed settings clear disables scans and surfaces BLOCKED. */
+    fun clearMusicFolder() {
+        val gen: Long
+        val leftoverParts = ArrayList<Path>()
+        synchronized(handleLock) {
+            if (closed || _initState.value == DownloadsInitState.FAILED) return
+            rootGeneration++
+            gen = rootGeneration
+            folderScanJob = null
+            folderScanRootGeneration = -1L
+            folderActiveScanGeneration = -1L
+            folderRoot = null
+            folderBlockedNoNetwork = false
+            folderNetworkFallback = false
+            folderDisplayName = null
+            folderStatus = FolderStatus.NONE
+            folderIssue = null
+            folderIndex = null
+            folderIndexAtMono = 0L
+            folderIndexRootGeneration = -1L
+            collectPendingReplacesLocked(leftoverParts)
+            publishFolderStateLocked()
+        }
+        cancelTracked {
+            it.kind == JobKind.FOLDER_SCAN || it.kind == JobKind.FOLDER_FALLBACK ||
+                it.kind == JobKind.SAVE_BATCH || it.kind == JobKind.SAVE_TRACK ||
+                it.kind == JobKind.REFRESH_SMART || it.kind == JobKind.FINALIZE_REPLACE
+        }
+        leftoverParts.forEach { deleteOwnedPart(it) }
+        val settings = folderSettings ?: return
+        launchTracked(JobKind.FOLDER_CLEAR, rootGen = gen) {
+            if (closed) return@launchTracked
+            val ok = try { settings.clear() } catch (_: Throwable) { false }
+            if (!ok || settings.blocked) {
+                synchronized(handleLock) {
+                    if (rootGeneration == gen && !closed) {
+                        folderStatus = FolderStatus.BLOCKED
+                        folderIssue = null
+                        publishFolderStateLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    /** Deliberate rescan; concurrent scan requests for the same root coalesce into the active scan. */
+    fun rescanMusicFolder() {
+        var gen = 0L
+        var root: Path? = null
+        synchronized(handleLock) {
+            if (closed || _initState.value == DownloadsInitState.FAILED) return
+            val current = folderRoot ?: return
+            if (folderBlockedNoNetwork || folderStatus == FolderStatus.BLOCKED) return
+            val active = folderScanJob
+            if (active != null && active.isActive && folderScanRootGeneration == rootGeneration) return
+            gen = rootGeneration
+            root = current
+        }
+        launchPlainScan(gen, root ?: return)
+    }
+
+    /** Explicit hybrid consent for the configured folder (new folders always start disabled). */
+    fun setFolderNetworkFallback(enabled: Boolean) {
+        val gen: Long
+        val root: Path
+        synchronized(handleLock) {
+            if (closed || _initState.value == DownloadsInitState.FAILED) return
+            val current = folderRoot ?: return
+            if (folderBlockedNoNetwork || folderStatus == FolderStatus.BLOCKED) return
+            root = current
+            gen = rootGeneration
+            folderNetworkFallback = enabled
+            publishFolderStateLocked()
+        }
+        val settings = folderSettings ?: return
+        launchTracked(JobKind.FOLDER_FALLBACK, rootGen = gen) {
+            if (closed) return@launchTracked
+            val stillTarget = synchronized(handleLock) {
+                val current = folderRoot
+                if (closed || rootGeneration != gen || current == null || folderBlockedNoNetwork) false
+                else FolderPathPolicy.samePath(current, root)
+            }
+            if (!stillTarget) return@launchTracked
+            try {
+                settings.save(FolderConfig(root = root, allowNetwork = enabled))
+            } catch (t: Throwable) {
+                xlog("downloads: folder fallback setting save failed (${t::class.simpleName})")
+            }
+            synchronized(handleLock) {
+                val current = folderRoot
+                if (!closed && rootGeneration == gen && current != null &&
+                    !folderBlockedNoNetwork && folderStatus != FolderStatus.BLOCKED &&
+                    FolderPathPolicy.samePath(current, root)
+                ) {
+                    folderNetworkFallback = enabled
+                    publishFolderStateLocked()
+                }
+            }
+        }
+    }
+
+    /** Updates the active decoder mask (runtime revocation/restoration) and re-publishes unavailable rows. */
+    fun refreshDecoderAvailability(mask: Int) {
+        if (closed || _initState.value == DownloadsInitState.FAILED) return
+        if (activeMask == mask) return
+        activeMask = mask
+        launchTracked(JobKind.MAINTENANCE) {
+            if (!awaitReady()) return@launchTracked
+            lock.withLock { if (!closed) publishLocked() }
+        }
+    }
+
+    private fun collectPendingReplacesLocked(parts: MutableList<Path>) {
+        if (pendingReplace.isEmpty()) return
+        for (pr in pendingReplace.values) parts.add(pr.plan.part)
+        pendingReplace.clear()
+    }
+
+    private fun launchSelectScan(gen: Long, requested: Path): Job? {
+        val scanGen: Long
+        val job: Job
+        synchronized(handleLock) {
+            if (closed || rootGeneration != gen) return null
+            scanGen = ++folderScanGenerationCounter
+            folderActiveScanGeneration = scanGen
+            folderIndex = null
+            folderIndexAtMono = 0L
+            folderIndexRootGeneration = -1L
+            folderStatus = FolderStatus.SCANNING
+            folderIssue = null
+            publishFolderStateLocked()
+            job = newTrackedJob(JobKind.FOLDER_SCAN, rootGen = gen) { runSelectAndScanJob(gen, requested, scanGen) }
+            folderScanJob = job
+            folderScanRootGeneration = gen
+        }
+        job.start()
+        return job
+    }
+
+    private fun launchPlainScan(gen: Long, root: Path): Job? {
+        val scanGen: Long
+        val job: Job
+        synchronized(handleLock) {
+            if (closed || rootGeneration != gen || folderRoot == null || folderBlockedNoNetwork) return null
+            val active = folderScanJob
+            if (active != null && active.isActive && folderScanRootGeneration == gen) return active
+            scanGen = ++folderScanGenerationCounter
+            folderActiveScanGeneration = scanGen
+            folderIndex = null
+            folderIndexAtMono = 0L
+            folderIndexRootGeneration = -1L
+            folderStatus = FolderStatus.SCANNING
+            folderIssue = null
+            publishFolderStateLocked()
+            job = newTrackedJob(JobKind.FOLDER_SCAN, rootGen = gen) { scanFolderBody(gen, root, scanGen) }
+            folderScanJob = job
+            folderScanRootGeneration = gen
+        }
+        job.start()
+        return job
+    }
+
+    private fun restoreFolderOnInit() {
+        if (closed) return
+        val settings = folderSettings ?: return
+        val cfg = try {
+            settings.load()
+        } catch (_: Throwable) {
+            FolderConfig(root = null, allowNetwork = false, blocked = true)
+        }
+        if (closed) return
+        if (synchronized(handleLock) { rootGeneration != 0L }) return
+        if (cfg.blocked || settings.blocked) {
+            synchronized(handleLock) {
+                if (rootGeneration != 0L) return
+                folderRoot = null
+                folderBlockedNoNetwork = true
+                folderNetworkFallback = false
+                folderDisplayName = null
+                folderStatus = FolderStatus.BLOCKED
+                folderIssue = null
+                folderIndex = null
+                folderIndexAtMono = 0L
+                folderIndexRootGeneration = -1L
+                publishFolderStateLocked()
+            }
+            return
+        }
+        val configuredRoot = cfg.root
+        if (configuredRoot == null) {
+            synchronized(handleLock) {
+                if (rootGeneration != 0L) return
+                folderRoot = null
+                folderBlockedNoNetwork = false
+                folderNetworkFallback = false
+                folderDisplayName = null
+                folderStatus = FolderStatus.NONE
+                folderIssue = null
+                folderIndex = null
+                folderIndexAtMono = 0L
+                folderIndexRootGeneration = -1L
+                publishFolderStateLocked()
+            }
+            return
+        }
+        val gen: Long
+        synchronized(handleLock) {
+            if (rootGeneration != 0L || closed) return
+            folderRoot = configuredRoot
+            folderBlockedNoNetwork = false
+            folderNetworkFallback = cfg.allowNetwork
+            folderDisplayName = sanitizeFolderDisplayName(configuredRoot)
+            folderStatus = FolderStatus.SCANNING
+            folderIssue = null
+            folderIndex = null
+            folderIndexAtMono = 0L
+            folderIndexRootGeneration = -1L
+            gen = rootGeneration
+            publishFolderStateLocked()
+        }
+        launchPlainScan(gen, configuredRoot)
+    }
+
+    private suspend fun runSelectAndScanJob(gen: Long, requested: Path, scanGen: Long) {
+        val settings = folderSettings
+        var effectiveRoot = requested
+        if (settings != null) {
+            if (synchronized(handleLock) { closed || rootGeneration != gen }) return
+            val saved = try {
+                settings.save(FolderConfig(root = requested, allowNetwork = false))
+            } catch (_: Throwable) {
+                false
+            }
+            val loaded = try {
+                settings.load()
+            } catch (_: Throwable) {
+                FolderConfig(root = null, allowNetwork = false, blocked = true)
+            }
+            if (synchronized(handleLock) { closed || rootGeneration != gen }) return
+            if (loaded.blocked || settings.blocked) {
+                failFolderSetup(gen, scanGen, blocked = true, issue = null, rootOverride = null)
+                return
+            }
+            val cfgRoot = loaded.root
+            if (saved) {
+                if (cfgRoot == null) {
+                    failFolderSetup(gen, scanGen, blocked = false, issue = SaveIssue.INVALID, rootOverride = requested)
+                    return
+                }
+                effectiveRoot = cfgRoot
+            } else if (settings.sessionOnly && cfgRoot != null) {
+                // Protect/write failure permits session-only use; the chosen folder stays active for this process.
+                effectiveRoot = cfgRoot
+            } else if (cfgRoot != null && FolderPathPolicy.samePath(cfgRoot, requested)) {
+                effectiveRoot = cfgRoot
+            } else {
+                failFolderSetup(gen, scanGen, blocked = false, issue = SaveIssue.INVALID, rootOverride = requested)
+                return
+            }
+        }
+        synchronized(handleLock) {
+            if (closed || rootGeneration != gen || folderActiveScanGeneration != scanGen) return
+            folderRoot = effectiveRoot
+            folderBlockedNoNetwork = false
+            folderNetworkFallback = false
+            folderDisplayName = sanitizeFolderDisplayName(effectiveRoot)
+            folderStatus = FolderStatus.SCANNING
+            folderIssue = null
+            publishFolderStateLocked()
+        }
+        scanFolderBody(gen, effectiveRoot, scanGen)
+    }
+
+    private fun failFolderSetup(gen: Long, scanGen: Long, blocked: Boolean, issue: SaveIssue?, rootOverride: Path?) {
+        synchronized(handleLock) {
+            if (closed || rootGeneration != gen || folderActiveScanGeneration != scanGen) return
+            if (blocked) {
+                folderRoot = null
+                folderBlockedNoNetwork = true
+                folderDisplayName = null
+                folderStatus = FolderStatus.BLOCKED
+                folderIssue = null
+            } else {
+                if (rootOverride != null) {
+                    folderRoot = rootOverride
+                    folderDisplayName = sanitizeFolderDisplayName(rootOverride)
+                }
+                folderStatus = FolderStatus.UNAVAILABLE
+                folderIssue = issue ?: SaveIssue.INVALID
+            }
+            folderNetworkFallback = false
+            folderIndex = null
+            folderIndexAtMono = 0L
+            folderIndexRootGeneration = -1L
+            publishFolderStateLocked()
+        }
+    }
+
+    private suspend fun scanFolderBody(gen: Long, root: Path, scanGen: Long) {
+        val outcome: FolderScanOutcome = try {
+            FolderScanOutcome.Success(scanner.indexFolder(root, scanGen))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FolderException) {
+            FolderScanOutcome.Failure(e.issue)
+        } catch (_: Throwable) {
+            FolderScanOutcome.Failure(SaveIssue.IO)
+        }
+        synchronized(handleLock) {
+            if (closed || rootGeneration != gen || folderActiveScanGeneration != scanGen) return
+            val configured = folderRoot ?: return
+            if (!FolderPathPolicy.samePath(configured, root)) return
+            when (outcome) {
+                is FolderScanOutcome.Success -> {
+                    val index = outcome.index
+                    folderIndex = index
+                    folderIndexAtMono = monoNowMs()
+                    folderIndexRootGeneration = gen
+                    folderStatus = if (index.complete) FolderStatus.READY else FolderStatus.PARTIAL
+                    folderIssue = null
+                }
+                is FolderScanOutcome.Failure -> {
+                    folderIndex = null
+                    folderIndexAtMono = 0L
+                    folderIndexRootGeneration = -1L
+                    folderStatus = FolderStatus.UNAVAILABLE
+                    folderIssue = outcome.issue
+                }
+            }
+            publishFolderStateLocked()
+        }
+    }
+
+    private fun snapshotFolderPolicyLocked(): FolderPolicySnapshot = FolderPolicySnapshot(
+        rootGen = rootGeneration,
+        blockedNoNetwork = folderBlockedNoNetwork,
+        root = folderRoot,
+        networkFallback = folderNetworkFallback,
+        status = folderStatus,
+        issue = folderIssue,
+        index = folderIndex,
+        indexRootGen = folderIndexRootGeneration,
+        indexAtMono = folderIndexAtMono,
+    )
+
+    private fun buildFolderStateLocked(): FolderState = buildFolderState(
+        name = folderDisplayName,
+        status = folderStatus,
+        networkFallback = folderNetworkFallback,
+        issue = folderIssue,
+    )
+
+    private fun publishFolderStateLocked() {
+        state.value = state.value.copy(folder = buildFolderStateLocked())
+    }
+
+    private fun setFolderIssue(rootGen: Long, issue: SaveIssue) {
+        synchronized(handleLock) {
+            if (closed || rootGeneration != rootGen) return
+            folderIssue = issue
+            publishFolderStateLocked()
+        }
+    }
+
+    private fun requestScanForSave(gen: Long, root: Path): Job? {
+        synchronized(handleLock) {
+            if (closed || rootGeneration != gen || folderRoot == null || folderBlockedNoNetwork) return null
+            val existing = folderScanJob
+            if (existing != null && existing.isActive && folderScanRootGeneration == gen) return existing
+        }
+        return launchPlainScan(gen, root)
+    }
+
+    private suspend fun ensureFolderIndex(genAtStart: Long): FolderIndexLookup {
+        var job: Job? = null
+        var startRoot: Path? = null
+        synchronized(handleLock) {
+            if (closed || rootGeneration != genAtStart) return FolderIndexLookup.Stale
+            if (folderBlockedNoNetwork) return FolderIndexLookup.Blocked
+            val root = folderRoot ?: return FolderIndexLookup.NoFolder
+            val active = folderScanJob
+            if (active != null && active.isActive && folderScanRootGeneration == genAtStart) {
+                job = active
+            } else {
+                val idx = folderIndex
+                val fresh = idx != null && folderIndexRootGeneration == genAtStart &&
+                    monoNowMs() - folderIndexAtMono <= FOLDER_INDEX_FRESHNESS_MS
+                if (!fresh) startRoot = root
+            }
+        }
+        val rootToScan = startRoot
+        if (rootToScan != null) {
+            job = requestScanForSave(genAtStart, rootToScan)
+        }
+        val pending = job
+        if (pending != null) {
+            pending.join()
+        }
+        synchronized(handleLock) {
+            if (closed) return FolderIndexLookup.Stale
+            if (rootGeneration != genAtStart) return FolderIndexLookup.Stale
+            if (folderBlockedNoNetwork) return FolderIndexLookup.Blocked
+            val root = folderRoot ?: return FolderIndexLookup.NoFolder
+            val idx = folderIndex
+            if (idx != null && folderIndexRootGeneration == genAtStart) {
+                return FolderIndexLookup.Index(idx, root, folderNetworkFallback)
+            }
+            return FolderIndexLookup.Unavailable(folderIssue ?: SaveIssue.INVALID, folderStatus)
         }
     }
 
@@ -270,6 +952,15 @@ class DesktopDownloads(
         }
         db = loaded ?: DesktopDownloadIndex()
 
+        var changed = false
+        if (db.budgetConfigured) {
+            val clamped = clampSmartBytes(db.maxBytes)
+            if (clamped != db.maxBytes) {
+                db.maxBytes = clamped
+                changed = true
+            }
+        }
+
         // Stale in-flight parts and half-written index temp files are never useful after a crash/restart.
         cleanupTemporaryFilesLocked()
 
@@ -279,7 +970,6 @@ class DesktopDownloads(
             restoreAndCleanTransactionFilesLocked()
         }
 
-        var changed = false
         // Drop entries whose file vanished or changed size; delete corrupt leftovers.
         val badIds = db.saved.mapNotNull { (id, item) ->
             val path = fileFor(id)
@@ -305,11 +995,24 @@ class DesktopDownloads(
             }
         }
 
-        // Smart retention: expire old plays and auto-saved tracks that fell below the keep threshold.
+        // Prune expired plays on every startup with the strict rolling 30-day boundary.
+        val now = nowMs()
+        val cutoff = now - MONTH_MS
+        val playIds = db.plays.keys.toList()
+        for (id in playIds) {
+            val entry = db.plays[id] ?: continue
+            val fresh = entry.times.filter { it > cutoff }
+            if (fresh.isEmpty()) {
+                db.plays.remove(id)
+                changed = true
+            } else if (fresh.size != entry.times.size) {
+                db.plays[id] = entry.copy(times = fresh)
+                changed = true
+            }
+        }
+
+        // Smart retention while smart mode is on: expire auto-saved tracks that fell below the keep threshold.
         if (db.smart) {
-            val now = nowMs()
-            db.plays.replaceAll { _, p -> p.copy(times = p.times.filter { it > now - MONTH_MS }) }
-            db.plays.entries.removeAll { it.value.times.isEmpty() }
             val stale = db.saved.filterValues { !it.manual }.keys.filter { id ->
                 (db.plays[id]?.times?.size ?: 0) < SMART_KEEP_PLAYS
             }
@@ -343,10 +1046,11 @@ class DesktopDownloads(
             fileGeneration.clear()
             pendingDelete.clear()
             pendingReplace.clear()
+            ownedParts.clear()
             for (id in db.saved.keys) fileGeneration[id] = ++generationCounter
         }
         if (changed) saveIndexLocked()
-        publish()
+        publishLocked()
     }
 
     private fun classifyIndex(raw: String): IndexClassification {
@@ -383,7 +1087,7 @@ class DesktopDownloads(
                 song = row.song,
                 bytes = row.bytes,
                 manual = row.manual,
-                format = AudioFormat(codec = "opus", container = "webm", itag = 0),
+                format = legacyWebmFormat(),
                 source = "network",
             )
         }
@@ -525,14 +1229,14 @@ class DesktopDownloads(
 
     private fun fileFor(id: String): Path = directory.resolve("${keyFor(id)}$AUDIO_SUFFIX")
 
-    private fun availableBytes(): Long = freeSpace(directory).coerceAtLeast(0L) + db.saved.values.sumOf { it.bytes }
+    private fun effectiveBudgetLocked(): Long = effectiveSmartTarget(db.maxBytes, db.budgetConfigured)
 
     private fun rowFingerprint(row: Download): String =
         "${row.bytes}|${row.source}|${row.format?.codec}|${row.format?.container}|" +
             "${row.format?.profile}|${row.format?.itag}|${row.format?.kbps}|${row.format?.sampleRateHz}"
 
-    private fun publish(progress: String? = null) {
-        val avail = availableBytes()
+    private fun publishLocked(progress: String? = null) {
+        val avail = freeSpace(directory).coerceAtLeast(0L)
         val savedList = db.saved.values.toList()
         val manualList = savedList.filter { it.manual }
         val smartList = savedList.filter { !it.manual }
@@ -540,19 +1244,12 @@ class DesktopDownloads(
             .filter { isFormatUnavailable(it.format, activeMask) }
             .map { it.song.videoId }
             .toSet()
-        val snapshot = DownloadState(
-            smart = db.smart,
-            saved = savedList,
-            groups = db.groups.toMap(),
-            progress = progress,
-            maxBytes = clampDownloadBudgetBytes(db.maxBytes, avail),
-            availableBytes = avail,
-            smartBytes = smartList.sumOf { it.bytes },
-            manualBytes = manualList.sumOf { it.bytes },
-            manualCount = manualList.size,
-            folder = FolderState(),
-            unavailableIds = unavailable,
-        )
+        val maxBytes = effectiveBudgetLocked()
+        val smartBytes = smartList.sumOf { it.bytes }
+        val manualBytes = manualList.sumOf { it.bytes }
+        val manualCount = manualList.size
+        val smart = db.smart
+        val groups = db.groups.toMap()
         synchronized(handleLock) {
             val ids = HashSet<String>()
             ids.addAll(publishedRows.keys)
@@ -577,7 +1274,19 @@ class DesktopDownloads(
                 val row = db.saved[entry.key]
                 if (row == null || rowFingerprint(row) != entry.value) it.remove()
             }
-            state.value = snapshot
+            state.value = DownloadState(
+                smart = smart,
+                saved = savedList,
+                groups = groups,
+                progress = progress,
+                maxBytes = maxBytes,
+                availableBytes = avail,
+                smartBytes = smartBytes,
+                manualBytes = manualBytes,
+                manualCount = manualCount,
+                folder = buildFolderStateLocked(),
+                unavailableIds = unavailable,
+            )
         }
     }
 
@@ -607,11 +1316,6 @@ class DesktopDownloads(
         }
     }
 
-    private fun commit() {
-        saveIndexLocked()
-        publish()
-    }
-
     /** Same-volume atomic replace only; never silently falls back to a non-atomic copy/move. */
     private fun moveReplacingAtomic(from: Path, to: Path) {
         var lastError: IOException? = null
@@ -630,27 +1334,55 @@ class DesktopDownloads(
         throw lastError ?: IOException("could not replace $to")
     }
 
-    private fun deleteFileImmediately(id: String): Boolean = try {
-        Files.deleteIfExists(fileFor(id))
+    private fun deleteFileRaw(path: Path): Boolean = try {
+        Files.deleteIfExists(path)
         true
     } catch (t: Throwable) {
         xlog("downloads: file delete failed (${t::class.simpleName})")
         false
     }
 
-    private fun attemptDeleteNow(path: Path) {
-        try {
-            Files.deleteIfExists(path)
-        } catch (t: Throwable) {
-            xlog("downloads: deferred delete failed (${t::class.simpleName})")
+    private fun deleteFileImmediately(id: String): Boolean = deleteFileRaw(fileFor(id))
+
+    private fun ownPart(path: Path) {
+        synchronized(handleLock) { ownedParts.add(path) }
+    }
+
+    private fun disownPart(path: Path) {
+        synchronized(handleLock) { ownedParts.remove(path) }
+    }
+
+    private fun deleteOwnedPart(path: Path) {
+        disownPart(path)
+        runCatching { Files.deleteIfExists(path) }
+    }
+
+    /** The scanner creates the destination with CREATE_NEW, so reserve a unique name without keeping the file. */
+    private fun reserveUniquePartPath(id: String): Path {
+        var last: Throwable? = null
+        for (attempt in 0 until 8) {
+            try {
+                val candidate = Files.createTempFile(directory, "${keyFor(id)}.", PART_SUFFIX)
+                Files.deleteIfExists(candidate)
+                return candidate
+            } catch (t: Throwable) {
+                last = t
+            }
         }
+        throw last ?: IOException("could not reserve part path")
+    }
+
+    private fun idMutexFor(id: String): Mutex = synchronized(handleLock) {
+        idMutexes.getOrPut(id) { Mutex() }
     }
 
     // ---- handles / deferred deletion / deferred replacement -------------------------------------------------
 
     private fun releaseHandle(id: String) {
-        var deleteFile: Path? = null
-        var replacement: PendingReplace? = null
+        var finalizePr: PendingReplace? = null
+        var finalizeId: String? = null
+        var retryDelete: PendingDelete? = null
+        var deleteFailedToast = false
         synchronized(handleLock) {
             val left = (activeHandles[id] ?: 1) - 1
             if (left > 0) {
@@ -658,48 +1390,210 @@ class DesktopDownloads(
                 return
             }
             activeHandles.remove(id)
-            val pr = pendingReplace.remove(id)
             val pd = pendingDelete[id]
-            if (pr != null) {
-                pendingDelete.remove(id)
-                replacement = pr
-            } else if (pd != null && pd.generation == fileGeneration[id]) {
-                pendingDelete.remove(id)
-                deleteFile = fileFor(id)
-                fileGeneration.remove(id)
+            val pr = pendingReplace[id]
+            if (pd != null) {
+                if (pd.generation == fileGeneration[id]) {
+                    val ok = deleteFileRaw(fileFor(id))
+                    if (ok) {
+                        pendingDelete.remove(id)
+                        fileGeneration.remove(id)
+                        validatedRows.remove(id)
+                        if (pr != null) {
+                            finalizePr = pr
+                            finalizeId = id
+                        }
+                    } else {
+                        pd.attempts++
+                        retryDelete = pd
+                        deleteFailedToast = true
+                    }
+                }
+            } else if (pr != null) {
+                finalizePr = pr
+                finalizeId = id
             }
         }
-        deleteFile?.let { attemptDeleteNow(it) }
-        replacement?.let { scheduleFinalizeReplacement(id, it) }
+        if (deleteFailedToast) reportIo()
+        retryDelete?.let { schedulePendingDeleteRetry(id, it) }
+        if (finalizePr != null && finalizeId != null) scheduleFinalizeReplacement(finalizeId!!, finalizePr!!)
+    }
+
+    private fun schedulePendingDeleteRetry(id: String, record: PendingDelete) {
+        if (closed) return
+        val attempt: Int
+        synchronized(handleLock) {
+            if (closed || pendingDelete[id] !== record) return
+            attempt = record.attempts
+        }
+        if (attempt > MAX_DELETE_RETRIES) {
+            xlog("downloads: deferred delete gave up after $attempt attempts")
+            return
+        }
+        val delayMs = deleteRetryDelayMs(attempt)
+        ioScope.launch {
+            try {
+                delay(delayMs)
+            } catch (_: CancellationException) {
+                return@launch
+            }
+            attemptPendingDelete(id, record)
+        }
+    }
+
+    private fun deleteRetryDelayMs(attempt: Int): Long {
+        val shift = (attempt - 1).coerceIn(0, 5)
+        return DELETE_RETRY_BASE_MS shl shift
+    }
+
+    private fun attemptPendingDelete(id: String, expected: PendingDelete) {
+        var finalizePr: PendingReplace? = null
+        var scheduleAgain: PendingDelete? = null
+        var toastIo = false
+        synchronized(handleLock) {
+            if (closed) return
+            val current = pendingDelete[id]
+            if (current !== expected) return
+            if ((activeHandles[id] ?: 0) > 0) return
+            if (current.generation != fileGeneration[id]) return
+            if (removingIds.contains(id)) return
+            val ok = deleteFileRaw(fileFor(id))
+            if (ok) {
+                pendingDelete.remove(id)
+                fileGeneration.remove(id)
+                validatedRows.remove(id)
+                val pr = pendingReplace[id]
+                if (pr != null) finalizePr = pr
+            } else {
+                current.attempts++
+                scheduleAgain = current
+            }
+        }
+        if (toastIo) reportIo()
+        scheduleAgain?.let { schedulePendingDeleteRetry(id, it) }
+        if (finalizePr != null) scheduleFinalizeReplacement(id, finalizePr!!)
+    }
+
+    private fun retryPendingDeletesNow() {
+        val deleteIds: List<Pair<String, PendingDelete>>
+        val trash: List<PendingTrash>
+        synchronized(handleLock) {
+            if (closed) return
+            deleteIds = pendingDelete.entries.map { it.key to it.value }
+            trash = pendingTrash.toList()
+        }
+        for ((id, record) in deleteIds) {
+            if (synchronized(handleLock) { pendingDelete[id] === record && (activeHandles[id] ?: 0) == 0 && record.generation == fileGeneration[id] }) {
+                attemptPendingDelete(id, record)
+            }
+        }
+        retryPendingTrashNow(trash)
+    }
+
+    private fun registerPendingTrash(path: Path) {
+        val record = synchronized(handleLock) {
+            val existing = pendingTrash.firstOrNull { it.path == path }
+            if (existing != null) existing else PendingTrash(path).also { pendingTrash.add(it) }
+        }
+        schedulePendingTrashRetry(record)
+    }
+
+    private fun schedulePendingTrashRetry(record: PendingTrash) {
+        if (closed) return
+        val attempt = synchronized(handleLock) {
+            if (closed || pendingTrash.none { it === record }) return
+            record.attempts
+        }
+        if (attempt > MAX_DELETE_RETRIES) {
+            xlog("downloads: trash cleanup gave up after $attempt attempts")
+            return
+        }
+        val delayMs = deleteRetryDelayMs(attempt.coerceAtLeast(1))
+        ioScope.launch {
+            try {
+                delay(delayMs)
+            } catch (_: CancellationException) {
+                return@launch
+            }
+            attemptPendingTrash(record)
+        }
+    }
+
+    private fun attemptPendingTrash(record: PendingTrash) {
+        if (closed) return
+        synchronized(handleLock) {
+            if (pendingTrash.none { it === record }) return
+        }
+        if (deleteFileRaw(record.path)) {
+            synchronized(handleLock) {
+                pendingTrash.removeAll { it === record }
+                ownedParts.remove(record.path)
+            }
+        } else {
+            synchronized(handleLock) { record.attempts++ }
+            schedulePendingTrashRetry(record)
+        }
+    }
+
+    private fun retryPendingTrashNow(list: List<PendingTrash>) {
+        for (record in list) {
+            if (synchronized(handleLock) { pendingTrash.none { it === record } }) continue
+            if (deleteFileRaw(record.path)) {
+                synchronized(handleLock) {
+                    pendingTrash.removeAll { it === record }
+                    ownedParts.remove(record.path)
+                }
+            } else {
+                synchronized(handleLock) { record.attempts++ }
+                schedulePendingTrashRetry(record)
+            }
+        }
     }
 
     private fun scheduleFinalizeReplacement(id: String, pr: PendingReplace) {
         if (closed) {
-            runCatching { Files.deleteIfExists(pr.part) }
+            deleteOwnedPart(pr.plan.part)
+            synchronized(handleLock) { if (pendingReplace[id] === pr) pendingReplace.remove(id) }
             return
         }
-        io.launch {
-            lock.withLock {
-                if (closed) {
-                    runCatching { Files.deleteIfExists(pr.part) }
-                    return@withLock
-                }
-                val stillPending = synchronized(handleLock) {
-                    val current = pendingReplace[id]
-                    (activeHandles[id] ?: 0) == 0 && (current == null || current === pr)
-                }
-                if (!stillPending) {
-                    synchronized(handleLock) {
-                        if (pendingReplace[id] === pr) pendingReplace.remove(id)
-                    }
-                    runCatching { Files.deleteIfExists(pr.part) }
-                    return@withLock
-                }
-                try {
-                    finalizeReplacementLocked(id, pr)
-                } catch (t: Throwable) {
-                    xlog("downloads: deferred replacement failed (${t::class.simpleName})")
-                }
+        val smart = !pr.plan.manual
+        launchTracked(
+            JobKind.FINALIZE_REPLACE,
+            id = id,
+            rootGen = pr.plan.rootGen,
+            smart = smart,
+            smartGen = pr.plan.smartGen,
+        ) {
+            if (!awaitReady()) return@launchTracked
+            finalizeReplacement(id, pr)
+        }
+    }
+
+    private suspend fun finalizeReplacement(id: String, pr: PendingReplace) {
+        val idMutex = idMutexFor(id)
+        idMutex.withLock {
+            if (closed) {
+                cleanupPendingReplace(id, pr)
+                return@withLock
+            }
+            val stillPending = synchronized(handleLock) {
+                pendingReplace[id] === pr && (activeHandles[id] ?: 0) == 0 && !pendingDelete.containsKey(id)
+            }
+            if (!stillPending) {
+                cleanupPendingReplace(id, pr)
+                return@withLock
+            }
+            // Revalidate the staged part outside all mutation/handle locks before moving it.
+            val plan = pr.plan
+            val partOk = validateStagedPartBeforeMove(plan, requireProbe = true)
+            if (!partOk) {
+                cleanupPendingReplace(id, pr)
+                setFolderIssue(plan.rootGen, SaveIssue.INVALID)
+                return@withLock
+            }
+            val outcome = commitStaged(plan, fromPending = true, existingPr = pr)
+            if (outcome is TrackOutcome.Failed) {
+                cleanupPendingReplace(id, pr)
             }
         }
     }
@@ -708,101 +1602,59 @@ class DesktopDownloads(
         synchronized(handleLock) {
             if (pendingReplace[id] === pr) pendingReplace.remove(id)
         }
-        runCatching { Files.deleteIfExists(pr.part) }
+        deleteOwnedPart(pr.plan.part)
     }
 
-    private fun restoreOldPending(id: String, pr: PendingReplace) {
-        if (pr.oldPending == null) return
-        synchronized(handleLock) {
-            if (!pendingDelete.containsKey(id)) pendingDelete[id] = pr.oldPending
+    private fun validateStagedPartBeforeMove(plan: StagedPlan, requireProbe: Boolean): Boolean {
+        val part = plan.part
+        if (!Files.isRegularFile(part)) return false
+        val size = runCatching { Files.size(part) }.getOrNull() ?: return false
+        if (size <= 0L || size != plan.bytes || size > perTrackMaxBytes) return false
+        if (!requireProbe) return true
+        val check = validateFile(part, size, plan.format.takeIf { plan.source == "network" }, activeMask)
+        return when (check) {
+            is CachedInspectResult.Valid -> formatEvidenceMatches(check, plan)
+            is CachedInspectResult.Failed -> false
         }
     }
 
-    private fun finalizeReplacementLocked(id: String, pr: PendingReplace): TrackOutcome {
-        val dest = fileFor(id)
-        val maskNow = activeMask
-        val check = validateFile(pr.part, pr.bytes, pr.format, maskNow)
-        if (check !is CachedInspectResult.Valid) {
-            cleanupPendingReplace(id, pr)
-            restoreOldPending(id, pr)
-            return TrackOutcome.Failed
+    private fun formatEvidenceMatches(check: CachedInspectResult.Valid, plan: StagedPlan): Boolean {
+        val evidence = check.evidence
+        if (plan.source == "network") {
+            if (evidence == null) return true
+            if (plan.expectedKind == 0) return true
+            return evidence.kind == plan.expectedKind &&
+                evidence.rate == plan.expectedRate &&
+                evidence.frames48 == plan.expectedFrames48
         }
-        val finalFormat = check.format
-        var backup: Path? = null
-        val hadExisting = Files.isRegularFile(dest)
-        try {
-            if (hadExisting) {
-                backup = Files.createTempFile(directory, "${keyFor(id)}.", ROLLBACK_SUFFIX)
-                moveReplacingAtomic(dest, backup)
-            }
-            moveReplacingAtomic(pr.part, dest)
-        } catch (t: Throwable) {
-            if (backup != null) runCatching { if (!Files.exists(dest)) moveReplacingAtomic(backup, dest) }
-            cleanupPendingReplace(id, pr)
-            restoreOldPending(id, pr)
-            xlog("downloads: replacement move failed (${t::class.simpleName})")
-            return TrackOutcome.Failed
+        if (useLegacyWebmValidation || check.legacy) {
+            return check.format == plan.format || cachedKindForFormat(check.format) == cachedKindForFormat(plan.format)
         }
-        val previousGroup = if (pr.group.isNotBlank()) db.groups[pr.group] else null
-        val oldRow = db.saved[id]
-        val newRow = Download(pr.song, pr.bytes, pr.manual, format = finalFormat, source = pr.source)
-        db.saved[id] = newRow
-        if (pr.group.isNotBlank()) {
-            val prevIds = previousGroup?.ids.orEmpty()
-            db.groups[pr.group] = OfflineList(pr.title.ifBlank { pr.group }, (prevIds + id).distinct())
+        if (evidence == null) return false
+        if (evidence.kind <= 0 || (evidence.kind and (evidence.kind - 1)) != 0) return false
+        if (cachedFormatForKind(evidence.kind) == null) return false
+        if ((activeMask and evidence.kind) == 0) return false
+        if (evidence.rate <= 0 || evidence.channels !in 1..2 || evidence.frames48 <= 0L) return false
+        if (cachedKindForFormat(plan.format) != evidence.kind) return false
+        if (plan.expectedKind != 0 &&
+            (evidence.kind != plan.expectedKind || evidence.rate != plan.expectedRate || evidence.frames48 != plan.expectedFrames48)
+        ) {
+            return false
         }
-        val previousGeneration = synchronized(handleLock) {
-            val old = fileGeneration[id]
-            fileGeneration[id] = ++generationCounter
-            old
-        }
-        try {
-            saveIndexLocked()
-        } catch (t: Throwable) {
-            if (oldRow == null) db.saved.remove(id) else db.saved[id] = oldRow
-            if (pr.group.isNotBlank()) {
-                if (previousGroup == null) db.groups.remove(pr.group) else db.groups[pr.group] = previousGroup
-            }
-            runCatching { Files.deleteIfExists(dest) }
-            if (backup != null) {
-                runCatching { moveReplacingAtomic(backup, dest) }
-                    .onFailure { xlog("downloads: rollback restore failed (${it::class.simpleName})") }
-                backup = null
-            }
-            synchronized(handleLock) {
-                if (previousGeneration == null) fileGeneration.remove(id) else fileGeneration[id] = previousGeneration
-                if (pendingReplace[id] === pr) pendingReplace.remove(id)
-            }
-            restoreOldPending(id, pr)
-            runCatching { Files.deleteIfExists(pr.part) }
-            xlog("downloads: index persist failed after replacement (${t::class.simpleName})")
-            throw t
-        }
-        if (backup != null) runCatching { Files.deleteIfExists(backup) }
-        synchronized(handleLock) {
-            if (pendingReplace[id] === pr) pendingReplace.remove(id)
-            pendingDelete.remove(id)
-            validatedRows[id] = rowFingerprint(newRow)
-        }
-        publish()
-        return TrackOutcome.Saved(newRow.bytes)
+        return true
     }
 
     // ---- validation -----------------------------------------------------------------------------------------
 
     private fun validateFile(path: Path, bytes: Long, expected: AudioFormat?, mask: Int): CachedInspectResult {
         val result = if (useLegacyWebmValidation) {
-            inspectLegacyWebm(
-                path,
-                expected ?: AudioFormat(codec = "opus", container = "webm", itag = 0),
-                mask,
-            )
+            inspectLegacyWebm(path, expected ?: legacyWebmFormat(), mask)
         } else {
             val probe = cachedProbe ?: cachedProbeFor(directory)
             inspectCachedDetailed(path, bytes, expected, mask, probe)
         }
         if (result is CachedInspectResult.Failed && result.reason == CachedFormatFailure.RUNTIME_MISSING) {
-            val fmt = expected ?: AudioFormat(codec = "opus", container = "webm", itag = 0)
+            val fmt = expected ?: legacyWebmFormat()
             val kind = formatRequiredKind(fmt)
             if (kind != null && (mask and kind) != 0) {
                 runCatching { onDecoderRuntimeFailure?.invoke(fmt) }
@@ -811,193 +1663,1174 @@ class DesktopDownloads(
         return result
     }
 
-    // ---- worker ---------------------------------------------------------------------------------------------
+    // ---- shutdown -------------------------------------------------------------------------------------------
 
-    private fun submit(block: suspend () -> Unit) {
-        if (closed || _initState.value == DownloadsInitState.FAILED) return
-        io.launch {
-            lock.withLock {
-                if (closed || _initState.value == DownloadsInitState.FAILED) return@withLock
-                try {
-                    block()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    xlog("downloads: operation failed (${t::class.simpleName})")
-                    // Never publish unpersisted/dirty in-memory changes from the exception path; operations roll
-                    // back their own state before rethrowing.
-                    runCatching {
-                        toast(tr(
-                            "Не удалось сохранить - проверьте соединение и свободное место",
-                            "Download failed - check connection and free space",
-                        ))
-                    }
-                }
+    /** Cancels queued scans/transfers/final commits, waits boundedly and removes all owned staged parts. */
+    suspend fun closeAndJoin(timeoutMs: Long = CLOSE_TIMEOUT_MS) {
+        if (!closed) {
+            val partsToCancel = ArrayList<Path>()
+            synchronized(handleLock) {
+                closed = true
+                rootGeneration++
+                smartGeneration++
+                rankGeneration++
+                idGenerationCounter++
+                folderIndex = null
+                folderIndexAtMono = 0L
+                folderIndexRootGeneration = -1L
+                folderScanJob = null
+                collectPendingReplacesLocked(partsToCancel)
+            }
+            cancelTracked { true }
+            // Cancel untracked retry timers too; all work is a child of ioJob.
+            ioScope.cancel()
+            for (id in synchronized(handleLock) { idGenerations.keys.toList() }) {
+                synchronized(handleLock) { idGenerations[id] = ++idGenerationCounter }
             }
         }
+        val joined = withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
+            ioJob.children.toList().joinAll()
+        }
+        if (joined == null) {
+            xlog("downloads: shutdown timed out after ${timeoutMs} ms")
+        }
+        val leftovers: List<Path>
+        synchronized(handleLock) {
+            leftovers = ownedParts.toList()
+            ownedParts.clear()
+        }
+        leftovers.forEach { runCatching { Files.deleteIfExists(it) } }
     }
 
-    /** Waits until every operation queued so far (including initialization) has finished. For tests/diagnostics. */
-    suspend fun awaitIdle() {
-        val job = io.launch { lock.withLock { } }
-        job.join()
-    }
-
-    /** Waits for initialization to finish and returns its state. */
-    suspend fun awaitInitialized(): DownloadsInitState {
-        awaitIdle()
-        return _initState.value
+    override fun close() {
+        runBlocking { closeAndJoin() }
     }
 
     // ---- Downloads API --------------------------------------------------------------------------------------
 
-    override fun refreshStorage() = submit { publish() }
-
-    /** Updates the active decoder mask (runtime revocation/restoration) and re-publishes unavailable rows. */
-    fun refreshDecoderAvailability(mask: Int) {
+    override fun refreshStorage() {
         if (closed || _initState.value == DownloadsInitState.FAILED) return
-        if (activeMask == mask) return
-        activeMask = mask
-        submit { publish() }
-    }
-
-    override fun smart(enabled: Boolean) = submit {
-        val old = db.smart
-        db.smart = enabled
-        try {
-            commit()
-        } catch (t: Throwable) {
-            db.smart = old
-            throw t
+        launchTracked(JobKind.MAINTENANCE) {
+            if (!awaitReady()) return@launchTracked
+            retryPendingDeletesNow()
+            lock.withLock { if (!closed) publishLocked() }
         }
-        if (enabled) refreshLocked()
     }
 
-    override fun setMaxBytes(bytes: Long) = submit {
-        val oldMax = db.maxBytes
-        val oldConfigured = db.budgetConfigured
-        val clean = clampDownloadBudgetBytes(bytes, availableBytes())
-        db.maxBytes = clean
-        db.budgetConfigured = true
-        try {
-            commit()
-        } catch (t: Throwable) {
-            db.maxBytes = oldMax
-            db.budgetConfigured = oldConfigured
-            throw t
+    override fun smart(enabled: Boolean) {
+        if (closed || _initState.value == DownloadsInitState.FAILED) return
+        val smartGen: Long
+        val rootGen: Long
+        synchronized(handleLock) {
+            if (closed) return
+            smartGeneration++
+            rankGeneration++
+            smartGen = smartGeneration
+            rootGen = rootGeneration
         }
-        if (db.smart || db.saved.values.any { !it.manual }) refreshLocked()
+        cancelTracked { it.kind == JobKind.REFRESH_SMART }
+        if (!enabled) {
+            cancelTracked {
+                (it.kind == JobKind.SAVE_TRACK || it.kind == JobKind.FINALIZE_REPLACE) && it.smart
+            }
+            val parts = ArrayList<Path>()
+            synchronized(handleLock) {
+                val it = pendingReplace.entries.iterator()
+                while (it.hasNext()) {
+                    val entry = it.next()
+                    if (!entry.value.plan.manual) {
+                        parts.add(entry.value.plan.part)
+                        it.remove()
+                    }
+                }
+            }
+            parts.forEach { deleteOwnedPart(it) }
+        }
+        launchTracked(JobKind.SMART_TOGGLE, rootGen = rootGen, smartGen = smartGen) {
+            if (!awaitReady()) return@launchTracked
+            val committed = lock.withLock {
+                if (closed) return@withLock false
+                val old = db.smart
+                if (old != enabled) {
+                    db.smart = enabled
+                    try {
+                        saveIndexLocked()
+                        publishLocked()
+                    } catch (t: Throwable) {
+                        db.smart = old
+                        xlog("downloads: smart state persist failed (${t::class.simpleName})")
+                        return@withLock false
+                    }
+                }
+                true
+            }
+            if (committed && enabled) startSmartRefresh()
+        }
     }
 
-    private suspend fun downloadTrackLocked(
+    override fun setMaxBytes(bytes: Long) {
+        if (closed || _initState.value == DownloadsInitState.FAILED) return
+        val smartGen: Long
+        val rootGen: Long
+        synchronized(handleLock) {
+            if (closed) return
+            smartGeneration++
+            rankGeneration++
+            smartGen = smartGeneration
+            rootGen = rootGeneration
+        }
+        cancelTracked { it.kind == JobKind.REFRESH_SMART }
+        cancelTracked { (it.kind == JobKind.SAVE_TRACK || it.kind == JobKind.FINALIZE_REPLACE) && it.smart }
+        launchTracked(JobKind.SET_MAX, rootGen = rootGen, smartGen = smartGen) {
+            if (!awaitReady()) return@launchTracked
+            val committed = lock.withLock {
+                if (closed) return@withLock false
+                val oldMax = db.maxBytes
+                val oldConfigured = db.budgetConfigured
+                db.maxBytes = clampSmartBytes(bytes)
+                db.budgetConfigured = true
+                try {
+                    saveIndexLocked()
+                    publishLocked()
+                } catch (t: Throwable) {
+                    db.maxBytes = oldMax
+                    db.budgetConfigured = oldConfigured
+                    xlog("downloads: budget persist failed (${t::class.simpleName})")
+                    return@withLock false
+                }
+                true
+            }
+            if (committed) {
+                val needsRefresh = lock.withLock {
+                    db.smart || db.saved.values.any { !it.manual }
+                }
+                if (needsRefresh) startSmartRefresh()
+            }
+        }
+    }
+
+    override fun save(songs: List<Song>, group: String, title: String) {
+        if (closed || _initState.value == DownloadsInitState.FAILED) return
+        val tracks = songs.filter { it.videoId.isNotBlank() }.distinctBy { it.videoId }
+        val requested = songs.size
+        if (tracks.isEmpty()) return
+        launchTracked(JobKind.SAVE_BATCH) {
+            if (!awaitReady()) return@launchTracked
+            val total = tracks.size
+            runCatching { toast(tr("Сохранение:", "Saving:")) }
+            lock.withLock { if (!closed) publishLocked("0 / $total") }
+            val successfulIds = ArrayList<String>()
+            var deferred = 0
+            var hitLimit = false
+            try {
+                for ((i, song) in tracks.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    if (closed) return@launchTracked
+                    val rootGen = synchronized(handleLock) { rootGeneration }
+                    val outcome = runSaveTrackJob(song, manual = true, budget = Long.MAX_VALUE, rootGen = rootGen, smartGen = 0L)
+                    when (outcome) {
+                        is TrackOutcome.Saved -> successfulIds.add(song.videoId)
+                        TrackOutcome.Deferred -> deferred++
+                        TrackOutcome.Failed -> {
+                            val free = freeSpace(directory)
+                            val folderSpace = synchronized(handleLock) { folderIssue == SaveIssue.SPACE && rootGeneration == rootGen }
+                            if (free < DOWNLOAD_HEADROOM_BYTES + MIN_LIMIT_HINT_BYTES || folderSpace) hitLimit = true
+                        }
+                    }
+                    if (i % 5 == 0) {
+                        lock.withLock { if (!closed) publishLocked("${i + 1} / $total") }
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                val n = successfulIds.size
+                if (!closed && group.isNotBlank() && n > 0) {
+                    var rollbackGroup = false
+                    lock.withLock {
+                        if (closed) return@withLock
+                        val previous = db.groups[group]
+                        val updated = OfflineList(title.ifBlank { group }, successfulIds.distinct())
+                        db.groups[group] = updated
+                        try {
+                            saveIndexLocked()
+                        } catch (t: Throwable) {
+                            if (previous == null) db.groups.remove(group) else db.groups[group] = previous
+                            rollbackGroup = true
+                            xlog("downloads: group persist failed (${t::class.simpleName})")
+                        }
+                    }
+                    if (rollbackGroup) {
+                        reportGenericFailure()
+                        return@launchTracked
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                lock.withLock { if (!closed) publishLocked() }
+                xlog("downloads: save requested=$requested saved=$n total=$total")
+                runCatching {
+                    toast(
+                        when {
+                            n > 0 -> tr("Сохранено $n из $total", "Saved $n of $total")
+                            deferred > 0 -> tr(
+                                "Сохранение ждёт закрытия открытого файла",
+                                "Saving waits for the open file to close",
+                            )
+                            hitLimit -> tr("Достигнут лимит хранилища для загрузок", "Download storage limit reached")
+                            else -> tr("Не удалось скачать треки", "Could not download tracks")
+                        },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                xlog("downloads: save failed (${t::class.simpleName})")
+                reportGenericFailure()
+            }
+        }
+    }
+
+    override fun heard(song: Song) = heard(song, allowNetwork = true)
+
+    override fun heard(song: Song, allowNetwork: Boolean) {
+        if (closed || _initState.value == DownloadsInitState.FAILED) return
+        val id = song.videoId
+        if (id.isBlank()) return
+        launchTracked(JobKind.HEARD) {
+            if (!awaitReady()) return@launchTracked
+            var timesSize = 0
+            var shouldRefresh = false
+            val recorded = lock.withLock {
+                if (closed || !db.smart) return@withLock false
+                val now = nowMs()
+                val oldPlays = LinkedHashMap(db.plays)
+                val pruned = pruneExpiredPlays(db.plays, now)
+                db.plays.clear()
+                db.plays.putAll(pruned)
+                val existingTimes = db.plays[id]?.times.orEmpty()
+                val newTimes = existingTimes + now
+                db.plays[id] = Plays(song, newTimes)
+                try {
+                    saveIndexLocked()
+                } catch (t: Throwable) {
+                    db.plays.clear()
+                    db.plays.putAll(oldPlays)
+                    xlog("downloads: heard persist failed (${t::class.simpleName})")
+                    return@withLock false
+                }
+                timesSize = newTimes.size
+                if (allowNetwork) {
+                    val smartIds = db.saved.filterValues { !it.manual }.keys
+                    val hasExpiredSmart = smartIds.any { savedId ->
+                        (db.plays[savedId]?.times?.size ?: 0) < SMART_KEEP_PLAYS
+                    }
+                    shouldRefresh = newTimes.size >= SMART_ADD_PLAYS || hasExpiredSmart
+                }
+                true
+            }
+            if (!recorded) return@launchTracked
+            lock.withLock { if (!closed) publishLocked() }
+            if (allowNetwork && shouldRefresh) startSmartRefresh()
+        }
+    }
+
+    override fun remove(id: String) {
+        if (closed || _initState.value == DownloadsInitState.FAILED) return
+        val partsToCancel = ArrayList<Path>()
+        synchronized(handleLock) {
+            if (closed) return
+            idGenerations[id] = ++idGenerationCounter
+            rankGeneration++
+            val pr = pendingReplace.remove(id)
+            if (pr != null) partsToCancel.add(pr.plan.part)
+        }
+        cancelTracked {
+            (it.id == id && (it.kind == JobKind.SAVE_TRACK || it.kind == JobKind.FINALIZE_REPLACE)) ||
+                it.kind == JobKind.REFRESH_SMART
+        }
+        partsToCancel.forEach { deleteOwnedPart(it) }
+        launchTracked(JobKind.REMOVE, id = id) {
+            if (!awaitReady()) return@launchTracked
+            val result = performRemove(id)
+            if (result != RemoveResult.Ok) {
+                val gen = synchronized(handleLock) { rootGeneration }
+                setFolderIssue(gen, SaveIssue.IO)
+                reportIo()
+            }
+        }
+    }
+
+    override fun open(id: String): OfflineFile? {
+        val publishedState = state.value
+        val saved = publishedState.saved.firstOrNull { it.song.videoId == id } ?: return null
+        if (id in publishedState.unavailableIds) return null
+        val src = fileFor(id)
+        if (!Files.isRegularFile(src)) return null
+        val length = runCatching { Files.size(src) }.getOrNull() ?: return null
+        if (length != saved.bytes || length <= 0L) return null
+        val genBefore = synchronized(handleLock) {
+            if (pendingDelete.containsKey(id) || pendingReplace.containsKey(id) || removingIds.contains(id)) return null
+            val current = publishedRows[id] ?: return null
+            if (current != saved) return null
+            publishedGeneration[id] ?: return null
+        }
+        val fingerprint = rowFingerprint(saved)
+        val alreadyValidated = synchronized(handleLock) { validatedRows[id] == fingerprint }
+        if (!alreadyValidated) {
+            // Same validation as .part/resurrection; the first open after restart probes once on IO outside handleLock.
+            val expected = saved.format
+            val maskNow = activeMask
+            val validated = try {
+                runBlocking(Dispatchers.IO) { validateFile(src, length, expected, maskNow) }
+            } catch (_: Throwable) {
+                null
+            }
+            if (validated !is CachedInspectResult.Valid) return null
+            synchronized(handleLock) {
+                if (publishedRows[id] == saved &&
+                    publishedGeneration[id] == genBefore &&
+                    validatedRows[id] == null
+                ) {
+                    validatedRows[id] = fingerprint
+                }
+            }
+        }
+        synchronized(handleLock) {
+            if (pendingDelete.containsKey(id) || pendingReplace.containsKey(id) || removingIds.contains(id)) return null
+            val current = publishedRows[id] ?: return null
+            if (current != saved) return null
+            if (publishedGeneration[id] != genBefore) return null
+            if (isFormatUnavailable(saved.format, activeMask)) return null
+            val channel = try {
+                FileChannel.open(src, StandardOpenOption.READ)
+            } catch (_: IOException) {
+                return null
+            }
+            activeHandles[id] = (activeHandles[id] ?: 0) + 1
+            return DesktopOfflineFile(id, channel, length, saved.format, saved.source, src)
+        }
+    }
+
+    private inner class DesktopOfflineFile(
+        private val id: String,
+        private val channel: FileChannel,
+        override val length: Long,
+        private val storedFormat: AudioFormat?,
+        override val source: String,
+        private val privateFile: Path,
+    ) : OfflineFile {
+        private val closedFlag = AtomicBoolean(false)
+
+        override val format: AudioFormat? get() = storedFormat
+
+        override fun read(offset: Long, buffer: ByteArray, count: Int) {
+            check(!closedFlag.get()) { "offline file is closed" }
+            require(offset >= 0L && count >= 0 && count <= buffer.size) {
+                "invalid read range offset=$offset count=$count buffer=${buffer.size}"
+            }
+            require(offset <= length && count.toLong() <= length - offset) {
+                "read past end of offline file"
+            }
+            if (count == 0) return
+            val bb = ByteBuffer.wrap(buffer, 0, count)
+            var pos = offset
+            while (bb.hasRemaining()) {
+                val n = channel.read(bb, pos)
+                if (n < 0) throw EOFException("unexpected end of offline file")
+                if (n == 0) throw IOException("offline read made no progress")
+                pos += n
+            }
+        }
+
+        override fun createLocalTrack(engine: AudioEngine): AudioTrack? {
+            if (closedFlag.get()) throw LocalDecoderException("offline file is closed")
+            val kind = formatRequiredKind(storedFormat) ?: throw LocalDecoderException("unsupported local audio format")
+            if (kind !in LOCAL_CACHED_KINDS) {
+                // WebM and MP4 use the existing sparse range-fed path; never wake a resolver or decoder here.
+                return null
+            }
+            if ((activeMask and kind) == 0) throw LocalDecoderException("local decoder unavailable")
+            // Keep the OfflineFile lease (channel + activeHandles count) alive for the caller's slot lifetime.
+            return try {
+                localTrackCreator(engine, privateFile, length, kind)
+            } catch (e: LocalDecoderException) {
+                // A mandatory local decoder failure asks for a coalesced off-UI re-probe; the pinned row is kept and
+                // becomes unavailable/removable instead of being deleted or invalidated by a Boolean error flag.
+                storedFormat?.let { fmt -> runCatching { onDecoderRuntimeFailure?.invoke(fmt) } }
+                throw e
+            }
+        }
+
+        override fun close() {
+            if (!closedFlag.compareAndSet(false, true)) return
+            runCatching { channel.close() }
+            releaseHandle(id)
+        }
+    }
+
+    // ---- shared save path -----------------------------------------------------------------------------------
+
+    private suspend fun runSaveTrackJob(
         song: Song,
         manual: Boolean,
         budget: Long,
-        group: String = "",
-        title: String = "",
+        rootGen: Long,
+        smartGen: Long,
+    ): TrackOutcome {
+        val result = CompletableDeferred<TrackOutcome>()
+        val job = launchTracked(
+            JobKind.SAVE_TRACK,
+            id = song.videoId,
+            rootGen = rootGen,
+            smart = !manual,
+            smartGen = smartGen,
+        ) {
+            if (!awaitReady()) {
+                result.complete(TrackOutcome.Failed)
+                return@launchTracked
+            }
+            var outcome: TrackOutcome = TrackOutcome.Failed
+            try {
+                outcome = saveTrack(song, manual, budget, rootGen, smartGen)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                xlog("downloads: track save failed (${t::class.simpleName})")
+                outcome = TrackOutcome.Failed
+            } finally {
+                result.complete(outcome)
+            }
+        }
+        job.invokeOnCompletion { result.complete(TrackOutcome.Failed) }
+        return result.await()
+    }
+
+    private suspend fun saveTrack(
+        song: Song,
+        manual: Boolean,
+        budget: Long,
+        rootGenForCheck: Long,
+        smartGen: Long,
     ): TrackOutcome {
         val id = song.videoId
-        val dest = fileFor(id)
+        if (id.isBlank()) return TrackOutcome.Failed
+        if (closed || _initState.value == DownloadsInitState.FAILED) return TrackOutcome.Failed
+        val idMutex = idMutexFor(id)
+        return idMutex.withLock {
+            if (closed) return@withLock TrackOutcome.Failed
+            val idGen = synchronized(handleLock) {
+                if (rootGeneration != rootGenForCheck) return@withLock TrackOutcome.Failed
+                idGenerations.getOrPut(id) { ++idGenerationCounter }
+            }
+            if (!manual) {
+                val ok = lock.withLock { db.smart }
+                if (!ok) return@withLock TrackOutcome.Failed
+                val genNow = synchronized(handleLock) { smartGeneration }
+                if (genNow != smartGen) return@withLock TrackOutcome.Failed
+            }
+            // A newer explicit save supersedes any deferred replacement for this id.
+            val supersededParts = ArrayList<Path>()
+            synchronized(handleLock) {
+                pendingReplace.remove(id)?.let { supersededParts.add(it.plan.part) }
+            }
+            supersededParts.forEach { deleteOwnedPart(it) }
 
-        // Resaving a track whose file is still held by an old reader: verify the intact pending file outside
-        // handleLock, then cancel the exact deferred deletion and reuse the original format/source without transfer.
-        val pendingSnapshot = synchronized(handleLock) { pendingDelete[id] }
-        if (pendingSnapshot != null) {
-            val active = synchronized(handleLock) { (activeHandles[id] ?: 0) > 0 }
-            if (active) {
-                val verified = verifyPendingFile(id, pendingSnapshot)
-                if (verified != null) {
-                    var canceled = false
-                    synchronized(handleLock) {
-                        if (pendingDelete[id] === pendingSnapshot) {
-                            pendingDelete.remove(id)
-                            fileGeneration[id] = ++generationCounter
-                            canceled = true
+            // 1. Existing row with a validated (or temporarily unsupported but valid) file: reuse / promote.
+            val existingSnapshot = lock.withLock { if (closed) null else db.saved[id] }
+            if (existingSnapshot != null) {
+                val dest = fileFor(id)
+                if (Files.isRegularFile(dest)) {
+                    val size = runCatching { Files.size(dest) }.getOrNull()
+                    if (size == existingSnapshot.bytes && existingSnapshot.bytes > 0L) {
+                        val check = validateFile(dest, existingSnapshot.bytes, existingSnapshot.format, activeMask)
+                        val reusable = check is CachedInspectResult.Valid ||
+                            (check is CachedInspectResult.Failed && check.reason.isTemporarilyUnsupported)
+                        if (reusable) {
+                            if (!manual) {
+                                if (existingSnapshot.manual) return@withLock TrackOutcome.Failed
+                                if (existingSnapshot.bytes > budget) return@withLock TrackOutcome.Failed
+                                val genOk = synchronized(handleLock) { smartGeneration == smartGen }
+                                val smartOk = lock.withLock { db.smart }
+                                if (!genOk || !smartOk) return@withLock TrackOutcome.Failed
+                                // Healthy smart copy needs no scan/network; nothing to persist.
+                                clearFolderIssueOnReuse(rootGenForCheck)
+                                return@withLock TrackOutcome.Saved(existingSnapshot.bytes)
+                            }
+                            if (!existingSnapshot.manual) {
+                                val updated = existingSnapshot.copy(manual = true)
+                                val promoted = lock.withLock {
+                                    if (closed) return@withLock false
+                                    val genOk = synchronized(handleLock) {
+                                        idGenerations[id] == idGen && rootGeneration == rootGenForCheck &&
+                                            !removingIds.contains(id)
+                                    }
+                                    if (!genOk) return@withLock false
+                                    val current = db.saved[id]
+                                    if (current == null || current.manual) {
+                                        // Already promoted/gone; do not write unpersisted state.
+                                        if (current != null && !current.manual) return@withLock false
+                                        return@withLock current != null
+                                    }
+                                    db.saved[id] = updated
+                                    try {
+                                        saveIndexLocked()
+                                    } catch (t: Throwable) {
+                                        db.saved[id] = existingSnapshot
+                                        xlog("downloads: promotion persist failed (${t::class.simpleName})")
+                                        return@withLock false
+                                    }
+                                    synchronized(handleLock) {
+                                        validatedRows[id] = rowFingerprint(updated)
+                                        if (rootGeneration == rootGenForCheck) folderIssue = null
+                                    }
+                                    publishLocked()
+                                    true
+                                }
+                                return@withLock if (promoted) TrackOutcome.Saved(existingSnapshot.bytes) else TrackOutcome.Failed
+                            }
+                            // Manual save of an already-manual intact copy.
+                            clearFolderIssueOnReuse(rootGenForCheck)
+                            return@withLock TrackOutcome.Saved(existingSnapshot.bytes)
                         }
                     }
-                    if (canceled) {
-                        val oldRow = db.saved[id]
+                }
+            }
+
+            // 2. Removed row whose pending-delete file is still intact: resurrect format/source without transfer.
+            val pendingSnapshot = synchronized(handleLock) { pendingDelete[id] }
+            if (existingSnapshot == null && pendingSnapshot != null) {
+                val verifiedFormat = verifyPendingFile(id, pendingSnapshot)
+                if (verifiedFormat != null) {
+                    val committedRow = lock.withLock {
+                        if (closed) return@withLock null
+                        val stillSame = synchronized(handleLock) {
+                            pendingDelete[id] === pendingSnapshot &&
+                                idGenerations[id] == idGen &&
+                                rootGeneration == rootGenForCheck &&
+                                !removingIds.contains(id) &&
+                                (manual || smartGeneration == smartGen)
+                        }
+                        if (!stillSame) return@withLock null
+                        if (!manual) {
+                            if (!db.smart) return@withLock null
+                            val target = effectiveBudgetLocked()
+                            val bytes = pendingSnapshot.row.bytes
+                            if (bytes <= 0L || bytes > perTrackMaxBytes || bytes > budget) return@withLock null
+                            val others = db.saved.entries.filter { it.key != id && !it.value.manual }
+                            if (others.sumOf { it.value.bytes } + bytes > target) return@withLock null
+                            if (others.size + 1 > smartTrackCap(target)) return@withLock null
+                        }
                         val row = Download(
                             song = song,
                             bytes = pendingSnapshot.row.bytes,
                             manual = manual,
-                            format = verified,
+                            format = verifiedFormat,
                             source = pendingSnapshot.row.source,
                         )
+                        val oldRow = db.saved[id]
                         db.saved[id] = row
                         try {
                             saveIndexLocked()
                         } catch (t: Throwable) {
                             if (oldRow == null) db.saved.remove(id) else db.saved[id] = oldRow
-                            synchronized(handleLock) {
-                                if (!pendingDelete.containsKey(id)) pendingDelete[id] = pendingSnapshot
+                            xlog("downloads: resurrection persist failed (${t::class.simpleName})")
+                            return@withLock null
+                        }
+                        synchronized(handleLock) {
+                            if (pendingDelete[id] === pendingSnapshot) pendingDelete.remove(id)
+                            fileGeneration[id] = ++generationCounter
+                            validatedRows[id] = rowFingerprint(row)
+                            if (rootGeneration == rootGenForCheck) folderIssue = null
+                        }
+                        publishLocked()
+                        row
+                    }
+                    return@withLock if (committedRow != null) TrackOutcome.Saved(committedRow.bytes) else TrackOutcome.Failed
+                }
+            }
+
+            // 3/4. Plan the source route from the current folder policy.
+            val policy = synchronized(handleLock) {
+                if (closed || rootGeneration != rootGenForCheck) null else snapshotFolderPolicyLocked()
+            } ?: return@withLock TrackOutcome.Failed
+            if (policy.blockedNoNetwork) {
+                setFolderIssue(policy.rootGen, SaveIssue.INVALID)
+                return@withLock TrackOutcome.Failed
+            }
+            if (policy.root == null) {
+                return@withLock routeNetwork(
+                    song = song,
+                    manual = manual,
+                    budget = budget,
+                    idGen = idGen,
+                    smartGen = smartGen,
+                    rootGen = policy.rootGen,
+                    reportFolderIssue = false,
+                )
+            }
+            val configuredRoot = policy.root
+            when (val lookup = ensureFolderIndex(policy.rootGen)) {
+                FolderIndexLookup.Stale -> return@withLock TrackOutcome.Failed
+                FolderIndexLookup.Blocked -> {
+                    setFolderIssue(policy.rootGen, SaveIssue.INVALID)
+                    return@withLock TrackOutcome.Failed
+                }
+                FolderIndexLookup.NoFolder -> {
+                    val stillCleared = synchronized(handleLock) {
+                        rootGeneration == policy.rootGen && folderRoot == null && !folderBlockedNoNetwork
+                    }
+                    if (!stillCleared) return@withLock TrackOutcome.Failed
+                    return@withLock routeNetwork(
+                        song = song,
+                        manual = manual,
+                        budget = budget,
+                        idGen = idGen,
+                        smartGen = smartGen,
+                        rootGen = policy.rootGen,
+                        reportFolderIssue = false,
+                    )
+                }
+                is FolderIndexLookup.Unavailable -> {
+                    setFolderIssue(policy.rootGen, lookup.issue)
+                    return@withLock TrackOutcome.Failed
+                }
+                is FolderIndexLookup.Index -> {
+                    val index = lookup.index
+                    val root = lookup.root
+                    if (!FolderPathPolicy.samePath(index.root, root)) {
+                        setFolderIssue(policy.rootGen, SaveIssue.INVALID)
+                        return@withLock TrackOutcome.Failed
+                    }
+                    if (!index.complete) {
+                        // Incomplete scans never fall back implicitly, even with hybrid consent.
+                        setFolderIssue(policy.rootGen, SaveIssue.INVALID)
+                        return@withLock TrackOutcome.Failed
+                    }
+                    when (val match = scanner.match(index, song)) {
+                        is FolderMatch.Unique -> {
+                            val attempt = routeFolder(
+                                song = song,
+                                manual = manual,
+                                budget = budget,
+                                idGen = idGen,
+                                smartGen = smartGen,
+                                rootGen = policy.rootGen,
+                                root = root,
+                                index = index,
+                                match = match,
+                                networkFallback = lookup.networkFallback,
+                            )
+                            when (attempt) {
+                                is FolderAttempt.Done -> return@withLock attempt.outcome
+                                is FolderAttempt.Fallback -> {
+                                    // Explicit hybrid consent must still be current; changed root/fallback never downloads.
+                                    val nowPolicy = synchronized(handleLock) { snapshotFolderPolicyLocked() }
+                                    val stillAllowed = !closed && nowPolicy.rootGen == policy.rootGen &&
+                                        nowPolicy.root == root && !nowPolicy.blockedNoNetwork &&
+                                        nowPolicy.networkFallback && FolderPathPolicy.samePath(configuredRoot, root)
+                                    if (!stillAllowed) {
+                                        setFolderIssue(policy.rootGen, attempt.issue)
+                                        return@withLock TrackOutcome.Failed
+                                    }
+                                    setFolderIssue(policy.rootGen, attempt.issue)
+                                    val net = routeNetwork(
+                                        song = song,
+                                        manual = manual,
+                                        budget = budget,
+                                        idGen = idGen,
+                                        smartGen = smartGen,
+                                        rootGen = policy.rootGen,
+                                        reportFolderIssue = true,
+                                    )
+                                    return@withLock net
+                                }
                             }
-                            throw t
                         }
-                        synchronized(handleLock) { validatedRows[id] = rowFingerprint(row) }
-                        return TrackOutcome.Saved(row.bytes)
+                        FolderMatch.Missing -> {
+                            if (lookup.networkFallback) {
+                                val nowPolicy = synchronized(handleLock) { snapshotFolderPolicyLocked() }
+                                if (closed || nowPolicy.rootGen != policy.rootGen || nowPolicy.root == null ||
+                                    nowPolicy.blockedNoNetwork || !nowPolicy.networkFallback ||
+                                    !FolderPathPolicy.samePath(configuredRoot, root)
+                                ) {
+                                    return@withLock TrackOutcome.Failed
+                                }
+                                return@withLock routeNetwork(
+                                    song = song,
+                                    manual = manual,
+                                    budget = budget,
+                                    idGen = idGen,
+                                    smartGen = smartGen,
+                                    rootGen = policy.rootGen,
+                                    reportFolderIssue = true,
+                                )
+                            }
+                            setFolderIssue(policy.rootGen, SaveIssue.NO_MATCH)
+                            return@withLock TrackOutcome.Failed
+                        }
+                        FolderMatch.Ambiguous -> {
+                            if (lookup.networkFallback) {
+                                val nowPolicy = synchronized(handleLock) { snapshotFolderPolicyLocked() }
+                                if (closed || nowPolicy.rootGen != policy.rootGen || nowPolicy.root == null ||
+                                    nowPolicy.blockedNoNetwork || !nowPolicy.networkFallback ||
+                                    !FolderPathPolicy.samePath(configuredRoot, root)
+                                ) {
+                                    return@withLock TrackOutcome.Failed
+                                }
+                                return@withLock routeNetwork(
+                                    song = song,
+                                    manual = manual,
+                                    budget = budget,
+                                    idGen = idGen,
+                                    smartGen = smartGen,
+                                    rootGen = policy.rootGen,
+                                    reportFolderIssue = true,
+                                )
+                            }
+                            setFolderIssue(policy.rootGen, SaveIssue.AMBIGUOUS)
+                            return@withLock TrackOutcome.Failed
+                        }
+                        FolderMatch.Incomplete -> {
+                            setFolderIssue(policy.rootGen, SaveIssue.INVALID)
+                            return@withLock TrackOutcome.Failed
+                        }
                     }
                 }
-                // Not intact (invalid or replacement needed): replacement is deferred until readers drain below.
             }
         }
+    }
 
-        val existing = db.saved[id]
-        if (existing != null) {
-            val size = runCatching { Files.size(dest) }.getOrNull()
-            if (Files.isRegularFile(dest) && size == existing.bytes && existing.bytes > 0L) {
-                val maskNow = activeMask
-                val check = validateFile(dest, existing.bytes, existing.format, maskNow)
-                val reusable = check is CachedInspectResult.Valid ||
-                    (check is CachedInspectResult.Failed && check.reason.isTemporarilyUnsupported)
-                if (reusable) {
-                    val promote = manual && !existing.manual
-                    if (promote) {
-                        val updated = existing.copy(manual = true)
-                        db.saved[id] = updated
-                        try {
-                            saveIndexLocked()
-                        } catch (t: Throwable) {
-                            db.saved[id] = existing
-                            throw t
-                        }
-                        synchronized(handleLock) { validatedRows[id] = rowFingerprint(updated) }
+    private suspend fun routeFolder(
+        song: Song,
+        manual: Boolean,
+        budget: Long,
+        idGen: Long,
+        smartGen: Long,
+        rootGen: Long,
+        root: Path,
+        index: FolderIndex,
+        match: FolderMatch.Unique,
+        networkFallback: Boolean,
+    ): FolderAttempt {
+        val id = song.videoId
+        if (freeSpace(directory) < LOCAL_IMPORT_HEADROOM_BYTES) {
+            setFolderIssue(rootGen, SaveIssue.SPACE)
+            return FolderAttempt.Done(TrackOutcome.Failed)
+        }
+        val diskLimit = (freeSpace(directory) - LOCAL_IMPORT_HEADROOM_BYTES).coerceAtLeast(0L)
+        val maxByBudget = if (manual) perTrackMaxBytes else minOf(perTrackMaxBytes, budget)
+        val limit = minOf(maxByBudget, diskLimit, perTrackMaxBytes)
+        if (limit <= 0L) {
+            if (diskLimit <= 0L) {
+                setFolderIssue(rootGen, SaveIssue.SPACE)
+            }
+            return FolderAttempt.Done(TrackOutcome.Failed)
+        }
+        val part = try {
+            reserveUniquePartPath(id)
+        } catch (_: Throwable) {
+            setFolderIssue(rootGen, SaveIssue.IO)
+            return FolderAttempt.Done(TrackOutcome.Failed)
+        }
+        ownPart(part)
+        var transferred = false
+        try {
+            val bytes = try {
+                scanner.copyMatch(index, match, part, limit) {
+                    if (closed) return@copyMatch false
+                    synchronized(handleLock) {
+                        val currentRoot = folderRoot
+                        !closed &&
+                            rootGeneration == rootGen &&
+                            currentRoot != null &&
+                            !folderBlockedNoNetwork &&
+                            FolderPathPolicy.samePath(currentRoot, root) &&
+                            folderIndex === index &&
+                            folderIndex?.generation == index.generation
                     }
-                    // Manual saves keep an existing intact copy even outside the remaining budget (old semantics).
-                    return if (manual || existing.bytes <= budget) TrackOutcome.Saved(existing.bytes) else TrackOutcome.Failed
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FolderException) {
+                setFolderIssue(rootGen, e.issue)
+                return FolderAttempt.Done(TrackOutcome.Failed)
+            } catch (t: Throwable) {
+                setFolderIssue(rootGen, SaveIssue.IO)
+                return FolderAttempt.Done(TrackOutcome.Failed)
+            }
+            val actualSize = runCatching { Files.size(part) }.getOrNull()
+            if (!Files.isRegularFile(part) || actualSize == null || actualSize <= 0L || actualSize != bytes || bytes > limit) {
+                setFolderIssue(rootGen, SaveIssue.IO)
+                return FolderAttempt.Done(TrackOutcome.Failed)
+            }
+            val check = validateFile(part, bytes, expected = null, mask = activeMask)
+            when (check) {
+                is CachedInspectResult.Failed -> {
+                    val issue = saveIssueForCachedFailure(check.reason)
+                    if (folderIssueAllowsHybridFallback(issue) && networkFallback) {
+                        return FolderAttempt.Fallback(issue)
+                    }
+                    setFolderIssue(rootGen, issue)
+                    return FolderAttempt.Done(TrackOutcome.Failed)
+                }
+                is CachedInspectResult.Valid -> {
+                    val evidence = check.evidence
+                    val legacyAccepted = useLegacyWebmValidation || check.legacy
+                    if (!legacyAccepted) {
+                        val evidenceOk = evidence != null &&
+                            evidence.kind > 0 && (evidence.kind and (evidence.kind - 1)) == 0 &&
+                            cachedFormatForKind(evidence.kind) != null &&
+                            (activeMask and evidence.kind) != 0 &&
+                            evidence.rate > 0 &&
+                            evidence.channels in 1..2 &&
+                            evidence.frames48 > 0L
+                        if (!evidenceOk) {
+                            if (networkFallback) return FolderAttempt.Fallback(SaveIssue.INVALID)
+                            setFolderIssue(rootGen, SaveIssue.INVALID)
+                            return FolderAttempt.Done(TrackOutcome.Failed)
+                        }
+                    }
+                    val rowFormat = folderRowFormat(check.format)
+                    if (rowFormat.itag != 0 || rowFormat.kbps != 0) {
+                        if (networkFallback) return FolderAttempt.Fallback(SaveIssue.INVALID)
+                        setFolderIssue(rootGen, SaveIssue.INVALID)
+                        return FolderAttempt.Done(TrackOutcome.Failed)
+                    }
+                    val formatKind = cachedKindForFormat(rowFormat)
+                    if (formatKind == null || (evidence != null && formatKind != evidence.kind) ||
+                        (evidence == null && !legacyAccepted)
+                    ) {
+                        if (networkFallback) return FolderAttempt.Fallback(SaveIssue.INVALID)
+                        setFolderIssue(rootGen, SaveIssue.INVALID)
+                        return FolderAttempt.Done(TrackOutcome.Failed)
+                    }
+                    val filledSong = fillCatalogSongDuration(song, evidence?.frames48 ?: 0L)
+                    val plan = StagedPlan(
+                        part = part,
+                        id = id,
+                        song = filledSong,
+                        bytes = bytes,
+                        format = rowFormat,
+                        source = "folder",
+                        manual = manual,
+                        idGen = idGen,
+                        smartGen = smartGen,
+                        rootGen = rootGen,
+                        folderRoot = root,
+                        folderIndexGeneration = index.generation,
+                        networkRoute = false,
+                        expectedKind = evidence?.kind ?: 0,
+                        expectedRate = evidence?.rate ?: 0,
+                        expectedFrames48 = evidence?.frames48 ?: 0L,
+                        smartBudgetLimit = budget,
+                    )
+                    transferred = true
+                    return FolderAttempt.Done(commitStaged(plan, fromPending = false, existingPr = null))
                 }
             }
+        } finally {
+            if (!transferred) deleteOwnedPart(part)
         }
+    }
 
+    private suspend fun routeNetwork(
+        song: Song,
+        manual: Boolean,
+        budget: Long,
+        idGen: Long,
+        smartGen: Long,
+        rootGen: Long,
+        reportFolderIssue: Boolean,
+    ): TrackOutcome {
+        val id = song.videoId
         val diskLimit = (freeSpace(directory) - DOWNLOAD_HEADROOM_BYTES).coerceAtLeast(0L)
-        val limit = minOf(budget, perTrackMaxBytes, diskLimit)
-        if (limit <= 0L) return TrackOutcome.Failed
-
-        val quality = qualityProvider()
-        val staged = stageAttemptLocked(id, limit, quality) ?: return TrackOutcome.Failed
-
-        val readersActive = synchronized(handleLock) { (activeHandles[id] ?: 0) > 0 }
-        val pendingToRestore = synchronized(handleLock) { pendingDelete.remove(id) }
-        val superseded = synchronized(handleLock) { pendingReplace.remove(id) }
-        val pr = PendingReplace(
+        val maxByBudget = if (manual) perTrackMaxBytes else minOf(perTrackMaxBytes, budget)
+        val limit = minOf(maxByBudget, diskLimit, perTrackMaxBytes)
+        if (limit <= 0L) {
+            if (diskLimit <= 0L) setFolderIssue(rootGen, SaveIssue.SPACE)
+            return TrackOutcome.Failed
+        }
+        val staged = stageAttempt(id, limit, qualityProvider()) ?: run {
+            val issue = if (freeSpace(directory) < DOWNLOAD_HEADROOM_BYTES) SaveIssue.SPACE else SaveIssue.NETWORK
+            setFolderIssue(rootGen, issue)
+            return TrackOutcome.Failed
+        }
+        val filledSong = fillCatalogSongDuration(song, staged.evidence?.frames48 ?: 0L)
+        val plan = StagedPlan(
             part = staged.part,
-            song = song,
-            manual = manual,
+            id = id,
+            song = filledSong,
             bytes = staged.bytes,
             format = staged.format,
-            source = staged.source,
-            group = group,
-            title = title,
-            oldRow = db.saved[id],
-            oldPending = pendingToRestore,
+            source = "network",
+            manual = manual,
+            idGen = idGen,
+            smartGen = smartGen,
+            rootGen = rootGen,
+            folderRoot = null,
+            folderIndexGeneration = null,
+            networkRoute = true,
+            expectedKind = staged.evidence?.kind ?: 0,
+            expectedRate = staged.evidence?.rate ?: 0,
+            expectedFrames48 = staged.evidence?.frames48 ?: 0L,
+            smartBudgetLimit = budget,
         )
-        synchronized(handleLock) { pendingReplace[id] = pr }
-        superseded?.let { old -> runCatching { Files.deleteIfExists(old.part) } }
-        if (readersActive) {
-            // Never replace live reader bytes; the replacement commits when the last handle closes.
-            return TrackOutcome.Deferred
+        val outcome = commitStaged(plan, fromPending = false, existingPr = null)
+        return outcome
+    }
+
+    private suspend fun commitStaged(plan: StagedPlan, fromPending: Boolean, existingPr: PendingReplace?): TrackOutcome {
+        val id = plan.id
+        var deferredWithPendingDelete = false
+        val outcome: TrackOutcome = lock.withLock {
+            if (closed) {
+                cleanupPlanPart(plan.part, id, fromPending, existingPr)
+                return@withLock TrackOutcome.Failed
+            }
+            // Revalidate id, root, source policy and folder index generation immediately before commit.
+            val stale = synchronized(handleLock) {
+                when {
+                    idGenerations[id] != plan.idGen -> true
+                    rootGeneration != plan.rootGen -> true
+                    removingIds.contains(id) -> true
+                    plan.source == "folder" -> {
+                        val idx = folderIndex
+                        val currentRoot = folderRoot
+                        folderBlockedNoNetwork ||
+                            currentRoot == null ||
+                            plan.folderRoot == null ||
+                            !FolderPathPolicy.samePath(currentRoot, plan.folderRoot) ||
+                            idx == null ||
+                            idx.generation != plan.folderIndexGeneration ||
+                            folderIndexRootGeneration != plan.rootGen
+                    }
+                    else -> {
+                        folderBlockedNoNetwork || (folderRoot != null && !folderNetworkFallback)
+                    }
+                }
+            }
+            if (stale) {
+                cleanupPlanPart(plan.part, id, fromPending, existingPr)
+                return@withLock TrackOutcome.Failed
+            }
+            if (fromPending) {
+                val stillSame = synchronized(handleLock) {
+                    existingPr != null && pendingReplace[id] === existingPr &&
+                        (activeHandles[id] ?: 0) == 0 && !pendingDelete.containsKey(id)
+                }
+                if (!stillSame) {
+                    cleanupPlanPart(plan.part, id, fromPending, existingPr)
+                    return@withLock TrackOutcome.Failed
+                }
+            }
+            val currentRow = db.saved[id]
+            if (!plan.manual) {
+                val genOk = synchronized(handleLock) { smartGeneration == plan.smartGen }
+                if (!genOk || !db.smart || currentRow?.manual == true) {
+                    cleanupPlanPart(plan.part, id, fromPending, existingPr)
+                    return@withLock TrackOutcome.Failed
+                }
+                val target = effectiveBudgetLocked()
+                if (plan.bytes <= 0L || plan.bytes > perTrackMaxBytes ||
+                    plan.bytes > plan.smartBudgetLimit || plan.bytes > target
+                ) {
+                    cleanupPlanPart(plan.part, id, fromPending, existingPr)
+                    return@withLock TrackOutcome.Failed
+                }
+            } else {
+                if (plan.bytes <= 0L || plan.bytes > perTrackMaxBytes) {
+                    cleanupPlanPart(plan.part, id, fromPending, existingPr)
+                    return@withLock TrackOutcome.Failed
+                }
+            }
+            val partSize = runCatching { Files.size(plan.part) }.getOrNull()
+            if (!Files.isRegularFile(plan.part) || partSize != plan.bytes) {
+                cleanupPlanPart(plan.part, id, fromPending, existingPr)
+                return@withLock TrackOutcome.Failed
+            }
+            val headroom = if (plan.source == "folder") LOCAL_IMPORT_HEADROOM_BYTES else DOWNLOAD_HEADROOM_BYTES
+            if (freeSpace(directory) < headroom) {
+                if (plan.source == "folder") setFolderIssueLockedNoPublish(plan.rootGen, SaveIssue.SPACE)
+                cleanupPlanPart(plan.part, id, fromPending, existingPr)
+                publishLocked()
+                return@withLock TrackOutcome.Failed
+            }
+            if (!fromPending) {
+                val active: Boolean
+                val pendingDel: PendingDelete?
+                synchronized(handleLock) {
+                    active = (activeHandles[id] ?: 0) > 0
+                    pendingDel = pendingDelete[id]
+                }
+                if (active || (currentRow == null && pendingDel != null)) {
+                    val pr = PendingReplace(plan, oldRow = currentRow)
+                    var registered = false
+                    synchronized(handleLock) {
+                        val policyStillOk = idGenerations[id] == plan.idGen && rootGeneration == plan.rootGen &&
+                            when (plan.source) {
+                                "folder" -> {
+                                    val idx = folderIndex
+                                    val currentRoot = folderRoot
+                                    !folderBlockedNoNetwork && currentRoot != null && plan.folderRoot != null &&
+                                        FolderPathPolicy.samePath(currentRoot, plan.folderRoot) &&
+                                        idx != null && idx.generation == plan.folderIndexGeneration &&
+                                        folderIndexRootGeneration == plan.rootGen
+                                }
+                                else -> !folderBlockedNoNetwork && (folderRoot == null || folderNetworkFallback)
+                            }
+                        if (policyStillOk) {
+                            pendingReplace[id] = pr
+                            registered = true
+                        }
+                    }
+                    if (!registered) {
+                        cleanupPlanPart(plan.part, id, false, null)
+                        return@withLock TrackOutcome.Failed
+                    }
+                    if (pendingDel != null) deferredWithPendingDelete = true
+                    return@withLock TrackOutcome.Deferred
+                }
+            }
+            val moved = moveAndCommitLocked(plan, currentRow, fromPending, existingPr)
+            if (moved is TrackOutcome.Failed) {
+                if (fromPending) cleanupPendingReplace(id, existingPr!!)
+                return@withLock moved
+            }
+            if (fromPending) {
+                synchronized(handleLock) {
+                    if (existingPr != null && pendingReplace[id] === existingPr) pendingReplace.remove(id)
+                }
+            }
+            synchronized(handleLock) {
+                val row = db.saved[id]
+                if (row != null) validatedRows[id] = rowFingerprint(row)
+                if (rootGeneration == plan.rootGen) folderIssue = null
+            }
+            publishLocked()
+            moved
         }
-        return finalizeReplacementLocked(id, pr)
+        if (deferredWithPendingDelete) {
+            val pendingDel = synchronized(handleLock) { pendingDelete[id] }
+            if (pendingDel != null) {
+                // A lingering native reader blocked physical delete; retry now so the deferred swap can finish.
+                launchTracked(JobKind.MAINTENANCE, id = id) {
+                    attemptPendingDelete(id, pendingDel)
+                }
+            }
+        }
+        return outcome
+    }
+
+    private fun clearFolderIssueOnReuse(rootGen: Long) {
+        synchronized(handleLock) {
+            if (!closed && rootGeneration == rootGen && folderIssue != null) {
+                folderIssue = null
+                publishFolderStateLocked()
+            }
+        }
+    }
+
+    private fun setFolderIssueLockedNoPublish(rootGen: Long, issue: SaveIssue) {
+        synchronized(handleLock) {
+            if (rootGeneration == rootGen && !closed) folderIssue = issue
+        }
+    }
+
+    private fun cleanupPlanPart(part: Path, id: String, fromPending: Boolean, pr: PendingReplace?) {
+        if (fromPending && pr != null) {
+            synchronized(handleLock) {
+                if (pendingReplace[id] === pr) pendingReplace.remove(id)
+            }
+        }
+        deleteOwnedPart(part)
+    }
+
+    private fun moveAndCommitLocked(
+        plan: StagedPlan,
+        existingRow: Download?,
+        fromPending: Boolean,
+        pr: PendingReplace?,
+    ): TrackOutcome {
+        val id = plan.id
+        val dest = fileFor(id)
+        val part = plan.part
+        var backup: Path? = null
+        var destInstalled = false
+        try {
+            if (Files.exists(dest)) {
+                val b = Files.createTempFile(directory, "${keyFor(id)}.", ROLLBACK_SUFFIX)
+                backup = b
+                moveReplacingAtomic(dest, b)
+            }
+            if (!Files.isRegularFile(part) || runCatching { Files.size(part) }.getOrNull() != plan.bytes) {
+                throw IOException("staged part changed before move")
+            }
+            moveReplacingAtomic(part, dest)
+            destInstalled = true
+            disownPart(part)
+        } catch (t: Throwable) {
+            if (destInstalled) runCatching { Files.deleteIfExists(dest) }
+            if (backup != null) {
+                runCatching { if (!Files.exists(dest)) moveReplacingAtomic(backup, dest) }
+                    .onFailure { xlog("downloads: move rollback failed (${it::class.simpleName})") }
+                if (backup != null && Files.exists(backup) && Files.exists(dest)) {
+                    runCatching { Files.deleteIfExists(backup) }
+                }
+            }
+            deleteOwnedPart(part)
+            xlog("downloads: staged move failed (${t::class.simpleName})")
+            setFolderIssueLockedNoPublish(plan.rootGen, SaveIssue.IO)
+            publishLocked()
+            return TrackOutcome.Failed
+        }
+        val newRow = Download(
+            song = plan.song,
+            bytes = plan.bytes,
+            manual = plan.manual,
+            format = plan.format,
+            source = plan.source,
+        )
+        db.saved[id] = newRow
+        val previousGeneration = synchronized(handleLock) {
+            val old = fileGeneration[id]
+            fileGeneration[id] = ++generationCounter
+            old
+        }
+        try {
+            saveIndexLocked()
+        } catch (t: Throwable) {
+            if (existingRow == null) db.saved.remove(id) else db.saved[id] = existingRow
+            var restored = false
+            if (backup != null) {
+                runCatching { moveReplacingAtomic(backup, dest) }
+                    .onFailure { xlog("downloads: rollback restore failed (${it::class.simpleName})") }
+                if (!Files.exists(backup) && Files.isRegularFile(dest)) restored = true
+                if (!restored) {
+                    // Keep the rollback file for startup recovery, never delete the only good manual copy.
+                    xlog("downloads: rollback backup left for recovery")
+                }
+            } else {
+                runCatching { Files.deleteIfExists(dest) }
+                    .onFailure { xlog("downloads: could not remove failed replacement (${it::class.simpleName})") }
+            }
+            synchronized(handleLock) {
+                if (previousGeneration == null) fileGeneration.remove(id) else fileGeneration[id] = previousGeneration
+                if (fromPending && pr != null && pendingReplace[id] === pr) pendingReplace.remove(id)
+                validatedRows.remove(id)
+                if (rootGeneration == plan.rootGen && !closed) folderIssue = SaveIssue.IO
+            }
+            publishLocked()
+            xlog("downloads: index persist failed after replacement (${t::class.simpleName})")
+            return TrackOutcome.Failed
+        }
+        if (backup != null) {
+            val backupPath = backup!!
+            if (deleteFileRaw(backupPath)) {
+                // deleted committed old copy
+            } else {
+                registerPendingTrash(backupPath)
+            }
+        }
+        validatedRows[id] = rowFingerprint(newRow)
+        return TrackOutcome.Saved(newRow.bytes)
     }
 
     private fun verifyPendingFile(id: String, pending: PendingDelete): AudioFormat? {
@@ -1005,19 +2838,21 @@ class DesktopDownloads(
         if (!Files.isRegularFile(dest)) return null
         val size = runCatching { Files.size(dest) }.getOrNull() ?: return null
         if (size != pending.row.bytes || size <= 0L) return null
-        val expected = pending.row.format ?: AudioFormat(codec = "opus", container = "webm", itag = 0)
+        val expected = pending.row.format ?: legacyWebmFormat()
         val check = validateFile(dest, size, expected, activeMask)
         return when (check) {
             is CachedInspectResult.Valid -> check.format
             is CachedInspectResult.Failed ->
-                if (check.reason.isTemporarilyUnsupported) (normalizeStoredAudioFormat(expected) ?: expected) else null
+                if (check.reason.isTemporarilyUnsupported) normalizeStoredAudioFormat(expected) ?: expected else null
         }
     }
 
-    private suspend fun stageAttemptLocked(id: String, limit: Long, quality: Quality): Staged? =
-        if (downloadDetailed != null) stageDetailedLocked(id, limit, quality) else stageLegacyLocked(id, limit)
+    // ---- staging transfers ----------------------------------------------------------------------------------
 
-    private suspend fun stageDetailedLocked(id: String, limit: Long, quality: Quality): Staged? {
+    private suspend fun stageAttempt(id: String, limit: Long, quality: Quality): Staged? =
+        if (downloadDetailed != null) stageDetailed(id, limit, quality) else stageLegacy(id, limit)
+
+    private suspend fun stageDetailed(id: String, limit: Long, quality: Quality): Staged? {
         val fn = downloadDetailed ?: return null
         val exclude = HashSet<FileIdentity>()
         var firstExcluded: FileIdentity? = null
@@ -1028,6 +2863,7 @@ class DesktopDownloads(
             } catch (_: Throwable) {
                 return null
             }
+            ownPart(tmp)
             var owned = true
             try {
                 var total = 0L
@@ -1073,7 +2909,7 @@ class DesktopDownloads(
                 val check = validateFile(tmp, total, stream.format, maskNow)
                 if (check is CachedInspectResult.Valid) {
                     owned = false
-                    return Staged(tmp, total, check.format, "network")
+                    return Staged(tmp, total, check.format, "network", check.evidence)
                 }
                 val reason = (check as CachedInspectResult.Failed).reason
                 if (reason.isTemporarilyUnsupported) return null
@@ -1085,18 +2921,19 @@ class DesktopDownloads(
                 attempt++
                 continue
             } finally {
-                if (owned) runCatching { Files.deleteIfExists(tmp) }
+                if (owned) deleteOwnedPart(tmp)
             }
         }
         return null
     }
 
-    private suspend fun stageLegacyLocked(id: String, limit: Long): Staged? {
+    private suspend fun stageLegacy(id: String, limit: Long): Staged? {
         val tmp = try {
             Files.createTempFile(directory, "${keyFor(id)}.", PART_SUFFIX)
         } catch (_: Throwable) {
             return null
         }
+        ownPart(tmp)
         var owned = true
         try {
             var total = 0L
@@ -1120,127 +2957,235 @@ class DesktopDownloads(
             }
             if (written <= 0L) return null
             if (runCatching { Files.size(tmp) }.getOrNull() != written) return null
-            val expected = AudioFormat(codec = "opus", container = "webm", itag = 0)
+            val expected = legacyWebmFormat()
             val check = validateFile(tmp, written, expected, activeMask)
             if (check !is CachedInspectResult.Valid) return null
             owned = false
-            return Staged(tmp, written, check.format, "network")
+            return Staged(tmp, written, check.format, "network", check.evidence)
         } finally {
-            if (owned) runCatching { Files.deleteIfExists(tmp) }
+            if (owned) deleteOwnedPart(tmp)
         }
     }
 
-    override fun save(songs: List<Song>, group: String, title: String) {
-        val requested = songs.size
-        submit {
-            val tracks = songs.distinctBy { it.videoId }
-            if (tracks.isEmpty()) return@submit
-            val total = tracks.size
-            val maxBudget = clampDownloadBudgetBytes(db.maxBytes, availableBytes())
-            var remaining = (maxBudget - db.saved.values.sumOf { it.bytes }).coerceAtLeast(0L)
-            runCatching { toast(tr("Сохранение:", "Saving:")) }
-            publish("0 / $total")
-            val ids = mutableListOf<String>()
-            var deferred = 0
-            var hitLimit = false
-            tracks.forEachIndexed { i, song ->
-                when (val outcome = downloadTrackLocked(song, manual = true, budget = remaining, group = group, title = title)) {
-                    is TrackOutcome.Saved -> {
-                        ids.add(song.videoId)
-                        remaining = (remaining - outcome.bytes).coerceAtLeast(0L)
-                    }
-                    TrackOutcome.Deferred -> deferred++
-                    TrackOutcome.Failed -> if (remaining < MIN_LIMIT_HINT_BYTES) hitLimit = true
-                }
-                if (i % 5 == 0) publish("${i + 1} / $total")
+    // ---- smart refresh / retention --------------------------------------------------------------------------
+
+    private fun startSmartRefresh() {
+        if (closed || _initState.value == DownloadsInitState.FAILED) return
+        val smartGen: Long
+        val rootGen: Long
+        val rankGen: Long
+        synchronized(handleLock) {
+            if (closed) return
+            smartGen = smartGeneration
+            rootGen = rootGeneration
+            rankGen = rankGeneration
+        }
+        cancelTracked { it.kind == JobKind.REFRESH_SMART }
+        launchTracked(
+            JobKind.REFRESH_SMART,
+            rootGen = rootGen,
+            smart = true,
+            smartGen = smartGen,
+        ) {
+            if (!awaitReady()) return@launchTracked
+            try {
+                runSmartRefresh(smartGen, rootGen, rankGen)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                xlog("downloads: smart refresh failed (${t::class.simpleName})")
             }
-            val n = ids.size
-            if (group.isNotBlank() && n > 0) {
-                val previous = db.groups[group]
-                val updated = OfflineList(title.ifBlank { group }, (previous?.ids.orEmpty() + ids).distinct())
-                db.groups[group] = updated
+        }
+    }
+
+    private suspend fun runSmartRefresh(smartGen: Long, rootGen: Long, rankGen: Long) {
+        val now = nowMs()
+        data class Snapshot(
+            val smartOn: Boolean,
+            val target: Long,
+            val ranked: List<SmartRankedSong>,
+            val smartIds: Set<String>,
+            val trimmedOrder: List<String>,
+        )
+        val snapshot = lock.withLock {
+            if (closed) return@withLock null
+            val oldPlays = LinkedHashMap(db.plays)
+            val pruned = pruneExpiredPlays(db.plays, now)
+            if (pruned != db.plays) {
+                db.plays.clear()
+                db.plays.putAll(pruned)
                 try {
                     saveIndexLocked()
                 } catch (t: Throwable) {
-                    if (previous == null) db.groups.remove(group) else db.groups[group] = previous
-                    throw t
+                    db.plays.clear()
+                    db.plays.putAll(oldPlays)
+                    xlog("downloads: plays prune persist failed (${t::class.simpleName})")
                 }
             }
-            commit()
-            xlog("downloads: save requested=$requested saved=$n total=$total")
-            runCatching {
-                toast(
-                    when {
-                        n > 0 -> tr("Сохранено $n из $total", "Saved $n of $total")
-                        deferred > 0 -> tr(
-                            "Сохранение ждёт закрытия открытого файла",
-                            "Saving waits for the open file to close",
-                        )
-                        hitLimit -> tr("Достигнут лимит хранилища для загрузок", "Download storage limit reached")
-                        else -> tr("Не удалось скачать треки", "Could not download tracks")
-                    },
-                )
+            val pinned = db.saved.filterValues { it.manual }.keys
+            val smartIds = db.saved.filterValues { !it.manual }.keys
+            val ranked = rankSmartSongs(db.plays, pinned, now, smartIds)
+            Snapshot(
+                smartOn = db.smart,
+                target = effectiveBudgetLocked(),
+                ranked = ranked,
+                smartIds = smartIds,
+                trimmedOrder = orderExistingSmartForTrim(db.plays, smartIds, now),
+            )
+        } ?: return
+        if (snapshot.smartOn) {
+            runSmartOn(snapshot.target, snapshot.ranked, smartGen, rootGen, rankGen)
+        } else {
+            runSmartOffTrim(snapshot.target, snapshot.trimmedOrder, snapshot.smartIds, smartGen, rootGen, rankGen)
+        }
+    }
+
+    private suspend fun runSmartOn(
+        target: Long,
+        ranked: List<SmartRankedSong>,
+        smartGen: Long,
+        rootGen: Long,
+        rankGen: Long,
+    ) {
+        val cap = smartTrackCap(target)
+        var remaining = target
+        val keep = LinkedHashSet<String>()
+        for (entry in ranked) {
+            currentCoroutineContext().ensureActive()
+            val song = entry.song
+            val id = song.videoId
+            val stale = synchronized(handleLock) {
+                closed || smartGeneration != smartGen || rankGeneration != rankGen || rootGeneration != rootGen
+            }
+            if (stale) return
+            if (keep.size >= cap) break
+            if (remaining <= 0L) break
+            val existing = lock.withLock { if (closed) null else db.saved[id] }
+            if (existing != null && existing.manual) continue
+            if (existing != null && !existing.manual && existing.bytes > remaining) {
+                // Existing smart copy no longer fits the reduced target; skip without a scan/network attempt.
+                continue
+            }
+            val outcome = saveTrack(song, manual = false, budget = remaining, rootGenForCheck = rootGen, smartGen = smartGen)
+            val staleAfter = synchronized(handleLock) {
+                closed || smartGeneration != smartGen || rankGeneration != rankGen || rootGeneration != rootGen
+            }
+            if (staleAfter) return
+            if (outcome is TrackOutcome.Saved) {
+                keep.add(id)
+                remaining = (remaining - outcome.bytes).coerceAtLeast(0L)
+            }
+            // Failed/Deferred: remaining bytes unchanged; continue so smaller later candidates may still fit.
+        }
+        val finalStale = synchronized(handleLock) {
+            closed || smartGeneration != smartGen || rankGeneration != rankGen || rootGeneration != rootGen
+        }
+        if (finalStale) return
+        lock.withLock {
+            if (closed || smartGeneration != smartGen || rankGeneration != rankGen || !db.smart) return@withLock
+            val drop = db.saved.filterValues { !it.manual }.keys.filterNot { it in keep }
+            if (drop.isNotEmpty()) {
+                dropSmartRowsLocked(drop)
+            }
+            publishLocked()
+        }
+    }
+
+    private suspend fun runSmartOffTrim(
+        target: Long,
+        trimmedOrder: List<String>,
+        smartIds: Set<String>,
+        smartGen: Long,
+        rootGen: Long,
+        rankGen: Long,
+    ) {
+        val stale = synchronized(handleLock) {
+            closed || smartGeneration != smartGen || rankGeneration != rankGen || rootGeneration != rootGen
+        }
+        if (stale) return
+        val rows = lock.withLock { if (closed) emptyMap() else db.saved.filterValues { !it.manual }.toMap() }
+        val cap = smartTrackCap(target)
+        var remaining = target
+        val keep = LinkedHashSet<String>()
+        for (id in trimmedOrder) {
+            if (keep.size >= cap) break
+            val row = rows[id] ?: continue
+            if (row.bytes <= remaining) {
+                keep.add(id)
+                remaining -= row.bytes
             }
         }
+        for (id in smartIds) {
+            if (id in rows && id !in trimmedOrder) {
+                val row = rows[id] ?: continue
+                if (keep.size < cap && row.bytes <= remaining) {
+                    keep.add(id)
+                    remaining -= row.bytes
+                }
+            }
+        }
+        val drop = rows.keys.filterNot { it in keep }
+        if (drop.isEmpty()) return
+        lock.withLock {
+            if (closed || smartGeneration != smartGen || rankGeneration != rankGen || rootGeneration != rootGen || db.smart) {
+                return@withLock
+            }
+            dropSmartRowsLocked(drop)
+            publishLocked()
+        }
     }
 
-    override fun heard(song: Song) = heard(song, allowNetwork = true)
-
-    override fun heard(song: Song, allowNetwork: Boolean) = submit {
-        if (!db.smart) return@submit
-        val now = nowMs()
-        val oldPlays = db.plays.toMap()
-        db.plays.replaceAll { _, p -> p.copy(times = p.times.filter { it > now - MONTH_MS }) }
-        db.plays.entries.removeAll { it.value.times.isEmpty() }
-        val times = db.plays[song.videoId]?.times.orEmpty() + now
-        db.plays[song.videoId] = Plays(song, times)
-        try {
-            commit()
-        } catch (t: Throwable) {
-            db.plays.clear()
-            db.plays.putAll(oldPlays)
-            throw t
-        }
-        // PC downloads playback records bookkeeping only; never start smart transfers or network work.
-        if (!allowNetwork) return@submit
-        val hasExpiredSmart = db.saved.filterValues { !it.manual }.keys.any { id ->
-            (db.plays[id]?.times?.size ?: 0) < SMART_KEEP_PLAYS
-        }
-        if (times.size >= SMART_ADD_PLAYS || hasExpiredSmart) refreshLocked()
-    }
-
-    private class DroppedEntry(
-        val id: String,
-        val row: Download,
-        val trash: Path?,
-        val pending: PendingDelete?,
-    )
-
-    private fun dropRowsLocked(ids: List<String>) {
-        val dropped = ArrayList<DroppedEntry>()
+    private fun dropSmartRowsLocked(ids: List<String>) {
+        val dropped = ArrayList<DroppedRow>()
+        val oldGroups = db.groups.toMap()
+        val markedRemoving = ArrayList<String>()
+        var mutated = false
         try {
             for (id in ids) {
                 val row = db.saved[id] ?: continue
-                val active = synchronized(handleLock) { (activeHandles[id] ?: 0) > 0 }
+                if (row.manual) continue
+                synchronized(handleLock) { idGenerations[id] = ++idGenerationCounter }
+                // Cancel any superseded deferred replacement for a dropped smart id.
+                val pr = synchronized(handleLock) { pendingReplace.remove(id) }
+                if (pr != null) deleteOwnedPart(pr.plan.part)
+                var active = false
+                synchronized(handleLock) {
+                    active = (activeHandles[id] ?: 0) > 0
+                    if (!active) {
+                        removingIds.add(id)
+                        markedRemoving.add(id)
+                    }
+                }
                 if (active) {
                     val pd = synchronized(handleLock) {
                         val gen = fileGeneration.getOrPut(id) { ++generationCounter }
                         PendingDelete(row, gen).also { pendingDelete[id] = it }
                     }
                     db.saved.remove(id)
-                    dropped.add(DroppedEntry(id, row, null, pd))
+                    dropped.add(DroppedRow(id, row, null, pd))
+                    mutated = true
                 } else {
                     val dest = fileFor(id)
                     var trash: Path? = null
                     if (Files.isRegularFile(dest)) {
                         val t = Files.createTempFile(directory, "${keyFor(id)}.", REMOVE_SUFFIX)
-                        moveReplacingAtomic(dest, t)
+                        try {
+                            moveReplacingAtomic(dest, t)
+                        } catch (t2: Throwable) {
+                            runCatching { Files.deleteIfExists(t) }
+                            xlog("downloads: smart drop file move failed (${t2::class.simpleName})")
+                            continue
+                        }
                         trash = t
                     }
                     db.saved.remove(id)
-                    dropped.add(DroppedEntry(id, row, trash, null))
+                    dropped.add(DroppedRow(id, row, trash, null))
+                    mutated = true
                 }
             }
+            if (!mutated) return
+            db.groups.replaceAll { _, list -> list.copy(ids = list.ids.filter { it in db.saved }.distinct()) }
+            db.groups.entries.removeAll { it.value.ids.isEmpty() }
             saveIndexLocked()
         } catch (t: Throwable) {
             for (d in dropped.asReversed()) {
@@ -1253,236 +3198,168 @@ class DesktopDownloads(
                 if (d.trash != null) {
                     runCatching {
                         if (!Files.exists(fileFor(d.id))) moveReplacingAtomic(d.trash, fileFor(d.id))
-                        else Files.deleteIfExists(d.trash)
                     }
                 }
             }
-            throw t
-        }
-        for (d in dropped) {
-            d.trash?.let { runCatching { Files.deleteIfExists(it) } }
-            if (d.pending == null) synchronized(handleLock) { fileGeneration.remove(d.id) }
-        }
-    }
-
-    private suspend fun refreshLocked() {
-        val maxBudget = clampDownloadBudgetBytes(db.maxBytes, availableBytes())
-        val manualBytes = db.saved.values.filter { it.manual }.sumOf { it.bytes }
-        var budget = (maxBudget - manualBytes).coerceAtLeast(0L)
-        val maxTracks = (maxBudget / (4L * 1024 * 1024)).toInt().coerceIn(25, 10_000)
-        val keep = mutableSetOf<String>()
-        if (db.smart) {
-            val ranked = rankedDownloads(
-                plays = db.plays,
-                pinned = db.saved.filterValues { it.manual }.keys,
-                now = nowMs(),
-                existingSmart = db.saved.filterValues { !it.manual }.keys,
-            )
-            for (song in ranked) {
-                if (keep.size >= maxTracks || budget <= 0L) break
-                when (val outcome = downloadTrackLocked(song, manual = false, budget = budget)) {
-                    is TrackOutcome.Saved -> {
-                        keep.add(song.videoId)
-                        budget -= outcome.bytes
-                    }
-                    TrackOutcome.Deferred, TrackOutcome.Failed -> Unit
-                }
-            }
-        } else {
-            // Smart mode off: keep existing auto-saved tracks that still fit a lowered budget; drop the rest.
-            for ((id, item) in db.saved.filterValues { !it.manual }) {
-                if (keep.size >= maxTracks || item.bytes > budget) continue
-                keep.add(id)
-                budget -= item.bytes
-            }
-        }
-        val drop = db.saved.filterValues { !it.manual }.keys.filterNot { it in keep }
-        if (drop.isNotEmpty()) dropRowsLocked(drop)
-        commit()
-    }
-
-    override fun remove(id: String) = submit {
-        val entry = db.saved[id] ?: return@submit
-        val active = synchronized(handleLock) { (activeHandles[id] ?: 0) > 0 }
-        if (active) {
-            // Hide row/group membership at durable index commit; keep the full row for resurrection through the
-            // last close and defer physical deletion to the exact pending generation.
-            val pd = synchronized(handleLock) {
-                val gen = fileGeneration.getOrPut(id) { ++generationCounter }
-                PendingDelete(entry, gen).also { pendingDelete[id] = it }
-            }
-            val oldGroups = db.groups.toMap()
-            val oldPlay = db.plays[id]
-            db.saved.remove(id)
-            db.plays.remove(id)
-            db.groups.replaceAll { _, list -> list.copy(ids = list.ids - id) }
-            db.groups.entries.removeAll { it.value.ids.isEmpty() }
-            try {
-                saveIndexLocked()
-            } catch (t: Throwable) {
-                db.saved[id] = entry
-                if (oldPlay != null) db.plays[id] = oldPlay else db.plays.remove(id)
-                db.groups.clear()
-                db.groups.putAll(oldGroups)
-                synchronized(handleLock) {
-                    if (pendingDelete[id] === pd) pendingDelete.remove(id)
-                }
-                throw t
-            }
-            synchronized(handleLock) { validatedRows.remove(id) }
-            publish()
-            xlog("downloads: removed ${entry.song.videoId} (deferred)")
-            return@submit
-        }
-        // No active reader: move the file aside atomically, persist the removal, then drop the trash. A persist
-        // failure restores both the row and the original file.
-        val dest = fileFor(id)
-        var trash: Path? = null
-        var moved = false
-        if (Files.isRegularFile(dest)) {
-            try {
-                val t = Files.createTempFile(directory, "${keyFor(id)}.", REMOVE_SUFFIX)
-                moveReplacingAtomic(dest, t)
-                trash = t
-                moved = true
-            } catch (t: Throwable) {
-                xlog("downloads: file delete move failed (${t::class.simpleName})")
-                trash?.let { runCatching { Files.deleteIfExists(it) } }
-                return@submit
-            }
-        }
-        val oldGroups = db.groups.toMap()
-        val oldPlay = db.plays[id]
-        db.saved.remove(id)
-        db.plays.remove(id)
-        db.groups.replaceAll { _, list -> list.copy(ids = list.ids - id) }
-        db.groups.entries.removeAll { it.value.ids.isEmpty() }
-        try {
-            saveIndexLocked()
-        } catch (t: Throwable) {
-            db.saved[id] = entry
-            if (oldPlay != null) db.plays[id] = oldPlay else db.plays.remove(id)
             db.groups.clear()
             db.groups.putAll(oldGroups)
-            if (moved && trash != null) runCatching { moveReplacingAtomic(trash, dest) }
-            throw t
-        }
-        if (moved && trash != null) runCatching { Files.deleteIfExists(trash) }
-        synchronized(handleLock) {
-            fileGeneration.remove(id)
-            validatedRows.remove(id)
-        }
-        publish()
-        xlog("downloads: removed ${entry.song.videoId}")
-    }
-
-    override fun open(id: String): OfflineFile? {
-        val publishedState = state.value
-        val saved = publishedState.saved.firstOrNull { it.song.videoId == id } ?: return null
-        if (id in publishedState.unavailableIds) return null
-        val src = fileFor(id)
-        if (!Files.isRegularFile(src)) return null
-        val length = runCatching { Files.size(src) }.getOrNull() ?: return null
-        if (length != saved.bytes || length <= 0L) return null
-        val genBefore = synchronized(handleLock) {
-            if (pendingDelete.containsKey(id) || pendingReplace.containsKey(id)) return null
-            val current = publishedRows[id] ?: return null
-            if (current != saved) return null
-            publishedGeneration[id] ?: return null
-        }
-        val fingerprint = rowFingerprint(saved)
-        val alreadyValidated = synchronized(handleLock) { validatedRows[id] == fingerprint }
-        if (!alreadyValidated) {
-            // Same validation as .part/resurrection; the first open after restart probes once on IO outside handleLock.
-            val expected = saved.format
-            val maskNow = activeMask
-            val validated = try {
-                runBlocking(Dispatchers.IO) { validateFile(src, length, expected, maskNow) }
-            } catch (_: Throwable) {
-                null
+            xlog("downloads: smart drop persist failed (${t::class.simpleName})")
+            return
+        } finally {
+            if (markedRemoving.isNotEmpty()) {
+                synchronized(handleLock) { removingIds.removeAll(markedRemoving.toSet()) }
             }
-            if (validated !is CachedInspectResult.Valid) return null
+        }
+        for (d in dropped) {
+            if (d.trash != null) {
+                if (deleteFileRaw(d.trash)) Unit else registerPendingTrash(d.trash)
+            }
             synchronized(handleLock) {
-                if (publishedRows[id] == saved &&
-                    publishedGeneration[id] == genBefore &&
-                    validatedRows[id] == null
-                ) {
-                    validatedRows[id] = fingerprint
+                validatedRows.remove(d.id)
+                if (d.pending == null) fileGeneration.remove(d.id)
+            }
+        }
+    }
+
+    private class DroppedRow(
+        val id: String,
+        val row: Download,
+        val trash: Path?,
+        val pending: PendingDelete?,
+    )
+
+    // ---- removal --------------------------------------------------------------------------------------------
+
+    private enum class RemoveResult { Ok, IoError }
+
+    private suspend fun performRemove(id: String): RemoveResult {
+        var result = RemoveResult.Ok
+        var markedRemoving = false
+        try {
+            lock.withLock {
+                if (closed) return@withLock
+                val entry = db.saved[id]
+                if (entry == null) {
+                    // Idempotent cleanup of stale plays and group membership for an already missing id.
+                    val oldGroups = LinkedHashMap(db.groups)
+                    val oldPlay = db.plays[id]
+                    db.plays.remove(id)
+                    val bid = id
+                    db.groups.replaceAll { _, list -> list.copy(ids = list.ids.filter { it != bid }) }
+                    db.groups.entries.removeAll { it.value.ids.isEmpty() }
+                    val changed = oldPlay != null || db.groups != oldGroups
+                    if (changed) {
+                        try {
+                            saveIndexLocked()
+                        } catch (t: Throwable) {
+                            if (oldPlay != null) db.plays[id] = oldPlay
+                            db.groups.clear()
+                            db.groups.putAll(oldGroups)
+                            xlog("downloads: stale remove cleanup persist failed (${t::class.simpleName})")
+                            result = RemoveResult.IoError
+                            return@withLock
+                        }
+                        publishLocked()
+                    }
+                    return@withLock
                 }
+                val active: Boolean
+                synchronized(handleLock) {
+                    active = (activeHandles[id] ?: 0) > 0
+                    if (!active) {
+                        removingIds.add(id)
+                        markedRemoving = true
+                    }
+                }
+                if (active) {
+                    // Hide row/group membership at durable index commit; keep the full row for resurrection through
+                    // the last close and defer physical deletion to the exact pending generation.
+                    val pd = synchronized(handleLock) {
+                        val gen = fileGeneration.getOrPut(id) { ++generationCounter }
+                        PendingDelete(entry, gen).also { pendingDelete[id] = it }
+                    }
+                    val oldGroups = LinkedHashMap(db.groups)
+                    val oldPlay = db.plays[id]
+                    db.saved.remove(id)
+                    db.plays.remove(id)
+                    val bid = id
+                    db.groups.replaceAll { _, list -> list.copy(ids = list.ids.filter { it != bid }) }
+                    db.groups.entries.removeAll { it.value.ids.isEmpty() }
+                    try {
+                        saveIndexLocked()
+                    } catch (t: Throwable) {
+                        db.saved[id] = entry
+                        if (oldPlay != null) db.plays[id] = oldPlay else db.plays.remove(id)
+                        db.groups.clear()
+                        db.groups.putAll(oldGroups)
+                        synchronized(handleLock) {
+                            if (pendingDelete[id] === pd) pendingDelete.remove(id)
+                        }
+                        xlog("downloads: deferred remove persist failed (${t::class.simpleName})")
+                        result = RemoveResult.IoError
+                        return@withLock
+                    }
+                    synchronized(handleLock) { validatedRows.remove(id) }
+                    publishLocked()
+                    xlog("downloads: removed ${entry.song.videoId} (deferred)")
+                    return@withLock
+                }
+                // No active reader: move the file aside atomically, persist the removal, then drop the trash. A
+                // persist failure restores both the row and the original file; a move failure keeps the row reachable.
+                val dest = fileFor(id)
+                var trash: Path? = null
+                if (Files.isRegularFile(dest)) {
+                    try {
+                        val t = Files.createTempFile(directory, "${keyFor(id)}.", REMOVE_SUFFIX)
+                        moveReplacingAtomic(dest, t)
+                        trash = t
+                    } catch (t: Throwable) {
+                        trash?.let { runCatching { Files.deleteIfExists(it) } }
+                        xlog("downloads: file delete move failed (${t::class.simpleName})")
+                        result = RemoveResult.IoError
+                        return@withLock
+                    }
+                }
+                val oldGroups = LinkedHashMap(db.groups)
+                val oldPlay = db.plays[id]
+                db.saved.remove(id)
+                db.plays.remove(id)
+                val bid = id
+                db.groups.replaceAll { _, list -> list.copy(ids = list.ids.filter { it != bid }) }
+                db.groups.entries.removeAll { it.value.ids.isEmpty() }
+                try {
+                    saveIndexLocked()
+                } catch (t: Throwable) {
+                    db.saved[id] = entry
+                    if (oldPlay != null) db.plays[id] = oldPlay else db.plays.remove(id)
+                    db.groups.clear()
+                    db.groups.putAll(oldGroups)
+                    if (trash != null) {
+                        runCatching { moveReplacingAtomic(trash, dest) }
+                            .onFailure { xlog("downloads: remove rollback restore failed (${it::class.simpleName})") }
+                    }
+                    xlog("downloads: remove persist failed (${t::class.simpleName})")
+                    result = RemoveResult.IoError
+                    return@withLock
+                }
+                if (trash != null) {
+                    if (deleteFileRaw(trash)) Unit else registerPendingTrash(trash)
+                }
+                synchronized(handleLock) {
+                    if (!pendingDelete.containsKey(id)) fileGeneration.remove(id)
+                    validatedRows.remove(id)
+                }
+                publishLocked()
+                xlog("downloads: removed ${entry.song.videoId}")
             }
+        } finally {
+            if (markedRemoving) synchronized(handleLock) { removingIds.remove(id) }
         }
-        synchronized(handleLock) {
-            if (pendingDelete.containsKey(id) || pendingReplace.containsKey(id)) return null
-            val current = publishedRows[id] ?: return null
-            if (current != saved) return null
-            if (publishedGeneration[id] != genBefore) return null
-            if (isFormatUnavailable(saved.format, activeMask)) return null
-            val channel = try {
-                FileChannel.open(src, StandardOpenOption.READ)
-            } catch (_: IOException) {
-                return null
-            }
-            activeHandles[id] = (activeHandles[id] ?: 0) + 1
-            return DesktopOfflineFile(id, channel, length, saved.format, saved.source)
-        }
+        if (result != RemoveResult.Ok) reportIo()
+        return result
     }
 
-    private inner class DesktopOfflineFile(
-        private val id: String,
-        private val channel: FileChannel,
-        override val length: Long,
-        override val format: AudioFormat?,
-        override val source: String,
-    ) : OfflineFile {
-        private val closedFlag = AtomicBoolean(false)
-
-        override fun read(offset: Long, buffer: ByteArray, count: Int) {
-            check(!closedFlag.get()) { "offline file is closed" }
-            require(offset >= 0L && count >= 0 && count <= buffer.size) {
-                "invalid read range offset=$offset count=$count buffer=${buffer.size}"
-            }
-            require(offset <= length && count.toLong() <= length - offset) {
-                "read past end of offline file"
-            }
-            if (count == 0) return
-            val bb = ByteBuffer.wrap(buffer, 0, count)
-            var pos = offset
-            while (bb.hasRemaining()) {
-                val n = channel.read(bb, pos)
-                if (n < 0) throw EOFException("unexpected end of offline file")
-                if (n == 0) throw IOException("offline read made no progress")
-                pos += n
-            }
-        }
-
-        override fun close() {
-            if (!closedFlag.compareAndSet(false, true)) return
-            runCatching { channel.close() }
-            releaseHandle(id)
-        }
-    }
-
-    // ---- shutdown -------------------------------------------------------------------------------------------
-
-    /** Cancels queued transfers/operations, waits (bounded) for their cleanup and marks the store closed. */
-    suspend fun closeAndJoin(timeoutMs: Long = CLOSE_TIMEOUT_MS) {
-        if (closed && ioJob.children.none()) return
-        closed = true
-        io.cancel()
-        withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
-            ioJob.children.toList().joinAll()
-        }
-        val leftoverParts = synchronized(handleLock) {
-            val parts = pendingReplace.values.map { it.part }
-            pendingReplace.clear()
-            parts
-        }
-        leftoverParts.forEach { runCatching { Files.deleteIfExists(it) } }
-    }
-
-    override fun close() {
-        runBlocking { closeAndJoin() }
-    }
+    // ---- companion ------------------------------------------------------------------------------------------
 
     companion object {
         const val DOWNLOADS_DIR_NAME = "downloads"
@@ -1498,9 +3375,13 @@ class DesktopDownloads(
         private const val MIN_LIMIT_HINT_BYTES = 1L * 1024 * 1024
         private const val ROLLBACK_SUFFIX = ".rollback"
         private const val REMOVE_SUFFIX = ".remove"
+        private const val MAX_DELETE_RETRIES = 7
+        private const val DELETE_RETRY_BASE_MS = 50L
+
+        private val LOCAL_CACHED_KINDS = setOf(WAV, FLAC, MP3, ADTS_LC, OGG_OPUS, OGG_VORBIS)
 
         /** Builds the production store backed by the shared InnerTube/HTTP stack and the xcore playback path. */
-        fun create(
+        internal fun create(
             profileDir: Path,
             yt: InnerTube,
             http: io.ktor.client.HttpClient,
@@ -1510,6 +3391,13 @@ class DesktopDownloads(
             probe: ((Path, Long) -> CachedAudioProbe)? = null,
             onDecoderRuntimeFailure: ((AudioFormat) -> Unit)? = null,
             legacyWebmOnly: Boolean = false,
+            folderSettings: DesktopFolderSettings? = null,
+            scanner: DesktopMusicFolderScanner = DesktopMusicFolderScanner(),
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
+            monoNowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+            localTrackCreator: (AudioEngine, Path, Long, Int) -> AudioTrack = { engine, file, bytes, kind ->
+                createCachedAudioTrack(engine, file, bytes, kind)
+            },
         ): DesktopDownloads = DesktopDownloads(
             profileDir = profileDir,
             downloadAudio = { videoId, quality, maxBytes, write ->
@@ -1525,6 +3413,11 @@ class DesktopDownloads(
             cachedProbe = probe,
             onDecoderRuntimeFailure = onDecoderRuntimeFailure,
             legacyWebmOnly = legacyWebmOnly,
+            folderSettings = folderSettings,
+            scanner = scanner,
+            ioDispatcher = ioDispatcher,
+            monoNowMs = monoNowMs,
+            localTrackCreator = localTrackCreator,
         )
     }
 }

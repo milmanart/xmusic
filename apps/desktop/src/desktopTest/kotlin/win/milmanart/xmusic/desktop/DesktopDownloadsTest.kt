@@ -593,18 +593,23 @@ class DesktopDownloadsTest {
     fun budgetIsClampedAndReportedHonestly() = runBlocking<Unit> {
         val dir = tempDir()
         try {
-            val twoGb = 2L * 1024 * 1024 * 1024 + DOWNLOAD_HEADROOM_BYTES
-            val store = store(dir, RecordingDownloader({ id -> webmOpus(id) })::download, freeSpace = { twoGb })
+            val free = 2L * 1024 * 1024 * 1024 + DOWNLOAD_HEADROOM_BYTES
+            val store = store(dir, RecordingDownloader({ id -> webmOpus(id) })::download, freeSpace = { free })
             try {
                 store.awaitInitialized()
-                assertEquals(twoGb, store.state.value.availableBytes)
-                assertEquals(1L * 1024 * 1024 * 1024, store.state.value.maxBytes, "default budget is 1 GB")
+                assertEquals(free, store.state.value.availableBytes, "availableBytes reports actual free space independently")
+                assertEquals(500L * 1024 * 1024, store.state.value.maxBytes, "desktop default smart budget is 500 MiB")
                 store.setMaxBytes(99L * 1024 * 1024 * 1024)
                 store.awaitIdle()
-                assertEquals(2L * 1024 * 1024 * 1024, store.state.value.maxBytes, "budget cannot exceed selectable max")
+                assertEquals(10L * 1024 * 1024 * 1024, store.state.value.maxBytes, "maximum smart budget is 10 GiB, never disk-capped")
+                assertEquals(free, store.state.value.availableBytes, "availableBytes stays actual free space")
                 store.setMaxBytes(1L)
                 store.awaitIdle()
-                assertEquals(1L * 1024 * 1024 * 1024, store.state.value.maxBytes, "minimum budget is 1 GB")
+                assertEquals(100L * 1024 * 1024, store.state.value.maxBytes, "minimum smart budget is 100 MiB")
+                store.setMaxBytes(512L * 1024 * 1024)
+                store.awaitIdle()
+                assertEquals(512L * 1024 * 1024, store.state.value.maxBytes, "configured target is preserved without whole-GB snapping")
+                assertEquals(free, store.state.value.availableBytes, "availableBytes stays actual free space")
             } finally {
                 store.closeAndJoin()
             }
