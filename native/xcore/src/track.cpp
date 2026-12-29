@@ -753,6 +753,14 @@ bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
         if (emit_gap(fetch_need_from_, std::min<int64_t>(L, fetch_need_to_))) return true;
         fetch_need_from_ = fetch_need_to_ = 0;
     }
+    // H12/R4: if the decoder already owns a resident pinned range, defer speculative read-ahead until the
+    // decoder thread consumes it. Otherwise probe_window prefetch and the decoder pin can repeatedly evict
+    // each other across a forced gap on a >48 MiB resource (one redundant fetch per decoded AU).
+    if (dec_pin_valid_) {
+        const int64_t da = std::max<int64_t>(0, dec_pin_from_);
+        const int64_t db = std::min<int64_t>(L, dec_pin_to_);
+        if (db > da && bytes_.has(da, db)) return false;
+    }
     const Mp4Info& mi = mp4_.info();
     int64_t P = playhead.load(std::memory_order_relaxed);
     if (P < 0) P = 0;

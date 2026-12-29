@@ -6316,11 +6316,15 @@ static void test_w3a_fix3_decode() {
         auto frees = top_level_boxes(mp4, "free");
         CHECK(moofs.size() == 2 && !frees.empty());
         const int64_t free_start = frees.front().first;
+        CHECK(free_start < moofs[0].first);  // leading padding box sits before fragment zero
         CHECK(free_start < moofs[1].first);
         Engine e(48000, 0);
         auto t = std::make_shared<Track>(e.next_track_id(), e.shared(),
                                          static_cast<int64_t>(mp4.size()), 0, true);
-        CHECK(t->feed(0, mp4.data(), static_cast<size_t>(free_start)) == XC_OK);
+        // Fragmented MP4 header readiness is published when the first moof header is parsed. Feed the
+        // complete leading free box + moof0 (but no fragment-zero payload) so the initial ready check
+        // covers the real header extent; the worker still has to fetch fragment-zero audio itself.
+        CHECK(t->feed(0, mp4.data(), static_cast<size_t>(moofs[0].second)) == XC_OK);
         CHECK(t->ready.load());
         CHECK(e.set_track(t, 0) == XC_OK);
         const int64_t frag0_frames = static_cast<int64_t>(frag0_aus) * 1024;
@@ -9026,9 +9030,11 @@ static void test_w3a_fix4_parser() {
                 }
                 const uint32_t total = static_cast<uint32_t>(8 + sp.size());
                 sidx_box.resize(4);
-                wr32(0, total);
+                // The local wr32 helper captures `sp`; write the box header into sidx_box itself so the
+                // boxes have a valid size and reach parse_sidx instead of being skipped as zero-sized.
                 sidx_box.insert(sidx_box.end(), {'s', 'i', 'd', 'x'});
                 sidx_box.insert(sidx_box.end(), sp.begin(), sp.end());
+                wr_be32(sidx_box, 0, total);
             }
             const int boxes = 110;  // > 1.5M work at 4 ops/ref across successive boxes
             std::vector<uint8_t> bytes;
@@ -9047,7 +9053,9 @@ static void test_w3a_fix4_parser() {
             if (r != ReadResult::Ready) std::printf("  H4 sidx continuation r=%d err=%s\n", (int)r,
                                                     idx.last_error().c_str());
             CHECK(r == ReadResult::Ready && hole);
+            CHECK(idx.info().have_sidx);  // proves the crafted sidx boxes actually reached parse_sidx
             CHECK(mp4_test_work_yield_count() > 0);
+            CHECK(mp4_test_total_work_ops() > 1500000);
             CHECK(mp4_test_peak_call_work_ops() <= 1500000);
             mp4_test_set_work_ceiling(0);
         }
