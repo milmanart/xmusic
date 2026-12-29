@@ -48,8 +48,12 @@ std::atomic<bool> g_test_fail_track_store{false};
 std::atomic<bool> g_test_fail_playback{false};
 std::atomic<bool> g_test_fail_read_after_open{false};
 std::atomic<bool> g_test_fail_miniaudio_alloc{false};
+std::atomic<int> g_test_fail_miniaudio_alloc_call{0};
+std::atomic<int> g_test_fail_miniaudio_read_call{0};
 std::atomic<int64_t> g_test_vorbis_reads{0};
 std::atomic<int64_t> g_test_ogg_pages_loaded{0};
+std::atomic<int64_t> g_test_stale_discards{0};
+std::atomic<int64_t> g_test_miniaudio_hidden_failures{0};
 std::atomic<int64_t> g_test_tracks_destroyed{0};
 std::atomic<bool> g_test_prepare_gate_armed{false};
 std::atomic<bool> g_test_prepare_gate_entered{false};
@@ -57,6 +61,20 @@ std::atomic<bool> g_test_prepare_gate_release{false};
 std::atomic<bool> g_test_read_gate_armed{false};
 std::atomic<bool> g_test_read_gate_entered{false};
 std::atomic<bool> g_test_read_gate_release{false};
+std::atomic<bool> g_test_sticky_read_gate_armed{false};
+std::atomic<bool> g_test_sticky_read_gate_entered{false};
+std::atomic<bool> g_test_sticky_read_gate_release{false};
+std::atomic<bool> g_test_pending_io_gate_armed{false};
+std::atomic<bool> g_test_pending_io_gate_entered{false};
+std::atomic<bool> g_test_pending_io_gate_release{false};
+std::atomic<bool> g_test_dispatch_gate_armed{false};
+std::atomic<bool> g_test_dispatch_gate_entered{false};
+std::atomic<bool> g_test_dispatch_gate_release{false};
+std::atomic<int> g_test_dispatch_gate_role{0};
+std::atomic<bool> g_test_evict_gate_armed{false};
+std::atomic<bool> g_test_evict_gate_entered{false};
+std::atomic<bool> g_test_evict_gate_release{false};
+std::atomic<int> g_test_evict_gate_role{0};
 #else
 inline void local_test_unused_() {}
 #endif
@@ -128,6 +146,7 @@ void local_test_vorbis_opened() { stat_vorbis(1); }
 void local_test_vorbis_closed() { stat_vorbis(-1); }
 void local_test_vorbis_read() { g_test_vorbis_reads.fetch_add(1, std::memory_order_relaxed); }
 void local_test_ogg_page_loaded() { g_test_ogg_pages_loaded.fetch_add(1, std::memory_order_relaxed); }
+void local_test_stale_discard() { g_test_stale_discards.fetch_add(1, std::memory_order_relaxed); }
 void local_test_index_add(int64_t bytes) {
     if (bytes <= 0) return;
     const int64_t cur = g_test_index_current.fetch_add(bytes, std::memory_order_relaxed) + bytes;
@@ -163,8 +182,12 @@ void reset_stats() {
     g_test_fail_playback.store(false, std::memory_order_relaxed);
     g_test_fail_read_after_open.store(false, std::memory_order_relaxed);
     g_test_fail_miniaudio_alloc.store(false, std::memory_order_relaxed);
+    g_test_fail_miniaudio_alloc_call.store(0, std::memory_order_relaxed);
+    g_test_fail_miniaudio_read_call.store(0, std::memory_order_relaxed);
     g_test_vorbis_reads.store(0, std::memory_order_relaxed);
     g_test_ogg_pages_loaded.store(0, std::memory_order_relaxed);
+    g_test_stale_discards.store(0, std::memory_order_relaxed);
+    g_test_miniaudio_hidden_failures.store(0, std::memory_order_relaxed);
     g_test_tracks_destroyed.store(0, std::memory_order_relaxed);
     g_test_prepare_gate_armed.store(false, std::memory_order_relaxed);
     g_test_prepare_gate_entered.store(false, std::memory_order_relaxed);
@@ -172,6 +195,20 @@ void reset_stats() {
     g_test_read_gate_armed.store(false, std::memory_order_relaxed);
     g_test_read_gate_entered.store(false, std::memory_order_relaxed);
     g_test_read_gate_release.store(false, std::memory_order_relaxed);
+    g_test_sticky_read_gate_armed.store(false, std::memory_order_relaxed);
+    g_test_sticky_read_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_sticky_read_gate_release.store(false, std::memory_order_relaxed);
+    g_test_pending_io_gate_armed.store(false, std::memory_order_relaxed);
+    g_test_pending_io_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_pending_io_gate_release.store(false, std::memory_order_relaxed);
+    g_test_dispatch_gate_armed.store(false, std::memory_order_relaxed);
+    g_test_dispatch_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_dispatch_gate_release.store(false, std::memory_order_relaxed);
+    g_test_dispatch_gate_role.store(0, std::memory_order_relaxed);
+    g_test_evict_gate_armed.store(false, std::memory_order_relaxed);
+    g_test_evict_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_evict_gate_release.store(false, std::memory_order_relaxed);
+    g_test_evict_gate_role.store(0, std::memory_order_relaxed);
     set_vorbis_selftest_failure(false);
 }
 int active_readers() { return g_test_active_readers.load(std::memory_order_relaxed); }
@@ -190,8 +227,12 @@ void fail_next_track_store_init(bool on) { g_test_fail_track_store.store(on, std
 void fail_next_local_playback(bool on) { g_test_fail_playback.store(on, std::memory_order_release); }
 void fail_next_read_after_open(bool on) { g_test_fail_read_after_open.store(on, std::memory_order_release); }
 void fail_next_miniaudio_alloc(bool on) { g_test_fail_miniaudio_alloc.store(on, std::memory_order_release); }
+void fail_miniaudio_alloc_on_call(int call) { g_test_fail_miniaudio_alloc_call.store(call, std::memory_order_release); }
+void fail_miniaudio_read_on_call(int call) { g_test_fail_miniaudio_read_call.store(call, std::memory_order_release); }
 int64_t vorbis_reads() { return g_test_vorbis_reads.load(std::memory_order_relaxed); }
 int64_t ogg_pages_loaded() { return g_test_ogg_pages_loaded.load(std::memory_order_relaxed); }
+int64_t stale_discards() { return g_test_stale_discards.load(std::memory_order_relaxed); }
+int64_t miniaudio_hidden_failures() { return g_test_miniaudio_hidden_failures.load(std::memory_order_relaxed); }
 void count_track_destroyed() { g_test_tracks_destroyed.fetch_add(1, std::memory_order_relaxed); }
 int64_t tracks_destroyed() { return g_test_tracks_destroyed.load(std::memory_order_relaxed); }
 void prepare_gate_arm(bool on) {
@@ -234,6 +275,94 @@ bool read_gate_wait_entered(int timeout_ms) {
 }
 void read_gate_release() { g_test_read_gate_release.store(true, std::memory_order_release); }
 bool read_gate_entered() { return g_test_read_gate_entered.load(std::memory_order_acquire); }
+void sticky_read_gate_arm(bool on) {
+    g_test_sticky_read_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_sticky_read_gate_release.store(!on, std::memory_order_relaxed);
+    g_test_sticky_read_gate_armed.store(on, std::memory_order_release);
+}
+bool sticky_read_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_sticky_read_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void sticky_read_gate_release() { g_test_sticky_read_gate_release.store(true, std::memory_order_release); }
+bool sticky_read_gate_entered() { return g_test_sticky_read_gate_entered.load(std::memory_order_acquire); }
+void pending_io_gate_arm(bool on) {
+    g_test_pending_io_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_pending_io_gate_release.store(!on, std::memory_order_relaxed);
+    g_test_pending_io_gate_armed.store(on, std::memory_order_release);
+}
+bool pending_io_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_pending_io_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void pending_io_gate_release() { g_test_pending_io_gate_release.store(true, std::memory_order_release); }
+bool pending_io_gate_entered() { return g_test_pending_io_gate_entered.load(std::memory_order_acquire); }
+void decode_dispatch_gate_arm(bool on, int role) {
+    g_test_dispatch_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_dispatch_gate_release.store(!on, std::memory_order_relaxed);
+    g_test_dispatch_gate_role.store(role, std::memory_order_relaxed);
+    g_test_dispatch_gate_armed.store(on, std::memory_order_release);
+}
+bool decode_dispatch_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_dispatch_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void decode_dispatch_gate_release() { g_test_dispatch_gate_release.store(true, std::memory_order_release); }
+bool decode_dispatch_gate_entered() { return g_test_dispatch_gate_entered.load(std::memory_order_acquire); }
+bool decode_dispatch_gate_reach(const std::atomic<bool>& quit, const std::atomic<bool>& cancel, int role) {
+    if (!g_test_dispatch_gate_armed.load(std::memory_order_acquire)) return true;
+    const int want_role = g_test_dispatch_gate_role.load(std::memory_order_relaxed);
+    if (want_role != 0 && want_role != role) return true;
+    if (!g_test_dispatch_gate_armed.exchange(false, std::memory_order_acq_rel)) return true;
+    g_test_dispatch_gate_entered.store(true, std::memory_order_release);
+    while (!g_test_dispatch_gate_release.load(std::memory_order_acquire) &&
+           !cancel.load(std::memory_order_acquire) && !quit.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_test_dispatch_gate_entered.store(false, std::memory_order_release);
+    return !cancel.load(std::memory_order_acquire) && !quit.load(std::memory_order_acquire);
+}
+void decode_evict_gate_arm(bool on, int role) {
+    g_test_evict_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_evict_gate_release.store(!on, std::memory_order_relaxed);
+    g_test_evict_gate_role.store(role, std::memory_order_relaxed);
+    g_test_evict_gate_armed.store(on, std::memory_order_release);
+}
+bool decode_evict_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_evict_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void decode_evict_gate_release() { g_test_evict_gate_release.store(true, std::memory_order_release); }
+bool decode_evict_gate_entered() { return g_test_evict_gate_entered.load(std::memory_order_acquire); }
+bool decode_evict_gate_reach(const std::atomic<bool>& cancel, int role) {
+    if (!g_test_evict_gate_armed.load(std::memory_order_acquire)) return true;
+    const int want_role = g_test_evict_gate_role.load(std::memory_order_relaxed);
+    if (want_role != 0 && want_role != role) return true;
+    if (!g_test_evict_gate_armed.exchange(false, std::memory_order_acq_rel)) return true;
+    g_test_evict_gate_entered.store(true, std::memory_order_release);
+    while (!g_test_evict_gate_release.load(std::memory_order_acquire) &&
+           !cancel.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_test_evict_gate_entered.store(false, std::memory_order_release);
+    return !cancel.load(std::memory_order_acquire);
+}
 }  // namespace local_test
 #endif
 
@@ -256,8 +385,13 @@ struct LocalReader::Impl {
     int64_t cache_off = 0;
     size_t cache_len = 0;
     bool cache_valid = false;
+    bool overlapped = false;
+    HANDLE io_event = nullptr;
 
     Impl() : cache(64 * 1024) {}
+    ~Impl() {
+        if (io_event) CloseHandle(io_event);
+    }
 };
 
 extern "C" int xc_ma_has_wav(void);
@@ -1003,21 +1137,47 @@ private:
         cancelled_ = false;
         alloc_failed_ = false;
         const ma_result r = ma_decoder_init(&MaBackend::read_cb, &MaBackend::seek_cb, this, &cfg, &dec_);
-        if (r != MA_SUCCESS) {
-            if (cancelled_ || reader_.cancelled()) return LocalStatus::Cancelled;
-            if (io_failed_) return LocalStatus::Io;
-            if (alloc_failed_ || r == MA_OUT_OF_MEMORY) return LocalStatus::Runtime;
-            return LocalStatus::Invalid;
+        if (r == MA_SUCCESS) {
+            inited_ = true;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (cancelled_ || reader_.cancelled() || io_failed_ || alloc_failed_) {
+                g_test_miniaudio_hidden_failures.fetch_add(1, std::memory_order_relaxed);
+            }
+#endif
         }
-        inited_ = true;
+        // Inspect every recorded callback failure after every init result: miniaudio's MP3 backend ignores the
+        // seek-table generation result and can return MA_SUCCESS after a seek-table allocation or read failure.
+        if (cancelled_ || reader_.cancelled()) {
+            uninit();
+            return LocalStatus::Cancelled;
+        }
+        if (io_failed_) {
+            uninit();
+            return LocalStatus::Io;
+        }
+        if (alloc_failed_ || r == MA_OUT_OF_MEMORY) {
+            uninit();
+            return LocalStatus::Runtime;
+        }
+        if (r != MA_SUCCESS) return LocalStatus::Invalid;
         // Verify the decoder's native input format matches the validated container header.
         ma_format in_fmt = ma_format_unknown;
         ma_uint32 in_ch = 0, in_rate = 0;
-        if (ma_data_source_get_data_format(dec_.pBackend, &in_fmt, &in_ch, &in_rate, nullptr, 0) != MA_SUCCESS) {
+        const ma_result fr = ma_data_source_get_data_format(dec_.pBackend, &in_fmt, &in_ch, &in_rate, nullptr, 0);
+        if (cancelled_ || reader_.cancelled()) {
             uninit();
-            if (cancelled_ || reader_.cancelled()) return LocalStatus::Cancelled;
-            if (io_failed_) return LocalStatus::Io;
-            if (alloc_failed_) return LocalStatus::Runtime;
+            return LocalStatus::Cancelled;
+        }
+        if (io_failed_) {
+            uninit();
+            return LocalStatus::Io;
+        }
+        if (alloc_failed_) {
+            uninit();
+            return LocalStatus::Runtime;
+        }
+        if (fr != MA_SUCCESS) {
+            uninit();
             return LocalStatus::Invalid;
         }
         if (static_cast<int>(in_ch) != channels || static_cast<int>(in_rate) != rate) {
@@ -1027,26 +1187,38 @@ private:
         return seek(0);
     }
 
+    static bool test_take_alloc_failure(MaBackend* self) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        bool fail = g_test_fail_miniaudio_alloc.exchange(false, std::memory_order_acq_rel);
+        if (!fail) {
+            const int call = g_test_fail_miniaudio_alloc_call.load(std::memory_order_acquire);
+            if (call > 0) {
+                if (call == 1) {
+                    g_test_fail_miniaudio_alloc_call.store(0, std::memory_order_release);
+                    fail = true;
+                } else {
+                    g_test_fail_miniaudio_alloc_call.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            }
+        }
+        if (fail && self) self->alloc_failed_ = true;
+        return fail;
+#else
+        (void)self;
+        return false;
+#endif
+    }
+
     static void* alloc_cb(size_t sz, void* user) {
         auto* self = static_cast<MaBackend*>(user);
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-        if (g_test_fail_miniaudio_alloc.exchange(false, std::memory_order_acq_rel)) {
-            if (self) self->alloc_failed_ = true;
-            return nullptr;
-        }
-#endif
+        if (test_take_alloc_failure(self)) return nullptr;
         void* p = std::malloc(sz);
         if (!p && self) self->alloc_failed_ = true;
         return p;
     }
     static void* realloc_cb(void* p, size_t sz, void* user) {
         auto* self = static_cast<MaBackend*>(user);
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-        if (g_test_fail_miniaudio_alloc.exchange(false, std::memory_order_acq_rel)) {
-            if (self) self->alloc_failed_ = true;
-            return nullptr;
-        }
-#endif
+        if (test_take_alloc_failure(self)) return nullptr;
         void* q = std::realloc(p, sz);
         if (!q && self) self->alloc_failed_ = true;
         return q;
@@ -1057,6 +1229,19 @@ private:
         auto* self = static_cast<MaBackend*>(d->pUserData);
         if (got) *got = 0;
         if (!self || !out) return MA_ERROR;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        {
+            const int call = g_test_fail_miniaudio_read_call.load(std::memory_order_acquire);
+            if (call > 0) {
+                if (call == 1) {
+                    g_test_fail_miniaudio_read_call.store(0, std::memory_order_release);
+                    self->io_failed_ = true;
+                    return MA_ERROR;
+                }
+                g_test_fail_miniaudio_read_call.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+#endif
         const int64_t remain = self->view_len_ - self->view_pos_;
         if (remain <= 0) return MA_AT_END;
         size_t want = bytes;
@@ -1882,6 +2067,8 @@ LocalStatus LocalReader::open_private(const wchar_t* path, int64_t expected_byte
     }
     impl_->handle = static_cast<HANDLE>(handle);
     impl_->owns = true;
+    impl_->overlapped = true;  // probe_open_private_readonly opens private readers FILE_FLAG_OVERLAPPED
+    if (!impl_->io_event) impl_->io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     impl_->size = expected_bytes;
     impl_->cache_valid = false;
     LARGE_INTEGER sz{};
@@ -1900,6 +2087,7 @@ void LocalReader::adopt_borrowed(void* os_handle, int64_t size) {
     if (!os_handle || os_handle == INVALID_HANDLE_VALUE || size <= 0) return;
     impl_->handle = static_cast<HANDLE>(os_handle);
     impl_->owns = false;
+    impl_->overlapped = false;
     impl_->size = size;
     impl_->cache_valid = false;
     stat_reader_open();
@@ -1940,6 +2128,7 @@ void LocalReader::close() {
         impl_->handle = INVALID_HANDLE_VALUE;
     }
     impl_->owns = false;
+    impl_->overlapped = false;
     impl_->size = 0;
     impl_->cache_valid = false;
     impl_->cache_len = 0;
@@ -1971,6 +2160,15 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
         g_test_read_gate_entered.store(false, std::memory_order_release);
         if (cancelled()) return false;
     }
+    if (g_test_sticky_read_gate_armed.exchange(false, std::memory_order_acq_rel)) {
+        // Simulates an outstanding OS read that does not observe cancellation until it completes; used to prove
+        // next-slot isolation: the current worker must still make progress while this next-slot read is blocked.
+        g_test_sticky_read_gate_entered.store(true, std::memory_order_release);
+        while (!g_test_sticky_read_gate_release.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        g_test_sticky_read_gate_entered.store(false, std::memory_order_release);
+    }
 #endif
     if (cancelled()) return false;
     if (impl_->cache_valid && offset >= impl_->cache_off &&
@@ -1979,37 +2177,92 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
         return true;
     }
     uint8_t* out = static_cast<uint8_t*>(dst);
+    auto read_disk = [&](int64_t file_off, uint8_t* dst_out, size_t want) -> bool {
+        if (!impl_->overlapped) {
+            LARGE_INTEGER pos{};
+            pos.QuadPart = file_off;
+            if (!SetFilePointerEx(impl_->handle, pos, nullptr, FILE_BEGIN)) return false;
+            DWORD got = 0;
+            if (!ReadFile(impl_->handle, dst_out, static_cast<DWORD>(want), &got, nullptr) || got != want) {
+                return false;
+            }
+            return true;
+        }
+        if (!impl_->io_event) return false;
+        ResetEvent(impl_->io_event);
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(file_off) & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>((static_cast<uint64_t>(file_off) >> 32) & 0xFFFFFFFFull);
+        ov.hEvent = impl_->io_event;
+        DWORD got = 0;
+        const BOOL immediate = ReadFile(impl_->handle, dst_out, static_cast<DWORD>(want), &got, &ov);
+        DWORD err = immediate ? ERROR_SUCCESS : GetLastError();
+        if (!immediate && err != ERROR_IO_PENDING) return false;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        if (g_test_pending_io_gate_armed.exchange(false, std::memory_order_acq_rel)) {
+            g_test_pending_io_gate_entered.store(true, std::memory_order_release);
+            while (!g_test_pending_io_gate_release.load(std::memory_order_acquire) && !cancelled()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            g_test_pending_io_gate_entered.store(false, std::memory_order_release);
+            if (cancelled()) {
+                if (!immediate) {
+                    CancelIoEx(impl_->handle, &ov);
+                    DWORD tmp = 0;
+                    GetOverlappedResult(impl_->handle, &ov, &tmp, TRUE);
+                }
+                return false;
+            }
+        }
+#endif
+        if (!immediate) {
+            for (;;) {
+                const DWORD w = WaitForSingleObject(impl_->io_event, 2);
+                if (w == WAIT_OBJECT_0) break;
+                if (w == WAIT_TIMEOUT) {
+                    if (cancelled()) {
+                        CancelIoEx(impl_->handle, &ov);
+                        DWORD tmp = 0;
+                        GetOverlappedResult(impl_->handle, &ov, &tmp, TRUE);
+                        return false;
+                    }
+                    continue;
+                }
+                CancelIoEx(impl_->handle, &ov);
+                DWORD tmp = 0;
+                GetOverlappedResult(impl_->handle, &ov, &tmp, TRUE);
+                return false;
+            }
+            DWORD transferred = 0;
+            if (!GetOverlappedResult(impl_->handle, &ov, &transferred, FALSE) || transferred != want) return false;
+        } else if (got != want) {
+            return false;
+        }
+        return !cancelled();
+    };
     if (len >= impl_->cache.size() / 2) {
         size_t done = 0;
         while (done < len) {
             if (cancelled()) {
                 return false;
             }
-            LARGE_INTEGER pos{};
-            pos.QuadPart = offset + static_cast<int64_t>(done);
-            if (!SetFilePointerEx(impl_->handle, pos, nullptr, FILE_BEGIN)) return false;
-            const DWORD want = static_cast<DWORD>(std::min<size_t>(len - done, 1u << 20));
-            DWORD got = 0;
-            if (!ReadFile(impl_->handle, out + done, want, &got, nullptr) || got != want) return false;
-            done += got;
+            const size_t want = std::min<size_t>(len - done, 1u << 20);
+            if (!read_disk(offset + static_cast<int64_t>(done), out + done, want)) return false;
+            done += want;
         }
         impl_->cache_valid = false;
         return true;
     }
     const int64_t remaining = impl_->size - offset;
     const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(impl_->cache.size()), remaining));
-    LARGE_INTEGER pos{};
-    pos.QuadPart = offset;
-    if (!SetFilePointerEx(impl_->handle, pos, nullptr, FILE_BEGIN)) return false;
-    DWORD got = 0;
-    if (!ReadFile(impl_->handle, impl_->cache.data(), static_cast<DWORD>(want), &got, nullptr) || got == 0) {
+    if (!read_disk(offset, impl_->cache.data(), want)) {
         impl_->cache_valid = false;
         return false;
     }
     impl_->cache_off = offset;
-    impl_->cache_len = got;
+    impl_->cache_len = want;
     impl_->cache_valid = true;
-    if (static_cast<size_t>(got) < len) return false;
+    if (want < len) return false;
     std::memcpy(dst, impl_->cache.data(), len);
     return true;
 }

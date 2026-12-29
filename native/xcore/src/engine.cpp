@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "aac_mf_decoder.h"
+#include "local_decoder.h"
 
 #include <algorithm>
 #include <chrono>
@@ -168,13 +169,11 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
     eq_out_ring_ = std::make_unique<EqFrameRing>();
     static_assert(sizeof(render_tmp_) >= static_cast<size_t>(kChunk) * 2 * sizeof(float), "render scratch too small");
     sh_->set_wake([this] {
-        {
-            std::lock_guard<std::mutex> lk(dec_mu_);
-            dec_wake_ = true;
-        }
-        dec_cv_.notify_one();
+        dec_wake_seq_.fetch_add(1, std::memory_order_release);
+        dec_cv_.notify_all();
     });
     dec_thread_ = std::thread(&Engine::decoder_main, this);
+    next_dec_thread_ = std::thread(&Engine::decoder_main_worker, this, true);
     eq_thread_ = std::thread(&Engine::eq_main, this);
 }
 
@@ -182,11 +181,8 @@ Engine::~Engine() {
     sh_->cancel.store(true, std::memory_order_release);  // abort local seeks/reads at the next bounded read
     sh_->set_wake(nullptr);
     quit_.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(dec_mu_);
-        dec_wake_ = true;
-    }
-    dec_cv_.notify_one();
+    dec_wake_seq_.fetch_add(1, std::memory_order_release);
+    dec_cv_.notify_all();
     {
         std::lock_guard<std::mutex> lk(eq_wait_mu_);
     }
@@ -205,6 +201,7 @@ Engine::~Engine() {
     test_gate_cv_.notify_all();
 #endif
     if (dec_thread_.joinable()) dec_thread_.join();
+    if (next_dec_thread_.joinable()) next_dec_thread_.join();
     if (eq_thread_.joinable()) eq_thread_.join();
     std::vector<std::shared_ptr<Track>> drop_held;
     std::vector<std::shared_ptr<Track>> drop_garbage;
@@ -483,13 +480,12 @@ int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
     std::lock_guard<std::mutex> lk(mu_);
     if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
     for (auto& h : held_) {
-        if (h.get() != t.get() && h->role.load() == kRoleCurrent) h->bump_op_generation();
+        if (h.get() != t.get() && h->op_role() == kRoleCurrent) h->bump_op_generation();
     }
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
-        t->role.store(kRoleCurrent);
-        t->playhead.store(std::max<int64_t>(0, start_sample));
-        t->bump_op_generation();
+        t->playhead.store(std::max<int64_t>(0, start_sample), std::memory_order_release);
+        t->set_role_and_bump(kRoleCurrent);
     }
     Command c{Command::SetTrack, t.get(), start_sample};
     const int r = send_locked(c);
@@ -501,15 +497,16 @@ int Engine::set_next(const std::shared_ptr<Track>& t) {
     std::lock_guard<std::mutex> lk(mu_);
     if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
     for (auto& h : held_) {
-        if (h.get() != t.get() && h->role.load() == kRoleNext) h->bump_op_generation();
+        if (h.get() != t.get() && h->op_role() == kRoleNext) h->bump_op_generation();
     }
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
-        if (t->role.load() != kRoleCurrent) {
-            t->role.store(kRoleNext);
-            t->playhead.store(0);
+        if (t->op_role() != kRoleCurrent) {
+            t->playhead.store(0, std::memory_order_release);
+            t->set_role_and_bump(kRoleNext);
+        } else {
+            t->bump_op_generation();
         }
-        t->bump_op_generation();
     }
     Command c{Command::SetNext, t.get(), 0};
     const int r = send_locked(c);
@@ -546,8 +543,12 @@ int Engine::seek(int64_t sample) {
     // Let the decoder and the loader react before the callback picks the command up. Bump the
     // seek/assignment generation so an in-progress local seek/read aborts and stale results are discarded.
     for (auto& t : held_) {
-        if (t->role.load() == kRoleCurrent) {
-            t->playhead.store(std::max<int64_t>(0, sample));
+        const int r = t->op_role();
+        if (r == kRoleCurrent) {
+            t->playhead.store(std::max<int64_t>(0, sample), std::memory_order_release);
+            t->bump_op_generation();
+        } else if (r == kRoleNext) {
+            // Current seek invalidates in-flight next-slot work (its stale snapshot can no longer publish/evict).
             t->bump_op_generation();
         }
     }
@@ -588,10 +589,10 @@ void Engine::apply(const Command& c) {
             eq_reset_req_.fetch_add(1, std::memory_order_release);
             tail_out(cb_.cur);
             if (cb_.cur && cb_.cur != c.track && cb_.cur != cb_.next) {
-                cb_.cur->role.store(kRoleNone);
+                cb_.cur->set_role_and_bump(kRoleNone);
+            } else if (cb_.cur && cb_.cur != c.track) {
                 cb_.cur->bump_op_generation();
             }
-            if (cb_.cur && cb_.cur != c.track) cb_.cur->bump_op_generation();
             if (cb_.next == c.track) cb_.next = nullptr;
             cb_.cur = c.track;
             cb_.cursor = std::max<int64_t>(0, c.value);
@@ -608,9 +609,9 @@ void Engine::apply(const Command& c) {
                 cb_.waiting = false;
                 break;
             }
-            c.track->role.store(kRoleCurrent);
-            c.track->playhead.store(cb_.cursor);
-            c.track->bump_op_generation();
+            c.track->playhead.store(cb_.cursor, std::memory_order_release);
+            if (c.track->op_role() != kRoleCurrent) c.track->set_role_and_bump(kRoleCurrent);
+            else c.track->bump_op_generation();
             if (cb_.state == XC_STOPPED || cb_.state == XC_ENDED) cb_.state = XC_PAUSED;
             // Start rule: sound begins only with >= 1.5 s decoded ahead, then a 15 ms fade-in.
             cb_.waiting = true;
@@ -622,14 +623,14 @@ void Engine::apply(const Command& c) {
         }
         case Command::SetNext:
             if (cb_.next && cb_.next != cb_.cur && cb_.next != c.track) {
-                cb_.next->role.store(kRoleNone);
+                cb_.next->set_role_and_bump(kRoleNone);
+            } else if (cb_.next && cb_.next != c.track) {
                 cb_.next->bump_op_generation();
             }
-            if (cb_.next && cb_.next != c.track) cb_.next->bump_op_generation();
             cb_.next = c.track;
             if (c.track && c.track != cb_.cur) {
-                c.track->role.store(kRoleNext);
-                c.track->bump_op_generation();
+                if (c.track->op_role() != kRoleNext) c.track->set_role_and_bump(kRoleNext);
+                else c.track->bump_op_generation();
             }
             break;
         case Command::Play:
@@ -655,8 +656,8 @@ void Engine::apply(const Command& c) {
             if (end > 0 && target > end) target = end;
             const bool audible = tail_out(cb_.cur);
             cb_.cursor = target;
-            cb_.cur->playhead.store(target);
-            cb_.cur->bump_op_generation();
+            // Control-side Engine::seek already bumped the current/next generations before queueing this command.
+            cb_.cur->playhead.store(target, std::memory_order_release);
             if (cb_.state == XC_ENDED) cb_.state = XC_PAUSED;
             cb_.primed = false;
             cb_.starving = false;
@@ -1346,9 +1347,7 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                 }
                 if (promotable) {
                     // Gapless: the next track continues on the very next sample.
-                    t->role.store(kRoleNone);
-                    t->bump_op_generation();
-                    nx->bump_op_generation();
+                    t->set_role_and_bump(kRoleNone);
                     cb_.cur = nx;
                     cb_.next = nullptr;
                     cb_.cursor = 0;
@@ -1358,8 +1357,8 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                     cb_.host_on = false;
                     cb_.host_mix = 0.f;
                     cb_.primed = false;
-                    nx->role.store(kRoleCurrent);
-                    nx->playhead.store(0);
+                    nx->playhead.store(0, std::memory_order_release);
+                    nx->set_role_and_bump(kRoleCurrent);
                     // Gapless tracks form one continuous playback stream: keep the EQ pipeline generation
                     // running so buffered tail samples are not discarded and no latency gap is inserted at
                     // the boundary. The FIR history flows continuously; explicit seeks/track switches still
@@ -1800,37 +1799,46 @@ void Engine::housekeeping_locked_at(int64_t now) {
             continue;
         }
         std::shared_ptr<Track> sp = *it;
-        sp->role.store(kRoleNone);
-        sp->bump_op_generation();
+        sp->set_role_and_bump(kRoleNone);
         sh_->retirer.retire([sp] {}, gen);  // the callback may still hold the raw pointer for a moment
         garbage_.push_back(std::move(sp));  // destroy/join its preparation worker outside mu_
         it = held_.erase(it);
     }
 }
 
-void Engine::decoder_main() {
+void Engine::decoder_main() { decoder_main_worker(false); }
+
+void Engine::decoder_main_worker(bool next_worker) {
 #if defined(__ANDROID__) || defined(__linux__)
-    pthread_setname_np(pthread_self(), "xcore-decoder");
+    pthread_setname_np(pthread_self(), next_worker ? "xcore-dec-next" : "xcore-decoder");
 #endif
     // One checked outer MTA scope per decoder thread (H2). A failed initialization latches worker-wide:
     // AAC tracks get a late typed error, WebM decoding remains usable.
     MtaThreadScope com;
     bool worker_failed = !com.ok();
-    // Per-track AAC MFT sessions live only on the decoder thread and are destroyed before the thread's MTA
-    // scope is torn down (declared after com, so destroyed first).
+    // Per-track AAC MFT sessions live only on the worker thread that owns them and are destroyed before the
+    // thread's MTA scope is torn down (declared after com, so destroyed first).
     std::map<int64_t, std::unique_ptr<DecoderContext>> aac_ctxs;
+    const int want_role = next_worker ? kRoleNext : kRoleCurrent;
     while (!quit_.load()) {
         try {
+            const uint64_t wake_seen = dec_wake_seq_.load(std::memory_order_acquire);
             std::vector<std::shared_ptr<Track>> tracks;
             std::vector<std::shared_ptr<Track>> garbage;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (!next_worker) {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
-                if (test_auto_housekeeping_.load(std::memory_order_acquire)) housekeeping_locked();
+                    if (test_auto_housekeeping_.load(std::memory_order_acquire)) housekeeping_locked();
 #else
-                housekeeping_locked();
+                    housekeeping_locked();
 #endif
-                tracks = held_;
+                }
+                for (const auto& t : held_) {
+                    // Role-filter using the same coherent token snapshots use; current and next slots are
+                    // decoded by independent workers so slow next-slot I/O cannot stall current playback.
+                    if (t->op_role() == want_role) tracks.push_back(t);
+                }
                 garbage.swap(garbage_);
             }
             // Retire/join preparation workers outside the control mutex.
@@ -1841,7 +1849,7 @@ void Engine::decoder_main() {
             if (worker_failed) {
                 aac_ctxs.clear();
             } else {
-                // Prune decoder sessions for tracks that left the held snapshot.
+                // Prune decoder sessions for tracks that left this worker's role snapshot.
                 for (auto it = aac_ctxs.begin(); it != aac_ctxs.end();) {
                     bool present = false;
                     for (const auto& t : tracks) {
@@ -1854,10 +1862,6 @@ void Engine::decoder_main() {
                     else ++it;
                 }
             }
-            std::stable_sort(tracks.begin(), tracks.end(),
-                             [](const std::shared_ptr<Track>& a, const std::shared_ptr<Track>& b) {
-                                 return a->role.load() == kRoleCurrent && b->role.load() != kRoleCurrent;
-                             });
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
             {
                 std::unique_lock<std::mutex> gl(test_worker_gate_mu_);
@@ -1874,7 +1878,8 @@ void Engine::decoder_main() {
                 // observed, kind and header state are immutable (published before ready with release
                 // ordering), so selecting the kind/context afterwards cannot race header publication.
                 if (!t->ready.load(std::memory_order_acquire)) continue;
-                const int role = t->role.load();
+                DecodeSnapshot snap = t->op_snapshot();
+                if (snap.role != want_role) continue;
                 // AAC context is needed by MP4/AAC tracks and by local cached ADTS-LC tracks (raw MF path).
                 const bool aac = t->needs_aac_context();
                 DecoderContext* ctx = nullptr;
@@ -1891,28 +1896,29 @@ void Engine::decoder_main() {
                 }
                 try {
                     constexpr int64_t kMaxTimelineFrames = 24ll * 3600 * 48000;
-                    if (role == kRoleCurrent) {
-                        const uint64_t gen = t->op_generation();
-                        int64_t p = t->playhead.load(std::memory_order_relaxed);
+                    if (want_role == kRoleCurrent) {
+                        int64_t p = t->playhead.load(std::memory_order_acquire);
                         if (p < 0) p = 0;
                         if (p > kMaxTimelineFrames) p = kMaxTimelineFrames;
-                        const int64_t decode_to =
-                            p <= kMaxTimelineFrames - kLookahead ? p + kLookahead : kMaxTimelineFrames;
-                        worked |= t->decode_some(p, decode_to, 50, ctx);
-                        // Evict around the *current* cursor and only when no seek/assignment superseded the
-                        // decode snapshot (using the original stale cursor could evict the new window).
-                        int64_t q = t->playhead.load(std::memory_order_relaxed);
+                        snap.from = p;
+                        snap.to = p <= kMaxTimelineFrames - kLookahead ? p + kLookahead : kMaxTimelineFrames;
+                    } else {
+                        snap.from = 0;
+                        snap.to = kNextHead;
+                    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                    if (!local_test::decode_dispatch_gate_reach(quit_, sh_->cancel, snap.role)) continue;
+#endif
+                    worked |= t->decode_some_snapshot(snap, next_worker ? 25 : 50, ctx);
+                    // Evict around the current cursor using the *same* coherent snapshot; a seek/assignment that
+                    // superseded it makes the validation-gated eviction a no-op instead of evicting the new window.
+                    if (want_role == kRoleCurrent) {
+                        int64_t q = t->playhead.load(std::memory_order_acquire);
                         if (q < 0) q = 0;
                         if (q > kMaxTimelineFrames) q = kMaxTimelineFrames;
-                        if (t->role.load(std::memory_order_relaxed) == kRoleCurrent) {
-                            t->evict_if_generation(q, gen);
-                        }
-                    } else if (role == kRoleNext && !worked) {
-                        const uint64_t gen = t->op_generation();
-                        worked |= t->decode_some(0, kNextHead, 25, ctx);
-                        if (t->role.load(std::memory_order_relaxed) == kRoleNext) {
-                            t->evict_if_generation(0, gen);
-                        }
+                        t->evict_if_snapshot(q, snap);
+                    } else {
+                        t->evict_if_snapshot(0, snap);
                     }
                     // L-A: release the MFT/MF lease as soon as a track enters a terminal error state.
                     if (aac && t->has_error()) aac_ctxs.erase(t->id);
@@ -1940,11 +1946,12 @@ void Engine::decoder_main() {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
             test_decoder_passes_.fetch_add(1, std::memory_order_release);
 #endif
-            if (!worked) {
+            if (!worked && !quit_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(dec_mu_);
-                dec_cv_.wait_for(lk, std::chrono::milliseconds(kIdleWaitMs),
-                                 [this] { return dec_wake_ || quit_.load(); });
-                dec_wake_ = false;
+                dec_cv_.wait_for(lk, std::chrono::milliseconds(kIdleWaitMs), [this, wake_seen] {
+                    return quit_.load(std::memory_order_acquire) ||
+                           dec_wake_seq_.load(std::memory_order_acquire) != wake_seen;
+                });
             }
         } catch (...) {
             // Allocation/other failure inside the worker loop: latch failure, release AAC sessions, sleep

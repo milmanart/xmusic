@@ -1317,7 +1317,9 @@ int probe_open_private_readonly(const wchar_t* path, int64_t expected_bytes, voi
         // denied so no writer can mutate the private bytes while the decoder holds the handle.
         FileHandle f;
         f.h = CreateFileW(norm.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS |
+                              FILE_FLAG_OVERLAPPED,
+                          nullptr);
         if (f.h == INVALID_HANDLE_VALUE) return kProbeIo;
         if (GetFileType(f.h) != FILE_TYPE_DISK) return kProbeInvalid;
         BY_HANDLE_FILE_INFORMATION finfo{};

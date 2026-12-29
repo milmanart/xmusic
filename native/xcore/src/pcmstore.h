@@ -67,10 +67,18 @@ public:
     // Writes interleaved stereo frames into previously unwritten gaps in [start, start + frames);
     // already-published frames remain immutable until eviction.
     bool write(int64_t start, const int16_t* pcm, int64_t frames);
+    // Validation-gated write: validate(ctx) runs under the store writer lock immediately before mutation;
+    // a false result leaves the store untouched and linearizes nothing.
+    bool write_if(int64_t start, const int16_t* pcm, int64_t frames, bool (*validate)(void*), void* ctx);
     // Exact end of the track once known: the last partial block becomes ready when written up to `end`.
     void set_end(int64_t end);
     void evict_outside(int64_t keep_from, int64_t keep_to, Retirer* r, uint64_t gen);
     void evict_outside(int64_t keep_from, int64_t keep_to, Retirer* r, const std::atomic<uint64_t>* gen_src);
+    // Validation-gated eviction: when the store is initialized, validate(ctx) runs under the store writer lock
+    // immediately before any page mutation; false aborts without touching the store. Returns the validate result
+    // (true when the store is not initialized and no mutation is needed).
+    bool evict_outside_if(int64_t keep_from, int64_t keep_to, Retirer* r, const std::atomic<uint64_t>* gen_src,
+                          bool (*validate)(void*), void* ctx);
     void clear(Retirer* r, uint64_t gen);
     void clear(Retirer* r, const std::atomic<uint64_t>* gen_src);
     // First frame in [from, to) that is not written (to if all are).
@@ -87,6 +95,7 @@ public:
     int64_t bytes() const { return bytes_.load(std::memory_order_relaxed); }
 
 private:
+    bool write_locked(int64_t start, const int16_t* pcm, int64_t frames);
     void update_blocks(int64_t a, int64_t b);  // writer lock held
 
     std::atomic<bool> inited_{false};

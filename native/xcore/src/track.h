@@ -46,6 +46,14 @@ private:
 
 enum TrackRole : int { kRoleNone = 0, kRoleCurrent = 1, kRoleNext = 2 };
 
+// Coherent dispatch snapshot: generation + role from one atomic token, plus the requested decode window.
+struct DecodeSnapshot {
+    uint64_t gen = 0;
+    int role = kRoleNone;
+    int64_t from = 0;
+    int64_t to = 0;
+};
+
 class Track {
 public:
     static constexpr int64_t kSampleRate = 48000;
@@ -68,10 +76,15 @@ public:
     bool is_adts_local() const { return is_local() && local_is_adts_.load(std::memory_order_acquire); }
     bool needs_aac_context() const { return is_mp4() || is_adts_local(); }
     bool belongs_to(const std::shared_ptr<Shared>& sh) const { return sh_.get() == sh.get(); }
-    // Seek/assignment generation: bumped by Engine control changes and local decoder work snapshots it so
-    // obsolete seeks/reads abort and stale results are rejected before publication/eviction.
-    uint64_t op_generation() const { return op_generation_.load(std::memory_order_acquire); }
-    void bump_op_generation() { op_generation_.fetch_add(1, std::memory_order_acq_rel); }
+    // Seek/assignment generation and role share one atomic token so a snapshot cannot mix an old generation with
+    // a new role or vice versa. Publication/eviction validate and reserve the same token under the store lock.
+    uint64_t op_generation() const;
+    int op_role() const;
+    DecodeSnapshot op_snapshot() const;
+    void bump_op_generation();
+    void set_role_and_bump(int new_role);
+    bool op_matches(const DecodeSnapshot& snap) const;
+    bool op_reserve_snapshot(const DecodeSnapshot& snap) const;
 
     // ---- network / control side (any thread) ----
     int feed(int64_t offset, const uint8_t* data, size_t len);
@@ -93,9 +106,13 @@ public:
     // The original WebM path uses the null-context default; AAC/MP4 requires the per-track context
     // owned by Engine::decoder_main (Track never stores a COM pointer).
     bool decode_some(int64_t from, int64_t to, int max_packets, DecoderContext* ctx = nullptr);
+    // Decode exactly the supplied generation/role/window snapshot (no independent reload of generation/role).
+    bool decode_some_snapshot(const DecodeSnapshot& snap, int max_packets, DecoderContext* ctx = nullptr);
     void evict(int64_t cursor);
     // Evict only when no seek/assignment superseded expected_gen; stale callers must not evict the new window.
     bool evict_if_generation(int64_t cursor, uint64_t expected_gen);
+    // Coherent role/generation snapshot validation + eviction commit (local stores use validation-gated mutation).
+    bool evict_if_snapshot(int64_t cursor, const DecodeSnapshot& snap);
 
     // ---- Focus host: no engine and no audio callback ----
     // Decodes toward [from, to) on the calling thread; returns the first sample in [from, to) still missing
@@ -130,7 +147,10 @@ private:
     bool next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to);
     bool decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx);
     void local_prepare_main();
-    bool decode_some_local_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx);
+    bool decode_some_local_locked(const DecodeSnapshot& snap, int max_packets, DecoderContext* ctx);
+    bool evict_local_if_snapshot(int64_t cursor, const DecodeSnapshot& snap);
+    bool publish_local_pcm(int64_t start, const int16_t* pcm, int64_t frames, const DecodeSnapshot& snap,
+                           bool* stale);
     void publish_aac_end_locked(int64_t exact);
     void mark_error_locked(int code, const char* msg);
     bool ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done);
@@ -200,7 +220,14 @@ private:
     std::unique_ptr<LocalTrackState> local_;
     std::atomic<bool> local_is_adts_{false};
     std::atomic<bool> cancel_prepare_{false};
-    std::atomic<uint64_t> op_generation_{0};
+    // Token layout: role in bits 0..7, toggle bit 8, generation in bits 16..63. Every token update toggles the
+    // toggle bit so CAS validation observes every concurrent mutation; reservation does not change gen/role.
+    static constexpr uint64_t kOpRoleMask = 0xFFull;
+    static constexpr uint64_t kOpToggleBit = 1ull << 8;
+    static constexpr int kOpGenShift = 16;
+    mutable std::atomic<uint64_t> op_state_{kRoleNone};
+    // Monotonic cancellation mirror for LocalReader blocking reads (role/gen changes bump it).
+    std::atomic<uint64_t> op_cancel_gen_{0};
 };
 
 }  // namespace xc

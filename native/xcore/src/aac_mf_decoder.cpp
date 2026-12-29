@@ -35,6 +35,7 @@ std::atomic<int> g_test_com_fail{0};
 std::atomic<int> g_com_active{0};
 std::atomic<int> g_rate_delta{0};
 std::atomic<int> g_transforms_active{0};
+std::atomic<int> g_context_creations{0};
 std::atomic<int> g_samples_active{0};
 std::atomic<int> g_buffers_active{0};
 std::atomic<int> g_module_loaded{0};
@@ -933,6 +934,7 @@ int aac_test_mf_module_loaded() { return g_module_loaded.load(std::memory_order_
 int aac_test_active_transforms() { return g_transforms_active.load(std::memory_order_acquire); }
 int aac_test_active_samples() { return g_samples_active.load(std::memory_order_acquire); }
 int aac_test_active_buffers() { return g_buffers_active.load(std::memory_order_acquire); }
+int aac_test_context_creations() { return g_context_creations.load(std::memory_order_relaxed); }
 void aac_test_set_negotiated_rate_delta(int delta) { g_rate_delta.store(delta, std::memory_order_release); }
 bool aac_test_normalize_alignment(uint32_t cb_alignment, uint32_t* out_flags) {
     return normalize_mf_alignment_flags(cb_alignment, out_flags);
@@ -1063,7 +1065,10 @@ struct DecoderContext::Impl {
 
 std::atomic<uint64_t> DecoderContext::Impl::next_instance{0};
 
-DecoderContext::DecoderContext() : impl_(new Impl()) { impl_->instance_id = ++Impl::next_instance; }
+DecoderContext::DecoderContext() : impl_(new Impl()) {
+    impl_->instance_id = ++Impl::next_instance;
+    g_context_creations.fetch_add(1, std::memory_order_relaxed);
+}
 DecoderContext::~DecoderContext() = default;
 
 bool DecoderContext::configure(const AacConfig& cfg, int64_t trim_origin_ticks, uint32_t ts,
@@ -1273,6 +1278,7 @@ int aac_test_mf_module_loaded() { return 0; }
 int aac_test_active_transforms() { return 0; }
 int aac_test_active_samples() { return 0; }
 int aac_test_active_buffers() { return 0; }
+int aac_test_context_creations() { return 0; }
 void aac_test_set_negotiated_rate_delta(int) {}
 bool aac_test_normalize_alignment(uint32_t, uint32_t* out_flags) {
     if (out_flags) *out_flags = 0;

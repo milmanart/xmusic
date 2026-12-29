@@ -303,6 +303,7 @@ private:
     void publish(uint64_t applied_delta = 0);  // same threads as apply()
     void push_event(int type, int64_t arg, int64_t track_id);
     void decoder_main();
+    void decoder_main_worker(bool next_worker);
     void eq_main();
     void render_mixer(float* out, uint32_t frames);
     void render_pipeline(float* out, uint32_t frames);
@@ -421,9 +422,10 @@ private:
     std::atomic<bool> eq_fir_active_{false};  // worker-published EqFir::active() for tests
 
     std::thread dec_thread_;
+    std::thread next_dec_thread_;
     std::mutex dec_mu_;
     std::condition_variable dec_cv_;
-    bool dec_wake_ = false;
+    std::atomic<uint64_t> dec_wake_seq_{0};
     std::atomic<bool> quit_{false};
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     bool test_fake_device_ = false;

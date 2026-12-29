@@ -90,6 +90,7 @@ int aac_test_mf_module_loaded();
 int aac_test_active_transforms();
 int aac_test_active_samples();
 int aac_test_active_buffers();
+int aac_test_context_creations();
 void aac_test_set_negotiated_rate_delta(int delta);
 bool aac_test_normalize_alignment(uint32_t cb_alignment, uint32_t* out_flags);
 int aac_test_input_info_calls();

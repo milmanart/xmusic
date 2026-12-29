@@ -1759,6 +1759,31 @@ static void test_requirement_flag_semantics() {
     restore();
 }
 
+// Centralized required-host/capability acceptance gate for targeted native/JNI acceptance paths.
+#if defined(_WIN32)
+static bool verify_required_capabilities(const char* context) {
+    if (!full_rig_required()) return true;
+    const uint32_t required = static_cast<uint32_t>(xc::kDecoderWebmOpus | xc::kDecoderMp4Lc |
+                                                   xc::kDecoderAdtsLc | xc::kDecoderWav | xc::kDecoderFlac |
+                                                   xc::kDecoderMp3 | xc::kDecoderOggOpus | xc::kDecoderOggVorbis);
+    const uint32_t mask = xc_decoder_mask();
+    if ((mask & required) != required) {
+        std::printf("FAIL full-rig capability gate (%s): mask=0x%x missing=0x%x\n", context, mask,
+                    required & ~mask);
+        CHECK(false);
+        return false;
+    }
+    return true;
+}
+#else
+static bool verify_required_capabilities(const char* context) {
+    if (!full_rig_required()) return true;
+    std::printf("FAIL full-rig capability gate (%s): Windows host required\n", context);
+    CHECK(false);
+    return false;
+}
+#endif
+
 static void report_skip_or_fail_suite(const char* name) {
     if (full_rig_required()) {
         std::printf("FAIL full-rig suite %s cannot run on this host\n", name);
@@ -6864,6 +6889,10 @@ int main() {
         if (wide_env(L"XMUSIC_TEST_MEDIA_DIR", &media_dir) && !media_dir.empty()) {
             if (!write_test_media_dir(media_dir)) {
                 std::printf("FAILED to write XMUSIC_TEST_MEDIA_DIR fixtures\n");
+                return 1;
+            }
+            if (!verify_required_capabilities("fixture writer")) {
+                std::printf("FAILED required-rig decoder acceptance in fixture-writer mode\n");
                 return 1;
             }
             return 0;

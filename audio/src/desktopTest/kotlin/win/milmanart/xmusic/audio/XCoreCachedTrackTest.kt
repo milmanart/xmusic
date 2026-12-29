@@ -44,6 +44,33 @@ class XCoreCachedTrackTest {
         assertTrue(File(dir, libName).isFile, "xcore native library is missing in ${dir.absolutePath}")
     }
 
+    /**
+     * Centralized targeted-acceptance host check: explicit reduced mode still skips cleanly on non-Windows
+     * hosts, while required full-rig acceptance fails instead of silently succeeding without running.
+     */
+    private fun requireAcceptanceHost(testName: String): Boolean {
+        requireNativeLibrary()
+        val os = System.getProperty("os.name").orEmpty()
+        if (!os.contains("Win", ignoreCase = true)) {
+            if (fullRigRequired()) {
+                fail("full-rig acceptance requires a Windows host for $testName")
+            }
+            println("SKIP $testName: Windows local decoders only")
+            return false
+        }
+        return true
+    }
+
+    /** Every targeted cached-track JNI method enforces the complete capability mask under required rigs. */
+    private fun requireAcceptanceCapabilities(mask: Int, testName: String) {
+        if (!fullRigRequired()) return
+        val missing = missingRequiredCapabilities(mask)
+        assertEquals(
+            0, missing,
+            "full-rig acceptance for $testName requires every capability: mask=$mask missing=$missing",
+        )
+    }
+
     private fun deleteTree(root: Path) {
         if (!Files.exists(root)) return
         val errors = ArrayList<String>()
@@ -118,12 +145,7 @@ class XCoreCachedTrackTest {
 
     @Test
     fun unicodePrivateFileDecodeOrigReadAndRejections() {
-        requireNativeLibrary()
-        val os = System.getProperty("os.name").orEmpty()
-        if (!os.contains("Win", ignoreCase = true)) {
-            println("SKIP local cached-track JNI test: Windows local decoders only")
-            return
-        }
+        if (!requireAcceptanceHost("local cached-track JNI test")) return
         val work = Files.createTempDirectory("xmusic-w3g-")
         val media = Files.createDirectories(work.resolve("媒体-音频"))
         try {
@@ -147,18 +169,12 @@ class XCoreCachedTrackTest {
             try {
                 val mask = probeDesktopDecoders(engine)
                 val requireFull = fullRigRequired()
+                requireAcceptanceCapabilities(mask, "local cached-track JNI test")
                 assertTrue((mask and WAV) != 0, "WAV bit must be advertised: mask=$mask")
                 assertTrue((mask and FLAC) != 0, "FLAC bit must be advertised: mask=$mask")
                 assertTrue((mask and MP3) != 0, "MP3 bit must be advertised: mask=$mask")
                 assertTrue((mask and OGG_OPUS) != 0, "Ogg Opus bit must be advertised: mask=$mask")
                 assertEquals(0, mask and MP4_HE, "HE stays disabled: mask=$mask")
-                if (requireFull) {
-                    val fullMask = WEBM_OPUS or MP4_LC or ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
-                    assertEquals(
-                        fullMask, mask and fullMask,
-                        "full-rig acceptance requires every local/MF/WebM capability bit: mask=$mask",
-                    )
-                }
 
                 // Unicode private cache file: valid WAV creates its usual XCoreTrack without any range fetch.
                 val track = createCachedAudioTrack(engine, wav, wavSize, WAV)
@@ -346,15 +362,11 @@ class XCoreCachedTrackTest {
 
     @Test
     fun trackReleaseRaceAndOldMissingSymbolLatch() {
-        requireNativeLibrary()
-        val os = System.getProperty("os.name").orEmpty()
-        if (!os.contains("Win", ignoreCase = true)) {
-            println("SKIP local cached-track race test: Windows local decoders only")
-            return
-        }
+        if (!requireAcceptanceHost("local cached-track race test")) return
         val work = Files.createTempDirectory("xmusic-w3g-race-")
         val media = Files.createDirectories(work.resolve("音频-测试"))
         val engine = createAudioEngine()
+        requireAcceptanceCapabilities(probeDesktopDecoders(engine), "local cached-track race test")
         try {
             generateFixtures(media, work)
             val wav = media.resolve("tone_44_mono.wav")
@@ -469,16 +481,20 @@ class XCoreCachedTrackTest {
 
     @Test
     fun cachedTrackHeldHandleForeignEngineAndCleanup() {
-        requireNativeLibrary()
-        val os = System.getProperty("os.name").orEmpty()
-        if (!os.contains("Win", ignoreCase = true)) {
-            println("SKIP local cached-track lifecycle test: Windows local decoders only")
-            return
-        }
+        if (!requireAcceptanceHost("local cached-track lifecycle test")) return
         val work = Files.createTempDirectory("xmusic-w3g-life-")
         val media = Files.createDirectories(work.resolve("缓存-测试"))
         try {
             generateFixtures(media, work)
+            val probeEngine = createAudioEngine()
+            try {
+                requireAcceptanceCapabilities(
+                    probeDesktopDecoders(probeEngine),
+                    "local cached-track lifecycle test",
+                )
+            } finally {
+                probeEngine.close()
+            }
             val wav = media.resolve("tone_44_mono.wav")
             val wavSize = Files.size(wav)
 
@@ -564,12 +580,7 @@ class XCoreCachedTrackTest {
 
     @Test
     fun trackFeedPreflightRejectsInvalidRangesWithoutMutation() {
-        requireNativeLibrary()
-        val os = System.getProperty("os.name").orEmpty()
-        if (!os.contains("Win", ignoreCase = true)) {
-            println("SKIP chunked trackFeed JNI test: Windows fixture writer only")
-            return
-        }
+        if (!requireAcceptanceHost("chunked trackFeed JNI test")) return
         val work = Files.createTempDirectory("xmusic-w3g-feed-")
         val media = Files.createDirectories(work.resolve("feed-测试"))
         try {
@@ -580,6 +591,7 @@ class XCoreCachedTrackTest {
             System.arraycopy(webm, 0, exact, 0, minOf(webm.size, exact.size))
             val engine = XCoreNative.engineCreate(48_000, 0)
             assertTrue(engine != 0L, "engineCreate failed")
+            requireAcceptanceCapabilities(XCoreNative.decoderMask(), "chunked trackFeed JNI test")
             try {
                 // Exact-fit request spanning two 256 KiB chunks is accepted (preflight must not reject it).
                 val exactTrack = XCoreNative.trackCreate(engine, exactSize, 0L)
@@ -646,6 +658,9 @@ class XCoreCachedTrackTest {
         // Explicit reduced mode (all sources false/unset) propagates nothing and leaves env untouched.
         val reduced = nativeRequirementEnvironment(null, "0", "false", null)
         assertTrue(reduced.isEmpty(), "reduced mode must not set requirement env: $reduced")
+        // Centralized full-rig capability helper: complete mask passes, any missing local bit is reported.
+        assertEquals(0, missingRequiredCapabilities(REQUIRED_FULL_RIG_MASK))
+        assertEquals(OGG_VORBIS, missingRequiredCapabilities(REQUIRED_FULL_RIG_MASK and OGG_VORBIS.inv()))
         val env = mutableMapOf("KEEP" to "value")
         assertFalse(applyNativeRequirementEnvironment(env, "0", "false", null, null))
         assertEquals(mapOf("KEEP" to "value"), env)

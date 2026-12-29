@@ -17,6 +17,12 @@ constexpr size_t kMaxOggPages = 500000;
 constexpr int64_t kMaxFrames24h = 24ll * 3600 * 48000;
 constexpr int64_t kAnchorSpacing = 24000;  // <= 0.5 s sparse seek anchors (bounded preroll work)
 constexpr size_t kMaxAnchors = 300000;
+// Admission/work ceilings for zero-segment granule -1 pages (they advance neither samples nor packets) and for
+// one OggPacketReader::next() call (which must not scan an unbounded page/byte run before returning).
+constexpr int64_t kMaxEmptyPageRun = 64;
+constexpr int64_t kMaxEmptyPagesTotal = 1024;
+constexpr int kMaxNextPages = 8192;
+constexpr int64_t kMaxNextBytes = 4ll << 20;
 
 inline uint32_t rd32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
@@ -405,6 +411,9 @@ LocalStatus read_raw_page(LocalReader& reader, int64_t file_size, int64_t pos, R
     page->body_offset = pos + 27 + static_cast<int64_t>(nsegs);
     page->page_size = page_size;
     if (out_next) *out_next = pos + page_size;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    local_test_ogg_page_loaded();
+#endif
     return LocalStatus::Ok;
 }
 
@@ -467,6 +476,8 @@ LocalStatus ogg_parse_stream(LocalReader& reader, int header_packet_limit, OggSt
     size_t cur_packet_size = 0;
     int64_t prev_granule = 0;
     int64_t page_count = 0;
+    int64_t empty_run = 0;
+    int64_t empty_total = 0;
     RawPage page;
 
     while (pos < size) {
@@ -475,6 +486,11 @@ LocalStatus ogg_parse_stream(LocalReader& reader, int header_packet_limit, OggSt
         int64_t next = 0;
         const LocalStatus pst = read_raw_page(reader, size, pos, &page, true, &next);
         if (pst != LocalStatus::Ok) return pst;
+        if (page.nsegs == 0) {
+            if (++empty_run > kMaxEmptyPageRun || ++empty_total > kMaxEmptyPagesTotal) return LocalStatus::Invalid;
+        } else {
+            empty_run = 0;
+        }
         if (!have_first) {
             if ((page.flags & 0x02) == 0) return LocalStatus::Invalid;
             if (page.seq != 0) return LocalStatus::Invalid;
@@ -597,6 +613,12 @@ bool OggPacketReader::load_page(int64_t page_offset) {
         failed_ = true;
         return false;
     }
+    ++pages_in_call_;
+    bytes_in_call_ += page_end_ - page_offset;
+    if (pages_in_call_ > kMaxNextPages || bytes_in_call_ > kMaxNextBytes) {
+        failed_ = true;
+        return false;
+    }
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     local_test_ogg_page_loaded();
 #endif
@@ -630,6 +652,8 @@ bool OggPacketReader::reset_anchor(const OggSeekAnchor& a) {
     eof_ = false;
     failed_ = false;
     io_failed_ = false;
+    pages_in_call_ = 0;
+    bytes_in_call_ = 0;
     return true;
 }
 
@@ -642,6 +666,8 @@ bool OggPacketReader::reset_page(int64_t page_offset, int64_t first_packet_index
     eof_ = false;
     failed_ = false;
     io_failed_ = false;
+    pages_in_call_ = 0;
+    bytes_in_call_ = 0;
     if (!load_page(page_offset)) return false;
     if ((flags_ & 0x01) != 0) {
         failed_ = true;
@@ -660,6 +686,8 @@ bool OggPacketReader::next(std::vector<uint8_t>* out, size_t max_size, bool* io_
         return false;
     }
     if (eof_) return false;
+    pages_in_call_ = 0;
+    bytes_in_call_ = 0;
     size_t packet_size = 0;
     for (;;) {
         if (eof_) return false;
@@ -745,6 +773,8 @@ LocalStatus ogg_validate_opus(LocalReader& reader, OggStream& stream, OggOpusInf
     int64_t first_audio_start = 0;
     bool first_audio_set = false;
     int64_t last_dur = 0;
+    int64_t empty_run = 0;
+    int64_t empty_total = 0;
     RawPage page;
     stream.anchors.clear();
     try {
@@ -758,6 +788,11 @@ LocalStatus ogg_validate_opus(LocalReader& reader, OggStream& stream, OggOpusInf
         int64_t next = 0;
         const LocalStatus pst = read_raw_page(reader, file_size, pos, &page, false, &next);
         if (pst != LocalStatus::Ok) return pst;
+        if (page.nsegs == 0) {
+            if (++empty_run > kMaxEmptyPageRun || ++empty_total > kMaxEmptyPagesTotal) return LocalStatus::Invalid;
+        } else {
+            empty_run = 0;
+        }
         if (first_page) {
             if ((page.flags & 0x02) == 0 || page.seq != 0) return LocalStatus::Invalid;
             first_page = false;
