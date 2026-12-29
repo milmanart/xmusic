@@ -792,19 +792,36 @@ bool cluster_end_from_store(const ByteStore& store, const WebmHeader& h, Cluster
 }
 
 bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c) {
+    if (!buf || !c) return false;
     ebml::Header eh;
     bool invalid = false;
-    if (!ebml::read_header(buf, n, &eh, &invalid) || eh.id != ebml::kCluster) {
+    if (!ebml::read_header(buf, n, &eh, &invalid) || eh.id != ebml::kCluster || eh.len <= 0) {
+        c->packets.clear();
         c->parsed = true;
         return false;
     }
-    size_t pay_end = eh.size == ebml::kUnknownSize ? n : std::min(n, static_cast<size_t>(eh.len + eh.size));
+    size_t pay_end = n;
+    if (eh.size != ebml::kUnknownSize) {
+        if (eh.size > static_cast<uint64_t>(n - static_cast<size_t>(eh.len))) {
+            c->packets.clear();
+            c->parsed = true;
+            return false;
+        }
+        pay_end = static_cast<size_t>(eh.len) + static_cast<size_t>(eh.size);
+    }
+    if (pay_end < static_cast<size_t>(eh.len)) {
+        c->packets.clear();
+        c->parsed = true;
+        return false;
+    }
     const uint8_t* pay = buf + eh.len;
     size_t pay_n = pay_end - static_cast<size_t>(eh.len);
 
     int64_t cluster_tc = -1;
     bool bad_cluster = false;
     std::vector<OpusPacket> packets;
+    int64_t packet_meta_bytes = 0;
+    int64_t payload_total_cluster = 0;
     int64_t prev_end = INT64_MIN;
     const long double samples_per_unit = static_cast<long double>(h.timecode_scale) * 48000.0L / 1.0e9L;
     const long double frames_limit = static_cast<long double>(WebmHeader::kMaxTimelineMs) * 48.0L;
@@ -815,57 +832,80 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
         bad_cluster = true;
     }
 
-    auto add_block = [&](const uint8_t* b, size_t bn, int64_t discard_ns) {
-        if (bad_cluster || bn < 4) return;
-        // M8: bound signed DiscardPadding before scaling/rounding; malformed values skip the block.
-        if (discard_ns < -discard_limit || discard_ns > discard_limit) return;
+    auto add_block = [&](const uint8_t* b, size_t bn, int64_t discard_ns) -> bool {
+        auto reject = [&]() -> bool {
+            bad_cluster = true;
+            return false;
+        };
+        if (bad_cluster) return false;
+        if (!b || bn < 1) return reject();
         int tl = 0;
         for (int i = 0; i < 8; ++i) {
             if (b[0] & (0x80 >> i)) { tl = i + 1; break; }
         }
-        if (tl == 0 || bn < static_cast<size_t>(tl) + 3) return;
+        if (tl == 0 || tl > 8 || bn < static_cast<size_t>(tl)) return reject();
         uint64_t track = b[0] & (0xFF >> tl);
         for (int i = 1; i < tl; ++i) track = (track << 8) | b[i];
-        if (track != h.track_number) return;
+        if (track != h.track_number) return true;  // another-track block is ignored
+        if (bn < static_cast<size_t>(tl) + 3) return reject();
+        // M8: bound signed DiscardPadding before scaling/rounding; malformed values reject the cluster.
+        if (discard_ns < -discard_limit || discard_ns > discard_limit) return reject();
         int16_t rel = static_cast<int16_t>((b[tl] << 8) | b[tl + 1]);
         uint8_t flags = b[tl + 2];
         const uint8_t* d = b + tl + 3;
         size_t dn = bn - static_cast<size_t>(tl) - 3;
         int lacing = (flags >> 1) & 3;
 
-        std::vector<std::pair<const uint8_t*, size_t>> frames;
+        size_t frame_count = 1;
+        size_t fsz[256] = {};
+        size_t data_off = 0;
         if (lacing == 0) {
-            frames.push_back({d, dn});
+            if (dn == 0) return reject();
+            fsz[0] = dn;
+            frame_count = 1;
+            data_off = 0;
         } else {
-            if (dn < 1) return;
+            if (dn < 1) return reject();
             int count = d[0] + 1;
             // M9: lacing with a declared frame count of 1 is malformed/ambiguous; exact RFC 9559
             // lacing flags are 1=Xiph, 2=fixed-size, 3=EBML-sized.
-            if (count < 2) return;
+            if (count < 2 || count > 256) return reject();
+            frame_count = static_cast<size_t>(count);
             size_t p = 1;
-            std::vector<size_t> sizes;
+            uint64_t used = 0;
             if (lacing == 1) {  // Xiph
-                for (int i = 0; i < count - 1; ++i) {
-                    size_t s = 0;
+                for (size_t i = 0; i + 1 < frame_count; ++i) {
+                    uint64_t s = 0;
                     bool done = false;
                     while (p < dn) {
                         uint8_t v = d[p++];
+                        if (s > kWebmMaxLacedFrameBytes || v > kWebmMaxLacedFrameBytes - s) return reject();
                         s += v;
-                        if (s > 1048576) return;
                         if (v != 255) {
                             done = true;
                             break;
                         }
                     }
-                    if (!done || s == 0) return;
-                    sizes.push_back(s);
+                    if (!done || s == 0) return reject();
+                    fsz[i] = static_cast<size_t>(s);
+                    used += s;
+                    if (used > static_cast<uint64_t>(kWebmMaxLacedPayloadBytes) ||
+                        used > static_cast<uint64_t>(dn)) {
+                        return reject();
+                    }
                 }
+                const size_t rem_payload = dn - p;
+                if (used >= rem_payload) return reject();
+                fsz[frame_count - 1] = rem_payload - static_cast<size_t>(used);
+                data_off = p;
             } else if (lacing == 2) {  // fixed-size (RFC 9559)
                 const size_t payload = dn - 1;
-                if (payload % static_cast<size_t>(count) != 0) return;
-                const size_t each = payload / static_cast<size_t>(count);
-                if (each == 0 || each > 1048576) return;
-                for (int i = 0; i < count - 1; ++i) sizes.push_back(each);
+                if (payload % frame_count != 0) return reject();
+                const size_t each = payload / frame_count;
+                if (each == 0 || each > kWebmMaxLacedFrameBytes) return reject();
+                if (payload > static_cast<size_t>(kWebmMaxLacedPayloadBytes)) return reject();
+                for (size_t i = 0; i < frame_count; ++i) fsz[i] = each;
+                data_off = 1;
             } else {  // EBML (RFC 9559 flag 3)
                 auto vint = [&](bool is_signed, int64_t* v) -> bool {
                     if (p >= dn) return false;
@@ -873,83 +913,117 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
                     for (int i = 0; i < 8; ++i) {
                         if (d[p] & (0x80 >> i)) { l = i + 1; break; }
                     }
-                    if (l == 0 || l > 8 || p + l > dn) return false;
+                    if (l == 0 || l > 8 || p + static_cast<size_t>(l) > dn) return false;
                     uint64_t u = d[p] & (0xFF >> l);
                     for (int i = 1; i < l; ++i) u = (u << 8) | d[p + i];
-                    p += l;
+                    p += static_cast<size_t>(l);
                     if (u > static_cast<uint64_t>(INT64_MAX)) return false;
                     *v = is_signed ? static_cast<int64_t>(u) - ((int64_t(1) << (7 * l - 1)) - 1)
                                    : static_cast<int64_t>(u);
                     return true;
                 };
                 int64_t s = 0;
-                if (!vint(false, &s) || s <= 0 || s > 1048576) return;
-                sizes.push_back(static_cast<size_t>(s));
-                for (int i = 1; i < count - 1; ++i) {
-                    int64_t diff = 0;
-                    if (!vint(true, &diff)) return;
-                    if ((diff > 0 && s > INT64_MAX - diff) || (diff < 0 && s < INT64_MIN - diff)) return;
-                    s += diff;
-                    if (s <= 0 || s > 1048576) return;
-                    sizes.push_back(static_cast<size_t>(s));
+                if (!vint(false, &s) || s <= 0 || s > static_cast<int64_t>(kWebmMaxLacedFrameBytes)) {
+                    return reject();
                 }
+                fsz[0] = static_cast<size_t>(s);
+                used = static_cast<uint64_t>(s);
+                if (used > static_cast<uint64_t>(kWebmMaxLacedPayloadBytes)) return reject();
+                for (size_t i = 1; i + 1 < frame_count; ++i) {
+                    int64_t diff = 0;
+                    if (!vint(true, &diff)) return reject();
+                    if ((diff > 0 && s > INT64_MAX - diff) || (diff < 0 && s < INT64_MIN - diff)) return reject();
+                    s += diff;
+                    if (s <= 0 || s > static_cast<int64_t>(kWebmMaxLacedFrameBytes)) return reject();
+                    fsz[i] = static_cast<size_t>(s);
+                    used += static_cast<uint64_t>(s);
+                    if (used > static_cast<uint64_t>(kWebmMaxLacedPayloadBytes)) return reject();
+                }
+                const size_t rem_payload = dn - p;
+                if (used >= rem_payload) return reject();
+                fsz[frame_count - 1] = rem_payload - static_cast<size_t>(used);
+                data_off = p;
             }
-            size_t used = 0;
-            for (size_t s : sizes) {
-                if (s == 0 || s > 1048576) return;
-                used += s;
-                if (used > 16u * 1024u * 1024u) return;
-            }
-            if (p + used >= dn) return;  // final laced frame must be nonempty
-            for (size_t s : sizes) {
-                frames.push_back({d + p, s});
-                p += s;
-            }
-            frames.push_back({d + p, dn - p});
         }
+        // Validate every frame and the complete payload (including the final frame) before any insertion.
+        int64_t total_payload = 0;
+        for (size_t i = 0; i < frame_count; ++i) {
+            if (fsz[i] == 0 || fsz[i] > kWebmMaxLacedFrameBytes) return reject();
+            if (total_payload > kWebmMaxLacedPayloadBytes - static_cast<int64_t>(fsz[i])) return reject();
+            total_payload += static_cast<int64_t>(fsz[i]);
+        }
+        if (data_off + static_cast<size_t>(total_payload) != dn) return reject();
+        if (packets.size() > kWebmMaxClusterPackets ||
+            frame_count > kWebmMaxClusterPackets - packets.size()) {
+            return reject();
+        }
+        if (frame_count > SIZE_MAX / sizeof(OpusPacket)) return reject();
+        const int64_t add_meta = static_cast<int64_t>(frame_count * sizeof(OpusPacket));
+        if (add_meta < 0 || packet_meta_bytes > kWebmMaxPacketMetaBytes - add_meta) return reject();
+        if (payload_total_cluster > kWebmMaxLacedPayloadBytes - total_payload) return reject();
 
         const int64_t base_tc = cluster_tc < 0 ? 0 : cluster_tc;
         const int64_t rel64 = static_cast<int64_t>(rel);
         if ((rel64 > 0 && base_tc > INT64_MAX - rel64) ||
             (rel64 < 0 && base_tc < INT64_MIN - rel64)) {
-            return;
+            return reject();
         }
         const int64_t units = base_tc + rel64;
         const long double raw_start = static_cast<long double>(units) * samples_per_unit;
         if (!std::isfinite(static_cast<double>(raw_start)) || raw_start < -frames_limit ||
             raw_start > frames_limit * 2.0L) {
-            return;  // M8: reject timestamp outside supported timeline before sample-grid conversion
+            return reject();
         }
-        // The grid is the first packet's real Opus frame length, not a hardcoded 20 ms: 10/5/2.5 ms streams
-        // exist in the wild (Neon, 30.11.2026). For YouTube Music it is 960 samples (20 ms).
-        int64_t first_frame = 960;
-        if (!frames.empty()) {
-            int nb = opus_packet_get_nb_samples(frames[0].first, static_cast<opus_int32>(frames[0].second), 48000);
-            if (nb > 0) first_frame = nb;
+        // Validate every Opus packet duration; reject invalid TOCs instead of falling back to 960.
+        int frame_nb[256] = {};
+        size_t rel_off = data_off;
+        for (size_t i = 0; i < frame_count; ++i) {
+            const uint8_t* fp = d + rel_off;
+            const int nb =
+                opus_packet_get_nb_samples(fp, static_cast<opus_int32>(fsz[i]), 48000);
+            if (nb <= 0 || nb > 5760) return reject();
+            frame_nb[i] = nb;
+            rel_off += fsz[i];
         }
-        int64_t start = sample_start(units, samples_per_unit, h.pre_skip, first_frame);
-        if (prev_end != INT64_MIN && std::llabs(start - prev_end) <= 48) start = prev_end;  // keep sample continuity
-        for (size_t i = 0; i < frames.size(); ++i) {
+        int64_t start = sample_start(units, samples_per_unit, h.pre_skip, frame_nb[0]);
+        if (start < -static_cast<int64_t>(frames_limit) ||
+            start > static_cast<int64_t>(frames_limit) * 2) {
+            return reject();
+        }
+        if (prev_end != INT64_MIN && std::llabs(start - prev_end) <= 48) start = prev_end;  // sample continuity
+        OpusPacket tmp[256];
+        rel_off = data_off;
+        for (size_t i = 0; i < frame_count; ++i) {
+            const uint8_t* fp = d + rel_off;
             OpusPacket pk;
-            pk.offset = c->offset + (frames[i].first - buf);
-            pk.size = static_cast<uint32_t>(frames[i].second);
-            int nb = pk.size ? opus_packet_get_nb_samples(frames[i].first, static_cast<opus_int32>(pk.size), 48000) : 0;
-            pk.frames = nb > 0 ? nb : 960;
+            pk.offset = c->offset + (fp - buf);
+            pk.size = static_cast<uint32_t>(fsz[i]);
             pk.start = start;
-            if (start > INT64_MAX - pk.frames || start < INT64_MIN + pk.frames) return;
+            pk.frames = frame_nb[i];
+            pk.trim_end = 0;
+            if (start > INT64_MAX - pk.frames || start < INT64_MIN + pk.frames) return reject();
             start += pk.frames;
-            packets.push_back(pk);
+            if (start > static_cast<int64_t>(frames_limit) * 3) return reject();
+            tmp[i] = pk;
+            rel_off += fsz[i];
         }
-        if (discard_ns > 0 && !packets.empty()) {
+        if (discard_ns > 0) {
             const long double tf = static_cast<long double>(discard_ns) * 48000.0L / 1.0e9L;
-            if (!std::isfinite(static_cast<double>(tf)) || tf < 0.0L) return;
-            int64_t trim = static_cast<int64_t>(std::llround(std::min<long double>(tf, 5760.0L)));
-            packets.back().trim_end = static_cast<int32_t>(std::min<int64_t>(trim, packets.back().frames));
+            if (!std::isfinite(static_cast<double>(tf)) || tf < 0.0L || tf > 5760.0L) return reject();
+            const int64_t trim = static_cast<int64_t>(std::llround(tf));
+            if (trim > 5760) return reject();
+            tmp[frame_count - 1].trim_end =
+                static_cast<int32_t>(std::min<int64_t>(trim, tmp[frame_count - 1].frames));
         }
+        for (size_t i = 0; i < frame_count; ++i) packets.push_back(tmp[i]);
+        packet_meta_bytes += add_meta;
+        payload_total_cluster += total_payload;
         prev_end = start;
+        return true;
     };
 
-    for_children(pay, pay_n, [&](uint32_t id, const uint8_t* p, size_t s) {
+    bool children_ok = for_children(pay, pay_n, [&](uint32_t id, const uint8_t* p, size_t s) -> bool {
+        if (bad_cluster) return false;
         if (id == ebml::kTimecode) {
             if (cluster_tc >= 0 || s < 1 || s > 8) {
                 bad_cluster = true;
@@ -963,25 +1037,45 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
                 return false;
             }
             cluster_tc = static_cast<int64_t>(raw);
-        } else if (id == ebml::kSimpleBlock) {
-            add_block(p, s, 0);
-        } else if (id == ebml::kBlockGroup) {
+            return true;
+        }
+        if (id == ebml::kSimpleBlock) {
+            return add_block(p, s, 0);
+        }
+        if (id == ebml::kBlockGroup) {
             const uint8_t* blk = nullptr;
             size_t blk_n = 0;
             int64_t discard = 0;
-            for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
-                if (cid == ebml::kBlock) { blk = q; blk_n = qs; }
-                else if (cid == ebml::kDiscardPadding) {
-                    if (qs >= 1 && qs <= 8) discard = ebml::read_sint(q, qs);
+            bool group_bad = false;
+            const bool group_ok = for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) -> bool {
+                if (cid == ebml::kBlock) {
+                    if (blk) { group_bad = true; return false; }
+                    blk = q;
+                    blk_n = qs;
+                } else if (cid == ebml::kDiscardPadding) {
+                    if (qs < 1 || qs > 8) { group_bad = true; return false; }
+                    discard = ebml::read_sint(q, qs);
+                    if (discard < -discard_limit || discard > discard_limit) {
+                        group_bad = true;
+                        return false;
+                    }
+                } else if (cid == 0x9B || cid == 0xFB) {  // BlockDuration / ReferenceBlock (signed)
+                    if (qs < 1 || qs > 8) { group_bad = true; return false; }
+                } else {
+                    group_bad = true;
+                    return false;
                 }
                 return true;
             });
-            if (blk) add_block(blk, blk_n, discard);
+            if (!group_ok || group_bad || !blk) {
+                bad_cluster = true;
+                return false;
+            }
+            return add_block(blk, blk_n, discard);
         }
         return true;
     });
-
-    if (bad_cluster) {
+    if (!children_ok || bad_cluster) {
         c->packets.clear();
         c->parsed = true;
         return false;
@@ -992,5 +1086,4 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
     c->parsed = true;
     return true;
 }
-
 }  // namespace xc

@@ -139,6 +139,12 @@ constexpr size_t kWebmMaxCueEntries = 32768;
 constexpr int64_t kWebmMaxCueMetadataBytes = 1ll << 20;
 constexpr int64_t kWebmMaxCuesBytes = 4ll << 20;
 
+// M9 shared bounded laced-cluster/packet limits (strict probe and playback agree).
+constexpr size_t kWebmMaxClusterPackets = 4096;
+constexpr int64_t kWebmMaxPacketMetaBytes = 512ll * 1024;
+constexpr size_t kWebmMaxLacedFrameBytes = 1u << 20;
+constexpr int64_t kWebmMaxLacedPayloadBytes = 16ll << 20;
+
 // Strict timeline conversion shared by probe and playback: false when scale/units are out of range.
 bool webm_units_to_ms(uint64_t units, uint64_t scale, int64_t* out_ms);
 

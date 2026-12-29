@@ -251,40 +251,43 @@ static void test_webm() {
     CHECK(xc::sample_start(0, 48.0L, 480) == -480);
     CHECK(xc::sample_start(20, 48.0L, 480) == 480);
     CHECK(xc::sample_start(10, 48.0L, 312, 480) == 168);
-    // M9: playback lacing uses RFC 9559 flags (2=fixed, 3=EBML signed deltas), rejects count 1 and
-    // non-divisible fixed lacing. 1-byte TOC 0xF8 is a 20 ms stereo Opus packet header for the grid.
-    auto parse_laced = [&](const std::vector<uint8_t>& body) {
+    // M9: playback lacing uses RFC 9559 flags (2=fixed, 3=EBML signed deltas), rejects malformed
+    // current-track blocks/durations, and uses deterministic valid 3-byte Opus TOC packets (F8 00 00).
+    auto parse_laced = [&](const std::vector<uint8_t>& body, xc::Cluster* out) -> bool {
         auto cl = el(kCluster, cat({uint_el(kTimecode, 0, 1), el(kSimpleBlock, body)}));
-        xc::Cluster out;
-        CHECK(xc::parse_cluster(cl.data(), cl.size(), h, &out));
-        return out;
+        *out = xc::Cluster{};
+        return xc::parse_cluster(cl.data(), cl.size(), h, out);
     };
     {
-        // flags 0x84 => lacing=2 (fixed); 3 frames of 2 bytes each.
-        auto cf = parse_laced({0x81, 0, 0, 0x84, 2, 0xF8, 0, 0xF8, 0, 0xF8, 0});
+        // flags 0x84 => lacing=2 (fixed); 3 frames of 3 valid Opus bytes each.
+        xc::Cluster cf;
+        CHECK(parse_laced({0x81, 0, 0, 0x84, 2, 0xF8, 0, 0, 0xF8, 0, 0, 0xF8, 0, 0}, &cf));
         CHECK(cf.packets.size() == 3);
         for (size_t i = 0; i < cf.packets.size(); ++i) {
-            CHECK(cf.packets[i].size == 2 && cf.packets[i].frames == 960);
+            CHECK(cf.packets[i].size == 3 && cf.packets[i].frames == 960);
             CHECK(cf.packets[i].start == -312 + static_cast<int64_t>(i) * 960);
         }
-        // Non-divisible fixed-size payload is rejected (block skipped).
-        auto cbad = parse_laced({0x81, 0, 0, 0x84, 2, 0xF8, 0, 0xF8, 0, 0xF8, 0, 0x01});
+        // Non-divisible fixed-size payload rejects the cluster.
+        xc::Cluster cbad;
+        CHECK(!parse_laced({0x81, 0, 0, 0x84, 2, 0xF8, 0, 0, 0xF8, 0}, &cbad));
         CHECK(cbad.packets.empty());
-        // flags 0x86 => lacing=3 (EBML): first size 2, delta 0 (0xBF = bias 63), 3 frames of 2 bytes.
-        auto ce = parse_laced({0x81, 0, 0, 0x86, 2, 0x82, 0xBF, 0xF8, 0, 0xF8, 0, 0xF8, 0});
+        // flags 0x86 => lacing=3 (EBML): first size 3, delta 0 (0xBF = bias 63).
+        xc::Cluster ce;
+        CHECK(parse_laced({0x81, 0, 0, 0x86, 2, 0x83, 0xBF, 0xF8, 0, 0, 0xF8, 0, 0, 0xF8, 0, 0}, &ce));
         CHECK(ce.packets.size() == 3);
         for (size_t i = 0; i < ce.packets.size(); ++i) {
-            CHECK(ce.packets[i].size == 2 && ce.packets[i].frames == 960);
+            CHECK(ce.packets[i].size == 3 && ce.packets[i].frames == 960);
             CHECK(ce.packets[i].start == -312 + static_cast<int64_t>(i) * 960);
         }
         // Declared lacing count 1 is malformed in every mode.
         for (uint8_t flag : {uint8_t(0x82), uint8_t(0x84), uint8_t(0x86)}) {
-            auto c1 = parse_laced({0x81, 0, 0, flag, 0, 0xF8, 0});
+            xc::Cluster c1;
+            CHECK(!parse_laced({0x81, 0, 0, flag, 0, 0xF8, 0, 0}, &c1));
             CHECK(c1.packets.empty());
         }
         // M8: an out-of-timeline cluster Timecode rejects the cluster before any grid conversion.
         auto huge_tc = el(kCluster, cat({uint_el(kTimecode, 0xFFFFFFFFull, 4),
-                                         el(kSimpleBlock, {0x81, 0, 0, 0x80, 0xF8, 0})}));
+                                         el(kSimpleBlock, {0x81, 0, 0, 0x80, 0xF8, 0, 0})}));
         xc::Cluster c3;
         CHECK(!xc::parse_cluster(huge_tc.data(), huge_tc.size(), h, &c3));
         CHECK(c3.packets.empty());
@@ -5041,6 +5044,95 @@ static void test_w3a_fix4_webm_probe() {
                 cleanup.push_back(p_bad);
                 auto r_bad = probe(p_bad, static_cast<int64_t>(bytes_bad.size()));
                 CHECK(r_bad.first == kProbeInvalid && r_bad.second.kind == 0);
+            }
+        }
+        // M9/fix7 strict-probe agreement: fixed/Xiph/EBML valid lacing, count<2 rejection in every
+        // mode, invalid Opus duration rejection, malformed block rejection, and dense 4096-packet cap.
+        {
+            auto probe_cluster_case = [&](const wchar_t* name, const std::vector<uint8_t>& cluster,
+                                          bool want_ok) {
+                auto seg = el(0x18538067u, cat({info, tracks, cluster}));
+                auto bytes = cat({el(0x1A45DFA3u, {}), seg});
+                auto p = path(name);
+                CHECK(probe_write_file(p, bytes));
+                cleanup.push_back(p);
+                probe_test_reset_stats();
+                auto r = probe(p, static_cast<int64_t>(bytes.size()));
+                const int64_t peak = probe_test_peak_resident();
+                if (want_ok) {
+                    if (r.first != kProbeOk) std::printf("  M9 %ls probe rc=%d\n", name, r.first);
+                    CHECK(r.first == kProbeOk && r.second.kind == kDecoderWebmOpus);
+                } else {
+                    if (r.first != kProbeInvalid) std::printf("  M9 %ls accepted\n", name);
+                    CHECK(r.first == kProbeInvalid && r.second.kind == 0);
+                }
+                CHECK(peak > 0 && peak <= (20ll << 20));
+            };
+            auto cl = [&](const std::vector<std::vector<uint8_t>>& children) {
+                std::vector<uint8_t> body = uint_el(0xE7u, 0, 1);
+                for (const auto& c : children) body.insert(body.end(), c.begin(), c.end());
+                return el(0x1F43B675u, body);
+            };
+            auto blk = [&](uint8_t lacing, const std::vector<uint8_t>& after) {
+                std::vector<uint8_t> b = {0x81, 0, 0, static_cast<uint8_t>(0x80 | ((lacing & 3) << 1))};
+                b.insert(b.end(), after.begin(), after.end());
+                return el(0xA3u, b);
+            };
+            const std::vector<uint8_t> o3 = {0xF8, 0, 0};
+            const std::vector<uint8_t> o4 = {0xF8, 0, 0, 0};
+            // Fixed {3,3} with valid Opus TOC.
+            {
+                std::vector<uint8_t> body = {1};
+                body.insert(body.end(), o3.begin(), o3.end());
+                body.insert(body.end(), o3.begin(), o3.end());
+                probe_cluster_case(L"m9-fixed-3-3.webm", cl({blk(2, body)}), true);
+            }
+            // Xiph {3,4}.
+            {
+                std::vector<uint8_t> body = {1, 3};
+                body.insert(body.end(), o3.begin(), o3.end());
+                body.insert(body.end(), o4.begin(), o4.end());
+                probe_cluster_case(L"m9-xiph-3-4.webm", cl({blk(1, body)}), true);
+            }
+            // EBML decreasing delta (-1): sizes {4,3,5}.
+            {
+                const std::vector<uint8_t> o5 = {0xF8, 0, 0, 0, 0};
+                std::vector<uint8_t> body = {2, 0x84, 0xBE};
+                body.insert(body.end(), o4.begin(), o4.end());
+                body.insert(body.end(), o3.begin(), o3.end());
+                body.insert(body.end(), o5.begin(), o5.end());
+                probe_cluster_case(L"m9-ebml-decreasing.webm", cl({blk(3, body)}), true);
+            }
+            // Count 1 rejected in all lacing modes.
+            for (uint8_t lacing : {uint8_t(1), uint8_t(2), uint8_t(3)}) {
+                std::vector<uint8_t> body = {0};
+                body.insert(body.end(), o3.begin(), o3.end());
+                const wchar_t* nm = lacing == 1   ? L"m9-count1-xiph.webm"
+                                    : lacing == 2 ? L"m9-count1-fixed.webm"
+                                                  : L"m9-count1-ebml.webm";
+                probe_cluster_case(nm, cl({blk(lacing, body)}), false);
+            }
+            // Invalid Opus duration and malformed block after valid audio reject the cluster.
+            probe_cluster_case(L"m9-invalid-opus.webm",
+                               cl({blk(0, {0xF8, 0, 0, 0x77, 0x9B, 0x3F})}), false);
+            {
+                std::vector<uint8_t> good = {1};
+                good.insert(good.end(), o3.begin(), o3.end());
+                good.insert(good.end(), o3.begin(), o3.end());
+                std::vector<uint8_t> bad = {1, 0xF8, 0, 0, 0xF8, 0};
+                probe_cluster_case(L"m9-malformed-after-valid.webm", cl({blk(2, good), blk(2, bad)}),
+                                   false);
+            }
+            // Dense fixed lacing exceeding 4096 packets/cluster rejects boundedly before expansion.
+            {
+                std::vector<uint8_t> body = {255};
+                for (int f = 0; f < 256; ++f) body.insert(body.end(), o3.begin(), o3.end());
+                auto one = blk(2, body);
+                std::vector<std::vector<uint8_t>> children;
+                for (int i = 0; i < 17; ++i) children.push_back(one);
+                probe_test_reset_stats();
+                probe_cluster_case(L"m9-dense-4096.webm", cl(children), false);
+                CHECK(probe_test_ops() < 400000);
             }
         }
         // L6: missing Info element is accepted with default TimecodeScale (frames48 = 0).
@@ -10053,6 +10145,564 @@ static void test_w3a_fix6_webm() {
     }
 }
 
+static void test_w3a_fix7_lacing() {
+    using namespace xc;
+    namespace eb = xc::ebml;
+    WebmHeader h;
+    h.track_number = 1;
+    h.timecode_scale = 1000000;
+    h.pre_skip = 312;
+    h.channels = 2;
+
+    auto append_v = [](std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        a.insert(a.end(), b.begin(), b.end());
+    };
+    auto valid_frame = [](size_t sz) {
+        std::vector<uint8_t> v(sz, 0);
+        if (sz > 0) v[0] = 0xF8;  // valid 20 ms stereo Opus TOC (nb_samples 960)
+        return v;
+    };
+    auto frames_payload = [&](const std::vector<size_t>& sizes) {
+        std::vector<uint8_t> out;
+        for (size_t sz : sizes) append_v(out, valid_frame(sz));
+        return out;
+    };
+    auto payload_of = [&](const std::vector<std::vector<uint8_t>>& frames) {
+        std::vector<uint8_t> out;
+        for (const auto& f : frames) append_v(out, f);
+        return out;
+    };
+    auto xiph_size = [](size_t sz) {
+        std::vector<uint8_t> out;
+        while (sz >= 255) {
+            out.push_back(255);
+            sz -= 255;
+        }
+        out.push_back(static_cast<uint8_t>(sz));  // required zero terminator for multiples of 255
+        return out;
+    };
+    auto vint_bytes = [](uint64_t raw, int l) {
+        std::vector<uint8_t> out(static_cast<size_t>(l), 0);
+        uint64_t v = raw;
+        for (int i = l - 1; i >= 0; --i) {
+            out[static_cast<size_t>(i)] = static_cast<uint8_t>(v & 0xFF);
+            v >>= 8;
+        }
+        out[0] = static_cast<uint8_t>(out[0] | (0x80u >> (l - 1)));
+        return out;
+    };
+    // All-ones lace integers are legal (RFC 9559 / M9 review finding 1): 0xFF is unsigned 127
+    // or signed delta +64 after the 1-byte bias of 63.
+    auto uint_vint = [&](uint64_t value) {
+        for (int l = 1; l <= 8; ++l) {
+            const uint64_t max_raw = (uint64_t(1) << (7 * l)) - 1;
+            if (value <= max_raw) return vint_bytes(value, l);
+        }
+        return std::vector<uint8_t>{};
+    };
+    auto signed_vint = [&](int64_t delta) {
+        for (int l = 1; l <= 8; ++l) {
+            const int64_t bias = (int64_t(1) << (7 * l - 1)) - 1;
+            const uint64_t max_raw = (uint64_t(1) << (7 * l)) - 1;
+            const int64_t max_delta = static_cast<int64_t>(max_raw) - bias;
+            if (delta >= -bias && delta <= max_delta) {
+                return vint_bytes(static_cast<uint64_t>(delta + bias), l);
+            }
+        }
+        return std::vector<uint8_t>{};
+    };
+    auto fixed_body_sizes = [&](size_t count, size_t each) {
+        std::vector<uint8_t> body;
+        body.push_back(static_cast<uint8_t>(count - 1));
+        append_v(body, frames_payload(std::vector<size_t>(count, each)));
+        return body;
+    };
+    auto fixed_body_frames = [&](const std::vector<std::vector<uint8_t>>& frames) {
+        std::vector<uint8_t> body;
+        body.push_back(static_cast<uint8_t>(frames.size() - 1));
+        append_v(body, payload_of(frames));
+        return body;
+    };
+    auto xiph_body_sizes = [&](const std::vector<size_t>& sizes) {
+        std::vector<uint8_t> body;
+        body.push_back(static_cast<uint8_t>(sizes.size() - 1));
+        for (size_t i = 0; i + 1 < sizes.size(); ++i) append_v(body, xiph_size(sizes[i]));
+        append_v(body, frames_payload(sizes));
+        return body;
+    };
+    auto xiph_body_frames = [&](const std::vector<std::vector<uint8_t>>& frames) {
+        std::vector<uint8_t> body;
+        body.push_back(static_cast<uint8_t>(frames.size() - 1));
+        for (size_t i = 0; i + 1 < frames.size(); ++i) append_v(body, xiph_size(frames[i].size()));
+        append_v(body, payload_of(frames));
+        return body;
+    };
+    auto ebml_body_sizes = [&](const std::vector<size_t>& sizes) {
+        std::vector<uint8_t> body;
+        body.push_back(static_cast<uint8_t>(sizes.size() - 1));
+        if (sizes.size() > 1) {
+            append_v(body, uint_vint(sizes[0]));
+            for (size_t i = 1; i + 1 < sizes.size(); ++i) {
+                append_v(body, signed_vint(static_cast<int64_t>(sizes[i]) -
+                                           static_cast<int64_t>(sizes[i - 1])));
+            }
+        }
+        append_v(body, frames_payload(sizes));
+        return body;
+    };
+    auto ebml_body_frames = [&](const std::vector<std::vector<uint8_t>>& frames) {
+        std::vector<uint8_t> body;
+        body.push_back(static_cast<uint8_t>(frames.size() - 1));
+        if (frames.size() > 1) {
+            append_v(body, uint_vint(frames[0].size()));
+            for (size_t i = 1; i + 1 < frames.size(); ++i) {
+                append_v(body, signed_vint(static_cast<int64_t>(frames[i].size()) -
+                                           static_cast<int64_t>(frames[i - 1].size())));
+            }
+        }
+        append_v(body, payload_of(frames));
+        return body;
+    };
+    auto block_id_el = [&](uint32_t id, uint8_t lacing, const std::vector<uint8_t>& after_flags) {
+        std::vector<uint8_t> b = {0x81, 0, 0, static_cast<uint8_t>(0x80 | ((lacing & 3) << 1))};
+        append_v(b, after_flags);
+        return el(id, b);
+    };
+    auto block_el = [&](uint8_t lacing, const std::vector<uint8_t>& after_flags) {
+        return block_id_el(eb::kSimpleBlock, lacing, after_flags);
+    };
+    auto cluster_children = [&](const std::vector<std::vector<uint8_t>>& children) {
+        std::vector<uint8_t> body = uint_el(eb::kTimecode, 0, 1);
+        for (const auto& c : children) append_v(body, c);
+        return el(eb::kCluster, body);
+    };
+    auto parse_cluster_bytes = [&](const std::vector<uint8_t>& bytes, Cluster* c) {
+        *c = Cluster{};
+        c->offset = 0;
+        return parse_cluster(bytes.data(), bytes.size(), h, c);
+    };
+    auto parse_block_cluster = [&](uint8_t lacing, const std::vector<uint8_t>& body, Cluster* c) {
+        return parse_cluster_bytes(cluster_children({block_el(lacing, body)}), c);
+    };
+    auto expect_frames = [&](uint8_t lacing, const std::vector<uint8_t>& body,
+                             const std::vector<size_t>& expected) {
+        Cluster c;
+        const bool ok = parse_block_cluster(lacing, body, &c);
+        CHECK(ok);
+        CHECK(c.packets.size() == expected.size());
+        if (!ok || c.packets.size() != expected.size()) return;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            CHECK(c.packets[i].size == expected[i]);
+            CHECK(c.packets[i].frames == 960);
+            CHECK(c.packets[i].start == -312 + static_cast<int64_t>(i) * 960);
+            if (i > 0) {
+                CHECK(c.packets[i].offset ==
+                      c.packets[i - 1].offset + static_cast<int64_t>(c.packets[i - 1].size));
+            }
+        }
+        CHECK(c.packets.back().offset + static_cast<int64_t>(c.packets.back().size) == c.end);
+    };
+    auto expect_reject = [&](uint8_t lacing, const std::vector<uint8_t>& body) {
+        Cluster c;
+        const bool ok = parse_block_cluster(lacing, body, &c);
+        CHECK(!ok);
+        CHECK(c.packets.empty());
+    };
+
+    // Non-laced valid frame and empty payload rejection.
+    expect_frames(0, frames_payload({7}), {7});
+    expect_reject(0, {});
+
+    // Fixed-size lacing (flag 2): exact divisibility, {3,3} with valid Opus frames, and aggregate limits.
+    expect_frames(2, fixed_body_sizes(2, 3), {3, 3});
+    expect_frames(2, fixed_body_sizes(3, 4), {4, 4, 4});
+    {
+        Cluster c;
+        CHECK(parse_block_cluster(2, {1, 0xF8, 0, 0, 0xF8, 0, 0}, &c));
+        CHECK(c.packets.size() == 2);
+        if (c.packets.size() == 2) {
+            CHECK(c.packets[0].size == 3 && c.packets[1].size == 3);
+            CHECK(c.packets[0].frames == 960 && c.packets[1].frames == 960);
+            CHECK(c.packets[0].start == -312 && c.packets[1].start == -312 + 960);
+        }
+        std::vector<uint8_t> indivisible{1};
+        append_v(indivisible, valid_frame(3));
+        append_v(indivisible, valid_frame(2));
+        expect_reject(2, indivisible);
+        expect_reject(2, {0});
+        expect_reject(2, {});
+    }
+
+    // Xiph lacing (flag 1): continuation sizes, zero terminator, last frame derived and validated.
+    expect_frames(1, xiph_body_sizes({3, 4}), {3, 4});
+    expect_frames(1, xiph_body_sizes({300, 5, 7}), {300, 5, 7});
+    expect_frames(1, xiph_body_sizes({255, 2}), {255, 2});
+    expect_reject(1, {1, 255});
+    expect_reject(1, {0});
+    expect_reject(1, {0, 0xF8, 0, 0});
+    {
+        std::vector<uint8_t> empty_last{1, 3};
+        append_v(empty_last, valid_frame(3));
+        expect_reject(1, empty_last);
+        std::vector<uint8_t> zero_size{1, 0};
+        append_v(zero_size, frames_payload({4, 4}));
+        expect_reject(1, zero_size);
+        std::vector<uint8_t> over{2, 3, 5};
+        append_v(over, frames_payload({7}));
+        expect_reject(1, over);
+        expect_reject(1, {1, 255, 255});
+    }
+
+    // EBML lacing (flag 3): unsigned first size, signed successive deltas, 0xFF boundaries.
+    expect_frames(3, ebml_body_sizes({4, 6, 6, 9}), {4, 6, 6, 9});
+    expect_frames(3, ebml_body_sizes({3, 4, 3, 3, 6}), {3, 4, 3, 3, 6});
+    expect_frames(3, ebml_body_sizes({800, 500, 1000}), {800, 500, 1000});
+    {
+        CHECK(uint_vint(800) == (std::vector<uint8_t>{0x43, 0x20}));
+        CHECK(signed_vint(-300) == (std::vector<uint8_t>{0x5E, 0xD3}));
+        // 0xFF unsigned first size = 127.
+        auto b127 = ebml_body_sizes({127, 5});
+        CHECK(b127.size() > 2 && b127[1] == 0xFF);
+        expect_frames(3, b127, {127, 5});
+        // 0xFF signed delta = +64: first size 64 (0xC0), second 128, final 5.
+        auto bdelta = ebml_body_sizes({64, 128, 5});
+        CHECK(bdelta.size() > 3 && bdelta[1] == 0xC0 && bdelta[2] == 0xFF);
+        expect_frames(3, bdelta, {64, 128, 5});
+        // Negative delta boundary -63 encoded as raw 0 -> 0x80 (100 -> 37 -> 5).
+        auto bneg = ebml_body_sizes({100, 37, 5});
+        CHECK(bneg.size() > 3 && bneg[2] == 0x80);
+        expect_frames(3, bneg, {100, 37, 5});
+    }
+    {
+        std::vector<uint8_t> underflow{2};
+        append_v(underflow, uint_vint(4));
+        append_v(underflow, signed_vint(-10));
+        append_v(underflow, frames_payload({10, 10}));
+        expect_reject(3, underflow);
+        std::vector<uint8_t> zero_first{1};
+        append_v(zero_first, uint_vint(0));
+        append_v(zero_first, frames_payload({4, 4}));
+        expect_reject(3, zero_first);
+        std::vector<uint8_t> zero_after_delta{2};
+        append_v(zero_after_delta, uint_vint(4));
+        append_v(zero_after_delta, signed_vint(-4));
+        append_v(zero_after_delta, frames_payload({10, 10}));
+        expect_reject(3, zero_after_delta);
+        std::vector<uint8_t> over_payload{2};
+        append_v(over_payload, uint_vint(4));
+        append_v(over_payload, signed_vint(5));
+        append_v(over_payload, frames_payload({4, 4}));
+        expect_reject(3, over_payload);
+        std::vector<uint8_t> huge{2};
+        append_v(huge, uint_vint(4));
+        append_v(huge, signed_vint(2000000));
+        append_v(huge, frames_payload({10, 10}));
+        expect_reject(3, huge);
+        const int64_t max8_delta = (int64_t(1) << 55) - 1;
+        std::vector<uint8_t> big_neg{2};
+        append_v(big_neg, uint_vint(4));
+        append_v(big_neg, signed_vint(-max8_delta));
+        append_v(big_neg, frames_payload({10, 10}));
+        expect_reject(3, big_neg);
+        std::vector<uint8_t> big_pos{2};
+        append_v(big_pos, uint_vint(4));
+        append_v(big_pos, signed_vint(max8_delta));
+        append_v(big_pos, frames_payload({10, 10}));
+        expect_reject(3, big_pos);
+        expect_reject(3, {1});
+        expect_reject(3, {1, 0x40});
+        expect_reject(3, {1, 0x00});
+        expect_reject(3, {1, 0x84});
+        std::vector<uint8_t> short_payload{1};
+        append_v(short_payload, uint_vint(4));
+        append_v(short_payload, std::vector<uint8_t>(3, 0));
+        expect_reject(3, short_payload);
+        std::vector<uint8_t> empty_last{1};
+        append_v(empty_last, uint_vint(4));
+        append_v(empty_last, std::vector<uint8_t>(4, 0));
+        expect_reject(3, empty_last);
+        // 0xFF first size 127 with insufficient payload must reject, and a 0xFF delta is valid only in-range.
+        std::vector<uint8_t> ones_first{1, 0xFF};
+        append_v(ones_first, frames_payload({4, 4}));
+        expect_reject(3, ones_first);
+        std::vector<uint8_t> ones_delta{2};
+        append_v(ones_delta, uint_vint(4));
+        ones_delta.push_back(0xFF);
+        append_v(ones_delta, frames_payload({4, 68, 132}));
+        expect_frames(3, ones_delta, {4, 68, 132});
+    }
+
+    // Lacing declared frame count < 2 is rejected in every lacing mode.
+    for (uint8_t flag : {uint8_t(1), uint8_t(2), uint8_t(3)}) {
+        expect_reject(flag, {0, 0xF8, 0, 0, 0xF8, 0, 0});
+        expect_reject(flag, {});
+    }
+
+    // Truncated cluster/block structures, invalid Opus durations, BlockGroup parity.
+    {
+        auto good_cluster = cluster_children({block_el(2, fixed_body_sizes(2, 3))});
+        Cluster c;
+        Cluster tmp;
+        CHECK(parse_cluster_bytes(good_cluster, &tmp));
+        std::vector<uint8_t> truncated(good_cluster.begin(), good_cluster.end() - 1);
+        CHECK(!parse_cluster_bytes(truncated, &c));
+        CHECK(c.packets.empty());
+        std::vector<uint8_t> short_block_data{0x81, 0, 0};
+        auto short_block = el(eb::kSimpleBlock, short_block_data);
+        CHECK(!parse_cluster_bytes(cluster_children({short_block}), &c));
+        std::vector<uint8_t> bad_body = uint_el(eb::kTimecode, 0, 1);
+        bad_body.push_back(0xE7);
+        bad_body.push_back(0x81);  // truncated Timecode payload
+        auto bad_cluster_bytes = el(eb::kCluster, bad_body);
+        CHECK(!parse_cluster_bytes(bad_cluster_bytes, &c));
+        CHECK(c.packets.empty());
+
+        // Invalid Opus duration (negative nb_samples): non-laced and laced, first and later frame.
+        const std::vector<uint8_t> bad_pkt = {0x77, 0x9B, 0x3F};
+        expect_reject(0, bad_pkt);
+        expect_reject(2, fixed_body_frames({valid_frame(3), bad_pkt}));
+        expect_reject(2, fixed_body_frames({bad_pkt, valid_frame(3)}));
+        expect_reject(1, xiph_body_frames({valid_frame(3), bad_pkt}));
+        expect_reject(3, ebml_body_frames({valid_frame(4), bad_pkt}));
+    }
+    {
+        // BlockGroup: valid 2-frame Xiph Block; malformed divisibility/empty/duplicate/unknown-child reject;
+        // another-track block is ignored while the audio block is parsed.
+        auto bg_block = block_id_el(eb::kBlock, 1, xiph_body_sizes({3, 4}));
+        auto bg = el(eb::kBlockGroup, bg_block);
+        Cluster cb2;
+        CHECK(parse_cluster_bytes(cluster_children({bg}), &cb2));
+        CHECK(cb2.packets.size() == 2);
+        if (cb2.packets.size() == 2) {
+            CHECK(cb2.packets[0].size == 3 && cb2.packets[1].size == 4);
+            CHECK(cb2.packets[0].frames == 960 && cb2.packets[1].frames == 960);
+            CHECK(cb2.packets[0].start == -312 && cb2.packets[1].start == 648);
+        }
+        auto bad_bg = el(eb::kBlockGroup, block_id_el(eb::kBlock, 2, std::vector<uint8_t>{1, 2, 3, 4, 5, 6}));
+        Cluster c;
+        CHECK(!parse_cluster_bytes(cluster_children({bad_bg}), &c));
+        CHECK(c.packets.empty());
+        auto empty_bg = el(eb::kBlockGroup, std::vector<uint8_t>{});
+        CHECK(!parse_cluster_bytes(cluster_children({empty_bg}), &c));
+        auto dup_bg = el(eb::kBlockGroup, cat({block_id_el(eb::kBlock, 2, fixed_body_sizes(2, 3)),
+                                                block_id_el(eb::kBlock, 2, fixed_body_sizes(2, 3))}));
+        CHECK(!parse_cluster_bytes(cluster_children({dup_bg}), &c));
+        auto unknown_bg = el(eb::kBlockGroup, cat({block_id_el(eb::kBlock, 2, fixed_body_sizes(2, 3)),
+                                                   el(0x1254C367u, {})}));
+        CHECK(!parse_cluster_bytes(cluster_children({unknown_bg}), &c));
+        std::vector<uint8_t> other = {0x82, 0, 0, 0x80, 0xAA};
+        std::vector<uint8_t> mixed_children;
+        append_v(mixed_children, el(eb::kSimpleBlock, other));
+        append_v(mixed_children, block_el(2, fixed_body_sizes(2, 3)));
+        Cluster mixed;
+        CHECK(parse_cluster_bytes(cluster_children({mixed_children}), &mixed));
+        CHECK(mixed.packets.size() == 2);
+    }
+
+    // Dense amplification bounds: 4096-packet cluster cap checked before insertion, and 16 MiB payload
+    // total includes the final laced frame (fixed and EBML paths).
+    {
+        const auto block256 = block_el(2, fixed_body_sizes(256, 3));
+        std::vector<std::vector<uint8_t>> children;
+        for (int i = 0; i < 16; ++i) children.push_back(block256);
+        Cluster c;
+        CHECK(parse_cluster_bytes(cluster_children(children), &c));
+        CHECK(c.packets.size() == 4096);
+        if (!c.packets.empty()) {
+            CHECK(c.packets[0].start == -312);
+            CHECK(c.packets.back().frames == 960);
+        }
+        children.push_back(block_el(2, fixed_body_sizes(2, 3)));
+        Cluster c2;
+        CHECK(!parse_cluster_bytes(cluster_children(children), &c2));
+        CHECK(c2.packets.empty());
+    }
+    {
+        // Fixed lacing must not bypass the complete 16 MiB payload aggregate bound.
+        std::vector<uint8_t> huge_payload(17u * kWebmMaxLacedFrameBytes, 0);
+        std::vector<uint8_t> body{16};  // 17 equal frames of 1 MiB
+        append_v(body, huge_payload);
+        expect_reject(2, body);
+    }
+    {
+        // EBML lacing: 16 x 1 MiB frames plus a 1-byte final frame = 16 MiB + 1 rejects; the old parser
+        // checked only the first count-1 frames and would miss the final frame.
+        std::vector<uint8_t> body{16};
+        append_v(body, uint_vint(kWebmMaxLacedFrameBytes));
+        for (int i = 0; i < 15; ++i) body.push_back(0xBF);  // zero signed delta
+        std::vector<uint8_t> payload(16u * kWebmMaxLacedFrameBytes + 1, 0);
+        append_v(body, payload);
+        expect_reject(3, body);
+    }
+
+    // Playback agreement: real Opus-encoded packets in fixed/Xiph/EBML laced blocks decode bit-exactly to
+    // the same PCM as the equivalent non-laced blocks through Track; sample starts/durations match.
+    {
+        int err = 0;
+        OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &err);
+        CHECK(enc && err == OPUS_OK);
+        std::vector<std::vector<uint8_t>> pks;
+        if (enc) {
+            std::vector<int16_t> pcm(960 * 2, 0);
+            for (int i = 0; i < 3; ++i) {
+                for (int sm = 0; sm < 960; ++sm) {
+                    const double tt = (i * 960 + sm) / 48000.0;
+                    pcm[2 * sm] = pcm[2 * sm + 1] =
+                        static_cast<int16_t>(5000 * std::sin(2 * 3.14159265 * (440.0 + 55.0 * i) * tt));
+                }
+                uint8_t buf[600];
+                const int n = opus_encode(enc, pcm.data(), 960, buf, sizeof(buf));
+                CHECK(n > 0);
+                if (n > 0) pks.emplace_back(buf, buf + n);
+            }
+            opus_encoder_destroy(enc);
+        }
+        CHECK(pks.size() == 3);
+        if (pks.size() == 3) {
+            const std::vector<uint8_t> head = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 0x01,
+                                               0x80, 0xBB, 0, 0, 0, 0, 0};
+            auto info = el(eb::kInfo, cat({uint_el(eb::kTimecodeScale, 1000000, 3),
+                                           el(eb::kDuration, {0x42, 0x70, 0, 0})}));
+            auto track_box = el(eb::kTrackEntry,
+                                cat({uint_el(eb::kTrackNumber, 1, 1), uint_el(eb::kTrackType, 2, 1),
+                                     el(eb::kCodecID, {'A', '_', 'O', 'P', 'U', 'S'}),
+                                     el(eb::kCodecPrivate, head), uint_el(eb::kCodecDelay, 6500000, 4)}));
+            auto tracks = el(eb::kTracks, track_box);
+            auto make_webm = [&](const std::vector<uint8_t>& cluster) {
+                auto seg = el(eb::kSegment, cat({info, tracks, cluster}));
+                return cat({el(eb::kEBML, {}), seg});
+            };
+            auto simple_block = [&](int16_t rel, const std::vector<uint8_t>& frame) {
+                std::vector<uint8_t> b = {0x81, static_cast<uint8_t>(rel >> 8),
+                                          static_cast<uint8_t>(rel & 0xFF), 0x80};
+                append_v(b, frame);
+                return el(eb::kSimpleBlock, b);
+            };
+            auto decode = [&](const std::vector<uint8_t>& bytes, int64_t expected,
+                              std::vector<int16_t>* out) -> bool {
+                auto sh = std::make_shared<Shared>();
+                Track t(951, sh, static_cast<int64_t>(bytes.size()), 0, false);
+                if (t.feed(0, bytes.data(), bytes.size()) != XC_OK) return false;
+                xc_track_info ti{};
+                t.info(&ti);
+                if (!ti.header_ready || ti.error != 0) return false;
+                bool done = false;
+                for (int i = 0; i < 300; ++i) {
+                    const bool worked = t.decode_some(0, 48000ll * 60, 64, nullptr);
+                    t.info(&ti);
+                    if (ti.error != 0) break;
+                    if (ti.duration_samples == expected && t.orig.ready_run(0, expected) == expected &&
+                        t.orig.first_missing(0, expected) == expected) {
+                        done = true;
+                        break;
+                    }
+                    if (!worked) break;
+                }
+                t.info(&ti);
+                if (done && out) {
+                    out->assign(static_cast<size_t>(expected) * 2, 0);
+                    t.orig.read(0, expected, out->data());
+                }
+                return done && ti.error == 0 && ti.duration_samples == expected;
+            };
+            const int64_t expected = 3 * 960 - 312;
+            // Baseline non-laced cluster with the same three packets at 0/20/40 ms.
+            std::vector<uint8_t> baseline_children;
+            for (int i = 0; i < 3; ++i) {
+                append_v(baseline_children, simple_block(static_cast<int16_t>(i * 20), pks[i]));
+            }
+            auto baseline_webm =
+                make_webm(cluster_children({std::vector<uint8_t>(baseline_children)}));
+            std::vector<int16_t> baseline_pcm;
+            CHECK(decode(baseline_webm, expected, &baseline_pcm));
+            bool any_nonzero = false;
+            for (int16_t v : baseline_pcm) any_nonzero = any_nonzero || v != 0;
+            CHECK(any_nonzero);
+
+            std::vector<std::vector<uint8_t>> laced_cases;
+            // fixed: repeat one encoded packet so all frame sizes are equal
+            laced_cases.push_back(
+                cluster_children({block_el(2, fixed_body_frames({pks[0], pks[0], pks[0]}))}));
+            // Xiph and EBML: variable sizes from the real encoded packets.
+            laced_cases.push_back(cluster_children({block_el(1, xiph_body_frames(pks))}));
+            laced_cases.push_back(cluster_children({block_el(3, ebml_body_frames(pks))}));
+            for (size_t ci = 0; ci < laced_cases.size(); ++ci) {
+                Cluster parsed;
+                CHECK(parse_cluster_bytes(laced_cases[ci], &parsed));
+                CHECK(parsed.packets.size() == 3);
+                if (parsed.packets.size() == 3) {
+                    for (size_t i = 0; i < 3; ++i) {
+                        CHECK(parsed.packets[i].frames == 960);
+                        CHECK(parsed.packets[i].start == -312 + static_cast<int64_t>(i) * 960);
+                    }
+                    CHECK(parsed.packets[0].size == pks[0].size());
+                    CHECK(parsed.packets[1].size == (ci == 0 ? pks[0].size() : pks[1].size()));
+                    CHECK(parsed.packets[2].size == (ci == 0 ? pks[0].size() : pks[2].size()));
+                }
+                auto webm = make_webm(laced_cases[ci]);
+                std::vector<int16_t> pcm;
+                if (!decode(webm, expected, &pcm)) {
+                    std::printf("  fix7 laced playback case %zu failed\n", ci);
+                }
+                CHECK(decode(webm, expected, &pcm));
+                // For fixed lacing the baseline must repeat the same packet.
+                if (ci == 0) {
+                    std::vector<uint8_t> fixed_base;
+                    for (int i = 0; i < 3; ++i) {
+                        append_v(fixed_base, simple_block(static_cast<int16_t>(i * 20), pks[0]));
+                    }
+                    std::vector<int16_t> fixed_pcm;
+                    CHECK(decode(make_webm(cluster_children({fixed_base})), expected, &fixed_pcm));
+                    CHECK(pcm == fixed_pcm);
+                } else {
+                    CHECK(pcm == baseline_pcm);
+                }
+            }
+        }
+    }
+
+    // Malformed block between valid audio and a later healthy cluster: terminal XC_ERR_FORMAT, and
+    // host_decode returns without stalling (does not silently skip the malformed cluster).
+    {
+        const std::vector<uint8_t> f3 = valid_frame(3);
+        auto cl_a = cluster_children({block_el(2, fixed_body_frames({f3, f3}))});
+        // Cluster B has one valid block then a malformed fixed-lacing block (count byte 0).
+        auto cl_b = cluster_children({block_el(2, fixed_body_frames({f3, f3})),
+                                      block_el(2, {0, 0xF8, 0, 0})});
+        auto cl_c = cluster_children({block_el(2, fixed_body_frames({f3, f3}))});
+        const std::vector<uint8_t> head = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 0x01,
+                                           0x80, 0xBB, 0, 0, 0, 0, 0};
+        auto info = el(eb::kInfo, cat({uint_el(eb::kTimecodeScale, 1000000, 3),
+                                       el(eb::kDuration, {0x42, 0x70, 0, 0})}));
+        auto track_box = el(eb::kTrackEntry,
+                            cat({uint_el(eb::kTrackNumber, 1, 1), uint_el(eb::kTrackType, 2, 1),
+                                 el(eb::kCodecID, {'A', '_', 'O', 'P', 'U', 'S'}),
+                                 el(eb::kCodecPrivate, head), uint_el(eb::kCodecDelay, 6500000, 4)}));
+        auto tracks = el(eb::kTracks, track_box);
+        std::vector<uint8_t> body;
+        append_v(body, info);
+        append_v(body, tracks);
+        append_v(body, cl_a);
+        append_v(body, cl_b);
+        append_v(body, cl_c);
+        auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, body)});
+        auto sh = std::make_shared<Shared>();
+        Track t(952, sh, static_cast<int64_t>(bytes.size()), 0, false);
+        CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+        for (int i = 0; i < 40; ++i) {
+            if (!t.decode_some(0, 48000ll * 60, 64, nullptr)) break;
+        }
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(ti.error == XC_ERR_FORMAT);
+        CHECK(t.has_error());
+        const int64_t miss = t.host_decode(0, 48000ll * 60, 64);
+        CHECK(miss >= 0);  // returns boundedly rather than looping over later healthy packets
+        t.info(&ti);
+        CHECK(ti.error == XC_ERR_FORMAT);
+    }
+}
+
 static void test_w3a_fix6_parser() {
     using namespace xc;
     using namespace testmedia;
@@ -10635,6 +11285,7 @@ int main() {
     test_w3a_fix4_track();
     test_w3a_fix6_parser();
     test_w3a_fix6_webm();
+    test_w3a_fix7_lacing();
     test_mp4_fragment_integrity();
     test_mp4_sparse_co64();
 #if defined(_WIN32)

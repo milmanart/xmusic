@@ -165,8 +165,8 @@ constexpr int64_t kProbeResidentCap = 48ll << 20;
 constexpr int64_t kProbeMaxWebmCluster = 16ll << 20;
 constexpr int64_t kProbeTimelineMsMax = 24ll * 3600 * 1000;
 constexpr int64_t kProbeFrames24h = kProbeTimelineMsMax * 48;
-constexpr size_t kProbeMaxClusterPackets = 4096;
-constexpr int64_t kProbeMaxPacketMetaBytes = 512ll * 1024;
+constexpr size_t kProbeMaxClusterPackets = kWebmMaxClusterPackets;
+constexpr int64_t kProbeMaxPacketMetaBytes = kWebmMaxPacketMetaBytes;
 constexpr size_t kProbeMaxCueEntries = kWebmMaxCueEntries;
 constexpr int64_t kProbeMaxCueMetadataBytes = kWebmMaxCueMetadataBytes;
 constexpr int kMaxProbeDecodeCalls = 8192;
@@ -813,7 +813,16 @@ bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, siz
     } else {
         return false;
     }
+    size_t total_payload = 0;
+    for (size_t i = 0; i < frame_count; ++i) {
+        if (fsz[i] == 0 || fsz[i] > kWebmMaxLacedFrameBytes) return false;
+        if (static_cast<int64_t>(total_payload) > kWebmMaxLacedPayloadBytes - static_cast<int64_t>(fsz[i])) {
+            return false;
+        }
+        total_payload += fsz[i];
+    }
     if (packets->size() + frame_count > kProbeMaxClusterPackets) return false;
+    if (frame_count > SIZE_MAX / sizeof(OpusPacket)) return false;
     const int64_t add_meta = static_cast<int64_t>(frame_count * sizeof(OpusPacket));
     if (*packet_meta_bytes > kProbeMaxPacketMetaBytes - add_meta) return false;
 
