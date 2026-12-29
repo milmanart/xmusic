@@ -92,6 +92,9 @@ class AdbTester:
         self.shell("input", "keyevent", "82", check=False)
         for key in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
             self.shell("settings", "put", "global", key, "0", check=False)
+        # A cold emulator can surface "System UI isn't responding" ANR dialogs over the app; suppress them.
+        self.shell("settings", "put", "global", "hide_error_dialogs", "1", check=False)
+        self.shell("settings", "put", "secure", "anr_show_background", "0", check=False)
         self.shell("wm", "dismiss-keyguard", check=False)
         self.shell("svc", "power", "stayon", "true", check=False)
         self.log("Emulator booted: " + self.shell("getprop", "ro.build.version.release", check=False))
@@ -241,12 +244,28 @@ class AdbTester:
         self.tap_node(button, "Focus dialog No")
         return True
 
-    def wait_for_nav(self, timeout_s: int = 15) -> list[dict]:
+    def dismiss_system_anr_dialog(self, nodes: list[dict]) -> bool:
+        all_text = " ".join(n["text"] + " " + n["content-desc"] for n in nodes).casefold()
+        if not any(marker in all_text for marker in ("isn't responding", "not responding", "не отвечает")):
+            return False
+        button = self._find_by_labels(nodes, ["Wait", "Ожидать"])
+        if button is None or not button["box"]:
+            return False
+        left, top, right, bottom = button["box"]
+        x, y = (left + right) // 2, (top + bottom) // 2
+        self.log(f"Dismissing system ANR dialog via Wait at ({x},{y})")
+        self.shell("input", "tap", str(x), str(y))
+        time.sleep(1.5)
+        return True
+
+    def wait_for_nav(self, timeout_s: int = 30) -> list[dict]:
         deadline = time.time() + timeout_s
         last_nodes: list[dict] = []
         while time.time() < deadline:
             nodes = self.dump_ui("ready")
             last_nodes = nodes
+            if self.dismiss_system_anr_dialog(nodes):
+                continue
             labels_found = sum(1 for labels in NAV_LABELS.values() if self._find_by_labels(nodes, labels))
             if labels_found >= 3:
                 return nodes
