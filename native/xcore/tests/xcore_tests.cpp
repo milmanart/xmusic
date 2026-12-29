@@ -1690,11 +1690,25 @@ static const testmedia::AacFixture& parser_fixture() {
     return f;
 }
 
-static bool full_rig_required() {
-    const char* v = std::getenv("XMUSIC_REQUIRE_FULL_RIG");
-    if (!v) v = std::getenv("XMUSIC_REQUIRE_LC");
+static bool env_flag_truthy(const char* name) {
+    const char* v = std::getenv(name);
     if (!v) return false;
-    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    const char* end = v;
+    while (*end) ++end;
+    while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    const size_t n = static_cast<size_t>(end - v);
+    if (n == 1 && v[0] == '1') return true;
+    if (n != 4) return false;
+    const auto lower = [](char c) {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    return lower(v[0]) == 't' && lower(v[1]) == 'r' && lower(v[2]) == 'u' && lower(v[3]) == 'e';
+}
+
+// Evaluate both flags independently with OR semantics: "0" for one must never suppress the other.
+static bool full_rig_required() {
+    return env_flag_truthy("XMUSIC_REQUIRE_FULL_RIG") || env_flag_truthy("XMUSIC_REQUIRE_LC");
 }
 
 static void report_skip_or_fail_suite(const char* name) {

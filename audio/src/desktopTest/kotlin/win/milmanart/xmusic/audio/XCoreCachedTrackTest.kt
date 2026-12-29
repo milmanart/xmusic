@@ -62,12 +62,29 @@ class XCoreCachedTrackTest {
         assertFalse(Files.exists(root), "cleanup left files behind under $root")
     }
 
+    private fun flagTruthy(value: String?): Boolean {
+        val v = value?.trim() ?: return false
+        return v == "1" || v.equals("true", ignoreCase = true)
+    }
+
+    private fun requirementFlag(property: String, environment: String): Boolean =
+        flagTruthy(System.getProperty(property)) || flagTruthy(System.getenv(environment))
+
     private fun runFixtureWriter(media: Path, work: Path): Pair<Int, String> {
         val exe = File(xcoreDir(), "xcore_tests.exe")
         assertTrue(exe.isFile, "xcore fixture writer is missing at ${exe.absolutePath}")
         val pb = ProcessBuilder(listOf(exe.absolutePath))
         pb.directory(work.toFile())
-        pb.environment()["XMUSIC_TEST_MEDIA_DIR"] = media.toString()
+        val env = pb.environment()
+        env["XMUSIC_TEST_MEDIA_DIR"] = media.toString()
+        // Forward Gradle M10's JVM system properties into the native child so its full-rig/LC gates run
+        // under the same requirement as this test JVM.
+        if (requirementFlag("xmusic.require.fullRig", "XMUSIC_REQUIRE_FULL_RIG")) {
+            env["XMUSIC_REQUIRE_FULL_RIG"] = "1"
+        }
+        if (requirementFlag("xmusic.require.lc", "XMUSIC_REQUIRE_LC")) {
+            env["XMUSIC_REQUIRE_LC"] = "1"
+        }
         pb.redirectErrorStream(true)
         val log = Files.createTempFile("xmusic-w3g-proc-", ".log")
         pb.redirectOutput(log.toFile())

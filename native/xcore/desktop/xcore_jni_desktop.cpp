@@ -298,10 +298,24 @@ JNIEXPORT jint JNICALL FN(trackFeed)(JNIEnv* env, jobject, jlong t, jlong offset
         if (!data || off < 0 || len <= 0) return XC_ERR_ARG;
         const jsize arrLen = env->GetArrayLength(data);
         if (off > arrLen || len > arrLen - off) return XC_ERR_ARG;
-        std::vector<uint8_t> buf(static_cast<size_t>(len));
-        env->GetByteArrayRegion(data, off, len, reinterpret_cast<jbyte*>(buf.data()));
-        if (env->ExceptionCheck()) return XC_ERR_ARG;
-        return xc_track_feed(T(t), offset, buf.data(), buf.size());
+        // Validate offset + len before chunk arithmetic so extreme jlong offsets cannot overflow.
+        if (offset < 0 || offset > INT64_MAX - static_cast<int64_t>(len)) return XC_ERR_ARG;
+        // Copy in ByteStore::kPage (256 KiB) slices so JNI ingress is bounded and a native
+        // range/format/state error stops copying the remaining Java bytes.
+        constexpr jsize kChunk = 256 * 1024;
+        const jsize bufLen = len < kChunk ? len : kChunk;
+        std::vector<uint8_t> buf(static_cast<size_t>(bufLen));
+        jint done = 0;
+        while (done < len) {
+            const jsize n = (len - done) < kChunk ? (len - done) : kChunk;
+            env->GetByteArrayRegion(data, off + done, n, reinterpret_cast<jbyte*>(buf.data()));
+            if (env->ExceptionCheck()) return XC_ERR_ARG;
+            const int rc = xc_track_feed(T(t), offset + static_cast<int64_t>(done), buf.data(),
+                                          static_cast<size_t>(n));
+            if (rc != XC_OK) return rc;
+            done += n;
+        }
+        return XC_OK;
     })
 }
 
