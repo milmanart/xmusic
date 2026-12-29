@@ -255,8 +255,12 @@ class AdbTester:
     def check_focus(self, name: str) -> None:
         dump = self.shell("dumpsys", "activity", "activities", check=False)
         (self.out_dir / f"activities-{name}.txt").write_text(dump, encoding="utf-8")
-        resumed = [line for line in dump.splitlines() if "ResumedActivity" in line]
-        if not any("win.milmanart.xmusic/.app.MainActivity" in line for line in resumed):
+        resumed = [
+            line for line in dump.splitlines()
+            if "mResumedActivity:" in line or "topResumedActivity=" in line or "topResumedActivity:" in line
+        ]
+        exact_component = re.compile(r"(?:^|\s)win\.milmanart\.xmusic/\.app\.MainActivity(?:[\s}]|$)")
+        if not any(exact_component.search(line) for line in resumed):
             raise RuntimeError(
                 f"MainActivity is not the resumed activity ({name}). Resumed lines: {resumed[:5]}"
             )
@@ -328,7 +332,7 @@ class AdbTester:
         self.tap_nav("library", "05-library")
         self.check_focus("library")
         self.screenshot("06-library")
-        self.assert_page_markers("library", [["Скачанное", "Downloads", "Загруженное", "Uploads"]])
+        self.assert_page_markers("library", [["Загруженное", "Uploads"]])
 
         self.tap_nav("settings", "07-settings")
         self.check_focus("settings")
