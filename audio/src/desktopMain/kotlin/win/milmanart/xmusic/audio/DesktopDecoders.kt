@@ -119,12 +119,32 @@ internal object LocalTrackCreateSeam {
         return try {
             fn(e, path, expectedBytes, kind)
         } catch (t: LinkageError) {
-            symbolMissing = true
-            if (logged.compareAndSet(false, true)) {
-                xlog("xcore: local cached-track symbol missing (${t::class.simpleName}); " +
-                    "local decoder playback disabled")
-            }
+            latchMissing(t)
             0L
+        }
+    }
+
+    /**
+     * H9 zero-I/O export check: invokes the JNI binding with invalid engine/size arguments; the native stub
+     * rejects them before touching any engine or file and a missing export throws LinkageError. Latches the
+     * missing-factory suppression for the process without crashing.
+     */
+    fun verifySymbol(): Boolean {
+        if (symbolMissing) return false
+        return try {
+            fn(0L, "", 0L, 0)
+            true
+        } catch (t: LinkageError) {
+            latchMissing(t)
+            false
+        }
+    }
+
+    private fun latchMissing(t: Throwable) {
+        symbolMissing = true
+        if (logged.compareAndSet(false, true)) {
+            xlog("xcore: local cached-track symbol missing (${t::class.simpleName}); " +
+                "local decoder playback disabled")
         }
     }
 
@@ -185,17 +205,33 @@ data class CachedAudioProbe(
     val error: Int = 0,
 )
 
+/** One latched, zero-I/O capability snapshot for the desktop decoder adapter. */
+data class DecoderCapabilitySnapshot(
+    val mask: Int,
+    /** True only when decoderMask + probeCachedAudio bind and are usable for a real native engine. */
+    val adapterAvailable: Boolean,
+)
+
 /**
  * Seam over the JNI probe entry points. A stale desktop DLL that lacks either new symbol throws LinkageError;
  * the missing-symbol latch disables BOTH new-capability entry points together (H1) while legacy WebM
- * validation remains available (M1) and the mismatch is logged once.
+ * validation remains available (M1) and the mismatch is logged once. A missing local-factory export
+ * (`trackCreateCached`) is latched independently and clears only local cached bits, keeping WebM/MP4 usable.
  */
-internal class DecoderProbeBackend(
+class DecoderProbeBackend(
     private val maskFn: () -> Int,
     private val probeFn: (String, Long, LongArray) -> Int,
+    /** Optional zero-I/O factory-export check; null keeps the process-wide [LocalTrackCreateSeam] state. */
+    private val factoryProbeFn: (() -> Boolean)? = null,
 ) {
     @Volatile
     private var symbolMissing: Boolean = false
+
+    @Volatile
+    private var localFactoryMissing: Boolean = false
+
+    @Volatile
+    private var localFactoryChecked: Boolean = false
 
     @Volatile
     private var mismatchLogged: Boolean = false
@@ -213,6 +249,27 @@ internal class DecoderProbeBackend(
         }
     }
 
+    private fun localFactoryAvailable(): Boolean {
+        if (LocalTrackCreateSeam.symbolMissing || localFactoryMissing) return false
+        if (localFactoryChecked) return true
+        val probe = factoryProbeFn ?: run {
+            localFactoryChecked = true
+            return true
+        }
+        return try {
+            val ok = probe()
+            if (!ok) localFactoryMissing = true else localFactoryChecked = true
+            ok
+        } catch (t: LinkageError) {
+            localFactoryMissing = true
+            xlog("xcore: local cached-track symbol missing (${t::class.simpleName}); local decoder playback disabled")
+            false
+        } catch (_: Throwable) {
+            localFactoryMissing = true
+            false
+        }
+    }
+
     fun mask(): Int {
         if (symbolMissing) return WEBM_OPUS
         val raw = try {
@@ -223,29 +280,33 @@ internal class DecoderProbeBackend(
         }
         // Mixed/stale DLL: a missing trackCreateCached symbol disables local cached playback even if the
         // mask export still advertises local bits; WebM/MP4 capability stays usable.
-        return if (LocalTrackCreateSeam.symbolMissing) raw and LOCAL_DECODER_BITS.inv() else raw
+        return if (!localFactoryAvailable()) raw and LOCAL_DECODER_BITS.inv() else raw
     }
 
     /**
-     * H9: authoritative zero-I/O capability query. Reuses [mask] for decoderMask + missing-local-factory
-     * suppression, then exercises the probeCachedAudio JNI binding (empty path/zero size is rejected by JNI
-     * before any filesystem access) and latches both symbols together before the initial mask is published.
-     * Returns only the legacy WebM bit when either export is unavailable.
+     * H9: authoritative zero-I/O capability query exercising all three JNI entry points (decoderMask,
+     * probeCachedAudio and trackCreateCached with invalid arguments rejected before any filesystem access).
+     * Both probe exports are latched together before the initial mask is published; a missing factory export
+     * suppresses only local cached bits while keeping the probe adapter and WebM/MP4 usable.
      */
-    fun capabilityMask(): Int {
+    fun capabilitySnapshot(): DecoderCapabilitySnapshot {
+        localFactoryAvailable()
         val mask = mask()
-        if (symbolMissing) return WEBM_OPUS
+        if (symbolMissing) return DecoderCapabilitySnapshot(WEBM_OPUS, adapterAvailable = false)
         return try {
             val out = LongArray(4)
             probeFn("", 0L, out)
-            mask
+            DecoderCapabilitySnapshot(mask, adapterAvailable = true)
         } catch (t: LinkageError) {
             latchMissing(t)
-            WEBM_OPUS
+            DecoderCapabilitySnapshot(WEBM_OPUS, adapterAvailable = false)
         } catch (_: Throwable) {
-            WEBM_OPUS
+            DecoderCapabilitySnapshot(WEBM_OPUS, adapterAvailable = false)
         }
     }
+
+    /** Backwards-compatible mask-only view of [capabilitySnapshot]. */
+    fun capabilityMask(): Int = capabilitySnapshot().mask
 
     fun probe(path: String, expectedBytes: Long, out: LongArray): Int {
         if (symbolMissing) return PROBE_SYMBOL_MISSING
@@ -255,7 +316,7 @@ internal class DecoderProbeBackend(
             latchMissing(t)
             PROBE_SYMBOL_MISSING
         }
-        if (rc == PROBE_OK && LocalTrackCreateSeam.symbolMissing) {
+        if (rc == PROBE_OK && !localFactoryAvailable()) {
             val kind = if (out.isNotEmpty()) out[0].toInt() else 0
             if ((kind and LOCAL_DECODER_BITS) != 0) {
                 for (i in out.indices) out[i] = 0L
@@ -269,33 +330,55 @@ internal class DecoderProbeBackend(
 internal val NativeDecoderBackend: DecoderProbeBackend = DecoderProbeBackend(
     maskFn = { XCoreNative.decoderMask() },
     probeFn = { path, expected, out -> XCoreNative.probeCachedAudio(path, expected, out) },
+    factoryProbeFn = { LocalTrackCreateSeam.verifySymbol() },
 )
+
+/** True for the real native XCore engine handle (not a test double or unavailable fallback). */
+fun isNativeDecoderEngine(engine: AudioEngine?): Boolean = engine is XCoreEngineHandle
+
+/**
+ * One latched, zero-I/O capability snapshot for [engine]. A closed/unavailable engine reports mask 0 with
+ * no adapter; unknown AudioEngine test doubles stay on the conservative legacy WebM-only seam. Never throws
+ * into Compose.
+ */
+fun probeDesktopDecoderCapability(engine: AudioEngine?): DecoderCapabilitySnapshot {
+    return try {
+        if (engine == null) return DecoderCapabilitySnapshot(0, adapterAvailable = false)
+        if (engine is XCoreEngineHandle) {
+            if (!engine.isOpen()) return DecoderCapabilitySnapshot(0, adapterAvailable = false)
+            return NativeDecoderBackend.capabilitySnapshot()
+        }
+        // Unknown engine test double: legacy WebM path is assumed available, no new probe adapter.
+        DecoderCapabilitySnapshot(WEBM_OPUS, adapterAvailable = false)
+    } catch (_: Throwable) {
+        DecoderCapabilitySnapshot(0, adapterAvailable = false)
+    }
+}
 
 /**
  * Returns the native decoder mask for [engine]. A closed native engine reports 0; unknown AudioEngine test
  * doubles default conservatively to legacy WebM. Never throws into Compose.
  */
-fun probeDesktopDecoders(engine: AudioEngine): Int = probeDesktopDecoders(engine, NativeDecoderBackend)
+fun probeDesktopDecoders(engine: AudioEngine): Int = probeDesktopDecoderCapability(engine).mask
 
 internal fun probeDesktopDecoders(engine: AudioEngine?, backend: DecoderProbeBackend): Int {
     return try {
         if (engine == null) return 0
         if (engine is XCoreEngineHandle) {
             if (!engine.isOpen()) return 0
-            return backend.capabilityMask()
+            return backend.capabilitySnapshot().mask
         }
         // Unknown engine test double: legacy WebM path is assumed available.
         WEBM_OPUS
-    } catch (t: Throwable) {
+    } catch (_: Throwable) {
         0
     }
 }
 
-/** H9/F wiring: true only when both new JNI exports bind, without touching any file. */
+/** H9/F wiring: true only when both new JNI probe exports bind, without touching any file. */
 fun nativeDecoderAdapterReady(): Boolean {
     return try {
-        NativeDecoderBackend.capabilityMask()
-        !NativeDecoderBackend.disabled
+        NativeDecoderBackend.capabilitySnapshot().adapterAvailable
     } catch (_: Throwable) {
         false
     }
@@ -772,9 +855,10 @@ private fun validateLegacyCluster(rd: LegacyReader, start: Long, end: Long, trac
 }
 
 // Bounded structural scan: no decoder call (a stale DLL's host API can hang or replace errors with
-// silence). Explicit limitations: Opus payload damage with valid framing, lacing TOC errors beyond
-// bounds, and hardlink aliasing cannot be proven here; W3-F must supply staging-root containment and
-// provenance. Delayed first packets and valid short/silent streams are accepted structurally.
+// silence). Explicit limitations: Opus payload damage with valid framing and lacing TOC errors beyond
+// bounds. Desktop callers supply a pinned private-file handle lease (linkCount == 1, no reparse/cloud,
+// ancestor chain held) around this call, so hardlink/parent-swap provenance is proven before entry;
+// delayed first packets and valid short/silent streams are accepted structurally.
 private fun scanLegacyWebm(rd: LegacyReader): LegacyWebmMeta {
     val ebml = rd.header(0) ?: return LegacyWebmMeta(legacyErr(rd))
     if (ebml.id != 0x1A45DFA3L || ebml.unknown || ebml.size > (1L shl 20)) return LegacyWebmMeta(PROBE_INVALID)

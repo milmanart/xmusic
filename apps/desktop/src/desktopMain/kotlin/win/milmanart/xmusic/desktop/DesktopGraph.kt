@@ -30,12 +30,11 @@ import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.acquireHttpClient
 import win.milmanart.xmusic.audio.AudioEngine
-import win.milmanart.xmusic.audio.PROBE_OK
-import win.milmanart.xmusic.audio.PROBE_RUNTIME_MISSING
+import win.milmanart.xmusic.audio.DecoderCapabilitySnapshot
 import win.milmanart.xmusic.audio.WEBM_OPUS
 import win.milmanart.xmusic.audio.createAudioEngine
-import win.milmanart.xmusic.audio.probeCachedAudio
-import win.milmanart.xmusic.audio.probeDesktopDecoders
+import win.milmanart.xmusic.audio.isNativeDecoderEngine
+import win.milmanart.xmusic.audio.probeDesktopDecoderCapability
 import win.milmanart.xmusic.capability.CapabilityRegistry
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
@@ -138,7 +137,7 @@ class DesktopGraph private constructor(
     private val solverFailure: StateFlow<Boolean>? = null,
     private val decoderMaskFlow: MutableStateFlow<Int>,
     internal val decoderAdapterAvailable: Boolean,
-    private val decoderMaskProvider: (AudioEngine) -> Int,
+    private val decoderCapabilityProvider: (AudioEngine) -> DecoderCapabilitySnapshot,
     private val metadataEnricher: DesktopTrackEnricher,
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
@@ -193,6 +192,8 @@ class DesktopGraph private constructor(
     private var decoderReprobeJob: Job? = null
     private val decoderReprobeLock = Any()
     private val decoderReprobeScheduled = AtomicBoolean(false)
+    /** Deterministic test/diagnostic hook: true while a coalesced capability probe is queued or running. */
+    internal val decoderReprobePending: Boolean get() = decoderReprobeScheduled.get()
     private var shutdownStarted = false
     private var shutdownComplete = false
     private val shutdownCompletion = CompletableDeferred<Boolean>()
@@ -472,26 +473,39 @@ class DesktopGraph private constructor(
     )
 
     /**
-     * Coalesced off-UI re-probe after decoder-level AAC failures. Only bits confirmed lost by a fresh probe are
-     * revoked; a single corrupt file (or a probe that still reports the bit) never disables the decoder.
+     * Coalesced off-UI re-probe after decoder-level failures of any format. The fresh zero-I/O snapshot is
+     * authoritative: probe-confirmed loss revokes bits and probe-confirmed recovery restores them; a single
+     * corrupt file (or a probe that still reports the bit) never disables the decoder or touches a good row.
      */
     internal fun requestDecoderReprobe(format: AudioFormat) {
+        @Suppress("UNUSED_VARIABLE")
+        val failedFormat = format
         if (isShuttingDown() || isShutdownComplete()) return
         if (!decoderAdapterAvailable || engine is UnavailableAudioEngine) return
-        val kind = cachedKindForFormat(format) ?: return
-        if ((decoderMaskFlow.value and kind) == 0) return
+        scheduleDecoderProbe(DECODER_REPROBE_DEBOUNCE_MS)
+    }
+
+    /**
+     * Explicit refresh path (settings/diagnostics/UI) that re-evaluates the latched capability snapshot and can
+     * restore previously revoked bits once the underlying decoder/runtime is proven available again.
+     */
+    fun refreshDecoderCapabilities() {
+        if (isShuttingDown() || isShutdownComplete()) return
+        if (!decoderAdapterAvailable || engine is UnavailableAudioEngine) return
+        scheduleDecoderProbe(0L)
+    }
+
+    private fun scheduleDecoderProbe(delayMs: Long) {
         if (!decoderReprobeScheduled.compareAndSet(false, true)) return
         val job = graphScope.launch(Dispatchers.IO) {
             val self = coroutineContext[Job]
             try {
-                delay(DECODER_REPROBE_DEBOUNCE_MS)
+                if (delayMs > 0L) delay(delayMs)
                 if (isShuttingDown() || isShutdownComplete()) return@launch
-                val fresh = runCatching { decoderMaskProvider(engine) }.getOrDefault(decoderMaskFlow.value)
+                val fresh = runCatching { decoderCapabilityProvider(engine) }.getOrNull()
+                    ?: return@launch
                 if (isShuttingDown() || isShutdownComplete()) return@launch
-                val current = decoderMaskFlow.value
-                // Confirmed loss only: intersection can revoke failed bits but never grants new support.
-                val next = current and fresh
-                if (next != current) applyDecoderMaskSnapshot(next)
+                if (fresh.mask != decoderMaskFlow.value) applyDecoderMaskSnapshot(fresh.mask)
             } finally {
                 decoderReprobeScheduled.set(false)
                 synchronized(decoderReprobeLock) {
@@ -1158,12 +1172,9 @@ class DesktopGraph private constructor(
             innerTubeFactory: (HttpClient, Prefs, JsChallengeSolver?) -> InnerTube = { http, prefs, solver ->
                 InnerTube(http, prefs, solver)
             },
-            decoderMaskProvider: (AudioEngine) -> Int = { engine ->
-                if (engine is UnavailableAudioEngine) 0 else probeDesktopDecoders(engine)
-            },
-            decoderAdapterAvailable: (AudioEngine) -> Boolean = { engine ->
-                defaultDecoderAdapterAvailable(engine)
-            },
+            decoderMaskProvider: ((AudioEngine) -> Int)? = null,
+            decoderAdapterAvailable: ((AudioEngine) -> Boolean)? = null,
+            decoderCapabilityProvider: ((AudioEngine) -> DecoderCapabilitySnapshot)? = null,
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -1180,6 +1191,23 @@ class DesktopGraph private constructor(
             // Smoke never opens a broker socket, even if a profile/env happens to configure one.
             val resolvedConnect = if (smoke) DesktopConnectConfig.Disabled else (connectConfig ?: DesktopConnectConfig.resolve(prefs))
             val capabilities = CapabilityRegistry()
+            // Exactly one zero-I/O capability snapshot per refresh; injected test seams keep their previous semantics.
+            val capabilityProvider: (AudioEngine) -> DecoderCapabilitySnapshot = when {
+                decoderCapabilityProvider != null -> decoderCapabilityProvider
+                decoderMaskProvider != null || decoderAdapterAvailable != null -> { engineArg ->
+                    val maskFn = decoderMaskProvider
+                    val adapterFn = decoderAdapterAvailable
+                    val fallback = if (maskFn == null || adapterFn == null) {
+                        probeDesktopDecoderCapability(engineArg)
+                    } else null
+                    val mask = runCatching { maskFn?.invoke(engineArg) ?: fallback?.mask ?: 0 }.getOrDefault(0)
+                    val adapter = runCatching {
+                        adapterFn?.invoke(engineArg) ?: fallback?.adapterAvailable ?: false
+                    }.getOrDefault(false)
+                    DecoderCapabilitySnapshot(mask, adapter)
+                }
+                else -> { engineArg -> probeDesktopDecoderCapability(engineArg) }
+            }
 
             // Shared OkHttp client (no disk cache) with owner reference counting; released on shutdown.
             val http = acquireHttpClient()
@@ -1263,12 +1291,12 @@ class DesktopGraph private constructor(
                     adapterAvailable = false
                 } else {
                     val probed = runBlocking(Dispatchers.IO) {
-                        val mask = runCatching { decoderMaskProvider(engine) }.getOrDefault(0)
-                        val adapter = runCatching { decoderAdapterAvailable(engine) }.getOrDefault(false)
-                        mask to adapter
+                        val snapshot = runCatching { capabilityProvider(engine) }
+                            .getOrDefault(DecoderCapabilitySnapshot(0, adapterAvailable = false))
+                        snapshot
                     }
-                    initialMask = probed.first
-                    adapterAvailable = probed.second
+                    initialMask = probed.mask
+                    adapterAvailable = probed.adapterAvailable
                 }
                 val decoderMaskFlow = MutableStateFlow(initialMask)
                 // Audio settings are restored on a worker thread before the player exists (smoke skips enumeration).
@@ -1304,9 +1332,11 @@ class DesktopGraph private constructor(
                     toast = { message -> createdPlayer?.showToast(message) },
                     maskProvider = { decoderMaskFlow.value },
                     onDecoderRuntimeFailure = { format -> graphForDecoderFailures?.requestDecoderReprobe(format) },
-                    // Unknown/test-double and smoke hosts keep the legacy WebM-only validation seam;
-                    // the real native adapter validates cached files through the worker-probed mask.
-                    legacyWebmOnly = !adapterAvailable && engine !is UnavailableAudioEngine,
+                    // Unknown/test-double and smoke hosts keep the legacy WebM-only validation seam; the real
+                    // native engine (including an old/mixed DLL with confirmed missing symbols) uses the pinned
+                    // native probe with trusted-root structural fallback.
+                    legacyWebmOnly = !adapterAvailable && engine !is UnavailableAudioEngine &&
+                        (smoke || !isNativeDecoderEngine(engine)),
                 )
                 createdDownloads = downloads
 
@@ -1458,7 +1488,7 @@ class DesktopGraph private constructor(
                     solverFailure = observedSolver?.failed,
                     decoderMaskFlow = decoderMaskFlow,
                     decoderAdapterAvailable = adapterAvailable,
-                    decoderMaskProvider = decoderMaskProvider,
+                    decoderCapabilityProvider = capabilityProvider,
                     metadataEnricher = enricher,
                 )
                 graphForDecoderFailures = graph
@@ -1700,30 +1730,6 @@ class DesktopGraph private constructor(
             return if (detail.isNullOrEmpty()) name else "$name: $detail"
         }
     }
-}
-
-/**
- * True when [engine] is the real native XCore engine (A's internal marker interface) and the loaded DLL exports
- * the new decoder-probe symbols. Unknown test wrappers (e.g. CountingEngine) and an old WebM-only DLL stay on the
- * conservative legacy seam with only the WebM bit; an unavailable engine is handled by the caller as mask 0.
- */
-private val nativeEngineMarkerClass: Class<*>? by lazy {
-    runCatching { Class.forName("win.milmanart.xmusic.audio.XCoreEngineHandle") }.getOrNull()
-}
-
-private val nativeDecoderSymbolsPresent: Boolean by lazy {
-    // A missing cached-probe symbol returns RUNTIME_MISSING from A's backend; a present symbol fails with an I/O or
-    // invalid code on this synthetic non-existent path without touching any user file.
-    val probe = runCatching {
-        probeCachedAudio(java.nio.file.Paths.get("xmusic-decoder-adapter-symbol-probe"), 1L)
-    }.getOrNull()
-    probe != null && probe.error != PROBE_OK && probe.error != PROBE_RUNTIME_MISSING
-}
-
-private fun defaultDecoderAdapterAvailable(engine: AudioEngine): Boolean {
-    if (engine is UnavailableAudioEngine) return false
-    val marker = nativeEngineMarkerClass ?: return false
-    return marker.isInstance(engine) && nativeDecoderSymbolsPresent
 }
 
 /**

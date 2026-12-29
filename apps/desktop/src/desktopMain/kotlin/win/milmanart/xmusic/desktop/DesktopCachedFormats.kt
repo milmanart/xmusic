@@ -19,7 +19,6 @@ import win.milmanart.xmusic.audio.probeCachedAudio
 import win.milmanart.xmusic.innertube.AudioFormat
 import win.milmanart.xmusic.innertube.StreamSupport
 import win.milmanart.xmusic.tr
-import java.nio.file.Files
 import java.nio.file.Path
 
 /**
@@ -81,8 +80,13 @@ internal val CACHED_FORMAT_KINDS: List<CachedFormatKind> = listOf(
     CachedFormatKind(OGG_VORBIS, "vorbis", "ogg", ""),
 )
 
-/** 3a baseline promised by the desktop build; HE is optional and labeled separately. */
-internal val DESKTOP_3A_BASELINE_KINDS: Set<Int> = setOf(WEBM_OPUS, MP4_LC)
+/** Actual supported 3b decoder matrix promised by the desktop build; optional HE is never part of it. */
+internal val DESKTOP_3B_SUPPORTED_KINDS: Set<Int> = setOf(
+    WEBM_OPUS, MP4_LC, ADTS_LC, WAV, FLAC, MP3, OGG_OPUS, OGG_VORBIS,
+)
+
+/** Backwards-compatible name for the expanded supported 3b baseline (HE remains optional and separately labeled). */
+internal val DESKTOP_3A_BASELINE_KINDS: Set<Int> = DESKTOP_3B_SUPPORTED_KINDS
 
 internal fun cachedFormatForKind(kind: Int): CachedFormatKind? = CACHED_FORMAT_KINDS.firstOrNull { it.kind == kind }
 
@@ -145,10 +149,9 @@ internal fun canonicalProbePath(path: Path, trustedRoot: Path? = null): Path {
             return realRoot
         }
     }
-    val parent = normalized.parent ?: return normalized
-    val realParent = runCatching { parent.toRealPath() }.getOrElse { parent }
-    val name = normalized.fileName ?: return realParent
-    return realParent.resolve(name)
+    // No filesystem lookup here: resolving the parent by path would follow a link before the probe's
+    // containment checks. Callers with a trusted private root pass it explicitly; others keep the normalized path.
+    return normalized
 }
 
 /** Public entry point using the native xcore cached-file probe (injected probe used by tests/internal callers). */
@@ -185,16 +188,9 @@ internal fun inspectCachedDetailed(
             PROBE_IO -> CachedFormatFailure.IO
             else -> CachedFormatFailure.INVALID
         }
-        // Older DLLs lack the new probe export; a real WebM/Opus file still validates through the legacy header
-        // check when the WebM bit is active. Never extends this fallback to AAC or any other container.
-        if (reason == CachedFormatFailure.RUNTIME_MISSING &&
-            (mask and WEBM_OPUS) != 0 &&
-            (expectedKind == null || expectedKind == WEBM_OPUS)
-        ) {
-            val legacy = inspectLegacyWebm(path, expectedNormalized ?: AudioFormat(codec = "opus", container = "webm", itag = 0), mask)
-            if (legacy is CachedInspectResult.Valid) return legacy
-            return CachedInspectResult.Failed(CachedFormatFailure.INVALID)
-        }
+        // No secondary legacy/header fallback here: generic runtime-missing (OOM, MF loss, portable stub)
+        // must stay temporarily unavailable. Confirmed missing-symbol structural fallback lives only in the
+        // native probe backend and requires the pinned private staging lease supplied by DesktopDownloads.
         return CachedInspectResult.Failed(reason)
     }
     val kind = result.kind
@@ -224,17 +220,17 @@ internal fun inspectCachedDetailed(
     )
 }
 
-/** Legacy WebM/Opus validation (EBML magic, A_OPUS track, no video track); never accepts any other format. */
-internal fun inspectLegacyWebm(path: Path, expected: AudioFormat, mask: Int): CachedInspectResult {
+/**
+ * Legacy header-only WebM/Opus validation for the synthetic/legacy seam. [header] must be read through a
+ * verified private-file lease by the caller; this helper never opens a path itself.
+ */
+internal fun inspectLegacyWebmHeader(header: ByteArray, expected: AudioFormat, mask: Int): CachedInspectResult {
     if ((mask and WEBM_OPUS) == 0) return CachedInspectResult.Failed(CachedFormatFailure.MASK_OFF)
     val normalized = normalizeStoredAudioFormat(expected)
         ?: return CachedInspectResult.Failed(CachedFormatFailure.FORMAT_MISMATCH)
     if (cachedKindForFormat(normalized) != WEBM_OPUS) {
         return CachedInspectResult.Failed(CachedFormatFailure.KIND_MISMATCH)
     }
-    val header = runCatching {
-        Files.newInputStream(path).use { input -> input.readNBytes(DesktopDownloads.HEADER_SCAN_BYTES) }
-    }.getOrNull() ?: return CachedInspectResult.Failed(CachedFormatFailure.IO)
     return if (isOpusWebmHeader(header)) {
         CachedInspectResult.Valid(normalized, legacy = true)
     } else {
@@ -244,9 +240,9 @@ internal fun inspectLegacyWebm(path: Path, expected: AudioFormat, mask: Int): Ca
 
 internal fun desktopFormatLabel(kind: Int): String = when (kind) {
     WEBM_OPUS -> "WebM/Opus"
-    MP4_LC -> "AAC"
-    MP4_HE -> "AAC HE"
-    ADTS_LC -> "AAC (ADTS)"
+    MP4_LC -> "MP4/AAC"
+    MP4_HE -> "MP4/AAC HE"
+    ADTS_LC -> "ADTS/AAC"
     WAV -> "PCM (WAV)"
     FLAC -> "FLAC"
     MP3 -> "MP3"
@@ -264,22 +260,39 @@ internal fun desktopFormatLabels(mask: Int, adapterAvailable: Boolean): List<Str
 internal fun desktopSupportedDetail(mask: Int): String =
     desktopActualFormatKinds(mask).joinToString(", ") { desktopFormatLabel(it.kind) }
 
-private fun missingBaselineKinds(mask: Int): List<CachedFormatKind> =
+internal fun missingBaselineKinds(mask: Int): List<CachedFormatKind> =
     CACHED_FORMAT_KINDS.filter { it.kind in DESKTOP_3A_BASELINE_KINDS && (mask and it.kind) == 0 }
+
+internal fun missingLocalFormatKinds(mask: Int): List<CachedFormatKind> =
+    missingBaselineKinds(mask).filter { (it.kind and (ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS)) != 0 }
 
 internal fun desktopBaselineComplete(mask: Int): Boolean = missingBaselineKinds(mask).isEmpty()
 
-/** Localized reduced-format notice; null when the full 3a baseline is available (or the legacy seam is active). */
+/**
+ * Localized reduced-format notice; null when the full supported 3b baseline is available (or the legacy seam is
+ * active). Stream-only loss keeps the dedicated AAC message; missing local decoders are reported separately.
+ */
 internal fun desktopFormatNotice(mask: Int, adapterAvailable: Boolean): String? {
     if (!adapterAvailable) return null
     val missing = missingBaselineKinds(mask)
     if (missing.isEmpty()) return null
-    val missingLabels = missing.joinToString(", ") { desktopFormatLabel(it.kind) }
     val webmOk = (mask and WEBM_OPUS) != 0
-    return if (missing.size == 1 && missing.single().kind == MP4_LC && webmOk) {
-        tr("AAC недоступен. Для потоков используется WebM/Opus", "AAC unavailable. Streams use WebM/Opus")
-    } else {
-        tr("Недоступные форматы: $missingLabels", "Unavailable formats: $missingLabels")
+    if (missing.size == 1 && missing.single().kind == MP4_LC && webmOk) {
+        return tr("AAC недоступен. Для потоков используется WebM/Opus", "AAC unavailable. Streams use WebM/Opus")
+    }
+    val missingLocal = missingLocalFormatKinds(mask)
+    val streamMissing = missing.filter { it.kind !in missingLocal.map { local -> local.kind }.toSet() }
+    val streamLabels = streamMissing.joinToString(", ") { desktopFormatLabel(it.kind) }
+    val localLabels = missingLocal.joinToString(", ") { desktopFormatLabel(it.kind) }
+    return when {
+        streamLabels.isNotEmpty() && localLabels.isNotEmpty() ->
+            tr(
+                "Недоступные форматы: $streamLabels; локальные декодеры: $localLabels",
+                "Unavailable formats: $streamLabels; local decoders: $localLabels",
+            )
+        localLabels.isNotEmpty() ->
+            tr("Недоступные локальные декодеры: $localLabels", "Unavailable local decoders: $localLabels")
+        else -> tr("Недоступные форматы: $streamLabels", "Unavailable formats: $streamLabels")
     }
 }
 

@@ -14,13 +14,19 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import win.milmanart.xmusic.audio.ADTS_LC
 import win.milmanart.xmusic.audio.CachedAudioProbe
+import win.milmanart.xmusic.audio.FLAC
+import win.milmanart.xmusic.audio.MP3
 import win.milmanart.xmusic.audio.MP4_HE
 import win.milmanart.xmusic.audio.MP4_LC
+import win.milmanart.xmusic.audio.OGG_OPUS
+import win.milmanart.xmusic.audio.OGG_VORBIS
 import win.milmanart.xmusic.audio.PROBE_INVALID
 import win.milmanart.xmusic.audio.PROBE_IO
 import win.milmanart.xmusic.audio.PROBE_RUNTIME_MISSING
 import win.milmanart.xmusic.audio.PROBE_UNSUPPORTED
+import win.milmanart.xmusic.audio.WAV
 import win.milmanart.xmusic.audio.WEBM_OPUS
 import win.milmanart.xmusic.innertube.AudioFormat
 import win.milmanart.xmusic.innertube.FileIdentity
@@ -1244,25 +1250,36 @@ class DesktopDownloadsFormatTest {
                 (inspectCachedDetailed(file, 0L, null, WEBM_OPUS, kindProbe(WEBM_OPUS, 48_000)) as CachedInspectResult.Failed).reason,
             )
 
-            // Old DLL fallback: WebM validates via legacy header only when probe runtime is missing; AAC stays missing.
-            val legacyWebm = inspectCachedDetailed(file, webm.size.toLong(), AudioFormat("opus", "webm", 0), WEBM_OPUS, kindProbe(0, 0, PROBE_RUNTIME_MISSING))
-            assertIs<CachedInspectResult.Valid>(legacyWebm)
+            // Generic runtime-missing (OOM, MF loss, portable stub) never falls back to path-based legacy headers,
+            // not even for WebM/unknown rows; that structural path lives only behind confirmed missing symbols.
+            val runtimeWebm = inspectCachedDetailed(file, webm.size.toLong(), AudioFormat("opus", "webm", 0), WEBM_OPUS, kindProbe(0, 0, PROBE_RUNTIME_MISSING))
+            val runtimeFailed = assertIs<CachedInspectResult.Failed>(runtimeWebm)
+            assertEquals(CachedFormatFailure.RUNTIME_MISSING, runtimeFailed.reason)
+            assertTrue(runtimeFailed.reason.isTemporarilyUnsupported)
             val legacyAac = inspectCachedDetailed(file, webm.size.toLong(), aacLc, MP4_LC, kindProbe(0, 0, PROBE_RUNTIME_MISSING))
             assertEquals(CachedFormatFailure.RUNTIME_MISSING, (legacyAac as CachedInspectResult.Failed).reason)
             val videoFile = dir.resolve("video.webm")
             Files.write(videoFile, webmOpus("v", 16) + "V_VP9".toByteArray())
             assertEquals(
-                CachedFormatFailure.INVALID,
+                CachedFormatFailure.RUNTIME_MISSING,
                 (inspectCachedDetailed(videoFile, Files.size(videoFile), AudioFormat("opus", "webm", 0), WEBM_OPUS, kindProbe(0, 0, PROBE_RUNTIME_MISSING)) as CachedInspectResult.Failed).reason,
             )
+            // Legacy header check is a pure helper over already-read verified bytes; it never opens a path.
+            val headerOk = inspectLegacyWebmHeader(webm, AudioFormat("opus", "webm", 0), WEBM_OPUS)
+            assertIs<CachedInspectResult.Valid>(headerOk)
+            assertIs<CachedInspectResult.Failed>(
+                inspectLegacyWebmHeader(webmOpus("v", 16) + "V_VP9".toByteArray(), AudioFormat("opus", "webm", 0), WEBM_OPUS),
+            )
 
-            // Probe path canonicalization resolves aliases (. / .. / short-path style) before the native probe.
+            // Probe path canonicalization normalizes aliases (. / ..) without following the parent through links;
+            // an explicit trusted root resolves only the root alias (8.3 short path) while keeping child components.
             val nested = dir.resolve("nested")
             Files.createDirectories(nested)
             val alias = nested.resolve("..").resolve("probe.bin")
-            assertEquals(file.toRealPath(), canonicalProbePath(alias))
+            assertEquals(file.toAbsolutePath().normalize(), canonicalProbePath(alias))
             assertTrue(canonicalProbePath(alias).isAbsolute)
             assertFalse(canonicalProbePath(alias).toString().contains(".."))
+            assertEquals(file.toRealPath(), canonicalProbePath(alias, dir))
 
             // Format availability and support bits map only real mask bits; HE stays off unless proven.
             assertEquals(WEBM_OPUS, formatRequiredKind(null))
@@ -1272,6 +1289,24 @@ class DesktopDownloadsFormatTest {
             val support = streamSupportForMask(WEBM_OPUS or MP4_LC)
             assertEquals(win.milmanart.xmusic.innertube.StreamSupport(aacLc = true, heAac = false), support)
             assertEquals(win.milmanart.xmusic.innertube.StreamSupport(aacLc = false, heAac = false), streamSupportForMask(WEBM_OPUS))
+
+            // Expanded 3b baseline excludes optional HE and labels MP4/AAC separately from ADTS/AAC.
+            assertFalse(MP4_HE in DESKTOP_3A_BASELINE_KINDS)
+            assertEquals(
+                setOf(WEBM_OPUS, MP4_LC, ADTS_LC, WAV, FLAC, MP3, OGG_OPUS, OGG_VORBIS),
+                DESKTOP_3A_BASELINE_KINDS,
+            )
+            val fullMask = WEBM_OPUS or MP4_LC or ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
+            assertTrue(desktopBaselineComplete(fullMask))
+            assertTrue(desktopBaselineComplete(fullMask or MP4_HE), "optional HE does not affect baseline completeness")
+            assertFalse(desktopBaselineComplete(0xfb), "0xfb lacks Vorbis and must be honestly degraded")
+            assertTrue(desktopFormatNotice(0xfb, adapterAvailable = true)!!.contains("Vorbis (Ogg)"))
+            assertFalse(desktopBaselineComplete(WEBM_OPUS or MP4_LC))
+            assertTrue(desktopFormatNotice(WEBM_OPUS or MP4_LC, adapterAvailable = true)!!.contains("Vorbis (Ogg)"))
+            assertEquals("MP4/AAC", desktopFormatLabel(MP4_LC))
+            assertEquals("ADTS/AAC", desktopFormatLabel(ADTS_LC))
+            assertEquals("MP4/AAC HE", desktopFormatLabel(MP4_HE))
+            assertTrue(desktopFormatLabel(MP4_LC) != desktopFormatLabel(ADTS_LC))
         } finally {
             deleteRecursively(dir)
         }

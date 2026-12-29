@@ -68,6 +68,7 @@ internal object WinAttributes {
 internal object WinFileFlags {
     const val GENERIC_READ = -2147483648 // 0x80000000
     const val GENERIC_WRITE = 0x40000000
+    const val FILE_LIST_DIRECTORY = 0x1
     const val FILE_READ_ATTRIBUTES = 0x80
     const val FILE_SHARE_READ = 0x1
     const val FILE_SHARE_WRITE = 0x2

@@ -4,13 +4,23 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import win.milmanart.xmusic.Lang
+import win.milmanart.xmusic.audio.ADTS_LC
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.CachedAudioProbe
+import win.milmanart.xmusic.audio.DecoderProbeBackend
 import win.milmanart.xmusic.audio.EngineEvent
 import win.milmanart.xmusic.audio.EngineStatus
+import win.milmanart.xmusic.audio.FLAC
+import win.milmanart.xmusic.audio.MP3
 import win.milmanart.xmusic.audio.MP4_LC
+import win.milmanart.xmusic.audio.OGG_OPUS
+import win.milmanart.xmusic.audio.OGG_VORBIS
 import win.milmanart.xmusic.audio.PlayState
+import win.milmanart.xmusic.audio.PROBE_INVALID
+import win.milmanart.xmusic.audio.PROBE_OK
+import win.milmanart.xmusic.audio.PROBE_RUNTIME_MISSING
+import win.milmanart.xmusic.audio.WAV
 import win.milmanart.xmusic.audio.WEBM_OPUS
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
@@ -42,6 +52,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DesktopWave3GraphTest {
+    private val fullKinds = WEBM_OPUS or MP4_LC or ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
+
     private fun tempDir(): Path = Files.createTempDirectory("xmusic-w3f-graph-test-")
 
     private fun deleteRecursively(dir: Path) {
@@ -162,7 +174,7 @@ class DesktopWave3GraphTest {
                     FileIdentity(videoId, 140, "aac", "mp4", "lc", data.size.toLong(), 0L, "seed-v1"),
                 )
             },
-            maskProvider = { WEBM_OPUS or MP4_LC },
+            maskProvider = { fullKinds },
             cachedProbe = { _, _ -> CachedAudioProbe(MP4_LC, 44_100, 2, 44_100, 0) },
         )
         try {
@@ -180,7 +192,7 @@ class DesktopWave3GraphTest {
         val dir = tempDir()
         try {
             seedAacProfile(dir, "aac-graph")
-            val mask = AtomicInteger(WEBM_OPUS or MP4_LC)
+            val mask = AtomicInteger(fullKinds)
             val providerCalls = AtomicInteger()
             val providerThreads = Collections.synchronizedList(ArrayList<String>())
             val callerThread = Thread.currentThread().name
@@ -220,7 +232,7 @@ class DesktopWave3GraphTest {
                 assertTrue(providerThreads.none { it == callerThread }, "initial probe runs off the caller thread")
                 assertEquals(StreamSupport(aacLc = true, heAac = false), streamSupportOf(graph.yt))
                 assertEquals(1L, graph.yt.streamSupportRevision)
-                assertEquals(WEBM_OPUS or MP4_LC, graph.decoderMask.value)
+                assertEquals(fullKinds, graph.decoderMask.value)
                 assertTrue(graph.decoderAdapterAvailable)
 
                 assertTrue(
@@ -228,7 +240,10 @@ class DesktopWave3GraphTest {
                     "OFFLINE_DOWNLOADS should be Ready with actual formats: ${graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)}",
                 )
                 val ready = assertIs<FeatureState.Ready>(graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS))
-                assertEquals("WebM/Opus, AAC", ready.detail)
+                assertEquals(
+                    "WebM/Opus, MP4/AAC, ADTS/AAC, PCM (WAV), FLAC, MP3, Opus (Ogg), Vorbis (Ogg)",
+                    ready.detail,
+                )
 
                 assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
                 graph.downloads.awaitIdle()
@@ -240,7 +255,7 @@ class DesktopWave3GraphTest {
                 graph.player.onDecoderFailure!!.invoke(AudioFormat("aac", "mp4", 140, 128, 44_100, "lc"))
                 assertTrue(awaitTrue { providerCalls.get() >= 2 }, "decoder failure triggers one off-UI re-probe")
                 delay(80)
-                assertEquals(WEBM_OPUS or MP4_LC, graph.decoderMask.value)
+                assertEquals(fullKinds, graph.decoderMask.value)
                 assertEquals(StreamSupport(aacLc = true, heAac = false), streamSupportOf(graph.yt))
                 assertEquals(revisionBefore, graph.yt.streamSupportRevision, "proven bit is not revoked by one corrupt file")
                 assertIs<FeatureState.Ready>(graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS))
@@ -263,9 +278,9 @@ class DesktopWave3GraphTest {
                 val degraded = assertIs<FeatureState.Degraded>(graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS))
                 assertEquals(ReasonCode.RUNTIME_MISSING, degraded.reasonCode)
                 assertTrue(degraded.message.contains("AAC"), degraded.message)
-                assertEquals("WebM/Opus", degraded.fallbackDetail)
+                assertTrue(degraded.fallbackDetail.contains("WebM/Opus"), degraded.fallbackDetail)
                 assertEquals(listOf("WebM/Opus"), desktopFormatLabels(graph.decoderMask.value, true))
-                assertTrue(desktopFormatNotice(graph.decoderMask.value, true)!!.contains("WebM/Opus"))
+                assertTrue(desktopFormatNotice(graph.decoderMask.value, true)!!.contains("MP4/AAC"))
 
                 // Saved AAC is not erased: it becomes unavailable in the store snapshot.
                 graph.downloads.awaitIdle()
@@ -662,6 +677,190 @@ class DesktopWave3GraphTest {
                 assertEquals(StreamSupport(aacLc = true, heAac = false), streamSupportOf(graph2.yt))
             } finally {
                 graph2.shutdownBlocking()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun missingProbeOnlyAndFactoryOnlyExportsUseLatchedZeroIoSnapshot() = runBlocking<Unit> {
+        // Mixed DLL: mask export is present, probeCachedAudio export is missing.
+        var probeOnlyProbeCalls = 0
+        val probeOnly = DecoderProbeBackend(
+            maskFn = { WEBM_OPUS or MP4_LC },
+            probeFn = { _, _, _ ->
+                probeOnlyProbeCalls++
+                throw UnsatisfiedLinkError("probeCachedAudio")
+            },
+            factoryProbeFn = { true },
+        )
+        val probeSnap = probeOnly.capabilitySnapshot()
+        assertEquals(DecoderCapabilitySnapshot(WEBM_OPUS, adapterAvailable = false), probeSnap)
+        assertTrue(probeOnly.disabled)
+        assertEquals(1, probeOnlyProbeCalls, "capability snapshot exercised probeJni once and latched")
+        assertEquals(WEBM_OPUS, probeOnly.mask())
+        assertTrue(probeOnly.capabilitySnapshot().mask == WEBM_OPUS)
+        assertEquals(1, probeOnlyProbeCalls, "latched missing probe symbol is not called again")
+
+        val dir = tempDir()
+        try {
+            var providerCalls = 0
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { FakeEngine() },
+                connectConfig = DesktopConnectConfig.Disabled,
+                solverFactory = { DesktopJsSolver(denoPath = null) },
+                youtubeSecretsFactory = { FakeSecretStore() },
+                innerTubeFactory = { http, prefs, solver -> FakeYt(http, prefs, solver) },
+                decoderCapabilityProvider = {
+                    providerCalls++
+                    probeOnly.capabilitySnapshot()
+                },
+            )
+            try {
+                assertEquals(1, providerCalls, "graph derives initial mask/adapter from one latched snapshot")
+                assertEquals(WEBM_OPUS, graph.decoderMask.value)
+                assertFalse(graph.decoderAdapterAvailable)
+                assertEquals(StreamSupport(aacLc = false, heAac = false), streamSupportOf(graph.yt))
+                assertEquals(0L, graph.yt.streamSupportRevision)
+                assertTrue(
+                    awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Ready },
+                    "probe-only missing falls back to legacy Local WebM/Opus",
+                )
+                assertEquals(
+                    "Local WebM/Opus",
+                    assertIs<FeatureState.Ready>(graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)).detail,
+                )
+            } finally {
+                graph.shutdownBlocking()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+
+        // Mixed DLL: both probe exports are present but the local factory export is missing.
+        var factoryProbeCalls = 0
+        val factoryOnly = DecoderProbeBackend(
+            maskFn = { fullKinds },
+            probeFn = { _, _, out ->
+                out[0] = WAV.toLong()
+                out[1] = 48_000L
+                out[2] = 2L
+                out[3] = 1_000L
+                PROBE_OK
+            },
+            factoryProbeFn = {
+                factoryProbeCalls++
+                throw UnsatisfiedLinkError("trackCreateCached")
+            },
+        )
+        val factorySnap = factoryOnly.capabilitySnapshot()
+        assertEquals(WEBM_OPUS or MP4_LC, factorySnap.mask, "local bits suppressed, WebM/MP4 stay usable")
+        assertTrue(factorySnap.adapterAvailable, "probe adapter remains ready when only local factory is missing")
+        assertFalse(factoryOnly.disabled)
+        assertTrue(factoryProbeCalls == 0 || factoryProbeCalls == 1)
+        val out = LongArray(4)
+        assertEquals(PROBE_RUNTIME_MISSING, factoryOnly.probe("C:\\x.wav", 100L, out))
+        assertTrue(out.all { it == 0L }, "stale local probe result must be cleared")
+
+        val dir2 = tempDir()
+        try {
+            var providerCalls = 0
+            val graph = DesktopGraph.create(
+                profileDir = dir2,
+                audioEngineFactory = { FakeEngine() },
+                connectConfig = DesktopConnectConfig.Disabled,
+                solverFactory = { DesktopJsSolver(denoPath = null) },
+                youtubeSecretsFactory = { FakeSecretStore() },
+                innerTubeFactory = { http, prefs, solver -> FakeYt(http, prefs, solver) },
+                decoderCapabilityProvider = {
+                    providerCalls++
+                    factoryOnly.capabilitySnapshot()
+                },
+            )
+            try {
+                assertEquals(1, providerCalls)
+                assertEquals(WEBM_OPUS or MP4_LC, graph.decoderMask.value)
+                assertTrue(graph.decoderAdapterAvailable)
+                assertEquals(StreamSupport(aacLc = true, heAac = false), streamSupportOf(graph.yt))
+                assertTrue(
+                    awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Degraded },
+                    "missing local decoders must be reported honestly: ${graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)}",
+                )
+                val degraded = assertIs<FeatureState.Degraded>(graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS))
+                assertEquals(ReasonCode.RUNTIME_MISSING, degraded.reasonCode)
+                assertEquals(listOf("WebM/Opus", "MP4/AAC"), desktopFormatLabels(graph.decoderMask.value, true))
+                assertTrue(desktopFormatNotice(graph.decoderMask.value, true)!!.contains("Vorbis (Ogg)"))
+                assertFalse(degraded.fallbackDetail.contains("Vorbis (Ogg)"))
+            } finally {
+                graph.shutdownBlocking()
+            }
+        } finally {
+            deleteRecursively(dir2)
+        }
+    }
+
+    @Test
+    fun explicitRefreshAndReprobeRestoreConfirmedCapabilityBits() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val mask = AtomicInteger(fullKinds)
+            val providerCalls = AtomicInteger()
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { FakeEngine() },
+                connectConfig = DesktopConnectConfig.Disabled,
+                solverFactory = { DesktopJsSolver(denoPath = null) },
+                youtubeSecretsFactory = { FakeSecretStore() },
+                innerTubeFactory = { http, prefs, solver -> FakeYt(http, prefs, solver) },
+                decoderMaskProvider = {
+                    providerCalls.incrementAndGet()
+                    mask.get()
+                },
+                decoderAdapterAvailable = { true },
+            )
+            try {
+                assertEquals(fullKinds, graph.decoderMask.value)
+                assertTrue(awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Ready })
+                val revisionBefore = graph.yt.streamSupportRevision
+
+                // Loss of a local decoder bit is reported through the expanded honest baseline.
+                val withoutVorbis = fullKinds and OGG_VORBIS.inv()
+                mask.set(withoutVorbis)
+                graph.player.onDecoderFailure!!.invoke(AudioFormat("vorbis", "ogg", 0, 0, 44_100, ""))
+                assertTrue(awaitTrue { graph.decoderMask.value == withoutVorbis })
+                assertTrue(awaitTrue { !graph.decoderReprobePending })
+                assertTrue(awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Degraded })
+                assertTrue(desktopFormatNotice(graph.decoderMask.value, true)!!.contains("Vorbis (Ogg)"))
+
+                // Explicit refresh restores a confirmed bit.
+                mask.set(fullKinds)
+                graph.refreshDecoderCapabilities()
+                assertTrue(awaitTrue { graph.decoderMask.value == fullKinds }, "explicit refresh restores confirmed capability")
+                assertTrue(awaitTrue { !graph.decoderReprobePending })
+                assertTrue(awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Ready })
+
+                // Explicit refresh also revokes when the fresh snapshot proves loss.
+                val withoutAac = fullKinds and MP4_LC.inv()
+                mask.set(withoutAac)
+                graph.refreshDecoderCapabilities()
+                assertTrue(awaitTrue { graph.decoderMask.value == withoutAac })
+                assertTrue(awaitTrue { !graph.decoderReprobePending })
+                assertTrue(awaitTrue { streamSupportOf(graph.yt) == StreamSupport(aacLc = false, heAac = false) })
+                assertTrue(awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Degraded })
+
+                // Failure-triggered reprobe no longer early-returns for an absent bit and restores confirmed support.
+                mask.set(fullKinds)
+                graph.player.onDecoderFailure!!.invoke(AudioFormat("aac", "mp4", 140, 128, 44_100, "lc"))
+                assertTrue(awaitTrue { graph.decoderMask.value == fullKinds }, "reprobe allows confirmed restoration")
+                assertTrue(awaitTrue { !graph.decoderReprobePending })
+                assertTrue(awaitTrue { streamSupportOf(graph.yt) == StreamSupport(aacLc = true, heAac = false) })
+                assertTrue(awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Ready })
+                assertTrue(graph.yt.streamSupportRevision > revisionBefore)
+                assertTrue(providerCalls.get() >= 4)
+            } finally {
+                graph.shutdownBlocking()
             }
         } finally {
             deleteRecursively(dir)

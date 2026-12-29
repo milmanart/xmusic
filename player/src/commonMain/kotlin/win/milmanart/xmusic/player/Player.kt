@@ -2620,11 +2620,10 @@ class Player(
         else -> tr("Не удалось воспроизвести трек", "Could not play this track")
     }
 
-    private fun notifyDecoderFailureIfAac(slot: Slot) {
+    /** Notifies the host for decoder failures of every format (not only AAC) so it can re-probe capabilities. */
+    private fun notifyDecoderFailure(slot: Slot) {
         val fmt = slot.format
-        if (fmt.codec.equals("aac", ignoreCase = true)) {
-            runCatching { onDecoderFailure?.invoke(fmt) }
-        }
+        runCatching { onDecoderFailure?.invoke(fmt) }
     }
 
     private suspend fun registerExhaustedFailure(
@@ -2686,7 +2685,7 @@ class Player(
         if (!slot.claimTerminal()) return
         val songId = slot.song.videoId
         val login = e is InnerTubeException && e.loginRequired
-        if (!login) notifyDecoderFailureIfAac(slot)
+        if (!login) notifyDecoderFailure(slot)
         preloadFailureDenial = currentOccurrence to songId
         dropNext()
         preloadFailureDenial = currentOccurrence to songId
@@ -2762,7 +2761,7 @@ class Player(
         val supportRev = slot.supportRevision
         val context = _ui.value.queueContext
         if (!isSlotActive(slot, occurrence, queueGen, epoch, sessionGen, supportRev, context)) return
-        notifyDecoderFailureIfAac(slot)
+        notifyDecoderFailure(slot)
         _ui.update { it.copy(badge = null, premium = false, details = null) }
         val downloadsContext = context == "downloads"
         if (slot.isLocal) {
