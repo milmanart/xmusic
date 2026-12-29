@@ -13,6 +13,7 @@ concurrency:
 env:
   ANDROID_HOME: /usr/local/lib/android/sdk
   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_AVD_HOME: /home/runner/.android/avd
   SYSTEM_IMAGE: system-images;android-36;google_apis;x86_64
   AVD_NAME: xmusic_api36
 
@@ -63,6 +64,7 @@ jobs:
             "emulator" \
             "$SYSTEM_IMAGE"
 
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$CLI_BIN/avdmanager" create avd \
             --force \
             --name "$AVD_NAME" \
@@ -73,9 +75,34 @@ jobs:
             --name "$AVD_NAME" \
             --package "$SYSTEM_IMAGE"
 
+          if [ ! -f "$ANDROID_AVD_HOME/$AVD_NAME.ini" ]; then
+            echo "AVD was not created at $ANDROID_AVD_HOME/$AVD_NAME.ini"
+            find "$HOME" "$ANDROID_HOME" -maxdepth 5 -iname "$AVD_NAME*" 2>/dev/null || true
+            exit 1
+          fi
+          echo "=== AVD ==="
+          ls -la "$ANDROID_AVD_HOME"
+
           echo "=== /dev/kvm ==="
           ls -l /dev/kvm || true
           groups || true
+
+      - name: Prepare ephemeral CI signing config
+        shell: bash
+        run: |
+          set -euo pipefail
+          sign_dir="$RUNNER_TEMP/xmusic-ci-signing"
+          mkdir -p "$sign_dir"
+          keytool -genkeypair -keystore "$sign_dir/ci.jks" \
+            -storepass ci-only-pass -keypass ci-only-pass -alias ci \
+            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=xMusic CI" >/dev/null 2>&1
+          cat > "$sign_dir/android.properties" <<EOF
+          storeFile=$sign_dir/ci.jks
+          storePassword=ci-only-pass
+          keyAlias=ci
+          keyPassword=ci-only-pass
+          EOF
+          echo "XMUSIC_SIGNING=$sign_dir/android.properties" >> "$GITHUB_ENV"
 
       - name: Build Android APK and run Android host unit tests
         shell: bash
@@ -87,6 +114,7 @@ jobs:
           systemProp.javax.net.ssl.trustStoreType=PKCS12
           EOF
           bash ./gradlew --console=plain --stacktrace \
+            "-Pxmusic.signing=$XMUSIC_SIGNING" \
             compileAndroidMain \
             testAndroidHostTest \
             :apps:android:testDebugUnitTest \
@@ -113,6 +141,7 @@ jobs:
           fi
 
       - name: Wait for Android boot
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
@@ -133,9 +162,10 @@ jobs:
           timeout 20s "$ADB" shell settings put global animator_duration_scale 0 || true
           timeout 20s "$ADB" shell wm dismiss-keyguard || true
           timeout 20s "$ADB" shell svc power stayon true || true
-          "$ADB" devices -l
+          timeout 25s "$ADB" devices -l
 
       - name: Run ADB application tests
+        timeout-minutes: 15
         shell: bash
         run: |
           python3 .github/scripts/android_adb_tests.py \
@@ -144,6 +174,7 @@ jobs:
 
       - name: Collect logs and stop emulator
         if: always()
+        timeout-minutes: 5
         shell: bash
         run: |
           mkdir -p results
@@ -168,7 +199,6 @@ jobs:
           retention-days: 14
           path: |
             results/**
-            apps/android/build/outputs/apk/debug/*.apk
             **/build/test-results/**/*.xml
             **/build/reports/tests/**
 
