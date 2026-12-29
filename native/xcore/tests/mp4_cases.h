@@ -72,6 +72,7 @@ struct Mp4Options {
     bool implicit_default_samples = false;
     bool leading_empty_fragment = false;
     int leading_free_boxes = 0;
+    int64_t leading_fragment_padding = 0;  // top-level free box before the first fragment (H2/H11 placement)
     std::vector<int> frag_counts;
     uint32_t stts_fixed_delta = 0;
     uint32_t sample_duration_override = 0;
@@ -831,6 +832,18 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         u32(fb, 8);
         raw(fb, "free");
         append(out, fb);
+    }
+    if (opt.leading_fragment_padding > 0) {
+        const uint32_t box_size = static_cast<uint32_t>(opt.leading_fragment_padding + 8);
+        if (static_cast<int64_t>(box_size) >= opt.leading_fragment_padding + 8) {
+            std::vector<uint8_t> pad(static_cast<size_t>(box_size), 0);
+            pad[0] = static_cast<uint8_t>(box_size >> 24);
+            pad[1] = static_cast<uint8_t>(box_size >> 16);
+            pad[2] = static_cast<uint8_t>(box_size >> 8);
+            pad[3] = static_cast<uint8_t>(box_size);
+            std::memcpy(pad.data() + 4, "free", 4);
+            append(out, pad);
+        }
     }
     // Now write fragments with actual absolute offsets.
     for (size_t fi = 0; fi < frags.size(); ++fi) {
