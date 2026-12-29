@@ -15,6 +15,9 @@ jobs:
     name: Build EXE, run desktop tests, smoke launch and upload artifacts
     runs-on: windows-latest
     timeout-minutes: 75
+    env:
+      TEMP: ${{ runner.temp }}
+      TMP: ${{ runner.temp }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -83,8 +86,12 @@ jobs:
       - name: Restore pinned legacy mobile reference
         shell: pwsh
         run: |
+          $pinned = "ee0647432ddeb3074f42023ca17d18821e19f67c"
           git fetch --depth=1 origin legacy/mobile
           if ($LASTEXITCODE -ne 0) { throw "git fetch legacy/mobile failed" }
+          $head = (git rev-parse FETCH_HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "git rev-parse FETCH_HEAD failed" }
+          if ($head -ne $pinned) { throw "legacy/mobile moved: expected $pinned but got $head" }
           New-Item -ItemType Directory -Force old | Out-Null
           git worktree add --detach old/xmusic-mobile FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { throw "git worktree add old/xmusic-mobile failed" }
@@ -98,6 +105,12 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\test-sync-mobile.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\sync-mobile.ps1 -Mode Check
+          exit $LASTEXITCODE
+
+      - name: Verify raw copy-mode mobile blobs
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\.github\scripts\verify-mobile-copy.ps1 -RepoRoot .
           exit $LASTEXITCODE
 
       - name: Build native xcore, run native tests and build SMTC bridge

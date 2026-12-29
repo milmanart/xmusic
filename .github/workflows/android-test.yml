@@ -131,6 +131,7 @@ jobs:
           fi
 
       - name: Wait for Android boot
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
@@ -151,9 +152,10 @@ jobs:
           timeout 20s "$ADB" shell settings put global animator_duration_scale 0 || true
           timeout 20s "$ADB" shell wm dismiss-keyguard || true
           timeout 20s "$ADB" shell svc power stayon true || true
-          "$ADB" devices -l
+          timeout 25s "$ADB" devices -l
 
       - name: Run ADB application tests
+        timeout-minutes: 15
         shell: bash
         run: |
           python3 .github/scripts/android_adb_tests.py \
@@ -162,6 +164,7 @@ jobs:
 
       - name: Collect logs and stop emulator
         if: always()
+        timeout-minutes: 5
         shell: bash
         run: |
           mkdir -p results
@@ -186,7 +189,6 @@ jobs:
           retention-days: 14
           path: |
             results/**
-            apps/android/build/outputs/apk/debug/*.apk
             **/build/test-results/**/*.xml
             **/build/reports/tests/**
 
