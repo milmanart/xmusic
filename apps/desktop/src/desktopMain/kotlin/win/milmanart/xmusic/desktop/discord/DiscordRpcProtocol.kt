@@ -61,10 +61,10 @@ object DiscordRpcProtocol {
     const val REQUEST_TIMEOUT_MS = 3_000L
     const val CLOSE_TIMEOUT_MS = 250L
 
-    private const val MAX_ENVELOPE_STRING = 256
-    private const val MAX_ENVELOPE_KEY = 64
-    private const val MAX_JSON_DEPTH = 64
-    private const val MAX_PAYLOAD_TOKENS = 64
+    internal const val MAX_ENVELOPE_STRING = 256
+    internal const val MAX_ENVELOPE_KEY = 64
+    internal const val MAX_JSON_DEPTH = 64
+    internal const val MAX_PAYLOAD_TOKENS = 64
 
     fun encodeFrame(frame: DiscordRpcFrame): ByteArray {
         if (frame.opcode !in OP_HANDSHAKE..OP_PONG) throw DiscordRpcProtocolException("opcode")
@@ -373,7 +373,7 @@ private class EnvelopeParser(private val bytes: ByteArray) {
     }
 
     private fun skipValue(depth: Int = 0) {
-        if (depth > MAX_JSON_DEPTH) throw DiscordRpcProtocolException("json_depth")
+        if (depth > DiscordRpcProtocol.MAX_JSON_DEPTH) throw DiscordRpcProtocolException("json_depth")
         skipWs()
         when (val b = peek()) {
             0x22 -> skipString()
@@ -471,13 +471,13 @@ private class EnvelopeParser(private val bytes: ByteArray) {
         while (true) {
             skipWs()
             if (peek() != 0x22) throw DiscordRpcProtocolException("json")
-            val key = readString(MAX_ENVELOPE_KEY)
+            val key = readString(DiscordRpcProtocol.MAX_ENVELOPE_KEY)
             skipWs()
             expectByte(0x3A)
             skipWs()
             if (key == "code") {
                 when (peek()) {
-                    0x22 -> code = readString(MAX_PAYLOAD_TOKENS)?.toIntOrNull()
+                    0x22 -> code = readString(DiscordRpcProtocol.MAX_PAYLOAD_TOKENS)?.toIntOrNull()
                     '-'.code, '+'.code -> code = readIntToken()
                     else -> {
                         if (peek() in '0'.code..'9'.code) code = readIntToken() else skipValue(depth)
@@ -517,14 +517,14 @@ private class EnvelopeParser(private val bytes: ByteArray) {
         while (true) {
             skipWs()
             if (peek() != 0x22) throw DiscordRpcProtocolException("json")
-            val key = readString(MAX_ENVELOPE_KEY)
+            val key = readString(DiscordRpcProtocol.MAX_ENVELOPE_KEY)
             skipWs()
             expectByte(0x3A)
             skipWs()
             when (key) {
-                "cmd" -> cmd = if (peek() == 0x22) readString(MAX_ENVELOPE_STRING) else { skipValue(); null }
-                "evt" -> evt = if (peek() == 0x22) readString(MAX_ENVELOPE_STRING) else { skipValue(); null }
-                "nonce" -> nonce = if (peek() == 0x22) readString(MAX_ENVELOPE_STRING) else { skipValue(); null }
+                "cmd" -> cmd = if (peek() == 0x22) readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING) else { skipValue(); null }
+                "evt" -> evt = if (peek() == 0x22) readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING) else { skipValue(); null }
+                "nonce" -> nonce = if (peek() == 0x22) readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING) else { skipValue(); null }
                 "success" -> success = readBoolean()
                 "error" -> {
                     if (peek() == 0x6E) {
