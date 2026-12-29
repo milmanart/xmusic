@@ -39,6 +39,7 @@ static int failures = 0;
 
 #include "local_fixtures.h"
 #include "local_cases.h"
+#include "webm_lacing_cases.h"
 
 static void test_intervals() {
     xc::IntervalSet s;
@@ -6809,6 +6810,7 @@ int main() {
     test_pcmstore_immutable_blocks();
     test_xf_track_lifetime();
     test_webm();
+    test_webm_lacing();
     test_track_seek();
     test_mid_cluster_lag();
     test_evicted_bytes_refetch();

@@ -329,6 +329,114 @@ bool cluster_end_from_store(const ByteStore& store, const WebmHeader& h, Cluster
     return true;
 }
 
+namespace {
+
+// RFC 9559 block lacing: 0 = none, 1 = Xiph, 2 = fixed-size, 3 = EBML-sized. The returned frames point
+// into `d`; any truncated header, invalid size/total or malformed delta rejects the whole block.
+constexpr size_t kMaxLaceFrameBytes = 1u << 20;
+constexpr size_t kMaxLacePayloadBytes = 16u * 1024u * 1024u;
+
+bool parse_block_frames(const uint8_t* d, size_t dn, int lacing,
+                        std::vector<std::pair<const uint8_t*, size_t>>* frames) {
+    frames->clear();
+    if (lacing == 0) {
+        if (dn == 0) return false;
+        frames->push_back({d, dn});
+        return true;
+    }
+    if (dn < 1) return false;  // missing frame count byte
+    const size_t count = static_cast<size_t>(d[0]) + 1;
+    size_t p = 1;
+    if (p >= dn) return false;  // no payload bytes after the lacing header start
+    std::vector<size_t> sizes;
+    sizes.reserve(count);
+    if (lacing == 1) {  // Xiph lacing
+        size_t used = 0;
+        for (size_t i = 0; i + 1 < count; ++i) {
+            size_t s = 0;
+            bool done = false;
+            while (p < dn) {
+                const uint8_t v = d[p++];
+                if (v > kMaxLaceFrameBytes - s) return false;
+                s += v;
+                if (v != 255) {
+                    done = true;
+                    break;
+                }
+            }
+            if (!done || s == 0) return false;
+            if (used > kMaxLacePayloadBytes - s) return false;
+            used += s;
+            sizes.push_back(s);
+        }
+        const size_t rem = dn - p;
+        if (used >= rem) return false;
+        const size_t last = rem - used;
+        if (last > kMaxLaceFrameBytes) return false;
+        sizes.push_back(last);
+    } else if (lacing == 2) {  // fixed-size lacing
+        const size_t total = dn - p;
+        if (total == 0 || total % count != 0) return false;
+        const size_t each = total / count;
+        if (each == 0 || each > kMaxLaceFrameBytes) return false;
+        sizes.assign(count, each);
+    } else if (lacing == 3) {  // EBML lacing
+        size_t used = 0;
+        int64_t prev = 0;
+        for (size_t i = 0; i + 1 < count; ++i) {
+            if (p >= dn) return false;
+            const uint8_t first = d[p];
+            if (first == 0) return false;
+            int l = 1;
+            uint8_t mask = 0x80;
+            while (l <= 8 && (first & mask) == 0) {
+                mask = static_cast<uint8_t>(mask >> 1);
+                ++l;
+            }
+            if (l > 8 || static_cast<size_t>(l) > dn - p) return false;
+            uint64_t raw = static_cast<uint64_t>(first & static_cast<uint8_t>(mask - 1));
+            for (int k = 1; k < l; ++k) raw = (raw << 8) | d[p + static_cast<size_t>(k)];
+            p += static_cast<size_t>(l);
+            if (raw == ((uint64_t(1) << (7 * l)) - 1)) return false;  // unknown/reserved vint
+            int64_t sz = 0;
+            if (i == 0) {
+                if (raw == 0 || raw > static_cast<uint64_t>(INT64_MAX)) return false;
+                sz = static_cast<int64_t>(raw);
+            } else {
+                const int64_t bias = (int64_t(1) << (7 * l - 1)) - 1;
+                if (raw > static_cast<uint64_t>(INT64_MAX)) return false;
+                const int64_t delta = static_cast<int64_t>(raw) - bias;
+                if ((delta > 0 && prev > INT64_MAX - delta) ||
+                    (delta < 0 && prev < INT64_MIN - delta)) {
+                    return false;
+                }
+                sz = prev + delta;
+            }
+            if (sz <= 0 || sz > static_cast<int64_t>(kMaxLaceFrameBytes)) return false;
+            prev = sz;
+            if (used > kMaxLacePayloadBytes - static_cast<size_t>(sz)) return false;
+            used += static_cast<size_t>(sz);
+            sizes.push_back(static_cast<size_t>(sz));
+        }
+        const size_t rem = dn - p;
+        if (used >= rem) return false;
+        const size_t last = rem - used;
+        if (last > kMaxLaceFrameBytes) return false;
+        sizes.push_back(last);
+    } else {
+        return false;
+    }
+    size_t off = p;
+    for (size_t s : sizes) {
+        if (s == 0 || s > dn - off) return false;
+        frames->push_back({d + off, s});
+        off += s;
+    }
+    return !frames->empty();
+}
+
+}  // namespace
+
 bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c) {
     ebml::Header eh;
     bool invalid = false;
@@ -345,16 +453,16 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
     int64_t prev_end = INT64_MIN;
     const long double samples_per_unit = static_cast<long double>(h.timecode_scale) * 48000.0L / 1.0e9L;
 
-    auto add_block = [&](const uint8_t* b, size_t bn, int64_t discard_ns) {
-        if (bn < 4) return;
+    auto add_block = [&](const uint8_t* b, size_t bn, int64_t discard_ns) -> bool {
+        if (bn < 4) return false;
         int tl = 0;
         for (int i = 0; i < 8; ++i) {
             if (b[0] & (0x80 >> i)) { tl = i + 1; break; }
         }
-        if (tl == 0 || bn < static_cast<size_t>(tl) + 3) return;
+        if (tl == 0 || bn < static_cast<size_t>(tl) + 3) return false;
         uint64_t track = b[0] & (0xFF >> tl);
         for (int i = 1; i < tl; ++i) track = (track << 8) | b[i];
-        if (track != h.track_number) return;
+        if (track != h.track_number) return true;  // another track's block is not an audio error
         int16_t rel = static_cast<int16_t>((b[tl] << 8) | b[tl + 1]);
         uint8_t flags = b[tl + 2];
         const uint8_t* d = b + tl + 3;
@@ -362,60 +470,7 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
         int lacing = (flags >> 1) & 3;
 
         std::vector<std::pair<const uint8_t*, size_t>> frames;
-        if (lacing == 0) {
-            frames.push_back({d, dn});
-        } else {
-            if (dn < 1) return;
-            int count = d[0] + 1;
-            size_t p = 1;
-            std::vector<size_t> sizes;
-            if (lacing == 1) {  // Xiph
-                for (int i = 0; i < count - 1; ++i) {
-                    size_t s = 0;
-                    while (p < dn) {
-                        uint8_t v = d[p++];
-                        s += v;
-                        if (v != 255) break;
-                    }
-                    sizes.push_back(s);
-                }
-            } else if (lacing == 3) {  // fixed
-                size_t each = (dn - 1) / static_cast<size_t>(count);
-                for (int i = 0; i < count - 1; ++i) sizes.push_back(each);
-            } else {  // EBML
-                auto vint = [&](bool is_signed, int64_t* v) -> bool {
-                    if (p >= dn) return false;
-                    int l = 0;
-                    for (int i = 0; i < 8; ++i) {
-                        if (d[p] & (0x80 >> i)) { l = i + 1; break; }
-                    }
-                    if (l == 0 || p + l > dn) return false;
-                    uint64_t u = d[p] & (0xFF >> l);
-                    for (int i = 1; i < l; ++i) u = (u << 8) | d[p + i];
-                    p += l;
-                    *v = is_signed ? static_cast<int64_t>(u) - ((int64_t(1) << (7 * l - 1)) - 1) : static_cast<int64_t>(u);
-                    return true;
-                };
-                int64_t s = 0;
-                if (!vint(false, &s)) return;
-                sizes.push_back(static_cast<size_t>(s));
-                for (int i = 1; i < count - 1; ++i) {
-                    int64_t diff = 0;
-                    if (!vint(true, &diff)) return;
-                    s += diff;
-                    if (s < 0) return;
-                    sizes.push_back(static_cast<size_t>(s));
-                }
-            }
-            size_t used = 0;
-            for (size_t s : sizes) used += s;
-            if (p + used > dn) return;
-            for (size_t s : sizes) {
-                frames.push_back({d + p, s});
-                p += s;
-            }
-            frames.push_back({d + p, dn - p});
-        }
+        if (!parse_block_frames(d, dn, lacing, &frames)) return false;
 
         int64_t units = (cluster_tc < 0 ? 0 : cluster_tc) + rel;
         // The grid is the first packet's real Opus frame length, not a hardcoded 20 ms: 10/5/2.5 ms streams
@@ -442,26 +497,50 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
             packets.back().trim_end = static_cast<int32_t>(std::min<int64_t>(trim, packets.back().frames));
         }
         prev_end = start;
+        return true;
     };
 
-    for_children(pay, pay_n, [&](uint32_t id, const uint8_t* p, size_t s) {
+    bool blocks_ok = true;
+    const bool children_ok = for_children(pay, pay_n, [&](uint32_t id, const uint8_t* p, size_t s) -> bool {
         if (id == ebml::kTimecode) {
             cluster_tc = static_cast<int64_t>(ebml::read_uint(p, s));
         } else if (id == ebml::kSimpleBlock) {
-            add_block(p, s, 0);
+            if (!add_block(p, s, 0)) {
+                blocks_ok = false;
+                return false;
+            }
         } else if (id == ebml::kBlockGroup) {
             const uint8_t* blk = nullptr;
             size_t blk_n = 0;
             int64_t discard = 0;
-            for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
-                if (cid == ebml::kBlock) { blk = q; blk_n = qs; }
-                else if (cid == ebml::kDiscardPadding) discard = ebml::read_sint(q, qs);
+            bool saw_block = false;
+            bool inner_ok = true;
+            const bool inner_children = for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) -> bool {
+                if (cid == ebml::kBlock) {
+                    if (saw_block) {
+                        inner_ok = false;
+                        return false;
+                    }
+                    blk = q;
+                    blk_n = qs;
+                    saw_block = true;
+                } else if (cid == ebml::kDiscardPadding) {
+                    discard = ebml::read_sint(q, qs);
+                }
                 return true;
             });
-            if (blk) add_block(blk, blk_n, discard);
+            if (!inner_children || !inner_ok || !saw_block || !add_block(blk, blk_n, discard)) {
+                blocks_ok = false;
+                return false;
+            }
         }
         return true;
     });
+    if (!children_ok || !blocks_ok) {
+        c->packets.clear();
+        c->parsed = true;
+        return false;
+    }
 
     if (cluster_tc >= 0) c->time_ms = h.ms_from_units(cluster_tc);
     c->packets = std::move(packets);
