@@ -527,7 +527,6 @@ class DesktopFolderImportTest {
             val available = copyFreeSpaceOverride ?: freeSpace(part.parent)
             if (available < data.size.toLong() + MusicFolderLimits.FREE_SPACE_HEADROOM_BYTES) throw FolderException(SaveIssue.SPACE)
             if (data.size.toLong() > minOf(limit, MusicFolderLimits.MAX_COPY_BYTES)) throw FolderException(SaveIssue.INVALID)
-            copyStarted?.complete(Unit)
             val channel = FileChannel.open(part, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
             try {
                 channel.write(ByteBuffer.wrap(data))
@@ -535,6 +534,9 @@ class DesktopFolderImportTest {
             } finally {
                 channel.close()
             }
+            // Signal only after the part file exists with its bytes; the test inspects the in-flight part
+            // while copy() is blocked on the gate below.
+            copyStarted?.complete(Unit)
             copyGate?.await(10, TimeUnit.SECONDS)
             checkCancelled()
             if (!stillCurrent()) throw FolderException(SaveIssue.INVALID)

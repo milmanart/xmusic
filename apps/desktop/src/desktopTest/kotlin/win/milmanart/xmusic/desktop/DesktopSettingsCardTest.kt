@@ -221,6 +221,7 @@ class DesktopSettingsCardTest {
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun onlyMatchingConfirmationShowsServerSuccess() {
+        Lang.set("ru")
         val base = DesktopHistoryStatus(persistent = true, enabled = false, generation = 6L)
         // Waiting for server: pending true, no confirmation yet.
         val pendingRu = desktopPersonalizationCard(

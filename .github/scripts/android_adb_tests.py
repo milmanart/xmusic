@@ -92,6 +92,21 @@ class AdbTester:
         self.shell("input", "keyevent", "82", check=False)
         for key in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
             self.shell("settings", "put", "global", key, "0", check=False)
+        # A cold emulator can surface "System UI isn't responding" ANR dialogs over the app; suppress them.
+        self.shell("settings", "put", "global", "hide_error_dialogs", "1", check=False)
+        self.shell("settings", "put", "secure", "anr_show_background", "0", check=False)
+        # The emulator has a hardware keyboard; never raise the soft IME (SearchPage autofocus) because it
+        # overlays/insets the bottom rail, and sending BACK to dismiss it on API 36 closes MainActivity.
+        self.shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "0", check=False)
+        # Belt and braces: disable every installed IME so autofocus cannot open a soft keyboard overlay.
+        ime_ids = [
+            line.strip()
+            for line in self.shell("ime", "list", "-s", check=False).splitlines()
+            if line.strip()
+        ]
+        for ime_id in ime_ids:
+            self.shell("ime", "disable", ime_id, check=False)
+        self.log("Disabled IMEs: " + (", ".join(ime_ids) if ime_ids else "none listed"))
         self.shell("wm", "dismiss-keyguard", check=False)
         self.shell("svc", "power", "stayon", "true", check=False)
         self.log("Emulator booted: " + self.shell("getprop", "ro.build.version.release", check=False))
@@ -105,13 +120,35 @@ class AdbTester:
         if "Success" not in out:
             raise RuntimeError(f"APK install did not report Success: {out[-1000:]}")
 
+    @staticmethod
+    def _resumed_lines(dump: str) -> list[str]:
+        return [
+            line for line in dump.splitlines()
+            if "mResumedActivity:" in line or "topResumedActivity=" in line or "topResumedActivity:" in line
+        ]
+
+    @staticmethod
+    def _main_activity_resumed(resumed: list[str]) -> bool:
+        exact_component = re.compile(r"(?:^|\s)win\.milmanart\.xmusic/\.app\.MainActivity(?:[\s}]|$)")
+        return any(exact_component.search(line) for line in resumed)
+
     def launch(self) -> None:
         self.log("Launching MainActivity")
         self.run("logcat", "-c", check=False)
-        out = self.shell("am", "start", "-W", "-n", ACTIVITY, timeout=90)
+        # Do not rely on `am start -W` Status: on a cold emulator the first launch can exceed its
+        # built-in wait and report Status: timeout even though the activity is coming up normally.
+        out = self.shell("am", "start", "-n", ACTIVITY, timeout=90, check=False)
         self.log("Launch output: " + " | ".join(line.strip() for line in out.splitlines() if line.strip()))
-        if "Status: ok" not in out:
-            raise RuntimeError(f"MainActivity did not start successfully:\n{out}")
+        deadline = time.time() + 60
+        resumed: list[str] = []
+        while time.time() < deadline:
+            dump = self.shell("dumpsys", "activity", "activities", check=False)
+            resumed = self._resumed_lines(dump)
+            if self._main_activity_resumed(resumed):
+                break
+            time.sleep(1.5)
+        else:
+            raise RuntimeError(f"MainActivity did not become the resumed activity: {resumed[:5]}")
         time.sleep(2.0)
         self.assert_process_alive()
 
@@ -204,6 +241,19 @@ class AdbTester:
                     return node
         return None
 
+    def keyboard_shown(self) -> bool:
+        out = self.shell("dumpsys", "input_method", check=False)
+        return any(marker in out for marker in ("mInputShown=true", "mIsInputViewShown=true"))
+
+    def hide_keyboard(self) -> None:
+        for _ in range(3):
+            if not self.keyboard_shown():
+                return
+            self.shell("input", "keyevent", "4")
+            time.sleep(0.6)
+        if self.keyboard_shown():
+            raise RuntimeError("Soft keyboard did not hide")
+
     def tap_node(self, node: dict, label: str) -> None:
         left, top, right, bottom = node["box"]
         x = (left + right) // 2
@@ -211,6 +261,8 @@ class AdbTester:
         self.log(f"Tapping {label} at ({x},{y}) box={node['bounds']}")
         self.shell("input", "tap", str(x), str(y))
         time.sleep(1.5)
+        if self.keyboard_shown():
+            self.log("WARNING: soft keyboard is visible after tap (nav taps may be obscured)")
         self.assert_process_alive()
 
     def dismiss_first_run_dialog(self) -> bool:
@@ -225,12 +277,28 @@ class AdbTester:
         self.tap_node(button, "Focus dialog No")
         return True
 
-    def wait_for_nav(self, timeout_s: int = 15) -> list[dict]:
+    def dismiss_system_anr_dialog(self, nodes: list[dict]) -> bool:
+        all_text = " ".join(n["text"] + " " + n["content-desc"] for n in nodes).casefold()
+        if not any(marker in all_text for marker in ("isn't responding", "not responding", "не отвечает")):
+            return False
+        button = self._find_by_labels(nodes, ["Wait", "Ожидать"])
+        if button is None or not button["box"]:
+            return False
+        left, top, right, bottom = button["box"]
+        x, y = (left + right) // 2, (top + bottom) // 2
+        self.log(f"Dismissing system ANR dialog via Wait at ({x},{y})")
+        self.shell("input", "tap", str(x), str(y))
+        time.sleep(1.5)
+        return True
+
+    def wait_for_nav(self, timeout_s: int = 30) -> list[dict]:
         deadline = time.time() + timeout_s
         last_nodes: list[dict] = []
         while time.time() < deadline:
             nodes = self.dump_ui("ready")
             last_nodes = nodes
+            if self.dismiss_system_anr_dialog(nodes):
+                continue
             labels_found = sum(1 for labels in NAV_LABELS.values() if self._find_by_labels(nodes, labels))
             if labels_found >= 3:
                 return nodes
@@ -255,16 +323,14 @@ class AdbTester:
     def check_focus(self, name: str) -> None:
         dump = self.shell("dumpsys", "activity", "activities", check=False)
         (self.out_dir / f"activities-{name}.txt").write_text(dump, encoding="utf-8")
-        resumed = [
-            line for line in dump.splitlines()
-            if "mResumedActivity:" in line or "topResumedActivity=" in line or "topResumedActivity:" in line
-        ]
-        exact_component = re.compile(r"(?:^|\s)win\.milmanart\.xmusic/\.app\.MainActivity(?:[\s}]|$)")
-        if not any(exact_component.search(line) for line in resumed):
+        resumed = self._resumed_lines(dump)
+        if not self._main_activity_resumed(resumed):
             raise RuntimeError(
                 f"MainActivity is not the resumed activity ({name}). Resumed lines: {resumed[:5]}"
             )
-        if "ANR in win.milmanart.xmusic" in dump or "Application Not Responding" in dump:
+        # Only xMusic's own ANR matters here. A cold emulator can surface "Application Not Responding"
+        # dialogs for system packages (systemui, gms, phone) that appear in the same activity dump.
+        if "ANR in win.milmanart.xmusic" in dump or "Application Not Responding: win.milmanart.xmusic" in dump:
             raise RuntimeError("ANR detected for xMusic")
 
     def assert_page_markers(self, name: str, required_any: list[list[str]]) -> None:
@@ -324,11 +390,6 @@ class AdbTester:
         ))
         self.screenshot("02-home")
 
-        self.tap_nav("search", "03-search")
-        self.check_focus("search")
-        self.screenshot("04-search")
-        self.assert_page_markers("search", [["Поиск по каталогу", "Search the catalog"]])
-
         self.tap_nav("library", "05-library")
         self.check_focus("library")
         self.screenshot("06-library")
@@ -343,6 +404,13 @@ class AdbTester:
         self.check_focus("home")
         self.screenshot("10-home-again")
         self.assert_page_markers("home", [["Для вас", "For you", "Навигатор", "Explore"]])
+
+        # SearchPage auto-focuses its field and may raise the soft IME, which covers the bottom rail
+        # on API 36 (sending BACK closes MainActivity). Visit it last so no further nav taps are needed.
+        self.tap_nav("search", "03-search")
+        self.check_focus("search")
+        self.screenshot("04-search")
+        self.assert_page_markers("search", [["Поиск по каталогу", "Search the catalog"]])
 
         self.assert_process_alive()
         self.check_logcat()

@@ -314,6 +314,9 @@ class FocusHostCoreTest {
     fun acB2_4_needOncePerIntervalAndOutputResumesOnBytes() = runBlocking {
         val h = Harness(total = 3 * STEP)
         try {
+            // Install the real send clock before the loop starts: the initial gap request can be sent
+            // before feed() returns, and polling-observation time lags under parallel Gradle load.
+            h.link.stampClock = { h.now() }
             val gapStart = 2 * STEP + 1_000
             val gapEnd = gapStart + 5_000
             h.sourceConfig = { it.gap = gapStart until gapEnd }
@@ -323,9 +326,9 @@ class FocusHostCoreTest {
             h.awaitLoop()
             h.feed(to = gapEnd)
 
-            h.link.stampClock = { h.now() }
-            waitUntil(what = "three job.need") { h.messages("job.need").size >= 3 }
-            // Real send timestamps, not polling-observation time (which can lag under parallel Gradle load).
+            waitUntil(what = "three stamped job.need") {
+                h.link.stampedCtrl.value.count { it.second.strOf("t") == "job.need" } >= 3
+            }
             val seen = h.link.stampedCtrl.value.filter { it.second.strOf("t") == "job.need" }
             assertTrue(seen.size >= 3, "expected at least three stamped job.need messages, got ${seen.size}")
             for (i in 1 until seen.size) {
@@ -589,7 +592,9 @@ class FocusHostCoreTest {
             assertEquals(1, h.core.peers)
             assertTrue(h.messages("host.state").isNotEmpty(), "host.state on open")
             assertTrue(h.messages("host.state").first().strOf("t") == "host.state")
-            waitUntil(what = "the idle peer is closed") { h.link.closed.value }
+            // closePeerLocked() closes the link before removing the peer/counting it out: wait for both.
+            waitUntil(what = "the idle peer is closed") { h.link.closed.value && h.core.peers == 0 }
+            assertTrue(h.link.closed.value)
             assertEquals(0, h.core.peers)
 
             val second = HostTestLink()
@@ -597,8 +602,9 @@ class FocusHostCoreTest {
             h.awaitLoop()
             assertEquals(1, h.core.peers)
             second.state.value = LinkState.FAILED
-            waitUntil(what = "a failed link is dropped") { h.core.peers == 0 }
+            waitUntil(what = "a failed link is dropped") { second.closed.value && h.core.peers == 0 }
             assertTrue(second.closed.value)
+            assertEquals(0, h.core.peers)
         } finally {
             h.close()
         }

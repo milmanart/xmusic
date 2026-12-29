@@ -222,22 +222,24 @@ private fun runDesktopApp(
             val lock = try {
                 SingleInstanceLock(runProfile.dir)
             } catch (t: Throwable) {
-                showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"))
+                showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"), t)
                 exitCode = 1
                 null
             }
             if (lock == null) {
                 proceed = false
             } else {
+                var acquireError: Throwable? = null
                 val acquired: Boolean? = try {
                     lock.tryAcquire()
                 } catch (t: Throwable) {
+                    acquireError = t
                     null
                 }
                 when (acquired) {
                     null -> {
                         runCatching { lock.close() }
-                        showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"))
+                        showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"), acquireError)
                         exitCode = 1
                         proceed = false
                     }
@@ -264,7 +266,7 @@ private fun runDesktopApp(
                     )
                 }
             } catch (t: Throwable) {
-                showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
+                showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"), t)
                 exitCode = 1
                 null
             }
@@ -287,14 +289,14 @@ private fun runDesktopApp(
                         )
                     }
                 } catch (t: Throwable) {
-                    showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
+                    showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"), t)
                     exitCode = 1
                 }
             }
         }
     } catch (t: Throwable) {
         if (exitCode == 0) exitCode = 1
-        showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
+        showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"), t)
     } finally {
         // One guarded cleanup path for UI close, startup failure, hook and normal return.
         val g = graph
@@ -353,8 +355,9 @@ private fun runDesktopApp(
     return exitCode
 }
 
-private fun showStartupFailure(message: String) {
+private fun showStartupFailure(message: String, cause: Throwable? = null) {
     System.err.println(message)
+    cause?.printStackTrace(System.err)
     System.err.flush()
 }
 
@@ -1036,8 +1039,20 @@ internal fun loadWindowIcon(): Painter? = runCatching {
 internal fun configureWindowsTrustStore() {
     if (DesktopOs.current() != DesktopOs.WINDOWS) return
     val key = "javax.net.ssl.trustStoreType"
-    if (System.getProperty(key).isNullOrBlank()) {
-        System.setProperty(key, "Windows-ROOT")
+    val current = System.getProperty(key)?.trim().orEmpty()
+    if (current.isNotEmpty() && !current.equals("Windows-ROOT", ignoreCase = true)) return
+    val available = try {
+        java.security.KeyStore.getInstance("Windows-ROOT").load(null, null)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+    if (available) {
+        if (current.isEmpty()) System.setProperty(key, "Windows-ROOT")
+    } else if (current.equals("Windows-ROOT", ignoreCase = true)) {
+        // Trimmed packaged runtimes can lack jdk.crypto.mscapi: fall back to the default trust store instead of
+        // failing every HTTPS client (and startup) with "Windows-ROOT not found".
+        System.clearProperty(key)
     }
 }
 
