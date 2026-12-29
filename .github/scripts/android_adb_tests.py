@@ -390,11 +390,6 @@ class AdbTester:
         ))
         self.screenshot("02-home")
 
-        self.tap_nav("search", "03-search")
-        self.check_focus("search")
-        self.screenshot("04-search")
-        self.assert_page_markers("search", [["Поиск по каталогу", "Search the catalog"]])
-
         self.tap_nav("library", "05-library")
         self.check_focus("library")
         self.screenshot("06-library")
@@ -409,6 +404,13 @@ class AdbTester:
         self.check_focus("home")
         self.screenshot("10-home-again")
         self.assert_page_markers("home", [["Для вас", "For you", "Навигатор", "Explore"]])
+
+        # SearchPage auto-focuses its field and may raise the soft IME, which covers the bottom rail
+        # on API 36 (sending BACK closes MainActivity). Visit it last so no further nav taps are needed.
+        self.tap_nav("search", "03-search")
+        self.check_focus("search")
+        self.screenshot("04-search")
+        self.assert_page_markers("search", [["Поиск по каталогу", "Search the catalog"]])
 
         self.assert_process_alive()
         self.check_logcat()
