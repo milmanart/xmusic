@@ -5114,7 +5114,7 @@ static void test_w3a_fix4_webm_probe() {
             }
             // Invalid Opus duration and malformed block after valid audio reject the cluster.
             probe_cluster_case(L"m9-invalid-opus.webm",
-                               cl({blk(0, {0xF8, 0, 0, 0x77, 0x9B, 0x3F})}), false);
+                               cl({blk(0, {0x77, 0x9B, 0x3F})}), false);
             {
                 std::vector<uint8_t> good = {1};
                 good.insert(good.end(), o3.begin(), o3.end());
