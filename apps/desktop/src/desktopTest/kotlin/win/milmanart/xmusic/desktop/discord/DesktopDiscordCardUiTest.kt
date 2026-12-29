@@ -17,6 +17,7 @@ import win.milmanart.xmusic.ui.ShortcutState
 import win.milmanart.xmusic.ui.XTheme
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DesktopDiscordCardUiTest {
