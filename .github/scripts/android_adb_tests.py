@@ -204,6 +204,19 @@ class AdbTester:
                     return node
         return None
 
+    def keyboard_shown(self) -> bool:
+        out = self.shell("dumpsys", "input_method", check=False)
+        return any(marker in out for marker in ("mInputShown=true", "mIsInputViewShown=true"))
+
+    def hide_keyboard(self) -> None:
+        for _ in range(3):
+            if not self.keyboard_shown():
+                return
+            self.shell("input", "keyevent", "4")
+            time.sleep(0.6)
+        if self.keyboard_shown():
+            raise RuntimeError("Soft keyboard did not hide")
+
     def tap_node(self, node: dict, label: str) -> None:
         left, top, right, bottom = node["box"]
         x = (left + right) // 2
@@ -211,6 +224,9 @@ class AdbTester:
         self.log(f"Tapping {label} at ({x},{y}) box={node['bounds']}")
         self.shell("input", "tap", str(x), str(y))
         time.sleep(1.5)
+        # SearchPage auto-focuses its field; the IME overlays/insets the bottom rail and would swallow
+        # the next navigation tap (and its window is not part of the app's UI hierarchy dump).
+        self.hide_keyboard()
         self.assert_process_alive()
 
     def dismiss_first_run_dialog(self) -> bool:

@@ -314,6 +314,9 @@ class FocusHostCoreTest {
     fun acB2_4_needOncePerIntervalAndOutputResumesOnBytes() = runBlocking {
         val h = Harness(total = 3 * STEP)
         try {
+            // Install the real send clock before the loop starts: the initial gap request can be sent
+            // before feed() returns, and polling-observation time lags under parallel Gradle load.
+            h.link.stampClock = { h.now() }
             val gapStart = 2 * STEP + 1_000
             val gapEnd = gapStart + 5_000
             h.sourceConfig = { it.gap = gapStart until gapEnd }
@@ -323,9 +326,9 @@ class FocusHostCoreTest {
             h.awaitLoop()
             h.feed(to = gapEnd)
 
-            h.link.stampClock = { h.now() }
-            waitUntil(what = "three job.need") { h.messages("job.need").size >= 3 }
-            // Real send timestamps, not polling-observation time (which can lag under parallel Gradle load).
+            waitUntil(what = "three stamped job.need") {
+                h.link.stampedCtrl.value.count { it.second.strOf("t") == "job.need" } >= 3
+            }
             val seen = h.link.stampedCtrl.value.filter { it.second.strOf("t") == "job.need" }
             assertTrue(seen.size >= 3, "expected at least three stamped job.need messages, got ${seen.size}")
             for (i in 1 until seen.size) {
