@@ -320,7 +320,8 @@ class DesktopAccountRuntimeTest {
                 runtime.restoreOnce()
                 assertEquals(1, store.getCalls.get(), "secrets restored exactly once")
                 assertEquals(1, yt.setCookieCalls.get(), "cookie applied exactly once")
-                assertEquals(1, yt.accountCalls.get())
+                // The account/premium refresh is launched asynchronously after the state flips to loading.
+                assertTrue(awaitTrue { yt.accountCalls.get() == 1 }, "account info requested exactly once")
                 assertTrue(runtime.youtubeCapability() == FeatureState.Probing)
                 yt.probeResult = true
                 gate.complete(Unit)
