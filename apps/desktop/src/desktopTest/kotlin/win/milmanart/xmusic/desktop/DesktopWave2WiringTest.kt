@@ -415,6 +415,10 @@ class DesktopWave2WiringTest {
                 youtubeSecretsFactory = { FakeSecretStore() },
                 innerTubeFactory = { http, prefs, solver -> FakeGraphYt(http, prefs, solver) },
             )
+            // DesktopGraph.create refreshes AppLanguage from the temp profile (system default); pin Russian here
+            // so the localized-message refresh assertion is independent of the runner locale.
+            Lang.set("ru")
+            graph.refreshCapabilitiesForLanguage()
             try {
                 val eq = graph.capabilities.get(FeatureKey.EQUALIZER)
                 assertIs<FeatureState.Unavailable>(eq)
