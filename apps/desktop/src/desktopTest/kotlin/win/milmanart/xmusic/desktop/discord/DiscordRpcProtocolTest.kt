@@ -1,0 +1,454 @@
+package win.milmanart.xmusic.desktop.discord
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import win.milmanart.xmusic.Lang
+import win.milmanart.xmusic.tr
+import java.nio.charset.StandardCharsets
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class DiscordRpcProtocolTest {
+    private fun parse(bytes: ByteArray): JsonObject =
+        Json.parseToJsonElement(String(bytes, StandardCharsets.UTF_8)).jsonObject
+
+    private fun countScalars(text: String): Int {
+        var index = 0
+        var count = 0
+        while (index < text.length) {
+            val ch = text[index]
+            val pair = Character.isHighSurrogate(ch) && index + 1 < text.length && Character.isLowSurrogate(text[index + 1])
+            index += if (pair) 2 else 1
+            count++
+        }
+        return count
+    }
+
+    @Test
+    fun frameEncodingIsLittleEndianAndBounded() {
+        val payload = ByteArray(300) { (it % 251).toByte() }
+        val encoded = DiscordRpcProtocol.encodeFrame(DiscordRpcFrame(DiscordRpcProtocol.OP_FRAME, payload))
+        assertEquals(8 + 300, encoded.size)
+        assertEquals(1, encoded[0].toInt() and 0xFF)
+        assertEquals(0, encoded[1].toInt() and 0xFF)
+        assertEquals(0, encoded[3].toInt() and 0xFF)
+        assertEquals(0x2C, encoded[4].toInt() and 0xFF)
+        assertEquals(0x01, encoded[5].toInt() and 0xFF)
+        assertEquals(0, encoded[6].toInt() and 0xFF)
+        assertEquals(0, encoded[7].toInt() and 0xFF)
+        assertEquals(DiscordRpcHeader(1, 300), DiscordRpcProtocol.decodeHeader(encoded.copyOfRange(0, 8)))
+        assertTrue(encoded.copyOfRange(8, encoded.size).contentEquals(payload))
+
+        val maxPayload = ByteArray(DiscordRpcProtocol.MAX_FRAME_BYTES) { 0x41 }
+        val maxFrame = DiscordRpcFrame(DiscordRpcProtocol.OP_FRAME, maxPayload)
+        assertEquals(8 + DiscordRpcProtocol.MAX_FRAME_BYTES, DiscordRpcProtocol.encodeFrame(maxFrame).size)
+        assertFailsWith<DiscordRpcProtocolException> {
+            DiscordRpcProtocol.encodeFrame(DiscordRpcProtocol.OP_FRAME, ByteArray(DiscordRpcProtocol.MAX_FRAME_BYTES + 1))
+        }
+        // Header advertising 65537 bytes must be rejected before allocating a payload.
+        assertFailsWith<DiscordRpcProtocolException> {
+            DiscordRpcProtocol.decodeHeader(byteArrayOf(1, 0, 0, 0, 0x01, 0x00, 0x01, 0x00))
+        }
+        assertFailsWith<DiscordRpcProtocolException> {
+            DiscordRpcProtocol.decodeHeader(byteArrayOf(1, 0, 0, 0, 0x00, 0x00, 0x00)) // short header
+        }
+    }
+
+    @Test
+    fun frameAccumulatorHandlesPartialChunksAndOversizeRejection() {
+        val first = DiscordRpcFrame(
+            DiscordRpcProtocol.OP_HANDSHAKE,
+            """{"v":1,"client_id":"1576693200893120772"}""".toByteArray(StandardCharsets.UTF_8),
+        )
+        val second = DiscordRpcFrame(
+            DiscordRpcProtocol.OP_FRAME,
+            """{"cmd":"DISPATCH","evt":"READY","data":{"secret":"ignored"}}""".toByteArray(StandardCharsets.UTF_8),
+        )
+        val wire = DiscordRpcProtocol.encodeFrame(first) + DiscordRpcProtocol.encodeFrame(second)
+        val accumulator = DiscordRpcFrameAccumulator()
+        val frames = ArrayList<DiscordRpcFrame>()
+        var index = 0
+        var step = 1
+        while (index < wire.size) {
+            val count = minOf(step, wire.size - index)
+            frames += accumulator.feed(wire, index, count)
+            index += count
+            step = if (step >= 5) 1 else step + 1
+        }
+        assertEquals(listOf(first, second), frames)
+        assertTrue(DiscordRpcFrameAccumulator().feed(ByteArray(0)).isEmpty())
+
+        val oversizeHeader = byteArrayOf(1, 0, 0, 0, 0x01, 0x00, 0x01, 0x00)
+        assertFailsWith<DiscordRpcProtocolException> {
+            DiscordRpcFrameAccumulator().feed(oversizeHeader)
+        }
+    }
+
+    @Test
+    fun handshakeRequestsClearCloseAndPongUseMinimalCommands() {
+        val handshake = DiscordRpcProtocol.buildHandshake(DiscordPolicy.BUNDLED_XMUSIC_APP_ID)
+        assertEquals(DiscordRpcProtocol.OP_HANDSHAKE, handshake.opcode)
+        val hsJson = parse(handshake.payload)
+        assertEquals("1", hsJson["v"]!!.jsonPrimitive.content)
+        assertEquals(DiscordPolicy.BUNDLED_XMUSIC_APP_ID, hsJson["client_id"]!!.jsonPrimitive.content)
+        assertFailsWith<DiscordRpcProtocolException> { DiscordRpcProtocol.buildHandshake("0") }
+        assertFailsWith<DiscordRpcProtocolException> { DiscordRpcProtocol.buildHandshake("1576693200893120772 ") }
+
+        val activity = Json.parseToJsonElement("""{"type":2,"details":"Song","state":"Artist"}""").jsonObject
+        val request = DiscordRpcProtocol.buildSetActivity(pid = 1234L, activity = activity, nonce = "n1")
+        assertEquals(DiscordRpcProtocol.OP_FRAME, request.opcode)
+        val requestJson = parse(request.payload)
+        assertEquals("SET_ACTIVITY", requestJson["cmd"]!!.jsonPrimitive.content)
+        assertEquals("n1", requestJson["nonce"]!!.jsonPrimitive.content)
+        val args = requestJson["args"]!!.jsonObject
+        assertEquals("1234", args["pid"]!!.jsonPrimitive.content)
+        assertEquals(activity, args["activity"]!!.jsonObject)
+        assertFalse(requestJson.containsKey("evt"))
+        assertFalse(requestJson.containsKey("access_token"))
+
+        val clear = DiscordRpcProtocol.buildSetActivityClear(pid = 4321L, nonce = "n2")
+        val clearJson = parse(clear.payload)
+        assertEquals("SET_ACTIVITY", clearJson["cmd"]!!.jsonPrimitive.content)
+        assertEquals("n2", clearJson["nonce"]!!.jsonPrimitive.content)
+        val clearArgs = clearJson["args"]!!.jsonObject
+        assertEquals("4321", clearArgs["pid"]!!.jsonPrimitive.content)
+        assertFalse(clearArgs.containsKey("activity"))
+
+        val close = DiscordRpcProtocol.buildClose(DiscordPolicy.BUNDLED_XMUSIC_APP_ID)
+        assertEquals(DiscordRpcProtocol.OP_CLOSE, close.opcode)
+        assertEquals(DiscordPolicy.BUNDLED_XMUSIC_APP_ID, parse(close.payload)["client_id"]!!.jsonPrimitive.content)
+        val pong = DiscordRpcProtocol.buildPong(byteArrayOf(1, 2, 3))
+        assertEquals(DiscordRpcProtocol.OP_PONG, pong.opcode)
+        assertTrue(pong.payload.contentEquals(byteArrayOf(1, 2, 3)))
+
+        assertFailsWith<DiscordRpcProtocolException> { DiscordRpcProtocol.buildSetActivity(0L, activity, "n") }
+        assertFailsWith<DiscordRpcProtocolException> { DiscordRpcProtocol.buildSetActivity(1L, activity, " ") }
+    }
+
+    @Test
+    fun envelopeParserConsumesEnvelopeOnlyAndSkipsUserData() {
+        val ready = """{"cmd":"DISPATCH","evt":"READY","data":{"user":{"id":"private-user","nonce":"nested"},"nested":{"error":{"code":9}}},"nonce":null,"s":1}"""
+            .toByteArray(StandardCharsets.UTF_8)
+        val readyEnv = assertNotNull(DiscordRpcProtocol.parseEnvelope(ready))
+        assertEquals("DISPATCH", readyEnv.cmd)
+        assertEquals("READY", readyEnv.evt)
+        assertNull(readyEnv.nonce)
+        assertNull(readyEnv.success)
+        assertFalse(readyEnv.hasError)
+        assertNull(readyEnv.errorCode)
+
+        val response = """{"nonce":"n1","cmd":"SET_ACTIVITY","data":{"activity":{"details":"Private \"quoted\" {} [] value"}},"evt":null}"""
+            .toByteArray(StandardCharsets.UTF_8)
+        val ack = assertNotNull(DiscordRpcProtocol.parseEnvelope(response))
+        assertEquals("n1", ack.nonce)
+        assertEquals("SET_ACTIVITY", ack.cmd)
+        assertNull(ack.evt)
+        assertFalse(ack.hasError)
+        assertNull(ack.errorCode)
+
+        val error = """{"cmd":"SET_ACTIVITY","data":null,"evt":null,"nonce":"n2","error":{"code":4000,"message":"bad {\"thing\":1}"}}"""
+            .toByteArray(StandardCharsets.UTF_8)
+        val rejected = assertNotNull(DiscordRpcProtocol.parseEnvelope(error))
+        assertTrue(rejected.hasError)
+        assertEquals(4000, rejected.errorCode)
+        assertEquals("n2", rejected.nonce)
+
+        val successFalse = """{"success":false,"nonce":"n3"}""".toByteArray(StandardCharsets.UTF_8)
+        val failed = assertNotNull(DiscordRpcProtocol.parseEnvelope(successFalse))
+        assertEquals(false, failed.success)
+        assertFalse(failed.hasError)
+        assertEquals("n3", failed.nonce)
+
+        val escaped = """{"cmd":"SET_ACTIVITY","nonce":"a\"b\\c","success":true}""".toByteArray(StandardCharsets.UTF_8)
+        val escapedEnv = assertNotNull(DiscordRpcProtocol.parseEnvelope(escaped))
+        assertEquals("a\"b\\c", escapedEnv.nonce)
+        assertEquals(true, escapedEnv.success)
+
+        val nullError = """{"nonce":"n4","error":null,"success":true}""".toByteArray(StandardCharsets.UTF_8)
+        val nullErrorEnv = assertNotNull(DiscordRpcProtocol.parseEnvelope(nullError))
+        assertFalse(nullErrorEnv.hasError)
+        assertEquals(true, nullErrorEnv.success)
+
+        assertNull(DiscordRpcProtocol.parseEnvelope("{\"cmd\":\"SET_ACTIVITY\"".toByteArray(StandardCharsets.UTF_8)))
+        assertNull(DiscordRpcProtocol.parseEnvelope("[]".toByteArray(StandardCharsets.UTF_8)))
+        assertNull(DiscordRpcProtocol.parseEnvelope("""{"cmd":"SET_ACTIVITY"} trailing""".toByteArray(StandardCharsets.UTF_8)))
+        assertNull(DiscordRpcProtocol.parseEnvelope(ByteArray(0)))
+    }
+
+    private fun sample(
+        title: String? = "Anthem",
+        artists: List<String> = listOf("Artist One", "Artist Two"),
+        artistIds: List<String> = listOf("UC12345678"),
+        album: String? = "Album",
+        albumId: String? = "OLAK5uy_kAlbum",
+        videoId: String? = "dQw4w9WgXcQ",
+        artworkUrl: String? = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        sampledAtUtcMs: Long = 1_700_000_010_000L,
+        positionMs: Long = 10_000L,
+        durationMs: Long? = 200_000L,
+        focusActive: Boolean = false,
+    ) = DiscordPlaybackSample(
+        track = DiscordTrackMetadata(
+            title = title,
+            artists = artists,
+            artistIds = artistIds,
+            album = album,
+            albumId = albumId,
+            videoId = videoId,
+            artworkUrl = artworkUrl,
+        ),
+        sampledAtUtcMs = sampledAtUtcMs,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        focusActive = focusActive,
+    )
+
+    @Test
+    fun listeningPayloadContainsExpectedFieldsLinksAssetsAndFrozenTimestamps() {
+        val activity = DiscordPresencePayloadBuilder.buildActivity(
+            sample(),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertEquals(2, activity["type"]!!.jsonPrimitive.intOrNull)
+        assertEquals(1, activity["status_display_type"]!!.jsonPrimitive.intOrNull)
+        assertEquals("Anthem", activity["details"]!!.jsonPrimitive.content)
+        assertEquals("Artist One, Artist Two", activity["state"]!!.jsonPrimitive.content)
+        assertEquals("https://music.youtube.com/watch?v=dQw4w9WgXcQ", activity["details_url"]!!.jsonPrimitive.content)
+        assertEquals("https://music.youtube.com/channel/UC12345678", activity["state_url"]!!.jsonPrimitive.content)
+        val timestamps = activity["timestamps"]!!.jsonObject
+        assertEquals(1_700_000_000L, timestamps["start"]!!.jsonPrimitive.content.toLong())
+        assertEquals(1_700_000_200L, timestamps["end"]!!.jsonPrimitive.content.toLong())
+        val assets = activity["assets"]!!.jsonObject
+        assertEquals(
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+            assets["large_image"]!!.jsonPrimitive.content,
+        )
+        assertEquals("Album", assets["large_text"]!!.jsonPrimitive.content)
+        assertEquals(
+            "https://music.youtube.com/playlist?list=OLAK5uy_kAlbum",
+            assets["large_url"]!!.jsonPrimitive.content,
+        )
+        assertEquals(DiscordPresencePayloadBuilder.BUNDLED_PLAYING_BADGE_URL, assets["small_image"]!!.jsonPrimitive.content)
+        assertEquals(tr("Играет в xMusic", "Playing in xMusic"), assets["small_text"]!!.jsonPrimitive.content)
+        val buttons = activity["buttons"]!!.jsonArray
+        assertEquals(1, buttons.size)
+        val button = buttons[0].jsonObject
+        assertEquals(tr("Слушать в YouTube Music", "Listen on YouTube Music"), button["label"]!!.jsonPrimitive.content)
+        assertEquals("https://music.youtube.com/watch?v=dQw4w9WgXcQ", button["url"]!!.jsonPrimitive.content)
+        assertFalse(activity.containsKey("instance"))
+        assertFalse(activity.containsKey("party"))
+        assertFalse(activity.containsKey("secrets"))
+        // Frozen sample: recomputing the same sample is identical; a seek produces a new start, not a progress tick.
+        val again = DiscordPresencePayloadBuilder.buildActivity(
+            sample(),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertEquals(activity, again)
+        val seeked = DiscordPresencePayloadBuilder.buildActivity(
+            sample(positionMs = 30_000L, sampledAtUtcMs = 1_700_000_030_000L),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        val seekedStart = seeked["timestamps"]!!.jsonObject["start"]!!.jsonPrimitive.content.toLong()
+        assertEquals(1_700_000_000L, seekedStart) // 1_700_000_030 - 30 s
+        assertFalse(seeked == activity)
+    }
+
+    @Test
+    fun focusBadgeAndArtistDisplayRules() {
+        val focus = DiscordPresencePayloadBuilder.buildActivity(
+            sample(focusActive = true),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertEquals(
+            "Artist One, Artist Two · " + tr("Фокус", "Focus"),
+            focus["state"]!!.jsonPrimitive.content,
+        )
+        val focusAssets = focus["assets"]!!.jsonObject
+        assertEquals(DiscordPresencePayloadBuilder.BUNDLED_FOCUS_BADGE_URL, focusAssets["small_image"]!!.jsonPrimitive.content)
+        assertEquals(
+            tr("Режим фокуса · xMusic", "Focus mode · xMusic"),
+            focusAssets["small_text"]!!.jsonPrimitive.content,
+        )
+        val focusNotRequested = DiscordPresencePayloadBuilder.buildActivity(
+            sample(focusActive = true),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = false,
+        )
+        assertEquals("Artist One, Artist Two", focusNotRequested["state"]!!.jsonPrimitive.content)
+        assertEquals(
+            DiscordPresencePayloadBuilder.BUNDLED_PLAYING_BADGE_URL,
+            focusNotRequested["assets"]!!.jsonObject["small_image"]!!.jsonPrimitive.content,
+        )
+        val customId = "12345678901234567890"
+        val customFocus = DiscordPresencePayloadBuilder.buildActivity(
+            sample(focusActive = true),
+            customId,
+            focusBadgeRequested = true,
+        )
+        assertEquals("focus", customFocus["assets"]!!.jsonObject["small_image"]!!.jsonPrimitive.content)
+        val customPlaying = DiscordPresencePayloadBuilder.buildActivity(
+            sample(),
+            customId,
+            focusBadgeRequested = true,
+        )
+        assertEquals("playing", customPlaying["assets"]!!.jsonObject["small_image"]!!.jsonPrimitive.content)
+
+        val noArtist = DiscordPresencePayloadBuilder.buildActivity(
+            sample(artists = emptyList(), artistIds = emptyList()),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertEquals(2, noArtist["status_display_type"]!!.jsonPrimitive.intOrNull)
+        assertNull(noArtist["state"])
+        assertNull(noArtist["state_url"])
+        val noArtistFocus = DiscordPresencePayloadBuilder.buildActivity(
+            sample(artists = emptyList(), artistIds = emptyList(), focusActive = true),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertEquals(tr("Фокус", "Focus"), noArtistFocus["state"]!!.jsonPrimitive.content)
+        assertEquals(1, noArtistFocus["status_display_type"]!!.jsonPrimitive.intOrNull)
+
+        val unknownDuration = DiscordPresencePayloadBuilder.buildActivity(
+            sample(durationMs = null),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertFalse(unknownDuration.containsKey("timestamps"))
+        val zeroDuration = DiscordPresencePayloadBuilder.buildActivity(
+            sample(durationMs = 0L),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertFalse(zeroDuration.containsKey("timestamps"))
+    }
+
+    @Test
+    fun localizedStringsRespectLanguage() {
+        val previous = Lang.current
+        try {
+            Lang.set("en")
+            val activity = DiscordPresencePayloadBuilder.buildActivity(
+                sample(),
+                DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+                focusBadgeRequested = true,
+            )
+            assertEquals("Playing in xMusic", activity["assets"]!!.jsonObject["small_text"]!!.jsonPrimitive.content)
+            assertEquals(
+                "Listen on YouTube Music",
+                activity["buttons"]!!.jsonArray[0].jsonObject["label"]!!.jsonPrimitive.content,
+            )
+            Lang.set("ru")
+            val ruActivity = DiscordPresencePayloadBuilder.buildActivity(
+                sample(),
+                DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+                focusBadgeRequested = true,
+            )
+            assertEquals("Играет в xMusic", ruActivity["assets"]!!.jsonObject["small_text"]!!.jsonPrimitive.content)
+            assertEquals(
+                "Слушать в YouTube Music",
+                ruActivity["buttons"]!!.jsonArray[0].jsonObject["label"]!!.jsonPrimitive.content,
+            )
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun fieldFormattingBoundsUnicodeScalarsAndPadsThinSpace() {
+        assertEquals("A\u2009", DiscordPresencePayloadBuilder.formatField(" A "))
+        assertEquals("AB", DiscordPresencePayloadBuilder.formatField("AB"))
+        assertNull(DiscordPresencePayloadBuilder.formatField("   "))
+        assertNull(DiscordPresencePayloadBuilder.formatField(null))
+        assertNull(DiscordPresencePayloadBuilder.formatField(""))
+        val emoji = "\uD83D\uDE00" // one Unicode scalar, two UTF-16 chars
+        assertEquals(emoji + "\u2009", DiscordPresencePayloadBuilder.formatField(emoji))
+        val longAscii = "x".repeat(200)
+        assertEquals("x".repeat(128), DiscordPresencePayloadBuilder.formatField(longAscii))
+        val longEmoji = emoji.repeat(130)
+        val boundedEmoji = assertNotNull(DiscordPresencePayloadBuilder.formatField(longEmoji))
+        assertEquals(128, countScalars(boundedEmoji))
+        assertTrue(boundedEmoji == emoji.repeat(128))
+        assertEquals("a".repeat(127) + "b", DiscordPresencePayloadBuilder.formatField("a".repeat(127) + "b"))
+        assertEquals("a".repeat(128), DiscordPresencePayloadBuilder.formatField("a".repeat(128) + "b"))
+    }
+
+    @Test
+    fun linksAndArtworkAreStrictlyValidated() {
+        assertEquals("https://music.youtube.com/watch?v=abc_DEF-123", DiscordPresencePayloadBuilder.watchUrl(" abc_DEF-123 "))
+        assertNull(DiscordPresencePayloadBuilder.watchUrl("bad id"))
+        assertNull(DiscordPresencePayloadBuilder.watchUrl("x"))
+        assertNull(DiscordPresencePayloadBuilder.watchUrl("https://evil.example/watch"))
+        assertNull(DiscordPresencePayloadBuilder.watchUrl("../abc"))
+
+        assertEquals(
+            "https://music.youtube.com/channel/UC12345678",
+            DiscordPresencePayloadBuilder.artistUrl(DiscordTrackMetadata(artistIds = listOf("UC12345678"))),
+        )
+        assertEquals(
+            "https://music.youtube.com/search?q=AC%2FDC+%26+Friends",
+            DiscordPresencePayloadBuilder.artistUrl(DiscordTrackMetadata(artists = listOf("AC/DC & Friends"))),
+        )
+        assertNull(DiscordPresencePayloadBuilder.artistUrl(DiscordTrackMetadata(artists = listOf("   "))))
+
+        assertEquals(
+            "https://music.youtube.com/playlist?list=PLabc123",
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "PLabc123"), null),
+        )
+        assertEquals(
+            "https://music.youtube.com/browse/MPREb_123",
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "MPREb_123"), null),
+        )
+        assertEquals(
+            "https://music.youtube.com/search?q=Album+One+Artist",
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "Album One", artists = listOf("Artist")),
+                null,
+            ),
+        )
+        assertEquals(
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(), "https://music.youtube.com/watch?v=dQw4w9WgXcQ"),
+        )
+
+        assertEquals(
+            "https://lh3.googleusercontent.com/cover=w544-h544-l90-rj",
+            DiscordPresencePayloadBuilder.sanitizeArtworkUrl("https://lh3.googleusercontent.com/cover=w544-h544-l90-rj"),
+        )
+        assertEquals(
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+            DiscordPresencePayloadBuilder.sanitizeArtworkUrl("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"),
+        )
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("http://i.ytimg.com/vi/x/hq.jpg"))
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("https://evil.example/cover.jpg"))
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("https://i.ytimg.com/vi/x/hq.jpg?token=signed"))
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("https://user@i.ytimg.com/vi/x/hq.jpg"))
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("https://i.ytimg.com:8443/vi/x/hq.jpg"))
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("https://i.ytimg.com/../x.jpg"))
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("C:\\art.jpg"))
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("file:///C:/art.jpg"))
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl("  "))
+
+        val unsafe = DiscordPresencePayloadBuilder.buildActivity(
+            sample(videoId = "bad id", artworkUrl = "https://i.ytimg.com/vi/x/hq.jpg?sig=1", albumId = null, album = null),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertFalse(unsafe.containsKey("details_url"))
+        assertFalse(unsafe.containsKey("buttons"))
+        assertFalse(unsafe["assets"]!!.jsonObject.containsKey("large_image"))
+    }
+}
