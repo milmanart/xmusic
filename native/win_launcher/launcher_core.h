@@ -1,0 +1,161 @@
+// Portable core for the xMusic Windows launcher (Wave 5a prototype).
+//
+// Everything in this header/source is standard C++17 and has no Win32 dependency, so the state machine,
+// current.json parser and launch orchestration can be built and tested on Linux as well as Windows. The
+// Windows-only entry point (launcher.cpp) supplies Win32 FileSystem/ProcessRunner implementations and calls
+// runLauncher().
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace xmusic::launcher {
+
+// Two launches of a pending version that are further apart than this are treated as separate failed attempts.
+inline constexpr int64_t ATTEMPT_GAP_S = 120;
+// A pending version is rolled back once the recorded attempt counter becomes greater than this value.
+inline constexpr int MAX_TRIES_BEFORE_ROLLBACK = 2;
+
+// Bounds for untrusted/on-disk files. current.json is tiny; jvmArgs.txt only contains JVM options/classpath.
+inline constexpr size_t MAX_CURRENT_JSON_BYTES = 64 * 1024;
+inline constexpr size_t MAX_JVM_ARGS_BYTES = 256 * 1024;
+
+// Exit codes returned by the launcher itself. A successfully spawned child's exit code is propagated verbatim
+// (and can therefore coincide with these numbers).
+enum ExitCode : int {
+    kExitOk = 0,
+    kExitInstallLayout = 2,        // runtime/bin/javaw.exe or install root is missing/invalid
+    kExitNoLaunchableVersion = 3,  // no selected/recoverable complete version under versions/<v>/app
+    kExitStateWriteFailed = 4,     // current.json could not be read or atomically persisted
+    kExitProcessFailed = 5,        // CreateProcess/runner failed to start the JVM
+};
+
+// Schema of <install-root>/current.json. Empty strings represent absent string values (the parser also accepts
+// JSON null and missing fields).
+struct CurrentState {
+    std::string version;
+    std::string previous;
+    bool pending = false;
+    int tries = 0;
+    int64_t startedAt = 0;
+    std::string rolledBackFrom;
+};
+
+// A version name is a single safe path component (no separators, traversal, leading dot, trailing dot,
+// Windows device names, or ".tmp" suffix). Staging directories such as ".<ver>.tmp" / "<ver>.tmp" are never
+// accepted.
+bool isSafeVersionName(const std::string& name);
+
+// Tolerant of field order, unknown fields, missing optional fields, null strings, UTF-8 BOM, fractional
+// started_at and trailing whitespace. Strict about JSON syntax, field types, size and numeric ranges.
+bool parseCurrentJson(const std::string& text, CurrentState& out, std::string& error);
+
+// Deterministic single-line JSON (all fields present, newline terminated).
+std::string serializeCurrentJson(const CurrentState& state);
+
+struct DirEntry {
+    std::string name;
+    bool isDirectory = false;
+    bool isLink = false;  // symlink, Windows junction or any other reparse point
+    int64_t mtimeSeconds = 0;
+};
+
+enum class ReadStatus { Ok, NotFound, TooLarge, Error };
+
+// Minimal filesystem abstraction. Paths are native std::filesystem::path values. Implementations must reject
+// links/reparse points for isDirectory/isRegularFile and must never follow a link when reading/writing state.
+class FileSystem {
+public:
+    virtual ~FileSystem() = default;
+    virtual bool isDirectory(const std::filesystem::path& path) = 0;
+    virtual bool isRegularFile(const std::filesystem::path& path) = 0;
+    virtual ReadStatus readFileCapped(const std::filesystem::path& path, size_t maxBytes, std::string& out,
+                                      std::string& error) = 0;
+    virtual bool writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) = 0;
+    // Atomically replaces dstPath with tmpPath (same directory). On failure the old dstPath must remain intact.
+    virtual bool atomicReplace(const std::filesystem::path& tmpPath, const std::filesystem::path& dstPath,
+                               std::string& error) = 0;
+    virtual bool removeFile(const std::filesystem::path& path, std::string& error) = 0;
+    virtual bool listDirectory(const std::filesystem::path& path, std::vector<DirEntry>& out,
+                               std::string& error) = 0;
+};
+
+// Cross-platform std::filesystem implementation used by tests and as a reference; atomicReplace uses POSIX
+// rename() on POSIX and MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows.
+class StdFileSystem final : public FileSystem {
+public:
+    bool isDirectory(const std::filesystem::path& path) override;
+    bool isRegularFile(const std::filesystem::path& path) override;
+    ReadStatus readFileCapped(const std::filesystem::path& path, size_t maxBytes, std::string& out,
+                              std::string& error) override;
+    bool writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) override;
+    bool atomicReplace(const std::filesystem::path& tmpPath, const std::filesystem::path& dstPath,
+                       std::string& error) override;
+    bool removeFile(const std::filesystem::path& path, std::string& error) override;
+    bool listDirectory(const std::filesystem::path& path, std::vector<DirEntry>& out,
+                       std::string& error) override;
+};
+
+// Process invocation request. executable/workingDirectory are native paths; args are UTF-8 argv entries
+// (argv[0] excluded), with the JVM argfile first and forwarded user arguments after it.
+struct ProcessSpec {
+    std::filesystem::path executable;
+    std::vector<std::string> args;
+    std::filesystem::path workingDirectory;
+};
+
+struct LaunchOutcome {
+    bool launched = false;
+    int exitCode = -1;
+    std::string error;
+};
+
+class ProcessRunner {
+public:
+    virtual ~ProcessRunner() = default;
+    virtual LaunchOutcome run(const ProcessSpec& spec) = 0;
+};
+
+struct LauncherDependencies {
+    FileSystem& fs;
+    ProcessRunner& runner;
+    int64_t nowSeconds;
+};
+
+struct LaunchResult {
+    int exitCode = kExitOk;
+    std::string targetVersion;
+    bool rolledBack = false;
+    bool recovered = false;
+    std::string error;
+};
+
+// Pure pending-attempt transition. Separated launches (`tries == 0`, missing/zero started_at, or more than
+// ATTEMPT_GAP_S after the recorded start) increment `tries` and reset `started_at`; launches within the gap
+// belong to the same attempt and leave the state untouched. When tries > 2 and previous is usable the state
+// rolls back to `previous`, clears `previous`, writes `rolledBackFrom` and clears `pending`; when previous is
+// not usable the launcher stays on the pending version and retries rollback on a later separated launch.
+struct PendingDecision {
+    bool rollback = false;
+    bool rollbackUnavailable = false;
+    bool stateChanged = false;
+    CurrentState next;
+};
+
+PendingDecision decidePendingAttempt(const CurrentState& current, bool previousUsable, int64_t nowSeconds);
+
+// True only when versions/<version>/app is a plain directory containing a non-empty, bounded jvmArgs.txt
+// regular file and versions itself is a plain directory.
+bool isCompleteVersion(FileSystem& fs, const std::filesystem::path& root, const std::string& version,
+                       std::string& reason);
+
+// Full launcher flow: validate layout, read/recover current.json, apply pending-attempt bookkeeping
+// (persisting atomically before launching), select versions/<version>/app and invoke
+// runtime/bin/javaw.exe @versions/<version>/app/jvmArgs.txt <forwardedArgs...> with the app directory as cwd.
+LaunchResult runLauncher(const std::filesystem::path& installRoot,
+                         const std::vector<std::string>& forwardedArgs, LauncherDependencies& deps);
+
+}  // namespace xmusic::launcher

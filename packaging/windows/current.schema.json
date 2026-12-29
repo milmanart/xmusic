@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xmusic.milmanart.win/schemas/windows/current.schema.json",
+  "title": "xMusic Windows launcher current.json",
+  "description": "Prototype schema for <install-root>/current.json read by native/win_launcher. The launcher parser is tolerant of unknown fields, missing optional fields, null string values, BOM/whitespace, fractional timestamps and field order, but rejects files larger than 64 KiB, wrong types and malformed JSON. Version names must additionally pass isSafeVersionName() in launcher_core.cpp (ASCII alphanumeric first character, [A-Za-z0-9._+-] only, no trailing dot, no .tmp suffix, no Windows reserved device names). Writers should emit all fields as shown; null is accepted on read for string fields.",
+  "type": "object",
+  "required": ["version"],
+  "additionalProperties": true,
+  "properties": {
+    "version": {
+      "description": "Selected version directory name under versions/. Must be a safe single path component and a complete versions/<version>/app directory.",
+      "$ref": "#/$defs/versionName"
+    },
+    "previous": {
+      "description": "Last known good version used as the rollback target when pending attempts exceed 2. Empty string or null means none.",
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^$" },
+        { "$ref": "#/$defs/versionName" }
+      ]
+    },
+    "pending": {
+      "description": "True between updater activation and the app's confirmStarted(); drives attempt counting and rollback. Missing means false.",
+      "type": "boolean",
+      "default": false
+    },
+    "tries": {
+      "description": "Separated launch attempts observed while pending. A launch separated from started_at by more than ATTEMPT_GAP_S (120 s) increments this; launches within the gap belong to the same attempt. Rollback happens when tries > 2. Values above 3 may be written by other tools but the launcher parser caps accepted input at 1000 and its own unavailable-rollback path caps at 3.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000,
+      "default": 0
+    },
+    "started_at": {
+      "description": "Unix epoch seconds marking the start of the current pending attempt group. 0 means no attempt recorded yet (first launch counts as attempt 1). Fractional legacy values are truncated on read.",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "default": 0
+    },
+    "rolledBackFrom": {
+      "description": "Version that was rolled back to previous after failed pending attempts. Empty string or null while no rollback is recorded.",
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^$" },
+        { "$ref": "#/$defs/versionName" }
+      ]
+    }
+  },
+  "$defs": {
+    "versionName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96,
+      "pattern": "^(?!.*\\.[tT][mM][pP]$)(?!.*\\.$)[A-Za-z0-9][A-Za-z0-9._+-]{0,95}$"
+    }
+  },
+  "examples": [
+    {
+      "version": "0.4.0",
+      "previous": "0.3.53",
+      "pending": false,
+      "tries": 0,
+      "started_at": 1790000000,
+      "rolledBackFrom": ""
+    },
+    {
+      "version": "0.4.1",
+      "previous": "0.4.0",
+      "pending": true,
+      "tries": 0,
+      "started_at": 0,
+      "rolledBackFrom": ""
+    }
+  ]
+}
