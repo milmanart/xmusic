@@ -93,6 +93,8 @@ jobs:
       - name: Run mobile manifest gates
         shell: powershell
         run: |
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\test-sync-mobile.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\sync-mobile.ps1 -Mode Check
