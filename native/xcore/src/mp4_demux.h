@@ -12,7 +12,10 @@ namespace xc {
 
 class ByteStore;
 
-enum class ReadResult { Ready, NeedBytes, End, Invalid, Unsupported };
+// Yield is a CPU-only continuation result: it requests no bytes and the caller should call the same
+// operation again to resume from the parser's saved progress. Existing callers that only understand
+// NeedBytes may treat it as a deferral (never as invalid media); integration schedulers retry it.
+enum class ReadResult { Ready, NeedBytes, End, Invalid, Unsupported, Yield };
 
 struct Need {
     int64_t from = 0;
@@ -93,6 +96,10 @@ public:
     bool presentation_length_exact() const;
     bool has_edit_trim() const;
     int64_t trim_origin_ticks() const;
+    // Exact source-frame presentation origin when proven by iTunSMPB sample counts, or -1.
+    int64_t trim_origin_source_frames() const;
+    // Candidate presented media frames at 48 kHz from a deferred fragmented iTunSMPB tag, or -1.
+    int64_t deferred_itun_frames48() const;
     // Ordinal (0-based AU index on the LC 1024-sample grid from media tick 0) of the last returned AU,
     // or -1 when unknown.
     int64_t last_au_ordinal() const;
@@ -124,11 +131,20 @@ bool mp4_frames48_to_ticks(int64_t frames, uint32_t timescale, int64_t* out);
 // Test-only: lower the retained index budget to exercise LRU eviction without multi-hundred-thousand-AU
 // fixtures. Never compiled into the JNI shared library.
 void mp4_test_set_index_budget(int64_t bytes);
+// Test-only: override the per-call CPU work ceiling (0 restores the production ceiling of 4,000,000).
+// Values below 1,500,000 are clamped; a single bounded fragment parse (<= ~4M work) is atomic, while
+// multi-fragment discovery/validation loops yield with ReadResult::Yield and resume.
+void mp4_test_set_work_ceiling(uint64_t ops);
 // Test-only counters for parser work/box/allocation bounds. Never compiled into the JNI shared library.
+// reset_counters clears the work/box/reserve counters (not the index-budget/work-ceiling overrides).
 uint64_t mp4_test_reset_counters();
-uint64_t mp4_test_last_work_ops();
+uint64_t mp4_test_last_work_ops();       // work ops consumed by the most recent public parser call
+uint64_t mp4_test_total_work_ops();      // cumulative work ops across public calls since reset
+uint64_t mp4_test_peak_call_work_ops();  // maximum per-call work ops observed since reset
+uint64_t mp4_test_work_yield_count();    // number of ReadResult::Yield continuations since reset
 int64_t mp4_test_box_count();
 int64_t mp4_test_last_trun_reserve_bytes();
+uint64_t mp4_test_default_work_ceiling();
 #endif
 
 }  // namespace xc

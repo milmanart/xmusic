@@ -45,6 +45,9 @@ std::atomic<int> g_test_fail_after_media_type{0};
 std::atomic<int64_t> g_test_process_output_fail{0};
 std::atomic<int64_t> g_test_process_input_fail{0};
 std::atomic<int> g_test_force_stream_change{0};
+std::atomic<int64_t> g_test_enum_output_fail{0};
+std::atomic<int64_t> g_test_input_type_fail{0};
+std::atomic<int64_t> g_test_output_type_fail{0};
 #endif
 thread_local int t_mta_depth = 0;
 
@@ -462,38 +465,63 @@ struct MfState {
 
     bool select_output_type() {
         const UINT32 want_rate = static_cast<UINT32>(cfg.sample_rate);
+        bool enum_failed = false;
         auto pick = [&](bool want_pcm16) -> IMFMediaType* {
             for (DWORD i = 0;; ++i) {
                 IMFMediaType* mt = nullptr;
-                if (FAILED(mft->GetOutputAvailableType(0, i, &mt)) || !mt) break;
+                HRESULT ghr = S_OK;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                const int64_t injected = g_test_enum_output_fail.exchange(0, std::memory_order_acq_rel);
+                ghr = injected != 0 ? static_cast<HRESULT>(injected)
+                                    : mft->GetOutputAvailableType(0, i, &mt);
+#else
+                ghr = mft->GetOutputAvailableType(0, i, &mt);
+#endif
+                if (ghr == MF_E_NO_MORE_TYPES) {
+                    if (mt) mt->Release();
+                    break;
+                }
+                if (FAILED(ghr) || !mt) {
+                    set_err(kind_for_hresult(FAILED(ghr) ? ghr : E_FAIL), "GetOutputAvailableType failed");
+                    enum_failed = true;
+                    return nullptr;
+                }
                 GUID sub{};
                 UINT32 bits = 0, rate = 0, ch = 0;
-                mt->GetGUID(MF_MT_SUBTYPE, &sub);
-                mt->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
-                mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-                mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-                const bool match = want_pcm16 ? (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16)
-                                              : (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32);
+                const bool got = SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &sub)) &&
+                                 SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits)) &&
+                                 SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate)) &&
+                                 SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch));
+                const bool match = got && (want_pcm16 ? (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16)
+                                                      : (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32));
                 if (match && rate == want_rate && ch == static_cast<UINT32>(cfg.channels)) return mt;
                 mt->Release();
             }
             return nullptr;
         };
         IMFMediaType* chosen = pick(true);
-        if (!chosen) chosen = pick(false);
+        if (!chosen && !enum_failed) chosen = pick(false);
+        if (enum_failed) return false;
         if (!chosen) {
             set_err(DecoderErrorKind::Unsupported, "no matching PCM output type");
             return false;
         }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        const int64_t injected_set = g_test_output_type_fail.exchange(0, std::memory_order_acq_rel);
+        const HRESULT set_hr = injected_set != 0 ? static_cast<HRESULT>(injected_set)
+                                                 : mft->SetOutputType(0, chosen, 0);
+#else
         const HRESULT set_hr = mft->SetOutputType(0, chosen, 0);
+#endif
         chosen->Release();
         if (FAILED(set_hr)) {
-            set_err(DecoderErrorKind::Unsupported, "SetOutputType failed");
+            set_err(kind_for_hresult(set_hr), "SetOutputType failed");
             return false;
         }
         ComPtr<IMFMediaType> cur;
-        if (FAILED(mft->GetOutputCurrentType(0, cur.put())) || !cur) {
-            set_err(DecoderErrorKind::Runtime, "GetOutputCurrentType failed");
+        const HRESULT cur_hr = mft->GetOutputCurrentType(0, cur.put());
+        if (FAILED(cur_hr) || !cur) {
+            set_err(kind_for_hresult(FAILED(cur_hr) ? cur_hr : E_FAIL), "GetOutputCurrentType failed");
             return false;
         }
         GUID sub{};
@@ -568,9 +596,15 @@ struct MfState {
                 } else
 #endif
                 {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                    const int64_t injected_in = g_test_input_type_fail.exchange(0, std::memory_order_acq_rel);
+                    hr = injected_in != 0 ? static_cast<HRESULT>(injected_in)
+                                          : mft->SetInputType(0, in_mt.get(), 0);
+#else
                     hr = mft->SetInputType(0, in_mt.get(), 0);
+#endif
                     if (FAILED(hr)) {
-                        set_err(DecoderErrorKind::Unsupported, "SetInputType AAC failed");
+                        set_err(kind_for_hresult(hr), "SetInputType AAC failed");
                         setup_ok = false;
                     } else if (!select_output_type()) {
                         setup_ok = false;
@@ -666,9 +700,16 @@ struct MfState {
             }
             DWORD status = 0;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
-            const int64_t injected_out = g_test_process_output_fail.exchange(0, std::memory_order_acq_rel);
-            HRESULT hr = injected_out != 0 ? static_cast<HRESULT>(injected_out)
-                                           : mft->ProcessOutput(0, 1, &ob, &status);
+            // M6: inject a real MF_E_TRANSFORM_STREAM_CHANGE through the ProcessOutput status path so the
+            // renegotiation/cleanup loop is exercised instead of a direct select_output_type() call.
+            const bool force_stream_change =
+                g_test_force_stream_change.exchange(0, std::memory_order_acq_rel) != 0;
+            HRESULT hr = MF_E_TRANSFORM_STREAM_CHANGE;
+            if (!force_stream_change) {
+                const int64_t injected_out = g_test_process_output_fail.exchange(0, std::memory_order_acq_rel);
+                hr = injected_out != 0 ? static_cast<HRESULT>(injected_out)
+                                       : mft->ProcessOutput(0, 1, &ob, &status);
+            }
 #else
             HRESULT hr = mft->ProcessOutput(0, 1, &ob, &status);
 #endif
@@ -796,11 +837,6 @@ struct MfState {
                 set_err(kind_for_hresult(hr), "ProcessInput failed");
                 return false;
             }
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-            if (g_test_force_stream_change.exchange(0, std::memory_order_acq_rel) != 0) {
-                if (!select_output_type()) return false;
-            }
-#endif
             return pull_output(out);
         }
         set_err(DecoderErrorKind::Invalid, "ProcessInput NOTACCEPTING bounded");
@@ -951,6 +987,25 @@ void aac_test_set_process_input_failure(int64_t hr) {
 void aac_test_force_stream_change_once() {
     g_test_force_stream_change.store(1, std::memory_order_release);
 }
+void aac_test_set_enum_output_failure(int64_t hr) {
+    g_test_enum_output_fail.store(hr, std::memory_order_release);
+}
+void aac_test_set_input_type_failure(int64_t hr) {
+    g_test_input_type_fail.store(hr, std::memory_order_release);
+}
+void aac_test_set_output_type_failure(int64_t hr) {
+    g_test_output_type_fail.store(hr, std::memory_order_release);
+}
+void aac_test_reset_hooks() {
+    g_test_fail_after_media_type.store(0, std::memory_order_release);
+    g_test_process_output_fail.store(0, std::memory_order_release);
+    g_test_process_input_fail.store(0, std::memory_order_release);
+    g_test_force_stream_change.store(0, std::memory_order_release);
+    g_test_enum_output_fail.store(0, std::memory_order_release);
+    g_test_input_type_fail.store(0, std::memory_order_release);
+    g_test_output_type_fail.store(0, std::memory_order_release);
+    g_rate_delta.store(0, std::memory_order_release);
+}
 #endif
 
 struct DecoderContext::Impl {
@@ -958,6 +1013,8 @@ struct DecoderContext::Impl {
     bool configured = false;
     uint32_t timescale = 0;
     double origin_src = 0.0;
+    bool explicit_origin = false;
+    int64_t trim_origin_ticks = 0;
     int64_t presentation_frames = 0;
     MfState mf;
     AbsolutePcmResampler resampler;
@@ -1067,7 +1124,7 @@ DecoderContext::DecoderContext() : impl_(new Impl()) { impl_->instance_id = ++Im
 DecoderContext::~DecoderContext() = default;
 
 bool DecoderContext::configure(const AacConfig& cfg, int64_t trim_origin_ticks, uint32_t ts,
-                               int64_t presentation_frames48, std::string* err) {
+                               int64_t presentation_frames48, std::string* err, double origin_src_override) {
     if (cfg.sample_rate < 8000 || cfg.sample_rate > 48000 || (cfg.channels != 1 && cfg.channels != 2) ||
         cfg.asc_len < 2 || cfg.asc_len > 256 || ts == 0 || trim_origin_ticks < 0 ||
         trim_origin_ticks > 86400LL * static_cast<int64_t>(ts) || presentation_frames48 < 0 ||
@@ -1090,8 +1147,12 @@ bool DecoderContext::configure(const AacConfig& cfg, int64_t trim_origin_ticks, 
     }
     impl_->cfg = cfg;
     impl_->timescale = ts;
-    impl_->origin_src = static_cast<double>(trim_origin_ticks) * static_cast<double>(cfg.sample_rate) /
-                        static_cast<double>(ts);
+    impl_->trim_origin_ticks = trim_origin_ticks;
+    impl_->explicit_origin = origin_src_override >= 0.0;
+    impl_->origin_src = impl_->explicit_origin
+                            ? origin_src_override
+                            : static_cast<double>(trim_origin_ticks) * static_cast<double>(cfg.sample_rate) /
+                                  static_cast<double>(ts);
     impl_->presentation_frames = presentation_frames48;
     impl_->src.clear();
     impl_->src_base = 0;
@@ -1129,6 +1190,16 @@ void DecoderContext::reset() {
     impl_->finished = false;
     impl_->error.clear();
     impl_->error_kind = DecoderErrorKind::None;
+}
+
+void DecoderContext::set_origin_source_frames(int64_t source_frames) {
+    if (!impl_->configured || source_frames < 0) return;
+    if (impl_->stream_next_src >= 0) return;  // only before decoding starts or after reset()
+    if (source_frames > 86400LL * static_cast<int64_t>(impl_->cfg.sample_rate)) return;
+    impl_->origin_src = static_cast<double>(source_frames);
+    impl_->explicit_origin = true;
+    impl_->have_next_out = false;
+    impl_->next_out48 = 0;
 }
 
 bool DecoderContext::decode_au(const uint8_t* data, uint32_t len, int64_t dts_ticks, int64_t duration_ticks,
@@ -1208,6 +1279,13 @@ bool DecoderContext::decode_au(const uint8_t* data, uint32_t len, int64_t dts_ti
     } else if (source_frame_pos < 0) {
         au_src = tick_src;
     }
+    // H5: when the matching edit origin tick equals the first physical AU's tfdt/source position, anchor
+    // presentation frame 0 to that same proven source position (no fractional leading gap). Explicit
+    // iTunSMPB source origins keep their exact sample-based origin.
+    if (impl_->stream_next_src < 0 && !impl_->explicit_origin && source_frame_pos >= 0 &&
+        dts_ticks == impl_->trim_origin_ticks) {
+        impl_->origin_src = static_cast<double>(source_frame_pos);
+    }
     if (impl_->stream_next_src < 0) {
         impl_->stream_next_src = au_src;
         impl_->stream_first_src = au_src;
@@ -1284,6 +1362,10 @@ void aac_test_set_fail_after_media_type(bool) {}
 void aac_test_set_process_output_failure(int64_t) {}
 void aac_test_set_process_input_failure(int64_t) {}
 void aac_test_force_stream_change_once() {}
+void aac_test_set_enum_output_failure(int64_t) {}
+void aac_test_set_input_type_failure(int64_t) {}
+void aac_test_set_output_type_failure(int64_t) {}
+void aac_test_reset_hooks() {}
 #endif
 
 struct DecoderContext::Impl {
@@ -1295,7 +1377,7 @@ struct DecoderContext::Impl {
 
 DecoderContext::DecoderContext() : impl_(new Impl()) {}
 DecoderContext::~DecoderContext() = default;
-bool DecoderContext::configure(const AacConfig&, int64_t, uint32_t, int64_t, std::string* err) {
+bool DecoderContext::configure(const AacConfig&, int64_t, uint32_t, int64_t, std::string* err, double) {
     if (err) *err = "MF AAC decoder unavailable";
     return false;
 }
@@ -1306,6 +1388,7 @@ DecoderErrorKind DecoderContext::error_kind() const { return DecoderErrorKind::R
 bool DecoderContext::finished() const { return false; }
 uint64_t DecoderContext::instance_id() const { return impl_->instance_id; }
 void DecoderContext::reset() {}
+void DecoderContext::set_origin_source_frames(int64_t) {}
 bool DecoderContext::decode_au(const uint8_t*, uint32_t, int64_t, int64_t, uint32_t, int64_t, std::vector<int16_t>&,
                                int64_t* os, bool* got) {
     if (os) *os = 0;

@@ -52,10 +52,15 @@ public:
     DecoderContext& operator=(const DecoderContext&) = delete;
 
     bool configure(const AacConfig& cfg, int64_t trim_origin_ticks, uint32_t timescale,
-                   int64_t presentation_frames48, std::string* err);
+                   int64_t presentation_frames48, std::string* err, double origin_src_override = -1.0);
     bool configured() const;
     const AacConfig& config() const;
     void reset();
+    // H5: anchor presentation frame zero at an exact proven source-frame position (for example the
+    // demuxer's Mp4Index::trim_origin_source_frames() after the first physical fragment is proven).
+    // Call before decoding (or after reset) when the edit origin was only known as a rounded tick at
+    // configure() time.
+    void set_origin_source_frames(int64_t source_frames);
 
     // Decode one raw AAC access unit at absolute media decode time dts_ticks/timescale with duration
     // duration_ticks. `source_frame_pos` is the AU's source-frame position on the media timeline anchored to
@@ -94,10 +99,17 @@ void aac_test_set_negotiated_rate_delta(int delta);
 bool aac_test_normalize_alignment(uint32_t cb_alignment, uint32_t* out_flags);
 int aac_test_input_info_calls();
 int aac_test_last_input_alignment();
+// One-shot fault-injection hooks for initial negotiation, renegotiation, processing and stream-change
+// paths. aac_test_reset_hooks clears every one-shot flag (including an unconsumed stream-change flag)
+// and the negotiated-rate delta; call it at scenario cleanup.
 void aac_test_set_fail_after_media_type(bool on);
 void aac_test_set_process_output_failure(int64_t hr);
 void aac_test_set_process_input_failure(int64_t hr);
 void aac_test_force_stream_change_once();
+void aac_test_set_enum_output_failure(int64_t hr);
+void aac_test_set_input_type_failure(int64_t hr);
+void aac_test_set_output_type_failure(int64_t hr);
+void aac_test_reset_hooks();
 #endif
 
 }  // namespace xc
