@@ -108,13 +108,35 @@ class AdbTester:
         if "Success" not in out:
             raise RuntimeError(f"APK install did not report Success: {out[-1000:]}")
 
+    @staticmethod
+    def _resumed_lines(dump: str) -> list[str]:
+        return [
+            line for line in dump.splitlines()
+            if "mResumedActivity:" in line or "topResumedActivity=" in line or "topResumedActivity:" in line
+        ]
+
+    @staticmethod
+    def _main_activity_resumed(resumed: list[str]) -> bool:
+        exact_component = re.compile(r"(?:^|\s)win\.milmanart\.xmusic/\.app\.MainActivity(?:[\s}]|$)")
+        return any(exact_component.search(line) for line in resumed)
+
     def launch(self) -> None:
         self.log("Launching MainActivity")
         self.run("logcat", "-c", check=False)
-        out = self.shell("am", "start", "-W", "-n", ACTIVITY, timeout=90)
+        # Do not rely on `am start -W` Status: on a cold emulator the first launch can exceed its
+        # built-in wait and report Status: timeout even though the activity is coming up normally.
+        out = self.shell("am", "start", "-n", ACTIVITY, timeout=90, check=False)
         self.log("Launch output: " + " | ".join(line.strip() for line in out.splitlines() if line.strip()))
-        if "Status: ok" not in out:
-            raise RuntimeError(f"MainActivity did not start successfully:\n{out}")
+        deadline = time.time() + 60
+        resumed: list[str] = []
+        while time.time() < deadline:
+            dump = self.shell("dumpsys", "activity", "activities", check=False)
+            resumed = self._resumed_lines(dump)
+            if self._main_activity_resumed(resumed):
+                break
+            time.sleep(1.5)
+        else:
+            raise RuntimeError(f"MainActivity did not become the resumed activity: {resumed[:5]}")
         time.sleep(2.0)
         self.assert_process_alive()
 
@@ -290,12 +312,8 @@ class AdbTester:
     def check_focus(self, name: str) -> None:
         dump = self.shell("dumpsys", "activity", "activities", check=False)
         (self.out_dir / f"activities-{name}.txt").write_text(dump, encoding="utf-8")
-        resumed = [
-            line for line in dump.splitlines()
-            if "mResumedActivity:" in line or "topResumedActivity=" in line or "topResumedActivity:" in line
-        ]
-        exact_component = re.compile(r"(?:^|\s)win\.milmanart\.xmusic/\.app\.MainActivity(?:[\s}]|$)")
-        if not any(exact_component.search(line) for line in resumed):
+        resumed = self._resumed_lines(dump)
+        if not self._main_activity_resumed(resumed):
             raise RuntimeError(
                 f"MainActivity is not the resumed activity ({name}). Resumed lines: {resumed[:5]}"
             )
