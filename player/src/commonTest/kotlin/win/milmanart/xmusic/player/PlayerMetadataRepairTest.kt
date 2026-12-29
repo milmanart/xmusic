@@ -175,7 +175,7 @@ class PlayerMetadataRepairTest {
             assertEquals(0, engine.createdCount())
 
             player.play()
-            awaitRecovery { player.ui.value.queue[0].title == "Catalog Title" }
+            awaitRecovery { player.ui.value.queue.getOrNull(0)?.title == "Catalog Title" }
             assertEquals(1, enricher.callCount())
             assertEquals(Song(id, id), enricher.callList()[0])
             assertEquals(5_000L * 48L, engine.setTrackCalls().first().second)
@@ -255,7 +255,7 @@ class PlayerMetadataRepairTest {
             awaitRecovery { enricher.callCount() == 1 }
             // Same-id reselection: the old pending repair is retired; only the new selection's patch applies.
             player.playQueue(listOf(row), 0)
-            awaitRecovery { player.ui.value.queue[0].title == "New Title" }
+            awaitRecovery { player.ui.value.queue.getOrNull(0)?.title == "New Title" }
             firstGate.complete(Unit)
             delay(250)
             assertEquals("New Title", player.ui.value.queue[0].title)
@@ -271,7 +271,7 @@ class PlayerMetadataRepairTest {
 
             player.onCatalogSessionChanged()
             player.playQueue(listOf(Song(id2, id2, durationMs = 180_000L)), 0)
-            awaitRecovery { player.ui.value.queue[0].title == "Fresh Generation Title" }
+            awaitRecovery { player.ui.value.queue.getOrNull(0)?.title == "Fresh Generation Title" }
             assertEquals(4, enricher.callCount())
             assertEquals(4, engine.createdCount(), "each selection opens once; repair itself never reopens")
         } finally {
@@ -422,7 +422,7 @@ class PlayerMetadataRepairTest {
         try {
             val row = Song(videoId = id, title = id, durationMs = 180_000L)
             player.playQueue(listOf(row), 0)
-            awaitRecovery { player.ui.value.queue[0].title == "Catalog Title" }
+            awaitRecovery { player.ui.value.queue.getOrNull(0)?.title == "Catalog Title" }
             val before = row
             val after = player.ui.value.queue[0]
             assertEquals(before.videoId, after.videoId)
