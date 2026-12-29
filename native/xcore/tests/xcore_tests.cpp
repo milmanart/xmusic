@@ -4912,7 +4912,7 @@ static void test_w3a_fix4_webm_probe() {
             int e2 = 0;
             OpusEncoder* oe = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &e2);
             CHECK(oe && e2 == OPUS_OK);
-            std::vector<std::vector<uint8_t>> small;
+            std::vector<std::vector<uint8_t>> lace_packets;
             if (oe) {
                 opus_encoder_ctl(oe, OPUS_SET_BITRATE(8000));
                 std::vector<int16_t> pcm(960 * 2, 0);
@@ -4920,21 +4920,21 @@ static void test_w3a_fix4_webm_probe() {
                     uint8_t buf[400];
                     const int n = opus_encode(oe, pcm.data(), 960, buf, sizeof(buf));
                     CHECK(n > 0 && n <= 127);
-                    if (n > 0) small.emplace_back(buf, buf + n);
+                    if (n > 0) lace_packets.emplace_back(buf, buf + n);
                 }
                 opus_encoder_destroy(oe);
             }
-            if (small.size() == 3 && small[0].size() <= 127 && small[1].size() <= 191) {
-                std::vector<uint8_t> f0 = small[0];
+            if (lace_packets.size() == 3 && lace_packets[0].size() <= 127 && lace_packets[1].size() <= 191) {
+                std::vector<uint8_t> f0 = lace_packets[0];
                 f0.resize(127, 0);
-                CHECK(opus_packet_pad(f0.data(), static_cast<opus_int32>(small[0].size()), 127) == OPUS_OK);
-                std::vector<uint8_t> f1 = small[1];
+                CHECK(opus_packet_pad(f0.data(), static_cast<opus_int32>(lace_packets[0].size()), 127) == OPUS_OK);
+                std::vector<uint8_t> f1 = lace_packets[1];
                 f1.resize(191, 0);
-                CHECK(opus_packet_pad(f1.data(), static_cast<opus_int32>(small[1].size()), 191) == OPUS_OK);
+                CHECK(opus_packet_pad(f1.data(), static_cast<opus_int32>(lace_packets[1].size()), 191) == OPUS_OK);
                 std::vector<uint8_t> blk = {0x81, 0, 0, 0x86, 2, 0xFF, 0xFF};
                 blk.insert(blk.end(), f0.begin(), f0.end());
                 blk.insert(blk.end(), f1.begin(), f1.end());
-                blk.insert(blk.end(), small[2].begin(), small[2].end());
+                blk.insert(blk.end(), lace_packets[2].begin(), lace_packets[2].end());
                 auto laced = el(0x1F43B675u, cat({uint_el(0xE7u, 0, 1), el(0xA3u, blk)}));
                 auto info2 = el(0x1549A966u, cat({uint_el(0x2AD7B1u, 1000000, 3),
                                                   el(0x4489u, {0x42, 0x70, 0, 0})}));
@@ -4955,7 +4955,7 @@ static void test_w3a_fix4_webm_probe() {
 
                 // Declared lacing count 1 must be rejected.
                 std::vector<uint8_t> blk1 = {0x81, 0, 0, 0x86, 0};
-                blk1.insert(blk1.end(), small[0].begin(), small[0].end());
+                blk1.insert(blk1.end(), lace_packets[0].begin(), lace_packets[0].end());
                 auto laced1 = el(0x1F43B675u, cat({uint_el(0xE7u, 0, 1), el(0xA3u, blk1)}));
                 auto seg_bad = el(0x18538067u, cat({info2, trks2, laced1}));
                 auto bytes_bad = cat({el(0x1A45DFA3u, {}), seg_bad});
@@ -6364,11 +6364,15 @@ static void test_w3a_fix3_decode() {
         auto frees = top_level_boxes(mp4, "free");
         CHECK(moofs.size() == 2 && !frees.empty());
         const int64_t free_start = frees.front().first;
+        CHECK(free_start < moofs[0].first);  // leading padding box sits before fragment zero
         CHECK(free_start < moofs[1].first);
         Engine e(48000, 0);
         auto t = std::make_shared<Track>(e.next_track_id(), e.shared(),
                                          static_cast<int64_t>(mp4.size()), 0, true);
-        CHECK(t->feed(0, mp4.data(), static_cast<size_t>(free_start)) == XC_OK);
+        // Fragmented MP4 header readiness is published when the first moof header is parsed. Feed the
+        // complete leading free box + moof0 (but no fragment-zero payload) so the initial ready check
+        // covers the real header extent; the worker still has to fetch fragment-zero audio itself.
+        CHECK(t->feed(0, mp4.data(), static_cast<size_t>(moofs[0].second)) == XC_OK);
         CHECK(t->ready.load());
         CHECK(e.set_track(t, 0) == XC_OK);
         const int64_t frag0_frames = static_cast<int64_t>(frag0_aus) * 1024;
@@ -9074,9 +9078,11 @@ static void test_w3a_fix4_parser() {
                 }
                 const uint32_t total = static_cast<uint32_t>(8 + sp.size());
                 sidx_box.resize(4);
-                wr32(0, total);
+                // The local wr32 helper captures `sp`; write the box header into sidx_box itself so the
+                // boxes have a valid size and reach parse_sidx instead of being skipped as zero-sized.
                 sidx_box.insert(sidx_box.end(), {'s', 'i', 'd', 'x'});
                 sidx_box.insert(sidx_box.end(), sp.begin(), sp.end());
+                wr_be32(sidx_box, 0, total);
             }
             const int boxes = 110;  // > 1.5M work at 4 ops/ref across successive boxes
             std::vector<uint8_t> bytes;
@@ -9095,7 +9101,9 @@ static void test_w3a_fix4_parser() {
             if (r != ReadResult::Ready) std::printf("  H4 sidx continuation r=%d err=%s\n", (int)r,
                                                     idx.last_error().c_str());
             CHECK(r == ReadResult::Ready && hole);
+            CHECK(idx.info().have_sidx);  // proves the crafted sidx boxes actually reached parse_sidx
             CHECK(mp4_test_work_yield_count() > 0);
+            CHECK(mp4_test_total_work_ops() > 1500000);
             CHECK(mp4_test_peak_call_work_ops() <= 1500000);
             mp4_test_set_work_ceiling(0);
         }
