@@ -609,8 +609,8 @@ class Player(
             source != "folder" && format.isWebmOpus()
 
         fun close() {
-            loader.cancel()
             track.release()  // the engine keeps its own reference while it still plays it
+            loader.cancel()
         }
     }
 

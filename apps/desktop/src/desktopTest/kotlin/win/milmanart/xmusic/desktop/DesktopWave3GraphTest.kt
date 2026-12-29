@@ -42,6 +42,8 @@ import win.milmanart.xmusic.player.Player
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
@@ -799,6 +801,59 @@ class DesktopWave3GraphTest {
             }
         } finally {
             deleteRecursively(dir2)
+        }
+    }
+
+    @Test
+    fun explicitRefreshDuringInFlightProbeSchedulesImmediateFollowUp() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val mask = AtomicInteger(fullKinds and OGG_VORBIS.inv())
+            val providerCalls = AtomicInteger()
+            val secondProbeEntered = CountDownLatch(1)
+            val releaseSecondProbe = CountDownLatch(1)
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { FakeEngine() },
+                connectConfig = DesktopConnectConfig.Disabled,
+                solverFactory = { DesktopJsSolver(denoPath = null) },
+                youtubeSecretsFactory = { FakeSecretStore() },
+                innerTubeFactory = { http, prefs, solver -> FakeYt(http, prefs, solver) },
+                decoderCapabilityProvider = { _ ->
+                    when (providerCalls.incrementAndGet()) {
+                        1 -> DecoderCapabilitySnapshot(fullKinds, adapterAvailable = true)
+                        2 -> {
+                            val stale = mask.get()
+                            secondProbeEntered.countDown()
+                            releaseSecondProbe.await(5, TimeUnit.SECONDS)
+                            DecoderCapabilitySnapshot(stale, adapterAvailable = true)
+                        }
+                        else -> DecoderCapabilitySnapshot(mask.get(), adapterAvailable = true)
+                    }
+                },
+            )
+            try {
+                assertEquals(fullKinds, graph.decoderMask.value)
+                assertEquals(1, providerCalls.get())
+
+                // Start an explicit probe that will publish the stale (loss) snapshot only after it unblocks.
+                graph.refreshDecoderCapabilities()
+                assertTrue(secondProbeEntered.await(5, TimeUnit.SECONDS), "second probe must be in flight")
+                // Capability recovers while probe #2 is still mid-flight. A burst of explicit refreshes must not be
+                // dropped; they coalesce into one immediate follow-up pass after the in-flight probe completes.
+                mask.set(fullKinds)
+                graph.refreshDecoderCapabilities()
+                graph.refreshDecoderCapabilities()
+                releaseSecondProbe.countDown()
+                assertTrue(awaitTrue { !graph.decoderReprobePending })
+                assertTrue(awaitTrue { graph.decoderMask.value == fullKinds }, "refresh during in-flight probe must apply updated mask")
+                assertEquals(3, providerCalls.get(), "burst of explicit refreshes coalesces into one follow-up pass")
+            } finally {
+                releaseSecondProbe.countDown()
+                graph.shutdownBlocking()
+            }
+        } finally {
+            deleteRecursively(dir)
         }
     }
 

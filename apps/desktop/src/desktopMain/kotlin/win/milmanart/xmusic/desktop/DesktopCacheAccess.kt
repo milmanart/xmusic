@@ -54,8 +54,9 @@ internal class CacheFileLease internal constructor(
     private val closed = AtomicBoolean(false)
     private val pinReleased = AtomicBoolean(false)
     private val pinClosed = AtomicBoolean(false)
+    private val pinLock = Any()
 
-    private fun closePinOnce() {
+    private fun closePinOnceLocked() {
         if (pinClosed.compareAndSet(false, true)) runCatching { closeExtra() }
     }
 
@@ -64,8 +65,10 @@ internal class CacheFileLease internal constructor(
      * and reader acquisition completed for formats that never hand the path to an asynchronous native open.
      */
     fun releasePinHandles() {
-        if (closed.get()) return
-        if (pinReleased.compareAndSet(false, true)) closePinOnce()
+        synchronized(pinLock) {
+            if (closed.get()) return
+            if (pinReleased.compareAndSet(false, true)) closePinOnceLocked()
+        }
     }
 
     val length: Long get() = identity.size
@@ -98,9 +101,9 @@ internal class CacheFileLease internal constructor(
     }
 
     /** Re-verifies that the pinned path/identity is still the exact object the lease was opened on. */
-    fun stillCurrent(): Boolean {
-        if (closed.get() || pinReleased.get()) return false
-        return try {
+    fun stillCurrent(): Boolean = synchronized(pinLock) {
+        if (closed.get() || pinReleased.get()) return@synchronized false
+        try {
             channel.isOpen && validator()
         } catch (_: Throwable) {
             false
@@ -109,8 +112,10 @@ internal class CacheFileLease internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        runCatching { channel.close() }
-        closePinOnce()
+        synchronized(pinLock) {
+            runCatching { channel.close() }
+            closePinOnceLocked()
+        }
     }
 }
 
@@ -333,29 +338,43 @@ internal class DesktopCacheAccess(
         for (i in handles.indices.reversed()) runCatching { winBackend?.close(handles[i]) }
     }
 
+    private fun driveRootTextFor(path: Path): String? {
+        val root = path.root?.toString() ?: return null
+        return if (root.endsWith("\\") || root.endsWith("/")) root else "$root\\"
+    }
+
+    private fun childContinuity(parent: Path, child: Path): Boolean {
+        if (child == parent) return false
+        val parentChain = FolderPathPolicy.parentChain(parent)
+        val childChain = FolderPathPolicy.parentChain(child)
+        if (childChain.size != parentChain.size + 1) return false
+        return FolderPathPolicy.samePath(childChain[childChain.lastIndex - 1], parent)
+    }
+
     private fun bindWindowsRoot(): BoundWinRoot? {
         val backend = winBackend ?: return null
         val parsed = FolderPathPolicy.parseSafeAbsolutePath(rootLexical.toString()) ?: return null
         if (parsed != rootLexical) return null
-        val canonical = try {
-            parseFinalHandlePath(rootLexical.toRealPath().toString())
-        } catch (_: Throwable) {
-            return null
-        } ?: return null
         val lexicalChain = FolderPathPolicy.parentChain(rootLexical)
-        val canonicalChain = FolderPathPolicy.parentChain(canonical)
-        if (lexicalChain.size != canonicalChain.size || lexicalChain.isEmpty()) return null
-        val driveRoot = canonical.root?.toString() ?: return null
-        val driveRootText = if (driveRoot.endsWith("\\")) driveRoot else "$driveRoot\\"
+        if (lexicalChain.isEmpty()) return null
+        val driveRootText = driveRootTextFor(rootLexical) ?: return null
         val drive = backend.driveType(driveRootText)
         if (drive != WinFileFlags.DRIVE_FIXED && drive != WinFileFlags.DRIVE_REMOVABLE) return null
         val entries = ArrayList<WinRootEntry>(lexicalChain.size)
         val handles = ArrayList<MusicHandle>(lexicalChain.size)
         try {
             var volume: Long? = null
+            var canonicalParent: Path? = null
             for ((index, component) in lexicalChain.withIndex()) {
+                val openPath: String
+                if (index == 0) {
+                    openPath = component.toString()
+                } else {
+                    val name = component.fileName?.toString() ?: return null
+                    openPath = canonicalParent!!.resolve(name).toString()
+                }
                 val handle = backend.open(
-                    component.toString(),
+                    openPath,
                     WinFileFlags.FILE_LIST_DIRECTORY or WinFileFlags.FILE_READ_ATTRIBUTES,
                     WinFileFlags.FILE_SHARE_READ or WinFileFlags.FILE_SHARE_WRITE,
                     WinFileFlags.OPEN_EXISTING,
@@ -373,8 +392,22 @@ internal class DesktopCacheAccess(
                 if (currentVolume == null) volume = info.volumeSerial
                 else if (currentVolume != info.volumeSerial) return null
                 val finalPath = parseFinalHandlePath(backend.finalPath(handle) ?: return null) ?: return null
-                if (!FolderPathPolicy.samePath(finalPath, canonicalChain[index])) return null
-                entries.add(WinRootEntry(component, canonicalChain[index], info))
+                val canonical = if (index == 0) {
+                    if (!FolderPathPolicy.samePath(finalPath, component)) return null
+                    finalPath
+                } else {
+                    val parent = canonicalParent ?: return null
+                    if (!childContinuity(parent, finalPath)) return null
+                    finalPath
+                }
+                entries.add(WinRootEntry(component, canonical, info))
+                canonicalParent = canonical
+            }
+            val canonical = entries.lastOrNull()?.canonical ?: return null
+            val canonicalChain = FolderPathPolicy.parentChain(canonical)
+            if (canonicalChain.size != lexicalChain.size) return null
+            for (i in entries.indices) {
+                if (!FolderPathPolicy.samePath(entries[i].canonical, canonicalChain[i])) return null
             }
             return BoundWinRoot(canonical, entries, volume ?: return null, lexicalChain.lastIndex)
         } finally {
@@ -559,7 +592,7 @@ internal class DesktopCacheAccess(
         }
     }
 
-    private fun rootStillBound(): Boolean {
+    fun rootStillBound(): Boolean {
         if (useWinHandles) {
             val backend = winBackend ?: return false
             val bound = winEvidence ?: return false
@@ -579,6 +612,11 @@ internal class DesktopCacheAccess(
                     handles.add(handle)
                     val info = backend.handleInfo(handle) ?: return false
                     if (!safeDirAttributes(info.attributes)) return false
+                    if (i == bound.rootDepth &&
+                        (WinAttributes.isHidden(info.attributes) || WinAttributes.isSystem(info.attributes))
+                    ) {
+                        return false
+                    }
                     if (info.volumeSerial != bound.volume) return false
                     val expected = bound.chain[i]
                     if (info.volumeSerial != expected.stamp.volumeSerial || info.fileId != expected.stamp.fileId) return false
@@ -592,6 +630,97 @@ internal class DesktopCacheAccess(
         }
         val bound = nioEvidence ?: return false
         return verifyNioRootChain(bound)
+    }
+
+    /**
+     * Verifies the existing prefix of the cache root's ancestor chain without creating anything. Used before
+     * Files.createDirectories so a junctioned/symlinked profile path can never create directories outside the
+     * private tree before bindRoot rejects it. Missing trailing components are allowed (they will be created).
+     */
+    fun verifyRootAncestorsForCreate(): Boolean = synchronized(lock) {
+        if (useWinHandles) verifyWindowsAncestorsForCreate() else verifyNioAncestorsForCreate()
+    }
+
+    private fun verifyWindowsAncestorsForCreate(): Boolean {
+        val backend = winBackend ?: return false
+        val parsed = FolderPathPolicy.parseSafeAbsolutePath(rootLexical.toString()) ?: return false
+        if (parsed != rootLexical) return false
+        val lexicalChain = FolderPathPolicy.parentChain(rootLexical)
+        if (lexicalChain.isEmpty()) return false
+        val driveRootText = driveRootTextFor(rootLexical) ?: return false
+        val drive = backend.driveType(driveRootText)
+        if (drive != WinFileFlags.DRIVE_FIXED && drive != WinFileFlags.DRIVE_REMOVABLE) return false
+        val handles = ArrayList<MusicHandle>(lexicalChain.size)
+        try {
+            var volume: Long? = null
+            var canonicalParent: Path? = null
+            for ((index, component) in lexicalChain.withIndex()) {
+                val openPath = if (index == 0) {
+                    component.toString()
+                } else {
+                    val name = component.fileName?.toString() ?: return false
+                    canonicalParent!!.resolve(name).toString()
+                }
+                val handle = backend.open(
+                    openPath,
+                    WinFileFlags.FILE_LIST_DIRECTORY or WinFileFlags.FILE_READ_ATTRIBUTES,
+                    WinFileFlags.FILE_SHARE_READ or WinFileFlags.FILE_SHARE_WRITE,
+                    WinFileFlags.OPEN_EXISTING,
+                    WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT,
+                )
+                if (handle == null) {
+                    // Only an actually missing component ends the verified existing prefix.
+                    return try {
+                        backend.pathAttributes(openPath) == null
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                handles.add(handle)
+                val info = backend.handleInfo(handle) ?: return false
+                if (!safeDirAttributes(info.attributes)) return false
+                if (index == lexicalChain.lastIndex &&
+                    (WinAttributes.isHidden(info.attributes) || WinAttributes.isSystem(info.attributes))
+                ) {
+                    return false
+                }
+                val currentVolume = volume
+                if (currentVolume == null) volume = info.volumeSerial
+                else if (currentVolume != info.volumeSerial) return false
+                val finalPath = parseFinalHandlePath(backend.finalPath(handle) ?: return false) ?: return false
+                if (index == 0) {
+                    if (!FolderPathPolicy.samePath(finalPath, component)) return false
+                } else {
+                    val parent = canonicalParent ?: return false
+                    if (!childContinuity(parent, finalPath)) return false
+                }
+                canonicalParent = finalPath
+            }
+            return true
+        } catch (_: Throwable) {
+            return false
+        } finally {
+            closeHandles(handles)
+        }
+    }
+
+    private fun verifyNioAncestorsForCreate(): Boolean {
+        val chain = FolderPathPolicy.parentChain(rootLexical)
+        if (chain.isEmpty()) return false
+        return try {
+            for (component in chain) {
+                val attrs = try {
+                    Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: java.nio.file.NoSuchFileException) {
+                    return true
+                }
+                if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return false
+                if (Files.isSymbolicLink(component)) return false
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     // ---- Portable NOFOLLOW fallback (tests/dev hosts) ----------------------------------------------------
@@ -609,14 +738,8 @@ internal class DesktopCacheAccess(
     }
 
     private fun bindNioRoot(): BoundNioRoot? {
-        if (!Files.isDirectory(rootLexical, LinkOption.NOFOLLOW_LINKS)) return null
-        if (Files.isSymbolicLink(rootLexical)) return null
-        val canonical = try {
-            rootLexical.toRealPath()
-        } catch (_: Throwable) {
-            return null
-        }
         val chain = FolderPathPolicy.parentChain(rootLexical)
+        if (chain.isEmpty()) return null
         val entries = ArrayList<NioRootEntry>(chain.size)
         try {
             for (component in chain) {
@@ -625,6 +748,12 @@ internal class DesktopCacheAccess(
                 if (Files.isSymbolicLink(component)) return null
                 entries.add(NioRootEntry(component, nioKey(component, attrs)))
             }
+        } catch (_: Throwable) {
+            return null
+        }
+        // Ancestor verification is complete before any real-path resolution.
+        val canonical = try {
+            rootLexical.toRealPath()
         } catch (_: Throwable) {
             return null
         }

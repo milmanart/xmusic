@@ -164,6 +164,8 @@ class DesktopDownloads internal constructor(
 ) : Downloads, AutoCloseable {
     val directory: Path = profileDir.toAbsolutePath().normalize().resolve(DOWNLOADS_DIR_NAME)
     private val cache: DesktopCacheAccess = cacheAccess ?: DesktopCacheAccess(directory)
+    /** Test seam invoked after the staged-part identity check and before the final atomic commit move. */
+    @Volatile internal var beforeCommitMove: (() -> Unit)? = null
     private val indexFile: Path = directory.resolve(INDEX_FILE_NAME)
     private val recoveryMarker: Path = directory.resolve(RECOVERY_MARKER_NAME)
     private val indexV1Backup: Path = directory.resolve(INDEX_V1_BACKUP_NAME)
@@ -262,6 +264,12 @@ class DesktopDownloads internal constructor(
         val row: Download,
         val generation: Long,
         var attempts: Int = 0,
+    )
+
+    private class PendingVerification(
+        val format: AudioFormat,
+        val identity: CacheFileIdentity,
+        val validated: Boolean,
     )
 
     private class PendingTrash(
@@ -909,6 +917,9 @@ class DesktopDownloads internal constructor(
         ) {
             throw IOException("downloads path is not a directory: $directory")
         }
+        if (!cache.verifyRootAncestorsForCreate()) {
+            throw IOException("downloads root ancestors are not trusted private directories")
+        }
         Files.createDirectories(directory)
         if (!cache.bindRoot()) {
             throw IOException("downloads root is not a trusted private directory")
@@ -1321,6 +1332,7 @@ class DesktopDownloads internal constructor(
     private fun writeRawFileAtomic(target: Path, bytes: ByteArray) {
         var tmp: Path? = null
         try {
+            if (!cache.rootStillBound()) throw IOException("downloads root is not current")
             tmp = Files.createTempFile(directory, "${target.fileName}.", ".tmp")
             FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { ch ->
                 val buf = ByteBuffer.wrap(bytes)
@@ -1375,6 +1387,7 @@ class DesktopDownloads internal constructor(
 
     /** The scanner creates the destination with CREATE_NEW, so reserve a unique name without keeping the file. */
     private fun reserveUniquePartPath(id: String): Path {
+        if (!cache.rootStillBound()) throw IOException("downloads root is not current")
         var last: Throwable? = null
         for (attempt in 0 until 8) {
             try {
@@ -2230,6 +2243,10 @@ class DesktopDownloads internal constructor(
                             val genOk = synchronized(handleLock) { smartGeneration == smartGen }
                             val smartOk = lock.withLock { db.smart }
                             if (!genOk || !smartOk) return@withLock TrackOutcome.Failed
+                            if (check !is CachedInspectResult.Valid) {
+                                // Unprobed/temporarily unsupported copy: never reuse a prior validation cache.
+                                synchronized(handleLock) { validatedRows.remove(id) }
+                            }
                             // Healthy smart copy needs no scan/network; nothing to persist.
                             clearFolderIssueOnReuse(rootGenForCheck)
                             return@withLock TrackOutcome.Saved(existingSnapshot.bytes)
@@ -2259,7 +2276,13 @@ class DesktopDownloads internal constructor(
                                 }
                                 synchronized(handleLock) {
                                     val gen = fileGeneration[id] ?: (++generationCounter).also { fileGeneration[id] = it }
-                                    validatedRows[id] = ValidatedRow(rowFingerprint(updated), gen, verifiedIdentity)
+                                    if (check is CachedInspectResult.Valid) {
+                                        validatedRows[id] = ValidatedRow(rowFingerprint(updated), gen, verifiedIdentity)
+                                    } else {
+                                        // Promoted without a completed probe: the first open after capability
+                                        // restoration must re-probe under the pinned lease.
+                                        validatedRows.remove(id)
+                                    }
                                     if (rootGeneration == rootGenForCheck) folderIssue = null
                                 }
                                 publishLocked()
@@ -2268,6 +2291,9 @@ class DesktopDownloads internal constructor(
                             return@withLock if (promoted) TrackOutcome.Saved(existingSnapshot.bytes) else TrackOutcome.Failed
                         }
                         // Manual save of an already-manual intact copy.
+                        if (check !is CachedInspectResult.Valid) {
+                            synchronized(handleLock) { validatedRows.remove(id) }
+                        }
                         clearFolderIssueOnReuse(rootGenForCheck)
                         return@withLock TrackOutcome.Saved(existingSnapshot.bytes)
                     }
@@ -2278,8 +2304,9 @@ class DesktopDownloads internal constructor(
             val pendingSnapshot = synchronized(handleLock) { pendingDelete[id] }
             if (existingSnapshot == null && pendingSnapshot != null) {
                 val verified = verifyPendingFile(id, pendingSnapshot)
-                val verifiedFormat = verified?.first
-                val verifiedIdentity = verified?.second
+                val verifiedFormat = verified?.format
+                val verifiedIdentity = verified?.identity
+                val verifiedValid = verified?.validated == true
                 if (verifiedFormat != null && verifiedIdentity != null) {
                     val committedRow = lock.withLock {
                         if (closed) return@withLock null
@@ -2320,7 +2347,13 @@ class DesktopDownloads internal constructor(
                             if (pendingDelete[id] === pendingSnapshot) pendingDelete.remove(id)
                             val gen = ++generationCounter
                             fileGeneration[id] = gen
-                            validatedRows[id] = ValidatedRow(rowFingerprint(row), gen, verifiedIdentity)
+                            if (verifiedValid) {
+                                validatedRows[id] = ValidatedRow(rowFingerprint(row), gen, verifiedIdentity)
+                            } else {
+                                // Resurrected without a completed probe: the first open after capability restoration
+                                // must re-probe under the pinned lease.
+                                validatedRows.remove(id)
+                            }
                             if (rootGeneration == rootGenForCheck) folderIssue = null
                         }
                         publishLocked()
@@ -2845,38 +2878,56 @@ class DesktopDownloads internal constructor(
         val dest = fileFor(id)
         val part = plan.part
         var backup: Path? = null
+        var backupHoldsPrevious = false
         var destInstalled = false
         var committedIdentity: CacheFileIdentity? = null
         try {
+            if (!cache.rootStillBound()) throw IOException("downloads root is not current")
             if (Files.exists(dest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 if (cache.safeFileIdentity(dest) == null) {
                     throw IOException("existing destination is not a safe private file")
                 }
                 val b = Files.createTempFile(directory, "${keyFor(id)}.", ROLLBACK_SUFFIX)
                 backup = b
-                moveReplacingAtomic(dest, b)
+                if (!cache.safeMoveReplacing(dest, b)) {
+                    throw IOException("could not stage previous cache file for rollback")
+                }
+                backupHoldsPrevious = true
             }
             val partInfo = cache.safeFileIdentity(part, plan.bytes)
                 ?: throw IOException("staged part changed before move")
             if (plan.partIdentity != null && !partInfo.matches(plan.partIdentity)) {
                 throw IOException("staged part identity changed before move")
             }
-            moveReplacingAtomic(part, dest)
+            beforeCommitMove?.invoke()
+            if (!cache.safeMoveReplacing(part, dest)) {
+                throw IOException("could not atomically commit staged part")
+            }
             destInstalled = true
             val installedInfo = cache.safeFileIdentity(dest, plan.bytes)
                 ?: throw IOException("committed cache file identity unavailable")
+            if (!installedInfo.matches(partInfo) ||
+                (plan.partIdentity != null && !installedInfo.matches(plan.partIdentity))
+            ) {
+                throw IOException("committed cache file identity changed during move")
+            }
             committedIdentity = installedInfo
             disownPart(part)
         } catch (t: Throwable) {
             if (destInstalled) cache.safeDeleteFile(dest)
             if (backup != null) {
-                runCatching { if (!Files.exists(dest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) moveReplacingAtomic(backup, dest) }
-                    .onFailure { xlog("downloads: move rollback failed (${it::class.simpleName})") }
-                if (backup != null &&
-                    Files.exists(backup, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
-                    Files.exists(dest, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                ) {
-                    cache.safeDeleteFile(backup)
+                val backupPath = backup!!
+                if (backupHoldsPrevious) {
+                    val restored = runCatching { cache.safeMoveReplacing(backupPath, dest) }.getOrDefault(false)
+                    if (!restored) {
+                        xlog("downloads: move rollback failed (${t::class.simpleName})")
+                    } else if (Files.exists(backupPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                        Files.exists(dest, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    ) {
+                        cache.safeDeleteFile(backupPath)
+                    }
+                } else {
+                    cache.safeDeleteFile(backupPath)
                 }
             }
             deleteOwnedPart(part)
@@ -2906,10 +2957,12 @@ class DesktopDownloads internal constructor(
         } catch (t: Throwable) {
             if (existingRow == null) db.saved.remove(id) else db.saved[id] = existingRow
             var restored = false
-            if (backup != null) {
-                runCatching { moveReplacingAtomic(backup, dest) }
-                    .onFailure { xlog("downloads: rollback restore failed (${it::class.simpleName})") }
-                if (!Files.exists(backup, java.nio.file.LinkOption.NOFOLLOW_LINKS) && cache.isSafeRegularFile(dest)) {
+            if (backup != null && backupHoldsPrevious) {
+                val backupPath = backup!!
+                val moved = runCatching { cache.safeMoveReplacing(backupPath, dest) }.getOrDefault(false)
+                if (moved || (!Files.exists(backupPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                        cache.isSafeRegularFile(dest))
+                ) {
                     restored = true
                 }
                 if (!restored) {
@@ -2918,6 +2971,7 @@ class DesktopDownloads internal constructor(
                 }
             } else {
                 cache.safeDeleteFile(dest)
+                if (backup != null) cache.safeDeleteFile(backup!!)
             }
             synchronized(handleLock) {
                 if (previousGeneration == null) fileGeneration.remove(id) else fileGeneration[id] = previousGeneration
@@ -2933,7 +2987,7 @@ class DesktopDownloads internal constructor(
             val backupPath = backup!!
             if (cache.safeDeleteFile(backupPath)) {
                 // deleted committed old copy
-            } else {
+            } else if (backupHoldsPrevious) {
                 registerPendingTrash(backupPath)
             }
         }
@@ -2946,7 +3000,7 @@ class DesktopDownloads internal constructor(
         return TrackOutcome.Saved(newRow.bytes)
     }
 
-    private fun verifyPendingFile(id: String, pending: PendingDelete): Pair<AudioFormat, CacheFileIdentity>? {
+    private fun verifyPendingFile(id: String, pending: PendingDelete): PendingVerification? {
         val dest = fileFor(id)
         val lease = cache.pinVerified(dest, pending.row.bytes) ?: return null
         return try {
@@ -2958,7 +3012,11 @@ class DesktopDownloads internal constructor(
                 is CachedInspectResult.Failed ->
                     if (check.reason.isTemporarilyUnsupported) normalizeStoredAudioFormat(expected) ?: expected else null
             } ?: return null
-            format to lease.identity
+            PendingVerification(
+                format = format,
+                identity = lease.identity,
+                validated = check is CachedInspectResult.Valid,
+            )
         } finally {
             lease.close()
         }
@@ -2976,6 +3034,7 @@ class DesktopDownloads internal constructor(
         var attempt = 1
         while (attempt <= 2) {
             val tmp = try {
+                if (!cache.rootStillBound()) return null
                 Files.createTempFile(directory, "${keyFor(id)}.", PART_SUFFIX)
             } catch (_: Throwable) {
                 return null
@@ -3046,6 +3105,7 @@ class DesktopDownloads internal constructor(
 
     private suspend fun stageLegacy(id: String, limit: Long): Staged? {
         val tmp = try {
+            if (!cache.rootStillBound()) return null
             Files.createTempFile(directory, "${keyFor(id)}.", PART_SUFFIX)
         } catch (_: Throwable) {
             return null
@@ -3289,6 +3349,10 @@ class DesktopDownloads internal constructor(
                             xlog("downloads: smart drop refused unsafe file")
                             continue
                         }
+                        if (!cache.rootStillBound()) {
+                            xlog("downloads: smart drop root is not current")
+                            continue
+                        }
                         val t = Files.createTempFile(directory, "${keyFor(id)}.", REMOVE_SUFFIX)
                         try {
                             moveReplacingAtomic(dest, t)
@@ -3434,6 +3498,11 @@ class DesktopDownloads internal constructor(
                 if (Files.exists(dest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                     if (!cache.isSafeRegularFile(dest)) {
                         xlog("downloads: removal refused unsafe file")
+                        result = RemoveResult.IoError
+                        return@withLock
+                    }
+                    if (!cache.rootStillBound()) {
+                        xlog("downloads: removal root is not current")
                         result = RemoveResult.IoError
                         return@withLock
                     }

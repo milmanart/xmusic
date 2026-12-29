@@ -4,6 +4,7 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -191,9 +192,12 @@ class DesktopGraph private constructor(
     private var reopenRecoveryObserver: Job? = null
     private var decoderReprobeJob: Job? = null
     private val decoderReprobeLock = Any()
-    private val decoderReprobeScheduled = AtomicBoolean(false)
+    private var decoderReprobeRunning = false
+    private var decoderReprobeRerun = false
+    private var decoderReprobeRerunImmediate = false
     /** Deterministic test/diagnostic hook: true while a coalesced capability probe is queued or running. */
-    internal val decoderReprobePending: Boolean get() = decoderReprobeScheduled.get()
+    internal val decoderReprobePending: Boolean
+        get() = synchronized(decoderReprobeLock) { decoderReprobeRunning || decoderReprobeRerun }
     private var shutdownStarted = false
     private var shutdownComplete = false
     private val shutdownCompletion = CompletableDeferred<Boolean>()
@@ -482,7 +486,7 @@ class DesktopGraph private constructor(
         val failedFormat = format
         if (isShuttingDown() || isShutdownComplete()) return
         if (!decoderAdapterAvailable || engine is UnavailableAudioEngine) return
-        scheduleDecoderProbe(DECODER_REPROBE_DEBOUNCE_MS)
+        scheduleDecoderProbe(DECODER_REPROBE_DEBOUNCE_MS, immediate = false)
     }
 
     /**
@@ -492,28 +496,79 @@ class DesktopGraph private constructor(
     fun refreshDecoderCapabilities() {
         if (isShuttingDown() || isShutdownComplete()) return
         if (!decoderAdapterAvailable || engine is UnavailableAudioEngine) return
-        scheduleDecoderProbe(0L)
+        scheduleDecoderProbe(0L, immediate = true)
     }
 
-    private fun scheduleDecoderProbe(delayMs: Long) {
-        if (!decoderReprobeScheduled.compareAndSet(false, true)) return
-        val job = graphScope.launch(Dispatchers.IO) {
-            val self = coroutineContext[Job]
-            try {
-                if (delayMs > 0L) delay(delayMs)
+    private fun scheduleDecoderProbe(delayMs: Long, immediate: Boolean) {
+        synchronized(decoderReprobeLock) {
+            if (decoderReprobeRunning) {
+                // A probe is queued or in flight: remember one coalesced follow-up (immediate if an explicit
+                // refresh arrived so capability recovery is never dropped while a debounced probe winds down).
+                decoderReprobeRerun = true
+                if (immediate) decoderReprobeRerunImmediate = true
+                return
+            }
+            if (isShuttingDown() || isShutdownComplete()) return
+            decoderReprobeRunning = true
+            decoderReprobeRerun = false
+            decoderReprobeRerunImmediate = false
+        }
+        launchDecoderProbeJob(delayMs)
+    }
+
+    private fun launchDecoderProbeJob(delayMs: Long) {
+        val job = graphScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            var waitMs = delayMs
+            while (true) {
+                if (waitMs > 0L) delay(waitMs)
                 if (isShuttingDown() || isShutdownComplete()) return@launch
                 val fresh = runCatching { decoderCapabilityProvider(engine) }.getOrNull()
-                    ?: return@launch
-                if (isShuttingDown() || isShutdownComplete()) return@launch
-                if (fresh.mask != decoderMaskFlow.value) applyDecoderMaskSnapshot(fresh.mask)
-            } finally {
-                decoderReprobeScheduled.set(false)
-                synchronized(decoderReprobeLock) {
-                    if (decoderReprobeJob === self) decoderReprobeJob = null
+                if (fresh != null && !isShuttingDown() && !isShutdownComplete() &&
+                    fresh.mask != decoderMaskFlow.value
+                ) {
+                    applyDecoderMaskSnapshot(fresh.mask)
                 }
+                val next = synchronized(decoderReprobeLock) {
+                    if (decoderReprobeRerun) {
+                        decoderReprobeRerun = false
+                        val nextImmediate = decoderReprobeRerunImmediate
+                        decoderReprobeRerunImmediate = false
+                        if (nextImmediate) 0L else DECODER_REPROBE_DEBOUNCE_MS
+                    } else {
+                        null
+                    }
+                } ?: return@launch
+                waitMs = next
             }
         }
         synchronized(decoderReprobeLock) { decoderReprobeJob = job }
+        job.invokeOnCompletion {
+            val followUp: Long? = synchronized(decoderReprobeLock) {
+                if (decoderReprobeJob === job) decoderReprobeJob = null
+                if (!decoderReprobeRunning) return@synchronized null
+                if (decoderReprobeRerun) {
+                    decoderReprobeRerun = false
+                    val nextImmediate = decoderReprobeRerunImmediate
+                    decoderReprobeRerunImmediate = false
+                    if (nextImmediate) 0L else DECODER_REPROBE_DEBOUNCE_MS
+                } else {
+                    decoderReprobeRunning = false
+                    null
+                }
+            }
+            if (followUp != null) {
+                if (isShuttingDown() || isShutdownComplete()) {
+                    synchronized(decoderReprobeLock) {
+                        decoderReprobeRunning = false
+                        decoderReprobeRerun = false
+                    }
+                } else {
+                    // Keep decoderReprobeRunning true across the hand-off so pending never flickers false.
+                    launchDecoderProbeJob(followUp)
+                }
+            }
+        }
+        job.start()
     }
 
     /** Applies support, downloads availability and capability UI from one decoder mask snapshot. */

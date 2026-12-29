@@ -35,10 +35,12 @@ import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.DOWNLOAD_HEADROOM_BYTES
 import win.milmanart.xmusic.player.DownloadRepresentationLost
 import win.milmanart.xmusic.player.DownloadedStream
+import win.milmanart.xmusic.player.SMART_ADD_PLAYS
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -1029,6 +1031,216 @@ class DesktopDownloadsFormatTest {
             }
         } finally {
             deleteRecursively(dir2)
+        }
+    }
+
+    @Test
+    fun promotionUnderTemporaryFailureDoesNotBlessUnprobedBytes() = runBlocking<Unit> {
+        for (mode in listOf("mask_off", "runtime_missing")) {
+            val dir = tempDir()
+            try {
+                val fmt = aacFormat(140)
+                val bytes = aacBytes("promo-$mode", payloadSize = 96)
+                val script = ScriptedDetailed(
+                    mutableListOf(
+                        { _, write ->
+                            writeAll(write, bytes)
+                            DownloadedStream(bytes.size.toLong(), fmt, identity("promo-$mode", 140, fmt, bytes.size.toLong()))
+                        },
+                    ),
+                )
+                val probes = AtomicInteger()
+                val failProbe = AtomicBoolean(false)
+                val baseProbe = contentProbe(probes)
+                val probe: (Path, Long) -> CachedAudioProbe = { path, len ->
+                    if (failProbe.get()) CachedAudioProbe(0, 0, 0, 0, PROBE_RUNTIME_MISSING)
+                    else baseProbe(path, len)
+                }
+                val mask = WEBM_OPUS or MP4_LC
+                val store = detailedStore(dir, script, mask, probe)
+                try {
+                    assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                    store.smart(true)
+                    store.awaitIdle()
+                    val song = Song("promo-$mode", "Promotion")
+                    repeat(SMART_ADD_PLAYS) {
+                        store.heard(song, allowNetwork = false)
+                        store.awaitIdle()
+                    }
+                    store.heard(song, allowNetwork = true)
+                    store.awaitIdle()
+                    val smartRow = assertNotNull(store.state.value.saved.singleOrNull())
+                    assertFalse(smartRow.manual)
+                    assertEquals(1, script.calls.size)
+                    val file = audioFile(dir, "promo-$mode")
+                    val original = Files.readAllBytes(file)
+                    if (mode == "mask_off") {
+                        store.refreshDecoderAvailability(WEBM_OPUS)
+                        store.awaitIdle()
+                        assertEquals(setOf("promo-$mode"), store.state.value.unavailableIds)
+                    } else {
+                        failProbe.set(true)
+                    }
+                    // Same-size corruption happens while the decoder/probe is unavailable, before promotion.
+                    val corrupt = ByteArray(original.size) { 0x2a }
+                    Files.write(file, corrupt)
+                    store.save(listOf(Song("promo-$mode", "Promotion Manual")))
+                    store.awaitIdle()
+                    val promoted = assertNotNull(store.state.value.saved.singleOrNull())
+                    assertTrue(promoted.manual)
+                    assertEquals(fmt, promoted.format)
+                    assertEquals(1, script.calls.size, "promotion must not transfer")
+                    assertTrue(Files.readAllBytes(file).contentEquals(corrupt))
+
+                    // Capability restoration must probe the corrupt file under the pinned lease on first open.
+                    failProbe.set(false)
+                    store.refreshDecoderAvailability(mask)
+                    store.awaitIdle()
+                    val probesBeforeOpen = probes.get()
+                    assertNull(store.open("promo-$mode"), "unprobed corrupt bytes must be rejected after recovery")
+                    assertEquals(probesBeforeOpen + 1, probes.get(), "first open after recovery must re-probe")
+                } finally {
+                    store.closeAndJoin()
+                }
+            } finally {
+                deleteRecursively(dir)
+            }
+        }
+    }
+
+    @Test
+    fun resurrectionUnderTemporaryFailureDoesNotBlessUnprobedBytes() = runBlocking<Unit> {
+        for (mode in listOf("mask_off", "runtime_missing")) {
+            val dir = tempDir()
+            try {
+                val fmt = aacFormat(140)
+                val bytes = aacBytes("res-$mode", payloadSize = 96)
+                val script = ScriptedDetailed(
+                    mutableListOf(
+                        { _, write ->
+                            writeAll(write, bytes)
+                            DownloadedStream(bytes.size.toLong(), fmt, identity("res-$mode", 140, fmt, bytes.size.toLong()))
+                        },
+                    ),
+                )
+                val probes = AtomicInteger()
+                val failProbe = AtomicBoolean(false)
+                val baseProbe = contentProbe(probes)
+                val probe: (Path, Long) -> CachedAudioProbe = { path, len ->
+                    if (failProbe.get()) CachedAudioProbe(0, 0, 0, 0, PROBE_RUNTIME_MISSING)
+                    else baseProbe(path, len)
+                }
+                val mask = WEBM_OPUS or MP4_LC
+                val store = detailedStore(dir, script, mask, probe)
+                try {
+                    assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                    val song = Song("res-$mode", "Resurrect")
+                    store.save(listOf(song))
+                    store.awaitIdle()
+                    val reader = assertNotNull(store.open("res-$mode"))
+                    store.remove("res-$mode")
+                    store.awaitIdle()
+                    assertTrue(store.state.value.saved.isEmpty())
+                    val file = audioFile(dir, "res-$mode")
+                    val original = Files.readAllBytes(file)
+                    if (mode == "mask_off") {
+                        store.refreshDecoderAvailability(WEBM_OPUS)
+                        store.awaitIdle()
+                    } else {
+                        failProbe.set(true)
+                    }
+                    val corrupt = ByteArray(original.size) { 0x2b }
+                    Files.write(file, corrupt)
+                    store.save(listOf(song))
+                    store.awaitIdle()
+                    val resurrected = assertNotNull(store.state.value.saved.singleOrNull())
+                    assertEquals(fmt, resurrected.format)
+                    assertEquals(1, script.calls.size, "resurrection must not transfer")
+                    assertTrue(Files.readAllBytes(file).contentEquals(corrupt))
+                    reader.close()
+
+                    failProbe.set(false)
+                    store.refreshDecoderAvailability(mask)
+                    store.awaitIdle()
+                    val probesBeforeOpen = probes.get()
+                    assertNull(store.open("res-$mode"), "unprobed corrupt bytes must be rejected after resurrection")
+                    assertEquals(probesBeforeOpen + 1, probes.get(), "first open after recovery must re-probe")
+                } finally {
+                    store.closeAndJoin()
+                }
+            } finally {
+                deleteRecursively(dir)
+            }
+        }
+    }
+
+    @Test
+    fun swappedStagedPartIsRejectedAndPreviousRowAndFileRestored() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val oldBytes = webmOpus("old", 64)
+            val newBytes = webmOpus("new", 80)
+            val swappedBytes = webmOpus("swap", 79)
+            assertEquals(newBytes.size, swappedBytes.size)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, oldBytes)
+                        DownloadedStream(oldBytes.size.toLong(), fmt, identity("swap-id", 251, fmt, oldBytes.size.toLong(), "old"))
+                    },
+                    { _, write ->
+                        writeAll(write, newBytes)
+                        DownloadedStream(newBytes.size.toLong(), fmt, identity("swap-id", 251, fmt, newBytes.size.toLong(), "new"))
+                    },
+                ),
+            )
+            val store = detailedStore(dir, script, WEBM_OPUS, contentProbe())
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.save(listOf(Song("swap-id", "Swap")))
+                store.awaitIdle()
+                assertEquals(1, script.calls.size)
+                val dest = audioFile(dir, "swap-id")
+                assertTrue(Files.readAllBytes(dest).contentEquals(oldBytes))
+
+                var hookCalls = 0
+                store.beforeCommitMove = {
+                    hookCalls++
+                    val part = assertNotNull(
+                        Files.list(downloadsDir(dir)).use { stream ->
+                            stream.filter { it.fileName.toString().endsWith(".part") }.findFirst().orElse(null)
+                        },
+                    )
+                    val swapped = Files.createTempFile(dir, "swapped-", ".bin")
+                    Files.write(swapped, swappedBytes)
+                    Files.move(swapped, part, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+                store.save(listOf(Song("swap-id", "Swap")))
+                store.awaitIdle()
+                assertEquals(1, hookCalls)
+                assertEquals(2, script.calls.size)
+                val row = assertNotNull(store.state.value.saved.singleOrNull())
+                assertEquals(oldBytes.size.toLong(), row.bytes, "swapped commit must not replace the row")
+                assertTrue(Files.readAllBytes(dest).contentEquals(oldBytes), "previous file restored on identity mismatch")
+                assertFalse(
+                    Files.list(downloadsDir(dir)).use { stream ->
+                        stream.anyMatch {
+                            val name = it.fileName.toString()
+                            name.endsWith(".part") || name.endsWith(".rollback")
+                        }
+                    },
+                )
+                val handle = assertNotNull(store.open("swap-id"))
+                val read = ByteArray(oldBytes.size)
+                handle.read(0, read, oldBytes.size)
+                assertTrue(read.contentEquals(oldBytes))
+                handle.close()
+            } finally {
+                store.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(dir)
         }
     }
 
