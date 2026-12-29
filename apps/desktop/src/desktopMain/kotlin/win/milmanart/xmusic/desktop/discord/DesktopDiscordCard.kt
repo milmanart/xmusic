@@ -237,7 +237,7 @@ fun DesktopDiscordCard(
             tr("Применить ID", "Apply ID"),
             icon = null,
             primary = false,
-            modifier = Modifier.testTag("desktop-discord-client-apply"),
+            modifier = Modifier.testTag("desktop-discord-client-id-apply"),
         ) { actions.applyClientId(clientIdText) }
 
         Spacer(Modifier.height(10.dp))
@@ -613,9 +613,23 @@ internal fun discordSharedScopes(inventory: DiscordInventory?): List<DiscordShar
             val hostIds = rows.mapNotNull { it.hostId }.distinct()
             if (hostIds.size <= 1) return@mapNotNull null
             val kind = loadersById[loaderId]?.kind ?: loaderId.substringBefore(':').uppercase()
-            val labels = hostIds.map { id -> hostsById[id]?.let(::discordHostLabel) ?: id }.sorted()
+            val labels = hostIds.map { id ->
+                val host = hostsById[id]
+                Triple(
+                    if (host != null) discordChannelRank(host.channel) else 99,
+                    host?.build.orEmpty(),
+                    host?.let(::discordHostLabel) ?: id,
+                )
+            }.sortedWith(compareBy({ it.first }, { it.second }, { it.third })).map { it.third }
             DiscordSharedScope(kind, labels)
         }
+}
+
+private fun discordChannelRank(channel: DiscordChannel): Int = when (channel) {
+    DiscordChannel.STABLE -> 0
+    DiscordChannel.PTB -> 1
+    DiscordChannel.CANARY -> 2
+    DiscordChannel.OTHER -> 3
 }
 
 internal fun discordHostLabel(host: DiscordHost): String {

@@ -1096,6 +1096,8 @@ class DesktopDiscordGraphTest {
             Files.createDirectories(writeProfile)
             val writePrefs = FilePrefs(DesktopProfile.prefsFile(writeProfile))
             Files.createDirectories(DesktopProfile.prefsFile(writeProfile))
+            // Non-empty directory at the prefs path guarantees the atomic file replace fails on Windows too.
+            Files.writeString(DesktopProfile.prefsFile(writeProfile).resolve("blocker"), "x")
             val writeService = newService(
                 writeProfile,
                 writePrefs,
