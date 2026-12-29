@@ -156,6 +156,8 @@ fun main(args: Array<String>) {
 
     val smokeMs = DesktopSmokeArgs.parse(args)
     val smoke = smokeMs != null
+    // Stable AppUserModelID (xMusic.Player) before any window exists; skipped in smoke/non-Windows (no-op).
+    WindowsShellIntegration.applyProcessIdentity(smoke)
     // Open the run profile before lock, AppLanguage, graph or Compose (smoke gets a disposable tree).
     val runProfile: DesktopRunProfile = try {
         DesktopRunProfile.open(smoke)
@@ -287,6 +289,7 @@ private fun runDesktopApp(
                             smokePrinted = smokePrinted,
                             instanceLock = instanceLock,
                             windowSizeRef = windowSizeRef,
+                            installedLaunch = runProfile.installedLaunch,
                             exitApp = { exitApplication() },
                         )
                     }
@@ -403,6 +406,7 @@ private fun DesktopApplicationContent(
     smokePrinted: AtomicBoolean,
     instanceLock: SingleInstanceLock?,
     windowSizeRef: AtomicReference<DpSize?>,
+    installedLaunch: InstalledLaunch?,
     exitApp: () -> Unit,
 ) {
     val smoke = smokeMs != null
@@ -552,10 +556,21 @@ private fun DesktopApplicationContent(
                     withContext(Dispatchers.IO) { saveWindowSizeFromDp(graph.prefs, size) }
                 }
         }
-        // First rendered frame: measures startup and drives the smoke-exit metrics line.
+        // First rendered frame: confirm a pending launcher start only after the graph and window are ready,
+        // measure startup and drive the smoke-exit metrics line.
         LaunchedEffect(Unit) {
             withFrameNanos { }
             val firstFrameMs = (System.nanoTime() - startedAtNanos) / 1_000_000L
+            if (!smoke && installedLaunch != null) {
+                val confirm = withContext(Dispatchers.IO) {
+                    runCatching { DesktopLauncherProtocol.confirmStarted(installedLaunch) }
+                        .getOrElse { t -> ConfirmStartedOutcome(ok = false, error = t::class.simpleName ?: "error") }
+                }
+                if (!confirm.ok && confirm.error != null) {
+                    System.err.println("xMusic: launcher state not confirmed: ${confirm.error}")
+                    System.err.flush()
+                }
+            }
             if (smokeMs != null) {
                 delay(smokeMs)
                 val json = buildSmokeJson(

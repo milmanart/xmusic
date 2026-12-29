@@ -81,6 +81,9 @@ public:
     virtual bool removeFile(const std::filesystem::path& path, std::string& error) = 0;
     virtual bool listDirectory(const std::filesystem::path& path, std::vector<DirEntry>& out,
                                std::string& error) = 0;
+    // Removes a plain directory tree post-order. Links/reparse points are never followed; if any entry inside
+    // the tree is a link/reparse point the call fails and leaves the tree untouched.
+    virtual bool removeTree(const std::filesystem::path& path, std::string& error) = 0;
 };
 
 // Cross-platform std::filesystem implementation used by tests and as a reference; atomicReplace uses POSIX
@@ -97,6 +100,7 @@ public:
     bool removeFile(const std::filesystem::path& path, std::string& error) override;
     bool listDirectory(const std::filesystem::path& path, std::vector<DirEntry>& out,
                        std::string& error) override;
+    bool removeTree(const std::filesystem::path& path, std::string& error) override;
 };
 
 // Process invocation request. executable/workingDirectory are native paths; args are UTF-8 argv entries
@@ -157,5 +161,42 @@ bool isCompleteVersion(FileSystem& fs, const std::filesystem::path& root, const 
 // runtime/bin/javaw.exe @versions/<version>/app/jvmArgs.txt <forwardedArgs...> with the app directory as cwd.
 LaunchResult runLauncher(const std::filesystem::path& installRoot,
                          const std::vector<std::string>& forwardedArgs, LauncherDependencies& deps);
+
+// Validates the release jvmArgs.txt contract: non-empty, bounded, contains a classpath, and every path-bearing
+// option (classpath entries, native resource dirs) is relative (no drive letters, UNC/absolute paths or `..`).
+// Used by release layout validation and the installer; runLauncher itself stays permissive for dev staging.
+bool validateJvmArgsText(const std::string& content, std::string& error);
+
+// Structural install-layout validation for installers/release verification: runtime/bin/javaw.exe is a plain
+// regular file, versions/ is a plain directory with at least one complete version, no links/reparse points directly
+// under versions/, current.json (if present) parses and selects a complete safe version with relative jvmArgs, and
+// the selected jvmArgs.txt carries only relative classpath/native paths. A missing current.json is allowed (fresh
+// install image before state generation); validateInstallLayout reports it via currentJsonPresent=false.
+struct LayoutValidation {
+    bool ok = false;
+    bool currentJsonPresent = false;
+    bool currentJsonValid = false;
+    std::string selectedVersion;
+    std::vector<std::string> problems;
+};
+
+LayoutValidation validateInstallLayout(FileSystem& fs, const std::filesystem::path& root);
+
+// App-side confirmation protocol (counterpart of confirmStarted() in packaging/windows/README.md):
+// verifies current.json still selects runningVersion, atomically clears pending/tries (when changed), then prunes
+// old plain versions under versions/ except {version, previous, runningVersion} plus stale .* / *.tmp staging
+// directories. Links/reparse points and unrelated files/unsafe directory names are never touched. A missing,
+// corrupt or mismatched current.json is reported honestly without rewriting state or pruning anything.
+struct ConfirmStartedResult {
+    bool ok = false;
+    bool stateChanged = false;
+    std::vector<std::string> removedVersions;
+    std::vector<std::string> removedStaging;
+    std::vector<std::string> keptVersions;
+    std::string error;
+};
+
+ConfirmStartedResult confirmStarted(FileSystem& fs, const std::filesystem::path& root,
+                                    const std::string& runningVersion, int64_t nowSeconds);
 
 }  // namespace xmusic::launcher

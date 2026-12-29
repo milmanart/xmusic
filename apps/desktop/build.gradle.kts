@@ -209,3 +209,173 @@ val verifyDesktopArgfile by tasks.registering {
         if (smtcDir != null) verifyOption("xmusic.smtc.dir", smtcDir)
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Wave 5a relocatable Windows release app image (no new plugins/dependencies):
+//   .\gradlew.bat :apps:desktop:stageReleaseAppImage :apps:desktop:verifyReleaseAppImage ^
+//       -PreleaseVersion=0.5.0-unified
+// Output: build/release/versions/<releaseVersion>/app/{lib/*.jar, xcore.dll?, win_smtc.dll?, jvmArgs.txt}
+// jvmArgs.txt contains only relative classpath/native paths so the image works from any install root with cwd
+// versions/<ver>/app (launcher contract in packaging/windows/README.md). build-release.ps1 wraps this task.
+// ---------------------------------------------------------------------------------------------------------
+val releaseVersion: String = run {
+    val raw = providers.gradleProperty("releaseVersion").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "0.5.0-unified"
+    val pattern = Regex("^[A-Za-z0-9][A-Za-z0-9._+-]{0,95}$")
+    check(pattern.matches(raw) && !raw.endsWith(".") && !raw.endsWith(".tmp", ignoreCase = true)) {
+        "releaseVersion must be a safe single path component (got '$raw')"
+    }
+    val reserved = setOf("CON", "PRN", "AUX", "NUL") + (1..9).flatMap { listOf("COM$it", "LPT$it") }
+    check(raw.substringBefore('.').uppercase() !in reserved) {
+        "releaseVersion is a reserved Windows device name: $raw"
+    }
+    raw
+}
+
+val releaseXcoreDll: File? = xcoreDir?.let { File(it, "xcore.dll") }?.takeIf { it.isFile }
+val releaseSmtcDll: File? = smtcDir?.let { File(it, "win_smtc.dll") }?.takeIf { it.isFile }
+val releaseAppDir = layout.buildDirectory.dir("release/versions/$releaseVersion/app")
+val releaseRepoRootPath = rootProject.projectDir.absolutePath
+val releaseBuildDirPath = layout.buildDirectory.get().asFile.absolutePath
+val requireReleaseNative: Boolean = providers.gradleProperty("requireReleaseNative").orNull == "true"
+
+val stageReleaseAppImage by tasks.registering(Sync::class) {
+    group = "application"
+    description = "Assembles relocatable release app image versions/$releaseVersion/app with relative jvmArgs.txt."
+    dependsOn("desktopJar")
+    into(releaseAppDir.map { it.dir("lib") })
+    from(tasks.named<Jar>("desktopJar").flatMap { it.archiveFile })
+    from(desktopRuntimeClasspath)
+    if (releaseXcoreDll != null) from(releaseXcoreDll)
+    if (releaseSmtcDll != null) from(releaseSmtcDll)
+    inputs.property("releaseVersion", releaseVersion)
+    inputs.property("hasXcoreDll", releaseXcoreDll != null)
+    inputs.property("hasSmtcDll", releaseSmtcDll != null)
+    inputs.property("isWindowsHost", isWindowsHost)
+    outputs.file(releaseAppDir.map { it.file("jvmArgs.txt") })
+    doLast {
+        val appDir = releaseAppDir.get().asFile
+        val libDir = File(appDir, "lib")
+        val ordered = LinkedHashMap<String, File>()
+        val appJar = tasks.named<Jar>("desktopJar").get().archiveFile.get().asFile
+        ordered[appJar.name] = appJar
+        desktopRuntimeClasspath.files
+            .filter { it.isFile && it.name.endsWith(".jar") }
+            .forEach { jar -> if (jar.name !in ordered) ordered[jar.name] = jar }
+        val entries = ordered.keys.map { name ->
+            val staged = File(libDir, name)
+            check(staged.isFile) { "stageReleaseAppImage: staged jar is missing: ${staged.name}" }
+            "lib/$name"
+        }
+        check(entries.isNotEmpty()) { "stageReleaseAppImage: no classpath jars were staged" }
+        val args = mutableListOf<String>()
+        if (releaseXcoreDll != null) args += "\"-Dxmusic.xcore.dir=.\""
+        if (releaseSmtcDll != null) args += "\"-Dxmusic.smtc.dir=.\""
+        if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
+        args += "-Dfile.encoding=UTF-8"
+        args += "-cp"
+        args += "\"${entries.joinToString(";")}\""
+        args += "win.milmanart.xmusic.desktop.MainKt"
+        File(appDir, "jvmArgs.txt").writeText(args.joinToString("\n") + "\n", Charsets.UTF_8)
+        logger.lifecycle(
+            "stageReleaseAppImage: versions/$releaseVersion/app (${entries.size} jars, " +
+                "xcore=${releaseXcoreDll != null}, smtc=${releaseSmtcDll != null})",
+        )
+    }
+}
+
+val verifyReleaseAppImage by tasks.registering {
+    group = "verification"
+    description = "Validates the relocatable release app image (relative paths, no build/repo leakage, jars present)."
+    dependsOn(stageReleaseAppImage)
+    inputs.property("releaseVersion", releaseVersion)
+    inputs.property("requireReleaseNative", requireReleaseNative)
+    inputs.property("repoRoot", releaseRepoRootPath)
+    doLast {
+        val appDir = releaseAppDir.get().asFile
+        check(appDir.isDirectory) { "verifyReleaseAppImage: app directory is missing: $appDir" }
+        val argfile = File(appDir, "jvmArgs.txt")
+        check(argfile.isFile) { "verifyReleaseAppImage: jvmArgs.txt is missing" }
+        val bytes = argfile.readBytes()
+        check(bytes.isNotEmpty() && bytes.size <= 256 * 1024) {
+            "verifyReleaseAppImage: jvmArgs.txt must be 1..${256 * 1024} bytes (got ${bytes.size})"
+        }
+        val text = String(bytes, Charsets.UTF_8)
+        check(text.isNotBlank()) { "verifyReleaseAppImage: jvmArgs.txt is whitespace-only" }
+        val normalizedText = text.replace('\\', '/')
+        val repoPath = releaseRepoRootPath.replace('\\', '/')
+        val buildPath = releaseBuildDirPath.replace('\\', '/')
+        check(!normalizedText.contains(repoPath, ignoreCase = true)) {
+            "verifyReleaseAppImage: jvmArgs.txt leaks the repository path"
+        }
+        check(!normalizedText.contains(buildPath, ignoreCase = true)) {
+            "verifyReleaseAppImage: jvmArgs.txt leaks the build directory path"
+        }
+        check(!Regex("(?i)(^|[\\s\"=;])[A-Za-z]:[\\\\/]").containsMatchIn(text)) {
+            "verifyReleaseAppImage: jvmArgs.txt contains an absolute Windows path"
+        }
+        check(!normalizedText.contains("native/xcore") && !normalizedText.contains("native/win_smtc")) {
+            "verifyReleaseAppImage: jvmArgs.txt leaks repository native paths"
+        }
+
+        fun isSafeRelative(value: String): Boolean {
+            if (value.isEmpty() || value.length > 512) return false
+            if (value.startsWith("/") || value.startsWith("\\")) return false
+            if (Regex("^[A-Za-z]:").containsMatchIn(value)) return false
+            if (value.any { it == ':' || it == '"' || it.code < 0x20 }) return false
+            val segments = value.split('/', '\\')
+            return segments.none { it.isEmpty() || it == ".." }
+        }
+
+        val lines = text.lines()
+        var classpath: List<String>? = null
+        var index = 0
+        while (index < lines.size) {
+            val trimmed = lines[index].trim()
+            if (trimmed.isEmpty()) {
+                index++
+                continue
+            }
+            val unquoted = trimmed.removeSurrounding("\"")
+            if (unquoted == "-cp" || unquoted == "-classpath") {
+                check(index + 1 < lines.size) { "verifyReleaseAppImage: -cp has no value" }
+                val value = lines[index + 1].trim().removeSurrounding("\"")
+                classpath = value.split(';')
+                index += 2
+                continue
+            }
+            val pathProperty = listOf(
+                "-Dxmusic.xcore.dir=",
+                "-Dxmusic.smtc.dir=",
+                "-Djava.library.path=",
+                "-Dcompose.application.resources.dir=",
+            ).firstOrNull { unquoted.startsWith(it) }
+            if (pathProperty != null) {
+                val value = unquoted.substringAfter('=')
+                check(isSafeRelative(value)) {
+                    "verifyReleaseAppImage: $pathProperty must be a safe relative path (got '$value')"
+                }
+                check(value == ".") {
+                    "verifyReleaseAppImage: native property $pathProperty must reference the app directory '.'"
+                }
+            }
+            index++
+        }
+        val entries = classpath ?: error("verifyReleaseAppImage: jvmArgs.txt has no -cp/-classpath")
+        check(entries.isNotEmpty()) { "verifyReleaseAppImage: classpath is empty" }
+        for (entry in entries) {
+            check(isSafeRelative(entry)) { "verifyReleaseAppImage: unsafe classpath entry '$entry'" }
+            check(entry.startsWith("lib/")) { "verifyReleaseAppImage: classpath entry must be under lib/: '$entry'" }
+            check(File(appDir, entry).isFile) { "verifyReleaseAppImage: classpath jar is missing: '$entry'" }
+        }
+        val dlls = listOf("xcore.dll", "win_smtc.dll")
+        if (requireReleaseNative) {
+            for (dll in dlls) {
+                check(File(appDir, dll).isFile) { "verifyReleaseAppImage: required native library is missing: $dll" }
+            }
+        }
+        for (dll in dlls) {
+            val file = File(appDir, dll)
+            if (file.exists()) check(file.isFile) { "verifyReleaseAppImage: $dll is not a regular file" }
+        }
+    }
+}

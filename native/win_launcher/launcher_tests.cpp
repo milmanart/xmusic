@@ -170,6 +170,32 @@ public:
         }
         return true;
     }
+    bool removeTree(const fs::path& path, std::string& error) override {
+        error.clear();
+        const std::string dirKey = key(path);
+        auto root = nodes.find(dirKey);
+        if (root == nodes.end()) return true;
+        if (root->second.isLink || !root->second.isDir) {
+            error = "not a plain directory";
+            return false;
+        }
+        const std::string prefix = dirKey + "/";
+        for (const auto& [nodeKey, node] : nodes) {
+            if (nodeKey == dirKey) continue;
+            if (nodeKey.rfind(prefix, 0) == 0 && node.isLink) {
+                error = "refusing to remove tree containing link";
+                return false;
+            }
+        }
+        for (auto it = nodes.begin(); it != nodes.end();) {
+            if (it->first == dirKey || it->first.rfind(prefix, 0) == 0) {
+                it = nodes.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return true;
+    }
 };
 
 class FakeRunner final : public ProcessRunner {
@@ -1076,6 +1102,155 @@ void testMissingLayoutAndIncompleteVersions() {
     }
 }
 
+void testValidateJvmArgsAndLayout() {
+    std::string error;
+    CHECK(validateJvmArgsText(
+        "-Dxmusic.xcore.dir=.\n-Dxmusic.smtc.dir=.\n-cp\n\"lib/a.jar;lib/b.jar\"\nMainKt\n", error));
+    CHECK(validateJvmArgsText("-cp\nlib/a.jar\nMainKt\n", error));
+    CHECK(validateJvmArgsText("-classpath=lib/a.jar\nMainKt\n", error));
+    CHECK(!validateJvmArgsText("", error));
+    CHECK(!validateJvmArgsText("MainKt\n", error));
+    CHECK(!validateJvmArgsText("-cp\n", error));
+    CHECK(!validateJvmArgsText("-cp\n\"C:/build/a.jar\"\nMainKt\n", error));
+    CHECK(!validateJvmArgsText("-cp\n\"/abs/a.jar\"\nMainKt\n", error));
+    CHECK(!validateJvmArgsText("-cp\n\"lib/../a.jar\"\nMainKt\n", error));
+    CHECK(validateJvmArgsText("-cp\n\"lib\\a.jar;lib/b.jar\"\nMainKt\n", error));
+    CHECK(!validateJvmArgsText("-cp\n\"lib:a.jar\"\nMainKt\n", error));
+    CHECK(!validateJvmArgsText("-Dxmusic.xcore.dir=C:/build\n-cp\nlib/a.jar\nMainKt\n", error));
+    CHECK(!validateJvmArgsText("-Dxmusic.smtc.dir=\"/opt/x\"\n-cp\nlib/a.jar\nMainKt\n", error));
+    CHECK(!validateJvmArgsText(std::string(MAX_JVM_ARGS_BYTES + 1, 'a'), error));
+
+    FakeFileSystem f;
+    makeRuntime(f);
+    addVersion(f, "1.0.0", 10, "-cp\nlib/a.jar\nMainKt\n");
+    writeCurrent(f, CurrentState{"1.0.0", "", false, 0, 0, ""});
+    LayoutValidation okLayout = validateInstallLayout(f, kRoot);
+    CHECK(okLayout.ok);
+    CHECK(okLayout.currentJsonPresent);
+    CHECK(okLayout.currentJsonValid);
+    CHECK_STR(okLayout.selectedVersion, "1.0.0");
+
+    // Missing current.json is allowed for a fresh image; no complete version or missing runtime is not.
+    f.erase(kRoot / "current.json");
+    LayoutValidation fresh = validateInstallLayout(f, kRoot);
+    CHECK(fresh.ok);
+    CHECK(!fresh.currentJsonPresent);
+    CHECK(!fresh.currentJsonValid);
+
+    f.erase(kRoot / "runtime" / "bin" / "javaw.exe");
+    CHECK(!validateInstallLayout(f, kRoot).ok);
+    addVersion(f, "2.0.0", 20, "-cp\nlib/a.jar\nMainKt\n");
+    f.addFile(kRoot / "runtime" / "bin" / "javaw.exe", "MZ");
+    f.addFile(kRoot / "current.json", "{bad");
+    LayoutValidation corrupt = validateInstallLayout(f, kRoot);
+    CHECK(!corrupt.ok);
+    CHECK(corrupt.currentJsonPresent);
+    CHECK(!corrupt.currentJsonValid);
+
+    // Symlink/reparse inside versions is flagged; absolute jvmArgs path is flagged.
+    FakeFileSystem g;
+    makeRuntime(g);
+    addVersion(g, "1.0.0", 10, "-cp\nC:/build/a.jar\nMainKt\n");
+    writeCurrent(g, CurrentState{"1.0.0", "", false, 0, 0, ""});
+    CHECK(!validateInstallLayout(g, kRoot).ok);
+    addVersion(g, "2.0.0", 10, "-cp\nlib/a.jar\nMainKt\n");
+    g.addDir(kRoot / "versions" / "linked", 10, true);
+    CHECK(!validateInstallLayout(g, kRoot).ok);
+}
+
+void testConfirmStartedProtocol() {
+    FakeFileSystem f;
+    makeRuntime(f);
+    addVersion(f, "0.4.0", 10);
+    addVersion(f, "0.4.1", 20);
+    addVersion(f, "0.3.53", 5);
+    f.addDir(kRoot / "versions" / ".0.4.2.tmp", 30);
+    addVersion(f, "1.0.0", 1);
+    f.addFile(kRoot / "versions" / "notes.txt", "unrelated file");
+    f.addDir(kRoot / "versions" / "unrelated-dir");
+    f.addDir(kRoot / "versions" / "linkdir", 1, true);
+    writeCurrent(f, CurrentState{"0.4.1", "0.4.0", true, 2, 100, ""});
+
+    ConfirmStartedResult r = confirmStarted(f, kRoot, "0.4.1", 500);
+    CHECK(r.ok);
+    CHECK(r.stateChanged);
+    CHECK_STR(r.error, "");
+    CurrentState st = readCurrent(f);
+    CHECK_STR(st.version, "0.4.1");
+    CHECK_STR(st.previous, "0.4.0");
+    CHECK(!st.pending);
+    CHECK_EQ(st.tries, 0);
+    CHECK_EQ(st.startedAt, 100);
+    CHECK_EQ(r.keptVersions.size(), size_t(2));
+    CHECK_EQ(r.removedVersions.size(), size_t(2));  // 0.3.53 and 1.0.0
+    CHECK_EQ(r.removedStaging.size(), size_t(1));
+    CHECK(!f.has(kRoot / "versions" / "0.3.53"));
+    CHECK(!f.has(kRoot / "versions" / "1.0.0"));
+    CHECK(!f.has(kRoot / "versions" / ".0.4.2.tmp"));
+    CHECK(f.has(kRoot / "versions" / "0.4.0"));
+    CHECK(f.has(kRoot / "versions" / "0.4.1"));
+    CHECK(f.has(kRoot / "versions" / "notes.txt"));
+    CHECK(f.has(kRoot / "versions" / "unrelated-dir"));
+    CHECK(f.has(kRoot / "versions" / "linkdir"));
+    CHECK(!f.has(kRoot / "current.json.tmp"));
+
+    // Second confirm is idempotent and does not rewrite current.json.
+    const int writesBefore = f.writeCount;
+    ConfirmStartedResult again = confirmStarted(f, kRoot, "0.4.1", 600);
+    CHECK(again.ok);
+    CHECK(!again.stateChanged);
+    CHECK_EQ(f.writeCount, writesBefore);
+
+    // Mismatched running version: no write, no prune.
+    writeCurrent(f, CurrentState{"0.4.1", "0.4.0", true, 1, 100, ""});
+    ConfirmStartedResult mismatch = confirmStarted(f, kRoot, "0.4.0", 700);
+    CHECK(!mismatch.ok);
+    CHECK(!mismatch.stateChanged);
+    CHECK(readCurrent(f).pending);
+    CHECK(!mismatch.error.empty());
+
+    // Missing or corrupt current.json: honest failure without rewriting or pruning.
+    f.erase(kRoot / "current.json");
+    ConfirmStartedResult missing = confirmStarted(f, kRoot, "0.4.1", 800);
+    CHECK(!missing.ok);
+    CHECK(!f.has(kRoot / "current.json"));
+    f.addFile(kRoot / "current.json", "{corrupt");
+    ConfirmStartedResult corrupt = confirmStarted(f, kRoot, "0.4.1", 800);
+    CHECK(!corrupt.ok);
+    CHECK_STR(f.text(kRoot / "current.json"), "{corrupt");
+
+    // Write failure leaves pending state intact and prunes nothing.
+    writeCurrent(f, CurrentState{"0.4.1", "0.4.0", true, 1, 100, ""});
+    addVersion(f, "0.2.0", 3);
+    f.failReplace = true;
+    ConfirmStartedResult failed = confirmStarted(f, kRoot, "0.4.1", 900);
+    CHECK(!failed.ok);
+    CHECK(readCurrent(f).pending);
+    CHECK(f.has(kRoot / "versions" / "0.2.0"));
+    f.failReplace = false;
+
+    // Incomplete running version is refused.
+    CHECK(!confirmStarted(f, kRoot, "9.9.9", 1000).ok);
+    CHECK(!confirmStarted(f, kRoot, "../evil", 1000).ok);
+}
+
+void testStdFileSystemRemoveTreeSafety() {
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path() / "xmusic-remove-tree-test";
+    fs::remove_all(base, ec);
+    fs::create_directories(base / "tree" / "nested", ec);
+    std::ofstream(base / "tree" / "nested" / "file.txt") << "data";
+    fs::create_symlink(base / "tree" / "nested" / "file.txt", base / "tree" / "link", ec);
+    StdFileSystem realFs;
+    std::string error;
+    CHECK(!realFs.removeTree(base / "tree", error));
+    CHECK(fs::exists(base / "tree" / "nested" / "file.txt"));
+    fs::remove(base / "tree" / "link", ec);
+    CHECK(realFs.removeTree(base / "tree", error));
+    CHECK(!fs::exists(base / "tree"));
+    fs::remove_all(base, ec);
+}
+
 void testStdFileSystemIntegration() {
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / "xmusic launcher test root";
@@ -1153,6 +1328,9 @@ int main() {
     testAtomicWriteFailureLeavesPreviousIntact();
     testArgumentPassthroughAndExitCode();
     testMissingLayoutAndIncompleteVersions();
+    testValidateJvmArgsAndLayout();
+    testConfirmStartedProtocol();
+    testStdFileSystemRemoveTreeSafety();
     testStdFileSystemIntegration();
 
     std::cout << "launcher_tests: " << (g_checks - g_failures) << "/" << g_checks << " checks passed"

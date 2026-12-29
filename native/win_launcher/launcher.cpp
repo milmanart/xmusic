@@ -64,6 +64,108 @@ bool hasReparsePoint(const std::filesystem::path& path, DWORD attributes) {
     return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
+// Scans a tree before deletion so a link/reparse point anywhere inside aborts the operation without deleting
+// anything. Returns exists=false for a missing root.
+bool scanPlainTreeWin(const std::filesystem::path& path, bool& exists, std::string& error) {
+    exists = false;
+    error.clear();
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        error = win32Error(err);
+        return false;
+    }
+    exists = true;
+    if (hasReparsePoint(path, attrs)) {
+        error = "refusing to remove link/reparse point";
+        return false;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return true;
+    std::filesystem::path pattern = path / L"*";
+    WIN32_FIND_DATAW data{};
+    HANDLE handle = FindFirstFileW(pattern.c_str(), &data);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) return true;
+        error = win32Error(err);
+        return false;
+    }
+    bool ok = true;
+    do {
+        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+        std::filesystem::path child = path / data.cFileName;
+        bool childExists = false;
+        if (!scanPlainTreeWin(child, childExists, error)) {
+            ok = false;
+            break;
+        }
+    } while (FindNextFileW(handle, &data));
+    if (ok) {
+        DWORD last = GetLastError();
+        if (last != ERROR_NO_MORE_FILES) {
+            error = win32Error(last);
+            ok = false;
+        }
+    }
+    FindClose(handle);
+    return ok;
+}
+
+bool deletePlainTreeWin(const std::filesystem::path& path, std::string& error) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        error = win32Error(err);
+        return false;
+    }
+    if (hasReparsePoint(path, attrs)) {
+        error = "refusing to remove link/reparse point";
+        return false;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (!DeleteFileW(path.c_str())) {
+            error = win32Error(GetLastError());
+            return false;
+        }
+        return true;
+    }
+    std::filesystem::path pattern = path / L"*";
+    WIN32_FIND_DATAW data{};
+    HANDLE handle = FindFirstFileW(pattern.c_str(), &data);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND) {
+            error = win32Error(err);
+            return false;
+        }
+    } else {
+        bool ok = true;
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+            if (!deletePlainTreeWin(path / data.cFileName, error)) {
+                ok = false;
+                break;
+            }
+        } while (FindNextFileW(handle, &data));
+        if (ok) {
+            DWORD last = GetLastError();
+            if (last != ERROR_NO_MORE_FILES) {
+                error = win32Error(last);
+                ok = false;
+            }
+        }
+        FindClose(handle);
+        if (!ok) return false;
+    }
+    if (!RemoveDirectoryW(path.c_str())) {
+        error = win32Error(GetLastError());
+        return false;
+    }
+    return true;
+}
+
 class Win32FileSystem final : public FileSystem {
 public:
     bool isDirectory(const std::filesystem::path& path) override {
@@ -240,6 +342,14 @@ public:
             return false;
         }
         return true;
+    }
+
+    bool removeTree(const std::filesystem::path& path, std::string& error) override {
+        error.clear();
+        bool exists = false;
+        if (!scanPlainTreeWin(path, exists, error)) return false;
+        if (!exists) return true;
+        return deletePlainTreeWin(path, error);
     }
 };
 

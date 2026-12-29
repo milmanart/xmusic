@@ -40,6 +40,19 @@ if(WIN32)
     install(TARGETS xMusic RUNTIME DESTINATION .)
 endif()
 
+# Portable install/upgrade/uninstall transaction core (fake + real std::filesystem tests; no Windows APIs).
+add_library(xmusic_installer_core STATIC
+    installer_core.cpp
+    installer_core.h
+)
+target_include_directories(xmusic_installer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(xmusic_installer_core PUBLIC xmusic_launcher_core)
+if(MSVC)
+    target_compile_options(xmusic_installer_core PRIVATE /W4)
+else()
+    target_compile_options(xmusic_installer_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # Portable rollback/launch tests (fake filesystem + fake runner; no real JVM or Windows APIs required).
 add_executable(launcher_tests
     launcher_tests.cpp
@@ -52,5 +65,17 @@ else()
     target_compile_options(launcher_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_executable(installer_tests
+    installer_tests.cpp
+    installer_core.h
+)
+target_link_libraries(installer_tests PRIVATE xmusic_installer_core xmusic_launcher_core)
+if(MSVC)
+    target_compile_options(installer_tests PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(installer_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 enable_testing()
 add_test(NAME launcher_tests COMMAND launcher_tests)
+add_test(NAME installer_tests COMMAND installer_tests)

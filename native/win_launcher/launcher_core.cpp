@@ -753,6 +753,342 @@ LaunchResult runLauncher(const std::filesystem::path& installRoot,
     return launchSelected(fs, deps.runner, root, next.version, forwardedArgs, result);
 }
 
+namespace {
+
+bool isAsciiLetter(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+
+std::string trimWhitespace(const std::string& value) {
+    size_t begin = 0;
+    size_t end = value.size();
+    while (begin < end) {
+        char c = value[begin];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            ++begin;
+        } else {
+            break;
+        }
+    }
+    while (end > begin) {
+        char c = value[end - 1];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            --end;
+        } else {
+            break;
+        }
+    }
+    return value.substr(begin, end - begin);
+}
+
+std::string unquoteWhole(const std::string& value) {
+    if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+        return value.substr(1, value.size() - 2);
+    }
+    return value;
+}
+
+bool isSafeRelativePath(const std::string& value) {
+    if (value.empty() || value.size() > 512) return false;
+    if (value.front() == '/' || value.front() == '\\') return false;
+    if (value.size() >= 2 && isAsciiLetter(static_cast<unsigned char>(value[0])) && value[1] == ':') return false;
+    for (unsigned char c : value) {
+        if (c < 0x20 || c == 0x7F || c == ':') return false;
+        if (c == '"') return false;
+    }
+    std::string segment;
+    for (size_t i = 0; i <= value.size(); ++i) {
+        if (i == value.size() || value[i] == '/' || value[i] == '\\') {
+            if (segment.empty()) return false;
+            if (segment == "..") return false;
+            segment.clear();
+        } else {
+            segment.push_back(value[i]);
+        }
+    }
+    return true;
+}
+
+bool startsWith(const std::string& value, const std::string& prefix) {
+    return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool endsWithTmpIgnoreCase(const std::string& name) {
+    if (name.size() < 4) return false;
+    std::string suffix = name.substr(name.size() - 4);
+    for (char& c : suffix) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return suffix == ".TMP";
+}
+
+bool isStagingDirName(const std::string& name) {
+    if (name.empty()) return false;
+    return name.front() == '.' || endsWithTmpIgnoreCase(name);
+}
+
+bool validateClasspathValue(const std::string& raw, std::string& error) {
+    const std::string value = unquoteWhole(trimWhitespace(raw));
+    if (value.empty()) {
+        error = "jvmArgs.txt has an empty classpath";
+        return false;
+    }
+    size_t start = 0;
+    for (size_t i = 0; i <= value.size(); ++i) {
+        if (i == value.size() || value[i] == ';') {
+            const std::string entry = value.substr(start, i - start);
+            if (!isSafeRelativePath(entry)) {
+                error = "jvmArgs.txt classpath entry is not a safe relative path: " + entry;
+                return false;
+            }
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool validateJvmArgsText(const std::string& content, std::string& error) {
+    error.clear();
+    if (content.size() > MAX_JVM_ARGS_BYTES) {
+        error = "jvmArgs.txt exceeds size limit";
+        return false;
+    }
+    std::vector<std::string> lines;
+    size_t start = 0;
+    for (size_t i = 0; i <= content.size(); ++i) {
+        if (i == content.size() || content[i] == '\n') {
+            lines.push_back(content.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    bool hasNonWhitespace = false;
+    bool hasClasspath = false;
+    bool expectingClasspathValue = false;
+    for (const std::string& rawLine : lines) {
+        const std::string line = trimWhitespace(rawLine);
+        if (line.empty()) continue;
+        hasNonWhitespace = true;
+        const std::string option = unquoteWhole(line);
+        if (expectingClasspathValue) {
+            if (!validateClasspathValue(option, error)) return false;
+            expectingClasspathValue = false;
+            hasClasspath = true;
+            continue;
+        }
+        if (option == "-cp" || option == "-classpath") {
+            expectingClasspathValue = true;
+            continue;
+        }
+        if (startsWith(option, "-cp=") || startsWith(option, "-classpath=")) {
+            const size_t eq = option.find('=');
+            if (!validateClasspathValue(option.substr(eq + 1), error)) return false;
+            hasClasspath = true;
+            continue;
+        }
+        static const char* kPathProperties[] = {
+            "-Dxmusic.xcore.dir=",
+            "-Dxmusic.smtc.dir=",
+            "-Djava.library.path=",
+            "-Dcompose.application.resources.dir=",
+        };
+        bool checkedPathProperty = false;
+        for (const char* prefix : kPathProperties) {
+            if (startsWith(option, prefix)) {
+                checkedPathProperty = true;
+                const std::string value = unquoteWhole(option.substr(std::strlen(prefix)));
+                if (!isSafeRelativePath(value)) {
+                    error = "jvmArgs.txt option " + std::string(prefix) +
+                            " must be a safe relative path (got '" + value + "')";
+                    return false;
+                }
+                break;
+            }
+        }
+        (void)checkedPathProperty;
+    }
+    if (expectingClasspathValue) {
+        error = "jvmArgs.txt -cp/-classpath has no value";
+        return false;
+    }
+    if (!hasNonWhitespace) {
+        error = "jvmArgs.txt is empty";
+        return false;
+    }
+    if (!hasClasspath) {
+        error = "jvmArgs.txt has no -cp/-classpath option";
+        return false;
+    }
+    return true;
+}
+
+LayoutValidation validateInstallLayout(FileSystem& fs, const std::filesystem::path& root) {
+    LayoutValidation result;
+    if (!fs.isDirectory(root / "runtime")) {
+        result.problems.push_back("runtime directory is missing or not a plain directory");
+    } else if (!fs.isDirectory(root / "runtime" / "bin")) {
+        result.problems.push_back("runtime/bin is missing or not a plain directory");
+    } else if (!fs.isRegularFile(root / "runtime" / "bin" / "javaw.exe")) {
+        result.problems.push_back("runtime/bin/javaw.exe is missing or not a plain regular file");
+    }
+
+    const std::filesystem::path versionsDir = root / "versions";
+    bool hasCompleteVersion = false;
+    if (!fs.isDirectory(versionsDir)) {
+        result.problems.push_back("versions directory is missing or not a plain directory");
+    } else {
+        std::vector<DirEntry> entries;
+        std::string listError;
+        if (!fs.listDirectory(versionsDir, entries, listError)) {
+            result.problems.push_back("cannot enumerate versions/: " + listError);
+        } else {
+            for (const DirEntry& entry : entries) {
+                if (entry.isLink) {
+                    result.problems.push_back("versions/" + entry.name + " is a link or reparse point");
+                    continue;
+                }
+                if (!entry.isDirectory || !isSafeVersionName(entry.name)) continue;
+                std::string reason;
+                if (isCompleteVersion(fs, root, entry.name, reason)) {
+                    hasCompleteVersion = true;
+                }
+            }
+        }
+        if (!hasCompleteVersion) {
+            result.problems.push_back("versions/ contains no complete version directory");
+        }
+    }
+
+    const std::filesystem::path currentPath = root / "current.json";
+    std::string raw;
+    std::string readError;
+    ReadStatus status = fs.readFileCapped(currentPath, MAX_CURRENT_JSON_BYTES, raw, readError);
+    if (status == ReadStatus::NotFound) {
+        result.currentJsonPresent = false;
+    } else {
+        result.currentJsonPresent = true;
+        if (status == ReadStatus::TooLarge) {
+            result.problems.push_back("current.json exceeds size limit");
+        } else if (status != ReadStatus::Ok) {
+            result.problems.push_back("current.json is not readable as a plain regular file: " + readError);
+        } else {
+            CurrentState state;
+            std::string parseError;
+            if (!parseCurrentJson(raw, state, parseError)) {
+                result.problems.push_back("current.json is invalid: " + parseError);
+            } else if (!isSafeVersionName(state.version)) {
+                result.problems.push_back("current.json version is not a safe version name");
+            } else {
+                std::string reason;
+                if (!isCompleteVersion(fs, root, state.version, reason)) {
+                    result.problems.push_back("current.json selected version is not complete: " + reason);
+                } else {
+                    result.selectedVersion = state.version;
+                    result.currentJsonValid = true;
+                    std::string args;
+                    std::string argsReadError;
+                    if (fs.readFileCapped(root / "versions" / state.version / "app" / "jvmArgs.txt",
+                                          MAX_JVM_ARGS_BYTES, args, argsReadError) == ReadStatus::Ok) {
+                        std::string argsError;
+                        if (!validateJvmArgsText(args, argsError)) {
+                            result.problems.push_back("selected version jvmArgs.txt is not relocatable: " + argsError);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result.ok = result.problems.empty();
+    return result;
+}
+
+ConfirmStartedResult confirmStarted(FileSystem& fs, const std::filesystem::path& root,
+                                    const std::string& runningVersion, int64_t nowSeconds) {
+    (void)nowSeconds;
+    ConfirmStartedResult result;
+    std::string reason;
+    if (!isSafeVersionName(runningVersion) || !isCompleteVersion(fs, root, runningVersion, reason)) {
+        result.error = "running version is not complete: " + reason;
+        return result;
+    }
+    const std::filesystem::path currentPath = root / "current.json";
+    std::string raw;
+    std::string readError;
+    ReadStatus status = fs.readFileCapped(currentPath, MAX_CURRENT_JSON_BYTES, raw, readError);
+    if (status != ReadStatus::Ok) {
+        result.error = status == ReadStatus::NotFound ? "current.json is missing"
+                                                      : "cannot read current.json: " + readError;
+        return result;
+    }
+    CurrentState state;
+    std::string parseError;
+    if (!parseCurrentJson(raw, state, parseError)) {
+        result.error = "current.json is invalid: " + parseError;
+        return result;
+    }
+    if (state.version != runningVersion) {
+        result.error = "current.json selects a different version (" + state.version + ")";
+        return result;
+    }
+    if (state.pending || state.tries != 0) {
+        CurrentState next = state;
+        next.pending = false;
+        next.tries = 0;
+        std::string writeError;
+        if (!writeStateAtomic(fs, currentPath, next, writeError)) {
+            result.error = "failed to persist confirmed current.json: " + writeError;
+            return result;
+        }
+        result.stateChanged = true;
+        state = next;
+    }
+
+    const std::filesystem::path versionsDir = root / "versions";
+    if (!fs.isDirectory(versionsDir)) {
+        result.ok = true;
+        return result;
+    }
+    std::vector<DirEntry> entries;
+    std::string listError;
+    if (!fs.listDirectory(versionsDir, entries, listError)) {
+        result.error = "cannot enumerate versions/: " + listError;
+        result.ok = false;
+        return result;
+    }
+    std::vector<std::string> keep;
+    keep.push_back(state.version);
+    if (!state.previous.empty()) keep.push_back(state.previous);
+    keep.push_back(runningVersion);
+    for (const DirEntry& entry : entries) {
+        if (entry.isLink || !entry.isDirectory) continue;
+        const bool isKeep = std::find(keep.begin(), keep.end(), entry.name) != keep.end();
+        if (isKeep) {
+            result.keptVersions.push_back(entry.name);
+            continue;
+        }
+        const bool staging = isStagingDirName(entry.name);
+        if (!staging) {
+            // Only complete safe-named versions are pruned; incomplete/unsafe directories are unrelated data.
+            std::string reason;
+            if (!isSafeVersionName(entry.name) || !isCompleteVersion(fs, root, entry.name, reason)) continue;
+        }
+        std::string removeError;
+        if (fs.removeTree(versionsDir / entry.name, removeError)) {
+            if (staging) {
+                result.removedStaging.push_back(entry.name);
+            } else {
+                result.removedVersions.push_back(entry.name);
+            }
+        } else {
+            // Never claim a failed prune; leave the directory in place and report the first error non-fatally.
+            if (result.error.empty()) {
+                result.error = "could not prune versions/" + entry.name + ": " + removeError;
+            }
+        }
+    }
+    result.ok = true;
+    return result;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // StdFileSystem
 // ---------------------------------------------------------------------------------------------------------
@@ -929,6 +1265,72 @@ bool StdFileSystem::listDirectory(const std::filesystem::path& path, std::vector
                 std::chrono::duration_cast<std::chrono::seconds>(ftime.time_since_epoch()).count());
         }
         out.push_back(item);
+    }
+    return true;
+}
+
+namespace {
+
+bool collectPlainTree(const std::filesystem::path& path, std::vector<std::filesystem::path>& dirs,
+                      std::vector<std::filesystem::path>& files, std::string& error) {
+    std::error_code ec;
+    std::filesystem::file_status st = std::filesystem::symlink_status(path, ec);
+    if (ec) {
+        error = "cannot stat " + path.u8string() + ": " + ec.message();
+        return false;
+    }
+    if (!std::filesystem::exists(st)) return true;
+    if (std::filesystem::is_symlink(st)) {
+        error = "refusing to remove link: " + path.u8string();
+        return false;
+    }
+    std::error_code linkEc;
+    if (isLinkLike(path, linkEc)) {
+        error = "refusing to remove link/reparse point: " + path.u8string();
+        return false;
+    }
+    if (std::filesystem::is_directory(st)) {
+        dirs.push_back(path);
+        std::filesystem::directory_iterator it(path, ec);
+        if (ec) {
+            error = "cannot list " + path.u8string() + ": " + ec.message();
+            return false;
+        }
+        for (const auto& entry : it) {
+            if (!collectPlainTree(entry.path(), dirs, files, error)) return false;
+        }
+        return true;
+    }
+    if (std::filesystem::is_regular_file(st)) {
+        files.push_back(path);
+        return true;
+    }
+    error = "unsupported filesystem entry: " + path.u8string();
+    return false;
+}
+
+}  // namespace
+
+bool StdFileSystem::removeTree(const std::filesystem::path& path, std::string& error) {
+    error.clear();
+    std::vector<std::filesystem::path> dirs;
+    std::vector<std::filesystem::path> files;
+    if (!collectPlainTree(path, dirs, files, error)) return false;
+    for (const auto& file : files) {
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+        if (ec) {
+            error = "cannot remove " + file.u8string() + ": " + ec.message();
+            return false;
+        }
+    }
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
+        std::error_code ec;
+        std::filesystem::remove(*it, ec);
+        if (ec) {
+            error = "cannot remove " + it->u8string() + ": " + ec.message();
+            return false;
+        }
     }
     return true;
 }
