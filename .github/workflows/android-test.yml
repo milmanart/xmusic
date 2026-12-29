@@ -13,6 +13,7 @@ concurrency:
 env:
   ANDROID_HOME: /usr/local/lib/android/sdk
   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_AVD_HOME: /home/runner/.android/avd
   SYSTEM_IMAGE: system-images;android-36;google_apis;x86_64
   AVD_NAME: xmusic_api36
 
@@ -63,6 +64,7 @@ jobs:
             "emulator" \
             "$SYSTEM_IMAGE"
 
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$CLI_BIN/avdmanager" create avd \
             --force \
             --name "$AVD_NAME" \
@@ -72,6 +74,14 @@ jobs:
             --force \
             --name "$AVD_NAME" \
             --package "$SYSTEM_IMAGE"
+
+          if [ ! -f "$ANDROID_AVD_HOME/$AVD_NAME.ini" ]; then
+            echo "AVD was not created at $ANDROID_AVD_HOME/$AVD_NAME.ini"
+            find "$HOME" "$ANDROID_HOME" -maxdepth 5 -iname "$AVD_NAME*" 2>/dev/null || true
+            exit 1
+          fi
+          echo "=== AVD ==="
+          ls -la "$ANDROID_AVD_HOME"
 
           echo "=== /dev/kvm ==="
           ls -l /dev/kvm || true
