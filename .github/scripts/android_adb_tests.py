@@ -95,6 +95,9 @@ class AdbTester:
         # A cold emulator can surface "System UI isn't responding" ANR dialogs over the app; suppress them.
         self.shell("settings", "put", "global", "hide_error_dialogs", "1", check=False)
         self.shell("settings", "put", "secure", "anr_show_background", "0", check=False)
+        # The emulator has a hardware keyboard; never raise the soft IME (SearchPage autofocus) because it
+        # overlays/insets the bottom rail, and sending BACK to dismiss it on API 36 closes MainActivity.
+        self.shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "0", check=False)
         self.shell("wm", "dismiss-keyguard", check=False)
         self.shell("svc", "power", "stayon", "true", check=False)
         self.log("Emulator booted: " + self.shell("getprop", "ro.build.version.release", check=False))
@@ -249,9 +252,8 @@ class AdbTester:
         self.log(f"Tapping {label} at ({x},{y}) box={node['bounds']}")
         self.shell("input", "tap", str(x), str(y))
         time.sleep(1.5)
-        # SearchPage auto-focuses its field; the IME overlays/insets the bottom rail and would swallow
-        # the next navigation tap (and its window is not part of the app's UI hierarchy dump).
-        self.hide_keyboard()
+        if self.keyboard_shown():
+            self.log("WARNING: soft keyboard is visible after tap (nav taps may be obscured)")
         self.assert_process_alive()
 
     def dismiss_first_run_dialog(self) -> bool:
