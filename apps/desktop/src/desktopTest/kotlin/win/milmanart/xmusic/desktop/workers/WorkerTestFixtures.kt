@@ -92,7 +92,7 @@ object WorkerTestFixtures {
     fun jobSpec(
         deadlineMonoMs: Long,
         expectedDims: List<Int> = listOf(1, 2, 4),
-        artifactSha: String = artifactSha,
+        artifactSha: String = WorkerTestFixtures.artifactSha,
         sessionId: String = "session-1",
         trackEpoch: Long = 7L,
         generation: Long = 3L,
