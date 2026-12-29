@@ -219,7 +219,8 @@ class DiscordRpcProtocolTest {
         assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":01}""")))
         assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":1.}""")))
         assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":1e}""")))
-        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"s":-0.5e+2}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"s":-0.5e+}""")))
+        assertNotNull(DiscordRpcProtocol.parseEnvelope(json("""{"s":-0.5e+2}""")))
 
         // Duplicate envelope fields are rejected instead of overwriting earlier error information.
         assertNull(DiscordRpcProtocol.parseEnvelope(

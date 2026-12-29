@@ -1238,7 +1238,8 @@ class WindowsDiscordRpcTest {
     @Test
     fun optOutClearsDesiredStateAndReEnableRequiresFreshPlayback() {
         val transport = FakeTransport()
-        val pub = publisher(FakeClock(), FakePipeSource(), transport)
+        val clock = FakeClock()
+        val pub = publisher(clock, FakePipeSource(), transport)
         pub.setOptIn(true)
         pub.onPlayback(sample())
         assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
@@ -1250,6 +1251,9 @@ class WindowsDiscordRpcTest {
         assertEquals(1, transport.openedIndices.size)
         pub.pump()
         assertEquals(1, transport.openedIndices.size)
+        // A fresh playback after opt-out is still subject to Discord's 4 s outbound activity interval from the
+        // prior attempt; advancing the fake clock makes it immediately due without weakening the rate limit.
+        clock.mono += DiscordRpcPublisher.MIN_SEND_INTERVAL_MS
         pub.onPlayback(sample())
         assertEquals(2, transport.openedIndices.size)
         assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
