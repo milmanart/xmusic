@@ -20,12 +20,39 @@ internal object SmtcNative {
         if (loaded) return
         loadError?.let { throw it }
         try {
-            val dir = System.getProperty("xmusic.smtc.dir")?.trim()?.takeIf { it.isNotEmpty() }
-            if (dir != null) {
+            val candidates = linkedSetOf<File>()
+            System.getProperty("xmusic.smtc.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let { candidates += File(it) }
+            System.getProperty("compose.application.resources.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                candidates += File(it)
+            }
+            val codeDir = runCatching {
+                val location = SmtcNative::class.java.protectionDomain?.codeSource?.location ?: return@runCatching null
+                val file = File(location.toURI())
+                if (file.isFile) file.parentFile else file
+            }.getOrNull()
+            if (codeDir != null) {
+                candidates += codeDir
+                candidates += File(codeDir, "resources")
+                codeDir.parentFile?.let { candidates += File(it, "resources") }
+            }
+            candidates += File("native/win_smtc/build/windows-x64")
+            candidates += File("../native/win_smtc/build/windows-x64")
+            val tried = mutableListOf<String>()
+            for (dir in candidates) {
                 val file = File(dir, "win_smtc.dll")
+                tried += file.absolutePath
+                if (!file.isFile) continue
                 System.load(file.absolutePath)
-            } else {
+                loaded = true
+                return
+            }
+            try {
                 System.loadLibrary("win_smtc")
+            } catch (t: Throwable) {
+                throw IllegalStateException(
+                    "win_smtc: failed to load native library (tried: ${tried.joinToString(", ")})",
+                    t,
+                )
             }
             loaded = true
         } catch (t: Throwable) {

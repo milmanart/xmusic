@@ -80,8 +80,16 @@ jobs:
             find "$HOME" "$ANDROID_HOME" -maxdepth 5 -iname "$AVD_NAME*" 2>/dev/null || true
             exit 1
           fi
+          AVD_CONFIG="$ANDROID_AVD_HOME/$AVD_NAME.avd/config.ini"
+          if grep -q '^disk.dataPartition.size=' "$AVD_CONFIG" 2>/dev/null; then
+            sed -i -E 's/^disk\.dataPartition\.size=.*/disk.dataPartition.size=1024M/' "$AVD_CONFIG"
+          else
+            echo 'disk.dataPartition.size=1024M' >> "$AVD_CONFIG"
+          fi
           echo "=== AVD ==="
           ls -la "$ANDROID_AVD_HOME"
+          grep -E 'disk.dataPartition.size|image.sysdir' "$AVD_CONFIG" || true
+          df -h "$HOME" "$ANDROID_AVD_HOME" || true
 
           echo "=== /dev/kvm ==="
           ls -l /dev/kvm || true
@@ -119,6 +127,25 @@ jobs:
             testAndroidHostTest \
             :apps:android:testDebugUnitTest \
             :apps:android:assembleDebug
+
+      - name: Preserve test results and free disk before emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== disk before ==="
+          df -h /
+          mkdir -p results artifacts
+          while IFS= read -r -d '' f; do
+            mkdir -p "results/test-results/$(dirname "$f")"
+            cp "$f" "results/test-results/$f"
+          done < <(find . -path '*/build/test-results/*' -name '*.xml' -print0 2>/dev/null || true)
+          cp apps/android/build/outputs/apk/debug/*.apk artifacts/ 2>/dev/null || true
+          # The APK is built and test XML is preserved; free large build/NDK/Gradle caches so the
+          # emulator's ~7.3 GiB free-space check succeeds on the 72 GiB hosted runner image.
+          rm -rf "$ANDROID_HOME/ndk" "$ANDROID_HOME/cmake" "$HOME/.gradle/caches" "$HOME/.gradle/daemon" "$HOME/.gradle/native"
+          find . -type d \( -name build -o -name .cxx \) -prune -exec rm -rf {} + 2>/dev/null || true
+          echo "=== disk after ==="
+          df -h /
 
       - name: Start Android emulator
         shell: bash
@@ -209,4 +236,4 @@ jobs:
           name: xmusic-android-debug-apk
           if-no-files-found: warn
           retention-days: 14
-          path: apps/android/build/outputs/apk/debug/*.apk
+          path: artifacts/*.apk

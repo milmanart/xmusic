@@ -130,7 +130,7 @@ class PlayerMetadataRepairTest {
             player.playQueue(listOf(complete, incomplete, custom), 0)
             awaitRecovery {
                 val q = player.ui.value.queue
-                q[1].title == "Catalog Title" && q[2].artists == listOf("Catalog Artist")
+                q.getOrNull(1)?.title == "Catalog Title" && q.getOrNull(2)?.artists == listOf("Catalog Artist")
             }
             assertEquals(1, enricher.callCount())
             assertEquals(Song(videoId = id, title = id), enricher.callList().single())
@@ -208,7 +208,7 @@ class PlayerMetadataRepairTest {
             assertEquals(0, enricher2.callCount(), "mere preload must not repair")
             assertEquals(0, player2.ui.value.index)
             engine2.promoteNext()
-            awaitRecovery { player2.ui.value.index == 1 && player2.ui.value.queue[1].title == "Repaired B" }
+            awaitRecovery { player2.ui.value.index == 1 && player2.ui.value.queue.getOrNull(1)?.title == "Repaired B" }
             assertEquals(1, enricher2.callCount())
             assertEquals(Song(videoId = b, title = b), enricher2.callList()[0])
             assertEquals(b, player2.ui.value.current?.videoId)

@@ -96,12 +96,9 @@ tasks.withType<Test>().configureEach {
 compose.desktop {
     application {
         mainClass = "win.milmanart.xmusic.desktop.MainKt"
-        if (xcoreDir != null) {
-            jvmArgs.add("-Dxmusic.xcore.dir=$xcoreDir")
-        }
-        if (smtcDir != null) {
-            jvmArgs.add("-Dxmusic.smtc.dir=$smtcDir")
-        }
+        // Native library locations are discovered at runtime (system property, packaged resources next to the
+        // application jars, or repository build dirs for direct run) so packaged images stay relocatable and never
+        // embed absolute build-machine paths. Tests/staging still receive explicit xmusic.xcore.dir/xmusic.smtc.dir.
         // Windows: use the OS root certificate store (Norton/enterprise TLS interception on this PC);
         // tls is also set first thing in Main.kt before any HTTP client exists.
         if (isWindowsHost) {
