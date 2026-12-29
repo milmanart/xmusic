@@ -77,6 +77,23 @@ jobs:
           ls -l /dev/kvm || true
           groups || true
 
+      - name: Prepare ephemeral CI signing config
+        shell: bash
+        run: |
+          set -euo pipefail
+          sign_dir="$RUNNER_TEMP/xmusic-ci-signing"
+          mkdir -p "$sign_dir"
+          keytool -genkeypair -keystore "$sign_dir/ci.jks" \
+            -storepass ci-only-pass -keypass ci-only-pass -alias ci \
+            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=xMusic CI" >/dev/null 2>&1
+          cat > "$sign_dir/android.properties" <<EOF
+          storeFile=$sign_dir/ci.jks
+          storePassword=ci-only-pass
+          keyAlias=ci
+          keyPassword=ci-only-pass
+          EOF
+          echo "XMUSIC_SIGNING=$sign_dir/android.properties" >> "$GITHUB_ENV"
+
       - name: Build Android APK and run Android host unit tests
         shell: bash
         run: |
@@ -87,6 +104,7 @@ jobs:
           systemProp.javax.net.ssl.trustStoreType=PKCS12
           EOF
           bash ./gradlew --console=plain --stacktrace \
+            "-Pxmusic.signing=$XMUSIC_SIGNING" \
             compileAndroidMain \
             testAndroidHostTest \
             :apps:android:testDebugUnitTest \

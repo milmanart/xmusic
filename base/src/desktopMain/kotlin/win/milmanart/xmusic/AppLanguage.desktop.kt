@@ -38,10 +38,8 @@ actual object AppLanguage {
         return File(dir, "language.txt")
     }
 
-    init {
-        apply(readChoice())
-    }
-
+    // Language is applied explicitly via refresh()/setChoice() (Main/DesktopGraph refresh before UI);
+    // reading choice() has no side effects on Lang.
     actual fun choice(): String = readChoice()
 
     actual fun setChoice(choice: String) {
