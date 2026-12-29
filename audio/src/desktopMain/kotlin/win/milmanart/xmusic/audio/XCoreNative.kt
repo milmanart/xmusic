@@ -16,35 +16,51 @@ internal object XCoreNative {
     }
 
     private fun load() {
-        val dir = System.getProperty("xmusic.xcore.dir")?.trim()?.takeIf { it.isNotEmpty() }
-        if (dir != null) {
-            val os = System.getProperty("os.name").orEmpty()
-            val fileName = when {
-                os.contains("Mac", ignoreCase = true) || os.contains("Darwin", ignoreCase = true) -> "libxcore.dylib"
-                os.contains("Win", ignoreCase = true) -> "xcore.dll"
-                else -> "libxcore.so"
-            }
+        val os = System.getProperty("os.name").orEmpty()
+        val fileName = when {
+            os.contains("Mac", ignoreCase = true) || os.contains("Darwin", ignoreCase = true) -> "libxcore.dylib"
+            os.contains("Win", ignoreCase = true) -> "xcore.dll"
+            else -> "libxcore.so"
+        }
+        val candidates = linkedSetOf<File>()
+        System.getProperty("xmusic.xcore.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let { candidates += File(it) }
+        System.getProperty("compose.application.resources.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            candidates += File(it)
+        }
+        val codeDir = runCatching {
+            val location = XCoreNative::class.java.protectionDomain?.codeSource?.location ?: return@runCatching null
+            val file = File(location.toURI())
+            if (file.isFile) file.parentFile else file
+        }.getOrNull()
+        if (codeDir != null) {
+            candidates += codeDir
+            candidates += File(codeDir, "resources")
+            codeDir.parentFile?.let { candidates += File(it, "resources") }
+        }
+        // Direct desktop run from the repository checkout (Compose `run`, IDE).
+        candidates += File("native/xcore/build/windows-x64")
+        candidates += File("../native/xcore/build/windows-x64")
+        val tried = mutableListOf<String>()
+        for (dir in candidates) {
             val file = File(dir, fileName)
+            tried += file.absolutePath
+            if (!file.isFile) continue
             try {
                 System.load(file.absolutePath)
+                return
             } catch (t: Throwable) {
-                throw IllegalStateException(
-                    "xcore: failed to load native library from ${file.absolutePath} " +
-                        "(system property xmusic.xcore.dir=$dir)",
-                    t,
-                )
+                throw IllegalStateException("xcore: failed to load native library from ${file.absolutePath}", t)
             }
-        } else {
-            try {
-                System.loadLibrary("xcore")
-            } catch (t: Throwable) {
-                throw IllegalStateException(
-                    "xcore: failed to load 'xcore' via System.loadLibrary (java.library.path=" +
-                        "${System.getProperty("java.library.path").orEmpty()}); " +
-                        "set -Dxmusic.xcore.dir=<directory containing xcore.dll> (Gradle: -PxcoreDir=...)",
-                    t,
-                )
-            }
+        }
+        try {
+            System.loadLibrary("xcore")
+        } catch (t: Throwable) {
+            throw IllegalStateException(
+                "xcore: failed to load native library '$fileName' (tried: ${tried.joinToString(", ")}; " +
+                    "java.library.path=${System.getProperty("java.library.path").orEmpty()}); " +
+                    "set -Dxmusic.xcore.dir=<directory containing xcore.dll> (Gradle: -PxcoreDir=...)",
+                t,
+            )
         }
     }
 
