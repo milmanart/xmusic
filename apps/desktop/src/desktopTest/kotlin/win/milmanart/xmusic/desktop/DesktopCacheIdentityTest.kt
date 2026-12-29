@@ -257,7 +257,7 @@ class DesktopCacheIdentityTest {
             Files.write(file, bytes)
             val cache = DesktopCacheAccess(root)
             assertTrue(cache.bindRoot())
-            assertNotNull(cache.pinVerified(file, bytes.size.toLong()))
+            assertNotNull(cache.pinVerified(file, bytes.size.toLong())).close()
 
             val movedParent = dir.resolve("profile-moved")
             Files.move(parent, movedParent)

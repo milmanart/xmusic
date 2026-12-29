@@ -2035,6 +2035,8 @@ class DesktopDownloads internal constructor(
             }
             val pubGen = generationSnapshot.first
             val fileGen = generationSnapshot.second
+            val requiredKind = formatRequiredKind(saved.format)
+            val keepPathPin = requiredKind != null && requiredKind in LOCAL_CACHED_KINDS
             if (isFormatUnavailable(saved.format, activeMask)) return null
             val fingerprint = rowFingerprint(saved)
             val alreadyValidated = synchronized(handleLock) {
@@ -2075,6 +2077,9 @@ class DesktopDownloads internal constructor(
                 if (current != saved || publishedGeneration[id] != pubGen || fileGeneration[id] != fileGen) return null
                 if (isFormatUnavailable(saved.format, activeMask)) return null
                 activeHandles[id] = (activeHandles[id] ?: 0) + 1
+                // Sparse WebM/MP4 readers only need the open channel (already acquired under the pin); local
+                // cached formats keep the handle pin through the asynchronous native open handoff.
+                if (!keepPathPin) lease.releasePinHandles()
                 handedOff = true
                 return DesktopOfflineFile(id, lease, saved.bytes, saved.format, saved.source, src)
             }

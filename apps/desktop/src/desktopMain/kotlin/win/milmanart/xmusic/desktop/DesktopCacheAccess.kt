@@ -32,10 +32,13 @@ internal data class CacheFileIdentity(
 }
 
 /**
- * Open pin/lease over one verified private cache file. On Windows the whole ancestor chain plus the leaf stay
- * open with read-only sharing (deny write/delete), so replacement or parent swaps cannot occur while probing,
- * opening the reader channel, or handing the path to the asynchronous native local-track open. The lease also
- * owns a positioned [FileChannel] opened while the pin is held.
+ * Open pin/lease over one verified private cache file. On Windows the verified ancestor chain is opened while
+ * the leaf handle and reader channel are acquired, then the leaf handle (read-only sharing, deny write/delete)
+ * stays open while the pin is retained; this prevents replacement/rename while probing, opening the reader, or
+ * handing the path to the asynchronous native local-track open without blocking sibling cache writes.
+ *
+ * Sparse WebM/MP4 readers release the OS handle pin right after the reader channel is acquired (the open channel
+ * itself keeps the verified file object); local cached formats keep the pin through their native handoff.
  *
  * Native extension still recommended for full identity binding: pass the expected volume serial + file ID to
  * `xc_probe_cached_audio` / `xc_track_create_cached` and compare `BY_HANDLE_FILE_INFORMATION` after the native
@@ -49,6 +52,21 @@ internal class CacheFileLease internal constructor(
     private val closeExtra: () -> Unit,
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
+    private val pinReleased = AtomicBoolean(false)
+    private val pinClosed = AtomicBoolean(false)
+
+    private fun closePinOnce() {
+        if (pinClosed.compareAndSet(false, true)) runCatching { closeExtra() }
+    }
+
+    /**
+     * Drops the OS path/handle pin while keeping the already-open reader channel alive. Used only after probe
+     * and reader acquisition completed for formats that never hand the path to an asynchronous native open.
+     */
+    fun releasePinHandles() {
+        if (closed.get()) return
+        if (pinReleased.compareAndSet(false, true)) closePinOnce()
+    }
 
     val length: Long get() = identity.size
 
@@ -81,7 +99,7 @@ internal class CacheFileLease internal constructor(
 
     /** Re-verifies that the pinned path/identity is still the exact object the lease was opened on. */
     fun stillCurrent(): Boolean {
-        if (closed.get()) return false
+        if (closed.get() || pinReleased.get()) return false
         return try {
             channel.isOpen && validator()
         } catch (_: Throwable) {
@@ -92,7 +110,7 @@ internal class CacheFileLease internal constructor(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { channel.close() }
-        runCatching { closeExtra() }
+        closePinOnce()
     }
 }
 
@@ -339,7 +357,7 @@ internal class DesktopCacheAccess(
                 val handle = backend.open(
                     component.toString(),
                     WinFileFlags.FILE_LIST_DIRECTORY or WinFileFlags.FILE_READ_ATTRIBUTES,
-                    WinFileFlags.FILE_SHARE_READ,
+                    WinFileFlags.FILE_SHARE_READ or WinFileFlags.FILE_SHARE_WRITE,
                     WinFileFlags.OPEN_EXISTING,
                     WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT,
                 ) ?: return null
@@ -378,13 +396,26 @@ internal class DesktopCacheAccess(
         val lexicalChain = FolderPathPolicy.parentChain(path)
         val canonicalChain = FolderPathPolicy.parentChain(canonicalTarget)
         if (lexicalChain.size != canonicalChain.size || lexicalChain.isEmpty()) return null
-        val handles = ArrayList<MusicHandle>(lexicalChain.size)
+        val dirHandles = ArrayList<MusicHandle>(lexicalChain.size)
+        var leafHandle: MusicHandle? = null
+        var openedChannel: FileChannel? = null
+
+        fun closeDirs() {
+            closeHandles(dirHandles)
+            dirHandles.clear()
+        }
+
+        fun closeAll() {
+            leafHandle?.let { h ->
+                runCatching { backend.close(h) }
+                leafHandle = null
+            }
+            closeDirs()
+        }
 
         fun verifyChainLocked(): Boolean {
-            val directoryCount = handles.size - 1
-            if (directoryCount < 0) return false
-            for (i in 0 until directoryCount) {
-                val h = handles[i]
+            for (i in dirHandles.indices) {
+                val h = dirHandles[i]
                 val info = backend.handleInfo(h) ?: return false
                 if (!safeDirAttributes(info.attributes)) return false
                 if (info.volumeSerial != bound.volume) return false
@@ -402,54 +433,55 @@ internal class DesktopCacheAccess(
         }
 
         try {
-            // Directory chain: drive root through the immediate parent of the leaf.
+            // Directory chain: drive root through the immediate parent of the leaf. Share write so our own store
+            // can create/replace sibling files while pinning, still deny delete so the chain itself cannot be swapped.
             for (i in 0 until lexicalChain.lastIndex) {
                 val handle = backend.open(
                     lexicalChain[i].toString(),
                     WinFileFlags.FILE_LIST_DIRECTORY or WinFileFlags.FILE_READ_ATTRIBUTES,
-                    WinFileFlags.FILE_SHARE_READ,
+                    WinFileFlags.FILE_SHARE_READ or WinFileFlags.FILE_SHARE_WRITE,
                     WinFileFlags.OPEN_EXISTING,
                     WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT,
                 ) ?: run {
-                    closeHandles(handles)
+                    closeAll()
                     return null
                 }
-                handles.add(handle)
+                dirHandles.add(handle)
                 val info = backend.handleInfo(handle) ?: run {
-                    closeHandles(handles)
+                    closeAll()
                     return null
                 }
                 if (!safeDirAttributes(info.attributes)) {
-                    closeHandles(handles)
+                    closeAll()
                     return null
                 }
                 if (i == bound.rootDepth &&
                     (WinAttributes.isHidden(info.attributes) || WinAttributes.isSystem(info.attributes))
                 ) {
-                    closeHandles(handles)
+                    closeAll()
                     return null
                 }
                 if (info.volumeSerial != bound.volume) {
-                    closeHandles(handles)
+                    closeAll()
                     return null
                 }
                 val expected = bound.chain.getOrNull(i)
                 if (expected != null &&
                     (info.volumeSerial != expected.stamp.volumeSerial || info.fileId != expected.stamp.fileId)
                 ) {
-                    closeHandles(handles)
+                    closeAll()
                     return null
                 }
                 val finalPath = parseFinalHandlePath(backend.finalPath(handle) ?: "") ?: run {
-                    closeHandles(handles)
+                    closeAll()
                     return null
                 }
                 if (!FolderPathPolicy.samePath(finalPath, canonicalChain[i])) {
-                    closeHandles(handles)
+                    closeAll()
                     return null
                 }
             }
-            val leafHandle = backend.open(
+            val leaf = backend.open(
                 path.toString(),
                 WinFileFlags.GENERIC_READ,
                 WinFileFlags.FILE_SHARE_READ,
@@ -457,34 +489,34 @@ internal class DesktopCacheAccess(
                 WinFileFlags.FILE_ATTRIBUTE_NORMAL or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT or
                     WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS,
             ) ?: run {
-                closeHandles(handles)
+                closeAll()
                 return null
             }
-            handles.add(leafHandle)
-            val leafInfo = backend.handleInfo(leafHandle) ?: run {
-                closeHandles(handles)
+            leafHandle = leaf
+            val leafInfo = backend.handleInfo(leaf) ?: run {
+                closeAll()
                 return null
             }
             if (!safeFileAttributes(leafInfo.attributes) || leafInfo.linkCount != 1 ||
                 leafInfo.volumeSerial != bound.volume
             ) {
-                closeHandles(handles)
+                closeAll()
                 return null
             }
             if (leafInfo.size < 0L || (expectedBytes != null && (leafInfo.size <= 0L || leafInfo.size != expectedBytes))) {
-                closeHandles(handles)
+                closeAll()
                 return null
             }
-            val leafFinal = parseFinalHandlePath(backend.finalPath(leafHandle) ?: "") ?: run {
-                closeHandles(handles)
+            val leafFinal = parseFinalHandlePath(backend.finalPath(leaf) ?: "") ?: run {
+                closeAll()
                 return null
             }
             if (!FolderPathPolicy.samePath(leafFinal, canonicalTarget)) {
-                closeHandles(handles)
+                closeAll()
                 return null
             }
             if (!verifyChainLocked()) {
-                closeHandles(handles)
+                closeAll()
                 return null
             }
             val identity = CacheFileIdentity(
@@ -499,22 +531,30 @@ internal class DesktopCacheAccess(
             val channel = try {
                 FileChannel.open(path, StandardOpenOption.READ)
             } catch (_: Throwable) {
-                closeHandles(handles)
+                closeAll()
                 return null
             }
+            openedChannel = channel
+            // The verified chain was stable while the leaf and reader channel were acquired. Keep only the leaf
+            // handle open: it denies write/delete/replacement of the pinned file and blocks ancestor swaps, while
+            // not holding directory handles that would block sibling cache/index updates.
+            closeDirs()
             val validator = {
-                val current = backend.handleInfo(leafHandle)
-                val finalNow = parseFinalHandlePath(backend.finalPath(leafHandle) ?: "")
+                val current = backend.handleInfo(leaf)
+                val finalNow = parseFinalHandlePath(backend.finalPath(leaf) ?: "")
                 current != null && finalNow != null &&
                     current.volumeSerial == identity.volumeSerial && current.fileId == identity.fileId &&
                     current.size == identity.size && current.lastWriteTime == identity.lastWriteTime &&
                     current.linkCount == 1 && safeFileAttributes(current.attributes) &&
                     FolderPathPolicy.samePath(finalNow, canonicalTarget) &&
-                    verifyChainLocked()
+                    rootStillBound()
             }
-            return CacheFileLease(path, identity, channel, validator) { closeHandles(handles) }
+            return CacheFileLease(path, identity, channel, validator) {
+                runCatching { backend.close(leaf) }
+            }
         } catch (_: Throwable) {
-            closeHandles(handles)
+            runCatching { openedChannel?.close() }
+            closeAll()
             return null
         }
     }
@@ -532,7 +572,7 @@ internal class DesktopCacheAccess(
                     val handle = backend.open(
                         component.toString(),
                         WinFileFlags.FILE_LIST_DIRECTORY or WinFileFlags.FILE_READ_ATTRIBUTES,
-                        WinFileFlags.FILE_SHARE_READ,
+                        WinFileFlags.FILE_SHARE_READ or WinFileFlags.FILE_SHARE_WRITE,
                         WinFileFlags.OPEN_EXISTING,
                         WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT,
                     ) ?: return false
