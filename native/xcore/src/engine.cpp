@@ -1946,10 +1946,10 @@ void Engine::decoder_main_worker(bool next_worker) {
             sh_->retirer.collect(sh_->gen.load(std::memory_order_acquire), sh_->callback_idle.load());
             tracks.clear();
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
-            test_decoder_passes_.fetch_add(1, std::memory_order_release);
-            if (!next_worker) test_current_passes_.fetch_add(1, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> pass_lk(test_worker_gate_mu_);
+                test_decoder_passes_.fetch_add(1, std::memory_order_release);
+                if (!next_worker) test_current_passes_.fetch_add(1, std::memory_order_release);
                 test_worker_passes_.fetch_add(1, std::memory_order_acq_rel);
                 test_worker_gate_cv_.notify_all();
             }
@@ -2100,20 +2100,20 @@ bool Engine::test_eq_wait_config_ack(uint64_t min_acks, int timeout_ms) {
     });
 }
 bool Engine::test_wait_decoder_passes(uint64_t min_passes, int timeout_ms) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (test_decoder_passes_.load(std::memory_order_acquire) < min_passes) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return true;
+    std::unique_lock<std::mutex> lk(test_worker_gate_mu_);
+    test_worker_gate_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this, min_passes] {
+        return test_decoder_passes_.load(std::memory_order_acquire) >= min_passes ||
+               quit_.load(std::memory_order_acquire);
+    });
+    return test_decoder_passes_.load(std::memory_order_acquire) >= min_passes;
 }
 bool Engine::test_wait_current_passes(uint64_t min_passes, int timeout_ms) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (test_current_passes_.load(std::memory_order_acquire) < min_passes) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return true;
+    std::unique_lock<std::mutex> lk(test_worker_gate_mu_);
+    test_worker_gate_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this, min_passes] {
+        return test_current_passes_.load(std::memory_order_acquire) >= min_passes ||
+               quit_.load(std::memory_order_acquire);
+    });
+    return test_current_passes_.load(std::memory_order_acquire) >= min_passes;
 }
 
 void Engine::test_fake_set_available(const char* id, bool available) {

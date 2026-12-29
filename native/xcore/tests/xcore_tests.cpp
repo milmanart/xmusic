@@ -9811,6 +9811,74 @@ static void test_w3a_fix4_track() {
         CHECK(fills > 0 && fills < 200);
         sh->retirer.collect(~0ull, true);
     }
+    // R4 integration: two-fragment >48 MiB resource with a 49 MiB inter-fragment gap. Fragment-1 AU
+    // payload is retained when fed, then dropped by worker eviction at playhead 0; repeated feed/evict
+    // stays bounded and never corrupts the fetch/decode pin or retention state.
+    {
+        AacFixture wf = synthetic_fixture(48000, 2, 400);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = false;
+        o.frag_counts = {100, 300};
+        const int64_t base_pad = 49ll * 1024 * 1024;
+        o.leading_fragment_padding = ByteStore::kPage;
+        o.between_fragment_padding = base_pad;
+        std::vector<std::pair<int64_t, int64_t>> r0;
+        build_mp4(wf, o, &r0);
+        CHECK(r0.size() == 400);
+        const int64_t delta = (P - 2 - (r0[100].first % P) + P) % P;
+        o.between_fragment_padding = base_pad + delta;
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        auto mp4 = build_mp4(wf, o, &ranges);
+        CHECK(ranges.size() == 400);
+        CHECK(mp4.size() > static_cast<size_t>(48ll << 20));
+        auto moofs = top_level_boxes(mp4, "moof");
+        CHECK(moofs.size() == 2 && moofs[0].second < ranges[100].first);
+        auto sh = std::make_shared<Shared>();
+        Track t(407, sh, static_cast<int64_t>(mp4.size()), 0, true);
+        CHECK(t.feed(0, mp4.data(), static_cast<size_t>(moofs[0].second)) == XC_OK);
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(ti.header_ready && ti.error == 0);
+        const int64_t f1a = ranges[100].first;
+        const int64_t f1b = ranges.back().second;
+        for (int round = 0; round < 8; ++round) {
+            CHECK(t.feed(f1a, mp4.data() + f1a, static_cast<size_t>(f1b - f1a)) == XC_OK);
+            uint8_t b = 0;
+            CHECK(t.read_bytes(f1a, &b, 1) == 1);
+            t.evict(0);
+            CHECK(t.read_bytes(f1a, &b, 1) == 0);  // 49 MiB gap cannot be retained around playhead 0
+            t.info(&ti);
+            CHECK(ti.error == 0 && ti.bytes_resident <= (48ll << 20));
+        }
+        sh->retirer.collect(~0ull, true);
+    }
+    // R4 integration worker barrier: the role-specific current pass barrier must not be satisfied by an
+    // idle next-slot worker pass, and rapid wake/barrier cycles must complete through notification.
+    {
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        auto t = make_pcm_track(e, std::vector<int16_t>(960 * 2, 0), 960);
+        const uint64_t d_before = e.test_decoder_passes();
+        local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
+        CHECK(e.set_track(t, 0) == XC_OK);
+        const bool entered = local_test::decode_dispatch_gate_wait_entered(3000);
+        CHECK(entered);
+        const uint64_t c_before = e.test_current_passes();
+        CHECK(e.test_wait_decoder_passes(d_before + 1, 3000));
+        CHECK(e.test_current_passes() == c_before);
+        local_test::decode_dispatch_gate_release();
+        local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
+        CHECK(e.test_wait_current_passes(c_before + 1, 3000));
+        for (int i = 0; i < 64; ++i) {
+            const uint64_t p = e.test_current_passes();
+            CHECK(t->feed(0, nullptr, 0) == XC_OK);
+            CHECK(e.test_wait_current_passes(p + 1, 3000));
+        }
+        e.stop();
+        e.set_track(nullptr, 0);
+    }
 }
 
 static void test_w3a_fix6_webm() {
