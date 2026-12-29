@@ -1235,6 +1235,10 @@ class DesktopDownloadsFormatTest {
                         }
                     },
                 )
+                // The rollback restored the pre-save bytes, which were deliberately corrupted to force the
+                // replacement download, so opening them fails closed until a healthy file is present again.
+                assertNull(store.open("swap-id"), "restored unverified bytes stay fail-closed")
+                Files.write(dest, oldBytes)
                 val handle = assertNotNull(store.open("swap-id"))
                 val read = ByteArray(oldBytes.size)
                 handle.read(0, read, oldBytes.size)
