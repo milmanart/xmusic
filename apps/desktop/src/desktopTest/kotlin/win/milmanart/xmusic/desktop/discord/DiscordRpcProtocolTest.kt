@@ -256,12 +256,12 @@ class DiscordRpcProtocolTest {
         )
         assertEquals(activity, again)
         val seeked = DiscordPresencePayloadBuilder.buildActivity(
-            sample(positionMs = 30_000L, sampledAtUtcMs = 1_700_000_030_000L),
+            sample(positionMs = 30_000L, sampledAtUtcMs = 1_700_000_025_000L),
             DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
             focusBadgeRequested = true,
         )
         val seekedStart = seeked["timestamps"]!!.jsonObject["start"]!!.jsonPrimitive.content.toLong()
-        assertEquals(1_700_000_000L, seekedStart) // 1_700_000_030 - 30 s
+        assertEquals(1_699_999_995_000L, seekedStart) // 1_700_000_025 - 30 s: seek moves the frozen start
         assertFalse(seeked == activity)
     }
 
