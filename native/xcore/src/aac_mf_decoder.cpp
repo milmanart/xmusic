@@ -477,7 +477,10 @@ struct MfState {
 #else
                 ghr = mft->GetOutputAvailableType(0, i, &mt);
 #endif
-                if (ghr == MF_E_NO_MORE_TYPES) break;
+                if (ghr == MF_E_NO_MORE_TYPES) {
+                    if (mt) mt->Release();
+                    break;
+                }
                 if (FAILED(ghr) || !mt) {
                     set_err(kind_for_hresult(FAILED(ghr) ? ghr : E_FAIL), "GetOutputAvailableType failed");
                     enum_failed = true;
@@ -697,9 +700,16 @@ struct MfState {
             }
             DWORD status = 0;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
-            const int64_t injected_out = g_test_process_output_fail.exchange(0, std::memory_order_acq_rel);
-            HRESULT hr = injected_out != 0 ? static_cast<HRESULT>(injected_out)
-                                           : mft->ProcessOutput(0, 1, &ob, &status);
+            // M6: inject a real MF_E_TRANSFORM_STREAM_CHANGE through the ProcessOutput status path so the
+            // renegotiation/cleanup loop is exercised instead of a direct select_output_type() call.
+            const bool force_stream_change =
+                g_test_force_stream_change.exchange(0, std::memory_order_acq_rel) != 0;
+            HRESULT hr = MF_E_TRANSFORM_STREAM_CHANGE;
+            if (!force_stream_change) {
+                const int64_t injected_out = g_test_process_output_fail.exchange(0, std::memory_order_acq_rel);
+                hr = injected_out != 0 ? static_cast<HRESULT>(injected_out)
+                                       : mft->ProcessOutput(0, 1, &ob, &status);
+            }
 #else
             HRESULT hr = mft->ProcessOutput(0, 1, &ob, &status);
 #endif
@@ -1182,6 +1192,16 @@ void DecoderContext::reset() {
     impl_->error_kind = DecoderErrorKind::None;
 }
 
+void DecoderContext::set_origin_source_frames(int64_t source_frames) {
+    if (!impl_->configured || source_frames < 0) return;
+    if (impl_->stream_next_src >= 0) return;  // only before decoding starts or after reset()
+    if (source_frames > 86400LL * static_cast<int64_t>(impl_->cfg.sample_rate)) return;
+    impl_->origin_src = static_cast<double>(source_frames);
+    impl_->explicit_origin = true;
+    impl_->have_next_out = false;
+    impl_->next_out48 = 0;
+}
+
 bool DecoderContext::decode_au(const uint8_t* data, uint32_t len, int64_t dts_ticks, int64_t duration_ticks,
                                uint32_t ts, int64_t source_frame_pos, std::vector<int16_t>& out,
                                int64_t* out_start48, bool* got) {
@@ -1342,6 +1362,10 @@ void aac_test_set_fail_after_media_type(bool) {}
 void aac_test_set_process_output_failure(int64_t) {}
 void aac_test_set_process_input_failure(int64_t) {}
 void aac_test_force_stream_change_once() {}
+void aac_test_set_enum_output_failure(int64_t) {}
+void aac_test_set_input_type_failure(int64_t) {}
+void aac_test_set_output_type_failure(int64_t) {}
+void aac_test_reset_hooks() {}
 #endif
 
 struct DecoderContext::Impl {
@@ -1364,6 +1388,7 @@ DecoderErrorKind DecoderContext::error_kind() const { return DecoderErrorKind::R
 bool DecoderContext::finished() const { return false; }
 uint64_t DecoderContext::instance_id() const { return impl_->instance_id; }
 void DecoderContext::reset() {}
+void DecoderContext::set_origin_source_frames(int64_t) {}
 bool DecoderContext::decode_au(const uint8_t*, uint32_t, int64_t, int64_t, uint32_t, int64_t, std::vector<int16_t>&,
                                int64_t* os, bool* got) {
     if (os) *os = 0;
