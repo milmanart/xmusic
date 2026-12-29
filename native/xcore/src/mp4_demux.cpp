@@ -591,6 +591,18 @@ struct Mp4Index::Impl {
     bool prog_ready = false;
     int64_t cursor = -1;  // last located/returned progressive index
     int64_t retained_index_bytes = 0;
+    uint64_t frags_epoch = 0;
+    // Resumable LRU detail eviction: scans one slot per work tick and preserves progress across yields.
+    struct EvictState {
+        bool active = false;
+        int64_t target = 0;
+        int64_t keep_moof = -1;
+        uint64_t epoch = 0;
+        size_t scan = 0;
+        bool have_best = false;
+        size_t best_idx = SIZE_MAX;
+        uint64_t best_last_use = UINT64_MAX;
+    } evict_state;
     void refresh_located_ordinal(int64_t ordinal) { located_ordinal = ordinal; }
 
     // edit list
@@ -647,15 +659,16 @@ struct Mp4Index::Impl {
     std::set<int64_t> top_ooo_boxes;
     static constexpr int64_t kTopOooEntryBytes = 48;
     static constexpr int64_t kMapEntryBytes = 64;
-    bool map_put(std::map<int64_t, int64_t>& m, int64_t k, int64_t v) {
+    ReadResult map_put(std::map<int64_t, int64_t>& m, int64_t k, int64_t v) {
         auto it = m.find(k);
         if (it != m.end()) {
             it->second = v;
-            return true;
+            return ReadResult::Ready;
         }
-        if (!charge_budget_evict(kMapEntryBytes)) return false;
+        ReadResult cr = charge_budget_evict_r(kMapEntryBytes, -1);
+        if (cr != ReadResult::Ready) return cr;
         m.emplace(k, v);
-        return true;
+        return ReadResult::Ready;
     }
     void map_erase(std::map<int64_t, int64_t>& m, int64_t k) {
         auto it = m.find(k);
@@ -671,23 +684,24 @@ struct Mp4Index::Impl {
             release_budget(kTopOooEntryBytes);
         }
     }
-    bool count_top_box_impl(int64_t off, bool sequential) {
-        if (off < 0) return false;
-        if (off < top_seq_frontier) return true;
+    ReadResult count_top_box_r(int64_t off, bool sequential) {
+        if (off < 0) return ReadResult::Invalid;
+        if (off < top_seq_frontier) return ReadResult::Ready;
         if (top_ooo_boxes.find(off) != top_ooo_boxes.end()) {
             if (sequential) {
                 top_seq_frontier = std::max(top_seq_frontier, off + 1);
                 prune_top_ooo();
             }
-            return true;
+            return ReadResult::Ready;
         }
-        if (boxes_seen >= kMaxBoxes) return false;
+        if (boxes_seen >= kMaxBoxes) return ReadResult::Invalid;
         if (sequential) {
             ++boxes_seen;
             top_seq_frontier = std::max(top_seq_frontier, off + 1);
             prune_top_ooo();
         } else {
-            if (!charge_budget_evict(kTopOooEntryBytes)) return false;
+            ReadResult cr = charge_budget_evict_r(kTopOooEntryBytes, -1);
+            if (cr != ReadResult::Ready) return cr;
             top_ooo_boxes.insert(off);
             ++boxes_seen;
         }
@@ -695,10 +709,10 @@ struct Mp4Index::Impl {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
         g_test_box_count.store(boxes_seen, std::memory_order_relaxed);
 #endif
-        return true;
+        return ReadResult::Ready;
     }
-    bool count_top_box(int64_t off) { return count_top_box_impl(off, false); }
-    bool count_top_seq(int64_t off) { return count_top_box_impl(off, true); }
+    ReadResult count_top_box(int64_t off) { return count_top_box_r(off, false); }
+    ReadResult count_top_seq(int64_t off) { return count_top_box_r(off, true); }
     int64_t trun_reserve_bytes_last = 0;
     uint64_t work_ops_last = 0;
     bool call_yielded = false;
@@ -2147,13 +2161,34 @@ struct Mp4Index::Impl {
                 return true;
             }
             const int64_t old_bytes = static_cast<int64_t>(sidx_hints.capacity() * sizeof(SidxHint));
-            sidx_hints.reserve(nc);
-            const int64_t new_bytes = static_cast<int64_t>(sidx_hints.capacity() * sizeof(SidxHint));
-            if (new_bytes < old_bytes || !charge_budget_evict(new_bytes - old_bytes)) {
+            const int64_t new_bytes = static_cast<int64_t>(nc * sizeof(SidxHint));
+            if (new_bytes < old_bytes) {
                 disable_sidx_hints();
                 return true;
             }
-            hint_budget_accounted += new_bytes - old_bytes;
+            ReadResult br = charge_budget_evict_r(new_bytes - old_bytes, -1);
+            if (br == ReadResult::Yield) return false;  // CPU-only continuation; hints not mutated yet
+            if (br != ReadResult::Ready) {
+                disable_sidx_hints();
+                return true;
+            }
+            sidx_hints.reserve(nc);
+            const int64_t actual_bytes = static_cast<int64_t>(sidx_hints.capacity() * sizeof(SidxHint));
+            if (actual_bytes < old_bytes) {
+                disable_sidx_hints();
+                return true;
+            }
+            if (actual_bytes != new_bytes) {
+                if (actual_bytes > new_bytes) {
+                    if (!charge_budget(actual_bytes - new_bytes)) {
+                        disable_sidx_hints();
+                        return true;
+                    }
+                } else {
+                    release_budget(new_bytes - actual_bytes);
+                }
+            }
+            hint_budget_accounted += actual_bytes - old_bytes;
         }
         sidx_hints.insert(sidx_hints.end(), added.begin(), added.end());
         sidx_hints_end = last_end;
@@ -2205,34 +2240,85 @@ struct Mp4Index::Impl {
         retained_index_bytes -= bytes;
         if (retained_index_bytes < 0) retained_index_bytes = 0;
     }
-    // M3: auxiliary metadata (successor edges, hint scan positions, top-level out-of-order keys, hint
-    // capacity) may evict reloadable sample detail when the remaining budget is otherwise insufficient.
-    bool evict_lru_detail_no_yield(int64_t bytes, size_t keep_idx) {
-        const int64_t budget = index_budget_bytes();
-        if (bytes < 0 || bytes > budget) return false;
-        while (retained_index_bytes > budget - bytes) {
-            size_t victim = frags.size();
-            uint64_t best = UINT64_MAX;
-            for (size_t i = 0; i < frags.size(); ++i) {
-                if (i == keep_idx || !frags[i].samples_loaded) continue;
-                if (can_work(1)) work_tick();
-                if (frags[i].last_use < best) {
-                    best = frags[i].last_use;
-                    victim = i;
-                }
-            }
-            if (victim == frags.size()) return false;
-            release_budget(samples_bytes(frags[victim].samples));
-            std::vector<PackedAu>().swap(frags[victim].samples);
-            frags[victim].samples_loaded = false;
+    // M3/H4: resumable LRU detail eviction to a retained-bytes target. Every candidate comparison is
+    // charged to the per-call work ceiling; scan/best state survives Yield and resumes next call.
+    ReadResult evict_to_target(int64_t target, int64_t keep_moof) {
+        if (target < 0) return ReadResult::Unsupported;
+        if (retained_index_bytes <= target) {
+            evict_state = EvictState{};
+            return ReadResult::Ready;
         }
+        if (!evict_state.active || evict_state.target != target || evict_state.keep_moof != keep_moof ||
+            evict_state.epoch != frags_epoch) {
+            evict_state = EvictState{};
+            evict_state.active = true;
+            evict_state.target = target;
+            evict_state.keep_moof = keep_moof;
+            evict_state.epoch = frags_epoch;
+        }
+        while (retained_index_bytes > target) {
+            if (evict_state.scan >= frags.size()) {
+                if (!evict_state.have_best || evict_state.best_idx >= frags.size()) {
+                    evict_state = EvictState{};
+                    return ReadResult::Unsupported;
+                }
+                FragSlot& victim = frags[evict_state.best_idx];
+                if (!victim.samples_loaded || victim.moof_offset == keep_moof) {
+                    evict_state.scan = 0;
+                    evict_state.have_best = false;
+                    evict_state.best_idx = SIZE_MAX;
+                    continue;
+                }
+                release_budget(samples_bytes(victim.samples));
+                std::vector<PackedAu>().swap(victim.samples);
+                victim.samples_loaded = false;
+                evict_state.scan = 0;
+                evict_state.have_best = false;
+                evict_state.best_idx = SIZE_MAX;
+                evict_state.best_last_use = UINT64_MAX;
+                continue;
+            }
+            if (!can_work(1)) return ReadResult::Yield;
+            work_tick();
+            const FragSlot& cand = frags[evict_state.scan];
+            if (cand.samples_loaded && cand.moof_offset != keep_moof &&
+                (!evict_state.have_best || cand.last_use < evict_state.best_last_use)) {
+                evict_state.have_best = true;
+                evict_state.best_idx = evict_state.scan;
+                evict_state.best_last_use = cand.last_use;
+            }
+            ++evict_state.scan;
+        }
+        evict_state = EvictState{};
+        return ReadResult::Ready;
+    }
+    ReadResult charge_budget_evict_r(int64_t bytes, int64_t keep_moof = -1) {
+        if (bytes < 0) return ReadResult::Unsupported;
+        const int64_t budget = index_budget_bytes();
+        if (bytes > budget) return ReadResult::Unsupported;
+        ReadResult r = evict_to_target(budget - bytes, keep_moof);
+        if (r != ReadResult::Ready) return r;
+        if (!charge_budget(bytes)) return ReadResult::Unsupported;
+        return ReadResult::Ready;
+    }
+    bool sync_pending_charge(int64_t& charged, int64_t actual) {
+        if (actual < 0) return false;
+        if (actual > charged) {
+            if (!charge_budget(actual - charged)) return false;
+        } else if (actual < charged) {
+            release_budget(charged - actual);
+        }
+        charged = actual;
         return true;
     }
-    bool charge_budget_evict(int64_t bytes) {
-        if (bytes < 0) return false;
-        if (charge_budget(bytes)) return true;
-        if (!evict_lru_detail_no_yield(bytes, SIZE_MAX)) return false;
-        return charge_budget(bytes);
+    ReadResult ensure_pending_bytes(int64_t& charged, int64_t want_bytes, int64_t keep_moof = -1) {
+        if (want_bytes < charged) want_bytes = charged;
+        const int64_t delta = want_bytes - charged;
+        if (delta == 0) return ReadResult::Ready;
+        ReadResult r = charge_budget_evict_r(delta, keep_moof);
+        if (r != ReadResult::Ready) return r;
+        charged = want_bytes;
+        return ReadResult::Ready;
     }
 
     size_t find_slot_by_offset(int64_t moof_offset) const {
@@ -2290,7 +2376,6 @@ struct Mp4Index::Impl {
         int64_t implicit_scanned = 0;
         int64_t first_mdat_payload = -1;
         uint64_t pre_total = 0;
-        bool preflight_checked = false;
         // sample-build progress
         bool build_started = false;
         size_t build_trun_i = 0;
@@ -2316,9 +2401,45 @@ struct Mp4Index::Impl {
         size_t mdat_validate_i = 0;
         bool grid_done = false;
         uint32_t grid_info = 0;
+        // Persistently charged pending index allocations (H4/M3): every capacity increase reserves room in
+        // the shared retained-index budget before allocating; completion transfers the sample charge exactly
+        // once. moof_bytes is transient compressed parse scratch bounded separately by kMaxMoofBytes and is
+        // released at the end of phase 2 before following-box discovery.
+        int64_t charged_trun_bytes = 0;
+        int64_t charged_samples_bytes = 0;
+        int64_t charged_run_bytes = 0;
+        int64_t charged_mdat_bytes = 0;
+        int64_t charged_follow_bytes = 0;
+        bool moof_ready = false;
+        size_t traf_rel_off = 0;
+        size_t traf_len = 0;
+        size_t trun_box_count = 0;
+        bool trun_ready = false;
+        bool samples_reserved = false;
+        bool run_reserved = false;
+        // Completed parse retained across caller-side yields (insertion/eviction/grid checks) so nested box
+        // charges are committed once and valid media is never invalidated by a Yield retry.
+        bool completed_ready = false;
+        FragSlot completed;
+        bool box_moof_done = false;
+        size_t box_commit_i = 0;
+        bool boxes_committed = false;
     };
     PendingFragmentParse pending_frag;
-    void clear_pending_frag() { pending_frag = PendingFragmentParse{}; }
+    void release_pending_field(int64_t& f) {
+        if (f != 0) {
+            release_budget(f);
+            f = 0;
+        }
+    }
+    void clear_pending_frag() {
+        release_pending_field(pending_frag.charged_trun_bytes);
+        release_pending_field(pending_frag.charged_samples_bytes);
+        release_pending_field(pending_frag.charged_run_bytes);
+        release_pending_field(pending_frag.charged_mdat_bytes);
+        release_pending_field(pending_frag.charged_follow_bytes);
+        pending_frag = PendingFragmentParse{};
+    }
     void near_pin_for_need(int64_t L, int64_t off, const Need& need) {
         const int64_t want = need.valid() ? std::min<int64_t>(L, std::max<int64_t>(need.to, off + 16))
                                           : std::min<int64_t>(L, off + 16);
@@ -2327,10 +2448,11 @@ struct Mp4Index::Impl {
 
     // Parses one moof at `moof_off` plus the top-level mdat boxes that follow directly before any other
     // box type. Returns 1 ok, 0 need bytes, -1 invalid/box-cap, -2 unsupported, -3 base unavailable, -4 yield.
-    // Box/work quota is charged once per validated logical extent on the first successful parse (R7);
-    // sample metadata is preflighted and reserved once, overlap validation is O(n log n) (R6).
+    // Box/work quota is charged once per validated logical extent when the completed slot is inserted (R7);
+    // pending sample/run/extent/following metadata reserves budget before expansion, overlap validation
+    // is O(n log n) (R6), and all phases resume from saved work/Need/Yield state.
     int parse_fragment_at(const ByteStore& store, int64_t moof_off, int64_t expected_base, bool expected_known,
-                          FragSlot& out, Need& need, bool charge_new_boxes = true, bool sequential_boxes = false,
+                          FragSlot** out_slot, Need& need, bool charge_new_boxes = true, bool sequential_boxes = false,
                           bool check_grid = true) {
         const int64_t L = store.length();
         auto match = [&](const PendingFragmentParse& pf) {
@@ -2356,247 +2478,321 @@ struct Mp4Index::Impl {
             return -4;
         };
         auto abort_pending = [&]() { clear_pending_frag(); };
+        using TrunP = PendingFragmentParse::TrunP;
+        using RunExtent = PendingFragmentParse::RunExtent;
+        if (pf.completed_ready) {
+            need = Need{};
+            if (out_slot) *out_slot = &pf.completed;
+            return 1;
+        }
 
         // ---- phase 0: load and parse the moof bytes into resumable structure ----
         if (pf.phase == 0) {
-            Box moof_box;
-            int bh = read_box_header(store, moof_off, moof_box, need);
-            if (bh == 0) {
-                if (need.valid()) near_pin_for_need(L, moof_off, need);
-                return 0;
-            }
-            if (bh != 1) { abort_pending(); return -1; }
-            if (moof_box.type != FCC_moof) { abort_pending(); return -1; }
-            if (moof_box.size > kMaxMoofBytes) { abort_pending(); return -2; }
-            if (moof_off > L - moof_box.size) { abort_pending(); return -1; }
-            // Keep the validated top-level header in the pending state before fetching the body: callers
-            // rescanning top-level boxes after a sparse fill must not re-read/evict the moof header page.
-            pf.moof_box = moof_box;
-            set_pin(moof_off, moof_off + moof_box.size);
-            Fetch f = fetch(store, moof_off, moof_off + moof_box.size, need);
-            if (f == Fetch::Need) return 0;
-            if (f == Fetch::Bad) { abort_pending(); return -1; }
-            pf.moof_bytes.resize(static_cast<size_t>(moof_box.size));
-            if (!store.read(moof_off, pf.moof_bytes.data(), pf.moof_bytes.size())) { abort_pending(); return -1; }
-            auto abs_ptr = [&](int64_t abs_off) -> const uint8_t* {
-                return pf.moof_bytes.data() + static_cast<size_t>(abs_off - moof_off);
-            };
-            const int64_t payload_abs = moof_off + moof_box.hdr;
-            const size_t payload_len = static_cast<size_t>(moof_box.size - moof_box.hdr);
-            int64_t local_boxes = 0;
-            ChildIter mi{pf.moof_bytes.data() + moof_box.hdr, payload_len, 0, payload_abs, false, &local_boxes};
-            RawBox box;
-            int traf_count = 0;
-            int mfhd_count = 0;
-            int64_t traf_payload_off = 0;
-            size_t traf_payload_len = 0;
-            while (mi.next(&box)) {
-                if (box.type == fourcc("mfhd")) {
-                    if (++mfhd_count > 1) { abort_pending(); return -1; }
-                    if (box.size - box.hdr < 8) { abort_pending(); return -1; }
-                    Slice ms{abs_ptr(box.payload_off), static_cast<size_t>(box.size - box.hdr), 0, true};
-                    uint8_t mv = 0;
-                    uint32_t mf = 0;
-                    if (!read_fullbox_header(ms, 0, &mv, &mf) || mv != 0 || mf != 0 || ms.n != 8) {
-                        abort_pending();
-                        return -1;
-                    }
-                    continue;
+            if (!pf.moof_ready) {
+                if (work_ops > 0 && work_over(900000)) return yield_pending();
+                Box moof_box;
+                int bh = read_box_header(store, moof_off, moof_box, need);
+                if (bh == 0) {
+                    if (need.valid()) near_pin_for_need(L, moof_off, need);
+                    return 0;
                 }
-                if (box.type == fourcc("traf")) {
-                    if (++traf_count > 1) { abort_pending(); return -2; }
-                    traf_payload_off = box.payload_off;
-                    traf_payload_len = static_cast<size_t>(box.size - box.hdr);
-                    continue;
+                if (bh != 1) { abort_pending(); return -1; }
+                if (moof_box.type != FCC_moof) { abort_pending(); return -1; }
+                if (moof_box.size > kMaxMoofBytes) { abort_pending(); return -2; }
+                if (moof_off > L - moof_box.size) { abort_pending(); return -1; }
+                // Keep the validated top-level header in the pending state before fetching the body: callers
+                // rescanning top-level boxes after a sparse fill must not re-read/evict the moof header page.
+                pf.moof_box = moof_box;
+                set_pin(moof_off, moof_off + moof_box.size);
+                Fetch f = fetch(store, moof_off, moof_off + moof_box.size, need);
+                if (f == Fetch::Need) return 0;
+                if (f == Fetch::Bad) { abort_pending(); return -1; }
+                // The compressed moof copy is transient parse scratch bounded by kMaxMoofBytes; retained-index
+                // accounting below charges the persistent sample/run/extent/following-box containers.
+                pf.moof_bytes.reserve(static_cast<size_t>(moof_box.size));
+                pf.moof_bytes.resize(static_cast<size_t>(moof_box.size));
+                if (!store.read(moof_off, pf.moof_bytes.data(), pf.moof_bytes.size())) {
+                    abort_pending();
+                    return -1;
                 }
-                if (box.type == fourcc("pssh")) { abort_pending(); return -2; }
-            }
-            if (mi.bad) { abort_pending(); return -1; }
-            if (traf_count != 1 || traf_payload_len < 8) { abort_pending(); return -1; }
-            const uint8_t* traf_ptr = abs_ptr(traf_payload_off);
-            ChildIter ti{traf_ptr, traf_payload_len, 0, traf_payload_off, false, &local_boxes};
-            RawBox cb;
-            bool got_tfhd = false;
-            bool have_tfdt = false;
-            int64_t tfdt_val = 0;
-            pf.def_dur = trk_defaults.dur;
-            pf.def_size = trk_defaults.size;
-            int64_t base_off = -1;
-            bool base_present = false;
-            bool dur_is_empty = false;
-            struct TrunRef { const uint8_t* p = nullptr; size_t n = 0; };
-            std::vector<TrunRef> truns;
-            while (ti.next(&cb)) {
-                const uint8_t* pp = abs_ptr(cb.payload_off);
-                const size_t plen = static_cast<size_t>(cb.size - cb.hdr);
-                if (cb.type == fourcc("tfhd")) {
-                    if (got_tfhd) { abort_pending(); return -1; }
-                    Slice s{pp, plen, 0, true};
-                    const uint8_t ver = s.u8();
-                    const uint32_t flags = (static_cast<uint32_t>(s.u8()) << 16) |
-                                           (static_cast<uint32_t>(s.u8()) << 8) | s.u8();
-                    const uint32_t kKnownTfhdFlags = 0x000001u | 0x000002u | 0x000008u | 0x000010u |
-                                                     0x000020u | 0x010000u | 0x020000u;
-                    if (!s.ok || ver != 0) { abort_pending(); return -1; }
-                    if (flags & ~kKnownTfhdFlags) { abort_pending(); return -2; }
-                    const uint32_t tid = s.u32();
-                    if (!s.ok || tid != track_id) { abort_pending(); return -1; }
-                    got_tfhd = true;
-                    if (flags & 0x000001) {
-                        const uint64_t bo = s.u64();
-                        if (!s.ok || bo > static_cast<uint64_t>(INT64_MAX)) { abort_pending(); return -1; }
-                        base_off = static_cast<int64_t>(bo);
-                        base_present = true;
+                auto abs_ptr = [&](int64_t abs_off) -> const uint8_t* {
+                    return pf.moof_bytes.data() + static_cast<size_t>(abs_off - moof_off);
+                };
+                const int64_t payload_abs = moof_off + moof_box.hdr;
+                const size_t payload_len = static_cast<size_t>(moof_box.size - moof_box.hdr);
+                int64_t local_boxes = 0;
+                ChildIter mi{pf.moof_bytes.data() + moof_box.hdr, payload_len, 0, payload_abs, false, &local_boxes};
+                RawBox box;
+                int traf_count = 0;
+                int mfhd_count = 0;
+                int64_t traf_payload_off = 0;
+                size_t traf_payload_len = 0;
+                while (mi.next(&box)) {
+                    work_tick();
+                    if (box.type == fourcc("mfhd")) {
+                        if (++mfhd_count > 1) { abort_pending(); return -1; }
+                        if (box.size - box.hdr < 8) { abort_pending(); return -1; }
+                        Slice ms{abs_ptr(box.payload_off), static_cast<size_t>(box.size - box.hdr), 0, true};
+                        uint8_t mv = 0;
+                        uint32_t mf = 0;
+                        if (!read_fullbox_header(ms, 0, &mv, &mf) || mv != 0 || mf != 0 || ms.n != 8) {
+                            abort_pending();
+                            return -1;
+                        }
+                        continue;
                     }
-                    if (flags & 0x000002) {
-                        const uint32_t sdi = s.u32();
-                        if (!s.ok || sdi != 1) { abort_pending(); return -2; }
+                    if (box.type == fourcc("traf")) {
+                        if (++traf_count > 1) { abort_pending(); return -2; }
+                        traf_payload_off = box.payload_off;
+                        traf_payload_len = static_cast<size_t>(box.size - box.hdr);
+                        continue;
                     }
-                    if (flags & 0x000008) pf.def_dur = s.u32();
-                    if (flags & 0x000010) pf.def_size = s.u32();
-                    if (flags & 0x000020) s.u32();
-                    if (flags & 0x010000) dur_is_empty = true;
-                    if (!s.ok || s.pos != s.n) { abort_pending(); return -1; }
-                } else if (cb.type == fourcc("tfdt")) {
-                    if (have_tfdt) { abort_pending(); return -1; }
-                    Slice s{pp, plen, 0, true};
-                    const uint8_t ver = s.u8();
-                    const uint32_t flags = (static_cast<uint32_t>(s.u8()) << 16) |
-                                           (static_cast<uint32_t>(s.u8()) << 8) | s.u8();
-                    if (!s.ok || flags != 0) { abort_pending(); return -1; }
-                    if (ver == 1) {
-                        const uint64_t v = s.u64();
-                        if (!s.ok || v > static_cast<uint64_t>(INT64_MAX)) { abort_pending(); return -1; }
-                        tfdt_val = static_cast<int64_t>(v);
-                    } else if (ver == 0) {
-                        tfdt_val = static_cast<int64_t>(s.u32());
-                    } else {
+                    if (box.type == fourcc("pssh")) { abort_pending(); return -2; }
+                }
+                if (mi.bad) { abort_pending(); return -1; }
+                if (traf_count != 1 || traf_payload_len < 8) { abort_pending(); return -1; }
+                const uint8_t* traf_ptr = abs_ptr(traf_payload_off);
+                ChildIter ti{traf_ptr, traf_payload_len, 0, traf_payload_off, false, &local_boxes};
+                RawBox cb;
+                bool got_tfhd = false;
+                bool have_tfdt = false;
+                int64_t tfdt_val = 0;
+                pf.def_dur = trk_defaults.dur;
+                pf.def_size = trk_defaults.size;
+                int64_t base_off = -1;
+                bool base_present = false;
+                bool dur_is_empty = false;
+                size_t trun_count = 0;
+                while (ti.next(&cb)) {
+                    work_tick();
+                    const uint8_t* pp = abs_ptr(cb.payload_off);
+                    const size_t plen = static_cast<size_t>(cb.size - cb.hdr);
+                    if (cb.type == fourcc("tfhd")) {
+                        if (got_tfhd) { abort_pending(); return -1; }
+                        Slice s{pp, plen, 0, true};
+                        const uint8_t ver = s.u8();
+                        const uint32_t flags = (static_cast<uint32_t>(s.u8()) << 16) |
+                                               (static_cast<uint32_t>(s.u8()) << 8) | s.u8();
+                        const uint32_t kKnownTfhdFlags = 0x000001u | 0x000002u | 0x000008u | 0x000010u |
+                                                         0x000020u | 0x010000u | 0x020000u;
+                        if (!s.ok || ver != 0) { abort_pending(); return -1; }
+                        if (flags & ~kKnownTfhdFlags) { abort_pending(); return -2; }
+                        const uint32_t tid = s.u32();
+                        if (!s.ok || tid != track_id) { abort_pending(); return -1; }
+                        got_tfhd = true;
+                        if (flags & 0x000001) {
+                            const uint64_t bo = s.u64();
+                            if (!s.ok || bo > static_cast<uint64_t>(INT64_MAX)) { abort_pending(); return -1; }
+                            base_off = static_cast<int64_t>(bo);
+                            base_present = true;
+                        }
+                        if (flags & 0x000002) {
+                            const uint32_t sdi = s.u32();
+                            if (!s.ok || sdi != 1) { abort_pending(); return -2; }
+                        }
+                        if (flags & 0x000008) pf.def_dur = s.u32();
+                        if (flags & 0x000010) pf.def_size = s.u32();
+                        if (flags & 0x000020) s.u32();
+                        if (flags & 0x010000) dur_is_empty = true;
+                        if (!s.ok || s.pos != s.n) { abort_pending(); return -1; }
+                    } else if (cb.type == fourcc("tfdt")) {
+                        if (have_tfdt) { abort_pending(); return -1; }
+                        Slice s{pp, plen, 0, true};
+                        const uint8_t ver = s.u8();
+                        const uint32_t flags = (static_cast<uint32_t>(s.u8()) << 16) |
+                                               (static_cast<uint32_t>(s.u8()) << 8) | s.u8();
+                        if (!s.ok || flags != 0) { abort_pending(); return -1; }
+                        if (ver == 1) {
+                            const uint64_t v = s.u64();
+                            if (!s.ok || v > static_cast<uint64_t>(INT64_MAX)) { abort_pending(); return -1; }
+                            tfdt_val = static_cast<int64_t>(v);
+                        } else if (ver == 0) {
+                            tfdt_val = static_cast<int64_t>(s.u32());
+                        } else {
+                            abort_pending();
+                            return -1;
+                        }
+                        if (!s.ok || s.pos != s.n || tfdt_val < 0) { abort_pending(); return -1; }
+                        have_tfdt = true;
+                    } else if (cb.type == fourcc("trun")) {
+                        ++trun_count;
+                    } else if (cb.type == fourcc("senc") || cb.type == fourcc("saiz") ||
+                               cb.type == fourcc("saio") || cb.type == fourcc("pssh")) {
                         abort_pending();
-                        return -1;
+                        return -2;
                     }
-                    if (!s.ok || s.pos != s.n || tfdt_val < 0) { abort_pending(); return -1; }
-                    have_tfdt = true;
-                } else if (cb.type == fourcc("trun")) {
-                    truns.push_back({pp, plen});
-                } else if (cb.type == fourcc("senc") || cb.type == fourcc("saiz") ||
-                           cb.type == fourcc("saio") || cb.type == fourcc("pssh")) {
+                }
+                if (ti.bad || !got_tfhd) { abort_pending(); return -1; }
+                const int64_t max_ticks = max_duration_ticks(timescale);
+                int64_t base_dts = 0;
+                if (have_tfdt) {
+                    base_dts = tfdt_val;
+                } else if (expected_known) {
+                    base_dts = expected_base;
+                } else {
+                    abort_pending();
+                    return -3;
+                }
+                if (base_dts < 0 || base_dts > max_ticks) { abort_pending(); return -2; }
+                const int64_t base_for_offsets = base_present ? base_off : moof_off;
+                if (base_for_offsets < 0 || base_for_offsets > L) { abort_pending(); return -1; }
+                if (trun_count > static_cast<size_t>(kMaxBoxes) ||
+                    trun_count > static_cast<size_t>(kMaxAuEntries)) {
+                    abort_pending();
+                    return -1;
+                }
+                pf.base_dts = base_dts;
+                pf.base_off = base_present ? base_off : moof_off;
+                pf.base_present = base_present;
+                pf.dur_is_empty = dur_is_empty;
+                pf.local_boxes = local_boxes;
+                pf.traf_rel_off = static_cast<size_t>(traf_payload_off - moof_off);
+                pf.traf_len = traf_payload_len;
+                pf.trun_box_count = trun_count;
+                pf.moof_ready = true;
+            }
+            if (!pf.trun_ready) {
+                if (work_ops > 0 && work_over(800000)) return yield_pending();
+                const int64_t want_trun = static_cast<int64_t>(pf.trun_box_count * sizeof(TrunP));
+                ReadResult br = ensure_pending_bytes(pf.charged_trun_bytes, want_trun, -1);
+                if (br == ReadResult::Yield) return yield_pending();
+                if (br != ReadResult::Ready) { fail(ReadResult::Unsupported, "fragment sample index budget"); abort_pending(); return -2; }
+                pf.trun_pre.reserve(pf.trun_box_count);
+                if (!sync_pending_charge(
+                        pf.charged_trun_bytes,
+                        static_cast<int64_t>(pf.trun_pre.capacity() * sizeof(TrunP)))) {
+                    fail(ReadResult::Unsupported, "fragment sample index budget");
                     abort_pending();
                     return -2;
                 }
-            }
-            if (ti.bad || !got_tfhd) { abort_pending(); return -1; }
-            const int64_t max_ticks = max_duration_ticks(timescale);
-            int64_t base_dts = 0;
-            if (have_tfdt) {
-                base_dts = tfdt_val;
-            } else if (expected_known) {
-                base_dts = expected_base;
-            } else {
-                abort_pending();
-                return -3;
-            }
-            if (base_dts < 0 || base_dts > max_ticks) { abort_pending(); return -2; }
-            const int64_t base_for_offsets = base_present ? base_off : moof_off;
-            if (base_for_offsets < 0 || base_for_offsets > L) { abort_pending(); return -1; }
-            pf.base_dts = base_dts;
-            pf.base_off = base_present ? base_off : moof_off;
-            pf.base_present = base_present;
-            pf.dur_is_empty = dur_is_empty;
-            pf.local_boxes = local_boxes;
-
-            const uint32_t kKnownTrunFlags = 0x000001u | 0x000004u | 0x000100u | 0x000200u | 0x000400u |
-                                             0x000800u;
-            if (truns.size() > static_cast<size_t>(kMaxBoxes) ||
-                truns.size() > static_cast<size_t>(kMaxAuEntries)) {
-                abort_pending();
-                return -1;
-            }
-            work_add(1 + truns.size() * 2);
-            for (const auto& tr : truns) {
-                Slice s{tr.p, tr.n, 0, true};
-                PendingFragmentParse::TrunP tp;
-                tp.off = static_cast<size_t>(tr.p - pf.moof_bytes.data());
-                tp.n = tr.n;
-                tp.ver = s.u8();
-                tp.flags = (static_cast<uint32_t>(s.u8()) << 16) | (static_cast<uint32_t>(s.u8()) << 8) | s.u8();
-                if (!s.ok || tp.ver > 1 || (tp.flags & ~kKnownTrunFlags) != 0) { abort_pending(); return -1; }
-                const bool has_off = (tp.flags & 0x000001) != 0;
-                const bool has_first_flags = (tp.flags & 0x000004) != 0;
-                const bool has_dur = (tp.flags & 0x000100) != 0;
-                const bool has_size = (tp.flags & 0x000200) != 0;
-                const bool has_flags = (tp.flags & 0x000400) != 0;
-                const bool has_cto = (tp.flags & 0x000800) != 0;
-                tp.per_sample = (has_dur ? 4u : 0u) + (has_size ? 4u : 0u) + (has_flags ? 4u : 0u) +
-                                (has_cto ? 4u : 0u);
-                tp.fixed = 4u + (has_off ? 4u : 0u) + (has_first_flags ? 4u : 0u);
-                if (!s.need(static_cast<size_t>(tp.fixed))) { abort_pending(); return -1; }
-                tp.count = s.u32();
-                if (!s.ok || tp.count > kMaxAuEntries) { abort_pending(); return -1; }
-                if (tp.count == 0) {
-                    if (!dur_is_empty || s.pos != s.n) { abort_pending(); return -1; }
+                const uint8_t* traf_ptr = pf.moof_bytes.data() + pf.traf_rel_off;
+                const int64_t traf_payload_off = moof_off + static_cast<int64_t>(pf.traf_rel_off);
+                ChildIter ti2{traf_ptr, pf.traf_len, 0, traf_payload_off, false, nullptr};
+                RawBox cb;
+                const uint32_t kKnownTrunFlags = 0x000001u | 0x000004u | 0x000100u | 0x000200u |
+                                                 0x000400u | 0x000800u;
+                while (ti2.next(&cb)) {
+                    work_tick();
+                    if (cb.type != fourcc("trun")) continue;
+                    work_add(4);
+                    const uint8_t* pp =
+                        pf.moof_bytes.data() + static_cast<size_t>(cb.payload_off - moof_off);
+                    const size_t plen = static_cast<size_t>(cb.size - cb.hdr);
+                    Slice s{pp, plen, 0, true};
+                    TrunP tp;
+                    tp.off = static_cast<size_t>(cb.payload_off - moof_off);
+                    tp.n = plen;
+                    tp.ver = s.u8();
+                    tp.flags = (static_cast<uint32_t>(s.u8()) << 16) |
+                               (static_cast<uint32_t>(s.u8()) << 8) | s.u8();
+                    if (!s.ok || tp.ver > 1 || (tp.flags & ~kKnownTrunFlags) != 0) {
+                        abort_pending();
+                        return -1;
+                    }
+                    const bool has_off = (tp.flags & 0x000001) != 0;
+                    const bool has_first_flags = (tp.flags & 0x000004) != 0;
+                    const bool has_dur = (tp.flags & 0x000100) != 0;
+                    const bool has_size = (tp.flags & 0x000200) != 0;
+                    const bool has_flags = (tp.flags & 0x000400) != 0;
+                    const bool has_cto = (tp.flags & 0x000800) != 0;
+                    tp.per_sample = (has_dur ? 4u : 0u) + (has_size ? 4u : 0u) + (has_flags ? 4u : 0u) +
+                                    (has_cto ? 4u : 0u);
+                    tp.fixed = 4u + (has_off ? 4u : 0u) + (has_first_flags ? 4u : 0u);
+                    if (!s.need(static_cast<size_t>(tp.fixed))) { abort_pending(); return -1; }
+                    tp.count = s.u32();
+                    if (!s.ok || tp.count > kMaxAuEntries) { abort_pending(); return -1; }
+                    if (tp.count == 0) {
+                        if (!pf.dur_is_empty || s.pos != s.n) { abort_pending(); return -1; }
+                        pf.trun_pre.push_back(tp);
+                        continue;
+                    }
+                    const uint64_t need_bytes =
+                        (tp.fixed - 4u) + static_cast<uint64_t>(tp.count) * tp.per_sample;
+                    if (need_bytes > s.n - s.pos) { abort_pending(); return -1; }
+                    if (s.pos + need_bytes != s.n) { abort_pending(); return -1; }
+                    if (has_off) {
+                        const uint32_t raw = s.u32();
+                        if (!s.ok) { abort_pending(); return -1; }
+                        tp.data_offset = static_cast<int64_t>(static_cast<int32_t>(raw));
+                    }
+                    if (has_first_flags) {
+                        s.u32();
+                        if (!s.ok) { abort_pending(); return -1; }
+                    }
+                    pf.pre_total += tp.count;
+                    if (pf.pre_total > static_cast<uint64_t>(kMaxAuEntries)) {
+                        abort_pending();
+                        return -2;
+                    }
                     pf.trun_pre.push_back(tp);
-                    continue;
                 }
-                const uint64_t need_bytes = (tp.fixed - 4u) + static_cast<uint64_t>(tp.count) * tp.per_sample;
-                if (need_bytes > s.n - s.pos) { abort_pending(); return -1; }
-                if (s.pos + need_bytes != s.n) { abort_pending(); return -1; }
-                if (has_off) {
-                    const uint32_t raw = s.u32();
-                    if (!s.ok) { abort_pending(); return -1; }
-                    tp.data_offset = static_cast<int64_t>(static_cast<int32_t>(raw));
+                if (ti2.bad || pf.trun_pre.size() != pf.trun_box_count) {
+                    abort_pending();
+                    return -1;
                 }
-                if (has_first_flags) {
-                    s.u32();
-                    if (!s.ok) { abort_pending(); return -1; }
-                }
-                pf.pre_total += tp.count;
-                if (pf.pre_total > static_cast<uint64_t>(kMaxAuEntries)) { abort_pending(); return -2; }
-                pf.trun_pre.push_back(tp);
-            }
-            const int64_t budget = index_budget_bytes();
-            const uint64_t max_budget_samples = static_cast<uint64_t>(budget / static_cast<int64_t>(sizeof(PackedAu)));
-            if (pf.pre_total > max_budget_samples) { abort_pending(); return -2; }
-            pf.samples.reserve(static_cast<size_t>(pf.pre_total));
-            trun_reserve_bytes_last = static_cast<int64_t>(pf.samples.capacity() * sizeof(PackedAu));
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-            g_test_trun_reserve.store(trun_reserve_bytes_last, std::memory_order_relaxed);
-#endif
-            pf.run_extents.reserve(pf.trun_pre.size());
-            pf.need_first_mdat = false;
-            if (!base_present) {
-                for (const auto& tp : pf.trun_pre) {
-                    if (tp.count > 0) {
-                        pf.need_first_mdat = (tp.flags & 0x000001u) == 0;
-                        break;
+                pf.trun_ready = true;
+                pf.need_first_mdat = false;
+                if (!pf.base_present) {
+                    for (const auto& tp : pf.trun_pre) {
+                        if (tp.count > 0) {
+                            pf.need_first_mdat = (tp.flags & 0x000001u) == 0;
+                            break;
+                        }
                     }
                 }
+                if (pf.need_first_mdat) {
+                    pf.implicit_scan = moof_off + pf.moof_box.size;
+                    pf.implicit_scanned = 0;
+                } else {
+                    pf.first_mdat_payload = -1;
+                    pf.have_first_mdat = true;
+                }
+                pf.phase = 1;
+                need = Need{};
+                if (work_ops >= call_limit()) return yield_pending();
             }
-            if (pf.need_first_mdat) {
-                pf.implicit_scan = moof_off + moof_box.size;
-                pf.implicit_scanned = 0;
-            } else {
-                pf.first_mdat_payload = -1;
-                pf.have_first_mdat = true;
-            }
-            pf.phase = 1;
-            need = Need{};
-            if (work_ops >= call_limit()) return yield_pending();
         }
 
-        // ---- phase 1: bounded/resumable implicit first-mdat search + preflight ceiling ----
+        // ---- phase 1: persistent budget reservations + bounded implicit first-mdat search ----
         if (pf.phase == 1) {
-            if (!pf.preflight_checked) {
-                size_t lg = 0;
-                size_t t = pf.trun_pre.size();
-                while (t != 0) {
-                    ++lg;
-                    t >>= 1;
+            if (!pf.samples_reserved) {
+                const int64_t budget = index_budget_bytes();
+                const uint64_t max_budget_samples =
+                    static_cast<uint64_t>(budget / static_cast<int64_t>(sizeof(PackedAu)));
+                if (pf.pre_total > max_budget_samples) {
+                    fail(ReadResult::Unsupported, "fragment sample index budget");
+                    abort_pending();
+                    return -2;
                 }
-                if (lg == 0) lg = 1;
-                const uint64_t est =
-                    4096 + pf.pre_total * 2 + pf.trun_pre.size() * 3 + pf.trun_pre.size() * lg * 2 + 135000;
-                if (work_ops > 0 && work_over(est)) return yield_pending();
-                pf.preflight_checked = true;
+                const int64_t want_samples = static_cast<int64_t>(pf.pre_total * sizeof(PackedAu));
+                ReadResult br = ensure_pending_bytes(pf.charged_samples_bytes, want_samples, -1);
+                if (br == ReadResult::Yield) return yield_pending();
+                if (br != ReadResult::Ready) { fail(ReadResult::Unsupported, "fragment sample index budget"); abort_pending(); return -2; }
+                pf.samples.reserve(static_cast<size_t>(pf.pre_total));
+                trun_reserve_bytes_last = static_cast<int64_t>(pf.samples.capacity() * sizeof(PackedAu));
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                g_test_trun_reserve.store(trun_reserve_bytes_last, std::memory_order_relaxed);
+#endif
+                if (!sync_pending_charge(pf.charged_samples_bytes, trun_reserve_bytes_last)) {
+                    fail(ReadResult::Unsupported, "fragment sample index budget");
+                    abort_pending();
+                    return -2;
+                }
+                pf.samples_reserved = true;
+            }
+            if (!pf.run_reserved) {
+                const int64_t want_run = static_cast<int64_t>(pf.trun_pre.size() * sizeof(RunExtent));
+                ReadResult br = ensure_pending_bytes(pf.charged_run_bytes, want_run, -1);
+                if (br == ReadResult::Yield) return yield_pending();
+                if (br != ReadResult::Ready) { fail(ReadResult::Unsupported, "fragment sample index budget"); abort_pending(); return -2; }
+                pf.run_extents.reserve(pf.trun_pre.size());
+                if (!sync_pending_charge(pf.charged_run_bytes,
+                                         static_cast<int64_t>(pf.run_extents.capacity() * sizeof(RunExtent)))) {
+                    fail(ReadResult::Unsupported, "fragment sample index budget");
+                    abort_pending();
+                    return -2;
+                }
+                pf.run_reserved = true;
             }
             if (pf.need_first_mdat && !pf.have_first_mdat) {
                 for (;;) {
@@ -2769,19 +2965,55 @@ struct Mp4Index::Impl {
                         return 0;
                     }
                     if (nh == 2 || nh != 1) { abort_pending(); return -1; }
-                    ++pf.scanned_boxes;
                     if (nb.type != FCC_mdat && nb.type != FCC_free && nb.type != FCC_skip) {
                         abort_pending();
                         return -1;
                     }
+                    if (nb.off + nb.size <= nb.off) { abort_pending(); return -1; }
                     if (pf.local_mdats.size() >= static_cast<size_t>(kMaxBoxes) ||
                         pf.following_box_offsets.size() >= static_cast<size_t>(kMaxBoxes)) {
                         abort_pending();
                         return -1;
                     }
+                    if (nb.type == FCC_mdat && pf.local_mdats.size() + 1 > pf.local_mdats.capacity()) {
+                        size_t nc = pf.local_mdats.capacity() ? pf.local_mdats.capacity() * 2 : 1;
+                        if (nc < pf.local_mdats.size() + 1) nc = pf.local_mdats.size() + 1;
+                        if (nc > static_cast<size_t>(kMaxBoxes)) nc = static_cast<size_t>(kMaxBoxes);
+                        if (nc < pf.local_mdats.size() + 1) { abort_pending(); return -1; }
+                        ReadResult br = ensure_pending_bytes(
+                            pf.charged_mdat_bytes,
+                            static_cast<int64_t>(nc * sizeof(PendingFragmentParse::MdatRange)), -1);
+                        if (br == ReadResult::Yield) return yield_pending();
+                        if (br != ReadResult::Ready) { fail(ReadResult::Unsupported, "fragment sample index budget"); abort_pending(); return -2; }
+                        pf.local_mdats.reserve(nc);
+                        if (!sync_pending_charge(
+                                pf.charged_mdat_bytes,
+                                static_cast<int64_t>(pf.local_mdats.capacity() *
+                                                     sizeof(PendingFragmentParse::MdatRange)))) {
+                            abort_pending();
+                            return -2;
+                        }
+                    }
+                    if (pf.following_box_offsets.size() + 1 > pf.following_box_offsets.capacity()) {
+                        size_t nc = pf.following_box_offsets.capacity() ? pf.following_box_offsets.capacity() * 2 : 1;
+                        if (nc < pf.following_box_offsets.size() + 1) nc = pf.following_box_offsets.size() + 1;
+                        if (nc > static_cast<size_t>(kMaxBoxes)) nc = static_cast<size_t>(kMaxBoxes);
+                        if (nc < pf.following_box_offsets.size() + 1) { abort_pending(); return -1; }
+                        ReadResult br = ensure_pending_bytes(
+                            pf.charged_follow_bytes, static_cast<int64_t>(nc * sizeof(int64_t)), -1);
+                        if (br == ReadResult::Yield) return yield_pending();
+                        if (br != ReadResult::Ready) { fail(ReadResult::Unsupported, "fragment sample index budget"); abort_pending(); return -2; }
+                        pf.following_box_offsets.reserve(nc);
+                        if (!sync_pending_charge(
+                                pf.charged_follow_bytes,
+                                static_cast<int64_t>(pf.following_box_offsets.capacity() * sizeof(int64_t)))) {
+                            abort_pending();
+                            return -2;
+                        }
+                    }
+                    ++pf.scanned_boxes;
                     if (nb.type == FCC_mdat) pf.local_mdats.push_back({nb.off + nb.hdr, nb.off + nb.size});
                     pf.following_box_offsets.push_back(nb.off);
-                    if (nb.off + nb.size <= nb.off) { abort_pending(); return -1; }
                     pf.scan = nb.off + nb.size;
                     pf.after_pos = pf.scan;
                     if (nb.to_eof) break;
@@ -2846,67 +3078,159 @@ struct Mp4Index::Impl {
                 }
                 pf.grid_done = true;
             }
-            out = FragSlot{};
-            out.grid_info = pf.grid_info;
-            if (pf.charge_new_boxes) {
-                auto count_box_fn = [&](int64_t off) {
-                    return pf.sequential_boxes ? count_top_seq(off) : count_top_box(off);
-                };
-                if (!count_box_fn(pf.moof_off)) {
-                    fail(ReadResult::Invalid, "box cap");
-                    abort_pending();
-                    return -1;
-                }
-                work_add(static_cast<uint64_t>(pf.following_box_offsets.size()));
-                for (int64_t off : pf.following_box_offsets) {
-                    if (!count_box_fn(off)) {
-                        fail(ReadResult::Invalid, "box cap");
-                        abort_pending();
-                        return -1;
-                    }
-                }
-                if (pf.local_boxes > kMaxBoxes || boxes_seen > kMaxBoxes - pf.local_boxes) {
-                    fail(ReadResult::Invalid, "box cap");
-                    abort_pending();
-                    return -1;
-                }
-                boxes_seen += pf.local_boxes;
-                boxes_charged_count = boxes_seen;
-            }
-            out.moof_offset = pf.moof_off;
-            out.byte_size = pf.after_pos - pf.moof_off;
-            out.dts_begin = pf.base_dts;
-            out.dts_end = pf.build_dts;
-            out.sample_count = pf.samples.size();
-            out.samples_loaded = true;
-            out.samples = std::move(pf.samples);
-            clear_pending_frag();
+            pf.completed = FragSlot{};
+            pf.completed.grid_info = pf.grid_info;
+            pf.completed.moof_offset = pf.moof_off;
+            pf.completed.byte_size = pf.after_pos - pf.moof_off;
+            pf.completed.dts_begin = pf.base_dts;
+            pf.completed.dts_end = pf.build_dts;
+            pf.completed.sample_count = pf.samples.size();
+            pf.completed.samples_loaded = true;
+            pf.completed.samples = std::move(pf.samples);
+            pf.charged_samples_bytes = samples_bytes(pf.completed.samples);
+            pf.completed_ready = true;
+            pf.phase = 6;
+            need = Need{};
+            if (out_slot) *out_slot = &pf.completed;
             return 1;
         }
         abort_pending();
         return -1;
     }
 
+    ReadResult commit_pending_boxes() {
+        PendingFragmentParse& pf = pending_frag;
+        if (!pf.active || !pf.completed_ready) return ReadResult::Invalid;
+        if (!pf.charge_new_boxes || pf.boxes_committed) return ReadResult::Ready;
+        if (!pf.box_moof_done) {
+            if (!can_work(1)) return ReadResult::Yield;
+            work_tick();
+            ReadResult br = pf.sequential_boxes ? count_top_seq(pf.moof_off) : count_top_box(pf.moof_off);
+            if (br != ReadResult::Ready) return br;
+            pf.box_moof_done = true;
+        }
+        while (pf.box_commit_i < pf.following_box_offsets.size()) {
+            if (!can_work(1)) return ReadResult::Yield;
+            work_tick();
+            const int64_t off = pf.following_box_offsets[pf.box_commit_i];
+            ReadResult br = pf.sequential_boxes ? count_top_seq(off) : count_top_box(off);
+            if (br != ReadResult::Ready) return br;
+            ++pf.box_commit_i;
+        }
+        if (pf.local_boxes > kMaxBoxes || boxes_seen > kMaxBoxes - pf.local_boxes) {
+            return fail(ReadResult::Invalid, "box cap");
+        }
+        boxes_seen += pf.local_boxes;
+        boxes_charged_count = boxes_seen;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        g_test_box_count.store(boxes_seen, std::memory_order_relaxed);
+#endif
+        pf.boxes_committed = true;
+        return ReadResult::Ready;
+    }
+
     ReadResult make_room_for(int64_t bytes, size_t keep_idx) {
         const int64_t budget = index_budget_bytes();
         if (bytes < 0 || bytes > budget) return ReadResult::Unsupported;
-        while (retained_index_bytes > budget - bytes) {
-            size_t victim = frags.size();
-            uint64_t best = UINT64_MAX;
-            for (size_t i = 0; i < frags.size(); ++i) {
-                if (!can_work(1)) return yield_now();
-                work_tick();
-                if (i == keep_idx || !frags[i].samples_loaded) continue;
-                if (frags[i].last_use < best) {
-                    best = frags[i].last_use;
-                    victim = i;
-                }
-            }
-            if (victim == frags.size()) return ReadResult::Unsupported;
-            release_budget(samples_bytes(frags[victim].samples));
-            std::vector<PackedAu>().swap(frags[victim].samples);
-            frags[victim].samples_loaded = false;
+        const int64_t keep_moof = keep_idx < frags.size() ? frags[keep_idx].moof_offset : -1;
+        return evict_to_target(budget - bytes, keep_moof);
+    }
+
+    ReadResult insert_pending_slot(size_t* inserted_idx) {
+        PendingFragmentParse& pf = pending_frag;
+        if (!pf.active || !pf.completed_ready || pf.completed.samples_loaded != true) {
+            return fail(ReadResult::Invalid, "fragment pending insert");
         }
+        FragSlot& slot = pf.completed;
+        if (slot.sample_count > static_cast<uint64_t>(kMaxAuEntries) ||
+            frag_sample_total > kMaxAuEntries - static_cast<int64_t>(slot.sample_count)) {
+            clear_pending_frag();
+            return fail(ReadResult::Unsupported, "AU cap");
+        }
+        {
+            const size_t existing = find_slot_by_offset(slot.moof_offset);
+            if (existing < frags.size()) {
+                if (frags[existing].dts_begin != slot.dts_begin || frags[existing].dts_end != slot.dts_end ||
+                    frags[existing].sample_count != slot.sample_count ||
+                    frags[existing].byte_size != slot.byte_size) {
+                    clear_pending_frag();
+                    return fail(ReadResult::Invalid, "conflicting fragment evidence");
+                }
+                if (!slot_grid_valid(frags[existing]) && slot_grid_valid(slot)) {
+                    frags[existing].grid_info = slot.grid_info;
+                }
+                if (inserted_idx) *inserted_idx = existing;
+                clear_pending_frag();
+                return ReadResult::Ready;
+            }
+        }
+        const int64_t ins_dts = slot.dts_begin;
+        const int64_t ins_moof = slot.moof_offset;
+        const size_t pos = static_cast<size_t>(
+            std::lower_bound(frags.begin(), frags.end(), std::pair<int64_t, int64_t>{ins_dts, ins_moof},
+                             [](const FragSlot& fs, const std::pair<int64_t, int64_t>& key) {
+                                 if (fs.dts_begin != key.first) return fs.dts_begin < key.first;
+                                 return fs.moof_offset < key.second;
+                             }) -
+            frags.begin());
+        if (pos > 0 && frags[pos - 1].sample_count > 0 && slot.sample_count > 0 &&
+            frags[pos - 1].dts_end > slot.dts_begin) {
+            clear_pending_frag();
+            return fail(ReadResult::Invalid, "fragment timeline overlap");
+        }
+        if (pos < frags.size() && frags[pos].sample_count > 0 && slot.sample_count > 0 &&
+            slot.dts_end > frags[pos].dts_begin) {
+            clear_pending_frag();
+            return fail(ReadResult::Invalid, "fragment timeline overlap");
+        }
+        const size_t old_cap = frags.capacity();
+        size_t new_cap = old_cap;
+        if (frags.size() + 1 > old_cap) new_cap = std::max<size_t>(frags.size() + 1, old_cap ? old_cap * 2 : 1);
+        const int64_t delta_slot = static_cast<int64_t>((new_cap - old_cap) * sizeof(FragSlot));
+        if (delta_slot < 0) {
+            clear_pending_frag();
+            return fail(ReadResult::Unsupported, "index budget");
+        }
+        ReadResult mr = make_room_for(delta_slot, SIZE_MAX);
+        if (mr == ReadResult::Unsupported) {
+            clear_pending_frag();
+            return fail(ReadResult::Unsupported, "index budget");
+        }
+        if (mr != ReadResult::Ready) return mr;
+        ReadResult br = commit_pending_boxes();
+        if (br != ReadResult::Ready) {
+            if (br == ReadResult::Yield) return br;
+            clear_pending_frag();
+            return br == ReadResult::Invalid ? br : fail(ReadResult::Unsupported, "box cap");
+        }
+        mr = make_room_for(delta_slot, SIZE_MAX);
+        if (mr == ReadResult::Unsupported) {
+            clear_pending_frag();
+            return fail(ReadResult::Unsupported, "index budget");
+        }
+        if (mr != ReadResult::Ready) return mr;
+        if (new_cap > old_cap) frags.reserve(new_cap);
+        const int64_t actual_delta = static_cast<int64_t>((frags.capacity() - old_cap) * sizeof(FragSlot));
+        if (retained_index_bytes + actual_delta > index_budget_bytes()) {
+            clear_pending_frag();
+            return fail(ReadResult::Unsupported, "index budget");
+        }
+        pf.charged_samples_bytes = 0;  // sample charge transfers to the inserted slot
+        frags.insert(frags.begin() + static_cast<ptrdiff_t>(pos), std::move(pf.completed));
+        if (frags_sorted_by_offset) {
+            if ((pos > 0 && frags[pos - 1].moof_offset >= frags[pos].moof_offset) ||
+                (pos + 1 < frags.size() && frags[pos].moof_offset >= frags[pos + 1].moof_offset)) {
+                frags_sorted_by_offset = false;
+            }
+        }
+        retained_index_bytes += actual_delta;
+        FragSlot& ns = frags[pos];
+        frag_sample_total += static_cast<int64_t>(ns.sample_count);
+        ns.last_use = ++lru_clock;
+        if (inserted_idx) *inserted_idx = pos;
+        ++frags_epoch;
+        // Release remaining pending metadata charges; the sample charge is now owned by the slot above.
+        clear_pending_frag();
         return ReadResult::Ready;
     }
 
@@ -2967,118 +3291,55 @@ struct Mp4Index::Impl {
         return ReadResult::Ready;
     }
 
-    ReadResult insert_frag_slot(FragSlot&& slot, size_t* inserted_idx) {
-        if (slot.sample_count > static_cast<uint64_t>(kMaxAuEntries) ||
-            frag_sample_total > kMaxAuEntries - static_cast<int64_t>(slot.sample_count)) {
-            return fail(ReadResult::Unsupported, "AU cap");
-        }
-        // Deduplicate by moof offset, rejecting conflicting evidence for the same extent.
-        {
-            const size_t existing = find_slot_by_offset(slot.moof_offset);
-            if (existing < frags.size()) {
-                if (frags[existing].dts_begin != slot.dts_begin || frags[existing].dts_end != slot.dts_end ||
-                    frags[existing].sample_count != slot.sample_count ||
-                    frags[existing].byte_size != slot.byte_size) {
-                    return fail(ReadResult::Invalid, "conflicting fragment evidence");
-                }
-                if (!slot_grid_valid(frags[existing]) && slot_grid_valid(slot)) {
-                    frags[existing].grid_info = slot.grid_info;
-                }
-                if (inserted_idx) *inserted_idx = existing;
-                return ReadResult::Ready;
-            }
-        }
-        // Insert sorted by dts_begin (stable file order for zero-sample fragments), O(log F) search.
-        const int64_t ins_dts = slot.dts_begin;
-        const int64_t ins_moof = slot.moof_offset;
-        size_t pos = static_cast<size_t>(
-            std::lower_bound(frags.begin(), frags.end(), std::pair<int64_t, int64_t>{ins_dts, ins_moof},
-                             [](const FragSlot& fs, const std::pair<int64_t, int64_t>& key) {
-                                 if (fs.dts_begin != key.first) return fs.dts_begin < key.first;
-                                 return fs.moof_offset < key.second;
-                             }) -
-            frags.begin());
-        // Reject overlapping timelines immediately; gaps are validated in file order by linear discovery and
-        // validate_all (sparse/sidx seeks may parse a later fragment before earlier ones exist).
-        if (pos > 0 && frags[pos - 1].sample_count > 0 && slot.sample_count > 0 &&
-            frags[pos - 1].dts_end > slot.dts_begin) {
-            return fail(ReadResult::Invalid, "fragment timeline overlap");
-        }
-        if (pos < frags.size() && frags[pos].sample_count > 0 && slot.sample_count > 0 &&
-            slot.dts_end > frags[pos].dts_begin) {
-            return fail(ReadResult::Invalid, "fragment timeline overlap");
-        }
-        const size_t old_cap = frags.capacity();
-        size_t new_cap = old_cap;
-        if (frags.size() + 1 > old_cap) new_cap = std::max<size_t>(frags.size() + 1, old_cap ? old_cap * 2 : 1);
-        const int64_t delta_slot = static_cast<int64_t>((new_cap - old_cap) * sizeof(FragSlot));
-        const int64_t new_samples = slot.samples_loaded ? samples_bytes(slot.samples) : 0;
-        if (delta_slot < 0 || new_samples < 0) return fail(ReadResult::Unsupported, "index budget");
-        const int64_t need_bytes = delta_slot + new_samples;
-        // R8: make room for BOTH metadata+detail before inserting (a new slot may evict the only loaded
-        // detail, even when fewer than one slot's worth of budget was free).
-        {
-            ReadResult mr = make_room_for(need_bytes, SIZE_MAX);
-            if (mr == ReadResult::Unsupported) return fail(ReadResult::Unsupported, "index budget");
-            if (mr != ReadResult::Ready) return mr;
-        }
-        if (new_cap > old_cap) frags.reserve(new_cap);
-        const int64_t actual_delta = static_cast<int64_t>((frags.capacity() - old_cap) * sizeof(FragSlot));
-        if (retained_index_bytes + actual_delta + new_samples > index_budget_bytes()) {
-            return fail(ReadResult::Unsupported, "index budget");
-        }
-        frags.insert(frags.begin() + static_cast<ptrdiff_t>(pos), std::move(slot));
-        if (frags_sorted_by_offset) {
-            if ((pos > 0 && frags[pos - 1].moof_offset >= frags[pos].moof_offset) ||
-                (pos + 1 < frags.size() && frags[pos].moof_offset >= frags[pos + 1].moof_offset)) {
-                frags_sorted_by_offset = false;
-            }
-        }
-        retained_index_bytes += actual_delta;
-        FragSlot& ns = frags[pos];
-        frag_sample_total += static_cast<int64_t>(ns.sample_count);
-        ns.last_use = ++lru_clock;
-        if (ns.samples_loaded) retained_index_bytes += new_samples;
-        if (inserted_idx) *inserted_idx = pos;
-        return ReadResult::Ready;
-    }
-
     ReadResult load_slot_samples(const ByteStore& store, size_t idx, Need& need) {
         if (idx >= frags.size()) return ReadResult::End;
-        FragSlot& slot = frags[idx];
-        if (slot.samples_loaded) {
-            slot.last_use = ++lru_clock;
+        const int64_t target_moof = frags[idx].moof_offset;
+        if (frags[idx].samples_loaded) {
+            frags[idx].last_use = ++lru_clock;
             return ReadResult::Ready;
         }
-        FragSlot reparsed;
+        const int64_t reload_dts = frags[idx].dts_begin;
+        FragSlot* parsed = nullptr;
         // A fragment that omits tfdt relies on its contiguous predecessor; its stored dts_begin is that
         // proven continuation, so evicted sample-detail reloads must pass it as the expected base (H-D).
-        int r = parse_fragment_at(store, slot.moof_offset, slot.dts_begin, true, reparsed, need, false, false, false);
+        int r = parse_fragment_at(store, target_moof, reload_dts, true, &parsed, need, false, false, false);
         if (r == 0) return ReadResult::NeedBytes;
         if (r == -1) return fail(ReadResult::Invalid, "fragment structure");
         if (r == -2) return fail(ReadResult::Unsupported, "unsupported fragment");
         if (r == -3) return fail(ReadResult::Invalid, "fragment tfdt missing");
         if (r == -4) return yield_now();
-        if (reparsed.dts_begin != slot.dts_begin || reparsed.dts_end != slot.dts_end ||
-            reparsed.sample_count != slot.sample_count || reparsed.byte_size != slot.byte_size) {
+        idx = find_slot_by_offset(target_moof);
+        if (idx >= frags.size()) {
+            clear_pending_frag();
+            return fail(ReadResult::Invalid, "fragment slot missing");
+        }
+        FragSlot& slot = frags[idx];
+        if (!pending_frag.active || !pending_frag.completed_ready || parsed != &pending_frag.completed) {
+            clear_pending_frag();
+            return fail(ReadResult::Invalid, "fragment reload state");
+        }
+        if (parsed->dts_begin != slot.dts_begin || parsed->dts_end != slot.dts_end ||
+            parsed->sample_count != slot.sample_count || parsed->byte_size != slot.byte_size) {
+            clear_pending_frag();
             return fail(ReadResult::Invalid, "fragment changed on reload");
         }
         if (slot_grid_valid(slot)) {
-            if (work_ops > 0 && work_over(reparsed.samples.size() + 16)) return yield_now();
-            ReadResult vr = check_sample_grid(reparsed.samples, slot_grid_au(slot), "AAC sample grid mismatch");
-            if (vr != ReadResult::Ready) return vr;
-            reparsed.grid_info = slot.grid_info;
+            if (work_ops > 0 && work_over(parsed->samples.size() + 16)) return yield_now();
+            ReadResult vr = check_sample_grid(parsed->samples, slot_grid_au(slot), "AAC sample grid mismatch");
+            if (vr != ReadResult::Ready) {
+                clear_pending_frag();
+                return vr;
+            }
+            parsed->grid_info = slot.grid_info;
         }
-        const int64_t sbytes = samples_bytes(reparsed.samples);
-        {
-            ReadResult mr = make_room_for(sbytes, idx);
-            if (mr == ReadResult::Unsupported) return fail(ReadResult::Unsupported, "fragment sample index budget");
-            if (mr != ReadResult::Ready) return mr;
-        }
-        if (!charge_budget(sbytes)) return fail(ReadResult::Unsupported, "fragment sample index budget");
-        slot.samples = std::move(reparsed.samples);
+        // Pending sample capacity was already reserved and charged against the shared budget; transfer
+        // ownership to the slot without charging a second time.
+        slot.samples = std::move(pending_frag.completed.samples);
+        pending_frag.charged_samples_bytes = 0;
         slot.samples_loaded = true;
         slot.last_use = ++lru_clock;
+        ++frags_epoch;
+        clear_pending_frag();
         return ReadResult::Ready;
     }
 
@@ -3087,6 +3348,7 @@ struct Mp4Index::Impl {
     int find_next_moof_box(const ByteStore& store, int64_t& pos, int64_t* moof_off, Need& need) {
         const int64_t L = store.length();
         while (pos < L) {
+            if (work_ops >= call_limit()) return -3;  // CPU-only continuation; caller saves pos
             Box b;
             int bh = read_box_header(store, pos, b, need);
             if (bh == 0) {
@@ -3096,7 +3358,9 @@ struct Mp4Index::Impl {
             if (bh == 2) return 2;
             if (bh != 1) return -1;
             work_tick();
-            if (!count_top_seq(b.off)) {
+            ReadResult bc = count_top_seq(b.off);
+            if (bc == ReadResult::Yield) return -3;
+            if (bc != ReadResult::Ready) {
                 fail(ReadResult::Invalid, "box cap");
                 return -1;
             }
@@ -3195,7 +3459,9 @@ struct Mp4Index::Impl {
             }
             if (bh == 2) break;
             if (bh != 1) return fail(ReadResult::Invalid, "top level box");
-            if (!count_top_seq(b.off)) return fail(ReadResult::Invalid, "box cap");
+            ReadResult bc = count_top_seq(b.off);
+            if (bc == ReadResult::Yield) return yield_now();
+            if (bc != ReadResult::Ready) return fail(ReadResult::Invalid, "box cap");
             work_tick();
             if (b.type == FCC_moof) {
                 size_t existing = find_slot_by_offset(b.off);
@@ -3205,8 +3471,8 @@ struct Mp4Index::Impl {
                     if (slot_idx) *slot_idx = existing;
                     return ReadResult::Ready;
                 }
-                FragSlot slot;
-                int r = parse_fragment_at(store, b.off, linear_expected_end, linear_have_expected, slot, need,
+                FragSlot* slotp = nullptr;
+                int r = parse_fragment_at(store, b.off, linear_expected_end, linear_have_expected, &slotp, need,
                                           true, true, true);
                 if (r == 0) return ReadResult::NeedBytes;
                 if (r == -1) return failed ? fail_result : fail(ReadResult::Invalid, "fragment structure");
@@ -3214,7 +3480,7 @@ struct Mp4Index::Impl {
                 if (r == -3) return fail(ReadResult::Invalid, "fragment tfdt missing");
                 if (r == -4) return yield_now();
                 size_t idx = 0;
-                ReadResult ir = insert_frag_slot(std::move(slot), &idx);
+                ReadResult ir = insert_pending_slot(&idx);
                 if (ir != ReadResult::Ready) return ir;
                 // Note: insert may reallocate frags; linear_apply_slot takes fresh idx.
                 ReadResult ar = linear_apply_slot(store, idx, need);
@@ -3335,11 +3601,16 @@ struct Mp4Index::Impl {
                 return PrefixOutcome::Invalid;  // target lies inside a top-level box (e.g. a free box)
             }
             work_tick();
-            if (!count_top_seq(b.off)) return PrefixOutcome::Invalid;
+            ReadResult bc = count_top_seq(b.off);
+            if (bc == ReadResult::Yield) {
+                prefix_scan_pos = pos;
+                return PrefixOutcome::Yield;
+            }
+            if (bc != ReadResult::Ready) return PrefixOutcome::Invalid;
             if (b.type == FCC_moof && !first_nonempty_proven) {
                 const FailSnapshot fs = save_fail();
-                FragSlot slot;
-                int pr = parse_fragment_at(store, b.off, 0, false, slot, need, true, true, true);
+                FragSlot* slotp = nullptr;
+                int pr = parse_fragment_at(store, b.off, 0, false, &slotp, need, true, true, true);
                 if (pr == 0) {
                     restore_fail(fs);
                     prefix_scan_pos = b.off;
@@ -3354,6 +3625,7 @@ struct Mp4Index::Impl {
                     restore_fail(fs);
                     return PrefixOutcome::Invalid;
                 }
+                FragSlot& slot = *slotp;
                 int64_t au = -1;
                 FirstCheck fc = check_first_candidate(slot, &au);
                 if (fc == FirstCheck::Yield) {
@@ -3363,6 +3635,7 @@ struct Mp4Index::Impl {
                 }
                 if (fc != FirstCheck::Ok) {
                     restore_fail(fs);
+                    clear_pending_frag();
                     return PrefixOutcome::Invalid;
                 }
                 if (slot.sample_count > 0) {
@@ -3371,7 +3644,7 @@ struct Mp4Index::Impl {
                     const int64_t dts_end = slot.dts_end;
                     const uint64_t sample_count = slot.sample_count;
                     size_t idx = 0;
-                    ReadResult ir = insert_frag_slot(std::move(slot), &idx);
+                    ReadResult ir = insert_pending_slot(&idx);
                     if (ir != ReadResult::Ready) {
                         restore_fail(fs);
                         if (ir == ReadResult::Yield) {
@@ -3389,7 +3662,20 @@ struct Mp4Index::Impl {
                     linear_have_expected = true;
                     pos = b.off + byte_size;
                 } else {
-                    pos = b.off + slot.byte_size;
+                    const int64_t byte_size = slot.byte_size;
+                    ReadResult br = commit_pending_boxes();
+                    if (br == ReadResult::Yield) {
+                        restore_fail(fs);
+                        prefix_scan_pos = b.off;
+                        return PrefixOutcome::Yield;
+                    }
+                    if (br != ReadResult::Ready) {
+                        restore_fail(fs);
+                        clear_pending_frag();
+                        return PrefixOutcome::Invalid;
+                    }
+                    clear_pending_frag();
+                    pos = b.off + byte_size;
                 }
                 prefix_scan_pos = pos;
                 if (pos > target) return PrefixOutcome::Invalid;
@@ -3413,7 +3699,7 @@ struct Mp4Index::Impl {
         if (!sidx_usable || sidx_hints.empty()) return ReadResult::End;
         const int64_t L = store.length();
         auto clear_hint = [&](size_t h) { map_erase(hint_scan_pos, static_cast<int64_t>(h)); };
-        auto save_hint = [&](size_t h, int64_t p) -> bool {
+        auto save_hint = [&](size_t h, int64_t p) -> ReadResult {
             return map_put(hint_scan_pos, static_cast<int64_t>(h), p);
         };
         size_t start_hint = sidx_hints.size();
@@ -3452,7 +3738,7 @@ struct Mp4Index::Impl {
             int local_guard = 0;
             while (pos < end_off && local_guard++ < 512) {
                 if (work_ops >= call_limit()) {
-                    if (!save_hint(h, pos)) { disable_sidx_hints(); return ReadResult::End; }
+                    { ReadResult sr = save_hint(h, pos); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
                     return yield_now();
                 }
                 const bool first_box = (pos == hint.offset);
@@ -3462,7 +3748,7 @@ struct Mp4Index::Impl {
                     if (need.valid()) {
                         set_pin(pos, std::min<int64_t>(L, std::max<int64_t>(pos + 16, need.to)));
                     }
-                    if (!save_hint(h, pos)) { disable_sidx_hints(); return ReadResult::End; }
+                    { ReadResult sr = save_hint(h, pos); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
                     return ReadResult::NeedBytes;
                 }
                 if (bh == 2) break;
@@ -3476,22 +3762,26 @@ struct Mp4Index::Impl {
                     return ReadResult::End;
                 }
                 work_tick();
-                if (!count_top_seq(b.off)) { disable_sidx_hints(); return ReadResult::End; }
+                {
+                    ReadResult bc = count_top_seq(b.off);
+                    if (bc == ReadResult::Yield) return yield_now();
+                    if (bc != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; }
+                }
                 if (b.type == FCC_moof) {
                     size_t existing = find_slot_by_offset(b.off);
                     size_t idx = existing;
                     if (existing == frags.size()) {
                         const FailSnapshot fs = save_fail();
-                        FragSlot slot;
-                        int r = parse_fragment_at(store, b.off, 0, false, slot, need, true, true, true);
+                        FragSlot* slotp = nullptr;
+                        int r = parse_fragment_at(store, b.off, 0, false, &slotp, need, true, true, true);
                         if (r == 0) {
                             restore_fail(fs);
-                            if (!save_hint(h, b.off)) { disable_sidx_hints(); return ReadResult::End; }
+                            { ReadResult sr = save_hint(h, b.off); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
                             return ReadResult::NeedBytes;
                         }
                         if (r == -4) {
                             restore_fail(fs);
-                            if (!save_hint(h, b.off)) { disable_sidx_hints(); return ReadResult::End; }
+                            { ReadResult sr = save_hint(h, b.off); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
                             return yield_now();
                         }
                         if (r != 1) {
@@ -3500,6 +3790,7 @@ struct Mp4Index::Impl {
                             disable_sidx_hints();
                             return ReadResult::End;
                         }
+                        FragSlot& slot = *slotp;
                         bool first_candidate = false;
                         int64_t first_au = -1;
                         int64_t first_dts_begin = 0;
@@ -3509,11 +3800,12 @@ struct Mp4Index::Impl {
                             FirstCheck fc = check_first_candidate(slot, &first_au);
                             if (fc == FirstCheck::Yield) {
                                 restore_fail(fs);
-                                if (!save_hint(h, b.off)) { disable_sidx_hints(); return ReadResult::End; }
+                                { ReadResult sr = save_hint(h, b.off); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
                                 return yield_now();
                             }
                             if (fc != FirstCheck::Ok) {
                                 restore_fail(fs);
+                                clear_pending_frag();
                                 disable_sidx_hints();
                                 return ReadResult::End;
                             }
@@ -3522,7 +3814,7 @@ struct Mp4Index::Impl {
                             first_dts_end = slot.dts_end;
                             first_count = slot.sample_count;
                         }
-                        ReadResult ir = insert_frag_slot(std::move(slot), &idx);
+                        ReadResult ir = insert_pending_slot(&idx);
                         if (ir != ReadResult::Ready) {
                             restore_fail(fs);
                             if (ir == ReadResult::Yield) return yield_now();
@@ -3542,7 +3834,7 @@ struct Mp4Index::Impl {
                     }
                     ReadResult lr = load_slot_samples(store, idx, need);
                     if (lr == ReadResult::NeedBytes || lr == ReadResult::Yield) {
-                        if (!save_hint(h, b.off)) { disable_sidx_hints(); return ReadResult::End; }
+                        { ReadResult sr = save_hint(h, b.off); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
                         return lr;
                     }
                     if (lr != ReadResult::Ready) {
@@ -3555,7 +3847,7 @@ struct Mp4Index::Impl {
                         FirstCheck fc = check_first_candidate(frags[idx], &au);
                         if (fc == FirstCheck::Yield) {
                             restore_fail(fs);
-                            if (!save_hint(h, b.off)) { disable_sidx_hints(); return ReadResult::End; }
+                            { ReadResult sr = save_hint(h, b.off); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
                             return yield_now();
                         }
                         if (fc != FirstCheck::Ok) {
@@ -3600,12 +3892,12 @@ struct Mp4Index::Impl {
                         return ReadResult::End;
                     }
                     pos = next_pos;
-                    if (!save_hint(h, pos)) { disable_sidx_hints(); return ReadResult::End; }
+                    { ReadResult sr = save_hint(h, pos); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
                     continue;
                 }
                 if (b.to_eof) break;
                 pos = b.off + b.size;
-                if (!save_hint(h, pos)) { disable_sidx_hints(); return ReadResult::End; }
+                { ReadResult sr = save_hint(h, pos); if (sr == ReadResult::Yield) return yield_now(); if (sr != ReadResult::Ready) { disable_sidx_hints(); return ReadResult::End; } }
             }
             clear_hint(h);
         }
@@ -3815,6 +4107,12 @@ struct Mp4Index::Impl {
         if (cur_idx >= frags.size()) return ReadResult::End;
         const int64_t cur_moof = frags[cur_idx].moof_offset;
         const int64_t cur_byte_size = frags[cur_idx].byte_size;
+        auto put_checked = [&](std::map<int64_t, int64_t>& m, int64_t k, int64_t v) -> ReadResult {
+            ReadResult r = map_put(m, k, v);
+            if (r == ReadResult::Yield) return ReadResult::Yield;
+            if (r != ReadResult::Ready) return fail(ReadResult::Unsupported, "index budget");
+            return ReadResult::Ready;
+        };
         int64_t expected_end = 0;
         int64_t expected_au = -1;
         bool have_expected = false;
@@ -3856,7 +4154,8 @@ struct Mp4Index::Impl {
         if (start <= cur_moof || start > L) return ReadResult::End;
         if (start == L) {
             if (have_expected) {
-                if (!map_put(proven_next, cur_moof, -1)) return fail(ReadResult::Unsupported, "index budget");
+                ReadResult mr = put_checked(proven_next, cur_moof, -1);
+                if (mr != ReadResult::Ready) return mr;
             }
             return ReadResult::End;
         }
@@ -3868,14 +4167,21 @@ struct Mp4Index::Impl {
             if (++guard > kMaxBoxes) return fail(ReadResult::Invalid, "box cap");
             int64_t moof_off = -1;
             int r = find_next_moof_box(store, pos, &moof_off, need);
+            if (r == -3) {
+                ReadResult mr = put_checked(succ_scan_pos, cur_moof, pos);
+                if (mr != ReadResult::Ready) return mr;
+                return yield_now();
+            }
             if (r == 0) {
-                if (!map_put(succ_scan_pos, cur_moof, pos)) return fail(ReadResult::Unsupported, "index budget");
+                ReadResult mr = put_checked(succ_scan_pos, cur_moof, pos);
+                if (mr != ReadResult::Ready) return mr;
                 return ReadResult::NeedBytes;
             }
             if (r == 2) {
                 map_erase(succ_scan_pos, cur_moof);
                 if (have_expected) {
-                    if (!map_put(proven_next, cur_moof, -1)) return fail(ReadResult::Unsupported, "index budget");
+                    ReadResult mr = put_checked(proven_next, cur_moof, -1);
+                    if (mr != ReadResult::Ready) return mr;
                 }
                 return ReadResult::End;
             }
@@ -3883,17 +4189,21 @@ struct Mp4Index::Impl {
             size_t existing = find_slot_by_offset(moof_off);
             size_t idx = existing;
             if (existing == frags.size()) {
-                FragSlot slot;
-                int pr = parse_fragment_at(store, moof_off, expected_end, have_expected, slot, need, true, true, true);
+                FragSlot* slotp = nullptr;
+                int pr = parse_fragment_at(store, moof_off, expected_end, have_expected, &slotp, need, true, true,
+                                           true);
                 if (pr == 0) {
-                    if (!map_put(succ_scan_pos, cur_moof, moof_off)) return fail(ReadResult::Unsupported, "index budget");
+                    ReadResult mr = put_checked(succ_scan_pos, cur_moof, moof_off);
+                    if (mr != ReadResult::Ready) return mr;
                     return ReadResult::NeedBytes;
                 }
                 if (pr == -1) return failed ? fail_result : fail(ReadResult::Invalid, "fragment structure");
                 if (pr == -2) return failed ? fail_result : fail(ReadResult::Unsupported, "unsupported fragment");
                 if (pr == -3) return fail(ReadResult::Invalid, "fragment tfdt missing");
                 if (pr == -4) return yield_now();
-                ReadResult ir = insert_frag_slot(std::move(slot), &idx);
+                ReadResult mr = put_checked(succ_scan_pos, cur_moof, moof_off);
+                if (mr != ReadResult::Ready) return mr;
+                ReadResult ir = insert_pending_slot(&idx);
                 if (ir != ReadResult::Ready) return ir;
             }
             const FragSlot& fs = frags[idx];
@@ -3902,7 +4212,8 @@ struct Mp4Index::Impl {
                 const int64_t nxt = fs.moof_offset + fs.byte_size;
                 if (nxt <= pos) return fail(ReadResult::Invalid, "fragment extent");
                 pos = nxt;
-                if (!map_put(succ_scan_pos, cur_moof, pos)) return fail(ReadResult::Unsupported, "index budget");
+                ReadResult mr = put_checked(succ_scan_pos, cur_moof, pos);
+                if (mr != ReadResult::Ready) return mr;
                 continue;
             }
             if (have_expected) {
@@ -3935,9 +4246,8 @@ struct Mp4Index::Impl {
             } else {
                 ReadResult gr = ensure_slot_grid(store, idx, need);
                 if (gr == ReadResult::NeedBytes) {
-                    if (!map_put(succ_scan_pos, cur_moof, moof_off)) {
-                        return fail(ReadResult::Unsupported, "index budget");
-                    }
+                    ReadResult mr = put_checked(succ_scan_pos, cur_moof, moof_off);
+                    if (mr != ReadResult::Ready) return mr;
                     return ReadResult::NeedBytes;
                 }
                 if (gr != ReadResult::Ready) return gr;
@@ -3946,9 +4256,8 @@ struct Mp4Index::Impl {
             }
             const int64_t next_moof = frags[idx].moof_offset;
             if (have_expected) {
-                if (!map_put(proven_next, cur_moof, next_moof)) {
-                    return fail(ReadResult::Unsupported, "index budget");
-                }
+                ReadResult mr = put_checked(proven_next, cur_moof, next_moof);
+                if (mr != ReadResult::Ready) return mr;
             }
             map_erase(succ_scan_pos, cur_moof);
             *out_idx = idx;
@@ -3957,7 +4266,8 @@ struct Mp4Index::Impl {
         // EOF exactly at L.
         map_erase(succ_scan_pos, cur_moof);
         if (have_expected) {
-            if (!map_put(proven_next, cur_moof, -1)) return fail(ReadResult::Unsupported, "index budget");
+            ReadResult mr = put_checked(proven_next, cur_moof, -1);
+            if (mr != ReadResult::Ready) return mr;
         }
         return ReadResult::End;
     }
@@ -4290,7 +4600,11 @@ struct Mp4Index::Impl {
                     continue;
                 }
                 if (bh != 1) return fail(ReadResult::Invalid, "top level box");
-                if (!count_top_seq(b.off)) return fail(ReadResult::Invalid, "box cap");
+                {
+                    ReadResult bc = count_top_seq(b.off);
+                    if (bc == ReadResult::Yield) return yield_now();
+                    if (bc != ReadResult::Ready) return fail(ReadResult::Invalid, "box cap");
+                }
                 if (b.type == FCC_sidx) {
                     if (b.size > kMaxSidxBytes) {
                         disable_sidx_hints();
@@ -4375,7 +4689,11 @@ struct Mp4Index::Impl {
                 continue;
             }
             if (bh != 1) return fail(ReadResult::Invalid, "top level box");
-            if (!count_top_seq(b.off)) return fail(ReadResult::Invalid, "box cap");
+            {
+                ReadResult bc = count_top_seq(b.off);
+                if (bc == ReadResult::Yield) return yield_now();
+                if (bc != ReadResult::Ready) return fail(ReadResult::Invalid, "box cap");
+            }
             if (b.off == 0) {
                 if (b.type != FCC_ftyp && b.type != FCC_free && b.type != FCC_skip && b.type != FCC_styp &&
                     b.type != FCC_sidx) {
@@ -4617,22 +4935,26 @@ struct Mp4Index::Impl {
             }
             if (bh == 2) { validate_done = true; break; }
             if (bh != 1) return fail(ReadResult::Invalid, "top level box");
-            if (!count_top_seq(b.off)) return fail(ReadResult::Invalid, "box cap");
+            {
+                ReadResult bc = count_top_seq(b.off);
+                if (bc == ReadResult::Yield) return yield_now();
+                if (bc != ReadResult::Ready) return fail(ReadResult::Invalid, "box cap");
+            }
             work_tick();
             if (b.type == FCC_moof) {
                 const int64_t slot_moof = b.off;
                 size_t existing = find_slot_by_offset(b.off);
                 size_t idx = existing;
                 if (existing == frags.size()) {
-                    FragSlot slot;
-                    int pr = parse_fragment_at(store, b.off, validate_prev_end, validate_any, slot, need,
+                    FragSlot* slotp = nullptr;
+                    int pr = parse_fragment_at(store, b.off, validate_prev_end, validate_any, &slotp, need,
                                                true, true, true);
                     if (pr == 0) return ReadResult::NeedBytes;
                     if (pr == -1) return failed ? fail_result : fail(ReadResult::Invalid, "fragment structure");
                     if (pr == -2) return failed ? fail_result : fail(ReadResult::Unsupported, "unsupported fragment");
                     if (pr == -3) return fail(ReadResult::Invalid, "fragment tfdt missing");
                     if (pr == -4) return yield_now();
-                    ReadResult ir = insert_frag_slot(std::move(slot), &idx);
+                    ReadResult ir = insert_pending_slot(&idx);
                     if (ir != ReadResult::Ready) return ir;
                 }
                 idx = find_slot_by_offset(slot_moof);
@@ -5211,5 +5533,8 @@ bool Mp4Index::eof() const {
     if (!impl_->fragmented) return true;
     return impl_->validate_done || impl_->linear_scan_done || impl_->frag_eof || impl_->end_reached;
 }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+int64_t Mp4Index::retained_index_bytes_for_test() const { return impl_->retained_index_bytes; }
+#endif
 
 }  // namespace xc

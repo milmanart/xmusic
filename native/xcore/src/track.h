@@ -146,6 +146,10 @@ private:
     size_t cluster_for_sample_locked(int64_t s) const;
     int64_t cluster_start_locked(size_t i) const;
     bool ensure_parsed_locked(size_t i);
+    bool discover_next_webm_cluster_locked();
+    void publish_webm_exact_end_locked();
+    void validate_webm_cues_locked();
+    void maybe_validate_webm_cues_locked(int64_t fed_a, int64_t fed_b);
 
     std::shared_ptr<Shared> sh_;
     ByteStore bytes_;
@@ -154,6 +158,11 @@ private:
     mutable std::mutex mu_;
     std::atomic<int> kind_{kKindUnknown};
     WebmHeader h_;
+    bool webm_no_more_clusters_ = false;
+    int64_t webm_last_packet_end_ = 0;
+    WebmCueValidationState webm_cue_val_state_;
+    int64_t webm_cue_val_need_from_ = 0;
+    int64_t webm_cue_val_need_to_ = 0;
     Mp4Index mp4_;
     std::atomic<bool> header_done_{false};
     bool error_ = false;

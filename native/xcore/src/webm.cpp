@@ -103,9 +103,10 @@ bool timeline_ms_from_units(uint64_t units, uint64_t scale, int64_t* out) {
 
 // Iterates child elements of a payload buffer. fn(id, payload, size) returns false to stop.
 template <typename Fn>
-bool for_children(const uint8_t* buf, size_t n, Fn fn) {
+bool for_children(const uint8_t* buf, size_t n, Fn fn, size_t* guard = nullptr, size_t max_guard = SIZE_MAX) {
     size_t p = 0;
     while (p < n) {
+        if (guard && ++(*guard) > max_guard) return false;
         ebml::Header eh;
         bool invalid = false;
         if (!ebml::read_header(buf + p, n - p, &eh, &invalid)) return !invalid && p == n;
@@ -239,31 +240,49 @@ bool parse_seekhead(const uint8_t* b, size_t n, WebmHeader* h) {
 bool parse_cues(const uint8_t* b, size_t n, WebmHeader* h) {
     std::vector<Cluster> cl;
     bool ok = true;
+    size_t budget_entries = 0;
+    int64_t budget_bytes = 0;
+    auto charge = [&](int64_t bytes) -> bool {
+        if (bytes < 0 || budget_entries >= kWebmMaxCueEntries ||
+            budget_bytes > kWebmMaxCueMetadataBytes - bytes) {
+            return false;
+        }
+        ++budget_entries;
+        budget_bytes += bytes;
+        return true;
+    };
+    size_t top_guard = 0;
     if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
             if (id != ebml::kCuePoint) return true;
-            int64_t t_ms = 0;
+            if (!charge(static_cast<int64_t>(8 + s))) {
+                ok = false;
+                return false;
+            }
+            int64_t t_units = 0;
             int64_t pos = -1;
             int cue_times = 0;
             int track_positions = 0;
             int positions = 0;
             bool point_ok = true;
+            size_t q_guard = 0;
             if (!for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
                     if (cid == ebml::kCueTime) {
                         if (++cue_times > 1 || qs < 1 || qs > 8) { point_ok = false; return false; }
+                        if (!charge(static_cast<int64_t>(8 + qs))) { point_ok = false; return false; }
                         const uint64_t t = ebml::read_uint(q, qs);
-                        if (t > static_cast<uint64_t>(INT64_MAX) ||
-                            !timeline_ms_from_units(t, h->timecode_scale, &t_ms)) {
-                            point_ok = false;
-                            return false;
-                        }
+                        if (t > static_cast<uint64_t>(INT64_MAX)) { point_ok = false; return false; }
+                        t_units = static_cast<int64_t>(t);
                     } else if (cid == ebml::kCueTrackPositions) {
                         if (++track_positions > 1) { point_ok = false; return false; }
+                        if (!charge(static_cast<int64_t>(8 + qs))) { point_ok = false; return false; }
+                        size_t r_guard = 0;
                         if (!for_children(q, qs, [&](uint32_t tid, const uint8_t* r, size_t rs) {
                                 if (tid == ebml::kCueClusterPosition) {
                                     if (++positions > 1 || rs < 1 || rs > 8) {
                                         point_ok = false;
                                         return false;
                                     }
+                                    if (!charge(static_cast<int64_t>(8 + rs))) { point_ok = false; return false; }
                                     const uint64_t v = ebml::read_uint(r, rs);
                                     const uint64_t seg_len =
                                         h->segment_end >= h->segment_data
@@ -276,43 +295,306 @@ bool parse_cues(const uint8_t* b, size_t n, WebmHeader* h) {
                                     pos = static_cast<int64_t>(v);
                                 }
                                 return true;
-                            }) ||
+                            }, &r_guard, kWebmMaxCueEntries) ||
                             !point_ok) {
                             point_ok = false;
                             return false;
                         }
                     }
                     return true;
-                }) ||
+                }, &q_guard, kWebmMaxCueEntries) ||
                 !point_ok) {
                 ok = false;
                 return false;
             }
-            if (track_positions != 1 || positions != 1 || pos < 0) {
+            // H10/M8: every CuePoint must carry exactly one CueTime and one unambiguous cluster position.
+            if (track_positions != 1 || positions != 1 || pos < 0 || cue_times != 1) {
                 ok = false;
                 return false;
             }
             Cluster c;
             c.offset = h->segment_data + pos;
-            c.time_ms = t_ms;
+            c.cue_time_units = static_cast<uint64_t>(t_units);
+            c.cue_has_time = true;
             cl.push_back(c);
             return true;
-        }) ||
+        }, &top_guard, kWebmMaxCueEntries) ||
         !ok) {
         return false;
     }
     if (cl.empty()) return false;
     std::sort(cl.begin(), cl.end(), [](const Cluster& a, const Cluster& b) { return a.offset < b.offset; });
-    if (std::adjacent_find(cl.begin(), cl.end(),
-                           [](const Cluster& a, const Cluster& b) { return a.offset == b.offset; }) != cl.end()) {
-        return false;  // duplicate/ambiguous cluster position
+    for (size_t i = 0; i < cl.size(); ++i) {
+        if (i > 0) {
+            if (cl[i].offset == cl[i - 1].offset) return false;  // duplicate/ambiguous cluster position
+            if (cl[i].cue_time_units <= cl[i - 1].cue_time_units) return false;  // non-monotonic CueTime
+        }
     }
     h->clusters = std::move(cl);
     h->have_cues = !h->clusters.empty();
     return true;
 }
+}  // namespace
+
+bool webm_units_to_ms(uint64_t units, uint64_t scale, int64_t* out_ms) {
+    return timeline_ms_from_units(units, scale, out_ms);
+}
+
+namespace {
+
+class StoreScanIo : public WebmScanIo {
+public:
+    StoreScanIo(const ByteStore& store, int64_t* need_from, int64_t* need_to)
+        : store_(store), need_from_(need_from), need_to_(need_to) {}
+    int64_t size() const override { return store_.length(); }
+    int header(int64_t pos, ebml::Header* eh, int64_t* end_off) override {
+        const int64_t L = store_.length();
+        if (pos < 0 || pos >= L || !eh) return -1;
+        uint8_t hb[12];
+        const size_t n = static_cast<size_t>(std::min<int64_t>(12, L - pos));
+        if (!store_.has(pos, pos + static_cast<int64_t>(n))) {
+            set_need(pos, pos + 12);
+            return 0;
+        }
+        if (!store_.read(pos, hb, n)) return -1;
+        bool invalid = false;
+        if (!ebml::read_header(hb, n, eh, &invalid) || invalid || eh->id == 0 || eh->len <= 0) return -1;
+        if (eh->size == ebml::kUnknownSize) {
+            *end_off = -1;
+            return 1;
+        }
+        if (eh->size > static_cast<uint64_t>(INT64_MAX)) return -1;
+        if (static_cast<int64_t>(eh->len) > L - pos) return -1;
+        const int64_t payload = pos + static_cast<int64_t>(eh->len);
+        const int64_t body = static_cast<int64_t>(eh->size);
+        if (body > L - payload) return -1;
+        *end_off = payload + body;
+        return 1;
+    }
+    int read(int64_t pos, uint8_t* dst, size_t n) override {
+        const int64_t L = store_.length();
+        if (n == 0) return 1;
+        if (pos < 0 || pos > L || static_cast<int64_t>(n) > L - pos) return -1;
+        if (!store_.has(pos, pos + static_cast<int64_t>(n))) {
+            set_need(pos, pos + static_cast<int64_t>(n));
+            return 0;
+        }
+        if (!store_.read(pos, dst, n)) return -1;
+        return 1;
+    }
+private:
+    void set_need(int64_t pos, int64_t want_end) {
+        if (!need_from_ || !need_to_) return;
+        const int64_t L = store_.length();
+        int64_t a = pos;
+        auto g = store_.first_gap(pos, std::min<int64_t>(L, std::max<int64_t>(pos + 1, want_end)));
+        if (g.first < g.second) a = g.first;
+        *need_from_ = a;
+        *need_to_ = std::min<int64_t>(L, std::max<int64_t>(want_end, pos + kNeedChunk));
+    }
+    const ByteStore& store_;
+    int64_t* need_from_;
+    int64_t* need_to_;
+};
 
 }  // namespace
+
+WebmScanResult webm_find_next_cluster(WebmScanIo& io, int64_t from, int64_t limit, int* guard, int max_guard,
+                                      int64_t* found) {
+    if (!found || !guard || from < 0) return WebmScanResult::Invalid;
+    *found = -1;
+    const int64_t L = io.size();
+    if (L < 0) return WebmScanResult::Invalid;
+    if (limit > L) limit = L;
+    int64_t pos = from;
+    while (pos < limit) {
+        if (*guard >= max_guard) return WebmScanResult::Invalid;
+        ++*guard;
+        ebml::Header eh{};
+        int64_t end = 0;
+        const int hr = io.header(pos, &eh, &end);
+        if (hr == 0) return WebmScanResult::NeedBytes;
+        if (hr < 0 || eh.id == 0 || eh.len <= 0) return WebmScanResult::Invalid;
+        if (eh.id == ebml::kCluster) {
+            *found = pos;
+            return WebmScanResult::Ok;
+        }
+        if (eh.size == ebml::kUnknownSize || end <= pos || end > limit) return WebmScanResult::Invalid;
+        pos = end;
+    }
+    return WebmScanResult::Ok;
+}
+
+WebmScanResult webm_cluster_geometry(WebmScanIo& io, int64_t cluster_off, int64_t limit, int* guard, int max_guard,
+                                     WebmClusterGeometry* out) {
+    if (!out || !guard || cluster_off < 0) return WebmScanResult::Invalid;
+    *out = WebmClusterGeometry{};
+    const int64_t L = io.size();
+    if (L < 0) return WebmScanResult::Invalid;
+    if (limit > L) limit = L;
+    if (cluster_off >= limit) return WebmScanResult::Invalid;
+    if (*guard >= max_guard) return WebmScanResult::Invalid;
+    ++*guard;
+    ebml::Header ch{};
+    int64_t end = 0;
+    const int hr = io.header(cluster_off, &ch, &end);
+    if (hr == 0) return WebmScanResult::NeedBytes;
+    if (hr < 0 || ch.id != ebml::kCluster || ch.len <= 0) return WebmScanResult::Invalid;
+    const int64_t payload = cluster_off + static_cast<int64_t>(ch.len);
+    if (payload > limit) return WebmScanResult::Invalid;
+    out->offset = cluster_off;
+    out->unknown_size = ch.size == ebml::kUnknownSize;
+    auto read_timecode = [&](int64_t payload_off, uint64_t size, int64_t* units) -> int {
+        if (size < 1 || size > 8 || payload_off < 0 || payload_off > L - static_cast<int64_t>(size)) return -1;
+        uint8_t b[8];
+        const int rr = io.read(payload_off, b, static_cast<size_t>(size));
+        if (rr == 0) return 0;
+        if (rr < 0) return -1;
+        const uint64_t v = ebml::read_uint(b, static_cast<size_t>(size));
+        if (v > static_cast<uint64_t>(INT64_MAX)) return -1;
+        *units = static_cast<int64_t>(v);
+        return 1;
+    };
+    if (ch.size != ebml::kUnknownSize) {
+        if (end <= cluster_off || end > limit) return WebmScanResult::Invalid;
+        out->end = end;
+        int64_t p = payload;
+        while (p < end) {
+            if (*guard >= max_guard) return WebmScanResult::Invalid;
+            ++*guard;
+            ebml::Header eh{};
+            int64_t eend = 0;
+            const int r = io.header(p, &eh, &eend);
+            if (r == 0) return WebmScanResult::NeedBytes;
+            if (r < 0 || eh.id == 0 || eh.len <= 0 || eh.size == ebml::kUnknownSize || eend <= p || eend > end) {
+                return WebmScanResult::Invalid;
+            }
+            if (eh.id == ebml::kTimecode) {
+                if (out->have_time) return WebmScanResult::Invalid;
+                int64_t units = 0;
+                const int tr = read_timecode(p + static_cast<int64_t>(eh.len), eh.size, &units);
+                if (tr == 0) return WebmScanResult::NeedBytes;
+                if (tr < 0) return WebmScanResult::Invalid;
+                out->time_units = units;
+                out->have_time = true;
+                return WebmScanResult::Ok;  // Timecode found: bounded early exit (typically the first child)
+            }
+            p = eend;
+        }
+        return WebmScanResult::Ok;  // absent Timecode defaults to 0
+    }
+    // Unknown-size cluster: its boundary is the next top-level Cluster (or the segment end). Walk
+    // structurally by declared child sizes; record the Timecode child if encountered.
+    int64_t p = payload;
+    while (p < limit) {
+        if (*guard >= max_guard) return WebmScanResult::Invalid;
+        ++*guard;
+        ebml::Header eh{};
+        int64_t eend = 0;
+        const int r = io.header(p, &eh, &eend);
+        if (r == 0) return WebmScanResult::NeedBytes;
+        if (r < 0 || eh.id == 0 || eh.len <= 0) return WebmScanResult::Invalid;
+        if (eh.id == ebml::kCluster) {
+            out->end = p;
+            return WebmScanResult::Ok;
+        }
+        if (eh.size == ebml::kUnknownSize || eend <= p || eend > limit) return WebmScanResult::Invalid;
+        if (eh.id == ebml::kTimecode) {
+            if (out->have_time) return WebmScanResult::Invalid;
+            int64_t units = 0;
+            const int tr = read_timecode(p + static_cast<int64_t>(eh.len), eh.size, &units);
+            if (tr == 0) return WebmScanResult::NeedBytes;
+            if (tr < 0) return WebmScanResult::Invalid;
+            out->time_units = units;
+            out->have_time = true;
+        }
+        p = eend;
+    }
+    out->end = limit;
+    return WebmScanResult::Ok;
+}
+
+WebmScanResult webm_store_find_next_cluster(const ByteStore& store, int64_t from, int64_t limit, int64_t* found,
+                                            int64_t* need_from, int64_t* need_to) {
+    int64_t nf = 0, nt = 0;
+    StoreScanIo io(store, &nf, &nt);
+    int guard = 0;
+    WebmScanResult r = webm_find_next_cluster(io, from, limit, &guard, 200000, found);
+    if (r == WebmScanResult::NeedBytes) {
+        if (need_from) *need_from = nf;
+        if (need_to) *need_to = nt;
+    }
+    return r;
+}
+
+WebmScanResult webm_store_cluster_geometry(const ByteStore& store, int64_t cluster_off, int64_t limit,
+                                           WebmClusterGeometry* out, int64_t* need_from, int64_t* need_to) {
+    int64_t nf = 0, nt = 0;
+    StoreScanIo io(store, &nf, &nt);
+    int guard = 0;
+    WebmScanResult r = webm_cluster_geometry(io, cluster_off, limit, &guard, 200000, out);
+    if (r == WebmScanResult::NeedBytes) {
+        if (need_from) *need_from = nf;
+        if (need_to) *need_to = nt;
+    }
+    return r;
+}
+
+WebmCueValidation webm_store_validate_cues(const ByteStore& store, WebmHeader* h, WebmCueValidationState* state,
+                                           int64_t* need_from, int64_t* need_to) {
+    if (!h || !state) return WebmCueValidation::Invalid;
+    if (!state->started) {
+        state->started = true;
+        state->pos = h->first_cluster;
+        state->idx = 0;
+    }
+    int64_t pos = state->pos;
+    size_t idx = state->idx;
+    while (pos < h->segment_end) {
+        int64_t found = -1, nf = 0, nt = 0;
+        WebmScanResult sr =
+            webm_store_find_next_cluster(store, pos, h->segment_end, &found, &nf, &nt);
+        if (sr == WebmScanResult::NeedBytes) {
+            state->pos = pos;
+            state->idx = idx;
+            if (need_from) *need_from = nf;
+            if (need_to) *need_to = nt;
+            return WebmCueValidation::Incomplete;
+        }
+        if (sr != WebmScanResult::Ok) return WebmCueValidation::Invalid;
+        if (found < 0) break;
+        if (found >= h->segment_end) return WebmCueValidation::Invalid;
+        WebmClusterGeometry geo;
+        int64_t gnf = 0, gnt = 0;
+        sr = webm_store_cluster_geometry(store, found, h->segment_end, &geo, &gnf, &gnt);
+        if (sr == WebmScanResult::NeedBytes) {
+            state->pos = pos;
+            state->idx = idx;
+            if (need_from) *need_from = gnf;
+            if (need_to) *need_to = gnt;
+            return WebmCueValidation::Incomplete;
+        }
+        if (sr != WebmScanResult::Ok || geo.end <= found || geo.end > h->segment_end) {
+            return WebmCueValidation::Invalid;
+        }
+        int64_t cms = 0;
+        if (!webm_units_to_ms(geo.have_time ? static_cast<uint64_t>(geo.time_units) : 0, h->timecode_scale,
+                              &cms)) {
+            return WebmCueValidation::Invalid;
+        }
+        if (idx >= h->clusters.size() || h->clusters[idx].offset != found || h->clusters[idx].time_ms != cms) {
+            return WebmCueValidation::Invalid;
+        }
+        h->clusters[idx].end = geo.end;
+        ++idx;
+        pos = geo.end;
+        state->pos = pos;
+        state->idx = idx;
+    }
+    if (idx != h->clusters.size()) return WebmCueValidation::Invalid;
+    h->cues_physical_validated = true;
+    return WebmCueValidation::Valid;
+}
 
 ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_from, int64_t* need_to,
                          std::string* error) {
@@ -406,6 +688,10 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
                     *error = "competing Cues";
                     return ParseResult::Error;
                 }
+                if (static_cast<int64_t>(eh.size) > kWebmMaxCuesBytes) {
+                    *error = "Cues too large";
+                    return ParseResult::Error;
+                }
                 if (!parse_cues(body.data(), body.size(), &h)) {
                     *error = "invalid/ambiguous Cues";
                     return ParseResult::Error;
@@ -431,7 +717,8 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
         }
         r = header_at(h.cues_pos, &eh);
         if (r == 0) return ParseResult::NeedBytes;
-        if (r < 0 || eh.id != ebml::kCues || eh.size == ebml::kUnknownSize) {
+        if (r < 0 || eh.id != ebml::kCues || eh.size == ebml::kUnknownSize ||
+            static_cast<int64_t>(eh.size) > kWebmMaxCuesBytes) {
             *error = "SeekHead Cues target is not Cues";
             return ParseResult::Error;
         }
@@ -446,8 +733,39 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
             return ParseResult::Error;
         }
     }
+    if (h.have_cues) {
+        // H10/M8: resolve effective cue timestamps with the final Info.TimecodeScale, require strict
+        // physical order, and prove the cue index matches every physical cluster (including unknown-size
+        // cluster boundaries) and its actual Timecode before accepting the file.
+        int64_t prev_ms = -1;
+        for (auto& c : h.clusters) {
+            if (!c.cue_has_time) {
+                *error = "Cues missing CueTime";
+                return ParseResult::Error;
+            }
+            int64_t ms = 0;
+            if (!webm_units_to_ms(c.cue_time_units, h.timecode_scale, &ms)) {
+                *error = "CueTime out of timeline";
+                return ParseResult::Error;
+            }
+            if (prev_ms >= 0 && ms <= prev_ms) {
+                *error = "Cues non-monotonic CueTime";
+                return ParseResult::Error;
+            }
+            c.time_ms = ms;
+            prev_ms = ms;
+        }
+        // Validate cue/physical relationship when the bytes are available; sparse streaming defers
+        // remaining checks to Track::validate_webm_cues_locked as clusters arrive.
+        WebmCueValidationState vstate;
+        WebmCueValidation vr = webm_store_validate_cues(store, &h, &vstate, need_from, need_to);
+        if (vr == WebmCueValidation::Invalid) {
+            *error = "Cues disagree with physical Clusters";
+            return ParseResult::Error;
+        }
+    }
     if (!h.have_cues) {
-        // No index: clusters are discovered one after another as bytes arrive.
+        // No index: clusters are discovered structurally one after another as bytes arrive.
         Cluster c;
         c.offset = h.first_cluster;
         c.time_ms = 0;
@@ -591,8 +909,12 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
         }
 
         const int64_t base_tc = cluster_tc < 0 ? 0 : cluster_tc;
-        if (base_tc > INT64_MAX - static_cast<int64_t>(rel)) return;
-        const int64_t units = base_tc + static_cast<int64_t>(rel);
+        const int64_t rel64 = static_cast<int64_t>(rel);
+        if ((rel64 > 0 && base_tc > INT64_MAX - rel64) ||
+            (rel64 < 0 && base_tc < INT64_MIN - rel64)) {
+            return;
+        }
+        const int64_t units = base_tc + rel64;
         const long double raw_start = static_cast<long double>(units) * samples_per_unit;
         if (!std::isfinite(static_cast<double>(raw_start)) || raw_start < -frames_limit ||
             raw_start > frames_limit * 2.0L) {
