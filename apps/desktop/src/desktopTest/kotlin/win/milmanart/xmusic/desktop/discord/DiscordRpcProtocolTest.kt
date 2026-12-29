@@ -261,7 +261,7 @@ class DiscordRpcProtocolTest {
             focusBadgeRequested = true,
         )
         val seekedStart = seeked["timestamps"]!!.jsonObject["start"]!!.jsonPrimitive.content.toLong()
-        assertEquals(1_699_999_995_000L, seekedStart) // 1_700_000_025 - 30 s: seek moves the frozen start
+        assertEquals(1_699_999_995L, seekedStart) // 1_700_000_025 - 30 s: seek moves the frozen start (payload stores seconds)
         assertFalse(seeked == activity)
     }
 
