@@ -206,19 +206,21 @@ Engine::~Engine() {
 #endif
     if (dec_thread_.joinable()) dec_thread_.join();
     if (eq_thread_.joinable()) eq_thread_.join();
-    std::vector<std::shared_ptr<Track>> drop;
+    std::vector<std::shared_ptr<Track>> drop_held;
+    std::vector<std::shared_ptr<Track>> drop_garbage;
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_locked();
         tap_active_.store(nullptr, std::memory_order_release);
-        drop.swap(held_);
-        for (auto& g : garbage_) drop.push_back(std::move(g));
-        garbage_.clear();
+        drop_held.swap(held_);
+        drop_garbage.swap(garbage_);
         sh_->callback_idle.store(true);
         sh_->retirer.collect(~0ull, true);
     }
-    // Destroy tracks (which join their cancellable preparation workers) outside the control mutex.
-    drop.clear();
+    // Destroy tracks (which join their cancellable preparation workers) outside the control mutex. Two
+    // pre-sized vectors avoid any allocation inside the destructor.
+    drop_held.clear();
+    drop_garbage.clear();
     if (ctx_inited_) {
         ma_context_uninit(&ctx_);
         ctx_inited_ = false;
@@ -831,9 +833,15 @@ void Engine::eq_main() {
         {
             std::lock_guard<std::mutex> lk(eq_cfg_mu_);
             if (eq_pending_dirty_) {
-                have_cfg = true;
-                taps = eq_pending_taps_;
-                cfg_sr = eq_pending_sr_;
+                try {
+                    taps = eq_pending_taps_;
+                    cfg_sr = eq_pending_sr_;
+                    have_cfg = true;
+                } catch (...) {
+                    // An allocation failure copying a pending IR must never terminate the worker thread;
+                    // drop this request and keep the current pipeline state.
+                    have_cfg = false;
+                }
                 eq_pending_dirty_ = false;
             }
         }
@@ -936,6 +944,9 @@ void Engine::eq_main() {
                 if (quit_.load(std::memory_order_acquire)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            eq_blocks_published_.fetch_add(1, std::memory_order_release);
+#endif
             pushed_frames += static_cast<uint64_t>(kEqBlock);
             const int64_t lat = (static_cast<int64_t>(eq_in_ring_->readable() + eq_out_ring_->readable()) +
                                  eq_fir_.group_delay_frames()) * 1000 / sample_rate_;

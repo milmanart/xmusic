@@ -140,6 +140,249 @@ inline bool read_bytes(const std::wstring& path, localmedia::Bytes* out) {
     CloseHandle(h);
     return ok;
 }
+
+// ---- Active-EQ gapless harness (G16) ----
+inline std::vector<float> active_eq_taps(bool identity) {
+    std::vector<float> taps(64, 0.f);
+    if (identity) {
+        taps[0] = 1.f;
+        return taps;
+    }
+    std::vector<double> hs(64, 0.0);
+    double sum = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        const double x = (static_cast<double>(i) - 31.5) / 5.0;
+        hs[static_cast<size_t>(i)] = std::exp(-0.5 * x * x) * std::cos(0.55 * (static_cast<double>(i) - 31.5));
+        sum += hs[static_cast<size_t>(i)];
+    }
+    for (int i = 0; i < 64; ++i) taps[static_cast<size_t>(i)] = static_cast<float>(hs[static_cast<size_t>(i)] / sum);
+    return taps;
+}
+
+// Renders exactly one 2048-frame mixer block while serializing the EQ worker with its test gate: the block
+// processed during this step is published only after render() returns, so every step consumes exactly the
+// previous processed block (deterministic pipeline pacing, no worker-scheduling jitter).
+inline bool active_eq_step(xc::Engine& e, std::vector<float>& out) {
+    constexpr int kBlock = 2048;
+    out.resize(static_cast<size_t>(kBlock) * 2);
+    e.test_eq_block_mode(1);
+    const uint64_t before = e.test_eq_blocks_published();
+    e.render(out.data(), static_cast<uint32_t>(kBlock));
+    if (!e.test_eq_wait_blocked(5000)) {
+        e.test_eq_block_mode(0);
+        return false;
+    }
+    e.test_eq_release_block();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    int spin = 0;
+    while (e.test_eq_blocks_published() == before) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (spin++ < 500) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+// Full active-EQ gapless test: deterministic wet-path readiness, measured pipeline delay via a marker,
+// continuously processed concatenated reference with the same FIR, drained wet tail, exact boundary samples
+// and no stale output after explicit replacement/seek.
+inline void run_active_eq_case(xc::Engine& e, const std::shared_ptr<xc::Track>& first,
+                               const std::shared_ptr<xc::Track>& second, int64_t firstLen, int64_t secondLen,
+                               const std::vector<int16_t>& ref1, const std::vector<int16_t>& ref2,
+                               const std::vector<float>& taps, const char* label) {
+    using namespace xc;
+    CHECK(first != nullptr && second != nullptr);
+    CHECK(static_cast<int64_t>(ref1.size()) == firstLen * 2);
+    CHECK(static_cast<int64_t>(ref2.size()) == secondLen * 2);
+    CHECK(taps.size() >= 64 && EqFir::valid_ir(taps.data(), static_cast<int32_t>(taps.size())));
+    xc_event ev{};
+    while (e.poll_event(&ev)) {
+    }
+    CHECK(e.set_eq_ir(taps.data(), static_cast<int32_t>(taps.size())) == XC_OK);
+    std::vector<float> out;
+    bool routed = false;
+    for (int i = 0; i < 64; ++i) {
+        CHECK(active_eq_step(e, out));
+        if (e.test_eq_routed() && e.test_eq_worker_active()) {
+            routed = true;
+            break;
+        }
+    }
+    CHECK(routed);
+    while (e.poll_event(&ev)) {
+    }
+    e.set_track(first, 0);
+    e.set_next(second);
+    CHECK(e.play(0) == XC_OK);
+
+    const int64_t total = firstLen + secondLen;
+    const int32_t tapCount = static_cast<int32_t>(taps.size());
+    const int64_t tailFrames = static_cast<int64_t>(tapCount) + 64;
+    const int64_t wanted = total + tailFrames + 2048;
+    const int blocks = static_cast<int>((wanted + 2047) / 2048);
+    CHECK(blocks > 4);
+    // Independently concatenate the sequential decoded PCM at full gain (the comparison window starts past
+    // the 15 ms fade-in plus FIR history, so the fade envelope cannot influence it).
+    std::vector<float> dry(static_cast<size_t>(blocks) * 2048 * 2, 0.f);
+    const float scale = 1.f / 32768.f;
+    for (int64_t i = 0; i < firstLen; ++i) {
+        dry[static_cast<size_t>(i) * 2] = static_cast<float>(ref1[static_cast<size_t>(i) * 2]) * scale;
+        dry[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(ref1[static_cast<size_t>(i) * 2 + 1]) * scale;
+    }
+    for (int64_t i = 0; i < secondLen; ++i) {
+        const int64_t j = firstLen + i;
+        dry[static_cast<size_t>(j) * 2] = static_cast<float>(ref2[static_cast<size_t>(i) * 2]) * scale;
+        dry[static_cast<size_t>(j) * 2 + 1] = static_cast<float>(ref2[static_cast<size_t>(i) * 2 + 1]) * scale;
+    }
+    EqFir reference_fir;
+    CHECK(reference_fir.set_ir(taps.data(), tapCount, 48000));
+    reference_fir.reset();  // collapse the initial crossfade to the target FIR, matching the gen reset
+    std::vector<float> reference(dry.size(), 0.f);
+    for (int b = 0; b < blocks; ++b) {
+        reference_fir.process_block(dry.data() + static_cast<size_t>(b) * 2048 * 2,
+                                    reference.data() + static_cast<size_t>(b) * 2048 * 2);
+    }
+
+    std::vector<float> rendered;
+    rendered.reserve(static_cast<size_t>(blocks + 1) * 2048 * 2);
+    int changed = 0, ended = 0;
+    int64_t changed_id = 0, ended_id = 0;
+    int changed_step = -1, ended_step = -1;
+    for (int step = 0; step <= blocks; ++step) {
+        CHECK(active_eq_step(e, out));
+        rendered.insert(rendered.end(), out.begin(), out.end());
+        while (e.poll_event(&ev)) {
+            if (ev.type == XC_EV_TRACK_CHANGED) {
+                ++changed;
+                changed_id = ev.track_id;
+                if (changed_step < 0) changed_step = step;
+            } else if (ev.type == XC_EV_TRACK_ENDED) {
+                ++ended;
+                ended_id = ev.track_id;
+                if (ended_step < 0) ended_step = step;
+            }
+        }
+    }
+    CHECK(changed == 1 && changed_id == second->id);
+    CHECK(ended == 1 && ended_id == second->id);
+    CHECK(changed_step >= 0 && ended_step >= changed_step);
+    CHECK(e.test_eq_worker_active());
+
+    const size_t renderedFrames = rendered.size() / 2;
+    const size_t refFrames = reference.size() / 2;
+    size_t marker_hi = refFrames;
+    if (marker_hi > static_cast<size_t>(firstLen)) marker_hi = static_cast<size_t>(firstLen);
+    if (marker_hi > 3600) marker_hi = 3600;
+    const size_t marker_lo = std::min<size_t>(1200, marker_hi);
+    size_t marker = marker_lo;
+    float marker_peak = 0.f;
+    for (size_t i = marker_lo; i < marker_hi; ++i) {
+        const float p = std::max(std::fabs(reference[i * 2]), std::fabs(reference[i * 2 + 1]));
+        if (p > marker_peak) {
+            marker_peak = p;
+            marker = i;
+        }
+    }
+    CHECK(marker_peak > 0.001f);
+    // Measure the actual pipeline delay against an isolated reference marker instead of assuming a latency.
+    const int64_t win_lo = static_cast<int64_t>(marker) - 96;
+    const int64_t win_hi = static_cast<int64_t>(marker) + 96;
+    int best_delay = -1;
+    double best_err = 1e30;
+    for (int d = 0; d <= 8192; ++d) {
+        if (win_lo + d < 0 || win_hi + d >= static_cast<int64_t>(renderedFrames)) continue;
+        double err = 0.0;
+        for (int64_t i = win_lo; i < win_hi; ++i) {
+            const size_t q = static_cast<size_t>(i) * 2;
+            const size_t r = static_cast<size_t>(i + d) * 2;
+            err += std::fabs(static_cast<double>(rendered[r]) - static_cast<double>(reference[q]));
+            err += std::fabs(static_cast<double>(rendered[r + 1]) - static_cast<double>(reference[q + 1]));
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_delay = d;
+        }
+    }
+    CHECK(best_delay >= 0);
+    CHECK(best_err < 1e-3);
+
+    // Compare every sample from after the fade-in plus FIR history through the complete wet tail:
+    // concatenated sequential PCM -> continuously processed FIR at the measured latency, no gap/dup at the
+    // gapless boundary, exact change/end events, drained tail.
+    const int64_t start_compare = 720 + static_cast<int64_t>(tapCount);
+    const int64_t end_compare = total + static_cast<int64_t>(tapCount);
+    CHECK(end_compare + best_delay < static_cast<int64_t>(renderedFrames));
+    size_t mismatches = 0;
+    float max_err = 0.f;
+    for (int64_t i = start_compare; i <= end_compare; ++i) {
+        const size_t q = static_cast<size_t>(i) * 2;
+        const size_t r = static_cast<size_t>(i + best_delay) * 2;
+        for (int ch = 0; ch < 2; ++ch) {
+            const float e_abs = std::fabs(rendered[r + ch] - reference[q + ch]);
+            if (e_abs > max_err) max_err = e_abs;
+            if (e_abs > 5e-5f) {
+                if (mismatches < 4) {
+                    std::printf("  active EQ mismatch %s input=%lld got=%.7f want=%.7f delay=%d\n", label,
+                                (long long)i, rendered[r + ch], reference[q + ch], best_delay);
+                }
+                ++mismatches;
+            }
+        }
+    }
+    if (mismatches != 0 || max_err > 5e-5f) {
+        std::printf("  active EQ %s mismatches=%zu max_err=%.6g delay=%d\n", label, mismatches,
+                    static_cast<double>(max_err), best_delay);
+    }
+    CHECK(mismatches == 0);
+    // Explicit boundary check: the exact first samples of the promoted second track are present (no
+    // missing/duplicated samples at the splice).
+    for (int64_t i = firstLen - 4; i <= firstLen + 4; ++i) {
+        const size_t q = static_cast<size_t>(i) * 2;
+        const size_t r = static_cast<size_t>(i + best_delay) * 2;
+        CHECK(std::fabs(rendered[r] - reference[q]) <= 5e-5f);
+        CHECK(std::fabs(rendered[r + 1] - reference[q + 1]) <= 5e-5f);
+    }
+    // Last captured reference block is fully drained (all wet tail and silence already emitted).
+    for (size_t i = renderedFrames - 2048; i < renderedFrames; ++i) {
+        CHECK(std::fabs(rendered[i * 2]) < 1e-5f && std::fabs(rendered[i * 2 + 1]) < 1e-5f);
+    }
+    // Explicit replacement and explicit seek reset the EQ generation: the first block after each is the
+    // pipeline-latency silence, never stale audio from the previous generation.
+    e.set_track(first, 0);
+    CHECK(e.play(0) == XC_OK);
+    CHECK(active_eq_step(e, out));
+    for (float v : out) CHECK(std::fabs(v) < 1e-6f);
+    CHECK(e.seek(0) == XC_OK);
+    CHECK(active_eq_step(e, out));
+    for (float v : out) CHECK(std::fabs(v) < 1e-6f);
+    e.stop();
+}
+
+// Decodes a prepared/fully-fed track on the test thread and returns its exact PCM reference.
+inline void decode_track_fully(xc::Track& t, int64_t* len_out, std::vector<int16_t>* pcm_out) {
+    xc_track_info ti{};
+    for (int i = 0; i < 20000; ++i) {
+        t.info(&ti);
+        if (ti.header_ready || ti.error != 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(ti.header_ready == 1 && ti.error == 0);
+    const int64_t target = ti.duration_samples;
+    CHECK(target > 0);
+    for (int i = 0; i < 20000 && t.orig.first_missing(0, target) < target; ++i) {
+        const int64_t miss = t.orig.first_missing(0, target);
+        if (!t.decode_some(0, target, 64, nullptr) && t.orig.first_missing(0, target) == miss) break;
+    }
+    // WebM exact presentation end may be lower than the header duration estimate; use the published exact
+    // length once the final packet has been decoded (matches what the gapless mixer will promote on).
+    t.info(&ti);
+    const int64_t len = ti.duration_samples;
+    CHECK(len > 0);
+    CHECK(t.orig.first_missing(0, len) == len);
+    pcm_out->assign(static_cast<size_t>(len) * 2, 0);
+    CHECK(t.orig_read(0, pcm_out->data(), static_cast<size_t>(len)) == static_cast<size_t>(len));
+    *len_out = len;
+}
 #endif
 
 inline int probe_path(const std::wstring& path, int64_t size, xc_media_probe* out) {
@@ -2154,9 +2397,13 @@ static void test_local_handoff_and_delete() {
 
     const int aFrames = 48000 * 2 + 500;  // off-grid end at 48 kHz (partial final 960-frame block)
     auto aPcm = gen_pcm(2, 48000, aFrames);
+    // Unique impulse marker past the 15 ms fade-in for active-EQ pipeline-delay measurement.
+    aPcm[2400 * 2] = 30000;
+    aPcm[2400 * 2 + 1] = -30000;
     Bytes aWav = build_wav(aPcm.data(), 2, 48000, aFrames, 16, 1);
     const int bRaw = 44100 * 2 + 317;  // 44.1 kHz mono with fractional 48 kHz end
     auto bPcm = gen_pcm(1, 44100, bRaw);
+    bPcm[2205] = 30000;  // 2205 / 44100 = 0.05 s -> 48 kHz frame 2400 after resampling
     Bytes bWav = build_wav(bPcm.data(), 1, 44100, bRaw, 16, 1);
     const std::wstring aPath = tmp.file(L"A.wav");
     const std::wstring bPath = tmp.file(L"B.wav");
@@ -2284,23 +2531,6 @@ static void test_local_handoff_and_delete() {
             e.play(0);
             run_gapless_render("flat");
             e.stop();
-            // Active EQ path: an identity 64-tap FIR still goes through the FIR worker, routed output and
-            // gapless boundary reset; every boundary sample must match the flat reference.
-            {
-                std::vector<float> taps(64, 0.f);
-                taps[0] = 1.f;
-                CHECK(e.set_eq_ir(taps.data(), 64) == XC_OK);
-                xc_event ev{};
-                while (e.poll_event(&ev)) {
-                }
-                e.set_track(first, 0);
-                e.set_next(second);
-                e.play(0);
-                run_gapless_render("eq-active");
-                CHECK(e.test_eq_worker_active());
-                e.stop();
-                CHECK(e.set_eq_ir(nullptr, 0) == XC_OK);
-            }
             // Exact decoded interval (partial final block included) for both tracks.
             CHECK(first->orig.first_missing(0, firstLen) == firstLen);
             CHECK(second->orig.first_missing(0, secondLen) == secondLen);
@@ -2308,6 +2538,37 @@ static void test_local_handoff_and_delete() {
         }
         CHECK(local_test::active_readers() == 0);
         CHECK(local_test::active_opus_decoders() == 0);
+        // Active EQ path in both slot orders for identity and nontrivial 64-tap FIRs: deterministic wet
+        // readiness, measured pipeline delay, concatenated sequential-PCM FIR reference, exact boundary and
+        // drained wet tail (fresh engine per FIR so the initial crossfade cannot contaminate the window).
+        for (int fir = 0; fir < 2; ++fir) {
+            {
+                const std::vector<float> taps = active_eq_taps(fir == 0);
+                Engine e(48000, 0);
+                const std::wstring& firstPath = order == 0 ? aPath : bPath;
+                const std::wstring& secondPath = order == 0 ? bPath : aPath;
+                const int64_t firstSize = order == 0 ? aSize : bSize;
+                const int64_t secondSize = order == 0 ? bSize : aSize;
+                const int64_t firstLen = order == 0 ? aLen : bLen;
+                const int64_t secondLen = order == 0 ? bLen : aLen;
+                auto first =
+                    std::make_shared<Track>(e.next_track_id(), e.shared(), firstPath, firstSize, kDecoderWav);
+                auto second =
+                    std::make_shared<Track>(e.next_track_id(), e.shared(), secondPath, secondSize, kDecoderWav);
+                int64_t len1 = 0, len2 = 0;
+                std::vector<int16_t> r1, r2;
+                // Tracks are not attached yet: decode them on the test thread so the mixer has the complete
+                // sequential PCM available for the independent concatenated reference.
+                decode_track_fully(*first, &len1, &r1);
+                decode_track_fully(*second, &len2, &r2);
+                CHECK(len1 == firstLen && len2 == secondLen);
+                run_active_eq_case(e, first, second, len1, len2, r1, r2, taps,
+                                   fir == 0 ? (order == 0 ? "id-ab" : "id-ba")
+                                            : (order == 0 ? "fir-ab" : "fir-ba"));
+            }
+            CHECK(local_test::active_readers() == 0);
+            CHECK(local_test::active_opus_decoders() == 0);
+        }
     }
 
     // ---- Public cached entry: synchronous argument checks, async typed errors, no fetch, origRead, owner checks ----
@@ -2528,6 +2789,103 @@ static void test_local_handoff_and_delete() {
         local_test::reset_stats();
     }
 
+    // ---- G20: delayed next-slot publication at the handoff boundary ----
+    {
+        Engine e(48000, 0);
+        const int64_t curLen = 3000;
+        auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), curLen * 2, 0);
+        cur->orig.init(curLen + 48000);
+        std::vector<int16_t> curPcm(static_cast<size_t>(curLen) * 2, 8000);
+        CHECK(cur->orig.write(0, curPcm.data(), curLen));
+        cur->orig.set_end(curLen);
+        cur->end_samples.store(curLen, std::memory_order_release);
+        cur->ready.store(true, std::memory_order_release);
+        auto next = std::make_shared<Track>(e.next_track_id(), e.shared(), 16384, 0);
+        next->orig.init(8192);
+        // next starts unready with zero duration and no PCM.
+        e.set_track(cur, 0);
+        e.set_next(next);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(960 * 2, 0.f);
+        int changed = 0, ended = 0;
+        int64_t changed_id = 0, ended_id = 0;
+        auto drain_events = [&] {
+            xc_event ev{};
+            while (e.poll_event(&ev)) {
+                if (ev.type == XC_EV_TRACK_CHANGED) {
+                    ++changed;
+                    changed_id = ev.track_id;
+                } else if (ev.type == XC_EV_TRACK_ENDED) {
+                    ++ended;
+                    ended_id = ev.track_id;
+                }
+            }
+        };
+        auto render_blocks = [&](int n) {
+            float peak = 0.f;
+            for (int i = 0; i < n; ++i) {
+                e.render(out.data(), 960);
+                for (float v : out) peak = std::max(peak, std::fabs(v));
+                drain_events();
+            }
+            return peak;
+        };
+        // Current ends while next is unready: buffering pause, no promotion/end event.
+        (void)render_blocks(8);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(changed == 0 && ended == 0);
+        CHECK(st.track_id == cur->id);
+        CHECK(st.buffering == 1);
+        // Phase A: stale-read interleaving model (ready observed while duration is still zero). Ready must
+        // never be acted on before a positive declared end is acquired.
+        next->ready.store(true, std::memory_order_release);
+        float peak = render_blocks(4);
+        e.status(&st);
+        CHECK(changed == 0 && ended == 0);
+        CHECK(st.track_id == cur->id);
+        CHECK(st.buffering == 1);
+        CHECK(peak < 1e-7f);
+        // Phase B: positive duration with no decoded PCM => still no promotion.
+        next->orig.set_end(4096);
+        next->end_samples.store(4096, std::memory_order_release);
+        peak = render_blocks(4);
+        e.status(&st);
+        CHECK(changed == 0 && ended == 0);
+        CHECK(st.track_id == cur->id);
+        CHECK(st.buffering == 1);
+        CHECK(peak < 1e-7f);
+        // Phase C: partial PCM below the required 4096-frame head => still no promotion.
+        std::vector<int16_t> nextPcm(static_cast<size_t>(4096) * 2, 8000);
+        CHECK(next->orig.write(0, nextPcm.data(), 3840));
+        peak = render_blocks(3);
+        e.status(&st);
+        CHECK(changed == 0 && ended == 0);
+        CHECK(st.track_id == cur->id);
+        CHECK(st.buffering == 1);
+        CHECK(peak < 1e-7f);
+        // Completing the required head promotes exactly once with the correct ID and audible PCM.
+        CHECK(next->orig.write(3840, nextPcm.data() + 3840 * 2, 256));
+        e.render(out.data(), 960);
+        drain_events();
+        CHECK(changed == 1 && changed_id == next->id);
+        CHECK(ended == 0);
+        e.status(&st);
+        CHECK(st.track_id == next->id);
+        const float expect = 8000.f / 32768.f;
+        for (int i = 0; i < 960; ++i) {
+            CHECK(std::fabs(out[i * 2] - expect) < 1e-5f);
+            CHECK(std::fabs(out[i * 2 + 1] - expect) < 1e-5f);
+        }
+        // Continue to the exact end: one TRACK_ENDED for next, no extra changes.
+        for (int i = 0; i < 20 && ended == 0; ++i) {
+            e.render(out.data(), 960);
+            drain_events();
+        }
+        CHECK(changed == 1 && ended == 1 && ended_id == next->id);
+        e.stop();
+    }
+
     // ---- G6: control polling stays responsive while the decoder worker is gated; rapid slot replacement
     // and shutdown during decoding remain bounded with zero leaked local resources ----
     {
@@ -2664,6 +3022,35 @@ static void test_local_handoff_and_delete() {
             CHECK(changed == 1 && changed_id == second->id);
             CHECK(ended == 1 && ended_id == second->id);
             e.stop();
+        }
+        // Waveform-level active EQ run across mixed sparse/local slots (both orders and FIRs).
+        for (int order = 0; order < 2; ++order) {
+            for (int fir = 0; fir < 2; ++fir) {
+                {
+                    Engine e(48000, 0);
+                    auto local = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+                    auto sparse =
+                        std::make_shared<Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(wb.size()), 0);
+                    CHECK(sparse->feed(0, wb.data(), wb.size()) == XC_OK);
+                    int64_t localLen = 0, sparseLen = 0;
+                    std::vector<int16_t> localRef, sparseRef;
+                    decode_track_fully(*local, &localLen, &localRef);
+                    decode_track_fully(*sparse, &sparseLen, &sparseRef);
+                    CHECK(localLen == aLen);
+                    CHECK(sparseLen > 48000 * 2);
+                    const std::vector<float> taps = active_eq_taps(fir == 0);
+                    const auto& first = order == 0 ? local : sparse;
+                    const auto& second = order == 0 ? sparse : local;
+                    const int64_t firstLen = order == 0 ? localLen : sparseLen;
+                    const int64_t secondLen = order == 0 ? sparseLen : localLen;
+                    const auto& r1 = order == 0 ? localRef : sparseRef;
+                    const auto& r2 = order == 0 ? sparseRef : localRef;
+                    run_active_eq_case(e, first, second, firstLen, secondLen, r1, r2, taps,
+                                       fir == 0 ? (order == 0 ? "mix-id-ls" : "mix-id-sl")
+                                                : (order == 0 ? "mix-fir-ls" : "mix-fir-sl"));
+                }
+                CHECK(local_test::active_readers() == 0);
+            }
         }
         CHECK(local_test::active_readers() == 0);
     }

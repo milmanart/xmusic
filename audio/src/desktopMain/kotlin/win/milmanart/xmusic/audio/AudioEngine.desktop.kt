@@ -319,7 +319,7 @@ private class XCoreTrack(handle: Long) : AudioTrack {
     /** Bounded desktop-only last error cause (0 when ok/released); mirrors xc_track_info.error. */
     fun errorCode(): Int = synchronized(lock) {
         val p = ptr
-        if (p == 0L) 0 else XCoreNative.trackErrorCode(p)
+        if (p == 0L) 0 else TrackErrorCodeSeam.errorCode(p)
     }
 }
 

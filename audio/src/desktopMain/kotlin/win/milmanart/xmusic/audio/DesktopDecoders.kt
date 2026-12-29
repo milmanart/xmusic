@@ -84,6 +84,44 @@ internal object LocalTrackCreateSeam {
 }
 
 /**
+ * Seam over the JNI `trackErrorCode` symbol. A mixed/stale DLL may lack this newer export while still providing
+ * `trackCreateCached`; a missing symbol latches and degrades to 0 (unknown/ok) instead of throwing LinkageError
+ * into a Player error-recovery path.
+ */
+internal object TrackErrorCodeSeam {
+    private val nativeFn: (Long) -> Int = { p -> XCoreNative.trackErrorCode(p) }
+
+    @Volatile
+    var fn: (Long) -> Int = nativeFn
+
+    @Volatile
+    var symbolMissing: Boolean = false
+        private set
+
+    private val logged = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun errorCode(p: Long): Int {
+        if (p == 0L || symbolMissing) return 0
+        return try {
+            fn(p)
+        } catch (t: LinkageError) {
+            symbolMissing = true
+            if (logged.compareAndSet(false, true)) {
+                xlog("xcore: trackErrorCode symbol missing (${t::class.simpleName}); " +
+                    "typed local error cause unavailable")
+            }
+            0
+        }
+    }
+
+    internal fun reset() {
+        fn = nativeFn
+        symbolMissing = false
+        logged.set(false)
+    }
+}
+
+/**
  * Result of probing an already staged private cached audio file. [kind] is exactly one bit on success and zero
  * on failure; [error] is zero on success or one of the PROBE_* codes. Contains no net types or paths.
  */

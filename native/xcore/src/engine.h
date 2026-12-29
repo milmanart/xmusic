@@ -176,7 +176,7 @@ int32_t wasapi_base_latency_ms(bool have_stream_latency, int64_t stream_latency_
 
 // Bumped whenever Engine's layout changes; xc_engine_create cross-checks it with sizeof(Engine) in xcore.cpp so a
 // stale object file fails safely instead of corrupting the heap.
-#define XCORE_ENGINE_ABI_VERSION 2u
+#define XCORE_ENGINE_ABI_VERSION 3u
 uint64_t engine_abi_signature();
 
 class Engine {
@@ -245,6 +245,8 @@ public:
     int32_t test_eq_latency_ms() const { return eq_latency_ms_.load(std::memory_order_acquire); }
     bool test_eq_bypass_ready() const { return eq_bypass_ready_.load(std::memory_order_acquire); }
     bool test_eq_worker_active() const { return eq_fir_active_.load(std::memory_order_acquire); }
+    bool test_eq_routed() const { return eq_mode_ == kEqRouted; }
+    uint64_t test_eq_blocks_published() const { return eq_blocks_published_.load(std::memory_order_acquire); }
     // Device-change rollback hooks.
     void test_fake_set_available(const char* id, bool available);
     void test_fake_fail_start(int count);
@@ -446,6 +448,8 @@ private:
     std::mutex test_eq_block_mu_;
     std::condition_variable test_eq_block_cv_;
     bool test_eq_blocked_ = false;
+    // Count of EQ blocks fully processed and published to the output ring (deterministic test pacing).
+    std::atomic<uint64_t> eq_blocks_published_{0};
 #endif
 };
 

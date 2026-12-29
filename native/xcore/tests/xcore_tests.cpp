@@ -4346,7 +4346,6 @@ static void test_aac_seek_and_drain() {
         }
         return;
     }
-    std::printf("RUN required real-LC decode suite: 4 rate/channel pairs\n");
     struct Case {
         const AacFixture* f;
         int rate;
@@ -6732,7 +6731,8 @@ static bool write_test_media_dir(const std::wstring& dir) {
     }
     if (!write_fixture_file(dir, L"video_opus.webm", probe_webm(true, false, false))) return false;
     if (!write_fixture_file(dir, L"tone_48_stereo.webm", tone_webm())) return false;
-    // W3-G local decoder fixtures (deterministic, synthetic; available without MF).
+    // W3-G local decoder fixtures (deterministic non-silent MP3/Vorbis; available without MF). The
+    // ffmpeg/libvorbis-derived tone fixtures replace the earlier synthetic silent MP3/Vorbis positive cases.
     {
         auto wav_pcm = localmedia::gen_pcm(1, 44100, 44100);
         if (!write_fixture_file(dir, L"tone_44_mono.wav",
@@ -6742,8 +6742,14 @@ static bool write_test_media_dir(const std::wstring& dir) {
         if (!write_fixture_file(dir, L"tone_44_mono_24.flac",
                                 localmedia::build_flac(flac_pcm.data(), 1, 44100, 44100, 24)))
             return false;
-        localmedia::Mp3Fixture mp3 = localmedia::build_mp3(1, 44100, 44100, true, true, false, 0, 0, 0);
-        if (!write_fixture_file(dir, L"tone_44_mono.mp3", mp3.bytes)) return false;
+        if (!write_fixture_file(dir, L"tone_44_mono.mp3",
+                                std::vector<uint8_t>(localmedia::kMp3Tone44Mono,
+                                                     localmedia::kMp3Tone44Mono + localmedia::kMp3Tone44MonoSize)))
+            return false;
+        if (!write_fixture_file(dir, L"tone_48_stereo.mp3",
+                                std::vector<uint8_t>(localmedia::kMp3Tone48Stereo,
+                                                     localmedia::kMp3Tone48Stereo + localmedia::kMp3Tone48StereoSize)))
+            return false;
         std::vector<std::vector<uint8_t>> adts_aus(16, testmedia::silent_lc_stereo_au());
         if (!write_fixture_file(dir, L"silent_44_stereo.aac",
                                 localmedia::build_adts(adts_aus, 44100, 2, false)))
@@ -6751,8 +6757,14 @@ static bool write_test_media_dir(const std::wstring& dir) {
         localmedia::OpusFixture opus =
             localmedia::build_ogg_opus(2, 312, 0, 20, 1, 0, false, 0x61626364u, 96000.0);
         if (opus.bytes.empty() || !write_fixture_file(dir, L"tone_48_stereo.ogg", opus.bytes)) return false;
-        if (!write_fixture_file(dir, L"silent_48_mono.ogg",
-                                localmedia::build_ogg_vorbis(1, 48000, 9, 1024)))
+        if (!write_fixture_file(dir, L"tone_44_mono.ogg",
+                                std::vector<uint8_t>(localmedia::kVorbisTone44Mono,
+                                                     localmedia::kVorbisTone44Mono + localmedia::kVorbisTone44MonoSize)))
+            return false;
+        if (!write_fixture_file(dir, L"tone_48_stereo_vorbis.ogg",
+                                std::vector<uint8_t>(localmedia::kVorbisTone48Stereo,
+                                                     localmedia::kVorbisTone48Stereo +
+                                                         localmedia::kVorbisTone48StereoSize)))
             return false;
     }
     // R19 stale-legacy regression fixtures: delayed first packet, header-valid damaged payload, silent valid.
