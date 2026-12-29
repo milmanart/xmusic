@@ -88,6 +88,7 @@ public static class XMusicWin32 {
     $summary.Add("EXIT_CODE=$exitCode")
     if ($exitCode -ne 0) {
         $stderr = if (Test-Path $stderrPath) { Get-Content $stderrPath -Raw -ErrorAction SilentlyContinue } else { "" }
+        if ($null -eq $stderr) { $stderr = "" }
         throw "EXE exited with code $exitCode; stderr tail: $($stderr.Substring([Math]::Max(0, $stderr.Length - 1500)))"
     }
 
@@ -101,6 +102,12 @@ public static class XMusicWin32 {
     if ($metrics.event -ne "xmusic.desktop.smoke") { throw "Unexpected smoke event: $($metrics.event)" }
     if ($null -eq $metrics.firstFrameMs -or $metrics.firstFrameMs -lt 0) { throw "Invalid firstFrameMs in smoke metrics" }
     if (-not $metrics.pid) { throw "Missing pid in smoke metrics" }
+    if ($metrics.audioEngine -ne "Ready") {
+        throw "Smoke finished without a ready native audio engine (audioEngine=$($metrics.audioEngine), xcore=$($metrics.xcoreVersion))"
+    }
+    if (-not ($metrics.xcoreVersion -match '^xcore\s+\d')) {
+        throw "Smoke metrics carry no valid xcore version: $($metrics.xcoreVersion)"
+    }
     Write-Host ("Smoke metrics: event={0} pid={1} firstFrameMs={2} audioEngine={3} xcore={4}" -f `
         $metrics.event, $metrics.pid, $metrics.firstFrameMs, $metrics.audioEngine, $metrics.xcoreVersion)
     $summary.Add("EVENT=$($metrics.event)")

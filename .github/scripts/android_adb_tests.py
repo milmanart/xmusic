@@ -110,7 +110,7 @@ class AdbTester:
         self.run("logcat", "-c", check=False)
         out = self.shell("am", "start", "-W", "-n", ACTIVITY, timeout=90)
         self.log("Launch output: " + " | ".join(line.strip() for line in out.splitlines() if line.strip()))
-        if "Status: ok" not in out and "Complete" not in out:
+        if "Status: ok" not in out:
             raise RuntimeError(f"MainActivity did not start successfully:\n{out}")
         time.sleep(2.0)
         self.assert_process_alive()
@@ -255,10 +255,27 @@ class AdbTester:
     def check_focus(self, name: str) -> None:
         dump = self.shell("dumpsys", "activity", "activities", check=False)
         (self.out_dir / f"activities-{name}.txt").write_text(dump, encoding="utf-8")
-        if "win.milmanart.xmusic/.app.MainActivity" not in dump and "win.milmanart.xmusic" not in dump:
-            raise RuntimeError("MainActivity is no longer in the activity stack")
+        resumed = [
+            line for line in dump.splitlines()
+            if "mResumedActivity:" in line or "topResumedActivity=" in line or "topResumedActivity:" in line
+        ]
+        exact_component = re.compile(r"(?:^|\s)win\.milmanart\.xmusic/\.app\.MainActivity(?:[\s}]|$)")
+        if not any(exact_component.search(line) for line in resumed):
+            raise RuntimeError(
+                f"MainActivity is not the resumed activity ({name}). Resumed lines: {resumed[:5]}"
+            )
         if "ANR in win.milmanart.xmusic" in dump or "Application Not Responding" in dump:
             raise RuntimeError("ANR detected for xMusic")
+
+    def assert_page_markers(self, name: str, required_any: list[list[str]]) -> None:
+        nodes = self.dump_ui(f"page-{name}")
+        all_text = " \n ".join((n["text"] + " " + n["content-desc"]) for n in nodes)
+        missing = []
+        for labels in required_any:
+            if not any(label.casefold() in all_text.casefold() for label in labels):
+                missing.append("/".join(labels))
+        if missing:
+            raise RuntimeError(f"Page {name} missing expected markers {missing}; visible text: {all_text[:1500]!r}")
 
     def check_logcat(self) -> None:
         logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=90)
@@ -308,20 +325,24 @@ class AdbTester:
         self.screenshot("02-home")
 
         self.tap_nav("search", "03-search")
-        self.screenshot("04-search")
         self.check_focus("search")
+        self.screenshot("04-search")
+        self.assert_page_markers("search", [["Поиск по каталогу", "Search the catalog"]])
 
         self.tap_nav("library", "05-library")
-        self.screenshot("06-library")
         self.check_focus("library")
+        self.screenshot("06-library")
+        self.assert_page_markers("library", [["Загруженное", "Uploads"]])
 
         self.tap_nav("settings", "07-settings")
-        self.screenshot("08-settings")
         self.check_focus("settings")
+        self.screenshot("08-settings")
+        self.assert_page_markers("settings", [["Общие", "General"], ["Звук", "Sound"]])
 
         self.tap_nav("home", "09-home-again")
-        self.screenshot("10-home-again")
         self.check_focus("home")
+        self.screenshot("10-home-again")
+        self.assert_page_markers("home", [["Для вас", "For you", "Навигатор", "Explore"]])
 
         self.assert_process_alive()
         self.check_logcat()

@@ -83,8 +83,12 @@ jobs:
       - name: Restore pinned legacy mobile reference
         shell: pwsh
         run: |
+          $pinned = "ee0647432ddeb3074f42023ca17d18821e19f67c"
           git fetch --depth=1 origin legacy/mobile
           if ($LASTEXITCODE -ne 0) { throw "git fetch legacy/mobile failed" }
+          $head = (git rev-parse FETCH_HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "git rev-parse FETCH_HEAD failed" }
+          if ($head -ne $pinned) { throw "legacy/mobile moved: expected $pinned but got $head" }
           New-Item -ItemType Directory -Force old | Out-Null
           git worktree add --detach old/xmusic-mobile FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { throw "git worktree add old/xmusic-mobile failed" }
@@ -100,8 +104,17 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\sync-mobile.ps1 -Mode Check
           exit $LASTEXITCODE
 
+      - name: Verify raw copy-mode mobile blobs
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\.github\scripts\verify-mobile-copy.ps1 -RepoRoot .
+          exit $LASTEXITCODE
+
       - name: Build native xcore, run native tests and build SMTC bridge
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           cmd.exe /d /s /c "call native\xcore\scripts\build_windows.cmd"
           if ($LASTEXITCODE -ne 0) { throw "native xcore build/tests failed (exit $LASTEXITCODE)" }
@@ -110,6 +123,9 @@ jobs:
 
       - name: Run desktop tests, JNI smoke and build EXE app image
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           .\gradlew.bat --console=plain --stacktrace `
             desktopTest `
@@ -131,9 +147,17 @@ jobs:
           "APP_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "APP_IMAGE_DIR=$imageDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           New-Item -ItemType Directory -Force results | Out-Null
+          $appDir = Join-Path $imageDir "app"
+          if (-not (Test-Path $appDir -PathType Container)) { throw "Expected jpackage app directory missing: $appDir" }
+          Copy-Item "native\xcore\build\windows-x64\xcore.dll" $appDir -Force
           Copy-Item "native\xcore\build\windows-x64\xcore.dll" $imageDir -Force
-          if (Test-Path "native\win_smtc\build\windows-x64\win_smtc.dll") {
-            Copy-Item "native\win_smtc\build\windows-x64\win_smtc.dll" $imageDir -Force
+          if (-not (Test-Path "native\win_smtc\build\windows-x64\win_smtc.dll")) {
+            throw "win_smtc.dll was not built; packaged app requires it"
+          }
+          Copy-Item "native\win_smtc\build\windows-x64\win_smtc.dll" $appDir -Force
+          Copy-Item "native\win_smtc\build\windows-x64\win_smtc.dll" $imageDir -Force
+          if (Select-String -Path (Join-Path $appDir "*.cfg") -Pattern "native[\\/]xcore|native[\\/]win_smtc|xmusic\.xcore\.dir|xmusic\.smtc\.dir" -Quiet) {
+            throw "Packaged launcher cfg still contains build-tree native paths"
           }
           Compress-Archive -Path (Join-Path $imageDir "*") -DestinationPath "results\xmusic-windows-app-image.zip" -Force
           Get-Item "results\xmusic-windows-app-image.zip" | Format-List FullName, Length
@@ -163,3 +187,48 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           path: results/xmusic-windows-app-image.zip
+
+  windows-package-smoke:
+    name: Extract packaged EXE and smoke test in a clean job
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout helper scripts
+        uses: actions/checkout@v4
+
+      - name: Download packaged app image
+        uses: actions/download-artifact@v4
+        with:
+          name: xmusic-windows-app
+          path: package
+
+      - name: Extract and launch packaged EXE
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $zip = "package\xmusic-windows-app-image.zip"
+          if (-not (Test-Path $zip -PathType Leaf)) { throw "Packaged app zip missing: $zip" }
+          $dest = "package\extracted"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $exe = Get-ChildItem -Path $dest -Recurse -Filter "*.exe" |
+            Where-Object { $_.Name -notmatch 'unins' } |
+            Sort-Object { ($_.FullName -split '\\').Count } |
+            Select-Object -First 1
+          if (-not $exe) { throw "No EXE found in extracted package" }
+          if (Test-Path "native\xcore\build\windows-x64") {
+            throw "Clean package job unexpectedly has a native build tree"
+          }
+          Write-Host "Packaged EXE: $($exe.FullName)"
+          ./.github/scripts/windows-smoke.ps1 -ExePath $exe.FullName -OutDir "package\results"
+
+      - name: Upload extracted-package smoke results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmusic-windows-package-smoke
+          if-no-files-found: warn
+          retention-days: 14
+          path: package/results/**

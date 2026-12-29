@@ -130,7 +130,7 @@ class PlayerMetadataRepairTest {
             player.playQueue(listOf(complete, incomplete, custom), 0)
             awaitRecovery {
                 val q = player.ui.value.queue
-                q[1].title == "Catalog Title" && q[2].artists == listOf("Catalog Artist")
+                q.getOrNull(1)?.title == "Catalog Title" && q.getOrNull(2)?.artists == listOf("Catalog Artist")
             }
             assertEquals(1, enricher.callCount())
             assertEquals(Song(videoId = id, title = id), enricher.callList().single())
@@ -175,7 +175,7 @@ class PlayerMetadataRepairTest {
             assertEquals(0, engine.createdCount())
 
             player.play()
-            awaitRecovery { player.ui.value.queue[0].title == "Catalog Title" }
+            awaitRecovery { player.ui.value.queue.getOrNull(0)?.title == "Catalog Title" }
             assertEquals(1, enricher.callCount())
             assertEquals(Song(id, id), enricher.callList()[0])
             assertEquals(5_000L * 48L, engine.setTrackCalls().first().second)
@@ -208,7 +208,7 @@ class PlayerMetadataRepairTest {
             assertEquals(0, enricher2.callCount(), "mere preload must not repair")
             assertEquals(0, player2.ui.value.index)
             engine2.promoteNext()
-            awaitRecovery { player2.ui.value.index == 1 && player2.ui.value.queue[1].title == "Repaired B" }
+            awaitRecovery { player2.ui.value.index == 1 && player2.ui.value.queue.getOrNull(1)?.title == "Repaired B" }
             assertEquals(1, enricher2.callCount())
             assertEquals(Song(videoId = b, title = b), enricher2.callList()[0])
             assertEquals(b, player2.ui.value.current?.videoId)
@@ -255,7 +255,7 @@ class PlayerMetadataRepairTest {
             awaitRecovery { enricher.callCount() == 1 }
             // Same-id reselection: the old pending repair is retired; only the new selection's patch applies.
             player.playQueue(listOf(row), 0)
-            awaitRecovery { player.ui.value.queue[0].title == "New Title" }
+            awaitRecovery { player.ui.value.queue.getOrNull(0)?.title == "New Title" }
             firstGate.complete(Unit)
             delay(250)
             assertEquals("New Title", player.ui.value.queue[0].title)
@@ -271,7 +271,7 @@ class PlayerMetadataRepairTest {
 
             player.onCatalogSessionChanged()
             player.playQueue(listOf(Song(id2, id2, durationMs = 180_000L)), 0)
-            awaitRecovery { player.ui.value.queue[0].title == "Fresh Generation Title" }
+            awaitRecovery { player.ui.value.queue.getOrNull(0)?.title == "Fresh Generation Title" }
             assertEquals(4, enricher.callCount())
             assertEquals(4, engine.createdCount(), "each selection opens once; repair itself never reopens")
         } finally {
@@ -422,7 +422,7 @@ class PlayerMetadataRepairTest {
         try {
             val row = Song(videoId = id, title = id, durationMs = 180_000L)
             player.playQueue(listOf(row), 0)
-            awaitRecovery { player.ui.value.queue[0].title == "Catalog Title" }
+            awaitRecovery { player.ui.value.queue.getOrNull(0)?.title == "Catalog Title" }
             val before = row
             val after = player.ui.value.queue[0]
             assertEquals(before.videoId, after.videoId)

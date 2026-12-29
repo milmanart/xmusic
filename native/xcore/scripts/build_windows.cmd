@@ -22,7 +22,7 @@ if not exist "%XCORE_VCVARS%" (
 if defined XCORE_CMAKE_BIN set "PATH=%XCORE_CMAKE_BIN%;%PATH%"
 
 call "%XCORE_VCVARS%" >nul
-if errorlevel 1 exit /b 1
+if %errorlevel% neq 0 exit /b %errorlevel%
 
 set "BUILD=%ROOT%\build\windows-x64"
 if /I not "%XCORE_BUILD_TYPE%"=="Release" set "BUILD=%ROOT%\build\windows-x64-%XCORE_BUILD_TYPE%"
@@ -42,10 +42,10 @@ if exist "%BUILD%\CMakeCache.txt" (
 )
 
 cmake -S "%ROOT%" -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%XCORE_BUILD_TYPE% -DXCORE_BUILD_TESTS=ON -DXCORE_DESKTOP_JNI=ON "-DJAVA_HOME=%JAVA_HOME%"
-if errorlevel 1 exit /b 1
+if %errorlevel% neq 0 exit /b %errorlevel%
 
 cmake --build "%BUILD%"
-if errorlevel 1 exit /b 1
+if %errorlevel% neq 0 exit /b %errorlevel%
 
 echo.
 echo Running "%BUILD%\xcore_tests.exe"
