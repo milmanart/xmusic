@@ -1204,6 +1204,10 @@ class DesktopDownloadsFormatTest {
                 val dest = audioFile(dir, "swap-id")
                 assertTrue(Files.readAllBytes(dest).contentEquals(oldBytes))
 
+                // Make the existing copy unverifiable in place (same size, invalid container) so a manual save
+                // actually downloads a replacement part instead of reusing the healthy row.
+                val previousBytes = ByteArray(oldBytes.size) { 0x33 }
+                Files.write(dest, previousBytes)
                 var hookCalls = 0
                 store.beforeCommitMove = {
                     hookCalls++
@@ -1222,7 +1226,7 @@ class DesktopDownloadsFormatTest {
                 assertEquals(2, script.calls.size)
                 val row = assertNotNull(store.state.value.saved.singleOrNull())
                 assertEquals(oldBytes.size.toLong(), row.bytes, "swapped commit must not replace the row")
-                assertTrue(Files.readAllBytes(dest).contentEquals(oldBytes), "previous file restored on identity mismatch")
+                assertTrue(Files.readAllBytes(dest).contentEquals(previousBytes), "previous file restored on identity mismatch")
                 assertFalse(
                     Files.list(downloadsDir(dir)).use { stream ->
                         stream.anyMatch {
