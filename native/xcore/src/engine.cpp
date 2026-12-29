@@ -1945,6 +1945,7 @@ void Engine::decoder_main_worker(bool next_worker) {
             tracks.clear();
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
             test_decoder_passes_.fetch_add(1, std::memory_order_release);
+            if (!next_worker) test_current_passes_.fetch_add(1, std::memory_order_release);
 #endif
             if (!worked && !quit_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(dec_mu_);
@@ -2088,6 +2089,14 @@ bool Engine::test_eq_wait_config_ack(uint64_t min_acks, int timeout_ms) {
 bool Engine::test_wait_decoder_passes(uint64_t min_passes, int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (test_decoder_passes_.load(std::memory_order_acquire) < min_passes) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+bool Engine::test_wait_current_passes(uint64_t min_passes, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (test_current_passes_.load(std::memory_order_acquire) < min_passes) {
         if (std::chrono::steady_clock::now() >= deadline) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

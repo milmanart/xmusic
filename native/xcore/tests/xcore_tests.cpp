@@ -5341,7 +5341,9 @@ static void test_w3a_fix3_decode() {
         }
         sh->retirer.collect(~0ull, true);
     }
-    // R4/R24: post-ready fragmented cross-page stall + worker eviction/refetch on a >48 MiB resource.
+    // R4/R24/H12: post-ready fragmented cross-page stall + worker eviction/refetch on a >48 MiB
+    // resource. Fragment-zero audio is placed beyond page zero, compressed-byte and PCM eviction are
+    // established before the backward seek, and all waits use worker barriers / monotonic deadlines.
     {
         AacFixture wf = synthetic_fixture(48000, 2, 2900);
         const int frag0_aus = 100;
@@ -5351,17 +5353,21 @@ static void test_w3a_fix3_decode() {
         o.use_elst = false;
         o.frag_counts = {frag0_aus, 2900 - frag0_aus};
         const int64_t base_pad = 49ll * 1024 * 1024;
+        o.leading_fragment_padding = ByteStore::kPage;  // fragment-zero audio beyond page zero
         o.between_fragment_padding = base_pad;
         std::vector<std::pair<int64_t, int64_t>> r0;
         auto b0 = build_mp4(wf, o, &r0);
         CHECK(r0.size() == 2900);
         const int64_t P = ByteStore::kPage;
+        CHECK(r0.front().first > P);  // placement assertion
         const int64_t delta = (P - 2 - (r0[static_cast<size_t>(frag0_aus)].first % P) + P) % P;
         o.between_fragment_padding = base_pad + delta;
         std::vector<std::pair<int64_t, int64_t>> ranges;
         auto mp4 = build_mp4(wf, o, &ranges);
         CHECK(ranges.size() == 2900);
-        CHECK(mp4.size() > static_cast<size_t>(48ll << 20));
+        CHECK(ranges.front().first > P);
+        CHECK(ranges[static_cast<size_t>(frag0_aus) - 1].second > P);
+        CHECK(mp4.size() > static_cast<size_t>(48ll * 1024 * 1024));
         const int64_t au0 = ranges[static_cast<size_t>(frag0_aus)].first;
         const int64_t au1 = ranges[static_cast<size_t>(frag0_aus)].second;
         const int64_t split = (au0 / P + 1) * P;
@@ -5370,56 +5376,114 @@ static void test_w3a_fix3_decode() {
         auto frees = top_level_boxes(mp4, "free");
         CHECK(moofs.size() == 2 && !frees.empty());
         const int64_t free_start = frees.front().first;
-        CHECK(moofs.size() == 2 && free_start < moofs[1].first);
+        CHECK(free_start < moofs[0].first);  // leading padding box sits before fragment zero
+        CHECK(free_start < moofs[1].first);
         Engine e(48000, 0);
         auto t = std::make_shared<Track>(e.next_track_id(), e.shared(),
                                          static_cast<int64_t>(mp4.size()), 0, true);
-        CHECK(t->feed(0, mp4.data(), static_cast<size_t>(free_start)) == XC_OK);
+        // Fragmented MP4 header readiness is published when the first moof header is parsed. Feed the
+        // complete leading free box + moof0 (but no fragment-zero payload) so the initial ready check
+        // covers the real header extent; the worker still has to fetch fragment-zero audio itself.
+        CHECK(t->feed(0, mp4.data(), static_cast<size_t>(moofs[0].second)) == XC_OK);
         CHECK(t->ready.load());
         CHECK(e.set_track(t, 0) == XC_OK);
         const int64_t frag0_frames = static_cast<int64_t>(frag0_aus) * 1024;
+        const int64_t frag0_progress = frag0_frames - 1024;
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto wake_worker = [&]() { (void)t->feed(0, mp4.data(), 0); };
         bool frag0_ready = false;
         int frag0_fetches = 0;
         int64_t fed_pre_split = 0;
-        auto pump_pre_split_once = [&](bool* fetched_pre) -> void {
-            int64_t from = 0, to = 0;
-            *fetched_pre = false;
-            if (!t->next_fetch(256 * 1024, &from, &to)) return;
-            CHECK(from >= 0 && to > from && to <= static_cast<int64_t>(mp4.size()));
-            CHECK(to - from <= 256 * 1024);
-            if (from >= split) return;  // hold back the suffix of the cross-page AU for the stall
-            const int64_t fto = std::min<int64_t>(to, split);
-            CHECK(t->feed(from, mp4.data() + from, static_cast<size_t>(fto - from)) == XC_OK);
-            fed_pre_split += fto - from;
-            ++frag0_fetches;
-            *fetched_pre = true;
-        };
-        // Decoder output has a one-AU holdback until the next AU is consumed; 99 AUs of written PCM
-        // prove all 100 fragment-0 AUs were consumed before staging the fragment-1 cross-page AU.
-        const int64_t frag0_progress = frag0_frames - 1024;
-        for (int it = 0; it < 4000 && !frag0_ready; ++it) {
+        bool suffix_stalled = false;
+        const auto init_deadline = now() + std::chrono::seconds(10);
+        while (now() < init_deadline && !frag0_ready) {
             xc_track_info ti{};
             t->info(&ti);
             CHECK(ti.error == 0);
             CHECK(ti.bytes_resident <= (48ll << 20));
+            if (ti.error != 0) break;
             if (t->orig.first_missing(0, frag0_progress) >= frag0_progress) {
                 frag0_ready = true;
                 break;
             }
-            bool fp = false;
-            pump_pre_split_once(&fp);
-            if (!fp) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            int64_t from = 0, to = 0;
+            if (t->next_fetch(256 * 1024, &from, &to)) {
+                CHECK(from >= 0 && to > from && to <= static_cast<int64_t>(mp4.size()));
+                CHECK(to - from <= 256 * 1024);
+                if (from < split) {
+                    const int64_t fto = std::min<int64_t>(to, split);
+                    CHECK(t->feed(from, mp4.data() + from, static_cast<size_t>(fto - from)) == XC_OK);
+                    fed_pre_split += fto - from;
+                    ++frag0_fetches;
+                    continue;
+                }
+            }
+            const uint64_t p = e.test_current_passes();
+            wake_worker();
+            e.test_wait_current_passes(p + 1, 40);
         }
         if (!frag0_ready) std::printf("  R4 worker fragment 0 not ready (fetches=%d)\n", frag0_fetches);
         CHECK(frag0_ready);
-        // Keep trying to satisfy pre-split requests while the worker parses the moof and reaches AU0;
-        // suffix requests are withheld so AU0 straddles the page boundary as a stalled partial AU.
-        for (int it = 0; it < 120; ++it) {
-            bool fp = false;
-            pump_pre_split_once(&fp);
-            if (!fp) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // Feed the fragment-1 header/prefix up to the page boundary and hold back the AU suffix.
+        const auto stall_deadline = now() + std::chrono::seconds(10);
+        while (now() < stall_deadline && !suffix_stalled) {
+            xc_track_info ti{};
+            t->info(&ti);
+            CHECK(ti.error == 0);
+            if (ti.error != 0) break;
+            int64_t from = 0, to = 0;
+            if (t->next_fetch(256 * 1024, &from, &to)) {
+                CHECK(from >= 0 && to > from && to <= static_cast<int64_t>(mp4.size()));
+                CHECK(to - from <= 256 * 1024);
+                if (from >= split) {
+                    suffix_stalled = true;
+                    break;
+                }
+                const int64_t fto = std::min<int64_t>(to, split);
+                CHECK(t->feed(from, mp4.data() + from, static_cast<size_t>(fto - from)) == XC_OK);
+                fed_pre_split += fto - from;
+                ++frag0_fetches;
+                continue;
+            }
+            const uint64_t p = e.test_current_passes();
+            wake_worker();
+            e.test_wait_current_passes(p + 1, 40);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        if (!suffix_stalled) {
+            xc_track_info tdiag{};
+            t->info(&tdiag);
+            std::printf("  R4 suffix not stalled fetches=%d resident=%lld pre_split=%lld err=%d\n", frag0_fetches,
+                        (long long)tdiag.bytes_resident, (long long)fed_pre_split, (int)tdiag.error);
+        }
+        CHECK(suffix_stalled);
+        // Let one complete worker pass run with the suffix outstanding. Gate the worker inside its
+        // decode/evict pass before sampling the completed-pass counter so an already in-flight pass can
+        // never satisfy the barrier before observing the outstanding suffix.
+        {
+            e.test_worker_gate_arm(true);
+            wake_worker();
+            const bool entered = e.test_wait_worker_gate_entered(2000);
+            const uint64_t p = e.test_current_passes();
+            uint8_t b0 = 0, b1 = 0;
+            const bool prefix_before = t->read_bytes(split - 1, &b0, 1) == 1;
+            const bool suffix_before = t->read_bytes(split, &b1, 1) == 0;  // suffix still outstanding
+            e.test_worker_gate_release();
+            const bool ran = e.test_wait_current_passes(p + 1, 2000);
+            e.test_worker_gate_arm(false);
+            if (!entered || !prefix_before || !suffix_before || !ran) {
+                std::printf("  R4 gate barrier entered=%d prefix=%d suffix_outstanding=%d pass=%d\n",
+                            entered ? 1 : 0, prefix_before ? 1 : 0, suffix_before ? 1 : 0, ran ? 1 : 0);
+            }
+            CHECK(entered);
+            CHECK(prefix_before);
+            CHECK(suffix_before);
+            CHECK(ran);
+            uint8_t ba = 0, bb = 0;
+            const bool prefix_after = t->read_bytes(split - 1, &ba, 1) == 1;
+            const bool suffix_after = t->read_bytes(split, &bb, 1) == 0;
+            CHECK(prefix_after);
+            CHECK(suffix_after);
+        }
         xc_track_info tpartial{};
         t->info(&tpartial);
         CHECK(tpartial.error == 0);
@@ -5436,11 +5500,13 @@ static void test_w3a_fix3_decode() {
         const int64_t lookahead = 60 * 48000;
         bool look_ready = false;
         int look_fetches = 0;
-        for (int it = 0; it < 20000 && !look_ready; ++it) {
+        const auto look_deadline = now() + std::chrono::seconds(15);
+        while (now() < look_deadline && !look_ready) {
             xc_track_info ti{};
             t->info(&ti);
             CHECK(ti.error == 0);
             CHECK(ti.bytes_resident <= (48ll << 20));
+            if (ti.error != 0) break;
             if (t->orig.first_missing(0, lookahead) >= lookahead) {
                 look_ready = true;
                 break;
@@ -5452,7 +5518,9 @@ static void test_w3a_fix3_decode() {
                 ++look_fetches;
                 continue;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const uint64_t p = e.test_current_passes();
+            wake_worker();
+            e.test_wait_current_passes(p + 1, 40);
         }
         if (!look_ready) {
             xc_track_info ti{};
@@ -5465,22 +5533,31 @@ static void test_w3a_fix3_decode() {
         CHECK(look_fetches < 5000);
         // Worker eviction at playhead 0 cannot keep the 49 MiB gap: fragment 1 byte pages are dropped.
         bool frag1_evicted = false;
-        for (int w = 0; w < 2000; ++w) {
+        const auto frag1_deadline = now() + std::chrono::seconds(5);
+        while (now() < frag1_deadline) {
             uint8_t b = 0;
             if (t->read_bytes(ranges[static_cast<size_t>(frag0_aus)].first, &b, 1) == 0) {
                 frag1_evicted = true;
                 break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const uint64_t p = e.test_current_passes();
+            wake_worker();
+            e.test_wait_current_passes(p + 1, 40);
         }
-        if (!frag1_evicted) std::printf("  R4 worker did not evict fragment 1 byte pages\n");
+        if (!frag1_evicted) {
+            xc_track_info ti{};
+            t->info(&ti);
+            std::printf("  R4 worker did not evict fragment 1 byte pages resident=%lld err=%d\n",
+                        (long long)ti.bytes_resident, (int)ti.error);
+        }
         CHECK(frag1_evicted);
         // Seek beyond the decoded 60 s lookahead: worker refetches fragment 1 bytes and decodes forward.
         const int64_t target = 2850ll * 1024;
         CHECK(e.seek(target) == XC_OK);
         std::vector<std::pair<int64_t, int64_t>> fetched_fwd;
         bool fwd_ready = false;
-        for (int it = 0; it < 20000 && !fwd_ready; ++it) {
+        const auto fwd_deadline = now() + std::chrono::seconds(15);
+        while (now() < fwd_deadline && !fwd_ready) {
             int64_t from = 0, to = 0;
             const bool fetched = t->next_fetch(256 * 1024, &from, &to);
             if (fetched) {
@@ -5492,11 +5569,16 @@ static void test_w3a_fix3_decode() {
             t->info(&ti);
             CHECK(ti.error == 0);
             CHECK(ti.bytes_resident <= (48ll << 20));
+            if (ti.error != 0) break;
             if (t->orig.first_missing(target, target + 960) >= target + 960) {
                 fwd_ready = true;
                 break;
             }
-            if (!fetched) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!fetched) {
+                const uint64_t p = e.test_current_passes();
+                wake_worker();
+                e.test_wait_current_passes(p + 1, 40);
+            }
         }
         if (!fwd_ready) std::printf("  R4 worker forward refetch failed (fetches=%zu)\n", fetched_fwd.size());
         CHECK(fwd_ready);
@@ -5506,11 +5588,38 @@ static void test_w3a_fix3_decode() {
         }
         CHECK(!fetched_fwd.empty() && fwd_refetched_frag1);
         CHECK(fetched_fwd.size() < 500);
-        // Seek back to zero: worker evicted fragment 0 bytes at the far playhead, so it must refetch them.
+        // Explicitly establish both compressed-byte and PCM eviction of the beginning before seeking back.
+        bool frag0_bytes_evicted = false;
+        bool pcm0_evicted = false;
+        const auto ev_deadline = now() + std::chrono::seconds(10);
+        while (now() < ev_deadline) {
+            xc_track_info ti{};
+            t->info(&ti);
+            CHECK(ti.error == 0);
+            CHECK(ti.bytes_resident <= (48ll << 20));
+            uint8_t b0 = 0;
+            frag0_bytes_evicted = t->read_bytes(ranges.front().first, &b0, 1) == 0;
+            pcm0_evicted = t->orig.first_missing(0, 4800) < 4800;
+            if (frag0_bytes_evicted && pcm0_evicted) break;
+            const uint64_t p = e.test_current_passes();
+            wake_worker();
+            e.test_wait_current_passes(p + 1, 40);
+        }
+        if (!frag0_bytes_evicted || !pcm0_evicted) {
+            xc_track_info ti{};
+            t->info(&ti);
+            std::printf("  R4 eviction not established bytes=%d pcm=%d resident=%lld err=%d\n",
+                        frag0_bytes_evicted ? 1 : 0, pcm0_evicted ? 1 : 0, (long long)ti.bytes_resident,
+                        (int)ti.error);
+        }
+        CHECK(frag0_bytes_evicted);
+        CHECK(pcm0_evicted);
+        // Seek back to zero: the worker must refetch fragment-zero ranges (not just any range).
         CHECK(e.seek(0) == XC_OK);
         std::vector<std::pair<int64_t, int64_t>> fetched_back;
         bool back_ready = false;
-        for (int it = 0; it < 20000 && !back_ready; ++it) {
+        const auto back_deadline = now() + std::chrono::seconds(15);
+        while (now() < back_deadline && !back_ready) {
             int64_t from = 0, to = 0;
             const bool fetched = t->next_fetch(256 * 1024, &from, &to);
             if (fetched) {
@@ -5522,17 +5631,30 @@ static void test_w3a_fix3_decode() {
             t->info(&ti);
             CHECK(ti.error == 0);
             CHECK(ti.bytes_resident <= (48ll << 20));
+            if (ti.error != 0) break;
             if (t->orig.first_missing(0, 4800) >= 4800) {
                 back_ready = true;
                 break;
             }
-            if (!fetched) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!fetched) {
+                const uint64_t p = e.test_current_passes();
+                wake_worker();
+                e.test_wait_current_passes(p + 1, 40);
+            }
         }
         if (!back_ready) std::printf("  R4 worker backward refetch failed (fetches=%zu)\n", fetched_back.size());
         CHECK(back_ready);
         bool back_refetched_frag0 = false;
         for (const auto& rg : fetched_back) {
-            if (intersects_any(ranges, rg.first, rg.second)) back_refetched_frag0 = true;
+            bool hits_frag0 = false;
+            for (int i = 0; i < frag0_aus; ++i) {
+                if (rg.first < ranges[static_cast<size_t>(i)].second &&
+                    rg.second > ranges[static_cast<size_t>(i)].first) {
+                    hits_frag0 = true;
+                    break;
+                }
+            }
+            if (hits_frag0) back_refetched_frag0 = true;
         }
         CHECK(!fetched_back.empty() && back_refetched_frag0);
         CHECK(fetched_back.size() < 500);

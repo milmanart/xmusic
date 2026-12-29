@@ -2286,10 +2286,12 @@ static void test_ogg_opus_timeline() {
                 Bytes b = f0.bytes;
                 set_granule(b, offs[2], 0x8000000000000000ull);
                 CHECK(write_bytes(cpath, b));
-                LocalReader r;
-                CHECK(r.open_private(cpath.c_str(), static_cast<int64_t>(b.size())) == LocalStatus::Ok);
-                OggStream vs;
-                CHECK(ogg_parse_stream(r, 2, &vs) == LocalStatus::Invalid);
+                {
+                    LocalReader r;
+                    CHECK(r.open_private(cpath.c_str(), static_cast<int64_t>(b.size())) == LocalStatus::Ok);
+                    OggStream vs;
+                    CHECK(ogg_parse_stream(r, 2, &vs) == LocalStatus::Invalid);
+                }
                 expect_open(b, LocalStatus::Invalid);
             }
         }
@@ -3596,10 +3598,10 @@ static void test_local_handoff_and_delete() {
             Bytes long_wav = build_wav(long_pcm.data(), 2, 48000, static_cast<int>(long_frames), 16, 1);
             const std::wstring long_path = tmp.file(L"seek_fresh.wav");
             CHECK(write_bytes(long_path, long_wav));
-            Engine e(48000, 0);
-            auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), long_path,
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), long_path,
                                                static_cast<int64_t>(long_wav.size()), kDecoderWav);
-            auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+            auto nxt = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
             xc_track_info ci{}, ni{};
             bool ready = false;
             for (int i = 0; i < 15000; ++i) {
@@ -3616,15 +3618,15 @@ static void test_local_handoff_and_delete() {
             const int64_t target = 4 * 48000;
             CHECK(cur->orig.first_missing(target, target + 4800) == target);
             local_test::sticky_read_gate_arm(true);
-            e.set_next(nxt);
+            e->set_next(nxt);
             CHECK(local_test::sticky_read_gate_wait_entered(5000));
             const uint64_t next_gen_before = nxt->op_generation();
             local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
-            e.set_track(cur, 0);
+            e->set_track(cur, 0);
             CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
             CHECK(cur->orig.first_missing(0, 960) == 0);
             CHECK(cur->orig.first_missing(target, target + 4800) == target);
-            CHECK(e.seek(target) == XC_OK);
+            CHECK(e->seek(target) == XC_OK);
             CHECK(nxt->op_generation() != next_gen_before);
             CHECK(local_test::sticky_read_gate_entered());  // next I/O still outstanding, not released/replaced
             local_test::decode_dispatch_gate_release();
@@ -3670,9 +3672,9 @@ static void test_local_handoff_and_delete() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             CHECK(nf.error == 0);
-            e.stop();
-            e.set_track(nullptr, 0);
-            e.set_next(nullptr);
+            e->stop();
+            e->set_track(nullptr, 0);
+            e->set_next(nullptr);
         }
         CHECK(local_test::active_readers() == 0);
         {
@@ -3685,9 +3687,9 @@ static void test_local_handoff_and_delete() {
             Bytes lwav = build_wav(lpcm.data(), 1, long_rate, long_rate * long_sec, 16, 1);
             const std::wstring lpath = tmp.file(L"evict_next.wav");
             CHECK(write_bytes(lpath, lwav));
-            Engine e(48000, 0);
-            auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
-            auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), lpath,
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
+            auto nxt = std::make_shared<Track>(e->next_track_id(), e->shared(), lpath,
                                                static_cast<int64_t>(lwav.size()), kDecoderWav);
             xc_track_info ci{}, ni{};
             bool ready = false;
@@ -3706,22 +3708,22 @@ static void test_local_handoff_and_delete() {
             std::vector<int16_t> marker(960 * 2, 1234);
             CHECK(nxt->orig.write(marker_off, marker.data(), 960));
             CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
-            e.set_track(cur, 0);
+            e->set_track(cur, 0);
             local_test::decode_evict_gate_arm(true, kRoleNext);
-            e.set_next(nxt);
+            e->set_next(nxt);
             CHECK(local_test::decode_evict_gate_wait_entered(5000));
-            CHECK(e.seek(0) == XC_OK);  // invalidates the paused next-slot snapshot
-            e.set_next(nullptr);
+            CHECK(e->seek(0) == XC_OK);  // invalidates the paused next-slot snapshot
+            e->set_next(nullptr);
             local_test::decode_evict_gate_release();
             local_test::decode_evict_gate_arm(false, kRoleNext);
             CHECK(nxt->op_role() == kRoleNone);
-            const uint64_t passes_before = e.test_decoder_passes();
-            CHECK(e.test_wait_decoder_passes(passes_before + 1, 3000));
+            const uint64_t passes_before = e->test_decoder_passes();
+            CHECK(e->test_wait_decoder_passes(passes_before + 1, 3000));
             CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);  // stale eviction skipped
             nxt->info(&ni);
             CHECK(ni.error == 0);
-            e.stop();
-            e.set_track(nullptr, 0);
+            e->stop();
+            e->set_track(nullptr, 0);
         }
         CHECK(local_test::active_readers() == 0);
         // Shutdown during an in-progress long local decode read: shared cancel aborts the actual blocked read
@@ -3764,8 +3766,8 @@ static void test_local_handoff_and_delete() {
         {
             const auto s1 = std::chrono::steady_clock::now();
             {
-                Engine e(48000, 0);
-                auto nt = std::make_shared<Track>(e.next_track_id(), e.shared(), bp,
+                auto e = std::make_unique<Engine>(48000, 0);
+                auto nt = std::make_shared<Track>(e->next_track_id(), e->shared(), bp,
                                                   static_cast<int64_t>(bigwav.size()), kDecoderWav);
                 xc_track_info ti{};
                 for (int i = 0; i < 15000; ++i) {
@@ -3775,7 +3777,7 @@ static void test_local_handoff_and_delete() {
                 }
                 CHECK(ti.header_ready == 1 && ti.error == 0);
                 local_test::pending_io_gate_arm(true);
-                e.set_next(nt);
+                e->set_next(nt);
                 CHECK(local_test::pending_io_gate_wait_entered(5000));
                 // Engine destructor cancels the pending next-slot read and joins both decoder workers.
             }
