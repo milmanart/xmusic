@@ -78,7 +78,8 @@ object DefaultWindowsShellPort : WindowsShellPort {
         if (!isSupported) return false
         return runCatching {
             if (Advapi32Util.registryKeyExists(WinReg.HKEY_CURRENT_USER, keyPath)) {
-                Advapi32Util.registryDeleteKeyTree(WinReg.HKEY_CURRENT_USER, keyPath)
+                // The xMusic uninstall key owns only values (no subkeys), so a plain key delete is sufficient.
+                Advapi32Util.registryDeleteKey(WinReg.HKEY_CURRENT_USER, keyPath)
             }
             true
         }.getOrDefault(false)
