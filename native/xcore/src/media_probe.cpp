@@ -260,7 +260,7 @@ bool is_reserved_component(const std::wstring& comp) {
     return false;
 }
 
-bool path_form_allowed(const wchar_t* path, size_t len, std::wstring* normalized_out) {
+bool literal_path_allowed(const wchar_t* path, size_t len, std::wstring* normalized_out) {
     if (len == 0 || len > 32767) return false;
     // Reject UNC, device namespaces, root-relative and drive-relative forms before touching the filesystem.
     if (!((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'))) return false;
@@ -298,6 +298,44 @@ bool path_form_allowed(const wchar_t* path, size_t len, std::wstring* normalized
         seg = slash + 1;
     }
     *normalized_out = norm;
+    return true;
+}
+
+// Expand 8.3 short components (e.g. C:\Users\RUNNER~1\... on hosted Windows runners) to the canonical
+// long form so final_path_of()/handle identity comparisons see the same spelling. For a missing leaf,
+// resolve the deepest existing parent and append the remaining components unchanged. Never follows
+// reparse points itself: walk_parent_chain() below still pins/checks every expanded directory.
+std::wstring long_path_or_original(const std::wstring& norm) {
+    std::wstring probe = norm;
+    std::wstring suffix;
+    for (;;) {
+        std::vector<wchar_t> buf(32768, 0);
+        const DWORD n = GetLongPathNameW(probe.c_str(), buf.data(), static_cast<DWORD>(buf.size()));
+        if (n > 0 && n < buf.size()) {
+            std::wstring result(buf.data(), n);
+            for (auto& ch : result) {
+                if (ch == L'/') ch = L'\\';
+            }
+            if (!suffix.empty()) result += suffix;
+            return result;
+        }
+        if (probe.size() <= 3) break;
+        const size_t slash = probe.find_last_of(L'\\');
+        if (slash == std::wstring::npos || slash < 2) break;
+        suffix = probe.substr(slash) + suffix;
+        probe = (slash == 2) ? probe.substr(0, 3) : probe.substr(0, slash);
+    }
+    return norm;
+}
+
+bool path_form_allowed(const wchar_t* path, size_t len, std::wstring* normalized_out) {
+    std::wstring norm;
+    if (!literal_path_allowed(path, len, &norm)) return false;
+    const std::wstring expanded = long_path_or_original(norm);
+    std::wstring final_norm;
+    // The canonical spelling must still be a drive-absolute, component-valid path.
+    if (!literal_path_allowed(expanded.c_str(), expanded.size(), &final_norm)) return false;
+    *normalized_out = final_norm;
     return true;
 }
 

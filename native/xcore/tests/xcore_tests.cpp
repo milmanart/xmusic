@@ -3468,6 +3468,44 @@ static int run_hidden_cmd(const std::wstring& cmdline) {
     return static_cast<int>(code);
 }
 
+// Hosted Windows runners expose TEMP through an 8.3 short spelling (for example C:\Users\RUNNER~1\...).
+// The cached probe/reader must canonicalize that spelling to the long path instead of rejecting valid files.
+static void test_cached_probe_short_path_aliases() {
+    using namespace xc;
+    using namespace testmedia;
+    wchar_t tmp[MAX_PATH];
+    const DWORD tn = GetTempPathW(MAX_PATH, tmp);
+    CHECK(tn > 0 && tn < MAX_PATH);
+    if (tn == 0 || tn >= MAX_PATH) return;
+    const std::wstring root = std::wstring(tmp, tn) + L"xmusic-short-" + std::to_wstring(GetCurrentProcessId());
+    const bool made = CreateDirectoryW(root.c_str(), nullptr) != 0;
+    const DWORD err = made ? 0 : GetLastError();
+    CHECK(made || err == ERROR_ALREADY_EXISTS);
+    if (!made && err != ERROR_ALREADY_EXISTS) return;
+    const std::wstring file = root + L"\\tone-短.webm";
+    const auto bytes = probe_webm(false, false, false);
+    CHECK(probe_write_file(file, bytes));
+    std::vector<std::wstring> spellings{file};
+    std::vector<wchar_t> short_buf(32768, 0);
+    const DWORD sn = GetShortPathNameW(file.c_str(), short_buf.data(), static_cast<DWORD>(short_buf.size()));
+    if (sn > 0 && sn < short_buf.size()) {
+        std::wstring short_file(short_buf.data(), sn);
+        if (short_file != file) spellings.push_back(short_file);
+    }
+    for (const auto& p : spellings) {
+        LocalReader reader;
+        CHECK(reader.open_private(p.c_str(), static_cast<int64_t>(bytes.size())) == LocalStatus::Ok);
+        xc_media_probe out{};
+        CHECK(xc_probe_cached_audio(p.c_str(), static_cast<int64_t>(bytes.size()), &out) == kProbeOk);
+        CHECK(out.kind == kDecoderWebmOpus && out.rate == 48000 && out.channels == 2 && out.frames48 == 2880);
+        const std::wstring missing = p.substr(0, p.find_last_of(L'\\') + 1) + L"missing-short-probe.webm";
+        xc_media_probe absent{};
+        CHECK(xc_probe_cached_audio(missing.c_str(), 16, &absent) == kProbeIo);
+    }
+    DeleteFileW(file.c_str());
+    RemoveDirectoryW(root.c_str());
+}
+
 static void test_media_probe_native() {
     using namespace xc;
     using namespace testmedia;
@@ -6801,6 +6839,9 @@ int main() {
     test_w3a_fix3_parser();
     test_mp4_fragment_integrity();
     test_mp4_sparse_co64();
+#if defined(_WIN32)
+    test_cached_probe_short_path_aliases();
+#endif
     test_media_probe_native();
     test_mf_unavailable();
     test_aac_seek_and_drain();
