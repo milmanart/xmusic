@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 #include "adts_index.h"
@@ -43,6 +46,17 @@ std::atomic<int64_t> g_test_index_peak{0};
 std::atomic<int> g_test_miniaudio_fail_mask{0};
 std::atomic<bool> g_test_fail_track_store{false};
 std::atomic<bool> g_test_fail_playback{false};
+std::atomic<bool> g_test_fail_read_after_open{false};
+std::atomic<bool> g_test_fail_miniaudio_alloc{false};
+std::atomic<int64_t> g_test_vorbis_reads{0};
+std::atomic<int64_t> g_test_ogg_pages_loaded{0};
+std::atomic<int64_t> g_test_tracks_destroyed{0};
+std::atomic<bool> g_test_prepare_gate_armed{false};
+std::atomic<bool> g_test_prepare_gate_entered{false};
+std::atomic<bool> g_test_prepare_gate_release{false};
+std::atomic<bool> g_test_read_gate_armed{false};
+std::atomic<bool> g_test_read_gate_entered{false};
+std::atomic<bool> g_test_read_gate_release{false};
 #else
 inline void local_test_unused_() {}
 #endif
@@ -112,6 +126,8 @@ inline int64_t floor_frames48(int64_t src_frames, int rate) {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 void local_test_vorbis_opened() { stat_vorbis(1); }
 void local_test_vorbis_closed() { stat_vorbis(-1); }
+void local_test_vorbis_read() { g_test_vorbis_reads.fetch_add(1, std::memory_order_relaxed); }
+void local_test_ogg_page_loaded() { g_test_ogg_pages_loaded.fetch_add(1, std::memory_order_relaxed); }
 void local_test_index_add(int64_t bytes) {
     if (bytes <= 0) return;
     const int64_t cur = g_test_index_current.fetch_add(bytes, std::memory_order_relaxed) + bytes;
@@ -129,6 +145,9 @@ bool local_test_take_track_store_failure() {
 bool local_test_take_playback_failure() {
     return g_test_fail_playback.exchange(false, std::memory_order_acq_rel);
 }
+bool local_test_take_read_failure_after_open() {
+    return g_test_fail_read_after_open.exchange(false, std::memory_order_acq_rel);
+}
 namespace local_test {
 void reset_stats() {
     g_test_active_readers.store(0, std::memory_order_relaxed);
@@ -142,6 +161,17 @@ void reset_stats() {
     g_test_miniaudio_fail_mask.store(0, std::memory_order_relaxed);
     g_test_fail_track_store.store(false, std::memory_order_relaxed);
     g_test_fail_playback.store(false, std::memory_order_relaxed);
+    g_test_fail_read_after_open.store(false, std::memory_order_relaxed);
+    g_test_fail_miniaudio_alloc.store(false, std::memory_order_relaxed);
+    g_test_vorbis_reads.store(0, std::memory_order_relaxed);
+    g_test_ogg_pages_loaded.store(0, std::memory_order_relaxed);
+    g_test_tracks_destroyed.store(0, std::memory_order_relaxed);
+    g_test_prepare_gate_armed.store(false, std::memory_order_relaxed);
+    g_test_prepare_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_prepare_gate_release.store(false, std::memory_order_relaxed);
+    g_test_read_gate_armed.store(false, std::memory_order_relaxed);
+    g_test_read_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_read_gate_release.store(false, std::memory_order_relaxed);
     set_vorbis_selftest_failure(false);
 }
 int active_readers() { return g_test_active_readers.load(std::memory_order_relaxed); }
@@ -158,6 +188,52 @@ void set_miniaudio_backend_failure(int kind, bool on) {
 }
 void fail_next_track_store_init(bool on) { g_test_fail_track_store.store(on, std::memory_order_release); }
 void fail_next_local_playback(bool on) { g_test_fail_playback.store(on, std::memory_order_release); }
+void fail_next_read_after_open(bool on) { g_test_fail_read_after_open.store(on, std::memory_order_release); }
+void fail_next_miniaudio_alloc(bool on) { g_test_fail_miniaudio_alloc.store(on, std::memory_order_release); }
+int64_t vorbis_reads() { return g_test_vorbis_reads.load(std::memory_order_relaxed); }
+int64_t ogg_pages_loaded() { return g_test_ogg_pages_loaded.load(std::memory_order_relaxed); }
+void count_track_destroyed() { g_test_tracks_destroyed.fetch_add(1, std::memory_order_relaxed); }
+int64_t tracks_destroyed() { return g_test_tracks_destroyed.load(std::memory_order_relaxed); }
+void prepare_gate_arm(bool on) {
+    g_test_prepare_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_prepare_gate_release.store(false, std::memory_order_relaxed);
+    g_test_prepare_gate_armed.store(on, std::memory_order_release);
+}
+bool prepare_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_prepare_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void prepare_gate_release() { g_test_prepare_gate_release.store(true, std::memory_order_release); }
+bool prepare_gate_entered() { return g_test_prepare_gate_entered.load(std::memory_order_acquire); }
+bool prepare_gate_reach(const std::atomic<bool>& cancel_prepare, const std::atomic<bool>& cancel_shared) {
+    if (!g_test_prepare_gate_armed.exchange(false, std::memory_order_acq_rel)) return true;
+    g_test_prepare_gate_entered.store(true, std::memory_order_release);
+    while (!g_test_prepare_gate_release.load(std::memory_order_acquire) &&
+           !cancel_prepare.load(std::memory_order_acquire) && !cancel_shared.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_test_prepare_gate_entered.store(false, std::memory_order_release);
+    return !cancel_prepare.load(std::memory_order_acquire) && !cancel_shared.load(std::memory_order_acquire);
+}
+void read_gate_arm(bool on) {
+    g_test_read_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_read_gate_release.store(false, std::memory_order_relaxed);
+    g_test_read_gate_armed.store(on, std::memory_order_release);
+}
+bool read_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_read_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void read_gate_release() { g_test_read_gate_release.store(true, std::memory_order_release); }
+bool read_gate_entered() { return g_test_read_gate_entered.load(std::memory_order_acquire); }
 }  // namespace local_test
 #endif
 
@@ -172,6 +248,9 @@ struct LocalReader::Impl {
     int64_t map_bytes = 0;
     const std::atomic<bool>* cancel_prepare = nullptr;
     const std::atomic<bool>* cancel_shared = nullptr;
+    const std::atomic<uint64_t>* work_gen = nullptr;
+    uint64_t work_gen_expected = 0;
+    bool test_fail_next_read = false;
     std::mutex io_mu;
     std::vector<uint8_t> cache;
     int64_t cache_off = 0;
@@ -598,10 +677,15 @@ LocalStatus parse_mp3(LocalReader& r, Mp3Info* out) {
                         if (off + 4 > avail) return LocalStatus::Invalid;
                         off += 4;
                     }
+                    // dr_mp3 requires at least one extension byte after the Xing/Info fields before it will
+                    // recognize and skip the metadata frame (miniaudio.h:95998-96000). Reject exact-fit frames
+                    // where there is no room for that byte: otherwise G counts the frame as metadata while
+                    // dr_mp3 keeps it as an extra leading audio frame and trims inconsistently.
+                    if (off >= avail) return LocalStatus::Invalid;
                     // dr_mp3 applies LAME delay/padding only when the full 36-byte extension fits inside the
                     // Xing/Info frame (frameBytes >= LAME_start + 36). Reject an incomplete nonzero extension
                     // instead of letting the parser trim while dr_mp3 keeps the metadata frame.
-                    if (off < avail && p[off] != 0) {
+                    if (p[off] != 0) {
                         if (off + 36 > avail) return LocalStatus::Invalid;
                         const int delay = (static_cast<int>(p[off + 21]) << 4 | (p[off + 22] >> 4)) + (528 + 1);
                         int padding = ((static_cast<int>(p[off + 22]) & 0x0F) << 8 | p[off + 23]) - (528 + 1);
@@ -705,6 +789,7 @@ public:
         if (failed_) return last_error_;
         if (!inited_) return LocalStatus::Invalid;
         if (frame48 < 0) return LocalStatus::Error;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         if (frame48 > declared48_) {
             pos48_ = declared48_;
             return LocalStatus::Eof;
@@ -729,10 +814,14 @@ public:
         const int64_t raw_target = trim_start_ + start;
         if (raw_target < 0 || raw_target > INT64_MAX / 2) return LocalStatus::Error;
         io_failed_ = false;
+        cancelled_ = false;
+        alloc_failed_ = false;
         const ma_result r = ma_decoder_seek_to_pcm_frame(&dec_, static_cast<ma_uint64>(raw_target));
-        if (r != MA_SUCCESS) {
-            return fail(io_failed_ ? LocalStatus::Io : LocalStatus::Error);
-        }
+        // Recorded I/O/cancellation failures take precedence over miniaudio's generic result code.
+        if (cancelled_ || reader_.cancelled()) return LocalStatus::Cancelled;
+        if (io_failed_) return fail(LocalStatus::Io);
+        if (alloc_failed_ || r == MA_OUT_OF_MEMORY) return fail(LocalStatus::Runtime);
+        if (r != MA_SUCCESS) return fail(LocalStatus::Error);
         raw_next_ = raw_target;
         src_base_ = start;
         src_buf_.clear();
@@ -747,6 +836,7 @@ public:
         if (produced) *produced = 0;
         if (failed_) return last_error_;
         if (!inited_ || !stereo) return LocalStatus::Error;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         if (pos48_ >= declared48_) return LocalStatus::Eof;
         if (frames == 0) return LocalStatus::Ok;
         size_t want = frames;
@@ -755,6 +845,7 @@ public:
         if (want > 4096) want = 4096;  // bounded work per read call
         size_t out = 0;
         while (out < want) {
+            if (reader_.cancelled()) return LocalStatus::Cancelled;
             const int64_t f = pos48_ + static_cast<int64_t>(out);
             const int64_t u = (f * static_cast<int64_t>(rate_)) / 48000;
             const int64_t need_min = std::max<int64_t>(0, u - AbsolutePcmResampler::kHalfTaps - 1);
@@ -764,16 +855,22 @@ public:
                 if (drop > 0) drop_frames(drop);
             }
             while (!src_eof_ && src_base_ + src_count_ <= need_max && src_count_ < 8192) {
+                if (reader_.cancelled()) return LocalStatus::Cancelled;
                 if (src_head_ >= 2048) compact_source();
                 const size_t chunk = 2048;
                 int16_t raw_tmp[chunk * 2];
                 ma_uint64 got = 0;
                 io_failed_ = false;
+                cancelled_ = false;
+                alloc_failed_ = false;
                 const ma_result res = ma_decoder_read_pcm_frames(&dec_, raw_tmp, static_cast<ma_uint64>(chunk), &got);
                 if (got > chunk) got = chunk;
-                if (res != MA_SUCCESS && res != MA_AT_END) {
-                    return fail(io_failed_ ? LocalStatus::Io : LocalStatus::Error);
-                }
+                // I/O failure has precedence even when miniaudio reports MA_AT_END/zero frames (dr_wav ignores
+                // the read callback's error result), and cancellation is never a format/EOF condition.
+                if (cancelled_ || reader_.cancelled()) return LocalStatus::Cancelled;
+                if (io_failed_) return fail(LocalStatus::Io);
+                if (alloc_failed_ || res == MA_OUT_OF_MEMORY) return fail(LocalStatus::Runtime);
+                if (res != MA_SUCCESS && res != MA_AT_END) return fail(LocalStatus::Error);
                 if (got == 0) {
                     src_eof_ = true;
                     break;
@@ -898,15 +995,29 @@ private:
             ma_decoder_config_init(ma_format_s16, static_cast<ma_uint32>(channels), static_cast<ma_uint32>(rate));
         cfg.encodingFormat = enc;
         cfg.seekPointCount = seek_points ? 64 : 0;
+        cfg.allocationCallbacks.pUserData = this;
+        cfg.allocationCallbacks.onMalloc = &MaBackend::alloc_cb;
+        cfg.allocationCallbacks.onRealloc = &MaBackend::realloc_cb;
+        cfg.allocationCallbacks.onFree = &MaBackend::free_cb;
         io_failed_ = false;
+        cancelled_ = false;
+        alloc_failed_ = false;
         const ma_result r = ma_decoder_init(&MaBackend::read_cb, &MaBackend::seek_cb, this, &cfg, &dec_);
-        if (r != MA_SUCCESS) return LocalStatus::Invalid;
+        if (r != MA_SUCCESS) {
+            if (cancelled_ || reader_.cancelled()) return LocalStatus::Cancelled;
+            if (io_failed_) return LocalStatus::Io;
+            if (alloc_failed_ || r == MA_OUT_OF_MEMORY) return LocalStatus::Runtime;
+            return LocalStatus::Invalid;
+        }
         inited_ = true;
         // Verify the decoder's native input format matches the validated container header.
         ma_format in_fmt = ma_format_unknown;
         ma_uint32 in_ch = 0, in_rate = 0;
         if (ma_data_source_get_data_format(dec_.pBackend, &in_fmt, &in_ch, &in_rate, nullptr, 0) != MA_SUCCESS) {
             uninit();
+            if (cancelled_ || reader_.cancelled()) return LocalStatus::Cancelled;
+            if (io_failed_) return LocalStatus::Io;
+            if (alloc_failed_) return LocalStatus::Runtime;
             return LocalStatus::Invalid;
         }
         if (static_cast<int>(in_ch) != channels || static_cast<int>(in_rate) != rate) {
@@ -915,6 +1026,32 @@ private:
         }
         return seek(0);
     }
+
+    static void* alloc_cb(size_t sz, void* user) {
+        auto* self = static_cast<MaBackend*>(user);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        if (g_test_fail_miniaudio_alloc.exchange(false, std::memory_order_acq_rel)) {
+            if (self) self->alloc_failed_ = true;
+            return nullptr;
+        }
+#endif
+        void* p = std::malloc(sz);
+        if (!p && self) self->alloc_failed_ = true;
+        return p;
+    }
+    static void* realloc_cb(void* p, size_t sz, void* user) {
+        auto* self = static_cast<MaBackend*>(user);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        if (g_test_fail_miniaudio_alloc.exchange(false, std::memory_order_acq_rel)) {
+            if (self) self->alloc_failed_ = true;
+            return nullptr;
+        }
+#endif
+        void* q = std::realloc(p, sz);
+        if (!q && self) self->alloc_failed_ = true;
+        return q;
+    }
+    static void free_cb(void* p, void*) { std::free(p); }
 
     static ma_result read_cb(ma_decoder* d, void* out, size_t bytes, size_t* got) {
         auto* self = static_cast<MaBackend*>(d->pUserData);
@@ -926,7 +1063,8 @@ private:
         if (static_cast<int64_t>(want) > remain) want = static_cast<size_t>(remain);
         if (want == 0) return MA_AT_END;
         if (!self->reader_.read_at(self->view_start_ + self->view_pos_, out, want)) {
-            self->io_failed_ = true;
+            if (self->reader_.cancelled()) self->cancelled_ = true;
+            else self->io_failed_ = true;
             return MA_ERROR;
         }
         self->view_pos_ += static_cast<int64_t>(want);
@@ -968,6 +1106,8 @@ private:
     bool failed_ = false;
     LocalStatus last_error_ = LocalStatus::Ok;
     bool io_failed_ = false;
+    bool cancelled_ = false;
+    bool alloc_failed_ = false;
     ma_decoder dec_{};
     bool inited_ = false;
 };
@@ -998,6 +1138,7 @@ public:
     LocalStatus seek(int64_t frame48) override {
         if (!idx_) return LocalStatus::Invalid;
         if (frame48 < 0) return LocalStatus::Error;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         if (frame48 > idx_->frames48) {
             pos_ = idx_->frames48;
             return LocalStatus::Eof;
@@ -1023,6 +1164,10 @@ public:
             }
             configured_instance_ = inst;
         }
+        if (reader_.cancelled()) {
+            configured_ = false;
+            return LocalStatus::Cancelled;
+        }
         configured_ = true;
         error_ = LocalStatus::Ok;
         pending_clear();
@@ -1047,6 +1192,7 @@ public:
     LocalStatus read(int16_t* stereo, size_t frames, size_t* produced) override {
         if (produced) *produced = 0;
         if (!idx_ || !stereo) return LocalStatus::Error;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         const int64_t length = idx_->frames48;
         if (pos_ >= length) return LocalStatus::Eof;
         if (frames == 0) return LocalStatus::Ok;
@@ -1064,6 +1210,10 @@ public:
         size_t out_frames = 0;
         int guard = 0;
         while (out_frames < want && guard++ < 256) {
+            if (reader_.cancelled()) {
+                error_ = LocalStatus::Cancelled;
+                return LocalStatus::Cancelled;
+            }
             if (!fill(ctx)) {
                 if (error_ != LocalStatus::Ok) return error_;
                 break;
@@ -1179,6 +1329,10 @@ private:
     bool fill(DecoderContext* ctx) {
         // Decode bounded AUs until at least one block is queued (or finished).
         for (int step = 0; step < 8; ++step) {
+            if (reader_.cancelled()) {
+                error_ = LocalStatus::Cancelled;
+                return false;
+            }
             if (pending_frames() >= 960) return true;
             if (finished_) return true;
             if (next_au_ < 0 || next_au_ >= idx_->frame_count) {
@@ -1200,7 +1354,7 @@ private:
             }
             au_bytes_.resize(f.payload_size);
             if (!reader_.read_at(f.payload_offset, au_bytes_.data(), f.payload_size)) {
-                error_ = LocalStatus::Io;
+                error_ = reader_.cancelled() ? LocalStatus::Cancelled : LocalStatus::Io;
                 return false;
             }
             std::vector<int16_t> chunk;
@@ -1269,6 +1423,7 @@ public:
     LocalStatus seek(int64_t frame48) override {
         if (!dec_) return LocalStatus::Invalid;
         if (frame48 < 0) return LocalStatus::Error;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         if (frame48 > length_) {
             pos48_ = length_;
             return LocalStatus::Eof;
@@ -1279,12 +1434,17 @@ public:
     LocalStatus read(int16_t* stereo, size_t frames, size_t* produced) override {
         if (produced) *produced = 0;
         if (!dec_ || !stereo) return LocalStatus::Error;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         if (pos48_ >= length_) return LocalStatus::Eof;
         if (frames == 0) return LocalStatus::Ok;
         const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(frames), length_ - pos48_));
         size_t out = 0;
         int guard = 0;
         while (out < want && guard++ < 2048) {
+            if (reader_.cancelled()) {
+                error_ = LocalStatus::Cancelled;
+                return LocalStatus::Cancelled;
+            }
             const int avail = pcm_frames_ - pcm_pos_;
             if (avail > 0) {
                 const size_t take = std::min<size_t>(static_cast<size_t>(avail), want - out);
@@ -1327,6 +1487,7 @@ private:
     }
 
     LocalStatus position_at(int64_t frame48) {
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         pos48_ = frame48;
         error_ = LocalStatus::Ok;
         clear_pcm();
@@ -1356,7 +1517,7 @@ private:
         }
         const OggSeekAnchor& a = stream_.anchors[lo > 0 ? lo - 1 : 0];
         if (!pr_->reset_anchor(a)) {
-            error_ = LocalStatus::Io;
+            error_ = reader_.cancelled() ? LocalStatus::Cancelled : LocalStatus::Io;
             return error_;
         }
         cur_raw_ = a.sample;
@@ -1366,6 +1527,10 @@ private:
 
     bool decode_next() {
         if (eof_) return false;
+        if (reader_.cancelled()) {
+            error_ = LocalStatus::Cancelled;
+            return false;
+        }
         if (cur_raw_ >= info_.normalized_final_granule) {
             eof_ = true;
             return false;
@@ -1373,10 +1538,15 @@ private:
         bool have_packet = pending_packet_;
         pending_packet_ = false;
         for (int tries = 0; tries < 100000; ++tries) {
+            if (reader_.cancelled()) {
+                error_ = LocalStatus::Cancelled;
+                return false;
+            }
             if (!have_packet) {
                 bool io = false;
                 if (!pr_->next(&pkt_, 1u << 20, &io)) {
-                    if (io) error_ = LocalStatus::Io;
+                    if (reader_.cancelled()) error_ = LocalStatus::Cancelled;
+                    else if (io) error_ = LocalStatus::Io;
                     else if (cur_raw_ < info_.normalized_final_granule) error_ = LocalStatus::Invalid;
                     eof_ = true;
                     return false;
@@ -1395,8 +1565,8 @@ private:
             }
             const int got = opus_decode_float(dec_, pkt_.data(), static_cast<opus_int32>(pkt_.size()),
                                               pcm_f32_.data(), 5760, 0);
-            if (got <= 0 || got != dur) {
-                error_ = LocalStatus::Invalid;
+                if (got <= 0 || got != dur) {
+                error_ = reader_.cancelled() ? LocalStatus::Cancelled : LocalStatus::Invalid;
                 return false;
             }
             if (gain_ != 1.0) {
@@ -1455,10 +1625,15 @@ public:
 
     LocalStatus open() {
         if (!vorbis_compiled()) return LocalStatus::Unsupported;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         const uint8_t* data = nullptr;
         size_t len = 0;
         LocalStatus ms = reader_.map_readonly(&data, &len);
         if (ms != LocalStatus::Ok) return ms;
+        if (reader_.cancelled()) {
+            reader_.unmap();
+            return LocalStatus::Cancelled;
+        }
         int rate = 0, ch = 0;
         int64_t total = 0;
         VorbisResult vst = VorbisResult::Invalid;
@@ -1492,6 +1667,7 @@ public:
     LocalStatus seek(int64_t frame48) override {
         if (failed_) return last_error_ != LocalStatus::Ok ? last_error_ : LocalStatus::Error;
         if (!h_) return LocalStatus::Invalid;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         if (frame48 < 0) return LocalStatus::Error;
         if (frame48 > length_) {
             pos48_ = length_;
@@ -1506,6 +1682,7 @@ public:
         if (start < 0) start = 0;
         if (start >= total_src_) start = total_src_ > 0 ? total_src_ - 1 : 0;
         const VorbisResult vr = vorbis_seek(h_, start);
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         if (vr != VorbisResult::Ok) {
             const LocalStatus ls = map_vorbis_status(vr);
             error(ls);
@@ -1525,6 +1702,7 @@ public:
         if (!h_ || !stereo) return failed_ ? (last_error_ != LocalStatus::Ok ? last_error_ : LocalStatus::Error)
                                            : LocalStatus::Invalid;
         if (failed_) return last_error_ != LocalStatus::Ok ? last_error_ : LocalStatus::Error;
+        if (reader_.cancelled()) return LocalStatus::Cancelled;
         if (pos48_ >= length_) return LocalStatus::Eof;
         if (frames == 0) return LocalStatus::Ok;
         // Bounded output chunk keeps the sliding source window/scratch allocation bounded for any caller.
@@ -1532,6 +1710,7 @@ public:
             std::min<int64_t>(static_cast<int64_t>(frames), std::min<int64_t>(length_ - pos48_, 4096)));
         size_t out = 0;
         while (out < want) {
+            if (reader_.cancelled()) return LocalStatus::Cancelled;
             const int64_t f = pos48_ + static_cast<int64_t>(out);
             const int64_t u = (f * static_cast<int64_t>(rate_)) / 48000;
             const int64_t need_min = std::max<int64_t>(0, u - AbsolutePcmResampler::kHalfTaps - 1);
@@ -1543,11 +1722,13 @@ public:
             // Refill source buffer until it covers need_max or EOF. Compaction is amortized per refill/read
             // call, never a per-output-frame memmove.
             while (!src_eof_ && src_base_ + src_count_ <= need_max && src_count_ < 8192) {
+                if (reader_.cancelled()) return LocalStatus::Cancelled;
                 if (src_head_ >= 2048) compact_source();
                 const size_t chunk = 2048;
                 int16_t tmp[2048 * 2];
                 VorbisResult rst = VorbisResult::Invalid;
                 const int got = vorbis_read_s16(h_, tmp, static_cast<int>(chunk), channels_, &rst);
+                if (reader_.cancelled()) return LocalStatus::Cancelled;
                 if (got < 0 || rst != VorbisResult::Ok) {
                     const LocalStatus ls = map_vorbis_status(rst);
                     error(ls);
@@ -1731,6 +1912,26 @@ void LocalReader::set_cancel_flags(const std::atomic<bool>* prepare, const std::
     impl_->cancel_shared = shared;
 }
 
+void LocalReader::set_work_generation(const std::atomic<uint64_t>* generation, uint64_t expected) {
+    if (!impl_) return;
+    impl_->work_gen = generation;
+    impl_->work_gen_expected = expected;
+}
+
+bool LocalReader::cancelled() const {
+    if (!impl_) return true;
+    if (impl_->cancel_prepare && impl_->cancel_prepare->load(std::memory_order_acquire)) return true;
+    if (impl_->cancel_shared && impl_->cancel_shared->load(std::memory_order_acquire)) return true;
+    if (impl_->work_gen && impl_->work_gen->load(std::memory_order_acquire) != impl_->work_gen_expected) return true;
+    return false;
+}
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void LocalReader::arm_test_fail_next_read() {
+    if (impl_) impl_->test_fail_next_read = true;
+}
+#endif
+
 void LocalReader::close() {
     if (!impl_) return;
     unmap();
@@ -1757,10 +1958,21 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
     if (!dst || !is_open()) return false;
     if (offset < 0 || offset > impl_->size || static_cast<int64_t>(len) > impl_->size - offset) return false;
     std::lock_guard<std::mutex> lk(impl_->io_mu);
-    if ((impl_->cancel_prepare && impl_->cancel_prepare->load(std::memory_order_acquire)) ||
-        (impl_->cancel_shared && impl_->cancel_shared->load(std::memory_order_acquire))) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (impl_->test_fail_next_read) {
+        impl_->test_fail_next_read = false;
         return false;
     }
+    if (g_test_read_gate_armed.exchange(false, std::memory_order_acq_rel)) {
+        g_test_read_gate_entered.store(true, std::memory_order_release);
+        while (!g_test_read_gate_release.load(std::memory_order_acquire) && !cancelled()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        g_test_read_gate_entered.store(false, std::memory_order_release);
+        if (cancelled()) return false;
+    }
+#endif
+    if (cancelled()) return false;
     if (impl_->cache_valid && offset >= impl_->cache_off &&
         offset + static_cast<int64_t>(len) <= impl_->cache_off + static_cast<int64_t>(impl_->cache_len)) {
         std::memcpy(dst, impl_->cache.data() + (offset - impl_->cache_off), len);
@@ -1770,8 +1982,7 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
     if (len >= impl_->cache.size() / 2) {
         size_t done = 0;
         while (done < len) {
-            if ((impl_->cancel_prepare && impl_->cancel_prepare->load(std::memory_order_acquire)) ||
-                (impl_->cancel_shared && impl_->cancel_shared->load(std::memory_order_acquire))) {
+            if (cancelled()) {
                 return false;
             }
             LARGE_INTEGER pos{};
@@ -1805,6 +2016,7 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
 
 LocalStatus LocalReader::map_readonly(const uint8_t** data, size_t* len) {
     if (!impl_ || !is_open() || !data || !len) return LocalStatus::Invalid;
+    if (cancelled()) return LocalStatus::Cancelled;
     if (impl_->mapping) {
         *data = static_cast<const uint8_t*>(impl_->mapping);
         *len = static_cast<size_t>(impl_->map_bytes);
@@ -1851,6 +2063,16 @@ struct LocalDecoder::Impl {
     AdtsBackend* adts_backend = nullptr;
 };
 
+namespace {
+inline void arm_test_read_failure_after_open(LocalReader& reader) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (local_test_take_read_failure_after_open()) reader.arm_test_fail_next_read();
+#else
+    (void)reader;
+#endif
+}
+}  // namespace
+
 LocalDecoder::LocalDecoder() : impl_(new Impl()) {}
 LocalDecoder::~LocalDecoder() { release_backend(); }
 
@@ -1890,6 +2112,7 @@ LocalStatus LocalDecoder::open_adts_with_index(LocalReader& reader, std::shared_
         release_backend();
         return LocalStatus::Invalid;
     }
+    arm_test_read_failure_after_open(reader);
     return LocalStatus::Ok;
 }
 
@@ -1928,6 +2151,7 @@ LocalStatus LocalDecoder::open(LocalReader& reader, int expected_kind) {
         impl_->channels = w.channels;
         impl_->length48 = w.frames48;
         impl_->backend = std::move(b);
+        arm_test_read_failure_after_open(reader);
         return LocalStatus::Ok;
     }
     if (mn >= 4 && std::memcmp(magic, "RF64", 4) == 0) return LocalStatus::Unsupported;
@@ -1944,6 +2168,7 @@ LocalStatus LocalDecoder::open(LocalReader& reader, int expected_kind) {
         impl_->channels = f.channels;
         impl_->length48 = f.frames48;
         impl_->backend = std::move(b);
+        arm_test_read_failure_after_open(reader);
         return LocalStatus::Ok;
     }
     if (mn >= 4 && std::memcmp(magic, "ADIF", 4) == 0) return LocalStatus::Unsupported;
@@ -1992,6 +2217,7 @@ LocalStatus LocalDecoder::open(LocalReader& reader, int expected_kind) {
             impl_->channels = info.channels;
             impl_->length48 = info.length_frames48;
             impl_->backend = std::move(b);
+            arm_test_read_failure_after_open(reader);
             return LocalStatus::Ok;
         }
         OggVorbisInfo info;
@@ -2020,6 +2246,7 @@ LocalStatus LocalDecoder::open(LocalReader& reader, int expected_kind) {
         impl_->channels = info.channels;
         impl_->length48 = info.length_frames48;
         impl_->backend = std::move(b);
+        arm_test_read_failure_after_open(reader);
         return LocalStatus::Ok;
     }
     // MP3 (optional ID3v2 prefix) or ADTS.
@@ -2050,6 +2277,7 @@ LocalStatus LocalDecoder::open(LocalReader& reader, int expected_kind) {
     impl_->channels = m.channels;
     impl_->length48 = m.frames48;
     impl_->backend = std::move(b);
+    arm_test_read_failure_after_open(reader);
     return LocalStatus::Ok;
 }
 
@@ -2164,7 +2392,10 @@ LocalStatus local_validate_decoder(LocalDecoder& dec) {
     const int64_t length = dec.length_frames48();
     if (length <= 0) return LocalStatus::Invalid;
     auto fail = [](LocalStatus s) {
-        if (s == LocalStatus::Io || s == LocalStatus::Runtime || s == LocalStatus::Unsupported) return s;
+        if (s == LocalStatus::Io || s == LocalStatus::Runtime || s == LocalStatus::Unsupported ||
+            s == LocalStatus::Cancelled) {
+            return s;
+        }
         return LocalStatus::Invalid;
     };
     int16_t buf[960 * 2];
@@ -2212,6 +2443,11 @@ LocalReader::~LocalReader() {}
 LocalStatus LocalReader::open_private(const wchar_t*, int64_t) { return LocalStatus::Unsupported; }
 void LocalReader::adopt_borrowed(void*, int64_t) {}
 void LocalReader::set_cancel_flags(const std::atomic<bool>*, const std::atomic<bool>*) {}
+void LocalReader::set_work_generation(const std::atomic<uint64_t>*, uint64_t) {}
+bool LocalReader::cancelled() const { return true; }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void LocalReader::arm_test_fail_next_read() {}
+#endif
 void LocalReader::close() {}
 bool LocalReader::is_open() const { return false; }
 int64_t LocalReader::size() const { return 0; }

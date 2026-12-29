@@ -136,6 +136,12 @@ int xc_track_feed(xc_track* t, int64_t offset, const uint8_t* data, size_t len) 
     return t ? t->t->feed(offset, data, len) : XC_ERR_ARG;
 }
 
+// Internal preflight used by the chunked desktop JNI trackFeed bridge (not part of the public C header):
+// validates the complete range/kind/error state before the first chunk is copied or ingested.
+int xc_track_feed_preflight(xc_track* t, int64_t offset, size_t len) {
+    return t ? t->t->feed_preflight(offset, len) : XC_ERR_ARG;
+}
+
 int xc_track_next_fetch(xc_track* t, int32_t max_len, int64_t* from, int64_t* to) {
     if (!t || !from || !to) return 0;
     return t->t->next_fetch(max_len, from, to) ? 1 : 0;

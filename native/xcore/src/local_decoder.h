@@ -26,6 +26,7 @@ enum class LocalStatus : int {
     Invalid = 4,
     Io = 5,
     Runtime = 6,
+    Cancelled = 7,  // obsolete/aborted work due to a new seek/assignment or engine shutdown
 };
 
 // Bounded seekable reader on a complete private regular file. On Windows the path is opened read-only with
@@ -45,7 +46,14 @@ public:
     // Cancellation: while either flag is set, bounded reads fail quickly so a preparation worker can be joined
     // without waiting for a long index/CRC scan, and engine shutdown/seek cancellation interrupts decoder reads.
     void set_cancel_flags(const std::atomic<bool>* prepare, const std::atomic<bool>* shared);
+    // Per-operation cancellation: abort blocking seeks/reads as soon as the track's seek/assignment
+    // generation changes, so obsolete decoder work cannot stall a new seek or publish stale results.
+    void set_work_generation(const std::atomic<uint64_t>* generation, uint64_t expected);
+    bool cancelled() const;
     void close();
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    void arm_test_fail_next_read();
+#endif
     bool is_open() const;
     int64_t size() const;
     // Exact bounded read at absolute offset; false on IO failure or short read.
@@ -122,6 +130,8 @@ bool vorbis_self_test();
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 void local_test_vorbis_opened();
 void local_test_vorbis_closed();
+void local_test_vorbis_read();
+void local_test_ogg_page_loaded();
 // Bounded allocation/index diagnostics (separate from mappings and PCM stores).
 void local_test_index_add(int64_t bytes);
 void local_test_index_sub(int64_t bytes);
@@ -142,6 +152,24 @@ void set_vorbis_selftest_failure(bool on);    // simulate a transient capability
 void set_miniaudio_backend_failure(int kind, bool on);  // independently disable WAV/FLAC/MP3 probing
 void fail_next_track_store_init(bool on);     // inject one store-initialization allocation failure
 void fail_next_local_playback(bool on);       // inject one playback allocation failure
+void fail_next_miniaudio_alloc(bool on);      // inject one miniaudio decoder allocation failure
+// Deterministic worker acknowledgements (replace fixed sleeps in lifecycle/G6/G16 tests).
+void fail_next_read_after_open(bool on);      // make the first LocalReader read after a successful open fail (Io)
+void fail_next_miniaudio_alloc(bool on);      // make the next miniaudio decoder allocation fail (Runtime)
+int64_t vorbis_reads();
+int64_t ogg_pages_loaded();
+void count_track_destroyed();
+int64_t tracks_destroyed();
+void prepare_gate_arm(bool on);
+bool prepare_gate_wait_entered(int timeout_ms);
+void prepare_gate_release();
+bool prepare_gate_entered();
+// Called by the preparation worker at the chosen boundary; returns false when a cancel flag was observed.
+bool prepare_gate_reach(const std::atomic<bool>& cancel_prepare, const std::atomic<bool>& cancel_shared);
+void read_gate_arm(bool on);
+bool read_gate_wait_entered(int timeout_ms);
+void read_gate_release();
+bool read_gate_entered();
 }  // namespace local_test
 #endif
 

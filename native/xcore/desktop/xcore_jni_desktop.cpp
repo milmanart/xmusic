@@ -10,6 +10,10 @@
 
 #define FN(name) Java_win_milmanart_xmusic_audio_XCoreNative_##name
 
+// Internal C entry point defined in src/xcore.cpp (not exported from the DLL on Windows; linked into the same
+// shared library) so JNI can preflight the complete feed range before copying the first bounded chunk.
+extern "C" int xc_track_feed_preflight(xc_track* t, int64_t offset, size_t len);
+
 static inline xc_engine* E(jlong h) { return reinterpret_cast<xc_engine*>(h); }
 static inline xc_track* T(jlong h) { return reinterpret_cast<xc_track*>(h); }
 
@@ -300,6 +304,10 @@ JNIEXPORT jint JNICALL FN(trackFeed)(JNIEnv* env, jobject, jlong t, jlong offset
         if (off > arrLen || len > arrLen - off) return XC_ERR_ARG;
         // Validate offset + len before chunk arithmetic so extreme jlong offsets cannot overflow.
         if (offset < 0 || offset > INT64_MAX - static_cast<int64_t>(len)) return XC_ERR_ARG;
+        // Preflight the complete native range/kind/state before copying the first chunk, so an invalid
+        // oversized/nonzero-offset request never mutates or parses any part of the track.
+        const int pre = xc_track_feed_preflight(T(t), offset, static_cast<size_t>(len));
+        if (pre != XC_OK) return pre;
         // Copy in ByteStore::kPage (256 KiB) slices so JNI ingress is bounded and a native
         // range/format/state error stops copying the remaining Java bytes.
         constexpr jsize kChunk = 256 * 1024;

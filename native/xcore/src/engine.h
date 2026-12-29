@@ -247,6 +247,10 @@ public:
     bool test_eq_worker_active() const { return eq_fir_active_.load(std::memory_order_acquire); }
     bool test_eq_routed() const { return eq_mode_ == kEqRouted; }
     uint64_t test_eq_blocks_published() const { return eq_blocks_published_.load(std::memory_order_acquire); }
+    uint64_t test_eq_config_acks() const { return test_eq_cfg_acks_.load(std::memory_order_acquire); }
+    bool test_eq_wait_config_ack(uint64_t min_acks, int timeout_ms);
+    uint64_t test_decoder_passes() const { return test_decoder_passes_.load(std::memory_order_acquire); }
+    bool test_wait_decoder_passes(uint64_t min_passes, int timeout_ms);
     // Device-change rollback hooks.
     void test_fake_set_available(const char* id, bool available);
     void test_fake_fail_start(int count);
@@ -450,6 +454,8 @@ private:
     bool test_eq_blocked_ = false;
     // Count of EQ blocks fully processed and published to the output ring (deterministic test pacing).
     std::atomic<uint64_t> eq_blocks_published_{0};
+    std::atomic<uint64_t> test_eq_cfg_acks_{0};
+    std::atomic<uint64_t> test_decoder_passes_{0};
 #endif
 };
 

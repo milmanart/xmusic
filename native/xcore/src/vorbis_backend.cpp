@@ -244,6 +244,9 @@ int vorbis_read_s16(VorbisHandle* h, int16_t* interleaved, int frames, int chann
     if (!h || !h->stb || !interleaved || frames <= 0 || channels <= 0) return -1;
     if (frames > (1 << 20) / channels) return -1;
     std::lock_guard<std::mutex> lk(g_vorbis_mu);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    local_test_vorbis_read();
+#endif
     bool fault = false;
     const int got = read_leaf(h->stb, channels, reinterpret_cast<short*>(interleaved), frames * channels, &fault);
     if (fault) {

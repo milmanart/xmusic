@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "../src/bytestore.h"
@@ -1709,6 +1710,53 @@ static bool env_flag_truthy(const char* name) {
 // Evaluate both flags independently with OR semantics: "0" for one must never suppress the other.
 static bool full_rig_required() {
     return env_flag_truthy("XMUSIC_REQUIRE_FULL_RIG") || env_flag_truthy("XMUSIC_REQUIRE_LC");
+}
+
+static void test_requirement_flag_semantics() {
+    auto get_env = [](const char* name) -> std::pair<bool, std::string> {
+#ifdef _WIN32
+        char* v = nullptr;
+        size_t n = 0;
+        if (_dupenv_s(&v, &n, name) == 0 && v) {
+            std::string s(v);
+            std::free(v);
+            return {true, s};
+        }
+        return {false, std::string()};
+#else
+        const char* v = std::getenv(name);
+        if (!v) return {false, std::string()};
+        return {true, std::string(v)};
+#endif
+    };
+    auto set_env = [](const char* name, const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) setenv(name, value, 1);
+        else unsetenv(name);
+#endif
+    };
+    const auto o1 = get_env("XMUSIC_REQUIRE_FULL_RIG");
+    const auto o2 = get_env("XMUSIC_REQUIRE_LC");
+    auto restore = [&] {
+        set_env("XMUSIC_REQUIRE_FULL_RIG", o1.first ? o1.second.c_str() : nullptr);
+        set_env("XMUSIC_REQUIRE_LC", o2.first ? o2.second.c_str() : nullptr);
+    };
+    // Conflicting flags: false/0 in one source must not suppress true/1 in the other.
+    set_env("XMUSIC_REQUIRE_FULL_RIG", "0");
+    set_env("XMUSIC_REQUIRE_LC", "1");
+    CHECK(full_rig_required());
+    set_env("XMUSIC_REQUIRE_FULL_RIG", "1");
+    set_env("XMUSIC_REQUIRE_LC", "0");
+    CHECK(full_rig_required());
+    set_env("XMUSIC_REQUIRE_FULL_RIG", " FALSE ");
+    set_env("XMUSIC_REQUIRE_LC", " TRUE ");
+    CHECK(full_rig_required());
+    set_env("XMUSIC_REQUIRE_FULL_RIG", "0");
+    set_env("XMUSIC_REQUIRE_LC", "false");
+    CHECK(!full_rig_required());
+    restore();
 }
 
 static void report_skip_or_fail_suite(const char* name) {
@@ -6829,6 +6877,7 @@ int main() {
 #else
     setenv("XCORE_TEST_NO_DEVICE", "1", 1);
 #endif
+    test_requirement_flag_semantics();
     test_intervals();
     test_bytestore();
     test_pcmstore();

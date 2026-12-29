@@ -17,15 +17,6 @@ import kotlin.test.fail
  * xcore_tests executable controlled by XMUSIC_TEST_MEDIA_DIR.
  */
 class XCoreDecoderProbeTest {
-    private fun fullRigRequired(): Boolean {
-        fun flag(name: String): Boolean {
-            val v = System.getProperty(name) ?: System.getenv(name) ?: return false
-            return v.equals("true", ignoreCase = true) || v == "1"
-        }
-        return flag("xmusic.require.fullRig") || flag("xmusic.require.lc") ||
-            flag("XMUSIC_REQUIRE_FULL_RIG") || flag("XMUSIC_REQUIRE_LC")
-    }
-
     private fun xcoreDir(): File {
         val rawDir = System.getProperty("xmusic.xcore.dir")?.trim()?.takeIf { it.isNotEmpty() }
             ?: fail(
@@ -66,6 +57,8 @@ class XCoreDecoderProbeTest {
         val pb = ProcessBuilder(cmd)
         if (work != null) pb.directory(work)
         pb.environment().putAll(env)
+        // Propagate normalized full-rig/LC requirements to native children (fixture writer/suites).
+        applyNativeRequirementEnvironment(pb.environment())
         pb.redirectErrorStream(true)
         val log = Files.createTempFile("xmusic-w3a-proc-", ".log")
         pb.redirectOutput(log.toFile())

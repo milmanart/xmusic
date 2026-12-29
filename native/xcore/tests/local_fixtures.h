@@ -1629,14 +1629,23 @@ inline Bytes build_ogg_vorbis(int channels, int rate, int audio_packets, int fin
     out.insert(out.end(), pg.begin(), pg.end());
     pg = make_ogg_page_packet(0x00, 0, serial, seq++, setup);
     out.insert(out.end(), pg.begin(), pg.end());
-    Bytes lac;
-    Bytes audio;
-    for (int i = 0; i < audio_packets; ++i) {
-        lac.push_back(1);
-        audio.push_back(0x00);
+    // Split audio packets across pages (max 200 lacing entries per page) so long streams stay valid
+    // multi-page Ogg while the 9/12-packet fixtures remain byte-identical single-page streams.
+    const int per_page = 200;
+    int sent = 0;
+    int last_page_packets = 0;
+    while (sent < audio_packets) {
+        const int n = std::min(per_page, audio_packets - sent);
+        Bytes lac(static_cast<size_t>(n), 1);
+        Bytes audio(static_cast<size_t>(n), 0x00);
+        const bool last = (sent + n >= audio_packets);
+        const int64_t granule = last ? final_granule : static_cast<int64_t>(sent + n - 1) * 128;
+        pg = make_ogg_page(last ? 0x04 : 0x00, granule, serial, seq++, lac, audio);
+        out.insert(out.end(), pg.begin(), pg.end());
+        sent += n;
+        last_page_packets = n;
     }
-    pg = make_ogg_page(0x04, final_granule, serial, seq++, lac, audio);
-    out.insert(out.end(), pg.begin(), pg.end());
+    (void)last_page_packets;
     return out;
 }
 
@@ -1707,6 +1716,117 @@ inline Bytes opus_pack_code3(const std::vector<Bytes>& frames) {
         out.insert(out.end(), f.begin() + 1, f.end());
     }
     return out;
+}
+
+// MPEG-2 Layer III mono Xing boundary fixture (24 kHz/22.05 kHz 8 kbps frames are 25/26 bytes, small
+// enough to place the Xing header + frame count at or one byte from the end of the metadata frame).
+struct Mp3Mpeg2Fixture {
+    Bytes bytes;
+    int rate = 0;
+    int frame_bytes = 0;
+    int audio_frames = 0;
+    int64_t src_frames = 0;
+    int64_t frames48 = 0;
+};
+inline Mp3Mpeg2Fixture build_mp3_mpeg2_mono_xing(int rate, int padding, uint32_t xing_count, int audio_frames) {
+    static const int br2[16] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+    int sr_idx = 0;
+    if (rate == 22050) sr_idx = 0;
+    else if (rate == 24000) sr_idx = 1;
+    else if (rate == 16000) sr_idx = 2;
+    Mp3Mpeg2Fixture f;
+    f.rate = rate;
+    if (!sr_idx && rate != 22050) return f;
+    const int bitrate = br2[1] * 1000;  // 8 kbps
+    auto frame_len = [&](bool pad) { return (72 * bitrate) / rate + (pad ? 1 : 0); };
+    f.frame_bytes = frame_len(padding != 0);
+    f.audio_frames = audio_frames;
+    auto make_header = [&](bool pad, bool xing) -> Bytes {
+        const int n = frame_len(pad);
+        Bytes fr(static_cast<size_t>(n), 0);
+        fr[0] = 0xFF;
+        fr[1] = 0xF3;  // MPEG-2 Layer III, no CRC
+        fr[2] = static_cast<uint8_t>((1 << 4) | (sr_idx << 2) | (pad ? 2 : 0));
+        fr[3] = 0xC4;  // mono, original bit
+        if (xing) {
+            const int side_off = 4 + 9;  // MPEG-2 mono side information
+            const int off = side_off;
+            if (off + 12 <= n) {
+                std::memcpy(fr.data() + off, "Xing", 4);
+                fr[off + 4] = 0x00;
+                fr[off + 5] = 0x00;
+                fr[off + 6] = 0x00;
+                fr[off + 7] = 0x01;  // frames field present
+                fr[off + 8] = static_cast<uint8_t>((xing_count >> 24) & 0xFF);
+                fr[off + 9] = static_cast<uint8_t>((xing_count >> 16) & 0xFF);
+                fr[off + 10] = static_cast<uint8_t>((xing_count >> 8) & 0xFF);
+                fr[off + 11] = static_cast<uint8_t>(xing_count & 0xFF);
+            }
+        }
+        return fr;
+    };
+    Bytes out = make_header(padding != 0, true);
+    for (int i = 0; i < audio_frames; ++i) {
+        Bytes fr = make_header(false, false);
+        out.insert(out.end(), fr.begin(), fr.end());
+    }
+    f.bytes = std::move(out);
+    const int64_t src = static_cast<int64_t>(audio_frames) * 576;  // MPEG-2 spf
+    f.src_frames = src;
+    f.frames48 = floor_frames48(src, rate);
+    return f;
+}
+
+// Long Ogg Opus fixture where every audio page after the first is a continued page that finishes one
+// packet and starts the next. Used to prove sparse anchors are recorded inside continued pages and seek
+// preroll work stays bounded.
+inline OpusFixture build_ogg_opus_continued_pages(int channels, int pre_skip, int packet_count, uint32_t serial) {
+    OpusFixture f;
+    f.channels = channels;
+    f.pre_skip = pre_skip;
+    if (packet_count < 1) return f;
+    std::vector<Bytes> raw = opus_encode_packets(channels, 480, 1, 32000.0);
+    if (raw.size() != 1 || raw[0].empty() || raw[0].size() > 256) return f;
+    Bytes pkt(256, 0);
+    std::memcpy(pkt.data(), raw[0].data(), raw[0].size());
+    if (opus_packet_pad(pkt.data(), static_cast<opus_int32>(raw[0].size()), 256) != OPUS_OK) return f;
+    const int dur = opus_packet_get_nb_samples(pkt.data(), 256, 48000);
+    if (dur != 480) return f;
+    f.packets = packet_count;
+    f.total_decoded = static_cast<int64_t>(packet_count) * dur;
+    f.final_granule = f.total_decoded;
+    f.frames48 = f.final_granule - pre_skip;
+    if (f.frames48 <= 0) return OpusFixture{};
+    Bytes head = opus_head_packet(channels, pre_skip, 0);
+    Bytes tags = opus_tags_packet();
+    Bytes out;
+    uint32_t seq = 0;
+    auto add = [&](const Bytes& p) { out.insert(out.end(), p.begin(), p.end()); };
+    add(make_ogg_page_packet(0x02, 0, serial, seq++, head));
+    add(make_ogg_page_packet(0x00, 0, serial, seq++, tags));
+    // First audio page: starts packet 0 with its first 255 bytes, granule -1 (no packet complete yet).
+    {
+        Bytes lac = {255};
+        Bytes body(pkt.begin(), pkt.begin() + 255);
+        add(make_ogg_page(0x00, -1, serial, seq++, lac, body));
+    }
+    // Each subsequent page is continued: finishes the prior packet (last byte) and starts the next (255 bytes).
+    for (int k = 1; k < packet_count; ++k) {
+        Bytes lac = {1, 255};
+        Bytes body;
+        body.push_back(pkt[255]);
+        body.insert(body.end(), pkt.begin(), pkt.begin() + 255);
+        const int64_t g = static_cast<int64_t>(k) * dur;
+        add(make_ogg_page(0x01, g, serial, seq++, lac, body));
+    }
+    // Final continued EOS page completes the last packet.
+    {
+        Bytes lac = {1};
+        Bytes body = {pkt[255]};
+        add(make_ogg_page(0x01 | 0x04, static_cast<int64_t>(packet_count) * dur, serial, seq++, lac, body));
+    }
+    f.bytes = std::move(out);
+    return f;
 }
 
 struct OpusCustomOptions {

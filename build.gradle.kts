@@ -30,18 +30,27 @@ val smtcDir: String? = run {
 }
 
 // Full-rig/LC requirement flags forwarded to every Test JVM as `xmusic.require.fullRig` /
-// `xmusic.require.lc`: -Pxmusic.require.<flag>=... or -Dxmusic.require.<flag>=... (project property wins if both are set).
-val requireFullRig: String? = providers.gradleProperty("xmusic.require.fullRig").orNull
-    ?: providers.systemProperty("xmusic.require.fullRig").orNull
-val requireLc: String? = providers.gradleProperty("xmusic.require.lc").orNull
-    ?: providers.systemProperty("xmusic.require.lc").orNull
+// `xmusic.require.lc`. All supported sources are normalized ("1"/"true") and ORed so a false/0 value in one
+// source (project property -P, system property -D, or environment XMUSIC_REQUIRE_*) never suppresses another.
+val requirementFlagTruthy: (String?) -> Boolean = { value ->
+    val v = value?.trim()
+    v == "1" || (v != null && v.equals("true", ignoreCase = true))
+}
+val requireFullRig: Boolean =
+    requirementFlagTruthy(providers.gradleProperty("xmusic.require.fullRig").orNull) ||
+        requirementFlagTruthy(providers.systemProperty("xmusic.require.fullRig").orNull) ||
+        requirementFlagTruthy(providers.environmentVariable("XMUSIC_REQUIRE_FULL_RIG").orNull)
+val requireLc: Boolean =
+    requirementFlagTruthy(providers.gradleProperty("xmusic.require.lc").orNull) ||
+        requirementFlagTruthy(providers.systemProperty("xmusic.require.lc").orNull) ||
+        requirementFlagTruthy(providers.environmentVariable("XMUSIC_REQUIRE_LC").orNull)
 
 subprojects {
     tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
         if (xcoreDir != null) systemProperty("xmusic.xcore.dir", xcoreDir)
         if (smtcDir != null) systemProperty("xmusic.smtc.dir", smtcDir)
-        if (requireFullRig != null) systemProperty("xmusic.require.fullRig", requireFullRig)
-        if (requireLc != null) systemProperty("xmusic.require.lc", requireLc)
+        if (requireFullRig) systemProperty("xmusic.require.fullRig", "true")
+        if (requireLc) systemProperty("xmusic.require.lc", "true")
         // Product/owner test environment is a Russian Windows locale; tests that switch language explicitly
         // still use Lang.set("en"/"ru"). Keep system-locale defaults deterministic on English hosted runners.
         systemProperty("user.language", "ru")
