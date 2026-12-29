@@ -633,11 +633,16 @@ internal object DesktopLauncherProtocol {
      * corrupt, or mismatched state without mutating it.
      */
     fun confirmStarted(installed: InstalledLaunch): ConfirmStartedOutcome {
-        val state = installed.state
-        if (state == null || installed.stateError != null) {
+        if (installed.state == null || installed.stateError != null) {
             return ConfirmStartedOutcome(ok = false, error = installed.stateError ?: "current.json state unavailable")
         }
         val root = installed.root
+        // Re-read current.json on every call so confirmation is idempotent and never overwrites a newer
+        // launcher state written by another launch/update.
+        val (state, freshError) = readCurrentState(root)
+        if (state == null || freshError != null) {
+            return ConfirmStartedOutcome(ok = false, error = freshError ?: "current.json state unavailable")
+        }
         val runningVersion = installed.runningVersion
         if (!isSafeVersionName(runningVersion) || runningVersion != state.version) {
             return ConfirmStartedOutcome(
