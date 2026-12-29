@@ -8,6 +8,7 @@ import win.milmanart.xmusic.audio.ADTS_LC
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.CachedAudioProbe
+import win.milmanart.xmusic.audio.DecoderCapabilitySnapshot
 import win.milmanart.xmusic.audio.DecoderProbeBackend
 import win.milmanart.xmusic.audio.EngineEvent
 import win.milmanart.xmusic.audio.EngineStatus
