@@ -3702,10 +3702,10 @@ static void test_local_handoff_and_delete() {
             }
             CHECK(ready && ci.header_ready == 1 && ci.error == 0);
             CHECK(ni.header_ready == 1 && ni.error == 0 && ni.duration_samples == 48000ll * long_sec);
-            const int64_t far = 16 * 48000;
+            const int64_t marker_off = 16 * 48000;
             std::vector<int16_t> marker(960 * 2, 1234);
-            CHECK(nxt->orig.write(far, marker.data(), 960));
-            CHECK(nxt->orig.first_missing(far, far + 960) == far + 960);
+            CHECK(nxt->orig.write(marker_off, marker.data(), 960));
+            CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
             e.set_track(cur, 0);
             local_test::decode_evict_gate_arm(true, kRoleNext);
             e.set_next(nxt);
@@ -3717,7 +3717,7 @@ static void test_local_handoff_and_delete() {
             CHECK(nxt->op_role() == kRoleNone);
             const uint64_t passes_before = e.test_decoder_passes();
             CHECK(e.test_wait_decoder_passes(passes_before + 1, 3000));
-            CHECK(nxt->orig.first_missing(far, far + 960) == far + 960);  // stale eviction skipped
+            CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);  // stale eviction skipped
             nxt->info(&ni);
             CHECK(ni.error == 0);
             e.stop();
