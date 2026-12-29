@@ -19,7 +19,7 @@ if not exist "%XCORE_VCVARS%" (
 )
 
 call "%XCORE_VCVARS%" >nul
-if errorlevel 1 exit /b 1
+if %errorlevel% neq 0 exit /b %errorlevel%
 
 set "OUT=%ROOT%\build\windows-x64"
 if exist "%ROOT%\build\windows-x64\win_smtc.dll" del /q "%ROOT%\build\windows-x64\win_smtc.dll"
@@ -39,7 +39,7 @@ cl /nologo /std:c++20 /EHsc /MD /utf-8 /LD %OPT% ^
     "%ROOT%\src\win_smtc_jni.cpp" ^
     /Fo"%OUT%\\" /Fe:"%OUT%\win_smtc.dll" ^
     /link /IMPLIB:"%OUT%\win_smtc.lib" /PDB:"%OUT%\win_smtc.pdb" windowsapp.lib ole32.lib user32.lib
-if errorlevel 1 exit /b 1
+if %errorlevel% neq 0 exit /b %errorlevel%
 
 echo Built "%OUT%\win_smtc.dll"
 exit /b 0

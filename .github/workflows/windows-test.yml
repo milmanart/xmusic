@@ -83,8 +83,12 @@ jobs:
       - name: Restore pinned legacy mobile reference
         shell: pwsh
         run: |
+          $pinned = "ee0647432ddeb3074f42023ca17d18821e19f67c"
           git fetch --depth=1 origin legacy/mobile
           if ($LASTEXITCODE -ne 0) { throw "git fetch legacy/mobile failed" }
+          $head = (git rev-parse FETCH_HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "git rev-parse FETCH_HEAD failed" }
+          if ($head -ne $pinned) { throw "legacy/mobile moved: expected $pinned but got $head" }
           New-Item -ItemType Directory -Force old | Out-Null
           git worktree add --detach old/xmusic-mobile FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { throw "git worktree add old/xmusic-mobile failed" }
@@ -100,8 +104,17 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\sync-mobile.ps1 -Mode Check
           exit $LASTEXITCODE
 
+      - name: Verify raw copy-mode mobile blobs
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\.github\scripts\verify-mobile-copy.ps1 -RepoRoot .
+          exit $LASTEXITCODE
+
       - name: Build native xcore, run native tests and build SMTC bridge
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           cmd.exe /d /s /c "call native\xcore\scripts\build_windows.cmd"
           if ($LASTEXITCODE -ne 0) { throw "native xcore build/tests failed (exit $LASTEXITCODE)" }
@@ -110,6 +123,9 @@ jobs:
 
       - name: Run desktop tests, JNI smoke and build EXE app image
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           .\gradlew.bat --console=plain --stacktrace `
             desktopTest `
