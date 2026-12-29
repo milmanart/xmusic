@@ -23,31 +23,47 @@ object WindowsDiscordProbes {
 
 object EmptyDiscordPipeSource : DiscordPipeSource {
     override fun names(): List<String> = emptyList()
+    override fun observe(): DiscordPipeObservation = DiscordPipeObservation(emptyList(), complete = true)
 }
 
 /** Read-only process snapshot using ProcessHandle (no arguments, modules, memory or account data). */
 class ProcessHandleDiscordProcessSource(private val maxRecords: Int = 4096) : DiscordProcessSource {
-    override fun snapshot(): List<DiscordProcess> {
+    override fun snapshot(): List<DiscordProcess> = snapshotComplete().processes
+
+    override fun snapshotComplete(): DiscordProcessSnapshot {
         val out = ArrayList<DiscordProcess>()
+        var complete = true
         try {
-            val handles = ProcessHandle.allProcesses().limit(maxRecords.toLong()).toList()
-            for (h in handles) {
-                if (out.size >= maxRecords) break
-                if (h.pid() <= 0L) continue
-                val info = try { h.info() } catch (_: Throwable) { continue }
-                val cmd = info.command().orElse(null)
+            val handles = ProcessHandle.allProcesses().limit((maxRecords + 1).toLong()).toList()
+            if (handles.size > maxRecords) complete = false
+            for (h in handles.take(maxRecords)) {
+                if (h.pid() <= 0L) {
+                    complete = false
+                    continue
+                }
+                val info = try { h.info() } catch (_: Throwable) {
+                    complete = false
+                    continue
+                }
+                val cmd = try { info.command().orElse(null) } catch (_: Throwable) {
+                    complete = false
+                    null
+                }
                 val name = try {
                     if (cmd != null) Path.of(cmd).fileName?.toString() ?: ""
                     else info.commandLine().orElse("").substringAfterLast('\\').substringAfterLast('/')
                 } catch (_: Throwable) {
+                    complete = false
                     ""
                 }
-                out += DiscordProcess(pid = h.pid(), name = name, imagePath = cmd)
+                val pid = h.pid()
+                val session = if (pid in 1..Int.MAX_VALUE.toLong()) discordSessionIdForPid(pid.toInt()) else null
+                out += DiscordProcess(pid = pid, name = name, imagePath = cmd, sessionId = session)
             }
         } catch (_: Throwable) {
-            // Caller observes an empty/partial snapshot; never crash the inventory scan.
+            return DiscordProcessSnapshot(out, complete = false)
         }
-        return out
+        return DiscordProcessSnapshot(out, complete)
     }
 }
 
@@ -68,29 +84,44 @@ private interface DiscordKernel32Find : StdCallLibrary {
  * Zero opens, exists, connect or handshake probes are made.
  */
 class JnaDiscordPipeSource : DiscordPipeSource {
-    override fun names(): List<String> {
-        if (!WindowsDiscordProbes.isWindows) return emptyList()
+    override fun names(): List<String> = observe().names
+
+    override fun observe(): DiscordPipeObservation {
+        if (!WindowsDiscordProbes.isWindows) return DiscordPipeObservation(emptyList(), complete = true)
         val out = ArrayList<String>()
+        var complete = true
         try {
             val data = Memory(592)
             data.clear()
             val handle = DiscordKernel32Find.INSTANCE.FindFirstFileW("\\\\.\\pipe\\discord-ipc-*", data)
-                ?: return emptyList()
-            if (Pointer.nativeValue(handle) == -1L || Pointer.nativeValue(handle) == 0L) return emptyList()
+            val raw = handle?.let { Pointer.nativeValue(it) } ?: 0L
+            if (handle == null || raw == 0L || raw == -1L) {
+                val error = Native.getLastError()
+                val emptyIsComplete = error == 2 || error == 18 // ERROR_FILE_NOT_FOUND / ERROR_NO_MORE_FILES
+                return DiscordPipeObservation(emptyList(), complete = emptyIsComplete)
+            }
             try {
-                do {
+                while (true) {
                     val bytes = data.getByteArray(44, 520)
                     var end = 0
                     while (end + 1 < bytes.size && !(bytes[end] == 0.toByte() && bytes[end + 1] == 0.toByte())) end += 2
                     if (end > 0) out += String(bytes, 0, end, StandardCharsets.UTF_16LE)
-                    if (out.size >= 256) break
-                } while (DiscordKernel32Find.INSTANCE.FindNextFileW(handle, data) != 0)
+                    if (out.size >= 256) {
+                        complete = false
+                        break
+                    }
+                    if (DiscordKernel32Find.INSTANCE.FindNextFileW(handle, data) == 0) {
+                        val error = Native.getLastError()
+                        if (error != 18) complete = false // ERROR_NO_MORE_FILES is the normal end of enumeration
+                        break
+                    }
+                }
             } finally {
                 DiscordKernel32Find.INSTANCE.FindClose(handle)
             }
         } catch (_: Throwable) {
-            // A denied or unavailable pipe namespace is simply an empty observation.
+            return DiscordPipeObservation(emptyList(), complete = false)
         }
-        return out
+        return DiscordPipeObservation(out, complete)
     }
 }

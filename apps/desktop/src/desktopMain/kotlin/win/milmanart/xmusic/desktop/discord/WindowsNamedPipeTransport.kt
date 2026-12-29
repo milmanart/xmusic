@@ -1,0 +1,1610 @@
+package win.milmanart.xmusic.desktop.discord
+
+import com.sun.jna.Memory
+import com.sun.jna.Native
+import com.sun.jna.Pointer
+import com.sun.jna.Structure
+import com.sun.jna.WString
+import com.sun.jna.ptr.IntByReference
+import com.sun.jna.ptr.PointerByReference
+import com.sun.jna.win32.StdCallLibrary
+import com.sun.jna.win32.W32APIOptions
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+
+/** One opened local Discord IPC pipe. Calls block no longer than the supplied timeout budget. */
+interface DiscordRpcConnection : AutoCloseable {
+    val pipeIndex: Int
+
+    /** PID of the pipe server from GetNamedPipeServerProcessId, or null when unavailable. */
+    fun serverProcessId(): Long?
+
+    fun writeAll(data: ByteArray, timeoutMs: Int)
+
+    fun readExact(count: Int, timeoutMs: Int): ByteArray
+
+    /** Reads 1..maxBytes in one bounded operation; returns an empty array on timeout/cancel. */
+    fun readSome(maxBytes: Int, timeoutMs: Int): ByteArray
+
+    /** Cancels a currently pending read/write without closing the pipe handle. */
+    fun cancelPendingIo()
+
+    override fun close()
+}
+
+/** Opens exactly one selected pipe. Implementations must never enumerate, probe or cycle candidates. */
+interface DiscordRpcTransport {
+    fun open(pipeIndex: Int): DiscordRpcConnection
+}
+
+enum class DiscordImageTrust { AUTHENTICODE_SIGNED }
+
+/** Stable identity of the executable file (volume + file index + size + last write), not merely its path. */
+data class DiscordExecutableIdentity(
+    val volumeSerial: Long,
+    val fileIndexHigh: Long,
+    val fileIndexLow: Long,
+    val fileSize: Long,
+    val lastWriteTimeUtc: Long,
+)
+
+/** Signer certificate identity extracted from the Authenticode signature after trust validation. */
+data class DiscordSignerIdentity(
+    val subject: String,
+    val issuer: String,
+    val certificateSha256: String,
+)
+
+data class DiscordVerifiedImage(
+    val installRoot: String,
+    val trust: DiscordImageTrust,
+    val signer: DiscordSignerIdentity,
+    val executableIdentity: DiscordExecutableIdentity,
+)
+
+/** Verifies a local Discord image; injectable so publisher evidence tests stay deterministic. */
+interface DiscordImageVerifier {
+    fun verify(rawPath: String?): DiscordVerifiedImage?
+}
+
+data class DiscordPeerIdentity(
+    val pid: Long,
+    val executablePath: String?,
+    val sessionId: Int?,
+    val startEpochMs: Long?,
+    val verifiedInstallRoot: String? = null,
+    val imageTrust: DiscordImageTrust? = null,
+    val signer: DiscordSignerIdentity? = null,
+    val executableIdentity: DiscordExecutableIdentity? = null,
+)
+
+/** Read-only process identity lookup used after GetNamedPipeServerProcessId; tests inject a fake. */
+interface DiscordPeerSource {
+    fun currentSessionId(): Int?
+    fun lookup(pid: Long): DiscordPeerIdentity?
+}
+
+enum class DiscordPeerRejection { UNKNOWN, IMAGE, TRUST, SESSION, HOST, INCARNATION, SELF }
+
+sealed interface DiscordPeerVerification {
+    data class Approved(val identity: DiscordPeerIdentity) : DiscordPeerVerification
+    data class Rejected(val reason: DiscordPeerRejection) : DiscordPeerVerification
+}
+
+/**
+ * Peer policy: approved Discord installation layout, verified executable trust, same logon session, known
+ * process incarnation (start time) and, when a host was selected, containment under that host's install path.
+ * The identity must be bound to the pipe server PID and incarnation by the caller.
+ */
+object DiscordPeerPolicy {
+    private val APPROVED_NAMES = setOf("discord.exe", "discordptb.exe", "discordcanary.exe")
+    private val ELECTRON_LAYOUT = Regex(
+        "^(.*\\\\appdata\\\\local\\\\(discord|discordptb|discordcanary)\\\\app-[0-9]+(?:\\.[0-9]+)*)\\\\(discord|discordptb|discordcanary)\\.exe$",
+    )
+    private val PHOENIX_LAYOUT = Regex(
+        "^(.*\\\\appdata\\\\local\\\\(?:phoenix-[a-z0-9._-]+|discordphoenix\\\\app))\\\\(discord)\\.exe$",
+    )
+
+    fun verify(
+        identity: DiscordPeerIdentity?,
+        currentSessionId: Int?,
+        selectedHostInstallPath: String?,
+        selfPid: Long,
+    ): DiscordPeerVerification {
+        if (identity == null) return DiscordPeerVerification.Rejected(DiscordPeerRejection.UNKNOWN)
+        if (identity.pid <= 0L) return DiscordPeerVerification.Rejected(DiscordPeerRejection.UNKNOWN)
+        if (identity.pid == selfPid) return DiscordPeerVerification.Rejected(DiscordPeerRejection.SELF)
+        val rawPath = identity.executablePath?.trim().orEmpty()
+        if (rawPath.isEmpty()) return DiscordPeerVerification.Rejected(DiscordPeerRejection.UNKNOWN)
+        val normalized = normalizeImagePath(rawPath)
+            ?: return DiscordPeerVerification.Rejected(DiscordPeerRejection.IMAGE)
+        val baseName = normalized.substringAfterLast('\\')
+        if (baseName !in APPROVED_NAMES) return DiscordPeerVerification.Rejected(DiscordPeerRejection.IMAGE)
+        if (normalized.split('\\').any { it == ".." }) {
+            return DiscordPeerVerification.Rejected(DiscordPeerRejection.IMAGE)
+        }
+        val layoutRoot = layoutInstallRoot(normalized)
+            ?: return DiscordPeerVerification.Rejected(DiscordPeerRejection.IMAGE)
+        val verifiedRoot = identity.verifiedInstallRoot?.let { normalizeImagePath(it) }
+            ?: return DiscordPeerVerification.Rejected(DiscordPeerRejection.TRUST)
+        if (verifiedRoot != layoutRoot) {
+            return DiscordPeerVerification.Rejected(DiscordPeerRejection.TRUST)
+        }
+        if (identity.imageTrust != DiscordImageTrust.AUTHENTICODE_SIGNED) {
+            return DiscordPeerVerification.Rejected(DiscordPeerRejection.TRUST)
+        }
+        val signer = identity.signer
+        if (signer == null || !isApprovedDiscordSigner(signer)) {
+            return DiscordPeerVerification.Rejected(DiscordPeerRejection.TRUST)
+        }
+        val executable = identity.executableIdentity
+        if (executable == null || executable.fileSize <= 0L || executable.lastWriteTimeUtc <= 0L) {
+            return DiscordPeerVerification.Rejected(DiscordPeerRejection.TRUST)
+        }
+        val processStart = identity.startEpochMs
+        if (processStart == null || processStart <= 0L) {
+            return DiscordPeerVerification.Rejected(DiscordPeerRejection.INCARNATION)
+        }
+        if (executable.lastWriteTimeUtc > processStart) {
+            return DiscordPeerVerification.Rejected(DiscordPeerRejection.INCARNATION)
+        }
+        if (selectedHostInstallPath != null) {
+            val hostRoot = normalizeImagePath(selectedHostInstallPath)
+                ?: return DiscordPeerVerification.Rejected(DiscordPeerRejection.HOST)
+            if (!isSameOrDescendant(normalized, hostRoot)) {
+                return DiscordPeerVerification.Rejected(DiscordPeerRejection.HOST)
+            }
+        }
+        if (currentSessionId == null || identity.sessionId == null || identity.sessionId != currentSessionId) {
+            return DiscordPeerVerification.Rejected(DiscordPeerRejection.SESSION)
+        }
+        return DiscordPeerVerification.Approved(identity)
+    }
+
+    fun sameIncarnation(first: DiscordPeerIdentity, second: DiscordPeerIdentity): Boolean {
+        if (first.pid != second.pid || first.pid <= 0L) return false
+        if (first.startEpochMs == null || second.startEpochMs == null) return false
+        if (first.startEpochMs != second.startEpochMs) return false
+        if (first.sessionId == null || second.sessionId == null || first.sessionId != second.sessionId) return false
+        if (first.imageTrust == null || first.imageTrust != second.imageTrust) return false
+        val firstRoot = first.verifiedInstallRoot?.let { normalizeImagePath(it) } ?: return false
+        val secondRoot = second.verifiedInstallRoot?.let { normalizeImagePath(it) } ?: return false
+        if (firstRoot != secondRoot) return false
+        val firstPath = first.executablePath?.let { normalizeImagePath(it) } ?: return false
+        val secondPath = second.executablePath?.let { normalizeImagePath(it) } ?: return false
+        if (firstPath != secondPath) return false
+        val firstSigner = first.signer ?: return false
+        val secondSigner = second.signer ?: return false
+        if (firstSigner != secondSigner || !isApprovedDiscordSigner(firstSigner)) return false
+        val firstExecutable = first.executableIdentity ?: return false
+        val secondExecutable = second.executableIdentity ?: return false
+        return firstExecutable == secondExecutable
+    }
+
+    /** Approved Discord publisher signer identity: exact publisher subject plus a known public CA issuer. */
+    fun isApprovedDiscordSigner(signer: DiscordSignerIdentity?): Boolean {
+        if (signer == null) return false
+        if (!subjectNamesDiscordPublisher(signer.subject)) return false
+        if (!issuerIsApprovedCa(signer.issuer)) return false
+        if (normalizeName(signer.subject) == normalizeName(signer.issuer) && !signer.subject.contains('=')) return false
+        val thumb = signer.certificateSha256.trim().lowercase(Locale.ROOT)
+        if (thumb.length != 64) return false
+        return thumb.all { it in "0123456789abcdef" }
+    }
+
+    /** Consistent company/product/executable metadata for the approved Discord installation layout. */
+    fun metadataConsistent(company: String?, product: String?, normalizedPath: String): Boolean {
+        val expectedProduct = expectedProductName(normalizedPath) ?: return false
+        val companyName = normalizePublisherName(company) ?: return false
+        val productName = normalizePublisherName(product) ?: return false
+        if (companyName != "discord inc") return false
+        return productName == expectedProduct
+    }
+
+    fun expectedProductName(normalizedPath: String): String? {
+        val electron = ELECTRON_LAYOUT.matchEntire(normalizedPath)
+        if (electron != null) {
+            return when (electron.groupValues[2]) {
+                "discord" -> "discord"
+                "discordptb" -> "discord ptb"
+                "discordcanary" -> "discord canary"
+                else -> null
+            }
+        }
+        if (PHOENIX_LAYOUT.matches(normalizedPath)) return "discord"
+        return null
+    }
+
+    private fun subjectNamesDiscordPublisher(subject: String): Boolean {
+        val text = subject.trim()
+        if (text.isEmpty()) return false
+        if (text.contains('=')) {
+            val attrs = parseDistinguishedName(text) ?: return false
+            val cn = normalizePublisherName(attrs["cn"]) ?: return false
+            val o = normalizePublisherName(attrs["o"]) ?: return false
+            return cn == "discord inc" && o == "discord inc"
+        }
+        return normalizePublisherName(text) == "discord inc"
+    }
+
+    private fun issuerIsApprovedCa(issuer: String): Boolean {
+        val text = issuer.trim()
+        if (text.isEmpty()) return false
+        val value = if (text.contains('=')) {
+            val attrs = parseDistinguishedName(text) ?: return false
+            attrs["o"] ?: attrs["cn"] ?: return false
+        } else {
+            text
+        }
+        val normalized = normalizePublisherName(value) ?: return false
+        return APPROVED_ISSUER_PREFIXES.any { prefix -> normalized == prefix || normalized.startsWith("$prefix ") || normalized.startsWith("$prefix,") }
+    }
+
+    private fun parseDistinguishedName(raw: String): Map<String, String>? {
+        val out = HashMap<String, String>()
+        val current = StringBuilder()
+        var inQuotes = false
+        var escaped = false
+        val parts = ArrayList<String>()
+        for (ch in raw) {
+            if (escaped) {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            when {
+                ch == '\\' -> {
+                    escaped = true
+                    current.append(ch)
+                }
+                ch == '"' -> {
+                    inQuotes = !inQuotes
+                }
+                ch == ',' && !inQuotes -> {
+                    parts += current.toString()
+                    current.setLength(0)
+                }
+                else -> current.append(ch)
+            }
+        }
+        if (inQuotes) return null
+        parts += current.toString()
+        for (part in parts) {
+            val eq = part.indexOf('=')
+            if (eq <= 0) continue
+            val key = part.substring(0, eq).trim().lowercase(Locale.ROOT)
+            val value = part.substring(eq + 1).trim()
+            if (key.isNotEmpty() && value.isNotEmpty() && key !in out) out[key] = value
+        }
+        return if (out.isEmpty()) null else out
+    }
+
+    private fun normalizePublisherName(raw: String?): String? =
+        raw?.trim()?.trim('"')?.lowercase(Locale.ROOT)?.replace(Regex("\\s+"), " ")?.trimEnd('.')?.takeIf { it.isNotEmpty() }
+
+    private fun normalizeName(raw: String): String =
+        raw.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+
+    private val APPROVED_ISSUER_PREFIXES = setOf(
+        "digicert",
+        "globalsign",
+        "sectigo",
+        "entrust",
+        "microsoft corporation",
+    )
+
+    internal fun layoutInstallRoot(normalizedPath: String): String? {
+        val electron = ELECTRON_LAYOUT.matchEntire(normalizedPath)
+        if (electron != null) {
+            val dirChannel = electron.groupValues[2]
+            val exeChannel = electron.groupValues[3]
+            if (dirChannel != exeChannel) return null
+            return electron.groupValues[1]
+        }
+        val phoenix = PHOENIX_LAYOUT.matchEntire(normalizedPath)
+        if (phoenix != null) return phoenix.groupValues[1]
+        return null
+    }
+
+    internal fun isElectronLayout(normalizedPath: String): Boolean = ELECTRON_LAYOUT.matches(normalizedPath)
+
+    internal fun normalizeImagePath(raw: String): String? {
+        var text = raw.trim()
+        if (text.isEmpty() || text.any { it == '\u0000' || it == '\n' || it == '\r' }) return null
+        if (text.startsWith("\\\\?\\")) text = text.removePrefix("\\\\?\\")
+        text = text.replace('/', '\\')
+        val colon = text.indexOf(':')
+        if (colon != 1 || text.length < 4) return null
+        val drive = text[0]
+        if (!drive.isLetter()) return null
+        if (text[1] != ':' || text[2] != '\\') return null
+        if (text.indexOf(':', 2) >= 0) return null
+        if (text.length > 4096) return null
+        return text.trimEnd('\\').lowercase()
+    }
+
+    private fun isSameOrDescendant(path: String, root: String): Boolean {
+        if (path == root) return true
+        val prefix = if (root.endsWith('\\')) root else root + "\\"
+        return path.startsWith(prefix)
+    }
+}
+
+/** Pure pipe selection: exact discovered index, or lowest index only when automatic routing is unambiguous. */
+sealed interface DiscordRpcPipeSelection {
+    data class Selected(val index: Int) : DiscordRpcPipeSelection
+    data object Choose : DiscordRpcPipeSelection
+    data object None : DiscordRpcPipeSelection
+}
+
+object DiscordRpcPipeSelector {
+    /**
+     * Automatic routing requires complete pipe evidence and exactly one verified current-session client.
+     * Zero clients (or unavailable/partial evidence) blocks automatic routing; explicit selection stays allowed.
+     */
+    fun select(
+        discovered: List<Int>,
+        selectedIndex: Int?,
+        automaticRoutingConfirmed: Boolean,
+        truncated: Boolean = false,
+        runningClientCount: Int? = null,
+        evidenceComplete: Boolean = true,
+    ): DiscordRpcPipeSelection {
+        val sorted = discovered.filter { it in 0..999 }.distinct().sorted()
+        if (selectedIndex != null) {
+            if (sorted.isEmpty()) return DiscordRpcPipeSelection.None
+            if (selectedIndex !in 0..999) return DiscordRpcPipeSelection.None
+            return if (selectedIndex in sorted) DiscordRpcPipeSelection.Selected(selectedIndex) else DiscordRpcPipeSelection.None
+        }
+        if (sorted.isEmpty()) {
+            return if (!evidenceComplete || truncated) DiscordRpcPipeSelection.Choose else DiscordRpcPipeSelection.None
+        }
+        if (truncated || !evidenceComplete) return DiscordRpcPipeSelection.Choose
+        if (runningClientCount == null || runningClientCount != 1) return DiscordRpcPipeSelection.Choose
+        if (sorted.size > 1 && !automaticRoutingConfirmed) return DiscordRpcPipeSelection.Choose
+        return DiscordRpcPipeSelection.Selected(sorted.first())
+    }
+}
+
+/**
+ * Verifies executable bytes, vendor metadata, approved Discord publisher signer and cache-only Authenticode
+ * trust for the local Discord image, and records the stable file identity of the verified executable.
+ * Each call revalidates the current file so replacement cannot reuse stale trust.
+ */
+object WindowsDiscordImageVerifier : DiscordImageVerifier {
+    private val fileSystem = RealDiscordFileSystem()
+
+    /** Evaluates the current image on disk without caching so file replacement cannot reuse stale trust. */
+    override fun verify(rawPath: String?): DiscordVerifiedImage? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        val trimmed = rawPath?.trim().orEmpty()
+        val raw = if (trimmed.startsWith("\\\\?\\")) trimmed.removePrefix("\\\\?\\") else trimmed
+        if (raw.isEmpty() || DiscordPathSafety.isDisallowedPathForm(raw)) return null
+        val normalized = DiscordPeerPolicy.normalizeImagePath(raw) ?: return null
+        val requiresAsar = DiscordPeerPolicy.isElectronLayout(normalized)
+        val layoutRoot = DiscordPeerPolicy.layoutInstallRoot(normalized) ?: return null
+        val local = currentLocalAppData() ?: return null
+        if (!normalized.startsWith(local + "\\")) return null
+        val path = try {
+            Paths.get(raw)
+        } catch (_: Throwable) {
+            return null
+        }
+        val size = try {
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null
+            Files.size(path)
+        } catch (_: Throwable) {
+            return null
+        }
+        return verifyUncached(raw, normalized, path, layoutRoot, requiresAsar, size)
+    }
+
+    private fun verifyUncached(
+        raw: String,
+        normalizedPath: String,
+        path: Path,
+        layoutRoot: String,
+        requiresAsar: Boolean,
+        size: Long,
+    ): DiscordVerifiedImage? {
+        try {
+            if (size < 256L || size > 512L * 1024L * 1024L) return null
+            if (DiscordPathSafety.isDisallowedPathForm(raw)) return null
+            if (fileSystem.hasReparsePoint(path)) return null
+            if (requiresAsar) {
+                val asar = path.parent?.resolve("resources")?.resolve("app.asar") ?: return null
+                if (!fileSystem.isRegularFile(asar) || fileSystem.hasReparsePoint(asar)) return null
+            }
+            val identityBefore = openExecutableIdentity(raw) ?: return null
+            if (!isPeExecutable(path, size)) return null
+            val version = readVersionStrings(raw) ?: return null
+            if (!DiscordPeerPolicy.metadataConsistent(version.first, version.second, normalizedPath)) return null
+            val signer = verifyAuthenticodeSigner(raw) ?: return null
+            if (!DiscordPeerPolicy.isApprovedDiscordSigner(signer)) return null
+            val identityAfter = openExecutableIdentity(raw) ?: return null
+            if (identityBefore != identityAfter) return null
+            return DiscordVerifiedImage(
+                installRoot = layoutRoot,
+                trust = DiscordImageTrust.AUTHENTICODE_SIGNED,
+                signer = signer,
+                executableIdentity = identityAfter,
+            )
+        } catch (_: Throwable) {
+            return null
+        }
+    }
+
+    private fun openExecutableIdentity(path: String): DiscordExecutableIdentity? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        val api = DiscordIpcNative.api
+        val handle = try {
+            api.CreateFileW(
+                WString(path),
+                GENERIC_READ,
+                FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+                null,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+        val raw = handle?.let { Pointer.nativeValue(it) } ?: 0L
+        if (handle == null || raw == 0L || raw == -1L) return null
+        val info = Memory(52L)
+        try {
+            info.clear()
+            if (api.GetFileInformationByHandle(handle, info) == 0) return null
+            val volume = info.getInt(28L).toLong() and 0xFFFFFFFFL
+            val sizeHigh = info.getInt(32L).toLong() and 0xFFFFFFFFL
+            val sizeLow = info.getInt(36L).toLong() and 0xFFFFFFFFL
+            val indexHigh = info.getInt(44L).toLong() and 0xFFFFFFFFL
+            val indexLow = info.getInt(48L).toLong() and 0xFFFFFFFFL
+            val writeLow = info.getInt(20L).toLong() and 0xFFFFFFFFL
+            val writeHigh = info.getInt(24L).toLong() and 0xFFFFFFFFL
+            val fileSize = (sizeHigh shl 32) or sizeLow
+            val lastWriteFileTime = (writeHigh shl 32) or writeLow
+            if (fileSize <= 0L || lastWriteFileTime <= 0L) return null
+            return DiscordExecutableIdentity(
+                volumeSerial = volume,
+                fileIndexHigh = indexHigh,
+                fileIndexLow = indexLow,
+                fileSize = fileSize,
+                lastWriteTimeUtc = fileTimeToEpochMs(lastWriteFileTime),
+            )
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { api.CloseHandle(handle) }
+            releaseMemory(info)
+        }
+    }
+
+    private fun currentLocalAppData(): String? {
+        val raw = System.getenv("LOCALAPPDATA")?.trim().orEmpty().ifEmpty {
+            Paths.get(System.getProperty("user.home").orEmpty(), "AppData", "Local").toString()
+        }
+        return DiscordPeerPolicy.normalizeImagePath(raw)
+    }
+
+    private fun isPeExecutable(path: Path, fileSize: Long): Boolean {
+        val readLen = minOf(fileSize, 65_536L).toInt()
+        if (readLen < 64) return false
+        val bytes = ByteArray(readLen)
+        try {
+            Files.newInputStream(path).use { input ->
+                var offset = 0
+                while (offset < readLen) {
+                    val n = input.read(bytes, offset, readLen - offset)
+                    if (n <= 0) return false
+                    offset += n
+                }
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+        if (bytes[0] != 'M'.code.toByte() || bytes[1] != 'Z'.code.toByte()) return false
+        val peOffset = readIntLe32(bytes, 0x3C)
+        if (peOffset < 0x40 || peOffset > readLen - 24) return false
+        if (bytes[peOffset] != 'P'.code.toByte() || bytes[peOffset + 1] != 'E'.code.toByte() ||
+            bytes[peOffset + 2] != 0.toByte() || bytes[peOffset + 3] != 0.toByte()
+        ) {
+            return false
+        }
+        val machine = (bytes[peOffset + 4].toInt() and 0xFF) or ((bytes[peOffset + 5].toInt() and 0xFF) shl 8)
+        if (machine != 0x8664 && machine != 0x014C) return false
+        val optionalMagic = (bytes[peOffset + 24].toInt() and 0xFF) or
+            ((bytes[peOffset + 25].toInt() and 0xFF) shl 8)
+        return optionalMagic == 0x20B || optionalMagic == 0x10B
+    }
+
+    private fun readIntLe32(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+
+    private fun readVersionStrings(path: String): Pair<String?, String?>? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        return try {
+            val api = DiscordVersionApi.INSTANCE
+            val handle = IntByReference(0)
+            val size = api.GetFileVersionInfoSizeW(WString(path), handle)
+            if (size <= 0 || size > 4 * 1024 * 1024) return null
+            val data = Memory(size.toLong())
+            try {
+                if (api.GetFileVersionInfoW(WString(path), 0, size, data) == 0) return null
+                val translations = ArrayList<String>()
+                val ptrRef = PointerByReference()
+                val lenRef = IntByReference()
+                if (api.VerQueryValueW(data, WString("\\VarFileInfo\\Translation"), ptrRef, lenRef) != 0) {
+                    val pointer = ptrRef.value
+                    val byteCount = lenRef.value
+                    if (pointer != null && byteCount >= 4) {
+                        var offset = 0
+                        while (offset + 4 <= byteCount && translations.size < 4) {
+                            val lang = pointer.getShort(offset.toLong()).toInt() and 0xFFFF
+                            val codePage = pointer.getShort((offset + 2).toLong()).toInt() and 0xFFFF
+                            translations += lang.toString(16).padStart(4, '0') +
+                                codePage.toString(16).padStart(4, '0')
+                            offset += 4
+                        }
+                    }
+                }
+                if (translations.isEmpty()) translations += "040904b0"
+                var company: String? = null
+                var product: String? = null
+                for (translation in translations) {
+                    if (company == null) company = queryVersionString(api, data, translation, "CompanyName")
+                    if (product == null) product = queryVersionString(api, data, translation, "ProductName")
+                    if (company != null && product != null) break
+                }
+                company to product
+            } finally {
+                releaseMemory(data)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun queryVersionString(
+        api: DiscordVersionApi,
+        block: Pointer,
+        translation: String,
+        name: String,
+    ): String? {
+        return try {
+            val ptrRef = PointerByReference()
+            val lenRef = IntByReference()
+            val ok = api.VerQueryValueW(block, WString("\\StringFileInfo\\$translation\\$name"), ptrRef, lenRef)
+            if (ok == 0 || lenRef.value <= 0) return null
+            val pointer = ptrRef.value ?: return null
+            pointer.getWideString(0L)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun verifyAuthenticodeSigner(path: String): DiscordSignerIdentity? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        val encoded = (path + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
+        val pathMemory = Memory(encoded.size.toLong())
+        val actionId = Memory(16L)
+        return try {
+            pathMemory.write(0L, encoded, 0, encoded.size)
+            val fileInfo = WinTrustFileInfo()
+            fileInfo.pcwszFilePath = pathMemory
+            fileInfo.write()
+            val data = WinTrustData()
+            data.dwUIChoice = WTD_UI_NONE
+            data.fdwRevocationChecks = WTD_REVOKE_NONE
+            data.dwUnionChoice = WTD_CHOICE_FILE
+            data.pFile = fileInfo.pointer
+            data.dwStateAction = WTD_STATEACTION_VERIFY
+            data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL or WTD_REVOCATION_CHECK_NONE
+            data.write()
+            actionId.setInt(0L, 0x00AAC56B)
+            actionId.setShort(4L, 0xCD44.toShort())
+            actionId.setShort(6L, 0x11D0.toShort())
+            actionId.setByte(8L, 0x8C.toByte())
+            actionId.setByte(9L, 0xC2.toByte())
+            actionId.setByte(10L, 0x00.toByte())
+            actionId.setByte(11L, 0xC0.toByte())
+            actionId.setByte(12L, 0x4F.toByte())
+            actionId.setByte(13L, 0xC2.toByte())
+            actionId.setByte(14L, 0x95.toByte())
+            actionId.setByte(15L, 0xEE.toByte())
+            val api = DiscordWinTrustApi.INSTANCE
+            val result = api.WinVerifyTrust(null, actionId, data.pointer)
+            var signer: DiscordSignerIdentity? = null
+            if (result == 0) {
+                runCatching {
+                    data.read()
+                    signer = readSignerIdentity(data)
+                }
+            }
+            runCatching {
+                data.read()
+                data.dwStateAction = WTD_STATEACTION_CLOSE
+                data.write()
+                api.WinVerifyTrust(null, actionId, data.pointer)
+            }
+            signer
+        } catch (_: Throwable) {
+            null
+        } finally {
+            releaseMemory(pathMemory)
+            releaseMemory(actionId)
+        }
+    }
+
+    private fun readSignerIdentity(data: WinTrustData): DiscordSignerIdentity? {
+        val stateData = data.hWVTStateData ?: return null
+        val helper = DiscordWinTrustHelperApi.INSTANCE
+        val provider = helper.WTHelperProvDataFromStateData(stateData) ?: return null
+        val signerChain = helper.WTHelperGetProvSignerFromChain(provider, 0, 0, 0) ?: return null
+        val providerCertPtr = helper.WTHelperGetProvCertFromChain(signerChain, 0) ?: return null
+        val providerCert = CryptProviderCert()
+        providerCert.attachMemory(providerCertPtr)
+        providerCert.read()
+        val certPtr = providerCert.pCert ?: return null
+        val cert = CertContext()
+        cert.attachMemory(certPtr)
+        cert.read()
+        val subject = certificateName(certPtr, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0) ?: return null
+        val issuer = certificateName(certPtr, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_NAME_ISSUER_FLAG) ?: return null
+        val encodedPtr = cert.pbCertEncoded ?: return null
+        val encodedLen = cert.cbCertEncoded
+        if (encodedLen <= 0 || encodedLen > 1_048_576) return null
+        val bytes = encodedPtr.getByteArray(0L, encodedLen)
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sha = digest.joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 0xFF) }
+        return DiscordSignerIdentity(subject = subject, issuer = issuer, certificateSha256 = sha)
+    }
+
+    private fun certificateName(certPtr: Pointer, type: Int, flags: Int): String? {
+        val maxChars = 1024
+        val buffer = Memory(maxChars.toLong() * 2L)
+        return try {
+            val length = DiscordCryptoApi.INSTANCE.CertGetNameStringW(certPtr, type, flags, null, buffer, maxChars)
+            if (length <= 1) null else buffer.getWideString(0L)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            releaseMemory(buffer)
+        }
+    }
+}
+
+private fun fileTimeToEpochMs(fileTime: Long): Long = fileTime / 10_000L - 11_644_473_600_000L
+
+@Structure.FieldOrder("cbStruct", "pCert")
+internal class CryptProviderCert : Structure() {
+    @JvmField var cbStruct: Int = 0
+    @JvmField var pCert: Pointer? = null
+    fun attachMemory(ptr: Pointer) { useMemory(ptr) }
+}
+
+@Structure.FieldOrder("dwCertEncodingType", "pbCertEncoded", "cbCertEncoded", "pCertInfo", "hCertStore")
+internal class CertContext : Structure() {
+    @JvmField var dwCertEncodingType: Int = 0
+    @JvmField var pbCertEncoded: Pointer? = null
+    @JvmField var cbCertEncoded: Int = 0
+    @JvmField var pCertInfo: Pointer? = null
+    @JvmField var hCertStore: Pointer? = null
+    fun attachMemory(ptr: Pointer) { useMemory(ptr) }
+}
+
+@Structure.FieldOrder("cbStruct", "pcwszFilePath", "hFile", "pgKnownSubject")
+internal class WinTrustFileInfo : Structure() {
+    @JvmField var cbStruct: Int = 0
+    @JvmField var pcwszFilePath: Pointer? = null
+    @JvmField var hFile: Pointer? = null
+    @JvmField var pgKnownSubject: Pointer? = null
+
+    init {
+        cbStruct = size()
+    }
+}
+
+@Structure.FieldOrder(
+    "cbStruct",
+    "pPolicyCallbackData",
+    "pSIPClientData",
+    "dwUIChoice",
+    "fdwRevocationChecks",
+    "dwUnionChoice",
+    "pFile",
+    "dwStateAction",
+    "hWVTStateData",
+    "pwszURLReference",
+    "dwProvFlags",
+    "dwUIContext",
+    "pSignatureSettings",
+)
+internal class WinTrustData : Structure() {
+    @JvmField var cbStruct: Int = 0
+    @JvmField var pPolicyCallbackData: Pointer? = null
+    @JvmField var pSIPClientData: Pointer? = null
+    @JvmField var dwUIChoice: Int = 0
+    @JvmField var fdwRevocationChecks: Int = 0
+    @JvmField var dwUnionChoice: Int = 0
+    @JvmField var pFile: Pointer? = null
+    @JvmField var dwStateAction: Int = 0
+    @JvmField var hWVTStateData: Pointer? = null
+    @JvmField var pwszURLReference: Pointer? = null
+    @JvmField var dwProvFlags: Int = 0
+    @JvmField var dwUIContext: Int = 0
+    @JvmField var pSignatureSettings: Pointer? = null
+
+    init {
+        cbStruct = size()
+    }
+}
+
+private const val WTD_UI_NONE = 2
+private const val WTD_REVOKE_NONE = 0
+private const val WTD_CHOICE_FILE = 1
+private const val WTD_STATEACTION_VERIFY = 1
+private const val WTD_STATEACTION_CLOSE = 2
+private const val WTD_REVOCATION_CHECK_NONE = 0x10
+private const val WTD_CACHE_ONLY_URL_RETRIEVAL = 0x1000
+private const val CERT_NAME_SIMPLE_DISPLAY_TYPE = 4
+private const val CERT_NAME_ISSUER_FLAG = 0x1
+private const val PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+private const val FILE_SHARE_DELETE = 0x4
+private const val FILE_ATTRIBUTE_NORMAL = 0x80
+
+private interface DiscordVersionApi : StdCallLibrary {
+    fun GetFileVersionInfoSizeW(lptstrFilename: WString, lpdwHandle: IntByReference): Int
+    fun GetFileVersionInfoW(lptstrFilename: WString, dwHandle: Int, dwLen: Int, lpData: Pointer): Int
+    fun VerQueryValueW(pBlock: Pointer, lpSubBlock: WString, lplpBuffer: PointerByReference, puLen: IntByReference): Int
+
+    companion object {
+        val INSTANCE: DiscordVersionApi by lazy {
+            Native.load("version", DiscordVersionApi::class.java, W32APIOptions.DEFAULT_OPTIONS)
+        }
+    }
+}
+
+private interface DiscordWinTrustApi : StdCallLibrary {
+    fun WinVerifyTrust(hwnd: Pointer?, pgActionID: Pointer, pWVTData: Pointer): Int
+
+    companion object {
+        val INSTANCE: DiscordWinTrustApi by lazy {
+            Native.load("wintrust", DiscordWinTrustApi::class.java, W32APIOptions.DEFAULT_OPTIONS)
+        }
+    }
+}
+
+private interface DiscordWinTrustHelperApi : StdCallLibrary {
+    fun WTHelperProvDataFromStateData(hStateData: Pointer): Pointer?
+    fun WTHelperGetProvSignerFromChain(
+        pProvData: Pointer,
+        idxSigner: Int,
+        fCounterSigner: Int,
+        idxCounterSigner: Int,
+    ): Pointer?
+
+    fun WTHelperGetProvCertFromChain(pSgnr: Pointer, idxCert: Int): Pointer?
+
+    companion object {
+        val INSTANCE: DiscordWinTrustHelperApi by lazy {
+            Native.load("wintrust", DiscordWinTrustHelperApi::class.java, W32APIOptions.DEFAULT_OPTIONS)
+        }
+    }
+}
+
+private interface DiscordCryptoApi : StdCallLibrary {
+    fun CertGetNameStringW(
+        pCertContext: Pointer,
+        dwType: Int,
+        dwFlags: Int,
+        pvTypePara: Pointer?,
+        pszNameString: Pointer?,
+        cchNameString: Int,
+    ): Int
+
+    companion object {
+        val INSTANCE: DiscordCryptoApi by lazy {
+            Native.load("crypt32", DiscordCryptoApi::class.java, W32APIOptions.DEFAULT_OPTIONS)
+        }
+    }
+}
+
+private interface DiscordIpcKernel32 : StdCallLibrary {
+    fun CreateFileW(
+        lpFileName: WString,
+        dwDesiredAccess: Int,
+        dwShareMode: Int,
+        lpSecurityAttributes: Pointer?,
+        dwCreationDisposition: Int,
+        dwFlagsAndAttributes: Int,
+        hTemplateFile: Pointer?,
+    ): Pointer?
+
+    fun ReadFile(
+        hFile: Pointer,
+        lpBuffer: Pointer,
+        nNumberOfBytesToRead: Int,
+        lpNumberOfBytesRead: IntByReference,
+        lpOverlapped: Pointer?,
+    ): Int
+
+    fun WriteFile(
+        hFile: Pointer,
+        lpBuffer: Pointer,
+        nNumberOfBytesToWrite: Int,
+        lpNumberOfBytesWritten: IntByReference,
+        lpOverlapped: Pointer?,
+    ): Int
+
+    fun CreateEventW(
+        lpEventAttributes: Pointer?,
+        bManualReset: Int,
+        bInitialState: Int,
+        lpName: WString?,
+    ): Pointer?
+
+    fun ResetEvent(hEvent: Pointer): Int
+    fun WaitForSingleObject(hHandle: Pointer, dwMilliseconds: Int): Int
+    fun GetOverlappedResult(
+        hFile: Pointer,
+        lpOverlapped: Pointer,
+        lpNumberOfBytesTransferred: IntByReference,
+        bWait: Int,
+    ): Int
+
+    fun CancelIoEx(hFile: Pointer, lpOverlapped: Pointer?): Int
+    fun CloseHandle(hObject: Pointer): Int
+    fun GetNamedPipeServerProcessId(pipe: Pointer, serverProcessId: Pointer): Int
+    fun ProcessIdToSessionId(dwProcessId: Int, pSessionId: IntByReference): Int
+    fun GetCurrentProcessId(): Int
+    fun OpenProcess(dwDesiredAccess: Int, bInheritHandle: Int, dwProcessId: Int): Pointer?
+    fun QueryFullProcessImageNameW(
+        hProcess: Pointer,
+        dwFlags: Int,
+        lpExeName: Pointer,
+        lpdwSize: IntByReference,
+    ): Int
+
+    fun GetProcessTimes(
+        hProcess: Pointer,
+        lpCreationTime: Pointer,
+        lpExitTime: Pointer,
+        lpKernelTime: Pointer,
+        lpUserTime: Pointer,
+    ): Int
+
+    fun GetFileInformationByHandle(hFile: Pointer, lpFileInformation: Pointer): Int
+
+    companion object {
+        val INSTANCE: DiscordIpcKernel32 by lazy {
+            Native.load("kernel32", DiscordIpcKernel32::class.java, W32APIOptions.DEFAULT_OPTIONS)
+        }
+    }
+}
+
+private object DiscordIpcNative {
+    val api: DiscordIpcKernel32 get() = DiscordIpcKernel32.INSTANCE
+}
+
+private const val GENERIC_READ = -2147483648 // 0x80000000
+private const val GENERIC_WRITE = 0x40000000
+private const val FILE_SHARE_READ = 0x1
+private const val FILE_SHARE_WRITE = 0x2
+private const val OPEN_EXISTING = 3
+private const val FILE_FLAG_OVERLAPPED = 0x40000000
+private const val SECURITY_SQOS_PRESENT = 0x00100000
+private const val SECURITY_IDENTIFICATION = 0x00010000
+
+private const val ERROR_IO_PENDING = 997
+private const val WAIT_OBJECT_0 = 0
+private const val WAIT_TIMEOUT = 258
+private const val OVERLAPPED_BYTES = 32L
+private const val OVERLAPPED_EVENT_OFFSET_X64 = 24L
+private const val OVERLAPPED_EVENT_OFFSET_X86 = 16L
+private const val IO_CHUNK_BYTES = 64 * 1024
+private const val CANCEL_COMPLETION_WAIT_MS = 1_000
+private val TEST_PIPE_NAME = Regex("^xmusic-test-ipc-[A-Za-z0-9._-]{1,96}$")
+
+/** Explicitly releases a JNA native allocation when the runtime exposes Memory.close()/dispose(). */
+private fun releaseMemory(memory: Memory) {
+    try {
+        Memory::class.java.getMethod("close").invoke(memory)
+        return
+    } catch (_: Throwable) {
+        // Try the older explicit dispose hook below.
+    }
+    try {
+        val dispose = Memory::class.java.getDeclaredMethod("dispose")
+        dispose.isAccessible = true
+        dispose.invoke(memory)
+    } catch (_: Throwable) {
+        // Last-resort cleaner-based reclamation on runtimes without either hook.
+    }
+}
+
+private class OwnedMemory(val memory: Memory) : AutoCloseable {
+    private val released = AtomicBoolean(false)
+
+    override fun close() {
+        if (released.compareAndSet(false, true)) releaseMemory(memory)
+    }
+}
+
+private class OverlappedState(val event: Pointer, val memory: Memory) : AutoCloseable {
+    private val released = AtomicBoolean(false)
+
+    override fun close() {
+        if (!released.compareAndSet(false, true)) return
+        runCatching { DiscordIpcNative.api.CloseHandle(event) }
+        releaseMemory(memory)
+    }
+}
+
+private fun createOverlapped(): OverlappedState {
+    val api = DiscordIpcNative.api
+    val event = try {
+        api.CreateEventW(null, 1, 0, null)
+    } catch (_: Throwable) {
+        throw DiscordRpcIoException("event")
+    }
+    val raw = event?.let { Pointer.nativeValue(it) } ?: 0L
+    if (event == null || raw == 0L || raw == -1L) throw DiscordRpcIoException("event")
+    val memory = Memory(OVERLAPPED_BYTES)
+    memory.clear()
+    val offset = if (Native.POINTER_SIZE == 8) OVERLAPPED_EVENT_OFFSET_X64 else OVERLAPPED_EVENT_OFFSET_X86
+    memory.setPointer(offset, event)
+    return OverlappedState(event, memory)
+}
+
+private class IoWorkspace : AutoCloseable {
+    val readBuffer = OwnedMemory(Memory(IO_CHUNK_BYTES.toLong()))
+    val writeBuffer = OwnedMemory(Memory(IO_CHUNK_BYTES.toLong()))
+    val overlapped = createOverlapped()
+    private val released = AtomicBoolean(false)
+
+    val eventHandle: Pointer get() = overlapped.event
+
+    override fun close() {
+        if (!released.compareAndSet(false, true)) return
+        runCatching { overlapped.close() }
+        runCatching { readBuffer.close() }
+        runCatching { writeBuffer.close() }
+    }
+}
+
+/** A native resource retained when cancellation completion could not be established. */
+internal interface AbandonedNativeResource : AutoCloseable {
+    /** True once the pending native operation's completion event has been signaled. */
+    fun isComplete(): Boolean
+
+    /** Harvests the completed operation; called once before [close]. */
+    fun harvest()
+}
+
+private class AbandonedPipeIo(
+    private val workspace: IoWorkspace,
+    private val handle: Pointer,
+    private val onRetired: () -> Unit,
+) : AbandonedNativeResource {
+    override fun isComplete(): Boolean = try {
+        DiscordIpcNative.api.WaitForSingleObject(workspace.eventHandle, 0) == WAIT_OBJECT_0
+    } catch (_: Throwable) {
+        false
+    }
+
+    override fun harvest() {
+        val retired = IntByReference(0)
+        runCatching { DiscordIpcNative.api.GetOverlappedResult(handle, workspace.overlapped.memory, retired, 0) }
+    }
+
+    override fun close() {
+        runCatching { workspace.close() }
+        runCatching { onRetired() }
+    }
+}
+
+/**
+ * Admission-controlled retention for unconfirmed cancellations. Every native operation holds one permit; an
+ * abandoned operation transfers its permit to its retained workspace until a daemon reaper observes completion.
+ */
+internal class AbandonedIoResources(
+    private val maxOutstanding: Int = MAX_OUTSTANDING,
+    private val pollIntervalMs: Long = 50L,
+) {
+    private val lock = Any()
+    private var outstanding = 0
+    private val retained = ArrayList<AbandonedNativeResource>()
+    private var reaper: Thread? = null
+
+    fun tryAcquirePermit(): Boolean = synchronized(lock) {
+        if (outstanding >= maxOutstanding) return@synchronized false
+        outstanding++
+        true
+    }
+
+    fun releasePermit() {
+        synchronized(lock) {
+            if (outstanding > 0) outstanding--
+        }
+    }
+
+    fun retain(resource: AbandonedNativeResource) {
+        synchronized(lock) {
+            retained += resource
+            ensureReaperLocked()
+        }
+    }
+
+    internal fun retainedCount(): Int = synchronized(lock) { retained.size }
+    internal fun outstandingCount(): Int = synchronized(lock) { outstanding }
+
+    private fun ensureReaperLocked() {
+        if (reaper?.isAlive == true) return
+        val thread = Thread({ reaperLoop() }, "xmusic-discord-abandoned-io-reaper")
+        thread.isDaemon = true
+        reaper = thread
+        thread.start()
+    }
+
+    private fun reaperLoop() {
+        while (true) {
+            try {
+                Thread.sleep(pollIntervalMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+            val completed = ArrayList<AbandonedNativeResource>()
+            synchronized(lock) {
+                val iterator = retained.iterator()
+                while (iterator.hasNext()) {
+                    val resource = iterator.next()
+                    val complete = try {
+                        resource.isComplete()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (complete) {
+                        iterator.remove()
+                        completed += resource
+                    }
+                }
+            }
+            for (resource in completed) {
+                runCatching { resource.harvest() }
+                runCatching { resource.close() }
+                synchronized(lock) {
+                    if (outstanding > 0) outstanding--
+                }
+            }
+            synchronized(lock) {
+                if (retained.isEmpty()) {
+                    reaper = null
+                    return
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val MAX_OUTSTANDING = 16
+    }
+}
+
+internal val sharedAbandonedIoResources = AbandonedIoResources()
+
+/**
+ * Issues cancellation and waits a strict bounded time for completion. Returns true when completion is
+ * established; otherwise [onAbandon] retains the workspace (and its overlapped/buffers) without freeing it.
+ */
+private fun awaitCancelledCompletion(
+    api: DiscordIpcKernel32,
+    handle: Pointer,
+    state: OverlappedState,
+    onAbandon: () -> Unit,
+): Boolean {
+    val signaled = try {
+        api.WaitForSingleObject(state.event, CANCEL_COMPLETION_WAIT_MS)
+    } catch (_: Throwable) {
+        WAIT_TIMEOUT
+    }
+    if (signaled != WAIT_OBJECT_0) {
+        onAbandon()
+        return false
+    }
+    val retired = IntByReference(0)
+    runCatching { api.GetOverlappedResult(handle, state.memory, retired, 0) }
+    return true
+}
+
+/**
+ * Runs one overlapped ReadFile/WriteFile operation bounded by [timeoutMs]. Cancellation completion is awaited
+ * bounded; if completion cannot be established, the workspace is retained and never freed early.
+ */
+private fun runOverlapped(
+    handle: Pointer,
+    workspace: IoWorkspace,
+    timeoutMs: Int,
+    cancelIo: (Pointer, Pointer?) -> Int,
+    onAbandon: () -> Unit,
+    operation: (overlapped: Pointer, transferred: IntByReference) -> Int,
+): Int {
+    if (timeoutMs <= 0) throw DiscordRpcTimeoutException()
+    val api = DiscordIpcNative.api
+    val state = workspace.overlapped
+    val eventOffset = if (Native.POINTER_SIZE == 8) OVERLAPPED_EVENT_OFFSET_X64 else OVERLAPPED_EVENT_OFFSET_X86
+    state.memory.clear()
+    state.memory.setPointer(eventOffset, state.event)
+    try {
+        api.ResetEvent(state.event)
+    } catch (_: Throwable) {
+        throw DiscordRpcIoException("event")
+    }
+    val transferred = IntByReference(0)
+    val completed = try {
+        operation(state.memory, transferred)
+    } catch (e: DiscordRpcIoException) {
+        throw e
+    } catch (_: Throwable) {
+        throw DiscordRpcIoException("io")
+    }
+    if (completed != 0) {
+        val count = transferred.value
+        if (count < 0) throw DiscordRpcIoException("io")
+        return count
+    }
+    val error = Native.getLastError()
+    if (error != ERROR_IO_PENDING) throw DiscordRpcIoException("io")
+    val wait = try {
+        api.WaitForSingleObject(state.event, timeoutMs.coerceAtLeast(1))
+    } catch (_: Throwable) {
+        runCatching { cancelIo(handle, state.memory) }
+        val established = awaitCancelledCompletion(api, handle, state, onAbandon)
+        if (!established) throw DiscordRpcIoException("retired")
+        throw DiscordRpcIoException("wait")
+    }
+    if (wait == WAIT_OBJECT_0) {
+        val result = try {
+            api.GetOverlappedResult(handle, state.memory, transferred, 0)
+        } catch (_: Throwable) {
+            throw DiscordRpcIoException("result")
+        }
+        if (result == 0) throw DiscordRpcIoException("result")
+        val count = transferred.value
+        if (count < 0) throw DiscordRpcIoException("io")
+        return count
+    }
+    runCatching { cancelIo(handle, state.memory) }
+    val established = awaitCancelledCompletion(api, handle, state, onAbandon)
+    if (!established) throw DiscordRpcIoException("retired")
+    val retired = IntByReference(0)
+    val result = try {
+        api.GetOverlappedResult(handle, state.memory, retired, 0)
+    } catch (_: Throwable) {
+        0
+    }
+    if (result != 0 && retired.value > 0) return retired.value
+    if (wait == WAIT_TIMEOUT) throw DiscordRpcTimeoutException()
+    throw DiscordRpcIoException("wait")
+}
+
+private fun remainingTimeoutMs(deadlineNanos: Long): Int {
+    val remainingNanos = deadlineNanos - System.nanoTime()
+    if (remainingNanos <= 0L) throw DiscordRpcTimeoutException()
+    val millis = (remainingNanos + 999_999L) / 1_000_000L
+    return millis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+}
+
+internal class WindowsNamedPipeConnection(
+    override val pipeIndex: Int,
+    initialHandle: Pointer,
+    private val abandonedResources: AbandonedIoResources = sharedAbandonedIoResources,
+    private val cancelIo: (Pointer, Pointer?) -> Int = { h, o -> defaultCancelIo(h, o) },
+) : DiscordRpcConnection {
+    private val stateLock = Any()
+    private val operationLock = ReentrantLock()
+    private var handle: Pointer? = initialHandle
+    private var workspace: IoWorkspace? = null
+    private var activeOperations = 0
+    private var pendingAbandoned = 0
+    private var closed = false
+    private var cancelGeneration = 0L
+
+    private data class RetiredNative(val workspace: IoWorkspace?, val handle: Pointer?)
+    private data class NativeAcquisition(val workspace: IoWorkspace, val generation: Long, val handle: Pointer)
+
+    private fun isClosedOrRetired(): Boolean = synchronized(stateLock) { closed }
+
+    private fun retireActiveOwnership(ownedWorkspace: IoWorkspace? = null): RetiredNative {
+        val retired = synchronized(stateLock) {
+            if (activeOperations > 0) activeOperations--
+            var workspaceToClose: IoWorkspace? = null
+            var handleToClose: Pointer? = null
+            if (closed && activeOperations == 0) {
+                val current = workspace
+                if (current != null && (ownedWorkspace == null || current === ownedWorkspace)) {
+                    workspace = null
+                    workspaceToClose = current
+                }
+                if (pendingAbandoned == 0 && handle != null) {
+                    handleToClose = handle
+                    handle = null
+                }
+            }
+            RetiredNative(workspaceToClose, handleToClose)
+        }
+        runCatching { retired.workspace?.close() }
+        retired.handle?.let { runCatching { DiscordIpcNative.api.CloseHandle(it) } }
+        return retired
+    }
+
+    private fun onAbandonedRetired() {
+        var handleToClose: Pointer? = null
+        synchronized(stateLock) {
+            if (pendingAbandoned > 0) pendingAbandoned--
+            if (closed && activeOperations == 0 && pendingAbandoned == 0 && handle != null) {
+                handleToClose = handle
+                handle = null
+            }
+        }
+        handleToClose?.let { runCatching { DiscordIpcNative.api.CloseHandle(it) } }
+    }
+
+    override fun serverProcessId(): Long? {
+        operationLock.lock()
+        var counted = false
+        try {
+            val h = synchronized(stateLock) {
+                if (closed || handle == null) {
+                    null
+                } else {
+                    activeOperations++
+                    counted = true
+                    handle
+                }
+            }
+            if (h == null) return null
+            val buffer = Memory(Native.POINTER_SIZE.toLong())
+            return try {
+                buffer.clear()
+                val ok = DiscordIpcNative.api.GetNamedPipeServerProcessId(h, buffer)
+                if (ok == 0) {
+                    null
+                } else {
+                    val pid = if (Native.POINTER_SIZE == 8) {
+                        buffer.getLong(0L)
+                    } else {
+                        buffer.getInt(0L).toLong() and 0xFFFFFFFFL
+                    }
+                    pid.takeIf { it > 0L }
+                }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                releaseMemory(buffer)
+            }
+        } finally {
+            if (counted) retireActiveOwnership()
+            operationLock.unlock()
+        }
+    }
+
+    private fun <T> runNativeOperation(
+        block: (workspace: IoWorkspace, generation: Long, handle: Pointer, onAbandon: () -> Unit) -> T,
+    ): T {
+        if (!abandonedResources.tryAcquirePermit()) throw DiscordRpcIoException("busy")
+        var permitTransferred = false
+        operationLock.lock()
+        try {
+            val acquisition = synchronized(stateLock) {
+                if (closed || handle == null) throw DiscordRpcIoException("closed")
+                val current = workspace ?: IoWorkspace().also { workspace = it }
+                activeOperations++
+                NativeAcquisition(current, cancelGeneration, handle!!)
+            }
+            val ws = acquisition.workspace
+            var abandoned = false
+            val onAbandon: () -> Unit = {
+                if (!abandoned) {
+                    abandoned = true
+                    val retainedHandle = synchronized(stateLock) {
+                        if (!closed) {
+                            closed = true
+                            cancelGeneration++
+                        }
+                        if (workspace === ws) workspace = null
+                        pendingAbandoned++
+                        handle
+                    }
+                    if (retainedHandle != null) {
+                        permitTransferred = true
+                        abandonedResources.retain(AbandonedPipeIo(ws, retainedHandle, ::onAbandonedRetired))
+                    } else {
+                        runCatching { ws.close() }
+                    }
+                }
+            }
+            try {
+                return block(acquisition.workspace, acquisition.generation, acquisition.handle, onAbandon)
+            } finally {
+                retireActiveOwnership(ws)
+            }
+        } finally {
+            operationLock.unlock()
+            if (!permitTransferred) abandonedResources.releasePermit()
+        }
+    }
+
+    private fun ensureActive(generation: Long) {
+        synchronized(stateLock) {
+            if (closed) throw DiscordRpcIoException("closed")
+            if (cancelGeneration != generation) throw DiscordRpcIoException("cancelled")
+        }
+    }
+
+    private fun submitChecked(generation: Long, call: () -> Int): Int = synchronized(stateLock) {
+        if (closed) throw DiscordRpcIoException("closed")
+        if (cancelGeneration != generation) throw DiscordRpcIoException("cancelled")
+        call()
+    }
+
+    override fun writeAll(data: ByteArray, timeoutMs: Int) {
+        if (isClosedOrRetired()) throw DiscordRpcIoException("closed")
+        if (data.isEmpty()) return
+        if (timeoutMs <= 0) throw DiscordRpcTimeoutException()
+        val api = DiscordIpcNative.api
+        val deadlineNanos = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        runNativeOperation { ws, generation, h, onAbandon ->
+            var offset = 0
+            while (offset < data.size) {
+                ensureActive(generation)
+                val remaining = remainingTimeoutMs(deadlineNanos)
+                val chunk = minOf(data.size - offset, IO_CHUNK_BYTES)
+                ws.writeBuffer.memory.write(0L, data, offset, chunk)
+                val written = runOverlapped(h, ws, remaining, cancelIo, onAbandon) { overlapped, transferred ->
+                    submitChecked(generation) {
+                        api.WriteFile(h, ws.writeBuffer.memory, chunk, transferred, overlapped)
+                    }
+                }
+                if (written <= 0 || written > chunk) throw DiscordRpcIoException("write")
+                offset += written
+            }
+        }
+    }
+
+    override fun readExact(count: Int, timeoutMs: Int): ByteArray {
+        if (isClosedOrRetired()) throw DiscordRpcIoException("closed")
+        if (count < 0 || count > DiscordRpcProtocol.MAX_FRAME_BYTES) throw DiscordRpcIoException("size")
+        if (count == 0) return ByteArray(0)
+        if (timeoutMs <= 0) throw DiscordRpcTimeoutException()
+        val api = DiscordIpcNative.api
+        val deadlineNanos = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        val out = ByteArray(count)
+        runNativeOperation { ws, generation, h, onAbandon ->
+            var offset = 0
+            while (offset < count) {
+                ensureActive(generation)
+                val remaining = remainingTimeoutMs(deadlineNanos)
+                val chunk = minOf(count - offset, IO_CHUNK_BYTES)
+                val read = runOverlapped(h, ws, remaining, cancelIo, onAbandon) { overlapped, transferred ->
+                    submitChecked(generation) {
+                        api.ReadFile(h, ws.readBuffer.memory, chunk, transferred, overlapped)
+                    }
+                }
+                if (read <= 0 || read > chunk) throw DiscordRpcIoException("eof")
+                ws.readBuffer.memory.read(0L, out, offset, read)
+                offset += read
+            }
+        }
+        return out
+    }
+
+    override fun readSome(maxBytes: Int, timeoutMs: Int): ByteArray {
+        if (isClosedOrRetired()) throw DiscordRpcIoException("closed")
+        if (maxBytes <= 0 || timeoutMs <= 0) return ByteArray(0)
+        val limit = minOf(maxBytes, IO_CHUNK_BYTES)
+        val api = DiscordIpcNative.api
+        return try {
+            runNativeOperation { ws, generation, h, onAbandon ->
+                ensureActive(generation)
+                val read = runOverlapped(h, ws, timeoutMs, cancelIo, onAbandon) { overlapped, transferred ->
+                    submitChecked(generation) {
+                        api.ReadFile(h, ws.readBuffer.memory, limit, transferred, overlapped)
+                    }
+                }
+                if (read < 0 || read > limit) throw DiscordRpcIoException("io")
+                ws.readBuffer.memory.getByteArray(0L, read)
+            }
+        } catch (_: DiscordRpcTimeoutException) {
+            if (isClosedOrRetired()) throw DiscordRpcIoException("closed") else ByteArray(0)
+        } catch (e: DiscordRpcIoException) {
+            if (isClosedOrRetired()) throw DiscordRpcIoException("closed")
+            if (e.message == "cancelled") ByteArray(0) else throw e
+        }
+    }
+
+    override fun cancelPendingIo() {
+        synchronized(stateLock) {
+            cancelGeneration++
+            val h = handle
+            if (h != null) runCatching { cancelIo(h, null) }
+        }
+    }
+
+    override fun close() {
+        var workspaceToClose: IoWorkspace? = null
+        var handleToClose: Pointer? = null
+        synchronized(stateLock) {
+            val wasClosed = closed
+            closed = true
+            if (!wasClosed) cancelGeneration++
+            val h = handle
+            if (h != null && !wasClosed) runCatching { cancelIo(h, null) }
+            if (activeOperations == 0) {
+                val current = workspace
+                workspace = null
+                workspaceToClose = current
+                if (pendingAbandoned == 0 && h != null) {
+                    handleToClose = h
+                    handle = null
+                }
+            }
+        }
+        runCatching { workspaceToClose?.close() }
+        handleToClose?.let { runCatching { DiscordIpcNative.api.CloseHandle(it) } }
+    }
+}
+
+internal fun defaultCancelIo(handle: Pointer, overlapped: Pointer?): Int =
+    try {
+        DiscordIpcNative.api.CancelIoEx(handle, overlapped)
+    } catch (_: Throwable) {
+        0
+    }
+
+/** Opens only `\\.\pipe\discord-ipc-<index>` for a previously discovered index (0..999). */
+class WindowsNamedPipeTransport : DiscordRpcTransport {
+    override fun open(pipeIndex: Int): DiscordRpcConnection {
+        if (pipeIndex !in 0..999) throw DiscordRpcIoException("index")
+        return openPipePath("\\\\.\\pipe\\discord-ipc-$pipeIndex", pipeIndex)
+    }
+
+    /** Test-only isolated namespace per spec §8.2; production open() never accepts arbitrary pipe names. */
+    internal fun openTestPipe(pipeName: String): DiscordRpcConnection {
+        if (!TEST_PIPE_NAME.matches(pipeName)) throw DiscordRpcIoException("name")
+        return openPipePath("\\\\.\\pipe\\$pipeName", -1)
+    }
+
+    internal fun openTestPipeWithHooks(
+        pipeName: String,
+        resources: AbandonedIoResources,
+        cancelIo: (Pointer, Pointer?) -> Int,
+    ): DiscordRpcConnection {
+        if (!TEST_PIPE_NAME.matches(pipeName)) throw DiscordRpcIoException("name")
+        return openPipePath("\\\\.\\pipe\\$pipeName", -1, resources, cancelIo)
+    }
+
+    private fun openPipePath(
+        path: String,
+        pipeIndex: Int,
+        resources: AbandonedIoResources = sharedAbandonedIoResources,
+        cancelIo: (Pointer, Pointer?) -> Int = { h, o -> defaultCancelIo(h, o) },
+    ): DiscordRpcConnection {
+        if (!WindowsDiscordProbes.isWindows) throw DiscordRpcIoException("unsupported")
+        val flags = FILE_FLAG_OVERLAPPED or SECURITY_SQOS_PRESENT or SECURITY_IDENTIFICATION
+        val pointer = try {
+            DiscordIpcNative.api.CreateFileW(
+                WString(path),
+                GENERIC_READ or GENERIC_WRITE,
+                FILE_SHARE_READ or FILE_SHARE_WRITE,
+                null,
+                OPEN_EXISTING,
+                flags,
+                null,
+            )
+        } catch (_: Throwable) {
+            throw DiscordRpcIoException("open")
+        }
+        val raw = pointer?.let { Pointer.nativeValue(it) } ?: 0L
+        if (pointer == null || raw == 0L || raw == -1L) throw DiscordRpcIoException("open")
+        return WindowsNamedPipeConnection(pipeIndex, pointer, resources, cancelIo)
+    }
+}
+
+internal fun discordSessionIdForPid(pid: Int): Int? {
+    if (!WindowsDiscordProbes.isWindows) return null
+    return try {
+        val ref = IntByReference(0)
+        val ok = DiscordIpcNative.api.ProcessIdToSessionId(pid, ref)
+        if (ok != 0) ref.value else null
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+/** Read-only peer identity lookup bound to the running process handle and its verified image identity. */
+object WindowsDiscordPeerSource : DiscordPeerSource {
+    override fun currentSessionId(): Int? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        return try {
+            discordSessionIdForPid(DiscordIpcNative.api.GetCurrentProcessId())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override fun lookup(pid: Long): DiscordPeerIdentity? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        if (pid <= 0L || pid > Int.MAX_VALUE.toLong()) return null
+        val api = DiscordIpcNative.api
+        val process = try {
+            api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.toInt())
+        } catch (_: Throwable) {
+            null
+        }
+        val rawProcess = process?.let { Pointer.nativeValue(it) } ?: 0L
+        if (process == null || rawProcess == 0L || rawProcess == -1L) return null
+        var executablePath: String? = null
+        var startEpochMs: Long? = null
+        try {
+            val nameBuffer = Memory(32_768L * 2L)
+            try {
+                val sizeRef = IntByReference(32_768)
+                if (api.QueryFullProcessImageNameW(process, 0, nameBuffer, sizeRef) != 0 && sizeRef.value > 0) {
+                    executablePath = nameBuffer.getWideString(0L)
+                }
+            } finally {
+                releaseMemory(nameBuffer)
+            }
+            val times = Memory(32L)
+            try {
+                times.clear()
+                if (api.GetProcessTimes(process, times, times.share(8L), times.share(16L), times.share(24L)) != 0) {
+                    val low = times.getInt(0L).toLong() and 0xFFFFFFFFL
+                    val high = times.getInt(4L).toLong() and 0xFFFFFFFFL
+                    val fileTime = (high shl 32) or low
+                    if (fileTime > 0L) {
+                        val epochMs = fileTimeToEpochMs(fileTime)
+                        if (epochMs > 0L) startEpochMs = epochMs
+                    }
+                }
+            } finally {
+                releaseMemory(times)
+            }
+        } catch (_: Throwable) {
+            // Keep an incomplete identity; policy rejects missing fields.
+        } finally {
+            runCatching { api.CloseHandle(process) }
+        }
+        val path = executablePath ?: return null
+        val verified = try {
+            WindowsDiscordImageVerifier.verify(path)
+        } catch (_: Throwable) {
+            null
+        }
+        return DiscordPeerIdentity(
+            pid = pid,
+            executablePath = path,
+            sessionId = discordSessionIdForPid(pid.toInt()),
+            startEpochMs = startEpochMs,
+            verifiedInstallRoot = verified?.installRoot,
+            imageTrust = verified?.trust,
+            signer = verified?.signer,
+            executableIdentity = verified?.executableIdentity,
+        )
+    }
+}
