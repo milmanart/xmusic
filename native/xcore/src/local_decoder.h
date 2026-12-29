@@ -132,6 +132,7 @@ void local_test_vorbis_opened();
 void local_test_vorbis_closed();
 void local_test_vorbis_read();
 void local_test_ogg_page_loaded();
+void local_test_stale_discard();
 // Bounded allocation/index diagnostics (separate from mappings and PCM stores).
 void local_test_index_add(int64_t bytes);
 void local_test_index_sub(int64_t bytes);
@@ -153,11 +154,17 @@ void set_miniaudio_backend_failure(int kind, bool on);  // independently disable
 void fail_next_track_store_init(bool on);     // inject one store-initialization allocation failure
 void fail_next_local_playback(bool on);       // inject one playback allocation failure
 void fail_next_miniaudio_alloc(bool on);      // inject one miniaudio decoder allocation failure
+// Inject MP3 init-phase failures at a specific allocation callback (1-based within the next open) or
+// read_cb invocation (1-based within the next open).
+void fail_miniaudio_alloc_on_call(int call);
+void fail_miniaudio_read_on_call(int call);
 // Deterministic worker acknowledgements (replace fixed sleeps in lifecycle/G6/G16 tests).
 void fail_next_read_after_open(bool on);      // make the first LocalReader read after a successful open fail (Io)
 void fail_next_miniaudio_alloc(bool on);      // make the next miniaudio decoder allocation fail (Runtime)
 int64_t vorbis_reads();
 int64_t ogg_pages_loaded();
+int64_t stale_discards();
+int64_t miniaudio_hidden_failures();
 void count_track_destroyed();
 int64_t tracks_destroyed();
 void prepare_gate_arm(bool on);
@@ -170,6 +177,28 @@ void read_gate_arm(bool on);
 bool read_gate_wait_entered(int timeout_ms);
 void read_gate_release();
 bool read_gate_entered();
+// Uninterruptible pending-read simulation (ignores cancellation until explicitly released) used to prove
+// next-slot isolation while an I/O operation remains outstanding.
+void sticky_read_gate_arm(bool on);
+bool sticky_read_gate_wait_entered(int timeout_ms);
+void sticky_read_gate_release();
+bool sticky_read_gate_entered();
+// Pending overlapped-I/O completion gate inside the actual ReadFile wait path (cancellation must break it).
+void pending_io_gate_arm(bool on);
+bool pending_io_gate_wait_entered(int timeout_ms);
+void pending_io_gate_release();
+bool pending_io_gate_entered();
+// Deterministic barriers around decode dispatch and local eviction commit (generation snapshot coherence).
+void decode_dispatch_gate_arm(bool on, int role);
+bool decode_dispatch_gate_wait_entered(int timeout_ms);
+void decode_dispatch_gate_release();
+bool decode_dispatch_gate_entered();
+bool decode_dispatch_gate_reach(const std::atomic<bool>& quit, const std::atomic<bool>& cancel, int role);
+void decode_evict_gate_arm(bool on, int role);
+bool decode_evict_gate_wait_entered(int timeout_ms);
+void decode_evict_gate_release();
+bool decode_evict_gate_entered();
+bool decode_evict_gate_reach(const std::atomic<bool>& cancel, int role);
 }  // namespace local_test
 #endif
 

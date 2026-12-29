@@ -2271,7 +2271,9 @@ int probe_open_private_readonly(const wchar_t* path, int64_t expected_bytes, voi
         probe_alloc_point();
         f.h = CreateFileW(open_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                           OPEN_EXISTING,
-                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS |
+                              FILE_FLAG_OVERLAPPED,
+                          nullptr);
         if (f.h == INVALID_HANDLE_VALUE) return kProbeIo;
         probe_path_hook_point(3);  // leaf handle open
         if (GetFileType(f.h) != FILE_TYPE_DISK) return kProbeInvalid;

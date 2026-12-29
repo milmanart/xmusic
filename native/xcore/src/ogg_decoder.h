@@ -99,6 +99,8 @@ private:
     bool eof_ = false;
     bool failed_ = false;
     bool io_failed_ = false;
+    int pages_in_call_ = 0;
+    int64_t bytes_in_call_ = 0;
 };
 
 // Opus timeline/header validation and sparse seek-anchor construction; packet framing via libopus,
