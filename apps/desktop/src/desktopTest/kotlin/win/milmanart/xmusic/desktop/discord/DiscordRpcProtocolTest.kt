@@ -169,6 +169,16 @@ class DiscordRpcProtocolTest {
         assertEquals(4000, rejected.errorCode)
         assertEquals("n2", rejected.nonce)
 
+        // Event-only Discord error frames carry the error object in normal data, not a top-level error field.
+        val errorEvent = """{"cmd":"SET_ACTIVITY","data":{"code":1000,"message":"bad"},"evt":"ERROR","nonce":"n5"}"""
+            .toByteArray(StandardCharsets.UTF_8)
+        val errorEventEnv = assertNotNull(DiscordRpcProtocol.parseEnvelope(errorEvent))
+        assertEquals("ERROR", errorEventEnv.evt)
+        assertEquals("SET_ACTIVITY", errorEventEnv.cmd)
+        assertEquals("n5", errorEventEnv.nonce)
+        assertFalse(errorEventEnv.hasError)
+        assertNull(errorEventEnv.errorCode)
+
         val successFalse = """{"success":false,"nonce":"n3"}""".toByteArray(StandardCharsets.UTF_8)
         val failed = assertNotNull(DiscordRpcProtocol.parseEnvelope(successFalse))
         assertEquals(false, failed.success)
@@ -233,6 +243,28 @@ class DiscordRpcProtocolTest {
             json("""{"cmd":"A","cmd":"B"}"""),
         ))
 
+        // Oversized recognized envelope fields are protocol errors, never silently interpreted as null.
+        val oversized = "x".repeat(DiscordRpcProtocol.MAX_ENVELOPE_STRING + 1)
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"cmd":"SET_ACTIVITY","evt":"$oversized","nonce":"n1"}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"cmd":"$oversized","nonce":"n1"}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"cmd":"SET_ACTIVITY","nonce":"$oversized"}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"cmd":"DISPATCH","evt":"READY","nonce":"$oversized"}""")))
+        assertNull(
+            DiscordRpcProtocol.parseEnvelope(
+                json("""{"cmd":"SET_ACTIVITY","nonce":"n1","error":{"code":"$oversized"}}"""),
+            ),
+        )
+        val maxField = "y".repeat(DiscordRpcProtocol.MAX_ENVELOPE_STRING)
+        val maxEnvelope = assertNotNull(
+            DiscordRpcProtocol.parseEnvelope(json("""{"cmd":"SET_ACTIVITY","nonce":"$maxField"}""")),
+        )
+        assertEquals(maxField, maxEnvelope.nonce)
+        // Unknown keys longer than the envelope key bound are skipped as data, not treated as fields.
+        assertNotNull(DiscordRpcProtocol.parseEnvelope(json("""{"${"k".repeat(300)}":"$oversized","nonce":"n1"}""")))
+        // Escaped scalars count toward the same bound.
+        val escapedLong = "\\u0061".repeat(DiscordRpcProtocol.MAX_ENVELOPE_STRING + 1)
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"cmd":"SET_ACTIVITY","nonce":"$escapedLong"}""")))
+
         // Unicode escapes in envelope fields are strictly decoded when paired.
         val escaped = assertNotNull(DiscordRpcProtocol.parseEnvelope(
             json("""{"cmd":"SET_ACTIVITY","nonce":"n\uD83D\uDE00","success":true}"""),
@@ -249,7 +281,7 @@ class DiscordRpcProtocolTest {
     private fun sample(
         title: String? = "Anthem",
         artists: List<String> = listOf("Artist One", "Artist Two"),
-        artistIds: List<String> = listOf("UC12345678"),
+        artistIds: List<String> = listOf("UC1234567890123456789012"),
         album: String? = "Album",
         albumId: String? = "OLAK5uy_kAlbum",
         videoId: String? = "dQw4w9WgXcQ",
@@ -286,7 +318,10 @@ class DiscordRpcProtocolTest {
         assertEquals("Anthem", activity["details"]!!.jsonPrimitive.content)
         assertEquals("Artist One, Artist Two", activity["state"]!!.jsonPrimitive.content)
         assertEquals("https://music.youtube.com/watch?v=dQw4w9WgXcQ", activity["details_url"]!!.jsonPrimitive.content)
-        assertEquals("https://music.youtube.com/channel/UC12345678", activity["state_url"]!!.jsonPrimitive.content)
+        assertEquals(
+            "https://music.youtube.com/channel/UC1234567890123456789012",
+            activity["state_url"]!!.jsonPrimitive.content,
+        )
         val timestamps = activity["timestamps"]!!.jsonObject
         assertEquals(1_700_000_000L, timestamps["start"]!!.jsonPrimitive.content.toLong())
         assertEquals(1_700_000_200L, timestamps["end"]!!.jsonPrimitive.content.toLong())
@@ -457,8 +492,8 @@ class DiscordRpcProtocolTest {
         assertNull(DiscordPresencePayloadBuilder.watchUrl("../abc"))
 
         assertEquals(
-            "https://music.youtube.com/channel/UC12345678",
-            DiscordPresencePayloadBuilder.artistUrl(DiscordTrackMetadata(artistIds = listOf("UC12345678"))),
+            "https://music.youtube.com/channel/UC1234567890123456789012",
+            DiscordPresencePayloadBuilder.artistUrl(DiscordTrackMetadata(artistIds = listOf("UC1234567890123456789012"))),
         )
         assertEquals(
             "https://music.youtube.com/search?q=AC%2FDC+%26+Friends",
@@ -471,8 +506,8 @@ class DiscordRpcProtocolTest {
             DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "PLabc123"), null),
         )
         assertEquals(
-            "https://music.youtube.com/browse/MPREb_123",
-            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "MPREb_123"), null),
+            "https://music.youtube.com/browse/MPREb_123456",
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "MPREb_123456"), null),
         )
         assertEquals(
             "https://music.youtube.com/search?q=Album+One+Artist",
@@ -520,7 +555,7 @@ class DiscordRpcProtocolTest {
         assertNull(DiscordPresencePayloadBuilder.watchUrl("dQw4w9WgXc")) // 10 chars
         assertNull(DiscordPresencePayloadBuilder.watchUrl("dQw4w9WgXcQQ")) // 12 chars
 
-        // Channel IDs are validated separately; arbitrary catalog IDs are not accepted as channels.
+        // Channel IDs require the exact 24-character UC form; short or arbitrary IDs are rejected.
         assertNull(
             DiscordPresencePayloadBuilder.artistUrl(
                 DiscordTrackMetadata(artistIds = listOf("not-a-channel-identifier")),
@@ -528,8 +563,37 @@ class DiscordRpcProtocolTest {
         )
         assertNull(
             DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artistIds = listOf("UC12345678")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artistIds = listOf("UC123456789012345678901")), // 23 chars
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artistIds = listOf("UC12345678901234567890123")), // 25 chars
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
                 DiscordTrackMetadata(artistIds = listOf("not-a-channel"), artists = listOf("C:\\Users\\me\\voice.wav")),
             ),
+        )
+
+        // Album catalog IDs are field-specific: only playlist and MPREb browse forms become public links.
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "arbitrary_safe_id"), null),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "MPREb_123"), null),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "VLMPREb_123456"), null),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "VLarbitrary"), null),
         )
 
         // VL browse prefixes are normalized for playlist query IDs.
@@ -565,6 +629,83 @@ class DiscordRpcProtocolTest {
                 null,
             ),
         )
+        // Embedded forward-slash paths, embedded URLs and signed query locators are rejected anywhere in metadata.
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("Artist /home/me/voice.wav")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("Artist C:/Users/me/secret.mp3")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("Artist https://rr1.googlevideo.com/videoplayback?sig=secret")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("Artist ~/private/song")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("Artist /tmp/a/b")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("AC/DC/private/path")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "Album /home/me/music", artists = listOf("Artist")),
+                null,
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "Album token=secret", artists = listOf("Artist")),
+                null,
+            ),
+        )
+        val unsafeMetadata = DiscordPresencePayloadBuilder.buildActivity(
+            sample(
+                title = "Song https://evil.example/signed?sig=1",
+                artists = listOf("Artist /home/me/voice.wav"),
+                album = "Album C:/Users/me/private",
+            ),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertFalse(unsafeMetadata.containsKey("details"))
+        assertFalse(unsafeMetadata.containsKey("details_url"))
+        assertFalse(unsafeMetadata.containsKey("state"))
+        assertFalse(unsafeMetadata.containsKey("state_url"))
+        assertFalse(unsafeMetadata["assets"]!!.jsonObject.containsKey("large_text"))
+
+        // Artist aggregation is bounded before truncation and never includes trailing artists past the field cap.
+        val manyArtists = (0 until 10_000).map { i -> if (i == 0) "First Artist" else "Artist$i" }
+        val aggregated = DiscordPresencePayloadBuilder.buildActivity(
+            sample(artists = manyArtists, artistIds = emptyList()),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        val state = assertNotNull(aggregated["state"]).jsonPrimitive.content
+        assertTrue(countScalars(state) <= DiscordPresencePayloadBuilder.MAX_FIELD_SCALARS)
+        assertTrue(state.startsWith("First Artist, "))
+        assertFalse(state.contains("Artist9999"))
+        val manyInvalidArtists = (0 until 10_000).map { i -> if (i == 0) "Valid Artist" else "bad /home/me/path" }
+        val aggregatedInvalid = DiscordPresencePayloadBuilder.buildActivity(
+            sample(artists = manyInvalidArtists, artistIds = emptyList()),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertEquals("Valid Artist", aggregatedInvalid["state"]!!.jsonPrimitive.content)
+
         // URL-encoded length is enforced on the ASCII representation of artwork URLs.
         val longUnicodeArtwork = "https://lh3.googleusercontent.com/" + "\uD83D\uDE00".repeat(100)
         assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl(longUnicodeArtwork))

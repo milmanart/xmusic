@@ -84,12 +84,30 @@ data class DiscordProcess(
     val sessionId: Int? = null,
 )
 
+/** Complete snapshot evidence; [complete] is false when enumeration failed, was capped or lost fields. */
+data class DiscordProcessSnapshot(
+    val processes: List<DiscordProcess>,
+    val complete: Boolean,
+)
+
 interface DiscordProcessSource {
     fun snapshot(): List<DiscordProcess>
+
+    /** Defaults to incomplete so legacy sources never authorize automatic routing implicitly. */
+    fun snapshotComplete(): DiscordProcessSnapshot = DiscordProcessSnapshot(snapshot(), complete = false)
 }
+
+/** Pipe enumeration evidence; [complete] is false on probe failure, error or cap truncation. */
+data class DiscordPipeObservation(
+    val names: List<String>,
+    val complete: Boolean,
+)
 
 interface DiscordPipeSource {
     fun names(): List<String>
+
+    /** Defaults to incomplete so legacy sources never authorize automatic routing implicitly. */
+    fun observe(): DiscordPipeObservation = DiscordPipeObservation(names(), complete = false)
 }
 
 object DiscordPipeRules {

@@ -171,6 +171,9 @@ class DiscordRpcFrameAccumulator {
     private var payload = ByteArray(0)
     private var payloadFill = 0
 
+    /** True when at least one header or payload byte has been consumed for an incomplete frame. */
+    fun hasPartialFrame(): Boolean = expected != null || headerFill != 0
+
     fun reset() {
         headerFill = 0
         expected = null
@@ -317,10 +320,14 @@ private class EnvelopeParser(private val bytes: ByteArray) {
         scanString(decode = false, limit = 0)
     }
 
-    /** Returns null for overflow (> [limit] scalars); the string is still fully consumed and validated. */
-    private fun readString(limit: Int): String? = scanString(decode = true, limit = limit)
+    /**
+     * Reads a bounded string. Recognized envelope fields set [rejectOverflow] so an oversized value is a protocol
+     * error instead of silently becoming null; unknown keys are consumed and reported as overflow (null).
+     */
+    private fun readString(limit: Int, rejectOverflow: Boolean = false): String? =
+        scanString(decode = true, limit = limit, rejectOverflow = rejectOverflow)
 
-    private fun scanString(decode: Boolean, limit: Int): String? {
+    private fun scanString(decode: Boolean, limit: Int, rejectOverflow: Boolean = false): String? {
         expectByte(0x22)
         val out = if (decode) StringBuilder() else null
         var scalars = 0
@@ -329,6 +336,7 @@ private class EnvelopeParser(private val bytes: ByteArray) {
             if (!decode || overflow) return
             val builder = out ?: return
             if (scalars >= limit) {
+                if (rejectOverflow) throw DiscordRpcProtocolException("field_too_long")
                 overflow = true
                 return
             }
@@ -495,7 +503,7 @@ private class EnvelopeParser(private val bytes: ByteArray) {
     }
 
     private fun readNullableStringField(): String? = when (peek()) {
-        0x22 -> readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING)
+        0x22 -> readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING, rejectOverflow = true)
         0x6E -> {
             expectLiteral("null")
             null
@@ -539,7 +547,7 @@ private class EnvelopeParser(private val bytes: ByteArray) {
                 if (seenCode) throw DiscordRpcProtocolException("duplicate_field")
                 seenCode = true
                 when (peek()) {
-                    0x22 -> code = readString(DiscordRpcProtocol.MAX_PAYLOAD_TOKENS)?.toIntOrNull()
+                    0x22 -> code = readString(DiscordRpcProtocol.MAX_PAYLOAD_TOKENS, rejectOverflow = true)?.toIntOrNull()
                     0x2D, in 0x30..0x39 -> code = readNumberToken().toIntOrNull()
                     else -> skipValue(depth)
                 }
