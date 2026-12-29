@@ -53,9 +53,16 @@ uint64_t read_uint(const uint8_t* p, size_t n) {
 }
 
 int64_t read_sint(const uint8_t* p, size_t n) {
-    if (n == 0) return 0;
-    int64_t v = static_cast<int8_t>(p[0]);
-    for (size_t i = 1; i < n && i < 8; ++i) v = (v << 8) | p[i];
+    if (n == 0 || !p) return 0;
+    uint64_t u = 0;
+    const size_t k = n < 8 ? n : 8;
+    for (size_t i = 0; i < k; ++i) u = (u << 8) | p[i];
+    if (k < 8) {
+        const uint64_t sign = uint64_t(1) << (8 * k - 1);
+        if (u & sign) u |= ~((uint64_t(1) << (8 * k)) - 1);
+    }
+    int64_t v = 0;
+    std::memcpy(&v, &u, sizeof(v));
     return v;
 }
 
@@ -80,6 +87,19 @@ double read_float(const uint8_t* p, size_t n) {
 namespace {
 
 constexpr int64_t kNeedChunk = 64 * 1024;
+constexpr int64_t kMaxTimelineMs = 24ll * 3600 * 1000;
+constexpr uint64_t kMaxTimelineNs = static_cast<uint64_t>(kMaxTimelineMs) * 1000000ULL;
+
+bool timeline_ms_from_units(uint64_t units, uint64_t scale, int64_t* out) {
+    if (!out || scale == 0 || scale > kMaxTimelineNs) return false;
+    const long double ms = static_cast<long double>(units) * static_cast<long double>(scale) / 1.0e6L;
+    if (!std::isfinite(static_cast<double>(ms)) || ms < 0.0L ||
+        ms > static_cast<long double>(kMaxTimelineMs)) {
+        return false;
+    }
+    *out = static_cast<int64_t>(ms);
+    return true;
+}
 
 // Iterates child elements of a payload buffer. fn(id, payload, size) returns false to stop.
 template <typename Fn>
@@ -96,14 +116,39 @@ bool for_children(const uint8_t* buf, size_t n, Fn fn) {
     return true;
 }
 
-void parse_info(const uint8_t* b, size_t n, WebmHeader* h) {
-    for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
-        if (id == ebml::kTimecodeScale) h->timecode_scale = ebml::read_uint(p, s);
-        else if (id == ebml::kDuration) h->duration_units = ebml::read_float(p, s);
-        return true;
-    });
-    if (h->timecode_scale == 0) h->timecode_scale = 1000000;
+bool parse_info(const uint8_t* b, size_t n, WebmHeader* h) {
+    bool ok = true;
+    uint64_t scale = 1000000;
+    double duration = 0.0;
+    bool have_duration = false;
+    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
+            if (id == ebml::kTimecodeScale) {
+                if (s == 0 || s > 8) { ok = false; return false; }
+                scale = ebml::read_uint(p, s);
+                if (scale == 0) scale = 1000000;
+                if (scale > kMaxTimelineNs) { ok = false; return false; }
+            } else if (id == ebml::kDuration) {
+                if (s != 4 && s != 8) { ok = false; return false; }
+                duration = ebml::read_float(p, s);
+                if (!std::isfinite(duration) || duration < 0.0) { ok = false; return false; }
+                have_duration = true;
+            }
+            return true;
+        }) ||
+        !ok) {
+        return false;
+    }
+    if (have_duration) {
+        const long double ms = static_cast<long double>(duration) * static_cast<long double>(scale) / 1.0e6L;
+        if (!std::isfinite(static_cast<double>(ms)) || ms < 0.0L ||
+            ms > static_cast<long double>(kMaxTimelineMs)) {
+            return false;
+        }
+    }
+    h->timecode_scale = scale;
+    h->duration_units = duration;
     h->have_info = true;
+    return true;
 }
 
 bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
@@ -152,51 +197,119 @@ bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
     return found;
 }
 
-void parse_seekhead(const uint8_t* b, size_t n, WebmHeader* h) {
-    for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
-        if (id != ebml::kSeek) return true;
-        uint32_t sid = 0;
-        uint64_t pos = 0;
-        bool have_pos = false;
-        for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
-            if (cid == ebml::kSeekID) sid = static_cast<uint32_t>(ebml::read_uint(q, qs));
-            else if (cid == ebml::kSeekPosition) { pos = ebml::read_uint(q, qs); have_pos = true; }
-            return true;
-        });
-        if (sid == ebml::kCues && have_pos) h->cues_pos = h->segment_data + static_cast<int64_t>(pos);
-        return true;
-    });
-}
-
-void parse_cues(const uint8_t* b, size_t n, WebmHeader* h) {
-    std::vector<Cluster> cl;
-    for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
-        if (id != ebml::kCuePoint) return true;
-        uint64_t t = 0;
-        int64_t pos = -1;
-        for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
-            if (cid == ebml::kCueTime) t = ebml::read_uint(q, qs);
-            else if (cid == ebml::kCueTrackPositions) {
-                for_children(q, qs, [&](uint32_t tid, const uint8_t* r, size_t rs) {
-                    if (tid == ebml::kCueClusterPosition && pos < 0) pos = static_cast<int64_t>(ebml::read_uint(r, rs));
+bool parse_seekhead(const uint8_t* b, size_t n, WebmHeader* h) {
+    bool ok = true;
+    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
+            if (id != ebml::kSeek) return true;
+            uint32_t sid = 0;
+            uint64_t pos = 0;
+            bool have_id = false, have_pos = false;
+            if (!for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
+                    if (cid == ebml::kSeekID) {
+                        if (have_id || qs < 1 || qs > 4) { ok = false; return false; }
+                        sid = static_cast<uint32_t>(ebml::read_uint(q, qs));
+                        have_id = true;
+                    } else if (cid == ebml::kSeekPosition) {
+                        if (have_pos || qs < 1 || qs > 8) { ok = false; return false; }
+                        pos = ebml::read_uint(q, qs);
+                        have_pos = true;
+                    }
                     return true;
-                });
+                }) ||
+                !ok) {
+                ok = false;
+                return false;
+            }
+            if (have_id && sid == ebml::kCues && have_pos) {
+                if (h->cues_pos >= 0 || pos > static_cast<uint64_t>(INT64_MAX) ||
+                    h->segment_data < 0 || pos > static_cast<uint64_t>(INT64_MAX - h->segment_data)) {
+                    ok = false;
+                    return false;
+                }
+                h->cues_pos = h->segment_data + static_cast<int64_t>(pos);
             }
             return true;
-        });
-        if (pos >= 0) {
+        }) ||
+        !ok) {
+        return false;
+    }
+    return true;
+}
+
+bool parse_cues(const uint8_t* b, size_t n, WebmHeader* h) {
+    std::vector<Cluster> cl;
+    bool ok = true;
+    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
+            if (id != ebml::kCuePoint) return true;
+            int64_t t_ms = 0;
+            int64_t pos = -1;
+            int cue_times = 0;
+            int track_positions = 0;
+            int positions = 0;
+            bool point_ok = true;
+            if (!for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
+                    if (cid == ebml::kCueTime) {
+                        if (++cue_times > 1 || qs < 1 || qs > 8) { point_ok = false; return false; }
+                        const uint64_t t = ebml::read_uint(q, qs);
+                        if (t > static_cast<uint64_t>(INT64_MAX) ||
+                            !timeline_ms_from_units(t, h->timecode_scale, &t_ms)) {
+                            point_ok = false;
+                            return false;
+                        }
+                    } else if (cid == ebml::kCueTrackPositions) {
+                        if (++track_positions > 1) { point_ok = false; return false; }
+                        if (!for_children(q, qs, [&](uint32_t tid, const uint8_t* r, size_t rs) {
+                                if (tid == ebml::kCueClusterPosition) {
+                                    if (++positions > 1 || rs < 1 || rs > 8) {
+                                        point_ok = false;
+                                        return false;
+                                    }
+                                    const uint64_t v = ebml::read_uint(r, rs);
+                                    const uint64_t seg_len =
+                                        h->segment_end >= h->segment_data
+                                            ? static_cast<uint64_t>(h->segment_end - h->segment_data)
+                                            : 0;
+                                    if (v > static_cast<uint64_t>(INT64_MAX) || seg_len == 0 || v >= seg_len) {
+                                        point_ok = false;
+                                        return false;
+                                    }
+                                    pos = static_cast<int64_t>(v);
+                                }
+                                return true;
+                            }) ||
+                            !point_ok) {
+                            point_ok = false;
+                            return false;
+                        }
+                    }
+                    return true;
+                }) ||
+                !point_ok) {
+                ok = false;
+                return false;
+            }
+            if (track_positions != 1 || positions != 1 || pos < 0) {
+                ok = false;
+                return false;
+            }
             Cluster c;
             c.offset = h->segment_data + pos;
-            c.time_ms = h->ms_from_units(static_cast<int64_t>(t));
+            c.time_ms = t_ms;
             cl.push_back(c);
-        }
-        return true;
-    });
+            return true;
+        }) ||
+        !ok) {
+        return false;
+    }
+    if (cl.empty()) return false;
     std::sort(cl.begin(), cl.end(), [](const Cluster& a, const Cluster& b) { return a.offset < b.offset; });
-    cl.erase(std::unique(cl.begin(), cl.end(), [](const Cluster& a, const Cluster& b) { return a.offset == b.offset; }),
-             cl.end());
+    if (std::adjacent_find(cl.begin(), cl.end(),
+                           [](const Cluster& a, const Cluster& b) { return a.offset == b.offset; }) != cl.end()) {
+        return false;  // duplicate/ambiguous cluster position
+    }
     h->clusters = std::move(cl);
     h->have_cues = !h->clusters.empty();
+    return true;
 }
 
 }  // namespace
@@ -252,6 +365,7 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
     h.segment_data = pos + eh.len;
     h.segment_end = eh.size == ebml::kUnknownSize ? L : std::min(L, h.segment_data + static_cast<int64_t>(eh.size));
     pos = h.segment_data;
+    int cues_elements = 0;
 
     while (pos < h.segment_end) {
         r = header_at(pos, &eh);
@@ -275,11 +389,28 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
                 *error = "truncated header element";
                 return ParseResult::Error;
             }
-            if (eh.id == ebml::kSeekHead) parse_seekhead(body.data(), body.size(), &h);
-            else if (eh.id == ebml::kInfo) parse_info(body.data(), body.size(), &h);
-            else if (eh.id == ebml::kTracks) {
+            if (eh.id == ebml::kSeekHead) {
+                if (!parse_seekhead(body.data(), body.size(), &h)) {
+                    *error = "invalid/competing SeekHead";
+                    return ParseResult::Error;
+                }
+            } else if (eh.id == ebml::kInfo) {
+                if (!parse_info(body.data(), body.size(), &h)) {
+                    *error = "invalid Info";
+                    return ParseResult::Error;
+                }
+            } else if (eh.id == ebml::kTracks) {
                 if (!parse_tracks(body.data(), body.size(), &h, error)) return ParseResult::Error;
-            } else parse_cues(body.data(), body.size(), &h);
+            } else {
+                if (++cues_elements > 1) {
+                    *error = "competing Cues";
+                    return ParseResult::Error;
+                }
+                if (!parse_cues(body.data(), body.size(), &h)) {
+                    *error = "invalid/ambiguous Cues";
+                    return ParseResult::Error;
+                }
+            }
         }
         pos += eh.len + static_cast<int64_t>(eh.size);
     }
@@ -293,13 +424,26 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
         return ParseResult::Error;
     }
     // Cues after the clusters (not YouTube's layout, but legal): fetch them from the SeekHead position.
-    if (!h.have_cues && h.cues_pos > h.first_cluster) {
+    if (!h.have_cues && h.cues_pos >= 0) {
+        if (h.cues_pos <= h.first_cluster || h.cues_pos >= h.segment_end) {
+            *error = "SeekHead Cues target is not a post-cluster Cues element";
+            return ParseResult::Error;
+        }
         r = header_at(h.cues_pos, &eh);
         if (r == 0) return ParseResult::NeedBytes;
-        if (r > 0 && eh.id == ebml::kCues) {
-            r = load_body(h.cues_pos, eh);
-            if (r == 0) return ParseResult::NeedBytes;
-            if (r > 0) parse_cues(body.data(), body.size(), &h);
+        if (r < 0 || eh.id != ebml::kCues || eh.size == ebml::kUnknownSize) {
+            *error = "SeekHead Cues target is not Cues";
+            return ParseResult::Error;
+        }
+        r = load_body(h.cues_pos, eh);
+        if (r == 0) return ParseResult::NeedBytes;
+        if (r < 0) {
+            *error = "truncated Cues";
+            return ParseResult::Error;
+        }
+        if (!parse_cues(body.data(), body.size(), &h)) {
+            *error = "invalid/ambiguous Cues";
+            return ParseResult::Error;
         }
     }
     if (!h.have_cues) {
@@ -341,12 +485,22 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
     size_t pay_n = pay_end - static_cast<size_t>(eh.len);
 
     int64_t cluster_tc = -1;
+    bool bad_cluster = false;
     std::vector<OpusPacket> packets;
     int64_t prev_end = INT64_MIN;
     const long double samples_per_unit = static_cast<long double>(h.timecode_scale) * 48000.0L / 1.0e9L;
+    const long double frames_limit = static_cast<long double>(WebmHeader::kMaxTimelineMs) * 48.0L;
+    const int64_t discard_limit = WebmHeader::kMaxTimelineMs * 1000000LL;
+    if (!(samples_per_unit > 0.0L) || !std::isfinite(static_cast<double>(samples_per_unit)) ||
+        h.timecode_scale == 0 ||
+        h.timecode_scale > static_cast<uint64_t>(discard_limit)) {
+        bad_cluster = true;
+    }
 
     auto add_block = [&](const uint8_t* b, size_t bn, int64_t discard_ns) {
-        if (bn < 4) return;
+        if (bad_cluster || bn < 4) return;
+        // M8: bound signed DiscardPadding before scaling/rounding; malformed values skip the block.
+        if (discard_ns < -discard_limit || discard_ns > discard_limit) return;
         int tl = 0;
         for (int i = 0; i < 8; ++i) {
             if (b[0] & (0x80 >> i)) { tl = i + 1; break; }
@@ -367,49 +521,68 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
         } else {
             if (dn < 1) return;
             int count = d[0] + 1;
+            // M9: lacing with a declared frame count of 1 is malformed/ambiguous; exact RFC 9559
+            // lacing flags are 1=Xiph, 2=fixed-size, 3=EBML-sized.
+            if (count < 2) return;
             size_t p = 1;
             std::vector<size_t> sizes;
             if (lacing == 1) {  // Xiph
                 for (int i = 0; i < count - 1; ++i) {
                     size_t s = 0;
+                    bool done = false;
                     while (p < dn) {
                         uint8_t v = d[p++];
                         s += v;
-                        if (v != 255) break;
+                        if (s > 1048576) return;
+                        if (v != 255) {
+                            done = true;
+                            break;
+                        }
                     }
+                    if (!done || s == 0) return;
                     sizes.push_back(s);
                 }
-            } else if (lacing == 3) {  // fixed
-                size_t each = (dn - 1) / static_cast<size_t>(count);
+            } else if (lacing == 2) {  // fixed-size (RFC 9559)
+                const size_t payload = dn - 1;
+                if (payload % static_cast<size_t>(count) != 0) return;
+                const size_t each = payload / static_cast<size_t>(count);
+                if (each == 0 || each > 1048576) return;
                 for (int i = 0; i < count - 1; ++i) sizes.push_back(each);
-            } else {  // EBML
+            } else {  // EBML (RFC 9559 flag 3)
                 auto vint = [&](bool is_signed, int64_t* v) -> bool {
                     if (p >= dn) return false;
                     int l = 0;
                     for (int i = 0; i < 8; ++i) {
                         if (d[p] & (0x80 >> i)) { l = i + 1; break; }
                     }
-                    if (l == 0 || p + l > dn) return false;
+                    if (l == 0 || l > 8 || p + l > dn) return false;
                     uint64_t u = d[p] & (0xFF >> l);
                     for (int i = 1; i < l; ++i) u = (u << 8) | d[p + i];
                     p += l;
-                    *v = is_signed ? static_cast<int64_t>(u) - ((int64_t(1) << (7 * l - 1)) - 1) : static_cast<int64_t>(u);
+                    if (u > static_cast<uint64_t>(INT64_MAX)) return false;
+                    *v = is_signed ? static_cast<int64_t>(u) - ((int64_t(1) << (7 * l - 1)) - 1)
+                                   : static_cast<int64_t>(u);
                     return true;
                 };
                 int64_t s = 0;
-                if (!vint(false, &s)) return;
+                if (!vint(false, &s) || s <= 0 || s > 1048576) return;
                 sizes.push_back(static_cast<size_t>(s));
                 for (int i = 1; i < count - 1; ++i) {
                     int64_t diff = 0;
                     if (!vint(true, &diff)) return;
+                    if ((diff > 0 && s > INT64_MAX - diff) || (diff < 0 && s < INT64_MIN - diff)) return;
                     s += diff;
-                    if (s < 0) return;
+                    if (s <= 0 || s > 1048576) return;
                     sizes.push_back(static_cast<size_t>(s));
                 }
             }
             size_t used = 0;
-            for (size_t s : sizes) used += s;
-            if (p + used > dn) return;
+            for (size_t s : sizes) {
+                if (s == 0 || s > 1048576) return;
+                used += s;
+                if (used > 16u * 1024u * 1024u) return;
+            }
+            if (p + used >= dn) return;  // final laced frame must be nonempty
             for (size_t s : sizes) {
                 frames.push_back({d + p, s});
                 p += s;
@@ -417,7 +590,14 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
             frames.push_back({d + p, dn - p});
         }
 
-        int64_t units = (cluster_tc < 0 ? 0 : cluster_tc) + rel;
+        const int64_t base_tc = cluster_tc < 0 ? 0 : cluster_tc;
+        if (base_tc > INT64_MAX - static_cast<int64_t>(rel)) return;
+        const int64_t units = base_tc + static_cast<int64_t>(rel);
+        const long double raw_start = static_cast<long double>(units) * samples_per_unit;
+        if (!std::isfinite(static_cast<double>(raw_start)) || raw_start < -frames_limit ||
+            raw_start > frames_limit * 2.0L) {
+            return;  // M8: reject timestamp outside supported timeline before sample-grid conversion
+        }
         // The grid is the first packet's real Opus frame length, not a hardcoded 20 ms: 10/5/2.5 ms streams
         // exist in the wild (Neon, 30.11.2026). For YouTube Music it is 960 samples (20 ms).
         int64_t first_frame = 960;
@@ -434,11 +614,14 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
             int nb = pk.size ? opus_packet_get_nb_samples(frames[i].first, static_cast<opus_int32>(pk.size), 48000) : 0;
             pk.frames = nb > 0 ? nb : 960;
             pk.start = start;
+            if (start > INT64_MAX - pk.frames || start < INT64_MIN + pk.frames) return;
             start += pk.frames;
             packets.push_back(pk);
         }
         if (discard_ns > 0 && !packets.empty()) {
-            int64_t trim = static_cast<int64_t>(std::llround(discard_ns * 48000.0L / 1.0e9L));
+            const long double tf = static_cast<long double>(discard_ns) * 48000.0L / 1.0e9L;
+            if (!std::isfinite(static_cast<double>(tf)) || tf < 0.0L) return;
+            int64_t trim = static_cast<int64_t>(std::llround(std::min<long double>(tf, 5760.0L)));
             packets.back().trim_end = static_cast<int32_t>(std::min<int64_t>(trim, packets.back().frames));
         }
         prev_end = start;
@@ -446,7 +629,18 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
 
     for_children(pay, pay_n, [&](uint32_t id, const uint8_t* p, size_t s) {
         if (id == ebml::kTimecode) {
-            cluster_tc = static_cast<int64_t>(ebml::read_uint(p, s));
+            if (cluster_tc >= 0 || s < 1 || s > 8) {
+                bad_cluster = true;
+                return false;
+            }
+            const uint64_t raw = ebml::read_uint(p, s);
+            int64_t ms = 0;
+            if (raw > static_cast<uint64_t>(INT64_MAX) ||
+                !timeline_ms_from_units(raw, h.timecode_scale, &ms)) {
+                bad_cluster = true;
+                return false;
+            }
+            cluster_tc = static_cast<int64_t>(raw);
         } else if (id == ebml::kSimpleBlock) {
             add_block(p, s, 0);
         } else if (id == ebml::kBlockGroup) {
@@ -455,7 +649,9 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
             int64_t discard = 0;
             for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
                 if (cid == ebml::kBlock) { blk = q; blk_n = qs; }
-                else if (cid == ebml::kDiscardPadding) discard = ebml::read_sint(q, qs);
+                else if (cid == ebml::kDiscardPadding) {
+                    if (qs >= 1 && qs <= 8) discard = ebml::read_sint(q, qs);
+                }
                 return true;
             });
             if (blk) add_block(blk, blk_n, discard);
@@ -463,6 +659,11 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
         return true;
     });
 
+    if (bad_cluster) {
+        c->packets.clear();
+        c->parsed = true;
+        return false;
+    }
     if (cluster_tc >= 0) c->time_ms = h.ms_from_units(cluster_tc);
     c->packets = std::move(packets);
     if (c->end == 0) c->end = c->offset + static_cast<int64_t>(pay_end);

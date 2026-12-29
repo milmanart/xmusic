@@ -507,6 +507,19 @@ class XCoreDecoderProbeTest {
         // lacing=1 Xiph: count-1 size bytes and nonempty remainder.
         val xiphOk = block(0x02, intArrayOf(1, 1, 0x11, 0x22))
         assertTrue(validateLegacyBlock(xiphOk, 0, xiphOk.size, 1))
+        // M9: EBML lace integers are not element-size sentinels: one-byte 0xFF is valid as first size 127
+        // and as signed delta +64 after the length bias.
+        val ebmlFirst127 = block(0x06, intArrayOf(1, 0xFF) + IntArray(128) { 1 })
+        assertTrue(validateLegacyBlock(ebmlFirst127, 0, ebmlFirst127.size, 1))
+        val ebmlDelta64 = block(0x06, intArrayOf(2, 0xFF, 0xFF) + IntArray(319) { 1 })
+        assertTrue(validateLegacyBlock(ebmlDelta64, 0, ebmlDelta64.size, 1))
+        // Lacing with a declared frame count of 1 is malformed for every lacing mode.
+        val singleLaceEbml = block(0x06, intArrayOf(0, 1, 2, 3))
+        assertFalse(validateLegacyBlock(singleLaceEbml, 0, singleLaceEbml.size, 1))
+        val singleLaceFixed = block(0x04, intArrayOf(0, 0x11))
+        assertFalse(validateLegacyBlock(singleLaceFixed, 0, singleLaceFixed.size, 1))
+        val singleLaceXiph = block(0x02, intArrayOf(0, 0x11))
+        assertFalse(validateLegacyBlock(singleLaceXiph, 0, singleLaceXiph.size, 1))
         // L2: POSIX path validation checks segments rather than substrings.
         assertTrue(posixNormalizedPathOk("/tmp/track..1.webm", "/tmp/track..1.webm"))
         assertFalse(posixNormalizedPathOk("/tmp/../x.webm", "/x.webm"))

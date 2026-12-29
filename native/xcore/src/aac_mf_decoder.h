@@ -109,6 +109,8 @@ void aac_test_force_stream_change_once();
 void aac_test_set_enum_output_failure(int64_t hr);
 void aac_test_set_input_type_failure(int64_t hr);
 void aac_test_set_output_type_failure(int64_t hr);
+void aac_test_set_negotiated_attr_failure(int64_t hr);
+int aac_test_stream_change_branch_count();
 void aac_test_reset_hooks();
 #endif
 

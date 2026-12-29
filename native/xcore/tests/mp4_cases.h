@@ -73,6 +73,8 @@ struct Mp4Options {
     bool implicit_default_explicit_offset = false;  // H4: implicit default sizes with explicit trun data_offset
     bool leading_empty_fragment = false;
     int leading_free_boxes = 0;
+    int64_t leading_fragment_padding = 0;  // top-level free box before the first fragment (H2/H11 placement)
+    int leading_free_between_moof_mdat = 0;  // implicit first-mdat search: tiny free boxes after moof (H4)
     std::vector<int> frag_counts;
     uint32_t stts_fixed_delta = 0;
     uint32_t sample_duration_override = 0;
@@ -871,7 +873,8 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         fd.mdat = mdat;
         std::vector<uint8_t> placeholder = build_moof_for(fi, fd, 0, 0, 0);
         fd.moof_size = static_cast<int64_t>(placeholder.size());
-        fd.total_size = fd.moof_size + static_cast<int64_t>(opt.leading_mdat_boxes) * 8 +
+        fd.total_size = fd.moof_size +
+                        static_cast<int64_t>(opt.leading_mdat_boxes + opt.leading_free_between_moof_mdat) * 8 +
                         static_cast<int64_t>(mdat.size());
         frags.push_back(std::move(fd));
     }
@@ -881,7 +884,9 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
     if (opt.with_sidx) {
         if (opt.sidx_leading_free) sidx_free = box("free", std::vector<uint8_t>(32, 0));
         const int64_t ept = opt.tfdt_bias;
-        const int64_t first_off = static_cast<int64_t>(sidx_free.size());
+        const int64_t frag_pad_box = opt.leading_fragment_padding > 0 ? opt.leading_fragment_padding + 8 : 0;
+        const int64_t first_off = static_cast<int64_t>(sidx_free.size()) +
+                                  static_cast<int64_t>(opt.leading_free_boxes) * 8 + frag_pad_box;
         struct Ref { uint32_t size; int64_t dur; };
         std::vector<Ref> refs;
         if (opt.sidx_grouped) {
@@ -928,13 +933,26 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         raw(fb, "free");
         append(out, fb);
     }
+    if (opt.leading_fragment_padding > 0) {
+        const uint32_t box_size = static_cast<uint32_t>(opt.leading_fragment_padding + 8);
+        if (static_cast<int64_t>(box_size) >= opt.leading_fragment_padding + 8) {
+            std::vector<uint8_t> pad(static_cast<size_t>(box_size), 0);
+            pad[0] = static_cast<uint8_t>(box_size >> 24);
+            pad[1] = static_cast<uint8_t>(box_size >> 16);
+            pad[2] = static_cast<uint8_t>(box_size >> 8);
+            pad[3] = static_cast<uint8_t>(box_size);
+            std::memcpy(pad.data() + 4, "free", 4);
+            append(out, pad);
+        }
+    }
     // Now write fragments with actual absolute offsets.
     for (size_t fi = 0; fi < frags.size(); ++fi) {
         FragDesc& fd = frags[fi];
         const int64_t moof_off = static_cast<int64_t>(out.size());
         std::vector<uint8_t> probe = build_moof_for(fi, fd, 0, 0, 0);
         const int64_t moof_size = static_cast<int64_t>(probe.size());
-        const int64_t extra_bytes = static_cast<int64_t>(opt.leading_mdat_boxes) * 8;
+        const int64_t extra_bytes =
+            static_cast<int64_t>(opt.leading_mdat_boxes + opt.leading_free_between_moof_mdat) * 8;
         const int64_t mdat_hdr_len = opt.extended_mdat ? 16 : 8;
         const int64_t mdat_payload_start = moof_off + moof_size + extra_bytes + mdat_hdr_len;
         int64_t base_value = moof_off;
@@ -977,6 +995,12 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             }
         }
         append(out, moof);
+        for (int eb = 0; eb < opt.leading_free_between_moof_mdat; ++eb) {
+            std::vector<uint8_t> tiny;
+            u32(tiny, 8);
+            raw(tiny, "free");
+            append(out, tiny);
+        }
         for (int eb = 0; eb < opt.leading_mdat_boxes; ++eb) {
             std::vector<uint8_t> tiny;
             u32(tiny, 8);

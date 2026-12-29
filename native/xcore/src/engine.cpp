@@ -1889,6 +1889,13 @@ void Engine::decoder_main() {
             }
             sh_->retirer.collect(sh_->gen.load(std::memory_order_acquire), sh_->callback_idle.load());
             tracks.clear();
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            {
+                std::lock_guard<std::mutex> pass_lk(test_worker_gate_mu_);
+                test_worker_passes_.fetch_add(1, std::memory_order_acq_rel);
+                test_worker_gate_cv_.notify_all();
+            }
+#endif
             if (!worked) {
                 std::unique_lock<std::mutex> lk(dec_mu_);
                 dec_cv_.wait_for(lk, std::chrono::milliseconds(kIdleWaitMs),
@@ -1928,6 +1935,12 @@ void Engine::test_worker_gate_release() {
     test_worker_gate_open_ = true;
     test_worker_gate_entered_ = false;
     test_worker_gate_cv_.notify_all();
+}
+bool Engine::test_wait_worker_passes(uint64_t target, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(test_worker_gate_mu_);
+    return test_worker_gate_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this, target] {
+        return test_worker_passes_.load(std::memory_order_acquire) >= target || quit_.load();
+    });
 }
 
 void Engine::test_set_fake_device(bool on) {

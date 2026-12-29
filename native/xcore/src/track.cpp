@@ -635,6 +635,8 @@ bool Track::try_header_mp4_locked() {
     const int64_t exact_media = mp4_.media_frames48();
     aac_length_proven_ = exact && exact_media > 0;
     aac_media_frames_ = aac_length_proven_ ? exact_media : 0;
+    aac_deferred_itun_ = mp4_.has_deferred_itun_trim();
+    aac_eof_metadata_done_ = false;
     int64_t cap = 0;
     if (aac_length_proven_) {
         if (aac_lead_frames_ > kMaxFrames24h - aac_media_frames_) {
@@ -669,6 +671,10 @@ bool Track::try_header_mp4_locked() {
     end_samples.store(std::max<int64_t>(est, 1), std::memory_order_release);
     clear_fetch_pin_locked();
     clear_dec_pin_locked();
+    // H3/H12: a header-stage NeedBytes populate fetch_need_ for sparse pin propagation; once the header
+    // is Ready that request is consumed and must not stay queued as a stale refetch request.
+    fetch_need_from_ = fetch_need_to_ = 0;
+    dec_need_from_ = dec_need_to_ = 0;
     header_done_.store(true, std::memory_order_release);
     ready.store(true, std::memory_order_release);
     return true;
@@ -1240,9 +1246,14 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                         return false;
                     }
                     exact = expected;
-                } else if (mp4_.has_deferred_itun_trim()) {
-                    // R11: reconcile the deferred fragmented iTunSMPB against the full proven media length;
-                    // playback and cached probe now either both trim or both reject an inconsistent tag.
+                } else if (aac_deferred_itun_) {
+                    // R11/H6: reconcile the deferred fragmented iTunSMPB only after complete physical
+                    // metadata validation (all fragments, not just discovered/cold-seek slots) proved the
+                    // full sample total; playback and cached probe now both trim or both reject.
+                    if (!aac_eof_metadata_done_) {
+                        mark_error_locked(XC_ERR_FORMAT, "iTunSMPB metadata validation incomplete");
+                        return false;
+                    }
                     const int64_t total_end = mp4_.fragmented_total_end_ticks();
                     if (total_end <= 0) {
                         mark_error_locked(XC_ERR_FORMAT, "iTunSMPB media end unknown");
@@ -1309,6 +1320,34 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                     break;
                 }
                 if (r == ReadResult::End) {
+                    if (aac_deferred_itun_ && !aac_eof_metadata_done_) {
+                        // H6/H7: prove the complete physical fragment timeline before committing deferred
+                        // trim or draining the MFT. NeedBytes/Yield leave the decoder context untouched so
+                        // the next pass resumes exactly here once metadata bytes/CPU are available.
+                        for (int meta_yields = 0; meta_yields < 8; ++meta_yields) {
+                            Need vn{};
+                            ReadResult vr = mp4_.validate_all(bytes_, vn);
+                            if (vr == ReadResult::Yield) continue;
+                            if (vr == ReadResult::NeedBytes) {
+                                note_dec_need_locked(vn);
+                                hit_need = true;
+                                return finish_pass(false);
+                            }
+                            if (vr != ReadResult::Ready) {
+                                mark_error_locked(XC_ERR_FORMAT,
+                                                  mp4_.last_error().empty() ? "MP4 metadata validation failed"
+                                                                            : mp4_.last_error().c_str());
+                                return finish_pass(false);
+                            }
+                            aac_eof_metadata_done_ = true;
+                            if (mp4_.presentation_length_exact() && mp4_.media_frames48() > 0) {
+                                aac_length_proven_ = true;
+                                aac_media_frames_ = mp4_.media_frames48();
+                            }
+                            break;
+                        }
+                        if (!aac_eof_metadata_done_) return finish_pass(done > 0 || wrote);  // CPU-only deferral
+                    }
                     bool ok = false;
                     finish_decode(&ok);
                     if (!ok) return finish_pass(false);

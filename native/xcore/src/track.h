@@ -185,6 +185,8 @@ private:
     bool aac_stream_done_ = false;
     bool aac_pending_au_ = false;
     bool aac_length_proven_ = false;
+    bool aac_deferred_itun_ = false;       // fragmented deferred iTunSMPB candidate (validate full timeline at EOF)
+    bool aac_eof_metadata_done_ = false;   // complete validate_all() succeeded before deferred trim commit
     int64_t aac_lead_frames_ = 0;
     int64_t aac_media_frames_ = 0;  // proven presented media frames at 48 kHz (when aac_length_proven_)
     uint64_t aac_ctx_instance_ = 0;

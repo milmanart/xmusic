@@ -70,10 +70,9 @@ private:
 bool aac_ticks_to_src_frames(int64_t dts_ticks, uint32_t timescale, int in_rate, int64_t* out);
 
 // Checked presentation frame count available for decoded media: `src_end_abs` is the absolute source-frame
-// end (exclusive) and origin_src the source-frame position of presentation frame 0. Returns the floored
-// number of complete 48 kHz presentation frames. The MP4 index rounds presentation ticks to nearest, so the
-// floored tail can be exactly one frame smaller than the declared presentation length; the decoder pumps that
-// single boundary frame with zero-extended kernel support and rejects larger shortfalls.
+// end (exclusive) and origin_src the source-frame position of presentation frame 0. Returns the nearest-rounded
+// number of 48 kHz presentation frames, matching the MP4 index's proven source-frame
+// conversion. The decoder accepts at most a one-frame boundary shortfall and zero-extends that single frame.
 int64_t pcm_available_frames48(int64_t src_end_abs, double origin_src, int in_rate);
 
 }  // namespace xc

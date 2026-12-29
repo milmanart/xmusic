@@ -74,6 +74,10 @@ namespace {
 std::atomic<int64_t> g_probe_test_peak_resident{0};
 std::atomic<int64_t> g_probe_test_ops{0};
 std::atomic<int> g_probe_test_alloc_step{-1};
+std::atomic<int> g_probe_test_active_opus{0};
+std::mutex g_probe_test_hook_mu;
+ProbeTestPathHook g_probe_test_path_hook = nullptr;
+void* g_probe_test_path_ctx = nullptr;
 void probe_note_op() { g_probe_test_ops.fetch_add(1, std::memory_order_relaxed); }
 void probe_note_resident(int64_t n) {
     int64_t cur = g_probe_test_peak_resident.load(std::memory_order_relaxed);
@@ -94,6 +98,14 @@ int64_t probe_test_ops() { return g_probe_test_ops.load(std::memory_order_relaxe
 void probe_test_note_peak(int64_t bytes) { probe_note_resident(bytes); }
 void probe_test_set_alloc_fail_step(int step) {
     g_probe_test_alloc_step.store(step, std::memory_order_relaxed);
+}
+void probe_test_set_path_hook(ProbeTestPathHook hook, void* ctx) {
+    std::lock_guard<std::mutex> lk(g_probe_test_hook_mu);
+    g_probe_test_path_hook = hook;
+    g_probe_test_path_ctx = ctx;
+}
+int probe_test_active_opus_decoders() {
+    return g_probe_test_active_opus.load(std::memory_order_relaxed);
 }
 }  // namespace xc
 #endif
@@ -155,6 +167,8 @@ constexpr int64_t kProbeTimelineMsMax = 24ll * 3600 * 1000;
 constexpr int64_t kProbeFrames24h = kProbeTimelineMsMax * 48;
 constexpr size_t kProbeMaxClusterPackets = 4096;
 constexpr int64_t kProbeMaxPacketMetaBytes = 512ll * 1024;
+constexpr size_t kProbeMaxCueEntries = 32768;
+constexpr int64_t kProbeMaxCueMetadataBytes = 1ll << 20;
 constexpr int kMaxProbeDecodeCalls = 8192;
 constexpr int kMaxProbeSteps = 200000;
 constexpr DWORD kCloudRecallAttrs = FILE_ATTRIBUTE_OFFLINE | 0x00400000u | 0x00040000u;
@@ -236,8 +250,23 @@ void probe_alloc_point() {
         if (g_probe_test_alloc_step.compare_exchange_weak(v, v - 1, std::memory_order_relaxed)) return;
     }
 }
+void probe_path_hook_point(int point, void* ctx = nullptr) {
+    ProbeTestPathHook hook = nullptr;
+    void* hook_ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_probe_test_hook_mu);
+        hook = g_probe_test_path_hook;
+        hook_ctx = g_probe_test_path_ctx;
+    }
+    if (hook) hook(point, hook_ctx ? hook_ctx : ctx);
+}
+inline void probe_opus_note(int delta) {
+    g_probe_test_active_opus.fetch_add(delta, std::memory_order_relaxed);
+}
 #else
 inline void probe_alloc_point() {}
+inline void probe_path_hook_point(int, void* = nullptr) {}
+inline void probe_opus_note(int) {}
 #endif
 
 bool read_file_exact(HANDLE h, int64_t size, int64_t off, uint8_t* dst, size_t len) {
@@ -494,11 +523,11 @@ bool probe_read_body(ProbeIo& io, int64_t off, int64_t len, int64_t max_len, std
         return false;
     }
     out->resize(static_cast<size_t>(len));
+    probe_metric_bytes(static_cast<int64_t>(out->capacity()));
     if (!io.read(off, out->data(), out->size())) {
         *rc = io.budget_exceeded ? kProbeInvalid : kProbeIo;
         return false;
     }
-    probe_metric_bytes(static_cast<int64_t>(out->capacity()));
     return true;
 }
 
@@ -685,7 +714,8 @@ bool probe_vint_raw(const uint8_t* d, size_t n, size_t* p, uint64_t* out, int* l
 
 bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, size_t bn, const WebmHeader& wh,
                                int64_t cluster_file_off, int64_t cluster_tc, int64_t discard_ns,
-                               int64_t* packet_meta_bytes, std::vector<OpusPacket>* packets) {
+                               int64_t* packet_meta_bytes, std::vector<OpusPacket>* packets,
+                               int64_t scratch_base = 0, size_t* cap_slots = nullptr) {
     if (!body || bn < 4 || !packets || !packet_meta_bytes) return false;
     size_t bp = 0;
     uint64_t track = 0;
@@ -702,7 +732,8 @@ bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, siz
     if (lacing != 0) {
         if (bp >= bn) return false;
         frame_count = static_cast<size_t>(body[bp]) + 1;
-        if (frame_count < 1 || frame_count > 256) return false;
+        // M9: a lacing flag with declared frame count 1 is malformed/ambiguous; reject it.
+        if (frame_count < 2 || frame_count > 256) return false;
         ++bp;
     }
     if (bp >= bn) return false;
@@ -746,7 +777,8 @@ bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, siz
             uint64_t raw = 0;
             int vl = 0;
             if (!probe_vint_raw(body, bn, &bp, &raw, &vl) || vl <= 0 || vl > 8) return false;
-            if (raw == ((uint64_t(1) << (7 * vl)) - 1)) return false;  // unknown/reserved size
+            // M9: lace integers are not EBML element sizes; all-ones values are valid (one-byte 0xFF
+            // encodes first size 127 or signed delta +64 after the bias).
             int64_t sz = 0;
             if (i == 0) {
                 if (raw == 0 || raw > static_cast<uint64_t>(INT64_MAX)) return false;
@@ -806,6 +838,10 @@ bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, siz
         start += nb;
         if (start > kProbeFrames24h * 3) return false;
         packets->push_back(pk);
+        if (cap_slots) *cap_slots = packets->capacity();
+        if (scratch_base > 0) {
+            probe_metric_bytes(scratch_base + static_cast<int64_t>(packets->capacity() * sizeof(OpusPacket)));
+        }
         bp += fsz[i];
         rel_off += fsz[i];
     }
@@ -821,71 +857,149 @@ bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, siz
     return true;
 }
 
-bool probe_parse_cues_body(const uint8_t* body, size_t n, std::set<int64_t>* positions, int* rc) {
+struct ProbeCuePoint {
+    uint64_t cluster_pos = 0;  // relative to segment_data
+    uint64_t time_units = 0;
+    bool have_time = false;
+};
+
+bool probe_cue_charge(size_t* entries, int64_t* meta_bytes, int64_t bytes) {
+    if (!entries || !meta_bytes || bytes < 0) return false;
+    if (*entries >= kProbeMaxCueEntries) return false;
+    if (*meta_bytes > kProbeMaxCueMetadataBytes - bytes) return false;
+    ++*entries;
+    *meta_bytes += bytes;
+    return true;
+}
+
+bool probe_read_ebml_strict(const uint8_t* body, size_t pos, size_t limit, ebml::Header* h) {
+    if (!body || !h || pos >= limit) return false;
+    bool inv = false;
+    if (!ebml::read_header(body + pos, limit - pos, h, &inv) || inv || h->id == 0 || h->len <= 0 ||
+        h->size == ebml::kUnknownSize || static_cast<size_t>(h->len) > limit - pos ||
+        h->size > limit - pos - static_cast<size_t>(h->len)) {
+        return false;
+    }
+    return true;
+}
+
+// H10/H11: strict bounded Cues parser matching the effective playback index: one CueTrackPositions and
+// one unambiguous CueClusterPosition per CuePoint, no duplicate/ambiguous positions, aggregate entry and
+// metadata budgets charged before any insertion, and scaled CueTime range checked at insertion.
+bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, int64_t segment_end,
+                           std::vector<ProbeCuePoint>* points, size_t* entry_count, int64_t* meta_bytes, int* rc,
+                           int64_t base_scratch_bytes = 0) {
+    if (!body || !points || !entry_count || !meta_bytes || segment_end < segment_data) {
+        *rc = kProbeInvalid;
+        return false;
+    }
+    const uint64_t seg_len = static_cast<uint64_t>(segment_end - segment_data);
     size_t p = 0;
-    int children = 0;
+    size_t skipped = 0;
     while (p < n) {
-        if (++children > 200000) {
-            *rc = kProbeInvalid;
-            return false;
-        }
         probe_metric_op();
         ebml::Header ph{};
-        bool inv = false;
-        if (!ebml::read_header(body + p, n - p, &ph, &inv) || inv || ph.size == ebml::kUnknownSize ||
-            ph.len <= 0 || static_cast<size_t>(ph.len) > n - p ||
-            ph.size > n - p - static_cast<size_t>(ph.len)) {
+        if (!probe_read_ebml_strict(body, p, n, &ph)) {
             *rc = kProbeInvalid;
             return false;
         }
         const size_t pend = p + static_cast<size_t>(ph.len) + static_cast<size_t>(ph.size);
         if (ph.id == 0xBB) {  // CuePoint
+            if (!probe_cue_charge(entry_count, meta_bytes, static_cast<int64_t>(ph.len + ph.size))) {
+                *rc = kProbeInvalid;
+                return false;
+            }
             size_t q = p + static_cast<size_t>(ph.len);
-            bool got_position = false;
+            int cue_times = 0;
+            int track_positions = 0;
+            bool have_pos = false;
+            uint64_t cluster_pos = 0;
+            uint64_t raw_time = 0;
+            bool have_time = false;
+            size_t q_guard = 0;
             while (q < pend) {
+                if (++q_guard > kProbeMaxCueEntries) {
+                    *rc = kProbeInvalid;
+                    return false;
+                }
+                probe_metric_op();
                 ebml::Header ch{};
-                bool cinv = false;
-                if (!ebml::read_header(body + q, pend - q, &ch, &cinv) || cinv ||
-                    ch.size == ebml::kUnknownSize || ch.len <= 0 ||
-                    static_cast<size_t>(ch.len) > pend - q ||
-                    ch.size > pend - q - static_cast<size_t>(ch.len)) {
+                if (!probe_read_ebml_strict(body, q, pend, &ch)) {
                     *rc = kProbeInvalid;
                     return false;
                 }
                 const size_t cend = q + static_cast<size_t>(ch.len) + static_cast<size_t>(ch.size);
-                if (ch.id == 0xB7) {  // CueTrackPositions
+                if (ch.id == 0xB3) {  // CueTime
+                    if (++cue_times > 1 || ch.size < 1 || ch.size > 8) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
+                    if (!probe_cue_charge(entry_count, meta_bytes, static_cast<int64_t>(ch.len + ch.size))) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
+                    raw_time = ebml::read_uint(body + q + ch.len, static_cast<size_t>(ch.size));
+                    if (raw_time > static_cast<uint64_t>(INT64_MAX)) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
+                    have_time = true;
+                } else if (ch.id == 0xB7) {  // CueTrackPositions
+                    if (++track_positions > 1) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
+                    if (!probe_cue_charge(entry_count, meta_bytes, static_cast<int64_t>(ch.len + ch.size))) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
+                    int pos_count = 0;
                     size_t r = q + static_cast<size_t>(ch.len);
                     const size_t rend = cend;
+                    size_t r_guard = 0;
                     while (r < rend) {
+                        if (++r_guard > kProbeMaxCueEntries) {
+                            *rc = kProbeInvalid;
+                            return false;
+                        }
+                        probe_metric_op();
                         ebml::Header sh{};
-                        bool sinv = false;
-                        if (!ebml::read_header(body + r, rend - r, &sh, &sinv) || sinv ||
-                            sh.size == ebml::kUnknownSize || sh.len <= 0 ||
-                            static_cast<size_t>(sh.len) > rend - r ||
-                            sh.size > rend - r - static_cast<size_t>(sh.len)) {
+                        if (!probe_read_ebml_strict(body, r, rend, &sh)) {
                             *rc = kProbeInvalid;
                             return false;
                         }
                         const size_t send = r + static_cast<size_t>(sh.len) + static_cast<size_t>(sh.size);
                         if (sh.id == 0xF1) {  // CueClusterPosition
-                            if (sh.size < 1 || sh.size > 8) {
+                            if (++pos_count > 1 || sh.size < 1 || sh.size > 8) {
+                                *rc = kProbeInvalid;
+                                return false;
+                            }
+                            if (!probe_cue_charge(entry_count, meta_bytes, static_cast<int64_t>(sh.len + sh.size))) {
                                 *rc = kProbeInvalid;
                                 return false;
                             }
                             const uint64_t v = ebml::read_uint(body + r + sh.len, static_cast<size_t>(sh.size));
-                            if (v > static_cast<uint64_t>(INT64_MAX)) {
+                            if (v > static_cast<uint64_t>(INT64_MAX) || seg_len == 0 || v >= seg_len) {
                                 *rc = kProbeInvalid;
                                 return false;
                             }
-                            positions->insert(static_cast<int64_t>(v));
-                            got_position = true;
+                            cluster_pos = v;
+                            have_pos = true;
                         }
                         r = send;
                     }
                 }
                 q = cend;
             }
-            if (!got_position) {
+            if (track_positions != 1 || !have_pos) {
+                *rc = kProbeInvalid;
+                return false;
+            }
+            points->push_back(ProbeCuePoint{cluster_pos, raw_time, have_time});
+            probe_metric_bytes(base_scratch_bytes +
+                               static_cast<int64_t>(points->capacity() * sizeof(ProbeCuePoint)));
+        } else {
+            if (++skipped > kProbeMaxCueEntries) {
                 *rc = kProbeInvalid;
                 return false;
             }
@@ -895,12 +1009,90 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, std::set<int64_t>* pos
     return true;
 }
 
+bool probe_parse_seekhead_body(const uint8_t* body, size_t n, bool* have_cues_pos, uint64_t* cues_pos,
+                               int* rc) {
+    if (!body || !have_cues_pos || !cues_pos) {
+        *rc = kProbeInvalid;
+        return false;
+    }
+    size_t p = 0;
+    size_t guard = 0;
+    while (p < n) {
+        probe_metric_op();
+        if (++guard > kProbeMaxCueEntries) {
+            *rc = kProbeInvalid;
+            return false;
+        }
+        ebml::Header eh{};
+        if (!probe_read_ebml_strict(body, p, n, &eh)) {
+            *rc = kProbeInvalid;
+            return false;
+        }
+        const size_t eend = p + static_cast<size_t>(eh.len) + static_cast<size_t>(eh.size);
+        if (eh.id == 0x4DBB) {  // Seek
+            size_t q = p + static_cast<size_t>(eh.len);
+            uint64_t sid = 0, spos = 0;
+            bool have_id = false, have_pos = false;
+            while (q < eend) {
+                probe_metric_op();
+                ebml::Header sh{};
+                if (!probe_read_ebml_strict(body, q, eend, &sh)) {
+                    *rc = kProbeInvalid;
+                    return false;
+                }
+                const size_t send = q + static_cast<size_t>(sh.len) + static_cast<size_t>(sh.size);
+                if (sh.id == 0x53AB) {  // SeekID
+                    if (have_id || sh.size < 1 || sh.size > 4) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
+                    sid = ebml::read_uint(body + q + sh.len, static_cast<size_t>(sh.size));
+                    have_id = true;
+                } else if (sh.id == 0x53AC) {  // SeekPosition
+                    if (have_pos || sh.size < 1 || sh.size > 8) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
+                    spos = ebml::read_uint(body + q + sh.len, static_cast<size_t>(sh.size));
+                    if (spos > static_cast<uint64_t>(INT64_MAX)) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
+                    have_pos = true;
+                }
+                q = send;
+            }
+            if (have_id && sid == 0x1C53BB6Bu && have_pos) {  // Cues
+                if (*have_cues_pos) {
+                    *rc = kProbeInvalid;  // competing/duplicate Cues references
+                    return false;
+                }
+                *have_cues_pos = true;
+                *cues_pos = spos;
+            }
+        }
+        p = eend;
+    }
+    return true;
+}
+
+struct ProbeScratchNote {
+    int64_t base = 0;
+    const size_t* slots = nullptr;
+    ~ProbeScratchNote() {
+        if (slots) probe_metric_bytes(base + static_cast<int64_t>(*slots * sizeof(OpusPacket)));
+        else probe_metric_bytes(base);
+    }
+};
+
 bool probe_parse_cluster_strict(const uint8_t* buf, size_t n, int64_t file_off, const WebmHeader& wh, Cluster* c,
-                                int* rc, int64_t* packet_meta_bytes) {
+                                int* rc, int64_t* packet_meta_bytes, int64_t scratch_base = 0) {
     if (!buf || n == 0 || !c || !packet_meta_bytes) {
         *rc = kProbeInvalid;
         return false;
     }
+    size_t packet_capacity_slots = 0;
+    ProbeScratchNote scratch_note{scratch_base, &packet_capacity_slots};
     ebml::Header ch{};
     bool inv = false;
     if (!ebml::read_header(buf, n, &ch, &inv) || inv || ch.id != ebml::kCluster || ch.len <= 0 ||
@@ -922,9 +1114,16 @@ bool probe_parse_cluster_strict(const uint8_t* buf, size_t n, int64_t file_off, 
     int child_guard = 0;
     size_t q = static_cast<size_t>(ch.len);
     std::vector<OpusPacket> packets;
+    auto note_packet_scratch = [&]() {
+        packet_capacity_slots = packets.capacity();
+        probe_metric_bytes(scratch_base + static_cast<int64_t>(packet_capacity_slots * sizeof(OpusPacket)));
+    };
     auto parse_block = [&](const uint8_t* body, size_t bn, int64_t discard_ns) -> bool {
-        return probe_parse_cluster_block(buf, body, bn, wh, file_off, cluster_tc, discard_ns, packet_meta_bytes,
-                                         &packets);
+        const bool ok = probe_parse_cluster_block(buf, body, bn, wh, file_off, cluster_tc, discard_ns,
+                                                  packet_meta_bytes, &packets, scratch_base,
+                                                  &packet_capacity_slots);
+        note_packet_scratch();
+        return ok;
     };
     while (q < pay_end) {
         if (++child_guard > 200000) {
@@ -1048,13 +1247,14 @@ bool probe_parse_cluster_strict(const uint8_t* buf, size_t n, int64_t file_off, 
         return false;
     }
     c->time_ms = static_cast<int64_t>(ms);
+    packet_capacity_slots = packets.capacity();
     c->packets = std::move(packets);
     c->parsed = true;
     return true;
 }
 
 bool probe_load_cluster(ProbeIo& io, int64_t offset, int64_t end, const WebmHeader& wh, std::vector<uint8_t>* buf,
-                        Cluster* c, int* rc) {
+                        Cluster* c, int* rc, int64_t outer_scratch_base = 0) {
     if (offset < 0 || end <= offset || end > io.size) {
         *rc = kProbeInvalid;
         return false;
@@ -1065,21 +1265,33 @@ bool probe_load_cluster(ProbeIo& io, int64_t offset, int64_t end, const WebmHead
         return false;
     }
     buf->resize(static_cast<size_t>(len));
+    const int64_t scratch_base = outer_scratch_base + static_cast<int64_t>(buf->capacity());
+    probe_metric_bytes(scratch_base);  // account scratch even when the read/fill fails
     if (!io.read(offset, buf->data(), buf->size())) {
         *rc = io.budget_exceeded ? kProbeInvalid : kProbeIo;
         return false;
     }
-    probe_metric_bytes(static_cast<int64_t>(buf->capacity()));
     int64_t packet_meta_bytes = 0;
     int parse_rc = 0;
-    if (!probe_parse_cluster_strict(buf->data(), buf->size(), offset, wh, c, &parse_rc, &packet_meta_bytes)) {
+    if (!probe_parse_cluster_strict(buf->data(), buf->size(), offset, wh, c, &parse_rc, &packet_meta_bytes,
+                                    scratch_base)) {
         *rc = parse_rc == kProbeInvalid ? kProbeInvalid : parse_rc;
         return false;
     }
-    probe_metric_bytes(static_cast<int64_t>(buf->capacity() + c->packets.capacity() * sizeof(OpusPacket)));
+    probe_metric_bytes(scratch_base + static_cast<int64_t>(c->packets.capacity() * sizeof(OpusPacket)));
     *rc = kProbeOk;
     return true;
 }
+
+struct ProbeOpusDecoderGuard {
+    OpusDecoder* p = nullptr;
+    ~ProbeOpusDecoderGuard() {
+        if (p) {
+            opus_decoder_destroy(p);
+            probe_opus_note(-1);
+        }
+    }
+};
 
 int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
     ProbeIo io;
@@ -1105,9 +1317,21 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
         }
         int64_t pos = wh.segment_data;
         std::vector<std::pair<int64_t, int64_t>> cluster_spans;
-        std::set<int64_t> cue_positions;
-        bool have_cues = false;
+        std::vector<ProbeCuePoint> cue_points;
+        size_t cue_entries = 0;
+        int64_t cue_meta_bytes = 0;
+        bool have_cues_box = false;
+        int64_t cues_box_off = -1;
+        bool cues_before_cluster = false;
+        bool have_seekhead = false;
+        bool have_seek_cues = false;
+        uint64_t seek_cues_pos = 0;
+        int64_t first_cluster_off = -1;
         bool before_first_cluster = true;
+        auto scratch_base = [&]() -> int64_t {
+            return static_cast<int64_t>(cluster_spans.capacity() * sizeof(std::pair<int64_t, int64_t>) +
+                                        cue_points.capacity() * sizeof(ProbeCuePoint));
+        };
         int children = 0;
         while (pos < wh.segment_end) {
             if (++children > 200000) return kProbeInvalid;
@@ -1121,6 +1345,7 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
             if (eh.size != ebml::kUnknownSize && (el_end > wh.segment_end || el_end <= pos)) return kProbeInvalid;
             if (eh.id == ebml::kCluster) {
                 before_first_cluster = false;
+                if (first_cluster_off < 0) first_cluster_off = pos;
                 if (eh.size == ebml::kUnknownSize) {
                     int64_t next = -1;
                     bool invalid = false;
@@ -1131,6 +1356,7 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                     const int64_t cend = next < 0 ? wh.segment_end : next;
                     if (cend <= pos + eh.len) return kProbeInvalid;
                     cluster_spans.push_back({pos, cend});
+                    probe_metric_bytes(scratch_base());
                     pos = cend;
                     if (next < 0) break;
                     continue;
@@ -1138,6 +1364,7 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 const int64_t cend = el_end;
                 if (cend <= pos) return kProbeInvalid;
                 cluster_spans.push_back({pos, cend});
+                probe_metric_bytes(scratch_base());
                 pos = cend;
                 continue;
             }
@@ -1149,17 +1376,40 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 if (!before_first_cluster) return kProbeInvalid;
                 std::vector<uint8_t> body;
                 if (!probe_read_body(io, body_off, body_len, 1ll << 20, &body, &rc)) return rc;
+                probe_metric_bytes(scratch_base() + static_cast<int64_t>(body.capacity()));
                 if (!probe_parse_info(body, &wh)) return kProbeInvalid;
             } else if (eh.id == ebml::kTracks) {
                 if (!before_first_cluster) return kProbeInvalid;
                 std::vector<uint8_t> body;
                 if (!probe_read_body(io, body_off, body_len, 4ll << 20, &body, &rc)) return rc;
+                probe_metric_bytes(scratch_base() + static_cast<int64_t>(body.capacity()));
                 if (!probe_parse_tracks(body, &wh, &rc)) return rc;
+            } else if (eh.id == ebml::kSeekHead) {
+                if (!before_first_cluster || have_seekhead) return kProbeInvalid;
+                have_seekhead = true;
+                std::vector<uint8_t> body;
+                if (!probe_read_body(io, body_off, body_len, 64ll * 1024, &body, &rc)) return rc;
+                probe_metric_bytes(scratch_base() + static_cast<int64_t>(body.capacity()));
+                if (!probe_parse_seekhead_body(body.data(), body.size(), &have_seek_cues, &seek_cues_pos, &rc)) {
+                    return rc;
+                }
             } else if (eh.id == ebml::kCues) {
+                if (have_cues_box) return kProbeInvalid;  // competing/duplicate Cues elements
+                if (body_len <= 0 || body_len > (4ll << 20)) return kProbeInvalid;
                 std::vector<uint8_t> body;
                 if (!probe_read_body(io, body_off, body_len, 4ll << 20, &body, &rc)) return rc;
-                if (!probe_parse_cues_body(body.data(), body.size(), &cue_positions, &rc)) return rc;
-                have_cues = true;
+                probe_metric_bytes(scratch_base() + static_cast<int64_t>(body.capacity()));
+                have_cues_box = true;
+                cues_box_off = pos;
+                cues_before_cluster = before_first_cluster;
+                if (!probe_parse_cues_body(body.data(), body.size(), wh.segment_data, wh.segment_end, &cue_points,
+                                           &cue_entries, &cue_meta_bytes, &rc,
+                                           scratch_base() + static_cast<int64_t>(body.capacity()))) {
+                    return rc;
+                }
+                probe_metric_bytes(scratch_base() +
+                                   static_cast<int64_t>(cue_points.capacity() * sizeof(ProbeCuePoint) +
+                                                        body.capacity()));
             } else if (eh.id == ebml::kSegment) {
                 return kProbeInvalid;
             }
@@ -1167,21 +1417,49 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
         }
         if (!wh.have_tracks) return kProbeInvalid;
         if (cluster_spans.empty()) return kProbeInvalid;
-        if (have_cues) {
-            std::set<int64_t> physical;
+        int64_t cues_abs = -1;
+        if (have_seek_cues) {
+            if (!have_cues_box) return kProbeInvalid;
+            if (seek_cues_pos > static_cast<uint64_t>(INT64_MAX) ||
+                !add_i64(wh.segment_data, static_cast<int64_t>(seek_cues_pos), &cues_abs)) {
+                return kProbeInvalid;
+            }
+            if (cues_abs != cues_box_off) return kProbeInvalid;  // SeekHead selection disagrees with Cues
+        }
+        if (have_cues_box) {
+            if (!cues_before_cluster) {
+                // Playback only fetches post-cluster Cues when SeekHead selects it after the first Cluster.
+                if (!have_seek_cues || first_cluster_off < 0 || cues_abs <= first_cluster_off) return kProbeInvalid;
+            }
+            if (cue_points.empty()) return kProbeInvalid;
+            for (const auto& cp : cue_points) {
+                if (cp.have_time) {
+                    const long double ms = static_cast<long double>(cp.time_units) *
+                                           static_cast<long double>(wh.timecode_scale) / 1.0e6L;
+                    if (!probe_finite_in_timeline_ms(ms)) return kProbeInvalid;
+                }
+            }
+            std::vector<int64_t> cue_rel;
+            cue_rel.reserve(cue_points.size());
+            for (const auto& cp : cue_points) cue_rel.push_back(static_cast<int64_t>(cp.cluster_pos));
+            std::sort(cue_rel.begin(), cue_rel.end());
+            if (std::adjacent_find(cue_rel.begin(), cue_rel.end()) != cue_rel.end()) return kProbeInvalid;
+            std::vector<int64_t> physical;
+            physical.reserve(cluster_spans.size());
             for (const auto& sp : cluster_spans) {
                 if (sp.first < wh.segment_data) return kProbeInvalid;
-                physical.insert(sp.first - wh.segment_data);
+                physical.push_back(sp.first - wh.segment_data);
             }
-            if (physical != cue_positions) return kProbeInvalid;
+            if (physical != cue_rel) return kProbeInvalid;
+            probe_metric_bytes(scratch_base());
         }
 
         int opus_err = 0;
-        OpusDecoder* dec = opus_decoder_create(48000, wh.channels, &opus_err);
-        if (!dec || opus_err != OPUS_OK) {
-            if (dec) opus_decoder_destroy(dec);
-            return kProbeRuntimeMissing;
-        }
+        ProbeOpusDecoderGuard dec_guard;
+        dec_guard.p = opus_decoder_create(48000, wh.channels, &opus_err);
+        if (!dec_guard.p || opus_err != OPUS_OK) return kProbeRuntimeMissing;
+        probe_opus_note(1);
+        probe_alloc_point();  // M7: inject allocation failure immediately after adopting the decoder in RAII.
         std::vector<uint8_t> buf;
         std::vector<int16_t> pcm(5760 * 2);
         int decode_calls = 0;
@@ -1197,135 +1475,105 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 static_cast<int64_t>(pk.size) > static_cast<int64_t>(buf.size()) - rel) {
                 return false;
             }
-            const int n = opus_decode(dec, buf.data() + rel, static_cast<opus_int32>(pk.size), pcm.data(), 5760, 0);
+            const int n = opus_decode(dec_guard.p, buf.data() + rel, static_cast<opus_int32>(pk.size), pcm.data(), 5760,
+                                      0);
             if (n <= 0 || n != pk.frames || pk.trim_end > n) return false;
             *n_out = n;
             return true;
         };
-        try {
-            // First endpoint: presentation coverage [0,960) from physical first cluster forward. A packet
-            // error propagates immediately (never skipped to let a later healthy cluster satisfy the count).
-            int64_t cov_end = 0;
-            bool any_present = false;
-            bool reached_end = false;
-            constexpr size_t kMaxFirstClusters = 128;
-            for (size_t ci = 0; ci < cluster_spans.size() && ci < kMaxFirstClusters; ++ci) {
-                int rc = kProbeOk;
-                Cluster c;
-                if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc)) {
-                    opus_decoder_destroy(dec);
-                    return rc;
-                }
-                for (const auto& pk : c.packets) {
-                    int n = 0;
-                    if (!decode_packet(c, pk, &n)) {
-                        opus_decoder_destroy(dec);
-                        return kProbeInvalid;
-                    }
-                    const int64_t pkt_end = pk.start + n - pk.trim_end;
-                    if (pkt_end > 0) {
-                        const int64_t s = std::max<int64_t>(0, pk.start);
-                        if (s > cov_end + 48) {
-                            opus_decoder_destroy(dec);
-                            return kProbeInvalid;  // timestamp gap in presented coverage
-                        }
-                        if (pkt_end > cov_end) cov_end = pkt_end;
-                        any_present = true;
-                    }
-                    if (cov_end >= 960) break;
+        // First endpoint: presentation coverage [0,960) from physical first cluster forward. A packet error
+        // propagates immediately (never skipped to let a later healthy cluster satisfy the count).
+        int64_t cov_end = 0;
+        bool any_present = false;
+        bool reached_end = false;
+        constexpr size_t kMaxFirstClusters = 128;
+        for (size_t ci = 0; ci < cluster_spans.size() && ci < kMaxFirstClusters; ++ci) {
+            int rc = kProbeOk;
+            Cluster c;
+            if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc,
+                                    scratch_base())) {
+                return rc;
+            }
+            for (const auto& pk : c.packets) {
+                int n = 0;
+                if (!decode_packet(c, pk, &n)) return kProbeInvalid;
+                const int64_t pkt_end = pk.start + n - pk.trim_end;
+                if (pkt_end > 0) {
+                    const int64_t s = std::max<int64_t>(0, pk.start);
+                    if (s > cov_end + 48) return kProbeInvalid;  // timestamp gap in presented coverage
+                    if (pkt_end > cov_end) cov_end = pkt_end;
+                    any_present = true;
                 }
                 if (cov_end >= 960) break;
-                if (ci + 1 == cluster_spans.size()) reached_end = true;
             }
-            if (!any_present) {
-                opus_decoder_destroy(dec);
-                return kProbeInvalid;
-            }
-            if (cov_end < 960 && !reached_end) {
-                opus_decoder_destroy(dec);
-                return kProbeInvalid;  // coverage cap reached before a proven short-clip end
-            }
+            if (cov_end >= 960) break;
+            if (ci + 1 == cluster_spans.size()) reached_end = true;
+        }
+        if (!any_present) return kProbeInvalid;
+        if (cov_end < 960 && !reached_end) return kProbeInvalid;
 
-            // H10: strict physical last-presented coverage across clusters (after pre-skip/discard), walking
-            // backward as needed to cover the whole final 960-frame mixer block slice ending at the last
-            // presented sample.
-            opus_decoder_ctl(dec, OPUS_RESET_STATE);
-            bool any_last = false;
-            int64_t target_end = 0;
-            constexpr size_t kMaxTailClusters = 256;
-            size_t last_ci = cluster_spans.size();
-            for (size_t rev = 0; rev < cluster_spans.size() && rev < kMaxTailClusters; ++rev) {
-                const size_t ci = cluster_spans.size() - 1 - rev;
-                int rc = kProbeOk;
-                Cluster c;
-                if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc)) {
-                    opus_decoder_destroy(dec);
-                    return rc;
+        // H10: strict physical last-presented coverage across clusters (after pre-skip/discard), walking
+        // backward as needed to cover the whole final 960-frame mixer block slice ending at the last sample.
+        opus_decoder_ctl(dec_guard.p, OPUS_RESET_STATE);
+        bool any_last = false;
+        int64_t target_end = 0;
+        constexpr size_t kMaxTailClusters = 256;
+        size_t last_ci = cluster_spans.size();
+        for (size_t rev = 0; rev < cluster_spans.size() && rev < kMaxTailClusters; ++rev) {
+            const size_t ci = cluster_spans.size() - 1 - rev;
+            int rc = kProbeOk;
+            Cluster c;
+            if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc,
+                                    scratch_base())) {
+                return rc;
+            }
+            for (const auto& pk : c.packets) {
+                const int64_t s = std::max<int64_t>(0, pk.start);
+                const int64_t e = pk.start + static_cast<int64_t>(pk.frames) - pk.trim_end;
+                if (e > s) {
+                    any_last = true;
+                    if (e > target_end) target_end = e;
                 }
-                for (const auto& pk : c.packets) {
-                    const int64_t s = std::max<int64_t>(0, pk.start);
-                    const int64_t e = pk.start + static_cast<int64_t>(pk.frames) - pk.trim_end;
-                    if (e > s) {
-                        any_last = true;
-                        if (e > target_end) target_end = e;
-                    }
-                }
-                if (any_last) {
-                    last_ci = ci;
+            }
+            if (any_last) {
+                last_ci = ci;
+                break;
+            }
+        }
+        if (!any_last || last_ci >= cluster_spans.size() || target_end <= 0) return kProbeInvalid;
+        const int64_t target_block_start = ((target_end - 1) / 960) * 960;
+        int64_t covered_start = target_end;
+        bool tail_covered = false;
+        for (size_t rev = 0; rev < cluster_spans.size() && rev < kMaxTailClusters; ++rev) {
+            if (last_ci < rev) break;
+            const size_t ci = last_ci - rev;
+            int rc = kProbeOk;
+            Cluster c;
+            if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc,
+                                    scratch_base())) {
+                return rc;
+            }
+            // Validate every packet in this endpoint cluster (including trailing discarded blocks).
+            for (const auto& pk : c.packets) {
+                int n = 0;
+                if (!decode_packet(c, pk, &n)) return kProbeInvalid;
+            }
+            for (size_t pi = c.packets.size(); pi > 0; --pi) {
+                const OpusPacket& pk = c.packets[pi - 1];
+                const int64_t s = std::max<int64_t>(0, pk.start);
+                const int64_t e = pk.start + static_cast<int64_t>(pk.frames) - pk.trim_end;
+                if (e <= s) continue;
+                if (e < target_block_start) break;
+                if (e < covered_start - 48) return kProbeInvalid;  // gap inside final presented mixer block
+                if (s < covered_start) covered_start = s;
+                if (covered_start <= target_block_start) {
+                    tail_covered = true;
                     break;
                 }
             }
-            if (!any_last || last_ci >= cluster_spans.size() || target_end <= 0) {
-                opus_decoder_destroy(dec);
-                return kProbeInvalid;
-            }
-            const int64_t target_block_start = ((target_end - 1) / 960) * 960;
-            int64_t covered_start = target_end;
-            bool tail_covered = false;
-            for (size_t rev = 0; rev < cluster_spans.size() && rev < kMaxTailClusters; ++rev) {
-                if (last_ci < rev) break;
-                const size_t ci = last_ci - rev;
-                int rc = kProbeOk;
-                Cluster c;
-                if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc)) {
-                    opus_decoder_destroy(dec);
-                    return rc;
-                }
-                // Validate every packet in this endpoint cluster (including trailing discarded blocks).
-                for (const auto& pk : c.packets) {
-                    int n = 0;
-                    if (!decode_packet(c, pk, &n)) {
-                        opus_decoder_destroy(dec);
-                        return kProbeInvalid;
-                    }
-                }
-                for (size_t pi = c.packets.size(); pi > 0; --pi) {
-                    const OpusPacket& pk = c.packets[pi - 1];
-                    const int64_t s = std::max<int64_t>(0, pk.start);
-                    const int64_t e = pk.start + static_cast<int64_t>(pk.frames) - pk.trim_end;
-                    if (e <= s) continue;
-                    if (e < target_block_start) break;
-                    if (e < covered_start - 48) {
-                        opus_decoder_destroy(dec);
-                        return kProbeInvalid;  // gap inside final presented mixer block
-                    }
-                    if (s < covered_start) covered_start = s;
-                    if (covered_start <= target_block_start) {
-                        tail_covered = true;
-                        break;
-                    }
-                }
-                if (tail_covered) break;
-            }
-            if (!tail_covered) {
-                opus_decoder_destroy(dec);
-                return kProbeInvalid;
-            }
-        } catch (...) {
-            opus_decoder_destroy(dec);
-            throw;
+            if (tail_covered) break;
         }
-        opus_decoder_destroy(dec);
+        if (!tail_covered) return kProbeInvalid;
         int64_t dur_ms = 0;
         if (wh.duration_units > 0.0) {
             const long double ms = static_cast<long double>(wh.duration_units) *
@@ -1853,8 +2101,10 @@ bool walk_parent_chain(const std::wstring& norm, std::vector<FileHandle>* chain,
     {
         probe_alloc_point();
         FileHandle root_fh;
-        root_fh.h = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        // H8: a data-access directory open (FILE_LIST_DIRECTORY) with read-only sharing genuinely denies
+        // concurrent delete/write access (directory replacement/rename), unlike a metadata-only open.
+        root_fh.h = CreateFileW(root.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (root_fh.h == INVALID_HANDLE_VALUE) return false;
         probe_alloc_point();
         const std::wstring final_root = final_path_of(root_fh.h);
@@ -1868,8 +2118,8 @@ bool walk_parent_chain(const std::wstring& norm, std::vector<FileHandle>* chain,
         const std::wstring open_path = join_child_path(canonical_parent, comp);
         probe_alloc_point();
         FileHandle fh;
-        fh.h = CreateFileW(open_path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        fh.h = CreateFileW(open_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (fh.h == INVALID_HANDLE_VALUE) return false;
         probe_alloc_point();
         const std::wstring final_dir = final_path_of(fh.h);
@@ -1894,7 +2144,10 @@ bool resolve_private_leaf(const std::wstring& canonical_parent, const std::wstri
     const std::wstring candidate = join_child_path(canonical_parent, raw_leaf);
     std::wstring canonical;
     if (canonical_child_path(canonical_parent, raw_leaf, &canonical)) {
-        *open_path = canonical;
+        // H8: open the requested leaf spelling directly (under the pinned canonical parent); the handle's
+        // final path is compared against this canonical entry, so a short-alias reassignment between
+        // resolution and open cannot pass by comparing the expanded spelling with itself.
+        *open_path = candidate;
         *canonical_file = canonical;
         return true;
     }
@@ -1940,8 +2193,10 @@ int probe_open_private_readonly(const wchar_t* path, int64_t expected_bytes, voi
         if (!walk_parent_chain(norm, &chain, &chain_infos, &chain_paths, &pinfo, &canonical_parent)) {
             return kProbeInvalid;
         }
+        probe_path_hook_point(1);  // parent chain opened (H8 test hook point)
         std::wstring open_path, canonical_file;
         if (!resolve_private_leaf(canonical_parent, raw_leaf, &open_path, &canonical_file)) return kProbeInvalid;
+        probe_path_hook_point(2);  // leaf canonical resolved, before raw leaf open
         // Read-only, delete sharing allowed (pending delete/rename waits for our RAII handle), write sharing
         // denied so no writer can mutate the private bytes while the decoder holds the handle.
         FileHandle f;
@@ -1950,6 +2205,7 @@ int probe_open_private_readonly(const wchar_t* path, int64_t expected_bytes, voi
                           OPEN_EXISTING,
                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (f.h == INVALID_HANDLE_VALUE) return kProbeIo;
+        probe_path_hook_point(3);  // leaf handle open
         if (GetFileType(f.h) != FILE_TYPE_DISK) return kProbeInvalid;
         BY_HANDLE_FILE_INFORMATION finfo{};
         if (!GetFileInformationByHandle(f.h, &finfo)) return kProbeIo;
@@ -2049,13 +2305,16 @@ extern "C" int xc_probe_cached_audio(const wchar_t* path, int64_t expected_bytes
         if (!walk_parent_chain(norm, &chain, &chain_infos, &chain_paths, &pinfo, &canonical_parent)) {
             return kProbeInvalid;
         }
+        probe_path_hook_point(1);  // parent chain opened (H8 test hook point)
         std::wstring open_path, canonical_file;
         if (!resolve_private_leaf(canonical_parent, raw_leaf, &open_path, &canonical_file)) return kProbeInvalid;
+        probe_path_hook_point(2);  // leaf canonical resolved, before raw leaf open
         FileHandle f;
         probe_alloc_point();
         f.h = CreateFileW(open_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (f.h == INVALID_HANDLE_VALUE) return kProbeIo;
+        probe_path_hook_point(3);  // leaf handle open
         if (GetFileType(f.h) != FILE_TYPE_DISK) return kProbeInvalid;
         BY_HANDLE_FILE_INFORMATION finfo{};
         if (!GetFileInformationByHandle(f.h, &finfo)) return kProbeIo;

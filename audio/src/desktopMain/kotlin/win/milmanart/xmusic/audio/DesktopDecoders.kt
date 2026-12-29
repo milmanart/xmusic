@@ -389,6 +389,29 @@ private fun readEbmlVint(b: ByteArray, pos: Int, limit: Int, isId: Boolean): Ebm
     return EbmlVint(value, len, allOnes)
 }
 
+// M9: EBML lacing integers are not element sizes; all-ones values are valid (one-byte 0xFF encodes
+// first size 127 or signed delta +64 after the bias). Only element-size parsing treats all-ones as unknown.
+private data class EbmlLaceVint(val value: Long, val len: Int)
+
+private fun readEbmlLaceVint(b: ByteArray, pos: Int, limit: Int): EbmlLaceVint? {
+    if (pos < 0 || pos >= limit) return null
+    val first = b[pos].toInt() and 0xFF
+    if (first == 0) return null
+    var len = 1
+    var mask = 0x80
+    while ((first and mask) == 0) {
+        len++
+        mask = mask shr 1
+    }
+    if (len > 8 || pos + len > limit) return null
+    var value = (first and (mask - 1)).toLong()
+    for (i in 1 until len) {
+        value = (value shl 8) or (b[pos + i].toLong() and 0xFFL)
+    }
+    if (value < 0L) return null
+    return EbmlLaceVint(value, len)
+}
+
 private data class EbmlEl(val id: Long, val bodyStart: Int, val bodyEnd: Int, val next: Int, val unknown: Boolean)
 
 private fun readEbmlEl(b: ByteArray, pos: Int, limit: Int, totalSize: Long, clipBody: Boolean): EbmlEl? {
@@ -605,6 +628,8 @@ internal fun validateLegacyBlock(buf: ByteArray, start: Int, end: Int, trackNumb
     val count = (buf[p].toInt() and 0xFF) + 1
     p++
     if (p >= end) return false
+    // M9: a lacing flag with declared frame count 1 is malformed/ambiguous.
+    if (count <= 1) return false
     // RFC 9559 Matroska lacing: 1 = Xiph, 2 = fixed-size, 3 = EBML-sized.
     if (lacing == 2) {
         val total = end - p
@@ -634,8 +659,8 @@ internal fun validateLegacyBlock(buf: ByteArray, start: Int, end: Int, trackNumb
         var sizes = 0L
         var prevSize = 0L
         for (i in 0 until count - 1) {
-            val v = readEbmlVint(buf, p, end, false) ?: return false
-            if (v.unknown || v.len < 1 || v.len > 8) return false
+            val v = readEbmlLaceVint(buf, p, end) ?: return false
+            if (v.len < 1 || v.len > 8) return false
             p += v.len
             val size = if (i == 0) {
                 v.value

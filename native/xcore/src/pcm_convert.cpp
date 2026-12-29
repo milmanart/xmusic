@@ -236,8 +236,12 @@ bool aac_ticks_to_src_frames(int64_t dts_ticks, uint32_t timescale, int in_rate,
 int64_t pcm_available_frames48(int64_t src_end_abs, double origin_src, int in_rate) {
     if (in_rate <= 0) return 0;
     const double frames = (static_cast<double>(src_end_abs) - origin_src) * 48000.0 / static_cast<double>(in_rate);
-    if (frames <= 0.0) return 0;
-    return static_cast<int64_t>(std::floor(frames + 1e-9));
+    if (!std::isfinite(frames) || frames <= 0.0) return 0;
+    // H6: nearest-round the proven source-frame length to 48 kHz output frames, matching
+    // mp4_ticks_to_frames48()'s validated-index conversion (e.g. 10 AUs at 44.1 kHz = 11145.578 -> 11146)
+    // instead of flooring and diverging from probe/EOF reconciliation by a frame.
+    if (frames >= 9.0e18) return INT64_MAX;
+    return static_cast<int64_t>(std::floor(frames + 0.5 + 1e-9));
 }
 
 }  // namespace xc

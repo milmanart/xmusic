@@ -257,6 +257,8 @@ public:
     void test_worker_gate_arm(bool on);
     bool test_wait_worker_gate_entered(int timeout_ms);
     void test_worker_gate_release();
+    uint64_t test_worker_pass_count() const { return test_worker_passes_.load(std::memory_order_acquire); }
+    bool test_wait_worker_passes(uint64_t target, int timeout_ms);
     // Simulate a decoder-thread MTA that becomes unavailable after local preparation succeeded.
     void test_set_worker_mta_failed(bool on) {
         test_worker_mta_failed_.store(on, std::memory_order_release);
@@ -435,6 +437,7 @@ private:
     bool test_worker_gate_armed_ = false;
     bool test_worker_gate_entered_ = false;
     bool test_worker_gate_open_ = true;
+    std::atomic<uint64_t> test_worker_passes_{0};
     // Blocked callback gate (emulates a stalled audio callback that resumes during stop).
     std::atomic<int> test_render_inflight_{0};
     std::mutex test_gate_mu_;

@@ -48,6 +48,8 @@ std::atomic<int> g_test_force_stream_change{0};
 std::atomic<int64_t> g_test_enum_output_fail{0};
 std::atomic<int64_t> g_test_input_type_fail{0};
 std::atomic<int64_t> g_test_output_type_fail{0};
+std::atomic<int64_t> g_test_negotiated_attr_fail{0};
+std::atomic<int> g_test_stream_change_branches{0};
 #endif
 thread_local int t_mta_depth = 0;
 
@@ -488,12 +490,36 @@ struct MfState {
                 }
                 GUID sub{};
                 UINT32 bits = 0, rate = 0, ch = 0;
-                const bool got = SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &sub)) &&
-                                 SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits)) &&
-                                 SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate)) &&
-                                 SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch));
-                const bool match = got && (want_pcm16 ? (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16)
-                                                      : (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32));
+                HRESULT g1 = mt->GetGUID(MF_MT_SUBTYPE, &sub);
+                if (FAILED(g1)) {
+                    mt->Release();
+                    set_err(kind_for_hresult(g1), "GetOutputAvailableType subtype attribute failed");
+                    enum_failed = true;
+                    return nullptr;
+                }
+                HRESULT g2 = mt->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+                if (FAILED(g2)) {
+                    mt->Release();
+                    set_err(kind_for_hresult(g2), "GetOutputAvailableType bits attribute failed");
+                    enum_failed = true;
+                    return nullptr;
+                }
+                HRESULT g3 = mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+                if (FAILED(g3)) {
+                    mt->Release();
+                    set_err(kind_for_hresult(g3), "GetOutputAvailableType rate attribute failed");
+                    enum_failed = true;
+                    return nullptr;
+                }
+                HRESULT g4 = mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+                if (FAILED(g4)) {
+                    mt->Release();
+                    set_err(kind_for_hresult(g4), "GetOutputAvailableType channels attribute failed");
+                    enum_failed = true;
+                    return nullptr;
+                }
+                const bool match = want_pcm16 ? (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16)
+                                              : (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32);
                 if (match && rate == want_rate && ch == static_cast<UINT32>(cfg.channels)) return mt;
                 mt->Release();
             }
@@ -526,10 +552,35 @@ struct MfState {
         }
         GUID sub{};
         UINT32 bits = 0, rate = 0, ch = 0;
-        cur->GetGUID(MF_MT_SUBTYPE, &sub);
-        cur->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
-        cur->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-        cur->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+        HRESULT a1 = S_OK, a2 = S_OK, a3 = S_OK, a4 = S_OK;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        const int64_t injected_attr = g_test_negotiated_attr_fail.exchange(0, std::memory_order_acq_rel);
+        if (injected_attr != 0) {
+            a1 = static_cast<HRESULT>(injected_attr);
+        } else
+#endif
+        {
+            a1 = cur->GetGUID(MF_MT_SUBTYPE, &sub);
+        }
+        if (FAILED(a1)) {
+            set_err(kind_for_hresult(a1), "GetOutputCurrentType subtype attribute failed");
+            return false;
+        }
+        a2 = cur->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+        if (FAILED(a2)) {
+            set_err(kind_for_hresult(a2), "GetOutputCurrentType bits attribute failed");
+            return false;
+        }
+        a3 = cur->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+        if (FAILED(a3)) {
+            set_err(kind_for_hresult(a3), "GetOutputCurrentType rate attribute failed");
+            return false;
+        }
+        a4 = cur->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+        if (FAILED(a4)) {
+            set_err(kind_for_hresult(a4), "GetOutputCurrentType channels attribute failed");
+            return false;
+        }
         bool is_float = false;
         if (IsEqualGUID(sub, MFAudioFormat_PCM) && bits == 16) is_float = false;
         else if (IsEqualGUID(sub, MFAudioFormat_Float) && bits == 32) is_float = true;
@@ -720,6 +771,9 @@ struct MfState {
                 return true;
             }
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                g_test_stream_change_branches.fetch_add(1, std::memory_order_acq_rel);
+#endif
                 if (ob.pSample && ob.pSample != provided.get()) ob.pSample->Release();
                 if (ob.pEvents) ob.pEvents->Release();
                 provided.reset();
@@ -996,6 +1050,12 @@ void aac_test_set_input_type_failure(int64_t hr) {
 void aac_test_set_output_type_failure(int64_t hr) {
     g_test_output_type_fail.store(hr, std::memory_order_release);
 }
+void aac_test_set_negotiated_attr_failure(int64_t hr) {
+    g_test_negotiated_attr_fail.store(hr, std::memory_order_release);
+}
+int aac_test_stream_change_branch_count() {
+    return g_test_stream_change_branches.load(std::memory_order_acquire);
+}
 void aac_test_reset_hooks() {
     g_test_fail_after_media_type.store(0, std::memory_order_release);
     g_test_process_output_fail.store(0, std::memory_order_release);
@@ -1004,6 +1064,8 @@ void aac_test_reset_hooks() {
     g_test_enum_output_fail.store(0, std::memory_order_release);
     g_test_input_type_fail.store(0, std::memory_order_release);
     g_test_output_type_fail.store(0, std::memory_order_release);
+    g_test_negotiated_attr_fail.store(0, std::memory_order_release);
+    g_test_stream_change_branches.store(0, std::memory_order_release);
     g_rate_delta.store(0, std::memory_order_release);
 }
 #endif
@@ -1279,13 +1341,9 @@ bool DecoderContext::decode_au(const uint8_t* data, uint32_t len, int64_t dts_ti
     } else if (source_frame_pos < 0) {
         au_src = tick_src;
     }
-    // H5: when the matching edit origin tick equals the first physical AU's tfdt/source position, anchor
-    // presentation frame 0 to that same proven source position (no fractional leading gap). Explicit
-    // iTunSMPB source origins keep their exact sample-based origin.
-    if (impl_->stream_next_src < 0 && !impl_->explicit_origin && source_frame_pos >= 0 &&
-        dts_ticks == impl_->trim_origin_ticks) {
-        impl_->origin_src = static_cast<double>(source_frame_pos);
-    }
+    // H5: the physical-origin proof is owned exclusively by the demuxer (set_origin_source_frames()); a
+    // decoder-reset pass must never re-infer/override the edit origin from whichever AU was submitted first
+    // after a cold seek. Reset preserves only the explicit/demuxer-proven origin.
     if (impl_->stream_next_src < 0) {
         impl_->stream_next_src = au_src;
         impl_->stream_first_src = au_src;
@@ -1365,6 +1423,8 @@ void aac_test_force_stream_change_once() {}
 void aac_test_set_enum_output_failure(int64_t) {}
 void aac_test_set_input_type_failure(int64_t) {}
 void aac_test_set_output_type_failure(int64_t) {}
+void aac_test_set_negotiated_attr_failure(int64_t) {}
+int aac_test_stream_change_branch_count() { return 0; }
 void aac_test_reset_hooks() {}
 #endif
 

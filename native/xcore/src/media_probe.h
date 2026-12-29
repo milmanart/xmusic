@@ -43,6 +43,18 @@ int64_t probe_test_ops();
 void probe_test_note_peak(int64_t bytes);
 bool probe_test_parent_dir(const wchar_t* norm, wchar_t* out, size_t cap);
 void probe_test_set_alloc_fail_step(int step);
+// H8 deterministic path-race hooks: called from both cached probing and LocalReader's private open.
+// Points: 1 = after the share-protected ancestor chain is open, 2 = after canonical leaf resolution
+// but before opening the requested leaf spelling, 3 = immediately after the requested leaf opens.
+enum ProbeTestPathPoint {
+    kProbePathHookNone = 0,
+    kProbePathHookParentChainOpen = 1,
+    kProbePathHookLeafBeforeOpen = 2,
+    kProbePathHookLeafAfterOpen = 3,
+};
+using ProbeTestPathHook = void (*)(int point, void* ctx);
+void probe_test_set_path_hook(ProbeTestPathHook hook, void* ctx);
+int probe_test_active_opus_decoders();
 #endif
 
 }  // namespace xc

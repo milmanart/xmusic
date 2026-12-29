@@ -19,10 +19,17 @@ class ByteStore;
  */
 inline int64_t sample_start(int64_t ticks, long double samples_per_tick, int pre_skip, int64_t frame = 960) {
     if (frame <= 0) frame = 960;
+    if (!(samples_per_tick > 0.0L) || !std::isfinite(static_cast<double>(samples_per_tick))) return -pre_skip;
     const long double s = static_cast<long double>(ticks) * samples_per_tick;
+    if (!std::isfinite(static_cast<double>(s))) return -pre_skip;
     // floor, not round: a block timecode that lands mid-frame belongs to the frame that is already playing
     // (the tail of its frame), and floor also keeps T=0 at -pre_skip for pre_skip >= 480 (lead/Neon, 30.11.2026).
-    return static_cast<int64_t>(std::floor((s + pre_skip) / frame)) * frame - pre_skip;
+    const long double q = std::floor((s + pre_skip) / frame);
+    if (!std::isfinite(static_cast<double>(q))) return -pre_skip;
+    // M8: range-gate before the integer cast/multiply so malformed timestamps cannot invoke float-to-int UB.
+    const long double lim = static_cast<long double>((INT64_MAX - 65536) / frame);
+    if (q > lim || q < -lim) return -pre_skip;
+    return static_cast<int64_t>(q) * frame - pre_skip;
 }
 
 namespace ebml {
@@ -104,11 +111,20 @@ struct WebmHeader {
     bool have_cues = false;
     std::vector<Cluster> clusters;  // sorted by offset
 
+    static constexpr int64_t kMaxTimelineMs = 24ll * 3600 * 1000;
     int64_t ms_from_units(int64_t units) const {
-        return static_cast<int64_t>((static_cast<long double>(units) * timecode_scale) / 1000000.0L);
+        if (units < 0 || timecode_scale == 0) return 0;
+        const long double ms = (static_cast<long double>(units) * timecode_scale) / 1000000.0L;
+        if (!std::isfinite(static_cast<double>(ms)) || ms < 0.0L) return 0;
+        if (ms > static_cast<long double>(kMaxTimelineMs)) return kMaxTimelineMs;
+        return static_cast<int64_t>(ms);
     }
     int64_t duration_ms() const {
-        return static_cast<int64_t>(duration_units * static_cast<double>(timecode_scale) / 1.0e6);
+        if (!std::isfinite(duration_units) || duration_units <= 0.0 || timecode_scale == 0) return 0;
+        const double ms = duration_units * static_cast<double>(timecode_scale) / 1.0e6;
+        if (!std::isfinite(ms) || ms <= 0.0) return 0;
+        if (ms > static_cast<double>(kMaxTimelineMs)) return kMaxTimelineMs;
+        return static_cast<int64_t>(ms);
     }
 };
 
