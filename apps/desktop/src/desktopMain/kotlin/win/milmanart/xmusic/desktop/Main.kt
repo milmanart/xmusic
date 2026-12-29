@@ -222,7 +222,7 @@ private fun runDesktopApp(
             val lock = try {
                 SingleInstanceLock(runProfile.dir)
             } catch (t: Throwable) {
-                showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"))
+                showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"), t)
                 exitCode = 1
                 null
             }
@@ -237,7 +237,7 @@ private fun runDesktopApp(
                 when (acquired) {
                     null -> {
                         runCatching { lock.close() }
-                        showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"))
+                        showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"), t)
                         exitCode = 1
                         proceed = false
                     }
@@ -264,7 +264,7 @@ private fun runDesktopApp(
                     )
                 }
             } catch (t: Throwable) {
-                showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
+                showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"), t)
                 exitCode = 1
                 null
             }
@@ -287,14 +287,14 @@ private fun runDesktopApp(
                         )
                     }
                 } catch (t: Throwable) {
-                    showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
+                    showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"), t)
                     exitCode = 1
                 }
             }
         }
     } catch (t: Throwable) {
         if (exitCode == 0) exitCode = 1
-        showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"))
+        showStartupFailure(tr("Не удалось запустить приложение", "Could not start the application"), t)
     } finally {
         // One guarded cleanup path for UI close, startup failure, hook and normal return.
         val g = graph
@@ -353,8 +353,9 @@ private fun runDesktopApp(
     return exitCode
 }
 
-private fun showStartupFailure(message: String) {
+private fun showStartupFailure(message: String, cause: Throwable? = null) {
     System.err.println(message)
+    cause?.printStackTrace(System.err)
     System.err.flush()
 }
 
