@@ -1221,6 +1221,16 @@ fun LibraryPage(
     var filter by remember { mutableStateOf("") }
     val compact = LocalWindowLayout.current == WindowLayout.COMPACT
     val desktopHost = LocalDesktopPlaybackUi.current != null
+    val strictUnavailable = LocalDesktopPlaybackUi.current?.bindings?.folder != null
+    val downloadsActive = tab == 1 && downloads != null && offline != null
+    val activeFilter = if (downloadsActive && offline != null) when {
+        filter == "smart" -> "smart"
+        filter.isNotEmpty() && offline.groups.containsKey(filter) -> filter
+        else -> ""
+    } else filter
+    LaunchedEffect(downloadsActive, filter, activeFilter) {
+        if (downloadsActive && filter != activeFilter) filter = activeFilter
+    }
     val canRefresh = ytSignedIn && tab != 1
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val contentWidthDp = (maxWidth.value - if (compact) 8f else 40f).coerceAtLeast(320f)
@@ -1271,14 +1281,6 @@ fun LibraryPage(
                 }
             }
             if (tab == 1 && downloads != null && offline != null) {
-                val activeFilter = when {
-                    filter == "smart" -> "smart"
-                    filter.isNotEmpty() && offline.groups.containsKey(filter) -> filter
-                    else -> ""
-                }
-                LaunchedEffect(filter, activeFilter) {
-                    if (filter != activeFilter) filter = activeFilter
-                }
                 val byId = offline.saved.associateBy { it.song.videoId }
                 val rows = when (activeFilter) {
                     "smart" -> offline.saved.filterNot { it.manual }
@@ -1289,7 +1291,6 @@ fun LibraryPage(
                 val tracks = rows.map { it.song }
                 // Unavailable rows are shown with a reason and cannot be opened, while legacy/mobile hosts (no
                 // desktop folder actions) keep their previous presentation and click behavior.
-                val strictUnavailable = LocalDesktopPlaybackUi.current?.bindings?.folder != null
                 val unavailableIds = offline.unavailableIds
                 item("offline-filters") {
                     val mb = offline.saved.sumOf { it.bytes } / 1048576
