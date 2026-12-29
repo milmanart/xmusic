@@ -42,6 +42,7 @@ jobs:
           }
           if (-not $vcvars) { throw "vcvars64.bat not found under: $instances" }
           Write-Host "Using vcvars: $vcvars"
+          Write-Host "TEMP=$env:TEMP TMP=$env:TMP RUNNER_TEMP=$env:RUNNER_TEMP"
           "XCORE_VCVARS=$vcvars" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Locate CMake and Ninja
