@@ -214,7 +214,7 @@ class DesktopDiscordService(
     private val publisherFactory: (DiscordPublisherConfig) -> DiscordRpcPublisherPort,
     private val clock: DiscordClock = SystemDiscordClock,
     private val fs: DiscordFileSystem = RealDiscordFileSystem(),
-    private val runtimeAvailable: Boolean = true,
+    override val runtimeAvailable: Boolean = true,
     private val externalScope: CoroutineScope? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : DesktopDiscordController {

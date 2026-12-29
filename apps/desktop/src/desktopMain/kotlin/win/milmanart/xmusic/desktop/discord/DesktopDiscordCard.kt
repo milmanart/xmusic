@@ -521,7 +521,7 @@ fun DesktopDiscordCard(
         }
         state.phoecordStatus?.let { status ->
             Text(
-                "PhoeCord: " + discordPluginLabel(status.plugin) +
+                "PhoeCord: " + discordPluginLabel(status.pluginState) +
                     " · enabled=" + discordFactLabel(status.enabled) +
                     " · coverage=UNSUPPORTED" +
                     " · " + (status.reason ?: "NO_LOCAL_HOOK"),
