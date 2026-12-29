@@ -332,8 +332,10 @@ class FocusHostCoreTest {
             val seen = h.link.stampedCtrl.value.filter { it.second.strOf("t") == "job.need" }
             assertTrue(seen.size >= 3, "expected at least three stamped job.need messages, got ${seen.size}")
             for (i in 1 until seen.size) {
+                // The core and the link stamp use the same monotonic clock, but elapsedNow().inWholeMilliseconds
+                // truncates independently at each call, so a correctly throttled 150 ms interval can measure 149.
                 assertTrue(
-                    seen[i].first - seen[i - 1].first >= FAST.needRepeatMs,
+                    seen[i].first - seen[i - 1].first >= FAST.needRepeatMs - 2,
                     "need #$i came ${seen[i].first - seen[i - 1].first} ms after the previous one",
                 )
             }
