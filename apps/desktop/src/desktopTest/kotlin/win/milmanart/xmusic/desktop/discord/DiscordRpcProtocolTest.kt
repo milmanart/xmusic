@@ -91,6 +91,13 @@ class DiscordRpcProtocolTest {
         assertFailsWith<DiscordRpcProtocolException> {
             DiscordRpcFrameAccumulator().feed(oversizeHeader)
         }
+        // Overflow-safe range validation: offset + length must not wrap to a small positive value.
+        assertFailsWith<DiscordRpcProtocolException> {
+            DiscordRpcFrameAccumulator().feed(ByteArray(4), offset = Int.MAX_VALUE, length = 1)
+        }
+        assertFailsWith<DiscordRpcProtocolException> {
+            DiscordRpcFrameAccumulator().feed(ByteArray(4), offset = 0, length = Int.MAX_VALUE)
+        }
     }
 
     @Test
@@ -182,6 +189,60 @@ class DiscordRpcProtocolTest {
         assertNull(DiscordRpcProtocol.parseEnvelope("[]".toByteArray(StandardCharsets.UTF_8)))
         assertNull(DiscordRpcProtocol.parseEnvelope("""{"cmd":"SET_ACTIVITY"} trailing""".toByteArray(StandardCharsets.UTF_8)))
         assertNull(DiscordRpcProtocol.parseEnvelope(ByteArray(0)))
+    }
+
+    @Test
+    fun envelopeScannerRejectsInvalidUtf8EscapesNumbersAndDuplicateFields() {
+        fun json(text: String): ByteArray = text.toByteArray(StandardCharsets.UTF_8)
+
+        // Invalid UTF-8 bytes in a skipped nested string (0xFF, overlong C0 AF, encoded surrogate ED A0 80).
+        assertNull(DiscordRpcProtocol.parseEnvelope(byteArrayOf(
+            0x7B, 0x22, 0x64, 0x61, 0x74, 0x61, 0x22, 0x3A, 0x22, 0xFF.toByte(), 0x22, 0x7D,
+        )))
+        assertNull(DiscordRpcProtocol.parseEnvelope(byteArrayOf(
+            0x7B, 0x22, 0x64, 0x61, 0x74, 0x61, 0x22, 0x3A, 0x22, 0xC0.toByte(), 0xAF.toByte(), 0x22, 0x7D,
+        )))
+        assertNull(DiscordRpcProtocol.parseEnvelope(byteArrayOf(
+            0x7B, 0x22, 0x64, 0x61, 0x74, 0x61, 0x22, 0x3A, 0x22,
+            0xED.toByte(), 0xA0.toByte(), 0x80.toByte(), 0x22, 0x7D,
+        )))
+        // Valid UTF-8 in skipped data remains accepted.
+        assertNotNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":"Привет 😀"}""")))
+
+        // Invalid escapes and unescaped controls inside skipped user data.
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":"\x41"}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":"\u12"}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope("{\"data\":\"a\nb\"}".toByteArray(StandardCharsets.UTF_8)))
+
+        // Malformed numbers anywhere in skipped data.
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":1+2}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":01}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":1.}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"data":1e}""")))
+        assertNull(DiscordRpcProtocol.parseEnvelope(json("""{"s":-0.5e+2}""")))
+
+        // Duplicate envelope fields are rejected instead of overwriting earlier error information.
+        assertNull(DiscordRpcProtocol.parseEnvelope(
+            json("""{"cmd":"SET_ACTIVITY","nonce":"a","error":{"code":1},"error":null}"""),
+        ))
+        assertNull(DiscordRpcProtocol.parseEnvelope(
+            json("""{"nonce":"a","nonce":"b"}"""),
+        ))
+        assertNull(DiscordRpcProtocol.parseEnvelope(
+            json("""{"cmd":"A","cmd":"B"}"""),
+        ))
+
+        // Unicode escapes in envelope fields are strictly decoded when paired.
+        val escaped = assertNotNull(DiscordRpcProtocol.parseEnvelope(
+            json("""{"cmd":"SET_ACTIVITY","nonce":"n\uD83D\uDE00","success":true}"""),
+        ))
+        assertEquals("n\uD83D\uDE00", escaped.nonce)
+        assertNull(DiscordRpcProtocol.parseEnvelope(
+            json("""{"cmd":"SET_ACTIVITY","nonce":"n\uD800"}"""),
+        ))
+        assertNull(DiscordRpcProtocol.parseEnvelope(
+            json("""{"cmd":"SET_ACTIVITY","nonce":"n\uDE00"}"""),
+        ))
     }
 
     private fun sample(
@@ -450,5 +511,66 @@ class DiscordRpcProtocolTest {
         assertFalse(unsafe.containsKey("details_url"))
         assertFalse(unsafe.containsKey("buttons"))
         assertFalse(unsafe["assets"]!!.jsonObject.containsKey("large_image"))
+    }
+
+    @Test
+    fun linkValidationIsFieldSpecificAndExcludesPrivateMetadata() {
+        assertEquals("https://music.youtube.com/watch?v=dQw4w9WgXcQ", DiscordPresencePayloadBuilder.watchUrl("dQw4w9WgXcQ"))
+        assertNull(DiscordPresencePayloadBuilder.watchUrl("dQw4w9WgXc")) // 10 chars
+        assertNull(DiscordPresencePayloadBuilder.watchUrl("dQw4w9WgXcQQ")) // 12 chars
+
+        // Channel IDs are validated separately; arbitrary catalog IDs are not accepted as channels.
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artistIds = listOf("not-a-channel-identifier")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artistIds = listOf("not-a-channel"), artists = listOf("C:\\Users\\me\\voice.wav")),
+            ),
+        )
+
+        // VL browse prefixes are normalized for playlist query IDs.
+        assertEquals(
+            "https://music.youtube.com/playlist?list=PLabc123",
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "VLPLabc123"), null),
+        )
+        assertEquals(
+            "https://music.youtube.com/playlist?list=OLAK5uy_kAlbum",
+            DiscordPresencePayloadBuilder.albumUrl(DiscordTrackMetadata(albumId = "VLOLAK5uy_kAlbum"), null),
+        )
+
+        // Artist/album search fallbacks reject local paths, URI schemes and environment references.
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "C:\\Users\\me\\Music\\Album", artists = listOf("Artist")),
+                null,
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "/home/me/album", artists = listOf("file:///home/me/a")),
+                null,
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(DiscordTrackMetadata(artists = listOf("%LOCALAPPDATA%\\x"))),
+        )
+        assertEquals(
+            "https://music.youtube.com/search?q=Album",
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "Album", artists = listOf("../private")),
+                null,
+            ),
+        )
+        // URL-encoded length is enforced on the ASCII representation of artwork URLs.
+        val longUnicodeArtwork = "https://lh3.googleusercontent.com/" + "\uD83D\uDE00".repeat(100)
+        assertNull(DiscordPresencePayloadBuilder.sanitizeArtworkUrl(longUnicodeArtwork))
+        assertNull(
+            DiscordPresencePayloadBuilder.sanitizeArtworkUrl(
+                "https://i.ytimg.com/" + "a".repeat(DiscordPresencePayloadBuilder.MAX_ARTWORK_URL_CHARS),
+            ),
+        )
     }
 }

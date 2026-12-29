@@ -12,10 +12,17 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.nio.charset.StandardCharsets
 import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -34,19 +41,37 @@ private class FakeClock(
 }
 
 private class FakePipeSource(var current: List<String> = listOf("discord-ipc-0")) : DiscordPipeSource {
-    override fun names(): List<String> = current
+    var scans = 0
+        private set
+    override fun names(): List<String> {
+        scans++
+        return current
+    }
 }
+
+private class FakeProcessSource(var processes: List<DiscordProcess> = emptyList()) : DiscordProcessSource {
+    override fun snapshot(): List<DiscordProcess> = processes
+}
+
+private fun peerIdentity(
+    pid: Long = 4242L,
+    path: String = "C:\\Users\\tester\\AppData\\Local\\Discord\\app-1.0.0\\Discord.exe",
+    session: Int? = 7,
+    start: Long? = 1_700_000_000_000L,
+    root: String? = "C:\\Users\\tester\\AppData\\Local\\Discord\\app-1.0.0",
+    trust: DiscordImageTrust? = DiscordImageTrust.AUTHENTICODE_SIGNED,
+) = DiscordPeerIdentity(
+    pid = pid,
+    executablePath = path,
+    sessionId = session,
+    startEpochMs = start,
+    verifiedInstallRoot = root,
+    imageTrust = trust,
+)
 
 private class FakePeerSource(
     var session: Int? = 7,
-    val identities: MutableMap<Long, DiscordPeerIdentity> = mutableMapOf(
-        4242L to DiscordPeerIdentity(
-            pid = 4242L,
-            executablePath = "C:\\Users\\tester\\AppData\\Local\\Discord\\app-1.0.0\\Discord.exe",
-            sessionId = 7,
-            startEpochMs = 1_700_000_000_000L,
-        ),
-    ),
+    val identities: MutableMap<Long, DiscordPeerIdentity> = mutableMapOf(4242L to peerIdentity()),
 ) : DiscordPeerSource {
     override fun currentSessionId(): Int? = session
     override fun lookup(pid: Long): DiscordPeerIdentity? = identities[pid]
@@ -56,15 +81,17 @@ private class FakeConnection(
     override val pipeIndex: Int,
     var serverPid: Long? = 4242L,
 ) : DiscordRpcConnection {
-    enum class AckMode { OK, WRONG_NONCE, ERROR, SUCCESS_FALSE, TIMEOUT, IO }
+    enum class AckMode { OK, WRONG_NONCE, ERROR, ERROR_EVENT, SUCCESS_FALSE, WRONG_CMD, WRONG_EVENT, TIMEOUT, IO }
     enum class EmptyRead { TIMEOUT, IO }
 
+    private val lock = ReentrantLock()
+    private val condition = lock.newCondition()
     val written = ArrayList<DiscordRpcFrame>()
     private val decoder = DiscordRpcFrameAccumulator()
     private val inbox = ArrayDeque<Byte>()
-    var closed = false
+    @Volatile var closed = false
         private set
-    var closeCalls = 0
+    @Volatile var closeCalls = 0
         private set
     var failWrites = false
     var autoReady = true
@@ -73,10 +100,30 @@ private class FakeConnection(
     var emptyRead = EmptyRead.TIMEOUT
     var pingBeforeReady: ByteArray? = null
     var pingBeforeAck: ByteArray? = null
+    var customHandshakePayload: ByteArray? = null
+    var customHandshakeWire: ByteArray? = null
+    var customAckPayload: ByteArray? = null
+    var customAckWire: ByteArray? = null
+    var onWrittenFrame: ((DiscordRpcFrame) -> Unit)? = null
+    private var cancelRead = false
+
+    private fun enqueueRaw(bytes: ByteArray) {
+        lock.withLock {
+            for (byte in bytes) inbox.addLast(byte)
+            condition.signalAll()
+        }
+    }
 
     private fun enqueue(opcode: Int, payload: ByteArray) {
-        val wire = DiscordRpcProtocol.encodeFrame(opcode, payload)
-        for (byte in wire) inbox.addLast(byte)
+        enqueueRaw(DiscordRpcProtocol.encodeFrame(opcode, payload))
+    }
+
+    fun pushFromPeer(opcode: Int, payload: ByteArray) {
+        enqueue(opcode, payload)
+    }
+
+    fun pushRawFromPeer(bytes: ByteArray) {
+        enqueueRaw(bytes)
     }
 
     private fun onHandshake() {
@@ -85,13 +132,22 @@ private class FakeConnection(
             pingBeforeReady = null
             enqueue(DiscordRpcProtocol.OP_PING, ping)
         }
+        val wire = customHandshakeWire
+        if (wire != null) {
+            customHandshakeWire = null
+            enqueueRaw(wire)
+            return
+        }
         if (!autoReady) return
-        val json = if (handshakeError) {
+        val custom = customHandshakePayload
+        val json = custom ?: if (handshakeError) {
             """{"cmd":"DISPATCH","evt":"ERROR","data":{"message":"denied"},"nonce":null}"""
+                .toByteArray(StandardCharsets.UTF_8)
         } else {
             """{"cmd":"DISPATCH","evt":"READY","data":{"user":{"id":"secret-user","username":"secret"},"nonce":"nested"},"nonce":null,"s":1}"""
+                .toByteArray(StandardCharsets.UTF_8)
         }
-        enqueue(DiscordRpcProtocol.OP_FRAME, json.toByteArray(StandardCharsets.UTF_8))
+        enqueue(DiscordRpcProtocol.OP_FRAME, json)
     }
 
     private fun onRequest(payload: ByteArray) {
@@ -102,6 +158,16 @@ private class FakeConnection(
         if (ping != null) {
             pingBeforeAck = null
             enqueue(DiscordRpcProtocol.OP_PING, ping)
+        }
+        val wire = customAckWire
+        if (wire != null) {
+            enqueueRaw(wire)
+            return
+        }
+        val custom = customAckPayload
+        if (custom != null) {
+            enqueue(DiscordRpcProtocol.OP_FRAME, custom)
+            return
         }
         when (ackMode) {
             AckMode.OK -> enqueue(
@@ -117,10 +183,23 @@ private class FakeConnection(
                 """{"cmd":"$cmd","data":null,"evt":null,"nonce":"$nonce","error":{"code":4000,"message":"bad"}}"""
                     .toByteArray(StandardCharsets.UTF_8),
             )
+            AckMode.ERROR_EVENT -> enqueue(
+                DiscordRpcProtocol.OP_FRAME,
+                """{"cmd":"$cmd","data":null,"evt":"ERROR","nonce":"$nonce","error":{"code":1000,"message":"bad"}}"""
+                    .toByteArray(StandardCharsets.UTF_8),
+            )
             AckMode.SUCCESS_FALSE -> enqueue(
                 DiscordRpcProtocol.OP_FRAME,
                 """{"cmd":"$cmd","data":null,"evt":null,"nonce":"$nonce","success":false}"""
                     .toByteArray(StandardCharsets.UTF_8),
+            )
+            AckMode.WRONG_CMD -> enqueue(
+                DiscordRpcProtocol.OP_FRAME,
+                """{"cmd":"OTHER","data":null,"evt":null,"nonce":"$nonce"}""".toByteArray(StandardCharsets.UTF_8),
+            )
+            AckMode.WRONG_EVENT -> enqueue(
+                DiscordRpcProtocol.OP_FRAME,
+                """{"cmd":"$cmd","data":null,"evt":"DISPATCH","nonce":"$nonce"}""".toByteArray(StandardCharsets.UTF_8),
             )
             AckMode.TIMEOUT, AckMode.IO -> { }
         }
@@ -132,7 +211,8 @@ private class FakeConnection(
         if (closed || failWrites) throw DiscordRpcIoException("write")
         val frames = decoder.feed(data)
         for (frame in frames) {
-            written += frame
+            lock.withLock { written += frame }
+            onWrittenFrame?.invoke(frame)
             when (frame.opcode) {
                 DiscordRpcProtocol.OP_HANDSHAKE -> onHandshake()
                 DiscordRpcProtocol.OP_FRAME -> onRequest(frame.payload)
@@ -144,18 +224,65 @@ private class FakeConnection(
     override fun readExact(count: Int, timeoutMs: Int): ByteArray {
         if (closed) throw DiscordRpcIoException("closed")
         if (count == 0) return ByteArray(0)
-        if (inbox.size < count) {
-            if (emptyRead == EmptyRead.IO || ackMode == AckMode.IO) throw DiscordRpcIoException("read")
-            throw DiscordRpcTimeoutException()
+        return lock.withLock {
+            if (inbox.size < count) {
+                if (emptyRead == EmptyRead.IO || ackMode == AckMode.IO) throw DiscordRpcIoException("read")
+                throw DiscordRpcTimeoutException()
+            }
+            val out = ByteArray(count)
+            for (i in 0 until count) out[i] = inbox.removeFirst()
+            out
         }
-        val out = ByteArray(count)
-        for (i in 0 until count) out[i] = inbox.removeFirst()
-        return out
+    }
+
+    override fun readSome(maxBytes: Int, timeoutMs: Int): ByteArray {
+        if (closed) throw DiscordRpcIoException("closed")
+        if (maxBytes <= 0 || timeoutMs <= 0) return ByteArray(0)
+        return lock.withLock {
+            if (closed) throw DiscordRpcIoException("closed")
+            if (cancelRead) {
+                cancelRead = false
+                return@withLock ByteArray(0)
+            }
+            val deadline = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+            while (inbox.isEmpty() && !closed && !cancelRead) {
+                if (emptyRead == EmptyRead.IO || ackMode == AckMode.IO) throw DiscordRpcIoException("read")
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0L) break
+                try {
+                    condition.awaitNanos(remaining)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            if (closed) throw DiscordRpcIoException("closed")
+            if (inbox.isEmpty()) {
+                cancelRead = false
+                return@withLock ByteArray(0)
+            }
+            val count = minOf(maxBytes, inbox.size, 4096)
+            val out = ByteArray(count)
+            for (i in 0 until count) out[i] = inbox.removeFirst()
+            out
+        }
+    }
+
+    override fun cancelPendingIo() {
+        lock.withLock {
+            cancelRead = true
+            condition.signalAll()
+        }
     }
 
     override fun close() {
-        closed = true
-        closeCalls++
+        lock.withLock {
+            if (!closed) {
+                closed = true
+                closeCalls++
+            }
+            condition.signalAll()
+        }
     }
 }
 
@@ -173,6 +300,87 @@ private class FakeTransport : DiscordRpcTransport {
         configure?.invoke(connection)
         connections += connection
         return connection
+    }
+}
+
+private class BlockingRequestConnection(
+    private val requestWritten: CountDownLatch,
+) : DiscordRpcConnection {
+    override val pipeIndex: Int = 0
+    private val lock = ReentrantLock()
+    private val condition = lock.newCondition()
+    private val decoder = DiscordRpcFrameAccumulator()
+    private val inbox = ArrayDeque<Byte>()
+    @Volatile var closed = false
+        private set
+    private var closeCalls = 0
+
+    private fun enqueue(opcode: Int, payload: ByteArray) {
+        val wire = DiscordRpcProtocol.encodeFrame(opcode, payload)
+        lock.withLock {
+            for (byte in wire) inbox.addLast(byte)
+            condition.signalAll()
+        }
+    }
+
+    override fun serverProcessId(): Long? = if (closed) null else 4242L
+
+    override fun writeAll(data: ByteArray, timeoutMs: Int) {
+        if (closed) throw DiscordRpcIoException("closed")
+        for (frame in decoder.feed(data)) {
+            when (frame.opcode) {
+                DiscordRpcProtocol.OP_HANDSHAKE -> enqueue(
+                    DiscordRpcProtocol.OP_FRAME,
+                    """{"cmd":"DISPATCH","evt":"READY","data":{"user":{"id":"secret"}},"nonce":null}"""
+                        .toByteArray(StandardCharsets.UTF_8),
+                )
+                DiscordRpcProtocol.OP_FRAME -> requestWritten.countDown()
+                else -> { }
+            }
+        }
+    }
+
+    override fun readExact(count: Int, timeoutMs: Int): ByteArray {
+        return lock.withLock {
+            while (inbox.size < count && !closed) {
+                try {
+                    condition.await(timeoutMs.coerceAtLeast(1).toLong(), TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            if (closed) throw DiscordRpcIoException("closed")
+            if (inbox.size < count) throw DiscordRpcTimeoutException()
+            val out = ByteArray(count)
+            for (i in 0 until count) out[i] = inbox.removeFirst()
+            out
+        }
+    }
+
+    override fun readSome(maxBytes: Int, timeoutMs: Int): ByteArray {
+        return lock.withLock {
+            if (closed) throw DiscordRpcIoException("closed")
+            if (inbox.isEmpty()) return@withLock ByteArray(0)
+            val count = minOf(maxBytes, inbox.size)
+            val out = ByteArray(count)
+            for (i in 0 until count) out[i] = inbox.removeFirst()
+            out
+        }
+    }
+
+    override fun cancelPendingIo() {
+        lock.withLock { condition.signalAll() }
+    }
+
+    override fun close() {
+        lock.withLock {
+            if (!closed) {
+                closed = true
+                closeCalls++
+            }
+            condition.signalAll()
+        }
     }
 }
 
@@ -229,6 +437,7 @@ class WindowsDiscordRpcTest {
         pipes: FakePipeSource,
         transport: FakeTransport,
         peers: FakePeerSource = FakePeerSource(),
+        processes: FakeProcessSource = FakeProcessSource(),
     ): DiscordRpcPublisher = DiscordRpcPublisher(
         clock = clock,
         pipeSource = pipes,
@@ -236,12 +445,15 @@ class WindowsDiscordRpcTest {
         peerSource = peers,
         selfPid = 9999L,
         focusBadgeRequested = true,
+        processSource = processes,
     )
 
     @Test
     fun transportOpensOnlyAnchoredDiscordIpcIndices() {
         assertFailsWith<DiscordRpcIoException> { WindowsNamedPipeTransport().open(-1) }
         assertFailsWith<DiscordRpcIoException> { WindowsNamedPipeTransport().open(1000) }
+        assertFailsWith<DiscordRpcIoException> { WindowsNamedPipeTransport().openTestPipe("discord-ipc-0") }
+        assertFailsWith<DiscordRpcIoException> { WindowsNamedPipeTransport().openTestPipe("xmusic-test-ipc-../bad") }
         if (!WindowsDiscordProbes.isWindows) {
             assertFailsWith<DiscordRpcIoException> { WindowsNamedPipeTransport().open(0) }
         }
@@ -286,6 +498,8 @@ class WindowsDiscordRpcTest {
             executablePath = "C:\\Users\\t\\AppData\\Local\\Discord\\app-1.0.0\\Discord.exe",
             sessionId = 7,
             startEpochMs = 123456L,
+            verifiedInstallRoot = "C:\\Users\\t\\AppData\\Local\\Discord\\app-1.0.0",
+            imageTrust = DiscordImageTrust.AUTHENTICODE_SIGNED,
         )
         assertIs<DiscordPeerVerification.Approved>(DiscordPeerPolicy.verify(base, 7, null, 9999L))
         assertIs<DiscordPeerVerification.Approved>(
@@ -340,10 +554,36 @@ class WindowsDiscordRpcTest {
             DiscordPeerRejection.UNKNOWN,
             (DiscordPeerPolicy.verify(null, 7, null, 9999L) as DiscordPeerVerification.Rejected).reason,
         )
+        // A same-session C:\Temp\Discord.exe is not an approved Discord installation image.
+        assertEquals(
+            DiscordPeerRejection.IMAGE,
+            (DiscordPeerPolicy.verify(
+                base.copy(executablePath = "C:\\Temp\\Discord.exe", verifiedInstallRoot = "C:\\Temp"),
+                7,
+                null,
+                9999L,
+            ) as DiscordPeerVerification.Rejected).reason,
+        )
+        assertEquals(
+            DiscordPeerRejection.TRUST,
+            (DiscordPeerPolicy.verify(base.copy(imageTrust = null), 7, null, 9999L)
+                as DiscordPeerVerification.Rejected).reason,
+        )
+        assertEquals(
+            DiscordPeerRejection.TRUST,
+            (DiscordPeerPolicy.verify(
+                base.copy(verifiedInstallRoot = "C:\\Users\\t\\AppData\\Local\\Discord\\app-2.0.0"),
+                7,
+                null,
+                9999L,
+            ) as DiscordPeerVerification.Rejected).reason,
+        )
         assertTrue(DiscordPeerPolicy.sameIncarnation(base, base.copy(executablePath = base.executablePath!!.lowercase())))
         assertFalse(DiscordPeerPolicy.sameIncarnation(base, base.copy(startEpochMs = 123457L)))
         assertFalse(DiscordPeerPolicy.sameIncarnation(base, base.copy(pid = 4243L)))
         assertFalse(DiscordPeerPolicy.sameIncarnation(base, base.copy(executablePath = null)))
+        assertFalse(DiscordPeerPolicy.sameIncarnation(base, base.copy(imageTrust = null)))
+        assertFalse(DiscordPeerPolicy.sameIncarnation(base, base.copy(verifiedInstallRoot = null)))
     }
 
     @Test
@@ -830,12 +1070,7 @@ class WindowsDiscordRpcTest {
         assertTrue(conn.activityRequests().isEmpty())
         assertNull(pub.nextWakeDelayMs())
 
-        peers.identities[4242L] = DiscordPeerIdentity(
-            pid = 4242L,
-            executablePath = "C:\\Users\\tester\\AppData\\Local\\Discord\\app-1.0.0\\Discord.exe",
-            sessionId = 7,
-            startEpochMs = 1_700_000_000_000L,
-        )
+        peers.identities[4242L] = peerIdentity()
         pub.retry()
         assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
         assertEquals(listOf(0, 0), transport.openedIndices)
@@ -864,17 +1099,377 @@ class WindowsDiscordRpcTest {
 
     @Test
     fun malformedOrMismatchedPeerResponseNeverClaimsAck() {
-        val transport = FakeTransport()
+        val invalidEnvelope = FakeTransport()
+        invalidEnvelope.configure = { connection ->
+            connection.customAckPayload =
+                """{"cmd":"SET_ACTIVITY","evt":null,"nonce":"x","error":{"code":1},"error":{"code":2}}"""
+                    .toByteArray(StandardCharsets.UTF_8)
+        }
+        val invalidPub = publisher(FakeClock(), FakePipeSource(), invalidEnvelope)
+        invalidPub.setOptIn(true)
+        invalidPub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.REJECTED, invalidPub.state.value.status)
+        assertTrue(invalidEnvelope.connections.single().closed)
+        assertTrue(invalidPub.state.value.status != DiscordRpcStatus.SENT)
+
+        val invalidUtf8 = FakeTransport()
+        invalidUtf8.configure = { connection ->
+            connection.customAckPayload =
+                byteArrayOf(0x7B, 0x22, 0x63, 0x6D, 0x64, 0x22, 0x3A, 0x22) + byteArrayOf(0xFF.toByte()) +
+                    byteArrayOf(0x22, 0x7D)
+        }
+        val utf8Pub = publisher(FakeClock(), FakePipeSource(), invalidUtf8)
+        utf8Pub.setOptIn(true)
+        utf8Pub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.REJECTED, utf8Pub.state.value.status)
+        assertTrue(invalidUtf8.connections.single().closed)
+
+        val invalidHeader = FakeTransport()
+        invalidHeader.configure = { connection ->
+            // Opcode 99 with a large payload length: invalid header must close the corrupted session.
+            connection.customAckWire = byteArrayOf(99, 0, 0, 0, 0x40, 0, 0, 0)
+        }
+        val headerPub = publisher(FakeClock(), FakePipeSource(), invalidHeader)
+        headerPub.setOptIn(true)
+        headerPub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.REJECTED, headerPub.state.value.status)
+        assertTrue(invalidHeader.connections.single().closed)
+
+        val timeoutTransport = FakeTransport()
         val connectionRef = AtomicReference<FakeConnection?>()
-        transport.configure = { connection ->
+        timeoutTransport.configure = { connection ->
             connectionRef.set(connection)
             connection.ackMode = FakeConnection.AckMode.TIMEOUT
         }
-        val pub = publisher(FakeClock(), FakePipeSource(), transport)
+        val pub = publisher(FakeClock(), FakePipeSource(), timeoutTransport)
         pub.setOptIn(true)
         pub.onPlayback(sample())
         assertEquals(DiscordRpcStatus.TIMEOUT, pub.state.value.status)
         assertTrue(assertNotNull(connectionRef.get()).closed)
+        assertTrue(pub.state.value.status != DiscordRpcStatus.SENT)
+    }
+
+    @Test
+    fun errorEventsAndWrongCommandOrEventAreRejectedForActivityAndClear() {
+        val eventTransport = FakeTransport()
+        eventTransport.configure = { it.ackMode = FakeConnection.AckMode.ERROR_EVENT }
+        val eventPub = publisher(FakeClock(), FakePipeSource(), eventTransport)
+        eventPub.setOptIn(true)
+        eventPub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.REJECTED, eventPub.state.value.status)
+        assertTrue(eventPub.state.value.status != DiscordRpcStatus.SENT)
+        val eventConn = eventTransport.connections.single()
+        assertFalse(eventConn.closed)
+
+        val wrongCmdTransport = FakeTransport()
+        wrongCmdTransport.configure = { it.ackMode = FakeConnection.AckMode.WRONG_CMD }
+        val wrongCmdPub = publisher(FakeClock(), FakePipeSource(), wrongCmdTransport)
+        wrongCmdPub.setOptIn(true)
+        wrongCmdPub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.REJECTED, wrongCmdPub.state.value.status)
+        assertTrue(wrongCmdPub.state.value.status != DiscordRpcStatus.SENT)
+        assertTrue(wrongCmdTransport.connections.single().closed)
+
+        val wrongEventTransport = FakeTransport()
+        wrongEventTransport.configure = { it.ackMode = FakeConnection.AckMode.WRONG_EVENT }
+        val wrongEventPub = publisher(FakeClock(), FakePipeSource(), wrongEventTransport)
+        wrongEventPub.setOptIn(true)
+        wrongEventPub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.REJECTED, wrongEventPub.state.value.status)
+        assertTrue(wrongEventPub.state.value.status != DiscordRpcStatus.SENT)
+        assertTrue(wrongEventTransport.connections.single().closed)
+
+        // Error event on clear must not be reported as CLEARED.
+        val clearTransport = FakeTransport()
+        val pub = publisher(FakeClock(), FakePipeSource(), clearTransport)
+        pub.setOptIn(true)
+        pub.onPlayback(sample())
+        val conn = clearTransport.connections.single()
+        conn.ackMode = FakeConnection.AckMode.ERROR_EVENT
+        pub.onPause()
+        assertEquals(DiscordRpcStatus.REJECTED, pub.state.value.status)
+        assertEquals(1, conn.clearRequests().size)
+
+        // Handshake READY must be DISPATCH with a null nonce.
+        val wrongReadyTransport = FakeTransport()
+        wrongReadyTransport.configure = { connection ->
+            connection.customHandshakePayload =
+                """{"cmd":"OTHER","evt":"READY","data":{"user":{"id":"secret"}},"nonce":null}"""
+                    .toByteArray(StandardCharsets.UTF_8)
+        }
+        val readyPub = publisher(FakeClock(), FakePipeSource(), wrongReadyTransport)
+        readyPub.setOptIn(true)
+        readyPub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.REJECTED, readyPub.state.value.status)
+        assertTrue(wrongReadyTransport.connections.single().closed)
+        assertTrue(wrongReadyTransport.connections.single().activityRequests().isEmpty())
+    }
+
+    @Test
+    fun rejectedActivitiesStillRespectFourSecondIntervalButClearsAreImmediate() {
+        val clock = FakeClock()
+        val transport = FakeTransport()
+        transport.configure = { it.ackMode = FakeConnection.AckMode.ERROR }
+        val pub = publisher(clock, FakePipeSource(), transport)
+        pub.setOptIn(true)
+        pub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.REJECTED, pub.state.value.status)
+        val conn = transport.connections.single()
+        assertEquals(1, conn.activityRequests().size)
+        conn.ackMode = FakeConnection.AckMode.OK
+        clock.mono += 1_000L
+        pub.onPlayback(sample(title = "Second"))
+        assertEquals(1, conn.activityRequests().size)
+        assertEquals(DiscordRpcPublisher.MIN_SEND_INTERVAL_MS - 1_000L, pub.nextWakeDelayMs())
+        clock.mono += 2_999L
+        pub.pump()
+        assertEquals(1, conn.activityRequests().size)
+        clock.mono += 1L
+        pub.pump()
+        assertEquals(2, conn.activityRequests().size)
+        assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
+        // Clear is still immediate inside the interval.
+        clock.mono += 100L
+        pub.onPause()
+        assertEquals(DiscordRpcStatus.CLEARED, pub.state.value.status)
+        assertEquals(1, conn.clearRequests().size)
+    }
+
+    @Test
+    fun optOutClearsDesiredStateAndReEnableRequiresFreshPlayback() {
+        val transport = FakeTransport()
+        val pub = publisher(FakeClock(), FakePipeSource(), transport)
+        pub.setOptIn(true)
+        pub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
+        assertEquals(1, transport.openedIndices.size)
+        pub.setOptIn(false)
+        assertEquals(DiscordRpcStatus.OFF, pub.state.value.status)
+        pub.setOptIn(true)
+        assertEquals(DiscordRpcStatus.CLEARED, pub.state.value.status)
+        assertEquals(1, transport.openedIndices.size)
+        pub.pump()
+        assertEquals(1, transport.openedIndices.size)
+        pub.onPlayback(sample())
+        assertEquals(2, transport.openedIndices.size)
+        assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
+    }
+
+    @Test
+    fun automaticRoutingHonorsTruncationAndRunningClientEvidenceAndWaitsForDecision() {
+        assertIs<DiscordRpcPipeSelection.Choose>(
+            DiscordRpcPipeSelector.select(listOf(0), null, true, truncated = true, runningClientCount = 1),
+        )
+        assertIs<DiscordRpcPipeSelection.Choose>(
+            DiscordRpcPipeSelector.select(listOf(0), null, true, truncated = false, runningClientCount = 2),
+        )
+        assertIs<DiscordRpcPipeSelection.Choose>(
+            DiscordRpcPipeSelector.select(listOf(0), null, true, truncated = false, runningClientCount = null),
+        )
+        assertIs<DiscordRpcPipeSelection.Selected>(
+            DiscordRpcPipeSelector.select(listOf(0, 2), 2, false, truncated = true, runningClientCount = 2),
+        )
+
+        val pipes = FakePipeSource(listOf("discord-ipc-0"))
+        val processes = FakeProcessSource(
+            listOf(
+                DiscordProcess(101L, "Discord.exe", "C:\\Users\\t\\AppData\\Local\\Discord\\app-1\\Discord.exe"),
+                DiscordProcess(102L, "Discord.exe", "C:\\Users\\t\\AppData\\Local\\Discord\\app-1\\Discord.exe"),
+                DiscordProcess(201L, "DiscordPTB.exe", "C:\\Users\\t\\AppData\\Local\\DiscordPTB\\app-1\\DiscordPTB.exe"),
+            ),
+        )
+        val transport = FakeTransport()
+        val pub = publisher(FakeClock(), pipes, transport, processes = processes)
+        pub.setPipeSelection(null, automaticRoutingConfirmed = true)
+        pub.setOptIn(true)
+        pub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.CHOOSE_PIPE, pub.state.value.status)
+        assertTrue(transport.openedIndices.isEmpty())
+        val scansAfterChoose = pipes.scans
+        // Repeated samples and even a new track do not re-enumerate while waiting for an explicit decision.
+        pub.onPlayback(sample())
+        pub.onPlayback(sample(title = "Next", videoId = "otherVideo1"))
+        assertEquals(scansAfterChoose, pipes.scans)
+        assertEquals(DiscordRpcStatus.CHOOSE_PIPE, pub.state.value.status)
+        assertNull(pub.nextWakeDelayMs())
+        // Explicit selection resolves without a new enumeration beyond the connect path.
+        pub.setPipeSelection(0, automaticRoutingConfirmed = false)
+        assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
+        assertEquals(listOf(0), transport.openedIndices)
+    }
+
+    @Test
+    fun truncatedPipeScanBlocksAutomaticRouting() {
+        // FakePipeSource returns raw names; >64 unique pipes trips PipeScan.truncated.
+        val names = (0 until 70).map { "discord-ipc-$it" }
+        val pipes = FakePipeSource(names)
+        val processes = FakeProcessSource(
+            listOf(DiscordProcess(101L, "Discord.exe", "C:\\Users\\t\\AppData\\Local\\Discord\\app-1\\Discord.exe")),
+        )
+        val transport = FakeTransport()
+        val pub = publisher(FakeClock(), pipes, transport, processes = processes)
+        pub.setPipeSelection(null, automaticRoutingConfirmed = true)
+        pub.setOptIn(true)
+        pub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.CHOOSE_PIPE, pub.state.value.status)
+        assertTrue(transport.openedIndices.isEmpty())
+    }
+
+    @Test
+    fun timestampsFreezePerIncarnationAndUpdateOnRealSeekRevisionChange() {
+        val clock = FakeClock()
+        val transport = FakeTransport()
+        val pub = publisher(clock, FakePipeSource(), transport)
+        pub.setOptIn(true)
+        pub.onPlayback(sample(sampledAtUtcMs = 1_700_000_010_000L, positionMs = 10_000L))
+        assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
+        val conn = transport.connections.single()
+        val first = conn.activityRequests().single()["args"]!!.jsonObject["activity"]!!.jsonObject
+        val firstTs = first["timestamps"]!!.jsonObject
+        assertEquals(1_700_000_000L, firstTs["start"]!!.jsonPrimitive.content.toLong())
+        assertEquals(1_700_000_200L, firstTs["end"]!!.jsonPrimitive.content.toLong())
+
+        // Jittered progress sample (no seek) within the same incarnation keeps frozen timestamps and skips send.
+        clock.mono += 5_000L
+        pub.onPlayback(
+            sample(sampledAtUtcMs = 1_700_000_015_000L, positionMs = 15_001L),
+        )
+        assertEquals(1, conn.activityRequests().size)
+        assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
+        assertNull(pub.nextWakeDelayMs())
+
+        // A real seek changes seekRevision and updates the frozen pair.
+        clock.mono += 55_000L
+        pub.onPlayback(
+            sample(
+                sampledAtUtcMs = 1_700_000_075_000L,
+                positionMs = 30_000L,
+                seekRevision = 1L,
+            ),
+        )
+        assertEquals(2, conn.activityRequests().size)
+        val second = conn.activityRequests()[1]["args"]!!.jsonObject["activity"]!!.jsonObject
+        val secondTs = second["timestamps"]!!.jsonObject
+        assertEquals(1_700_000_045L, secondTs["start"]!!.jsonPrimitive.content.toLong())
+        assertEquals(1_700_000_245L, secondTs["end"]!!.jsonPrimitive.content.toLong())
+    }
+
+    @Test
+    fun nullClientIdIsRejectedAndEmptyStringSelectsBundledDefault() {
+        val transport = FakeTransport()
+        val pub = publisher(FakeClock(), FakePipeSource(), transport)
+        pub.setOptIn(true)
+        pub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.SENT, pub.state.value.status)
+        pub.setClientId(null)
+        assertEquals(DiscordRpcStatus.INVALID_ID, pub.state.value.status)
+        assertNull(pub.state.value.effectiveClientId)
+        assertTrue(transport.connections.single().closed)
+        pub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.INVALID_ID, pub.state.value.status)
+        assertEquals(1, transport.openedIndices.size)
+
+        val okTransport = FakeTransport()
+        val okPub = publisher(FakeClock(), FakePipeSource(), okTransport)
+        okPub.setOptIn(true)
+        okPub.setClientId(null)
+        assertEquals(DiscordRpcStatus.INVALID_ID, okPub.state.value.status)
+        okPub.setClientId("")
+        assertEquals(DiscordPolicy.BUNDLED_XMUSIC_APP_ID, okPub.state.value.effectiveClientId)
+        okPub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.SENT, okPub.state.value.status)
+    }
+
+    @Test
+    fun idleConnectionProcessesPingAndDetectsCloseOrCorruptFrame() {
+        val pingTransport = FakeTransport()
+        val pingLatch = CountDownLatch(1)
+        pingTransport.configure = { connection ->
+            connection.onWrittenFrame = { frame ->
+                if (frame.opcode == DiscordRpcProtocol.OP_PONG && frame.payload.contentEquals(byteArrayOf(9, 8, 7))) {
+                    pingLatch.countDown()
+                }
+            }
+        }
+        val pingPub = publisher(FakeClock(), FakePipeSource(), pingTransport)
+        pingPub.setOptIn(true)
+        pingPub.onPlayback(sample())
+        assertEquals(DiscordRpcStatus.SENT, pingPub.state.value.status)
+        val pingConn = pingTransport.connections.single()
+        pingConn.pushFromPeer(DiscordRpcProtocol.OP_PING, byteArrayOf(9, 8, 7))
+        assertTrue(pingLatch.await(2, TimeUnit.SECONDS), "idle PING was not answered with PONG")
+        assertEquals(DiscordRpcStatus.SENT, pingPub.state.value.status)
+
+        val closeTransport = FakeTransport()
+        val closeClock = FakeClock()
+        val closePub = publisher(closeClock, FakePipeSource(), closeTransport)
+        closePub.setOptIn(true)
+        closePub.onPlayback(sample())
+        val closeConn = closeTransport.connections.single()
+        closeConn.pushFromPeer(
+            DiscordRpcProtocol.OP_CLOSE,
+            """{"v":1,"client_id":"1576693200893120772"}""".toByteArray(StandardCharsets.UTF_8),
+        )
+        val lostState = runBlocking {
+            withTimeout(2_000L) { closePub.state.first { it.status != DiscordRpcStatus.SENT } }
+        }
+        assertEquals(DiscordRpcStatus.NO_PIPE, lostState.status)
+        assertTrue(closeConn.closed)
+        assertEquals(DiscordRpcPublisher.LOST_SESSION_RETRY_DELAY_MS, closePub.nextWakeDelayMs())
+
+        val corruptTransport = FakeTransport()
+        val corruptPub = publisher(FakeClock(), FakePipeSource(), corruptTransport)
+        corruptPub.setOptIn(true)
+        corruptPub.onPlayback(sample())
+        val corruptConn = corruptTransport.connections.single()
+        corruptConn.pushFromPeer(DiscordRpcProtocol.OP_FRAME, """{"cmd":"SET_ACTIVITY","cmd":"OTHER"}""".toByteArray(StandardCharsets.UTF_8))
+        val corruptState = runBlocking {
+            withTimeout(2_000L) { corruptPub.state.first { it.status != DiscordRpcStatus.SENT } }
+        }
+        assertEquals(DiscordRpcStatus.REJECTED, corruptState.status)
+        assertTrue(corruptConn.closed)
+
+        // Clean up idle monitor threads from this test.
+        pingPub.close()
+        closePub.close()
+        corruptPub.close()
+    }
+
+    @Test
+    fun lifecycleChangeCancelsInflightRequestWithoutHoldingStateMonitor() {
+        val requestWritten = CountDownLatch(1)
+        val connection = BlockingRequestConnection(requestWritten)
+        val transport = object : DiscordRpcTransport {
+            override fun open(pipeIndex: Int): DiscordRpcConnection = connection
+        }
+        val pub = DiscordRpcPublisher(
+            clock = FakeClock(),
+            pipeSource = FakePipeSource(),
+            transport = transport,
+            peerSource = FakePeerSource(),
+            selfPid = 9999L,
+            focusBadgeRequested = true,
+            processSource = FakeProcessSource(),
+        )
+        pub.setOptIn(true)
+        val worker = Thread({ pub.onPlayback(sample()) }, "xmusic-test-publisher-worker")
+        worker.isDaemon = true
+        worker.start()
+        assertTrue(requestWritten.await(2, TimeUnit.SECONDS), "request was not written")
+        // Pause must advance the epoch and cancel the blocked request without waiting for I/O completion.
+        val pauseDone = CountDownLatch(1)
+        val pauseThread = Thread({
+            pub.onPause()
+            pauseDone.countDown()
+        }, "xmusic-test-publisher-pause")
+        pauseThread.isDaemon = true
+        pauseThread.start()
+        assertTrue(pauseDone.await(2, TimeUnit.SECONDS), "pause blocked on in-flight I/O")
+        worker.join(2_000L)
+        pauseThread.join(2_000L)
+        assertFalse(worker.isAlive, "in-flight request did not observe cancellation")
+        assertEquals(DiscordRpcStatus.CLEARED, pub.state.value.status)
+        assertTrue(connection.closed)
         assertTrue(pub.state.value.status != DiscordRpcStatus.SENT)
     }
 
@@ -921,10 +1516,10 @@ class WindowsDiscordRpcTest {
             )
             val closeFrame = assertNotNull(session.readFrame())
             assertEquals(DiscordRpcProtocol.OP_CLOSE, closeFrame.opcode)
-        } ?: return
+        }
         try {
             val transport = WindowsNamedPipeTransport()
-            val connection = transport.open(server.index)
+            val connection = transport.openTestPipe(server.name)
             try {
                 assertEquals(ProcessHandle.current().pid(), connection.serverProcessId())
                 val handshake = DiscordRpcProtocol.encodeFrame(
@@ -975,15 +1570,16 @@ class WindowsDiscordRpcTest {
         val server = startTestPipeServer { session ->
             val frame = session.readFrame()
             assertNull(frame, "publisher must not send a handshake to a rejected peer")
-        } ?: return
+        }
         try {
             val publisher = DiscordRpcPublisher(
                 clock = FakeClock(),
                 pipeSource = FakePipeSource(listOf("discord-ipc-${server.index}")),
-                transport = WindowsNamedPipeTransport(),
+                transport = TestPipeTransport(server),
                 peerSource = WindowsDiscordPeerSource,
                 selfPid = ProcessHandle.current().pid() + 1L,
                 focusBadgeRequested = true,
+                processSource = FakeProcessSource(),
             )
             try {
                 publisher.setOptIn(true)
@@ -1000,6 +1596,56 @@ class WindowsDiscordRpcTest {
             server.close()
         }
     }
+
+    @Test
+    fun realWindowsNamedPipeTransportTimesOutStalledReadAndWriteWithinBounds() {
+        if (!WindowsDiscordProbes.isWindows) return
+        val releaseRead = CountDownLatch(1)
+        val readServer = startTestPipeServer { _ -> releaseRead.await(5, TimeUnit.SECONDS) }
+        try {
+            val connection = WindowsNamedPipeTransport().openTestPipe(readServer.name)
+            try {
+                val started = System.nanoTime()
+                val idle = connection.readSome(64, 100)
+                assertTrue(idle.isEmpty(), "stalled readSome should return empty on timeout")
+                val firstElapsedMs = (System.nanoTime() - started) / 1_000_000L
+                assertTrue(firstElapsedMs < 5_000L, "stalled readSome exceeded bound ($firstElapsedMs ms)")
+
+                val startedRead = System.nanoTime()
+                assertFailsWith<DiscordRpcTimeoutException> { connection.readExact(8, 150) }
+                val readElapsedMs = (System.nanoTime() - startedRead) / 1_000_000L
+                assertTrue(readElapsedMs < 5_000L, "stalled readExact exceeded bound ($readElapsedMs ms)")
+            } finally {
+                connection.close()
+            }
+        } finally {
+            releaseRead.countDown()
+            readServer.close()
+        }
+
+        val releaseWrite = CountDownLatch(1)
+        val writeServer = startTestPipeServer(pipeBufferSize = 4096) { _ -> releaseWrite.await(5, TimeUnit.SECONDS) }
+        try {
+            val connection = WindowsNamedPipeTransport().openTestPipe(writeServer.name)
+            try {
+                val payload = ByteArray(DiscordRpcProtocol.MAX_FRAME_BYTES) { 0x41 }
+                val started = System.nanoTime()
+                assertFailsWith<DiscordRpcTimeoutException> { connection.writeAll(payload, 200) }
+                val writeElapsedMs = (System.nanoTime() - started) / 1_000_000L
+                assertTrue(writeElapsedMs < 5_000L, "stalled write exceeded bound ($writeElapsedMs ms)")
+            } finally {
+                connection.close()
+            }
+        } finally {
+            releaseWrite.countDown()
+            writeServer.close()
+        }
+    }
+}
+
+private class TestPipeTransport(private val server: RunningTestPipeServer) : DiscordRpcTransport {
+    private val delegate = WindowsNamedPipeTransport()
+    override fun open(pipeIndex: Int): DiscordRpcConnection = delegate.openTestPipe(server.name)
 }
 
 private fun readFrameFrom(connection: DiscordRpcConnection): DiscordRpcFrame {
@@ -1102,6 +1748,7 @@ private class TestPipeServerSession(private val handle: Pointer) {
 }
 
 private class RunningTestPipeServer(
+    val name: String,
     val index: Int,
     private val handle: Pointer,
     body: (TestPipeServerSession) -> Unit,
@@ -1146,22 +1793,27 @@ private class RunningTestPipeServer(
     }
 }
 
-private fun startTestPipeServer(body: (TestPipeServerSession) -> Unit): RunningTestPipeServer? {
-    if (!WindowsDiscordProbes.isWindows) return null
+private fun startTestPipeServer(
+    pipeBufferSize: Int = 65536,
+    body: (TestPipeServerSession) -> Unit,
+): RunningTestPipeServer {
+    check(WindowsDiscordProbes.isWindows) { "isolated named pipe tests require Windows" }
     val api = RpcTestKernel32.INSTANCE
-    val start = 900 + ((System.nanoTime() ushr 10) % 90).toInt()
-    for (attempt in 0 until 10) {
-        val index = 900 + ((start - 900 + attempt) % 100)
-        val path = WString("\\\\.\\pipe\\discord-ipc-$index")
+    val pid = ProcessHandle.current().pid()
+    val nonce = System.nanoTime()
+    for (attempt in 0 until 16) {
+        val index = 900 + attempt
+        val name = "xmusic-test-ipc-$pid-$nonce-$attempt"
+        val path = WString("\\\\.\\pipe\\$name")
         val handle = try {
-            api.CreateNamedPipeW(path, 0x3, 0x0, 1, 65536, 65536, 0, null)
+            api.CreateNamedPipeW(path, 0x3, 0x0, 1, pipeBufferSize, pipeBufferSize, 0, null)
         } catch (_: Throwable) {
             null
         }
         val raw = handle?.let { Pointer.nativeValue(it) } ?: 0L
         if (handle != null && raw != 0L && raw != -1L) {
-            return RunningTestPipeServer(index, handle, body)
+            return RunningTestPipeServer(name, index, handle, body)
         }
     }
-    return null
+    throw AssertionError("failed to create isolated xmusic-test-ipc-* pipe server")
 }

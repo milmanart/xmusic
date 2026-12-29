@@ -179,7 +179,7 @@ class DiscordRpcFrameAccumulator {
     }
 
     fun feed(chunk: ByteArray, offset: Int = 0, length: Int = chunk.size - offset): List<DiscordRpcFrame> {
-        if (offset < 0 || length < 0 || offset + length > chunk.size) {
+        if (offset < 0 || length < 0 || offset > chunk.size || length > chunk.size - offset) {
             throw DiscordRpcProtocolException("chunk_range")
         }
         val frames = ArrayList<DiscordRpcFrame>()
@@ -194,7 +194,12 @@ class DiscordRpcFrameAccumulator {
                 headerFill += take
                 pos += take
                 if (headerFill == DiscordRpcProtocol.HEADER_BYTES) {
-                    val parsed = DiscordRpcProtocol.decodeHeader(header)
+                    val parsed = try {
+                        DiscordRpcProtocol.decodeHeader(header)
+                    } catch (t: Throwable) {
+                        reset()
+                        throw t
+                    }
                     if (parsed.length == 0) {
                         frames.add(DiscordRpcFrame(parsed.opcode))
                         headerFill = 0
@@ -223,6 +228,11 @@ class DiscordRpcFrameAccumulator {
     }
 }
 
+/**
+ * Strict streaming envelope scanner. It validates UTF-8, JSON string escapes, number grammar and envelope
+ * field conflicts for the entire payload, while skipping nested `data` values without decoding or retaining
+ * them. Only envelope fields are returned.
+ */
 private class EnvelopeParser(private val bytes: ByteArray) {
     private var pos = 0
 
@@ -251,108 +261,6 @@ private class EnvelopeParser(private val bytes: ByteArray) {
         pos += literal.length
     }
 
-    private fun skipString() {
-        expectByte(0x22)
-        while (true) {
-            if (atEnd()) throw DiscordRpcProtocolException("json")
-            val b = bytes[pos].toInt() and 0xFF
-            pos++
-            if (b == 0x22) return
-            if (b == 0x5C) {
-                if (atEnd()) throw DiscordRpcProtocolException("json")
-                pos++
-            }
-        }
-    }
-
-    /** Returns null for overflow (> [limit] chars); the string is still fully consumed. */
-    private fun readString(limit: Int): String? {
-        expectByte(0x22)
-        val out = StringBuilder()
-        var count = 0
-        var overflow = false
-        while (true) {
-            if (atEnd()) throw DiscordRpcProtocolException("json")
-            val b = bytes[pos].toInt() and 0xFF
-            pos++
-            if (b == 0x22) break
-            if (b == 0x5C) {
-                if (atEnd()) throw DiscordRpcProtocolException("json")
-                val esc = bytes[pos].toInt() and 0xFF
-                pos++
-                when (esc) {
-                    0x22 -> appendChar(out, '"', limit, count, overflow).also { count = it.first; overflow = it.second }
-                    0x5C -> appendChar(out, '\\', limit, count, overflow).also { count = it.first; overflow = it.second }
-                    0x2F -> appendChar(out, '/', limit, count, overflow).also { count = it.first; overflow = it.second }
-                    0x62 -> appendChar(out, '\b', limit, count, overflow).also { count = it.first; overflow = it.second }
-                    0x66 -> appendChar(out, '\u000C', limit, count, overflow).also { count = it.first; overflow = it.second }
-                    0x6E -> appendChar(out, '\n', limit, count, overflow).also { count = it.first; overflow = it.second }
-                    0x72 -> appendChar(out, '\r', limit, count, overflow).also { count = it.first; overflow = it.second }
-                    0x74 -> appendChar(out, '\t', limit, count, overflow).also { count = it.first; overflow = it.second }
-                    0x75 -> {
-                        if (pos + 4 > bytes.size) throw DiscordRpcProtocolException("json")
-                        var code = 0
-                        for (i in 0 until 4) {
-                            val h = hexValue(bytes[pos + i].toInt() and 0xFF)
-                            if (h < 0) throw DiscordRpcProtocolException("json")
-                            code = (code shl 4) or h
-                        }
-                        pos += 4
-                        appendChar(out, code.toChar(), limit, count, overflow).also { count = it.first; overflow = it.second }
-                    }
-                    else -> throw DiscordRpcProtocolException("json")
-                }
-            } else if (b < 0x80) {
-                if (b < 0x20) throw DiscordRpcProtocolException("json")
-                appendChar(out, b.toChar(), limit, count, overflow).also { count = it.first; overflow = it.second }
-            } else {
-                val extra = when {
-                    b and 0xE0 == 0xC0 -> 1
-                    b and 0xF0 == 0xE0 -> 2
-                    b and 0xF8 == 0xF0 -> 3
-                    else -> throw DiscordRpcProtocolException("json")
-                }
-                if (pos + extra > bytes.size) throw DiscordRpcProtocolException("json")
-                var code = when (extra) {
-                    1 -> b and 0x1F
-                    2 -> b and 0x0F
-                    else -> b and 0x07
-                }
-                for (i in 0 until extra) {
-                    val cont = bytes[pos].toInt() and 0xFF
-                    pos++
-                    if (cont and 0xC0 != 0x80) throw DiscordRpcProtocolException("json")
-                    code = (code shl 6) or (cont and 0x3F)
-                }
-                if (!overflow && count < limit) {
-                    if (code < 0x10000) {
-                        out.append(code.toChar())
-                        count++
-                    } else {
-                        out.appendCodePoint(code)
-                        count += 2
-                    }
-                } else {
-                    overflow = true
-                }
-            }
-        }
-        if (overflow) return null
-        return out.toString()
-    }
-
-    private fun appendChar(
-        out: StringBuilder,
-        ch: Char,
-        limit: Int,
-        count: Int,
-        overflow: Boolean,
-    ): Pair<Int, Boolean> {
-        if (overflow || count >= limit) return count to true
-        out.append(ch)
-        return (count + 1) to false
-    }
-
     private fun hexValue(c: Int): Int = when (c) {
         in '0'.code..'9'.code -> c - '0'.code
         in 'a'.code..'f'.code -> c - 'a'.code + 10
@@ -360,22 +268,172 @@ private class EnvelopeParser(private val bytes: ByteArray) {
         else -> -1
     }
 
-    private fun skipNumber() {
-        val start = pos
-        while (pos < bytes.size) {
-            val b = bytes[pos].toInt() and 0xFF
-            val ok = (b in '0'.code..'9'.code) || b == '-'.code || b == '+'.code || b == '.'.code ||
-                b == 'e'.code || b == 'E'.code
-            if (!ok) break
-            pos++
+    private fun readHex4(): Int {
+        if (pos + 4 > bytes.size) throw DiscordRpcProtocolException("json")
+        var code = 0
+        for (i in 0 until 4) {
+            val h = hexValue(bytes[pos + i].toInt() and 0xFF)
+            if (h < 0) throw DiscordRpcProtocolException("json")
+            code = (code shl 4) or h
         }
-        if (pos == start) throw DiscordRpcProtocolException("json")
+        pos += 4
+        return code
+    }
+
+    private fun readContinuation(): Int {
+        if (atEnd()) throw DiscordRpcProtocolException("json")
+        val b = bytes[pos].toInt() and 0xFF
+        if (b and 0xC0 != 0x80) throw DiscordRpcProtocolException("json")
+        pos++
+        return b and 0x3F
+    }
+
+    /** Reads and strictly validates one UTF-8 scalar starting at the current lead byte. */
+    private fun readUtf8CodePoint(): Int {
+        val first = bytes[pos].toInt() and 0xFF
+        pos++
+        return when (first) {
+            in 0xC2..0xDF -> {
+                val cp = ((first and 0x1F) shl 6) or readContinuation()
+                if (cp < 0x80) throw DiscordRpcProtocolException("utf8")
+                cp
+            }
+            in 0xE0..0xEF -> {
+                val cp = ((first and 0x0F) shl 12) or (readContinuation() shl 6) or readContinuation()
+                if (cp < 0x800 || cp in 0xD800..0xDFFF) throw DiscordRpcProtocolException("utf8")
+                cp
+            }
+            in 0xF0..0xF4 -> {
+                val cp = ((first and 0x07) shl 18) or (readContinuation() shl 12) or
+                    (readContinuation() shl 6) or readContinuation()
+                if (cp < 0x10000 || cp > 0x10FFFF) throw DiscordRpcProtocolException("utf8")
+                cp
+            }
+            else -> throw DiscordRpcProtocolException("utf8")
+        }
+    }
+
+    private fun skipString() {
+        scanString(decode = false, limit = 0)
+    }
+
+    /** Returns null for overflow (> [limit] scalars); the string is still fully consumed and validated. */
+    private fun readString(limit: Int): String? = scanString(decode = true, limit = limit)
+
+    private fun scanString(decode: Boolean, limit: Int): String? {
+        expectByte(0x22)
+        val out = if (decode) StringBuilder() else null
+        var scalars = 0
+        var overflow = false
+        fun append(cp: Int) {
+            if (!decode || overflow) return
+            val builder = out ?: return
+            if (scalars >= limit) {
+                overflow = true
+                return
+            }
+            builder.appendCodePoint(cp)
+            scalars++
+        }
+        while (true) {
+            if (atEnd()) throw DiscordRpcProtocolException("json")
+            val b = bytes[pos].toInt() and 0xFF
+            when {
+                b == 0x22 -> {
+                    pos++
+                    break
+                }
+                b == 0x5C -> {
+                    pos++
+                    if (atEnd()) throw DiscordRpcProtocolException("json")
+                    val esc = bytes[pos].toInt() and 0xFF
+                    pos++
+                    when (esc) {
+                        0x22 -> append(0x22)
+                        0x5C -> append(0x5C)
+                        0x2F -> append(0x2F)
+                        0x62 -> append(0x08)
+                        0x66 -> append(0x0C)
+                        0x6E -> append(0x0A)
+                        0x72 -> append(0x0D)
+                        0x74 -> append(0x09)
+                        0x75 -> {
+                            val unit = readHex4()
+                            if (unit in 0xD800..0xDBFF) {
+                                val hasLowEscape = pos + 2 <= bytes.size &&
+                                    (bytes[pos].toInt() and 0xFF) == 0x5C &&
+                                    (bytes[pos + 1].toInt() and 0xFF) == 0x75
+                                if (hasLowEscape) {
+                                    pos += 2
+                                    val low = readHex4()
+                                    if (low !in 0xDC00..0xDFFF) {
+                                        if (decode) throw DiscordRpcProtocolException("json")
+                                    } else {
+                                        append(0x10000 + ((unit - 0xD800) shl 10) + (low - 0xDC00))
+                                    }
+                                } else if (decode) {
+                                    throw DiscordRpcProtocolException("json")
+                                }
+                            } else if (unit in 0xDC00..0xDFFF) {
+                                if (decode) throw DiscordRpcProtocolException("json")
+                            } else {
+                                append(unit)
+                            }
+                        }
+                        else -> throw DiscordRpcProtocolException("json")
+                    }
+                }
+                b < 0x20 -> throw DiscordRpcProtocolException("json")
+                b < 0x80 -> {
+                    pos++
+                    append(b)
+                }
+                else -> {
+                    val cp = readUtf8CodePoint()
+                    append(cp)
+                }
+            }
+        }
+        if (decode && overflow) return null
+        return out?.toString()
+    }
+
+    /** Strict RFC 8259 number grammar; rejects leading zeros, '+' and missing fraction/exponent digits. */
+    private fun readNumberToken(): String {
+        val start = pos
+        if (peek() == 0x2D) {
+            pos++
+            if (atEnd()) throw DiscordRpcProtocolException("json")
+        }
+        when (peek()) {
+            0x30 -> {
+                pos++
+                if (!atEnd() && peek() in 0x30..0x39) throw DiscordRpcProtocolException("json")
+            }
+            in 0x31..0x39 -> {
+                pos++
+                while (!atEnd() && peek() in 0x30..0x39) pos++
+            }
+            else -> throw DiscordRpcProtocolException("json")
+        }
+        if (!atEnd() && peek() == 0x2E) {
+            pos++
+            if (atEnd() || peek() !in 0x30..0x39) throw DiscordRpcProtocolException("json")
+            while (!atEnd() && peek() in 0x30..0x39) pos++
+        }
+        if (!atEnd() && (peek() == 0x65 || peek() == 0x45)) {
+            pos++
+            if (!atEnd() && (peek() == 0x2B || peek() == 0x2D)) pos++
+            if (atEnd() || peek() !in 0x30..0x39) throw DiscordRpcProtocolException("json")
+            while (!atEnd() && peek() in 0x30..0x39) pos++
+        }
+        return String(bytes, start, pos - start, StandardCharsets.US_ASCII)
     }
 
     private fun skipValue(depth: Int = 0) {
         if (depth > DiscordRpcProtocol.MAX_JSON_DEPTH) throw DiscordRpcProtocolException("json_depth")
         skipWs()
-        when (val b = peek()) {
+        when (peek()) {
             0x22 -> skipString()
             0x7B -> {
                 expectByte(0x7B)
@@ -386,6 +444,7 @@ private class EnvelopeParser(private val bytes: ByteArray) {
                 }
                 while (true) {
                     skipWs()
+                    if (peek() != 0x22) throw DiscordRpcProtocolException("json")
                     skipString()
                     skipWs()
                     expectByte(0x3A)
@@ -424,46 +483,47 @@ private class EnvelopeParser(private val bytes: ByteArray) {
             0x74 -> expectLiteral("true")
             0x66 -> expectLiteral("false")
             0x6E -> expectLiteral("null")
+            -1 -> throw DiscordRpcProtocolException("json")
             else -> {
-                if (b == '-'.code || b in '0'.code..'9'.code) skipNumber() else throw DiscordRpcProtocolException("json")
+                if (peek() == 0x2D || peek() in 0x30..0x39) {
+                    readNumberToken()
+                } else {
+                    throw DiscordRpcProtocolException("json")
+                }
             }
         }
     }
 
-    private fun readBoolean(): Boolean? {
-        skipWs()
-        return when (peek()) {
-            0x74 -> {
-                expectLiteral("true")
-                true
-            }
-            0x66 -> {
-                expectLiteral("false")
-                false
-            }
-            else -> {
-                skipValue()
-                null
-            }
+    private fun readNullableStringField(): String? = when (peek()) {
+        0x22 -> readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING)
+        0x6E -> {
+            expectLiteral("null")
+            null
         }
+        else -> throw DiscordRpcProtocolException("json")
     }
 
-    private fun readIntToken(): Int? {
-        val start = pos
-        while (pos < bytes.size) {
-            val b = bytes[pos].toInt() and 0xFF
-            val ok = (b in '0'.code..'9'.code) || b == '-'.code || b == '+'.code
-            if (!ok) break
-            pos++
+    private fun readBooleanField(): Boolean? = when (peek()) {
+        0x74 -> {
+            expectLiteral("true")
+            true
         }
-        if (pos == start) return null
-        return String(bytes, start, pos - start, StandardCharsets.US_ASCII).toIntOrNull()
+        0x66 -> {
+            expectLiteral("false")
+            false
+        }
+        0x6E -> {
+            expectLiteral("null")
+            null
+        }
+        else -> throw DiscordRpcProtocolException("json")
     }
 
     private fun parseErrorObject(depth: Int = 1): Int? {
         expectByte(0x7B)
         skipWs()
         var code: Int? = null
+        var seenCode = false
         if (peek() == 0x7D) {
             pos++
             return null
@@ -476,12 +536,12 @@ private class EnvelopeParser(private val bytes: ByteArray) {
             expectByte(0x3A)
             skipWs()
             if (key == "code") {
+                if (seenCode) throw DiscordRpcProtocolException("duplicate_field")
+                seenCode = true
                 when (peek()) {
                     0x22 -> code = readString(DiscordRpcProtocol.MAX_PAYLOAD_TOKENS)?.toIntOrNull()
-                    '-'.code, '+'.code -> code = readIntToken()
-                    else -> {
-                        if (peek() in '0'.code..'9'.code) code = readIntToken() else skipValue(depth)
-                    }
+                    0x2D, in 0x30..0x39 -> code = readNumberToken().toIntOrNull()
+                    else -> skipValue(depth)
                 }
             } else {
                 skipValue(depth)
@@ -508,6 +568,7 @@ private class EnvelopeParser(private val bytes: ByteArray) {
         var success: Boolean? = null
         var hasError = false
         var errorCode: Int? = null
+        val seen = HashSet<String>()
         if (peek() == 0x7D) {
             pos++
             skipWs()
@@ -521,11 +582,13 @@ private class EnvelopeParser(private val bytes: ByteArray) {
             skipWs()
             expectByte(0x3A)
             skipWs()
+            val envelopeField = key != null && key in ENVELOPE_FIELDS
+            if (envelopeField && !seen.add(key!!)) throw DiscordRpcProtocolException("duplicate_field")
             when (key) {
-                "cmd" -> cmd = if (peek() == 0x22) readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING) else { skipValue(); null }
-                "evt" -> evt = if (peek() == 0x22) readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING) else { skipValue(); null }
-                "nonce" -> nonce = if (peek() == 0x22) readString(DiscordRpcProtocol.MAX_ENVELOPE_STRING) else { skipValue(); null }
-                "success" -> success = readBoolean()
+                "cmd" -> cmd = readNullableStringField()
+                "evt" -> evt = readNullableStringField()
+                "nonce" -> nonce = readNullableStringField()
+                "success" -> success = readBooleanField()
                 "error" -> {
                     if (peek() == 0x6E) {
                         expectLiteral("null")
@@ -533,10 +596,9 @@ private class EnvelopeParser(private val bytes: ByteArray) {
                         errorCode = null
                     } else {
                         hasError = true
-                        if (peek() == 0x7B) {
-                            errorCode = parseErrorObject()
-                        } else {
-                            skipValue()
+                        errorCode = if (peek() == 0x7B) parseErrorObject(1) else {
+                            skipValue(1)
+                            null
                         }
                     }
                 }
@@ -555,5 +617,9 @@ private class EnvelopeParser(private val bytes: ByteArray) {
         skipWs()
         if (!atEnd()) throw DiscordRpcProtocolException("json")
         return DiscordRpcEnvelope(cmd = cmd, evt = evt, nonce = nonce, success = success, hasError = hasError, errorCode = errorCode)
+    }
+
+    private companion object {
+        val ENVELOPE_FIELDS = setOf("cmd", "evt", "nonce", "success", "error")
     }
 }
