@@ -165,10 +165,10 @@ constexpr int64_t kProbeResidentCap = 48ll << 20;
 constexpr int64_t kProbeMaxWebmCluster = 16ll << 20;
 constexpr int64_t kProbeTimelineMsMax = 24ll * 3600 * 1000;
 constexpr int64_t kProbeFrames24h = kProbeTimelineMsMax * 48;
-constexpr size_t kProbeMaxClusterPackets = 4096;
-constexpr int64_t kProbeMaxPacketMetaBytes = 512ll * 1024;
-constexpr size_t kProbeMaxCueEntries = 32768;
-constexpr int64_t kProbeMaxCueMetadataBytes = 1ll << 20;
+constexpr size_t kProbeMaxClusterPackets = kWebmMaxClusterPackets;
+constexpr int64_t kProbeMaxPacketMetaBytes = kWebmMaxPacketMetaBytes;
+constexpr size_t kProbeMaxCueEntries = kWebmMaxCueEntries;
+constexpr int64_t kProbeMaxCueMetadataBytes = kWebmMaxCueMetadataBytes;
 constexpr int kMaxProbeDecodeCalls = 8192;
 constexpr int kMaxProbeSteps = 200000;
 constexpr DWORD kCloudRecallAttrs = FILE_ATTRIBUTE_OFFLINE | 0x00400000u | 0x00040000u;
@@ -517,13 +517,13 @@ bool probe_ebml_header(ProbeIo& io, int64_t pos, ebml::Header* eh, int64_t* end_
 }
 
 bool probe_read_body(ProbeIo& io, int64_t off, int64_t len, int64_t max_len, std::vector<uint8_t>* out,
-                     int* rc) {
+                     int* rc, int64_t base_scratch_bytes = 0) {
     if (len <= 0 || len > max_len || off < 0 || off > io.size || len > io.size - off) {
         *rc = kProbeInvalid;
         return false;
     }
     out->resize(static_cast<size_t>(len));
-    probe_metric_bytes(static_cast<int64_t>(out->capacity()));
+    probe_metric_bytes(base_scratch_bytes + static_cast<int64_t>(out->capacity()));
     if (!io.read(off, out->data(), out->size())) {
         *rc = io.budget_exceeded ? kProbeInvalid : kProbeIo;
         return false;
@@ -659,39 +659,48 @@ bool probe_parse_tracks(const std::vector<uint8_t>& body, WebmHeader* wh, int* r
     return true;
 }
 
-bool probe_find_next_cluster(ProbeIo& io, int64_t from, int64_t limit, int64_t* found, bool* invalid) {
-    *found = -1;
-    *invalid = false;
-    if (from < 0) from = 0;
-    if (limit > io.size) limit = io.size;
-    int64_t pos = from;
-    int guard = 0;
-    while (pos < limit) {
-        if (++guard > 200000) {
-            *invalid = true;
-            return true;
-        }
+class ProbeScanIo : public WebmScanIo {
+public:
+    explicit ProbeScanIo(ProbeIo& io) : io_(io) {}
+    int64_t size() const override { return io_.size; }
+    int header(int64_t pos, ebml::Header* eh, int64_t* end_off) override {
         probe_metric_op();
-        ebml::Header eh{};
-        int64_t end = 0;
-        int herr = 0;
-        if (!probe_ebml_header_ex(io, pos, &eh, &end, &herr)) {
-            if (herr == 2) return false;
-            *invalid = true;
-            return true;
+        if (pos < 0 || pos >= io_.size || !eh) return -1;
+        uint8_t hb[12];
+        const size_t n = static_cast<size_t>(std::min<int64_t>(12, io_.size - pos));
+        if (!io_.read(pos, hb, n)) {
+            io_error_ = true;
+            return -1;
         }
-        if (eh.id == ebml::kCluster) {
-            *found = pos;
-            return true;
+        bool invalid = false;
+        if (!ebml::read_header(hb, n, eh, &invalid) || invalid || eh->id == 0 || eh->len <= 0) return -1;
+        if (eh->size == ebml::kUnknownSize) {
+            *end_off = -1;
+            return 1;
         }
-        if (eh.size == ebml::kUnknownSize || end <= pos || end > limit) {
-            *invalid = true;
-            return true;
-        }
-        pos = end;
+        if (eh->size > static_cast<uint64_t>(INT64_MAX)) return -1;
+        if (static_cast<int64_t>(eh->len) > io_.size - pos) return -1;
+        const int64_t payload = pos + static_cast<int64_t>(eh->len);
+        const int64_t body = static_cast<int64_t>(eh->size);
+        if (body > io_.size - payload) return -1;
+        *end_off = payload + body;
+        return 1;
     }
-    return true;
-}
+    int read(int64_t pos, uint8_t* dst, size_t n) override {
+        probe_metric_op();
+        if (n == 0) return 1;
+        if (pos < 0 || pos > io_.size || static_cast<int64_t>(n) > io_.size - pos) return -1;
+        if (!io_.read(pos, dst, n)) {
+            io_error_ = true;
+            return -1;
+        }
+        return 1;
+    }
+    bool io_error() const { return io_error_; }
+private:
+    ProbeIo& io_;
+    bool io_error_ = false;
+};
 
 bool probe_vint_raw(const uint8_t* d, size_t n, size_t* p, uint64_t* out, int* len) {
     if (!d || !p || *p >= n) return false;
@@ -804,11 +813,25 @@ bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, siz
     } else {
         return false;
     }
+    size_t total_payload = 0;
+    for (size_t i = 0; i < frame_count; ++i) {
+        if (fsz[i] == 0 || fsz[i] > kWebmMaxLacedFrameBytes) return false;
+        if (static_cast<int64_t>(total_payload) > kWebmMaxLacedPayloadBytes - static_cast<int64_t>(fsz[i])) {
+            return false;
+        }
+        total_payload += fsz[i];
+    }
     if (packets->size() + frame_count > kProbeMaxClusterPackets) return false;
+    if (frame_count > SIZE_MAX / sizeof(OpusPacket)) return false;
     const int64_t add_meta = static_cast<int64_t>(frame_count * sizeof(OpusPacket));
     if (*packet_meta_bytes > kProbeMaxPacketMetaBytes - add_meta) return false;
 
-    const int64_t units = cluster_tc + static_cast<int64_t>(rel);
+    const int64_t rel64 = static_cast<int64_t>(rel);
+    if ((rel64 > 0 && cluster_tc > INT64_MAX - rel64) ||
+        (rel64 < 0 && cluster_tc < INT64_MIN - rel64)) {
+        return false;
+    }
+    const int64_t units = cluster_tc + rel64;
     const long double samples_per_unit =
         static_cast<long double>(wh.timecode_scale) * 48000.0L / 1.0e9L;
     if (!(samples_per_unit > 0.0L) || !std::isfinite(static_cast<double>(samples_per_unit))) return false;
@@ -886,6 +909,16 @@ bool probe_read_ebml_strict(const uint8_t* body, size_t pos, size_t limit, ebml:
 // H10/H11: strict bounded Cues parser matching the effective playback index: one CueTrackPositions and
 // one unambiguous CueClusterPosition per CuePoint, no duplicate/ambiguous positions, aggregate entry and
 // metadata budgets charged before any insertion, and scaled CueTime range checked at insertion.
+struct ProbeCueScratchNote {
+    int64_t base = 0;
+    const std::vector<ProbeCuePoint>* points = nullptr;
+    ~ProbeCueScratchNote() {
+        if (points) {
+            probe_metric_bytes(base + static_cast<int64_t>(points->capacity() * sizeof(ProbeCuePoint)));
+        }
+    }
+};
+
 bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, int64_t segment_end,
                            std::vector<ProbeCuePoint>* points, size_t* entry_count, int64_t* meta_bytes, int* rc,
                            int64_t base_scratch_bytes = 0) {
@@ -893,6 +926,7 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
         *rc = kProbeInvalid;
         return false;
     }
+    ProbeCueScratchNote cue_note{base_scratch_bytes, points};
     const uint64_t seg_len = static_cast<uint64_t>(segment_end - segment_data);
     size_t p = 0;
     size_t skipped = 0;
@@ -991,7 +1025,7 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
                 }
                 q = cend;
             }
-            if (track_positions != 1 || !have_pos) {
+            if (track_positions != 1 || !have_pos || cue_times != 1 || !have_time) {
                 *rc = kProbeInvalid;
                 return false;
             }
@@ -1316,7 +1350,13 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
             wh.segment_end = end;
         }
         int64_t pos = wh.segment_data;
-        std::vector<std::pair<int64_t, int64_t>> cluster_spans;
+        struct ProbeClusterSpan {
+            int64_t offset = 0;
+            int64_t end = 0;
+            int64_t time_units = 0;
+            bool have_time = false;
+        };
+        std::vector<ProbeClusterSpan> cluster_spans;
         std::vector<ProbeCuePoint> cue_points;
         size_t cue_entries = 0;
         int64_t cue_meta_bytes = 0;
@@ -1328,10 +1368,16 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
         uint64_t seek_cues_pos = 0;
         int64_t first_cluster_off = -1;
         bool before_first_cluster = true;
-        auto scratch_base = [&]() -> int64_t {
-            return static_cast<int64_t>(cluster_spans.capacity() * sizeof(std::pair<int64_t, int64_t>) +
-                                        cue_points.capacity() * sizeof(ProbeCuePoint));
+        auto persistent_without_cues = [&]() -> int64_t {
+            return static_cast<int64_t>(cluster_spans.capacity() * sizeof(ProbeClusterSpan));
         };
+        auto persistent_scratch = [&]() -> int64_t {
+            return persistent_without_cues() +
+                   static_cast<int64_t>(cue_points.capacity() * sizeof(ProbeCuePoint));
+        };
+        ProbeScanIo scan_io(io);
+        int scan_guard = 0;
+        constexpr int kMaxStructuralOps = 200000;
         int children = 0;
         while (pos < wh.segment_end) {
             if (++children > 200000) return kProbeInvalid;
@@ -1346,26 +1392,16 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
             if (eh.id == ebml::kCluster) {
                 before_first_cluster = false;
                 if (first_cluster_off < 0) first_cluster_off = pos;
-                if (eh.size == ebml::kUnknownSize) {
-                    int64_t next = -1;
-                    bool invalid = false;
-                    if (!probe_find_next_cluster(io, pos + eh.len, wh.segment_end, &next, &invalid)) {
-                        return io.budget_exceeded ? kProbeInvalid : kProbeIo;
-                    }
-                    if (invalid) return kProbeInvalid;
-                    const int64_t cend = next < 0 ? wh.segment_end : next;
-                    if (cend <= pos + eh.len) return kProbeInvalid;
-                    cluster_spans.push_back({pos, cend});
-                    probe_metric_bytes(scratch_base());
-                    pos = cend;
-                    if (next < 0) break;
-                    continue;
+                WebmClusterGeometry geo;
+                const WebmScanResult sr =
+                    webm_cluster_geometry(scan_io, pos, wh.segment_end, &scan_guard, kMaxStructuralOps, &geo);
+                if (sr != WebmScanResult::Ok || geo.offset != pos || geo.end <= pos || geo.end > wh.segment_end) {
+                    if (io.budget_exceeded) return kProbeInvalid;
+                    return scan_io.io_error() ? kProbeIo : kProbeInvalid;
                 }
-                const int64_t cend = el_end;
-                if (cend <= pos) return kProbeInvalid;
-                cluster_spans.push_back({pos, cend});
-                probe_metric_bytes(scratch_base());
-                pos = cend;
+                cluster_spans.push_back({pos, geo.end, geo.time_units, geo.have_time});
+                probe_metric_bytes(persistent_scratch());
+                pos = geo.end;
                 continue;
             }
             if (eh.size == ebml::kUnknownSize) return kProbeInvalid;
@@ -1375,21 +1411,21 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
             if (eh.id == ebml::kInfo) {
                 if (!before_first_cluster) return kProbeInvalid;
                 std::vector<uint8_t> body;
-                if (!probe_read_body(io, body_off, body_len, 1ll << 20, &body, &rc)) return rc;
-                probe_metric_bytes(scratch_base() + static_cast<int64_t>(body.capacity()));
+                if (!probe_read_body(io, body_off, body_len, 1ll << 20, &body, &rc, persistent_scratch())) return rc;
+                probe_metric_bytes(persistent_scratch() + static_cast<int64_t>(body.capacity()));
                 if (!probe_parse_info(body, &wh)) return kProbeInvalid;
             } else if (eh.id == ebml::kTracks) {
                 if (!before_first_cluster) return kProbeInvalid;
                 std::vector<uint8_t> body;
-                if (!probe_read_body(io, body_off, body_len, 4ll << 20, &body, &rc)) return rc;
-                probe_metric_bytes(scratch_base() + static_cast<int64_t>(body.capacity()));
+                if (!probe_read_body(io, body_off, body_len, 4ll << 20, &body, &rc, persistent_scratch())) return rc;
+                probe_metric_bytes(persistent_scratch() + static_cast<int64_t>(body.capacity()));
                 if (!probe_parse_tracks(body, &wh, &rc)) return rc;
             } else if (eh.id == ebml::kSeekHead) {
                 if (!before_first_cluster || have_seekhead) return kProbeInvalid;
                 have_seekhead = true;
                 std::vector<uint8_t> body;
-                if (!probe_read_body(io, body_off, body_len, 64ll * 1024, &body, &rc)) return rc;
-                probe_metric_bytes(scratch_base() + static_cast<int64_t>(body.capacity()));
+                if (!probe_read_body(io, body_off, body_len, 64ll * 1024, &body, &rc, persistent_scratch())) return rc;
+                probe_metric_bytes(persistent_scratch() + static_cast<int64_t>(body.capacity()));
                 if (!probe_parse_seekhead_body(body.data(), body.size(), &have_seek_cues, &seek_cues_pos, &rc)) {
                     return rc;
                 }
@@ -1397,19 +1433,17 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 if (have_cues_box) return kProbeInvalid;  // competing/duplicate Cues elements
                 if (body_len <= 0 || body_len > (4ll << 20)) return kProbeInvalid;
                 std::vector<uint8_t> body;
-                if (!probe_read_body(io, body_off, body_len, 4ll << 20, &body, &rc)) return rc;
-                probe_metric_bytes(scratch_base() + static_cast<int64_t>(body.capacity()));
+                if (!probe_read_body(io, body_off, body_len, 4ll << 20, &body, &rc, persistent_scratch())) return rc;
+                probe_metric_bytes(persistent_scratch() + static_cast<int64_t>(body.capacity()));
                 have_cues_box = true;
                 cues_box_off = pos;
                 cues_before_cluster = before_first_cluster;
+                const int64_t cue_base = persistent_without_cues() + static_cast<int64_t>(body.capacity());
                 if (!probe_parse_cues_body(body.data(), body.size(), wh.segment_data, wh.segment_end, &cue_points,
-                                           &cue_entries, &cue_meta_bytes, &rc,
-                                           scratch_base() + static_cast<int64_t>(body.capacity()))) {
+                                           &cue_entries, &cue_meta_bytes, &rc, cue_base)) {
                     return rc;
                 }
-                probe_metric_bytes(scratch_base() +
-                                   static_cast<int64_t>(cue_points.capacity() * sizeof(ProbeCuePoint) +
-                                                        body.capacity()));
+                probe_metric_bytes(persistent_scratch() + static_cast<int64_t>(body.capacity()));
             } else if (eh.id == ebml::kSegment) {
                 return kProbeInvalid;
             }
@@ -1432,26 +1466,56 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 if (!have_seek_cues || first_cluster_off < 0 || cues_abs <= first_cluster_off) return kProbeInvalid;
             }
             if (cue_points.empty()) return kProbeInvalid;
+            std::sort(cue_points.begin(), cue_points.end(),
+                      [](const ProbeCuePoint& a, const ProbeCuePoint& b) { return a.cluster_pos < b.cluster_pos; });
+            int64_t prev_cue_ms = -1;
             for (const auto& cp : cue_points) {
-                if (cp.have_time) {
-                    const long double ms = static_cast<long double>(cp.time_units) *
-                                           static_cast<long double>(wh.timecode_scale) / 1.0e6L;
-                    if (!probe_finite_in_timeline_ms(ms)) return kProbeInvalid;
-                }
+                if (!cp.have_time) return kProbeInvalid;
+                int64_t ms = 0;
+                if (!webm_units_to_ms(cp.time_units, wh.timecode_scale, &ms)) return kProbeInvalid;
+                if (prev_cue_ms >= 0 && ms <= prev_cue_ms) return kProbeInvalid;
+                prev_cue_ms = ms;
             }
             std::vector<int64_t> cue_rel;
             cue_rel.reserve(cue_points.size());
             for (const auto& cp : cue_points) cue_rel.push_back(static_cast<int64_t>(cp.cluster_pos));
-            std::sort(cue_rel.begin(), cue_rel.end());
             if (std::adjacent_find(cue_rel.begin(), cue_rel.end()) != cue_rel.end()) return kProbeInvalid;
             std::vector<int64_t> physical;
             physical.reserve(cluster_spans.size());
             for (const auto& sp : cluster_spans) {
-                if (sp.first < wh.segment_data) return kProbeInvalid;
-                physical.push_back(sp.first - wh.segment_data);
+                if (sp.offset < wh.segment_data) return kProbeInvalid;
+                physical.push_back(sp.offset - wh.segment_data);
             }
+            struct ProbeCueValidationScratch {
+                int64_t base = 0;
+                const std::vector<int64_t>* a = nullptr;
+                const std::vector<int64_t>* b = nullptr;
+                ~ProbeCueValidationScratch() {
+                    if (a && b) {
+                        probe_metric_bytes(base + static_cast<int64_t>(a->capacity() * sizeof(int64_t) +
+                                                                       b->capacity() * sizeof(int64_t)));
+                    }
+                }
+            };
+            const int64_t validation_base = persistent_scratch();
+            ProbeCueValidationScratch cue_validation_note{validation_base, &cue_rel, &physical};
+            probe_metric_bytes(validation_base + static_cast<int64_t>(cue_rel.capacity() * sizeof(int64_t) +
+                                                                      physical.capacity() * sizeof(int64_t)));
             if (physical != cue_rel) return kProbeInvalid;
-            probe_metric_bytes(scratch_base());
+            for (size_t i = 0; i < cue_points.size(); ++i) {
+                const auto& sp = cluster_spans[i];
+                int64_t pms = 0;
+                if (!webm_units_to_ms(sp.have_time ? static_cast<uint64_t>(sp.time_units) : 0,
+                                      wh.timecode_scale, &pms)) {
+                    return kProbeInvalid;
+                }
+                int64_t cms = 0;
+                if (!webm_units_to_ms(cue_points[i].time_units, wh.timecode_scale, &cms) || pms != cms) {
+                    return kProbeInvalid;
+                }
+            }
+            probe_metric_bytes(validation_base + static_cast<int64_t>(cue_rel.capacity() * sizeof(int64_t) +
+                                                                      physical.capacity() * sizeof(int64_t)));
         }
 
         int opus_err = 0;
@@ -1462,6 +1526,10 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
         probe_alloc_point();  // M7: inject allocation failure immediately after adopting the decoder in RAII.
         std::vector<uint8_t> buf;
         std::vector<int16_t> pcm(5760 * 2);
+        auto live_scratch = [&]() -> int64_t {
+            return persistent_scratch() + static_cast<int64_t>(pcm.capacity() * sizeof(int16_t));
+        };
+        probe_metric_bytes(live_scratch());
         int decode_calls = 0;
         auto decode_packet = [&](const Cluster& c, const OpusPacket& pk, int* n_out) -> bool {
             if (++decode_calls > kMaxProbeDecodeCalls) return false;
@@ -1490,8 +1558,8 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
         for (size_t ci = 0; ci < cluster_spans.size() && ci < kMaxFirstClusters; ++ci) {
             int rc = kProbeOk;
             Cluster c;
-            if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc,
-                                    scratch_base())) {
+            if (!probe_load_cluster(io, cluster_spans[ci].offset, cluster_spans[ci].end, wh, &buf, &c, &rc,
+                                    live_scratch())) {
                 return rc;
             }
             for (const auto& pk : c.packets) {
@@ -1523,8 +1591,8 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
             const size_t ci = cluster_spans.size() - 1 - rev;
             int rc = kProbeOk;
             Cluster c;
-            if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc,
-                                    scratch_base())) {
+            if (!probe_load_cluster(io, cluster_spans[ci].offset, cluster_spans[ci].end, wh, &buf, &c, &rc,
+                                    live_scratch())) {
                 return rc;
             }
             for (const auto& pk : c.packets) {
@@ -1549,8 +1617,8 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
             const size_t ci = last_ci - rev;
             int rc = kProbeOk;
             Cluster c;
-            if (!probe_load_cluster(io, cluster_spans[ci].first, cluster_spans[ci].second, wh, &buf, &c, &rc,
-                                    scratch_base())) {
+            if (!probe_load_cluster(io, cluster_spans[ci].offset, cluster_spans[ci].end, wh, &buf, &c, &rc,
+                                    live_scratch())) {
                 return rc;
             }
             // Validate every packet in this endpoint cluster (including trailing discarded blocks).

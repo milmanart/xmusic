@@ -117,6 +117,10 @@ public:
     int64_t au_count() const;        // progressive count, or known count for fragmented (-1 if unknown)
     // True once fragment discovery/validation (or sequential next) has reached the physical end.
     bool eof() const;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    // Current charged retained-index bytes, including live pending fragment allocations.
+    int64_t retained_index_bytes_for_test() const;
+#endif
 
 private:
     struct Impl;
@@ -132,8 +136,8 @@ bool mp4_frames48_to_ticks(int64_t frames, uint32_t timescale, int64_t* out);
 // fixtures. Never compiled into the JNI shared library.
 void mp4_test_set_index_budget(int64_t bytes);
 // Test-only: override the per-call CPU work ceiling (0 restores the production ceiling of 4,000,000).
-// Values below 1,500,000 are clamped; a single bounded fragment parse (<= ~4M work) is atomic, while
-// multi-fragment discovery/validation loops yield with ReadResult::Yield and resume.
+// Values below 1,500,000 are clamped; bounded fragment phases/eviction yield with ReadResult::Yield and
+// resume from saved state without requesting bytes.
 void mp4_test_set_work_ceiling(uint64_t ops);
 // Test-only counters for parser work/box/allocation bounds. Never compiled into the JNI shared library.
 // reset_counters clears the work/box/reserve counters (not the index-budget/work-ceiling overrides).

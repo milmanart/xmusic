@@ -92,6 +92,9 @@ struct Cluster {
     int64_t end = 0;          // absolute end (0 = not known yet)
     int64_t time_ms = -1;     // from Cues or the Timecode element
     bool parsed = false;
+    // Raw CueTime units retained until the final Info.TimecodeScale is known (H10/M8).
+    uint64_t cue_time_units = 0;
+    bool cue_has_time = false;
     std::vector<OpusPacket> packets;
 };
 
@@ -109,6 +112,7 @@ struct WebmHeader {
     bool have_info = false;
     bool have_tracks = false;
     bool have_cues = false;
+    bool cues_physical_validated = false;
     std::vector<Cluster> clusters;  // sorted by offset
 
     static constexpr int64_t kMaxTimelineMs = 24ll * 3600 * 1000;
@@ -129,6 +133,66 @@ struct WebmHeader {
 };
 
 enum class ParseResult { Done, NeedBytes, Error };
+
+// H10/H11 shared bounded cue limits (probe and playback use the same aggregate budgets).
+constexpr size_t kWebmMaxCueEntries = 32768;
+constexpr int64_t kWebmMaxCueMetadataBytes = 1ll << 20;
+constexpr int64_t kWebmMaxCuesBytes = 4ll << 20;
+
+// M9 shared bounded laced-cluster/packet limits (strict probe and playback agree).
+constexpr size_t kWebmMaxClusterPackets = 4096;
+constexpr int64_t kWebmMaxPacketMetaBytes = 512ll * 1024;
+constexpr size_t kWebmMaxLacedFrameBytes = 1u << 20;
+constexpr int64_t kWebmMaxLacedPayloadBytes = 16ll << 20;
+
+// Strict timeline conversion shared by probe and playback: false when scale/units are out of range.
+bool webm_units_to_ms(uint64_t units, uint64_t scale, int64_t* out_ms);
+
+// Shared bounded structural cluster discovery used by both strict probing and playback.
+struct WebmClusterGeometry {
+    int64_t offset = 0;
+    int64_t end = 0;         // exclusive end (next physical Cluster or segment_end for unknown size)
+    int64_t time_units = 0;  // Timecode units (0 when absent, matching the shared reader default)
+    bool have_time = false;
+    bool unknown_size = false;
+};
+enum class WebmScanResult { Ok, NeedBytes, Invalid };
+
+class WebmScanIo {
+public:
+    virtual ~WebmScanIo() = default;
+    virtual int64_t size() const = 0;
+    // 1 = ok (sets *eh and *end_off for known size, -1 for unknown), 0 = NeedBytes, -1 = invalid/error.
+    virtual int header(int64_t pos, ebml::Header* eh, int64_t* end_off) = 0;
+    // 1 = ok, 0 = NeedBytes, -1 = invalid/error.
+    virtual int read(int64_t pos, uint8_t* dst, size_t n) = 0;
+};
+
+// Finds the next physical Cluster at or after `from` before `limit`, skipping structurally valid
+// top-level metadata elements. Unknown-size non-Cluster elements are rejected.
+WebmScanResult webm_find_next_cluster(WebmScanIo& io, int64_t from, int64_t limit, int* guard, int max_guard,
+                                      int64_t* found);
+// Reads a Cluster's exclusive end (structurally walking children for unknown-size clusters to the next
+// physical Cluster or segment end) and its Timecode child when present.
+WebmScanResult webm_cluster_geometry(WebmScanIo& io, int64_t cluster_off, int64_t limit, int* guard, int max_guard,
+                                     WebmClusterGeometry* out);
+// ByteStore-backed wrappers for playback. On NeedBytes, need_from/need_to identify the missing span.
+WebmScanResult webm_store_find_next_cluster(const ByteStore& store, int64_t from, int64_t limit, int64_t* found,
+                                            int64_t* need_from, int64_t* need_to);
+WebmScanResult webm_store_cluster_geometry(const ByteStore& store, int64_t cluster_off, int64_t limit,
+                                           WebmClusterGeometry* out, int64_t* need_from, int64_t* need_to);
+
+// H10: validates cue-indexed clusters against the physical cluster chain and Timecodes using the final
+// TimecodeScale. Resumable across sparse fills (Incomplete records state + missing range); Valid sets
+// h->cues_physical_validated and cluster ends.
+enum class WebmCueValidation { Valid, Incomplete, Invalid };
+struct WebmCueValidationState {
+    bool started = false;
+    int64_t pos = 0;
+    size_t idx = 0;
+};
+WebmCueValidation webm_store_validate_cues(const ByteStore& store, WebmHeader* h, WebmCueValidationState* state,
+                                           int64_t* need_from = nullptr, int64_t* need_to = nullptr);
 
 // Parses the header from the store. On NeedBytes, *need_from/*need_to tell which bytes are missing.
 ParseResult parse_header(const ByteStore& store, WebmHeader* h, int64_t* need_from, int64_t* need_to,
