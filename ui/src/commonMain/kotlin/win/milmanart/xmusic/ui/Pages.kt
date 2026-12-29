@@ -1271,50 +1271,90 @@ fun LibraryPage(
                 }
             }
             if (tab == 1 && downloads != null && offline != null) {
+                val activeFilter = when {
+                    filter == "smart" -> "smart"
+                    filter.isNotEmpty() && offline.groups.containsKey(filter) -> filter
+                    else -> ""
+                }
+                LaunchedEffect(filter, activeFilter) {
+                    if (filter != activeFilter) filter = activeFilter
+                }
                 val byId = offline.saved.associateBy { it.song.videoId }
-                val tracks = when (filter) {
+                val rows = when (activeFilter) {
                     "smart" -> offline.saved.filterNot { it.manual }
-                    else -> offline.groups[filter]?.ids?.mapNotNull { byId[it] } ?: offline.saved
-                }.map { it.song }
+                    else -> activeFilter.takeIf { it.isNotEmpty() }
+                        ?.let { key -> offline.groups[key]?.ids?.mapNotNull { byId[it] } }
+                        ?: offline.saved
+                }
+                val tracks = rows.map { it.song }
+                // Unavailable rows are shown with a reason and cannot be opened, while legacy/mobile hosts (no
+                // desktop folder actions) keep their previous presentation and click behavior.
+                val strictUnavailable = LocalDesktopPlaybackUi.current?.bindings?.folder != null
+                val unavailableIds = offline.unavailableIds
                 item("offline-filters") {
                     val mb = offline.saved.sumOf { it.bytes } / 1048576
                     HorizontalShelfRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        item { Btn(tr("Все · $mb МБ", "All · $mb MB"), null, filter.isEmpty()) {
-                            if (filter.isNotEmpty()) Telemetry.log("download_filter", source = "DOWNLOADS", label = "all", payload = buildJsonObject { put("from", filter) })
+                        item { Btn(tr("Все · $mb МБ", "All · $mb MB"), null, activeFilter.isEmpty()) {
+                            if (activeFilter.isNotEmpty()) Telemetry.log("download_filter", source = "DOWNLOADS", label = "all", payload = buildJsonObject { put("from", activeFilter) })
                             filter = ""
                         } }
-                        item { Btn(tr("Умные загрузки", "Smart downloads"), null, filter == "smart") {
-                            if (filter != "smart") Telemetry.log("download_filter", source = "DOWNLOADS", label = "smart", payload = buildJsonObject { put("from", filter) })
+                        item { Btn(tr("Умные загрузки", "Smart downloads"), null, activeFilter == "smart") {
+                            if (activeFilter != "smart") Telemetry.log("download_filter", source = "DOWNLOADS", label = "smart", payload = buildJsonObject { put("from", activeFilter) })
                             filter = "smart"
                         } }
                         offline.groups.forEach { (key, group) ->
-                            item { Btn(group.title, null, filter == key) {
-                                if (filter != key) Telemetry.log("download_filter", source = "DOWNLOADS", label = group.title, payload = buildJsonObject { put("from", filter) })
+                            item { Btn(group.title, null, activeFilter == key) {
+                                if (activeFilter != key) Telemetry.log("download_filter", source = "DOWNLOADS", label = group.title, payload = buildJsonObject { put("from", activeFilter) })
                                 filter = key
                             } }
                         }
                     }
                 }
-                if (tracks.isEmpty()) item { StatusLine(tr("Пока нет загрузок", "No downloads yet")) }
-                items(tracks.size, key = { "offline:" + tracks[it].videoId + ":" + it }) { i ->
-                    val song = tracks[i]
+                if (rows.isEmpty()) item { StatusLine(tr("Пока нет загрузок", "No downloads yet")) }
+                items(rows.size, key = { "offline:" + rows[it].song.videoId + ":" + it }) { i ->
+                    val song = rows[i].song
+                    val unavailable = strictUnavailable && song.videoId in unavailableIds
                     TrackRow(
                         n = i + 1,
                         song = song,
-                        current = song.videoId == ui.current?.videoId,
+                        current = !unavailable && song.videoId == ui.current?.videoId,
                         onOpenArtist = onOpenArtist,
                         onLongPress = { onSongLongPress?.invoke(song) },
                         warmEnabled = false,
                         offline = true,
                         previewEnabled = !desktopHost,
                         trailing = {
-                            IconBtn(XIcons.Close, tr("Удалить загрузку", "Remove download"), size = 40.dp, iconSize = 18.dp) {
-                                downloads.remove(song.videoId)
+                            val rowX = LocalX.current
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (unavailable) {
+                                    Text(
+                                        tr(
+                                            "Недоступно — декодер для этого формата недоступен",
+                                            "Unavailable — the decoder for this format is unavailable",
+                                        ),
+                                        style = t(11, color = rowX.err),
+                                        modifier = Modifier.testTag("offline-unavailable"),
+                                    )
+                                }
+                                IconBtn(
+                                    XIcons.Close,
+                                    tr("Удалить загрузку", "Remove download"),
+                                    size = 40.dp,
+                                    iconSize = 18.dp,
+                                    modifier = Modifier.testTag("offline-remove-${song.videoId}"),
+                                ) {
+                                    downloads.remove(song.videoId)
+                                }
                             }
                         },
                     ) {
-                        if (desktopHost) player.playQueue(tracks, i, context = "downloads")
-                        else player.playQueue(tracks, i)
+                        if (!unavailable) {
+                            if (desktopHost) player.playQueue(tracks, i, context = "downloads")
+                            else player.playQueue(tracks, i)
+                        }
                     }
                 }
                 return@Stage
@@ -1942,7 +1982,11 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                             }
                         }
                         SettingsTab.DOWNLOADS -> {
-                            DownloadSettingsCard(downloads)
+                            if (desktop != null) {
+                                DesktopDownloadSettings(downloads, desktop.folder)
+                            } else {
+                                DownloadSettingsCard(downloads)
+                            }
                         }
                         SettingsTab.HOTKEYS -> {
                             val keysUi = desktop?.hotkeys

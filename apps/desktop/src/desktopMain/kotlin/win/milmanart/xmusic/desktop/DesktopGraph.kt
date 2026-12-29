@@ -14,6 +14,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -53,6 +55,8 @@ import win.milmanart.xmusic.innertube.TrackArtist
 import win.milmanart.xmusic.personalization.ChoiceTracker
 import win.milmanart.xmusic.personalization.ContextSnapshot
 import win.milmanart.xmusic.personalization.localCalendarOf
+import win.milmanart.xmusic.player.FolderState
+import win.milmanart.xmusic.player.FolderStatus
 import win.milmanart.xmusic.player.HostDeviceKind
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.releaseHttpClient
@@ -140,6 +144,7 @@ class DesktopGraph private constructor(
     internal val decoderAdapterAvailable: Boolean,
     private val decoderCapabilityProvider: (AudioEngine) -> DecoderCapabilitySnapshot,
     private val metadataEnricher: DesktopTrackEnricher,
+    private val folderSettings: DesktopFolderSettings? = null,
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
     val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
@@ -158,6 +163,29 @@ class DesktopGraph private constructor(
 
     /** Live decoder support mask (bits from the desktop audio probe/wrappers), updated on confirmed runtime loss. */
     internal val decoderMask: StateFlow<Int> get() = decoderMaskFlow
+
+    /**
+     * Sanitized music-folder state (display basename, status, hybrid consent and issue only; never the root path).
+     * Safe to forward to the shared UI bindings.
+     */
+    val folderState: StateFlow<FolderState> = downloads.state
+        .map { it.folder }
+        .distinctUntilChanged()
+        .stateIn(graphScope, SharingStarted.Eagerly, downloads.state.value.folder)
+
+    /**
+     * True while the active music folder is usable only for this process (protection/persistence failed, or no
+     * persistent settings store exists for this graph/smoke configuration).
+     */
+    val folderSessionOnly: Boolean
+        get() = folderSettings?.sessionOnly == true ||
+            (folderSettings == null && downloads.state.value.folder.status != FolderStatus.NONE)
+
+    /** Localized folder settings notice (session-only/save/clear failure); never contains a path. */
+    val folderNotice: String? get() = folderSettings?.notice
+
+    /** True while persisted folder settings are blocked and require an explicit choose/clear action. */
+    val folderBlocked: Boolean get() = folderSettings?.blocked == true
 
     /** Artist summary/preview lookup through the graph's single metadata enricher. */
     internal suspend fun previewArtist(artistId: String): TrackArtist? = metadataEnricher.preview(artistId)
@@ -1230,6 +1258,7 @@ class DesktopGraph private constructor(
             decoderMaskProvider: ((AudioEngine) -> Int)? = null,
             decoderAdapterAvailable: ((AudioEngine) -> Boolean)? = null,
             decoderCapabilityProvider: ((AudioEngine) -> DecoderCapabilitySnapshot)? = null,
+            folderSecretProtector: SecretProtector? = null,
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -1243,6 +1272,18 @@ class DesktopGraph private constructor(
                 .onFailure { xlog("desktop: cannot create profile directory (${it::class.simpleName})") }
 
             val prefs = FilePrefs(DesktopProfile.prefsFile(dir))
+            // Persistent music-folder settings use the same prefs file with a DPAPI-protected root. Smoke never
+            // constructs the production protector or an injected one: it stays session-only and offline.
+            val folderSettings: DesktopFolderSettings? = if (smoke) {
+                null
+            } else {
+                try {
+                    DesktopFolderSettings(prefs, folderSecretProtector ?: DpapiSecretProtector)
+                } catch (t: Throwable) {
+                    xlog("desktop: music folder settings unavailable (${t::class.simpleName}); session-only")
+                    null
+                }
+            }
             // Smoke never opens a broker socket, even if a profile/env happens to configure one.
             val resolvedConnect = if (smoke) DesktopConnectConfig.Disabled else (connectConfig ?: DesktopConnectConfig.resolve(prefs))
             val capabilities = CapabilityRegistry()
@@ -1392,6 +1433,7 @@ class DesktopGraph private constructor(
                     // native probe with trusted-root structural fallback.
                     legacyWebmOnly = !adapterAvailable && engine !is UnavailableAudioEngine &&
                         (smoke || !isNativeDecoderEngine(engine)),
+                    folderSettings = folderSettings,
                 )
                 createdDownloads = downloads
 
@@ -1545,6 +1587,7 @@ class DesktopGraph private constructor(
                     decoderAdapterAvailable = adapterAvailable,
                     decoderCapabilityProvider = capabilityProvider,
                     metadataEnricher = enricher,
+                    folderSettings = folderSettings,
                 )
                 graphForDecoderFailures = graph
                 return graph

@@ -64,6 +64,7 @@ import win.milmanart.xmusic.ui.BackupPasswordDialog
 import win.milmanart.xmusic.ui.DarkX
 import win.milmanart.xmusic.ui.DesktopAccountUi
 import win.milmanart.xmusic.ui.DesktopAudioUi
+import win.milmanart.xmusic.ui.DesktopFolderActions
 import win.milmanart.xmusic.ui.DesktopUiBindings
 import win.milmanart.xmusic.ui.IconBtn
 import win.milmanart.xmusic.ui.LightX
@@ -90,6 +91,7 @@ import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
 import javax.swing.JFileChooser
@@ -765,6 +767,8 @@ private fun DesktopApplicationContent(
         val keysUiState by graph.hotkeyController.keysUi.collectAsState()
         val playbackQuality by graph.playbackQuality.collectAsState()
         val decoderMask by graph.decoderMask.collectAsState()
+        val folderState by graph.folderState.collectAsState()
+        val folderPickGeneration = remember(graph) { AtomicLong(0L) }
         val ytSyncOfferFlow = remember(graph) { accounts?.ytSyncOffer ?: MutableStateFlow(YtSyncOfferUi()) }
         val ytSyncOffer by ytSyncOfferFlow.collectAsState()
         val audioControlsAvailable = graph.engine !is UnavailableAudioEngine && !smoke
@@ -806,7 +810,37 @@ private fun DesktopApplicationContent(
             formats = desktopFormatLabels(decoderMask, graph.decoderAdapterAvailable),
             formatNotice = desktopFormatNotice(decoderMask, graph.decoderAdapterAvailable),
             previewArtist = { artistId -> graph.previewArtist(artistId) },
-            folder = null,
+            folder = DesktopFolderActions(
+                choose = {
+                    if (!smoke && !graph.isShutdownFinished) {
+                        val title = tr("Выбрать папку с музыкой", "Choose music folder")
+                        val request = folderPickGeneration.incrementAndGet()
+                        scope.launch {
+                            // The picker shows its dialog on the Swing EDT itself; run it off the Compose caller so
+                            // the UI thread is not blocked waiting for a coroutine dispatcher job on itself.
+                            val picked = withContext(Dispatchers.IO) {
+                                runCatching { chooseMusicFolder(title) }.getOrNull()
+                            }
+                            if (picked != null && folderPickGeneration.get() == request && !graph.isShutdownFinished) {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { graph.downloads.selectMusicFolder(picked) }
+                                }
+                            }
+                        }
+                    }
+                },
+                clear = { if (!smoke) runCatching { graph.downloads.clearMusicFolder() } },
+                rescan = { if (!smoke) runCatching { graph.downloads.rescanMusicFolder() } },
+                setNetworkFallback = { enabled ->
+                    if (!smoke) runCatching { graph.downloads.setFolderNetworkFallback(enabled) }
+                },
+                name = folderState.name,
+                status = folderState.status,
+                networkFallback = folderState.networkFallback,
+                issue = folderState.issue,
+                sessionOnly = graph.folderSessionOnly,
+                notice = graph.folderNotice,
+            ),
         )
         val googleSignInCallback: (suspend (String?) -> Result<String>)? = if (
             accounts != null && graph.connect != null && accounts.googleConfigured

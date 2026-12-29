@@ -7,6 +7,8 @@ import win.milmanart.xmusic.audio.dsp.EqProfile
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.TrackArtist
 import win.milmanart.xmusic.innertube.YouTubeAccountInfo
+import win.milmanart.xmusic.player.FolderStatus
+import win.milmanart.xmusic.player.SaveIssue
 
 /**
  * The one typed contract between the shared Compose UI and a desktop host (Wave 2a).
@@ -30,12 +32,23 @@ data class DesktopUiBindings(
     val folder: DesktopFolderActions? = null,
 )
 
-/** Desktop downloads-folder actions; null keeps the legacy downloads UI. */
+/**
+ * Desktop downloads-folder actions and sanitized state; null keeps the legacy downloads UI.
+ *
+ * [name] is the display basename only (never a full path). [sessionOnly]/[notice] surface persistence failures
+ * honestly without exposing any filesystem location.
+ */
 data class DesktopFolderActions(
     val choose: () -> Unit,
     val clear: () -> Unit,
     val rescan: () -> Unit,
     val setNetworkFallback: (Boolean) -> Unit,
+    val name: String? = null,
+    val status: FolderStatus = FolderStatus.NONE,
+    val networkFallback: Boolean = false,
+    val issue: SaveIssue? = null,
+    val sessionOnly: Boolean = false,
+    val notice: String? = null,
 )
 
 /** Desktop audio settings state: output devices and the 10-band equalizer profile. */
