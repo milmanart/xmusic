@@ -445,7 +445,12 @@ class DesktopDiscordCardUiTest {
         val scopes = discordSharedScopes(inv)
         assertEquals(1, scopes.size)
         assertEquals(listOf("Stable 1", "PTB 2"), scopes.single().hosts)
-        assertTrue(discordHasOverlapWarning(DesktopDiscordState(inventory = inv)))
+        assertFalse(discordHasOverlapWarning(DesktopDiscordState(inventory = inv)))
+        assertTrue(
+            discordHasOverlapWarning(
+                DesktopDiscordState(inventory = inv.copy(issues = listOf(DiscordIssue("OVERLAPPING_FILTERS")))),
+            ),
+        )
         assertTrue(discordHasOverlapWarning(DesktopDiscordState(vencordStatus = VencordStatus(
             DiscordPluginState.INSTALLED, true, DiscordFact.YES, true, null, null,
         ))))
