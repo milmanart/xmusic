@@ -36,10 +36,46 @@ try {
     Add-Type @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class XMusicWin32 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+
+    private static IntPtr best;
+    private static long bestScore;
+    private static bool Callback(IntPtr hWnd, IntPtr lParam) {
+        uint pid;
+        GetWindowThreadProcessId(hWnd, out pid);
+        if (pid != (uint)(int)lParam) return true;
+        RECT r;
+        if (!GetWindowRect(hWnd, out r)) return true;
+        long w = r.Right - r.Left;
+        long h = r.Bottom - r.Top;
+        if (w <= 0 || h <= 0) return true;
+        long score = w * h + (IsWindowVisible(hWnd) ? 1000000000L : 0);
+        if (score > bestScore) { bestScore = score; best = hWnd; }
+        return true;
+    }
+    public static IntPtr FindWindowForProcess(int processId) {
+        best = IntPtr.Zero;
+        bestScore = 0;
+        EnumWindows(Callback, new IntPtr(processId));
+        return best;
+    }
+    public static string Describe(IntPtr hWnd) {
+        var sb = new StringBuilder(512);
+        GetWindowText(hWnd, sb, sb.Capacity);
+        RECT r;
+        GetWindowRect(hWnd, out r);
+        return "hwnd=" + hWnd + " visible=" + IsWindowVisible(hWnd) + " title='" + sb + "' rect=" + (r.Right - r.Left) + "x" + (r.Bottom - r.Top);
+    }
 }
 "@
 
@@ -47,16 +83,16 @@ public static class XMusicWin32 {
     $windowDeadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $windowDeadline) {
         if ($proc.HasExited) { break }
-        $proc.Refresh()
-        if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
-            $windowHandle = $proc.MainWindowHandle
-            break
-        }
+        # Process.MainWindowHandle can stay zero for jpackage/JVM windows on hosted runners; enumerate
+        # top-level windows by PID directly.
+        $windowHandle = [XMusicWin32]::FindWindowForProcess($proc.Id)
+        if ($windowHandle -ne [IntPtr]::Zero) { break }
         Start-Sleep -Milliseconds 200
     }
 
     if ($windowHandle -ne [IntPtr]::Zero) {
-        Start-Sleep -Milliseconds 600
+        Write-Host "Found main window: $([XMusicWin32]::Describe($windowHandle))"
+        Start-Sleep -Milliseconds 800
         $rect = New-Object XMusicWin32+RECT
         if ([XMusicWin32]::GetWindowRect($windowHandle, [ref]$rect)) {
             $width = $rect.Right - $rect.Left
@@ -65,8 +101,15 @@ public static class XMusicWin32 {
             if ($width -gt 0 -and $height -gt 0) {
                 $bmp = New-Object System.Drawing.Bitmap($width, $height)
                 $graphics = [System.Drawing.Graphics]::FromImage($bmp)
+                $captured = $false
                 try {
-                    $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size($width, $height)))
+                    $hdc = $graphics.GetHdc()
+                    try { $captured = [XMusicWin32]::PrintWindow($windowHandle, $hdc, 2) } finally { $graphics.ReleaseHdc($hdc) }
+                    if (-not $captured) {
+                        Write-Warning "PrintWindow returned false; falling back to CopyFromScreen"
+                        $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size($width, $height)))
+                        $captured = $true
+                    }
                     $bmp.Save($screenshotPath, [System.Drawing.Imaging.ImageFormat]::Png)
                 } finally {
                     $graphics.Dispose()
@@ -75,7 +118,7 @@ public static class XMusicWin32 {
             }
         }
     } else {
-        Write-Warning "MainWindowHandle was not observed before timeout"
+        Write-Warning "No top-level window for pid=$($proc.Id) was observed before timeout"
     }
 
     if (-not $proc.WaitForExit(30000)) {
