@@ -33,5 +33,9 @@ subprojects {
     tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
         if (xcoreDir != null) systemProperty("xmusic.xcore.dir", xcoreDir)
         if (smtcDir != null) systemProperty("xmusic.smtc.dir", smtcDir)
+        // Product/owner test environment is a Russian Windows locale; tests that switch language explicitly
+        // still use Lang.set("en"/"ru"). Keep system-locale defaults deterministic on English hosted runners.
+        systemProperty("user.language", "ru")
+        systemProperty("user.country", "RU")
     }
 }

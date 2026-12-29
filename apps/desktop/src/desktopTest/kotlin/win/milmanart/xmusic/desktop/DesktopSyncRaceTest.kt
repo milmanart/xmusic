@@ -395,11 +395,16 @@ class DesktopSyncRaceTest {
                 assertFalse(s2.historyEnabled(), "persisted opt-out survives restart")
                 assertFalse(s2.status.value.enabled)
                 assertEquals(scope, s2.sqliteStore!!.activeScope())
+                // Capture the trace before reconnecting: the service automatically runs the erase reconciler
+                // when the session becomes ready, so it can complete before an explicit syncPrefsOnce() call.
+                val traceBefore = broker.trace().size
                 val t2 = pairAndBind(s2, se2.client)
                 assertEquals(scope, assertNotNull(desktopScope("ep-erase", t2.accountId, t2.deviceId)))
-                val traceBefore = broker.trace().size
                 s2.syncPrefsOnce()
-                assertNull(s2.sqliteStore!!.pending(scope), "pending clear row must be reconciled while off")
+                assertTrue(
+                    awaitTrue(4_000) { s2.sqliteStore!!.pending(scope) == null && s2.confirmedErase.value == gen },
+                    "pending clear row must be reconciled while off",
+                )
                 assertFalse(s2.status.value.pending)
                 assertEquals(gen, s2.confirmedErase.value)
                 assertFalse(s2.historyEnabled(), "reconciliation must not turn history on")
