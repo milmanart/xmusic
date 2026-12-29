@@ -229,15 +229,17 @@ private fun runDesktopApp(
             if (lock == null) {
                 proceed = false
             } else {
+                var acquireError: Throwable? = null
                 val acquired: Boolean? = try {
                     lock.tryAcquire()
                 } catch (t: Throwable) {
+                    acquireError = t
                     null
                 }
                 when (acquired) {
                     null -> {
                         runCatching { lock.close() }
-                        showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"), t)
+                        showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"), acquireError)
                         exitCode = 1
                         proceed = false
                     }
