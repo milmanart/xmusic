@@ -6883,6 +6883,8 @@ static bool write_test_media_dir(const std::wstring& dir) {
 }
 #endif
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
 #if defined(_WIN32)
     {
         std::wstring media_dir;
@@ -6906,64 +6908,64 @@ int main() {
 #else
     setenv("XCORE_TEST_NO_DEVICE", "1", 1);
 #endif
-    test_requirement_flag_semantics();
-    test_intervals();
-    test_bytestore();
-    test_pcmstore();
-    test_pcmstore_immutable_blocks();
-    test_xf_track_lifetime();
-    test_webm();
-    test_track_seek();
-    test_mid_cluster_lag();
-    test_evicted_bytes_refetch();
-    test_host_track();
-    test_mixer_rules();
-    test_tap_capture();
-    test_tap_concurrent_restart();
-    test_device_notification_suppresses_deliberate_stop();
-    test_host_handoff();
-    test_eq_fir_flat_and_gain_accuracy();
-    test_eq_fir_crossfade_no_click();
-    test_eq_fir_rejects_invalid_taps();
-    test_silent_watchdog_reopens_and_caps();
-    test_wasapi_latency_formula_and_cache();
-    test_silent_watchdog_blocked_callback_cap_and_retry();
-    test_eq_generation_seek_no_stale();
-    test_eq_live_toggle_handoff();
-    test_eq_rapid_toggle_race();
-    test_output_device_change_rollback();
-    test_engine_create_destroy_repeated();
-    test_resampler_evidence();
-    test_mp4_progressive_ranges();
-    test_mp4_fragment_ranges();
-    test_mp4_invalid_tables();
-    test_engine_foreign_tracks();
-    test_w3a_fix2_parser();
-    test_w3a_fix3_track();
-    test_w3a_fix3_parser();
-    test_mp4_fragment_integrity();
-    test_mp4_sparse_co64();
+    std::printf("RUN test_requirement_flag_semantics\n"); std::fflush(stdout); test_requirement_flag_semantics();
+    std::printf("RUN test_intervals\n"); std::fflush(stdout); test_intervals();
+    std::printf("RUN test_bytestore\n"); std::fflush(stdout); test_bytestore();
+    std::printf("RUN test_pcmstore\n"); std::fflush(stdout); test_pcmstore();
+    std::printf("RUN test_pcmstore_immutable_blocks\n"); std::fflush(stdout); test_pcmstore_immutable_blocks();
+    std::printf("RUN test_xf_track_lifetime\n"); std::fflush(stdout); test_xf_track_lifetime();
+    std::printf("RUN test_webm\n"); std::fflush(stdout); test_webm();
+    std::printf("RUN test_track_seek\n"); std::fflush(stdout); test_track_seek();
+    std::printf("RUN test_mid_cluster_lag\n"); std::fflush(stdout); test_mid_cluster_lag();
+    std::printf("RUN test_evicted_bytes_refetch\n"); std::fflush(stdout); test_evicted_bytes_refetch();
+    std::printf("RUN test_host_track\n"); std::fflush(stdout); test_host_track();
+    std::printf("RUN test_mixer_rules\n"); std::fflush(stdout); test_mixer_rules();
+    std::printf("RUN test_tap_capture\n"); std::fflush(stdout); test_tap_capture();
+    std::printf("RUN test_tap_concurrent_restart\n"); std::fflush(stdout); test_tap_concurrent_restart();
+    std::printf("RUN test_device_notification_suppresses_deliberate_stop\n"); std::fflush(stdout); test_device_notification_suppresses_deliberate_stop();
+    std::printf("RUN test_host_handoff\n"); std::fflush(stdout); test_host_handoff();
+    std::printf("RUN test_eq_fir_flat_and_gain_accuracy\n"); std::fflush(stdout); test_eq_fir_flat_and_gain_accuracy();
+    std::printf("RUN test_eq_fir_crossfade_no_click\n"); std::fflush(stdout); test_eq_fir_crossfade_no_click();
+    std::printf("RUN test_eq_fir_rejects_invalid_taps\n"); std::fflush(stdout); test_eq_fir_rejects_invalid_taps();
+    std::printf("RUN test_silent_watchdog_reopens_and_caps\n"); std::fflush(stdout); test_silent_watchdog_reopens_and_caps();
+    std::printf("RUN test_wasapi_latency_formula_and_cache\n"); std::fflush(stdout); test_wasapi_latency_formula_and_cache();
+    std::printf("RUN test_silent_watchdog_blocked_callback_cap_and_retry\n"); std::fflush(stdout); test_silent_watchdog_blocked_callback_cap_and_retry();
+    std::printf("RUN test_eq_generation_seek_no_stale\n"); std::fflush(stdout); test_eq_generation_seek_no_stale();
+    std::printf("RUN test_eq_live_toggle_handoff\n"); std::fflush(stdout); test_eq_live_toggle_handoff();
+    std::printf("RUN test_eq_rapid_toggle_race\n"); std::fflush(stdout); test_eq_rapid_toggle_race();
+    std::printf("RUN test_output_device_change_rollback\n"); std::fflush(stdout); test_output_device_change_rollback();
+    std::printf("RUN test_engine_create_destroy_repeated\n"); std::fflush(stdout); test_engine_create_destroy_repeated();
+    std::printf("RUN test_resampler_evidence\n"); std::fflush(stdout); test_resampler_evidence();
+    std::printf("RUN test_mp4_progressive_ranges\n"); std::fflush(stdout); test_mp4_progressive_ranges();
+    std::printf("RUN test_mp4_fragment_ranges\n"); std::fflush(stdout); test_mp4_fragment_ranges();
+    std::printf("RUN test_mp4_invalid_tables\n"); std::fflush(stdout); test_mp4_invalid_tables();
+    std::printf("RUN test_engine_foreign_tracks\n"); std::fflush(stdout); test_engine_foreign_tracks();
+    std::printf("RUN test_w3a_fix2_parser\n"); std::fflush(stdout); test_w3a_fix2_parser();
+    std::printf("RUN test_w3a_fix3_track\n"); std::fflush(stdout); test_w3a_fix3_track();
+    std::printf("RUN test_w3a_fix3_parser\n"); std::fflush(stdout); test_w3a_fix3_parser();
+    std::printf("RUN test_mp4_fragment_integrity\n"); std::fflush(stdout); test_mp4_fragment_integrity();
+    std::printf("RUN test_mp4_sparse_co64\n"); std::fflush(stdout); test_mp4_sparse_co64();
 #if defined(_WIN32)
-    test_cached_probe_short_path_aliases();
+    std::printf("RUN test_cached_probe_short_path_aliases\n"); std::fflush(stdout); test_cached_probe_short_path_aliases();
 #endif
-    test_media_probe_native();
-    test_mf_unavailable();
-    test_aac_seek_and_drain();
+    std::printf("RUN test_media_probe_native\n"); std::fflush(stdout); test_media_probe_native();
+    std::printf("RUN test_mf_unavailable\n"); std::fflush(stdout); test_mf_unavailable();
+    std::printf("RUN test_aac_seek_and_drain\n"); std::fflush(stdout); test_aac_seek_and_drain();
 #if defined(_WIN32)
-    test_w3a_fix3_decode();
+    std::printf("RUN test_w3a_fix3_decode\n"); std::fflush(stdout); test_w3a_fix3_decode();
 #endif
-    test_aac_decode_only_silence();
-    test_aac_long_edit_preload();
-    test_aac_unproven_duration();
-    test_aac_fix2_decode();
-    test_aac_mf_protocol();
-    test_opus_aac_handoff();
-    test_mf_lifecycle_50();
-    test_local_wav_flac_mp3();
-    test_local_adts_index();
-    test_ogg_opus_timeline();
-    test_ogg_vorbis_gate();
-    test_local_handoff_and_delete();
+    std::printf("RUN test_aac_decode_only_silence\n"); std::fflush(stdout); test_aac_decode_only_silence();
+    std::printf("RUN test_aac_long_edit_preload\n"); std::fflush(stdout); test_aac_long_edit_preload();
+    std::printf("RUN test_aac_unproven_duration\n"); std::fflush(stdout); test_aac_unproven_duration();
+    std::printf("RUN test_aac_fix2_decode\n"); std::fflush(stdout); test_aac_fix2_decode();
+    std::printf("RUN test_aac_mf_protocol\n"); std::fflush(stdout); test_aac_mf_protocol();
+    std::printf("RUN test_opus_aac_handoff\n"); std::fflush(stdout); test_opus_aac_handoff();
+    std::printf("RUN test_mf_lifecycle_50\n"); std::fflush(stdout); test_mf_lifecycle_50();
+    std::printf("RUN test_local_wav_flac_mp3\n"); std::fflush(stdout); test_local_wav_flac_mp3();
+    std::printf("RUN test_local_adts_index\n"); std::fflush(stdout); test_local_adts_index();
+    std::printf("RUN test_ogg_opus_timeline\n"); std::fflush(stdout); test_ogg_opus_timeline();
+    std::printf("RUN test_ogg_vorbis_gate\n"); std::fflush(stdout); test_ogg_vorbis_gate();
+    std::printf("RUN test_local_handoff_and_delete\n"); std::fflush(stdout); test_local_handoff_and_delete();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }
