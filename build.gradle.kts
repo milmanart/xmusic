@@ -29,9 +29,18 @@ val smtcDir: String? = run {
     }
 }
 
+// Full-rig/LC requirement flags forwarded to every Test JVM as `xmusic.require.fullRig` /
+// `xmusic.require.lc`: -Pxmusic.require.<flag>=... or -Dxmusic.require.<flag>=... (project property wins if both are set).
+val requireFullRig: String? = providers.gradleProperty("xmusic.require.fullRig").orNull
+    ?: providers.systemProperty("xmusic.require.fullRig").orNull
+val requireLc: String? = providers.gradleProperty("xmusic.require.lc").orNull
+    ?: providers.systemProperty("xmusic.require.lc").orNull
+
 subprojects {
     tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
         if (xcoreDir != null) systemProperty("xmusic.xcore.dir", xcoreDir)
         if (smtcDir != null) systemProperty("xmusic.smtc.dir", smtcDir)
+        if (requireFullRig != null) systemProperty("xmusic.require.fullRig", requireFullRig)
+        if (requireLc != null) systemProperty("xmusic.require.lc", requireLc)
     }
 }
