@@ -93,6 +93,10 @@ public:
     bool presentation_length_exact() const;
     bool has_edit_trim() const;
     int64_t trim_origin_ticks() const;
+    // Exact source-frame presentation origin when proven by iTunSMPB sample counts, or -1.
+    int64_t trim_origin_source_frames() const;
+    // Candidate presented media frames at 48 kHz from a deferred fragmented iTunSMPB tag, or -1.
+    int64_t deferred_itun_frames48() const;
     // Ordinal (0-based AU index on the LC 1024-sample grid from media tick 0) of the last returned AU,
     // or -1 when unknown.
     int64_t last_au_ordinal() const;
