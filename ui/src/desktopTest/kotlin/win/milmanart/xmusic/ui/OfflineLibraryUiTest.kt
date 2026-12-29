@@ -171,9 +171,9 @@ class OfflineLibraryUiTest {
             onNodeWithText("Beta Song").assertExists()
             onNodeWithText("Gamma Song").assertExists()
             onNodeWithText("Delta Song").assertExists()
-            onAllNodesWithTag("offline-unavailable").assertCountEquals(1)
+            onAllNodesWithTag("offline-unavailable", useUnmergedTree = true).assertCountEquals(1)
             onNodeWithText("Недоступно — декодер для этого формата недоступен").assertExists()
-            onNodeWithTag("offline-unavailable").assertExists()
+            onNodeWithTag("offline-unavailable", useUnmergedTree = true).assertExists()
 
             // Clicking the unavailable row does not open/play it.
             onNodeWithText("Beta Song").performClick()
@@ -182,7 +182,7 @@ class OfflineLibraryUiTest {
             assertEquals(-1, player.ui.value.index)
 
             // Unavailable removal remains available.
-            onNodeWithTag("offline-remove-${beta.videoId}").performClick()
+            onNodeWithTag("offline-remove-${beta.videoId}", useUnmergedTree = true).performClick()
             waitForIdle()
             assertEquals(listOf(beta.videoId), downloads.removed)
 
@@ -202,7 +202,7 @@ class OfflineLibraryUiTest {
             onNodeWithText("Delta Song").assertExists()
             onNodeWithText("Alpha Song").assertDoesNotExist()
             onNodeWithText("Gamma Song").assertDoesNotExist()
-            onAllNodesWithTag("offline-unavailable").assertCountEquals(1)
+            onAllNodesWithTag("offline-unavailable", useUnmergedTree = true).assertCountEquals(1)
             onNodeWithText("Beta Song").performClick()
             waitForIdle()
             assertEquals(
@@ -223,7 +223,7 @@ class OfflineLibraryUiTest {
             onNodeWithText("Gamma Song").assertExists()
             onNodeWithText("Alpha Song").assertExists()
             onNodeWithText("Beta Song").assertDoesNotExist()
-            onAllNodesWithTag("offline-unavailable").assertCountEquals(0)
+            onAllNodesWithTag("offline-unavailable", useUnmergedTree = true).assertCountEquals(0)
             onNodeWithText("Alpha Song").performClick()
             waitUntil(timeoutMillis = 5_000) {
                 player.ui.value.queueContext == "downloads" &&
@@ -307,6 +307,7 @@ class OfflineLibraryUiTest {
             onNodeWithText("Delta Song").performClick()
             waitUntil(timeoutMillis = 5_000) {
                 player.ui.value.queueContext == "downloads" &&
+                    player.ui.value.index == 3 &&
                     player.ui.value.queue.map { it.videoId } ==
                     listOf(alpha.videoId, beta.videoId, gamma.videoId, delta.videoId)
             }
