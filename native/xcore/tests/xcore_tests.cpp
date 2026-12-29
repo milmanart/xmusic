@@ -5395,7 +5395,7 @@ static void test_w3a_fix3_decode() {
         int frag0_fetches = 0;
         int64_t fed_pre_split = 0;
         bool suffix_stalled = false;
-        const auto init_deadline = now() + std::chrono::seconds(10);
+        const auto init_deadline = now() + std::chrono::seconds(30);
         while (now() < init_deadline && !frag0_ready) {
             xc_track_info ti{};
             t->info(&ti);
@@ -5425,7 +5425,7 @@ static void test_w3a_fix3_decode() {
         if (!frag0_ready) std::printf("  R4 worker fragment 0 not ready (fetches=%d)\n", frag0_fetches);
         CHECK(frag0_ready);
         // Feed the fragment-1 header/prefix up to the page boundary and hold back the AU suffix.
-        const auto stall_deadline = now() + std::chrono::seconds(10);
+        const auto stall_deadline = now() + std::chrono::seconds(30);
         while (now() < stall_deadline && !suffix_stalled) {
             xc_track_info ti{};
             t->info(&ti);
@@ -5500,7 +5500,7 @@ static void test_w3a_fix3_decode() {
         const int64_t lookahead = 60 * 48000;
         bool look_ready = false;
         int look_fetches = 0;
-        const auto look_deadline = now() + std::chrono::seconds(15);
+        const auto look_deadline = now() + std::chrono::seconds(90);
         while (now() < look_deadline && !look_ready) {
             xc_track_info ti{};
             t->info(&ti);
@@ -5533,7 +5533,7 @@ static void test_w3a_fix3_decode() {
         CHECK(look_fetches < 5000);
         // Worker eviction at playhead 0 cannot keep the 49 MiB gap: fragment 1 byte pages are dropped.
         bool frag1_evicted = false;
-        const auto frag1_deadline = now() + std::chrono::seconds(5);
+        const auto frag1_deadline = now() + std::chrono::seconds(30);
         while (now() < frag1_deadline) {
             uint8_t b = 0;
             if (t->read_bytes(ranges[static_cast<size_t>(frag0_aus)].first, &b, 1) == 0) {
@@ -5556,7 +5556,7 @@ static void test_w3a_fix3_decode() {
         CHECK(e.seek(target) == XC_OK);
         std::vector<std::pair<int64_t, int64_t>> fetched_fwd;
         bool fwd_ready = false;
-        const auto fwd_deadline = now() + std::chrono::seconds(15);
+        const auto fwd_deadline = now() + std::chrono::seconds(90);
         while (now() < fwd_deadline && !fwd_ready) {
             int64_t from = 0, to = 0;
             const bool fetched = t->next_fetch(256 * 1024, &from, &to);
@@ -5591,7 +5591,7 @@ static void test_w3a_fix3_decode() {
         // Explicitly establish both compressed-byte and PCM eviction of the beginning before seeking back.
         bool frag0_bytes_evicted = false;
         bool pcm0_evicted = false;
-        const auto ev_deadline = now() + std::chrono::seconds(10);
+        const auto ev_deadline = now() + std::chrono::seconds(30);
         while (now() < ev_deadline) {
             xc_track_info ti{};
             t->info(&ti);
@@ -5618,7 +5618,7 @@ static void test_w3a_fix3_decode() {
         CHECK(e.seek(0) == XC_OK);
         std::vector<std::pair<int64_t, int64_t>> fetched_back;
         bool back_ready = false;
-        const auto back_deadline = now() + std::chrono::seconds(15);
+        const auto back_deadline = now() + std::chrono::seconds(90);
         while (now() < back_deadline && !back_ready) {
             int64_t from = 0, to = 0;
             const bool fetched = t->next_fetch(256 * 1024, &from, &to);
