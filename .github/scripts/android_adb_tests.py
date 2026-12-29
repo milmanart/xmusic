@@ -98,6 +98,15 @@ class AdbTester:
         # The emulator has a hardware keyboard; never raise the soft IME (SearchPage autofocus) because it
         # overlays/insets the bottom rail, and sending BACK to dismiss it on API 36 closes MainActivity.
         self.shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "0", check=False)
+        # Belt and braces: disable every installed IME so autofocus cannot open a soft keyboard overlay.
+        ime_ids = [
+            line.strip()
+            for line in self.shell("ime", "list", "-s", check=False).splitlines()
+            if line.strip()
+        ]
+        for ime_id in ime_ids:
+            self.shell("ime", "disable", ime_id, check=False)
+        self.log("Disabled IMEs: " + (", ".join(ime_ids) if ime_ids else "none listed"))
         self.shell("wm", "dismiss-keyguard", check=False)
         self.shell("svc", "power", "stayon", "true", check=False)
         self.log("Emulator booted: " + self.shell("getprop", "ro.build.version.release", check=False))
