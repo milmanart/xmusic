@@ -86,8 +86,10 @@ jobs:
           org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
           systemProp.javax.net.ssl.trustStoreType=PKCS12
           EOF
-          ./gradlew --console=plain --stacktrace \
+          bash ./gradlew --console=plain --stacktrace \
+            compileAndroidMain \
             testAndroidHostTest \
+            :apps:android:testDebugUnitTest \
             :apps:android:assembleDebug
 
       - name: Start Android emulator
@@ -115,9 +117,9 @@ jobs:
         run: |
           set -euo pipefail
           ADB="$ANDROID_HOME/platform-tools/adb"
-          "$ADB" wait-for-device
+          timeout 180s "$ADB" wait-for-device
           deadline=$((SECONDS + 720))
-          until [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+          until [ "$(timeout 20s "$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
             if [ "$SECONDS" -ge "$deadline" ]; then
               echo "Emulator did not finish booting"
               tail -n 160 results/emulator.log || true
@@ -125,12 +127,12 @@ jobs:
             fi
             sleep 3
           done
-          "$ADB" shell input keyevent 82 || true
-          "$ADB" shell settings put global window_animation_scale 0 || true
-          "$ADB" shell settings put global transition_animation_scale 0 || true
-          "$ADB" shell settings put global animator_duration_scale 0 || true
-          "$ADB" shell wm dismiss-keyguard || true
-          "$ADB" shell svc power stayon true || true
+          timeout 20s "$ADB" shell input keyevent 82 || true
+          timeout 20s "$ADB" shell settings put global window_animation_scale 0 || true
+          timeout 20s "$ADB" shell settings put global transition_animation_scale 0 || true
+          timeout 20s "$ADB" shell settings put global animator_duration_scale 0 || true
+          timeout 20s "$ADB" shell wm dismiss-keyguard || true
+          timeout 20s "$ADB" shell svc power stayon true || true
           "$ADB" devices -l
 
       - name: Run ADB application tests
@@ -146,11 +148,11 @@ jobs:
         run: |
           mkdir -p results
           ADB="$ANDROID_HOME/platform-tools/adb"
-          "$ADB" logcat -d -v threadtime > results/logcat-full.txt 2>/dev/null || true
-          "$ADB" shell dumpsys window > results/dumpsys-window-final.txt 2>/dev/null || true
-          "$ADB" shell dumpsys activity activities > results/dumpsys-activities-final.txt 2>/dev/null || true
           if [ -f results/emulator.pid ]; then
-            "$ADB" emu kill >/dev/null 2>&1 || true
+            timeout 25s "$ADB" logcat -d -v threadtime > results/logcat-full.txt 2>/dev/null || true
+            timeout 20s "$ADB" shell dumpsys window > results/dumpsys-window-final.txt 2>/dev/null || true
+            timeout 20s "$ADB" shell dumpsys activity activities > results/dumpsys-activities-final.txt 2>/dev/null || true
+            timeout 15s "$ADB" emu kill >/dev/null 2>&1 || true
             kill "$(cat results/emulator.pid)" >/dev/null 2>&1 || true
           fi
           if [ -f results/summary.txt ]; then

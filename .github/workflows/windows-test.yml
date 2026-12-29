@@ -79,13 +79,31 @@ jobs:
           $dirs = @((Split-Path $cmake), (Split-Path $ninja)) | Select-Object -Unique
           foreach ($dir in $dirs) { $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8 }
 
-      - name: Build native xcore, run native tests and build SMTC bridge
-        shell: cmd
+      - name: Restore pinned legacy mobile reference
+        shell: pwsh
         run: |
-          call native\xcore\scripts\build_windows.cmd
-          if errorlevel 1 exit /b 1
-          call native\win_smtc\scripts\build_windows.cmd
-          if errorlevel 1 exit /b 1
+          git fetch --depth=1 origin legacy/mobile
+          if ($LASTEXITCODE -ne 0) { throw "git fetch legacy/mobile failed" }
+          New-Item -ItemType Directory -Force old | Out-Null
+          git worktree add --detach old/xmusic-mobile FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git worktree add old/xmusic-mobile failed" }
+          git -C old/xmusic-mobile rev-parse HEAD
+
+      - name: Run mobile manifest gates
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\test-sync-mobile.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\sync-mobile.ps1 -Mode Check
+          exit $LASTEXITCODE
+
+      - name: Build native xcore, run native tests and build SMTC bridge
+        shell: pwsh
+        run: |
+          cmd.exe /d /s /c "call native\xcore\scripts\build_windows.cmd"
+          if ($LASTEXITCODE -ne 0) { throw "native xcore build/tests failed (exit $LASTEXITCODE)" }
+          cmd.exe /d /s /c "call native\win_smtc\scripts\build_windows.cmd"
+          if ($LASTEXITCODE -ne 0) { throw "win_smtc build failed (exit $LASTEXITCODE)" }
 
       - name: Run desktop tests, JNI smoke and build EXE app image
         shell: pwsh
