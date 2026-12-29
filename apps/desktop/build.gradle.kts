@@ -104,6 +104,11 @@ compose.desktop {
         if (isWindowsHost) {
             jvmArgs.add("-Djavax.net.ssl.trustStoreType=Windows-ROOT")
         }
+        nativeDistributions {
+            // jpackage trims the runtime; SunMSCAPI (Windows-ROOT trust store configured above) is not detected
+            // automatically and must be part of the image on Windows.
+            if (isWindowsHost) modules("jdk.crypto.mscapi")
+        }
     }
 }
 
