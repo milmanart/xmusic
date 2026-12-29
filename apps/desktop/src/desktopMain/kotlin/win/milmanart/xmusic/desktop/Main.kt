@@ -1039,8 +1039,20 @@ internal fun loadWindowIcon(): Painter? = runCatching {
 internal fun configureWindowsTrustStore() {
     if (DesktopOs.current() != DesktopOs.WINDOWS) return
     val key = "javax.net.ssl.trustStoreType"
-    if (System.getProperty(key).isNullOrBlank()) {
-        System.setProperty(key, "Windows-ROOT")
+    val current = System.getProperty(key)?.trim().orEmpty()
+    if (current.isNotEmpty() && !current.equals("Windows-ROOT", ignoreCase = true)) return
+    val available = try {
+        java.security.KeyStore.getInstance("Windows-ROOT").load(null, null)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+    if (available) {
+        if (current.isEmpty()) System.setProperty(key, "Windows-ROOT")
+    } else if (current.equals("Windows-ROOT", ignoreCase = true)) {
+        // Trimmed packaged runtimes can lack jdk.crypto.mscapi: fall back to the default trust store instead of
+        // failing every HTTPS client (and startup) with "Windows-ROOT not found".
+        System.clearProperty(key)
     }
 }
 
