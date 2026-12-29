@@ -656,11 +656,11 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
         val signerChain = helper.WTHelperGetProvSignerFromChain(provider, 0, 0, 0) ?: return null
         val providerCertPtr = helper.WTHelperGetProvCertFromChain(signerChain, 0) ?: return null
         val providerCert = CryptProviderCert()
-        providerCert.useMemory(providerCertPtr)
+        providerCert.attachMemory(providerCertPtr)
         providerCert.read()
         val certPtr = providerCert.pCert ?: return null
         val cert = CertContext()
-        cert.useMemory(certPtr)
+        cert.attachMemory(certPtr)
         cert.read()
         val subject = certificateName(certPtr, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0) ?: return null
         val issuer = certificateName(certPtr, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_NAME_ISSUER_FLAG) ?: return null
@@ -693,6 +693,7 @@ private fun fileTimeToEpochMs(fileTime: Long): Long = fileTime / 10_000L - 11_64
 internal class CryptProviderCert : Structure() {
     @JvmField var cbStruct: Int = 0
     @JvmField var pCert: Pointer? = null
+    fun attachMemory(ptr: Pointer) { useMemory(ptr) }
 }
 
 @Structure.FieldOrder("dwCertEncodingType", "pbCertEncoded", "cbCertEncoded", "pCertInfo", "hCertStore")
@@ -702,6 +703,7 @@ internal class CertContext : Structure() {
     @JvmField var cbCertEncoded: Int = 0
     @JvmField var pCertInfo: Pointer? = null
     @JvmField var hCertStore: Pointer? = null
+    fun attachMemory(ptr: Pointer) { useMemory(ptr) }
 }
 
 @Structure.FieldOrder("cbStruct", "pcwszFilePath", "hFile", "pgKnownSubject")
