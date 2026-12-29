@@ -1,0 +1,144 @@
+name: windows-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Build EXE, run desktop tests, smoke launch and upload artifacts
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          architecture: x64
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Locate Visual Studio toolchain
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+          $instances = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = $null
+          foreach ($inst in $instances) {
+            $candidate = Join-Path $inst "VC\Auxiliary\Build\vcvars64.bat"
+            if (Test-Path $candidate) { $vcvars = $candidate; break }
+          }
+          if (-not $vcvars) { throw "vcvars64.bat not found under: $instances" }
+          Write-Host "Using vcvars: $vcvars"
+          "XCORE_VCVARS=$vcvars" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Locate CMake and Ninja
+        shell: pwsh
+        run: |
+          $cmake = (Get-Command cmake.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          $ninja = (Get-Command ninja.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          $searchDirs = @()
+          if ($env:ANDROID_HOME) {
+            $androidCmake = Join-Path $env:ANDROID_HOME "cmake"
+            if (Test-Path $androidCmake) {
+              $searchDirs += (Get-ChildItem -Directory $androidCmake -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "bin" })
+            }
+          }
+          $searchDirs += @(
+            "C:\Program Files\CMake\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          )
+          if (-not $cmake -or -not $ninja) {
+            foreach ($dir in $searchDirs) {
+              if ((Test-Path (Join-Path $dir "cmake.exe")) -and (Test-Path (Join-Path $dir "ninja.exe"))) {
+                if (-not $cmake) { $cmake = Join-Path $dir "cmake.exe" }
+                if (-not $ninja) { $ninja = Join-Path $dir "ninja.exe" }
+                break
+              }
+              if (-not $cmake -and (Test-Path (Join-Path $dir "cmake.exe"))) { $cmake = Join-Path $dir "cmake.exe" }
+              if (-not $ninja -and (Test-Path (Join-Path $dir "ninja.exe"))) { $ninja = Join-Path $dir "ninja.exe" }
+            }
+          }
+          if (-not $cmake) { throw "cmake.exe not found" }
+          if (-not $ninja) { throw "ninja.exe not found" }
+          Write-Host "cmake=$cmake"
+          Write-Host "ninja=$ninja"
+          $dirs = @((Split-Path $cmake), (Split-Path $ninja)) | Select-Object -Unique
+          foreach ($dir in $dirs) { $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8 }
+
+      - name: Build native xcore, run native tests and build SMTC bridge
+        shell: cmd
+        run: |
+          call native\xcore\scripts\build_windows.cmd
+          if errorlevel 1 exit /b 1
+          call native\win_smtc\scripts\build_windows.cmd
+          if errorlevel 1 exit /b 1
+
+      - name: Run desktop tests, JNI smoke and build EXE app image
+        shell: pwsh
+        run: |
+          .\gradlew.bat --console=plain --stacktrace `
+            desktopTest `
+            :audio:jniSmoke `
+            :apps:desktop:stageDesktopRuntime `
+            :apps:desktop:verifyDesktopArgfile `
+            :apps:desktop:createDistributable
+
+      - name: Package EXE app image
+        shell: pwsh
+        run: |
+          $exes = @(Get-ChildItem -Path "apps/desktop/build/compose/binaries" -Recurse -Filter "*.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch 'unins' })
+          if ($exes.Count -eq 0) { throw "No packaged EXE found under apps/desktop/build/compose/binaries" }
+          $exe = $exes | Sort-Object { ($_.FullName -split '\\').Count } | Select-Object -First 1
+          $imageDir = $exe.Directory.FullName
+          Write-Host "EXE=$($exe.FullName)"
+          Write-Host "IMAGE_DIR=$imageDir"
+          "APP_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "APP_IMAGE_DIR=$imageDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force results | Out-Null
+          Copy-Item "native\xcore\build\windows-x64\xcore.dll" $imageDir -Force
+          if (Test-Path "native\win_smtc\build\windows-x64\win_smtc.dll") {
+            Copy-Item "native\win_smtc\build\windows-x64\win_smtc.dll" $imageDir -Force
+          }
+          Compress-Archive -Path (Join-Path $imageDir "*") -DestinationPath "results\xmusic-windows-app-image.zip" -Force
+          Get-Item "results\xmusic-windows-app-image.zip" | Format-List FullName, Length
+
+      - name: Launch EXE smoke test and capture screenshot
+        shell: pwsh
+        run: |
+          ./.github/scripts/windows-smoke.ps1 -ExePath "$env:APP_EXE" -OutDir "results"
+
+      - name: Upload test results, screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmusic-windows-results
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            results/**
+            **/build/test-results/**/*.xml
+            **/build/reports/tests/**
+
+      - name: Upload Windows EXE app image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmusic-windows-app
+          if-no-files-found: warn
+          retention-days: 14
+          path: results/xmusic-windows-app-image.zip

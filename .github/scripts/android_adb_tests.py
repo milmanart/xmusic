@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""ADB-driven smoke/UI tests for the xMusic Android debug APK on an emulator.
+
+The script is intentionally dependency-free (stdlib only) so it can run on a clean
+GitHub-hosted runner. It installs the APK, launches MainActivity, drives the main
+navigation through UI Automator, records screenshots/UI dumps/logcat and fails on
+crashes or missing screens.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PACKAGE = "win.milmanart.xmusic"
+ACTIVITY = "win.milmanart.xmusic/.app.MainActivity"
+
+NAV_LABELS = {
+    "home": ["Home", "Главная"],
+    "search": ["Search", "Поиск"],
+    "library": ["Library", "Библиотека"],
+    "settings": ["Settings", "Настройки"],
+}
+
+
+class AdbTester:
+    def __init__(self, apk: Path, out_dir: Path, adb: str) -> None:
+        self.apk = apk
+        self.out_dir = out_dir
+        self.adb = adb
+        self.steps: list[str] = []
+        self.command_log: list[str] = []
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+    def log(self, message: str) -> None:
+        line = f"[{time.strftime('%H:%M:%S')}] {message}"
+        print(line, flush=True)
+        self.steps.append(line)
+        self.write_summary()
+
+    def write_summary(self) -> None:
+        (self.out_dir / "summary.txt").write_text("\n".join(self.steps) + "\n", encoding="utf-8")
+
+    def run(self, *args: str, timeout: int = 120, binary: bool = False, check: bool = True):
+        cmd = [self.adb, *args]
+        self.command_log.append("$ " + " ".join(cmd))
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            self.command_log.append(f"TIMEOUT after {timeout}s: {' '.join(cmd)}")
+            (self.out_dir / "adb-commands.log").write_text("\n".join(self.command_log) + "\n", encoding="utf-8")
+            raise RuntimeError(f"ADB command timed out after {timeout}s: {' '.join(cmd)}") from exc
+        if binary:
+            out = proc.stdout
+            tail = proc.stderr.decode("utf-8", "replace")[-1000:]
+        else:
+            out = proc.stdout.decode("utf-8", "replace")
+            tail = proc.stderr.decode("utf-8", "replace")[-1000:]
+        if proc.returncode != 0:
+            self.command_log.append(
+                f"exit={proc.returncode} stdout={out[-1500:] if not binary else '<binary>'} stderr={tail}"
+            )
+        (self.out_dir / "adb-commands.log").write_text("\n".join(self.command_log) + "\n", encoding="utf-8")
+        if check and proc.returncode != 0:
+            raise RuntimeError(
+                f"ADB command failed ({proc.returncode}): {' '.join(cmd)}\n"
+                f"stdout: {out[-1500:] if not binary else '<binary>'}\nstderr: {tail}"
+            )
+        return out
+
+    def shell(self, *args: str, timeout: int = 60, check: bool = True) -> str:
+        return self.run("shell", *args, timeout=timeout, check=check).strip()
+
+    def wait_for_boot(self, timeout_s: int = 600) -> None:
+        self.log("Waiting for emulator boot")
+        self.run("wait-for-device", timeout=180)
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            boot = self.shell("getprop", "sys.boot_completed", check=False)
+            if boot == "1":
+                pm = self.shell("pm", "path", "android", check=False)
+                if pm:
+                    break
+            time.sleep(3)
+        else:
+            raise RuntimeError("Emulator did not report sys.boot_completed=1 in time")
+        self.shell("input", "keyevent", "82", check=False)
+        for key in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+            self.shell("settings", "put", "global", key, "0", check=False)
+        self.shell("wm", "dismiss-keyguard", check=False)
+        self.shell("svc", "power", "stayon", "true", check=False)
+        self.log("Emulator booted: " + self.shell("getprop", "ro.build.version.release", check=False))
+
+    def install(self) -> None:
+        if not self.apk.is_file():
+            raise RuntimeError(f"APK not found: {self.apk}")
+        self.log(f"Installing APK ({self.apk.stat().st_size} bytes): {self.apk}")
+        out = self.run("install", "-r", "-t", str(self.apk), timeout=240)
+        self.log("Install result: " + " ".join(out.split())[-400:])
+        if "Success" not in out:
+            raise RuntimeError(f"APK install did not report Success: {out[-1000:]}")
+
+    def launch(self) -> None:
+        self.log("Launching MainActivity")
+        self.run("logcat", "-c", check=False)
+        out = self.shell("am", "start", "-W", "-n", ACTIVITY, timeout=90)
+        self.log("Launch output: " + " | ".join(line.strip() for line in out.splitlines() if line.strip()))
+        if "Status: ok" not in out and "Complete" not in out:
+            raise RuntimeError(f"MainActivity did not start successfully:\n{out}")
+        time.sleep(2.0)
+        self.assert_process_alive()
+
+    def pid(self) -> str:
+        return self.shell("pidof", PACKAGE, check=False)
+
+    def assert_process_alive(self) -> None:
+        pid = self.pid()
+        if not pid:
+            raise RuntimeError(f"xMusic process is not running ({PACKAGE})")
+        self.log(f"Process alive: {PACKAGE} pid={pid}")
+
+    def screenshot(self, name: str) -> None:
+        data = self.run("exec-out", "screencap", "-p", timeout=60, binary=True)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError(f"screencap did not return a PNG for {name} (got {len(data)} bytes)")
+        path = self.out_dir / f"{name}.png"
+        path.write_bytes(data)
+        if len(data) < 10_000:
+            raise RuntimeError(f"Screenshot {name} is unexpectedly small ({len(data)} bytes)")
+        self.log(f"Screenshot saved: {path.name} ({len(data)} bytes)")
+
+    def dump_ui(self, name: str, attempts: int = 8) -> list[dict]:
+        last_error = ""
+        for attempt in range(1, attempts + 1):
+            out = self.shell("uiautomator", "dump", "/sdcard/window.xml", timeout=45, check=False)
+            if "dumped" in out.lower() and "error" not in out.lower():
+                xml = self.run("exec-out", "cat", "/sdcard/window.xml", timeout=45, binary=True, check=False)
+                try:
+                    root = ET.fromstring(xml)
+                    nodes = self._parse_nodes(root)
+                    if nodes:
+                        (self.out_dir / f"ui-{name}.xml").write_bytes(xml)
+                        lines = []
+                        for n in nodes:
+                            lines.append(
+                                f"{n['class']} text={n['text']!r} desc={n['content-desc']!r} "
+                                f"id={n['resource-id']!r} bounds={n['bounds']}"
+                            )
+                        (self.out_dir / f"ui-{name}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                        return nodes
+                    last_error = "UI dump had no nodes"
+                except ET.ParseError as exc:
+                    last_error = f"XML parse error: {exc}"
+            else:
+                last_error = out
+            time.sleep(1.0)
+        raise RuntimeError(f"uiautomator dump {name} failed after {attempts} attempts: {last_error}")
+
+    @staticmethod
+    def _parse_nodes(root: ET.Element) -> list[dict]:
+        nodes = []
+        for element in root.iter("node"):
+            attrs = element.attrib
+            text = (attrs.get("text") or "").strip()
+            desc = (attrs.get("content-desc") or "").strip()
+            rid = (attrs.get("resource-id") or "").strip()
+            cls = (attrs.get("class") or "").strip()
+            bounds = (attrs.get("bounds") or "").strip()
+            match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", bounds)
+            box = tuple(int(v) for v in match.groups()) if match else None
+            if text or desc or rid:
+                nodes.append(
+                    {
+                        "text": text,
+                        "content-desc": desc,
+                        "resource-id": rid,
+                        "class": cls,
+                        "bounds": bounds,
+                        "box": box,
+                    }
+                )
+        return nodes
+
+    @staticmethod
+    def _find_by_labels(nodes: list[dict], labels: list[str]) -> dict | None:
+        wanted = {label.casefold() for label in labels}
+        for node in nodes:
+            if not node["box"]:
+                continue
+            for field in ("text", "content-desc"):
+                value = node[field].strip()
+                if not value:
+                    continue
+                folded = value.casefold()
+                if folded in wanted:
+                    return node
+                # Compose bottom navigation can expose "Search, tab 2 of 4".
+                if any(folded.startswith(label.casefold() + ",") for label in labels):
+                    return node
+        return None
+
+    def tap_node(self, node: dict, label: str) -> None:
+        left, top, right, bottom = node["box"]
+        x = (left + right) // 2
+        y = (top + bottom) // 2
+        self.log(f"Tapping {label} at ({x},{y}) box={node['bounds']}")
+        self.shell("input", "tap", str(x), str(y))
+        time.sleep(1.5)
+        self.assert_process_alive()
+
+    def dismiss_first_run_dialog(self) -> bool:
+        nodes = self.dump_ui("launch")
+        all_text = " ".join((n["text"] + " " + n["content-desc"]) for n in nodes)
+        if "noise cancelling" not in all_text.casefold() and "шумоподавление" not in all_text.casefold():
+            return False
+        self.log("First-run Focus module dialog detected; answering No")
+        button = self._find_by_labels(nodes, ["No", "Нет"])
+        if button is None:
+            raise RuntimeError("Focus module dialog is shown but its No button was not found")
+        self.tap_node(button, "Focus dialog No")
+        return True
+
+    def wait_for_nav(self, timeout_s: int = 15) -> list[dict]:
+        deadline = time.time() + timeout_s
+        last_nodes: list[dict] = []
+        while time.time() < deadline:
+            nodes = self.dump_ui("ready")
+            last_nodes = nodes
+            labels_found = sum(1 for labels in NAV_LABELS.values() if self._find_by_labels(nodes, labels))
+            if labels_found >= 3:
+                return nodes
+            time.sleep(1.0)
+        texts = sorted({(n["text"], n["content-desc"]) for n in last_nodes if n["text"] or n["content-desc"]})
+        raise RuntimeError(f"Main navigation not found in UI dump. Visible nodes: {texts[:80]}")
+
+    def tap_nav(self, key: str, name: str) -> None:
+        labels = NAV_LABELS[key]
+        nodes = self.dump_ui(name)
+        node = self._find_by_labels(nodes, labels)
+        if node is None:
+            # Retry once after a short idle period; Compose may still be settling.
+            time.sleep(2.0)
+            nodes = self.dump_ui(name)
+            node = self._find_by_labels(nodes, labels)
+        if node is None:
+            texts = sorted({(n["text"], n["content-desc"]) for n in nodes if n["text"] or n["content-desc"]})
+            raise RuntimeError(f"Navigation item {labels} not found. Visible nodes: {texts[:80]}")
+        self.tap_node(node, "/".join(labels))
+
+    def check_focus(self, name: str) -> None:
+        dump = self.shell("dumpsys", "activity", "activities", check=False)
+        (self.out_dir / f"activities-{name}.txt").write_text(dump, encoding="utf-8")
+        if "win.milmanart.xmusic/.app.MainActivity" not in dump and "win.milmanart.xmusic" not in dump:
+            raise RuntimeError("MainActivity is no longer in the activity stack")
+        if "ANR in win.milmanart.xmusic" in dump or "Application Not Responding" in dump:
+            raise RuntimeError("ANR detected for xMusic")
+
+    def check_logcat(self) -> None:
+        logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=90)
+        (self.out_dir / "logcat.txt").write_text(logcat, encoding="utf-8")
+        if "Process: win.milmanart.xmusic" in logcat:
+            raise RuntimeError("FATAL EXCEPTION for win.milmanart.xmusic found in logcat")
+        if "ANR in win.milmanart.xmusic" in logcat:
+            raise RuntimeError("ANR for win.milmanart.xmusic found in logcat")
+        self.log("Logcat clean: no xMusic crash or ANR")
+
+    def capture_failure_artifacts(self) -> None:
+        try:
+            (self.out_dir / "failure-screenshot.png").write_bytes(
+                subprocess.run([self.adb, "exec-out", "screencap", "-p"], capture_output=True, timeout=45).stdout
+            )
+        except Exception:
+            pass
+        try:
+            self.shell("uiautomator", "dump", "/sdcard/failure.xml", timeout=30, check=False)
+            xml = self.run("exec-out", "cat", "/sdcard/failure.xml", timeout=30, binary=True, check=False)
+            (self.out_dir / "ui-failure.xml").write_bytes(xml)
+        except Exception:
+            pass
+        try:
+            logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=60, check=False)
+            (self.out_dir / "logcat-failure.txt").write_text(logcat, encoding="utf-8")
+        except Exception:
+            pass
+
+    def run_all(self) -> None:
+        self.write_summary()
+        self.wait_for_boot()
+        self.install()
+        self.launch()
+        self.check_focus("launch")
+        self.screenshot("01-launch")
+
+        if self.dismiss_first_run_dialog():
+            self.check_focus("after-dialog")
+        else:
+            self.log("First-run Focus dialog not shown")
+
+        nodes = self.wait_for_nav()
+        self.log("Main navigation labels found: " + ", ".join(
+            key for key, labels in NAV_LABELS.items() if self._find_by_labels(nodes, labels)
+        ))
+        self.screenshot("02-home")
+
+        self.tap_nav("search", "03-search")
+        self.screenshot("04-search")
+        self.check_focus("search")
+
+        self.tap_nav("library", "05-library")
+        self.screenshot("06-library")
+        self.check_focus("library")
+
+        self.tap_nav("settings", "07-settings")
+        self.screenshot("08-settings")
+        self.check_focus("settings")
+
+        self.tap_nav("home", "09-home-again")
+        self.screenshot("10-home-again")
+        self.check_focus("home")
+
+        self.assert_process_alive()
+        self.check_logcat()
+        self.log("PASS: all ADB UI steps completed")
+
+
+def resolve_adb() -> str:
+    explicit = os.environ.get("ADB")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    found = shutil.which("adb")
+    if found:
+        return found
+    android_home = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
+    candidate = Path(android_home) / "platform-tools" / "adb"
+    if candidate.is_file():
+        return str(candidate)
+    raise RuntimeError("adb not found in PATH or ANDROID_HOME/platform-tools")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apk", required=True, type=Path)
+    parser.add_argument("--out-dir", required=True, type=Path)
+    args = parser.parse_args()
+
+    tester = AdbTester(args.apk, args.out_dir, resolve_adb())
+    try:
+        tester.run_all()
+        return 0
+    except Exception as exc:
+        tester.log(f"FAIL: {exc}")
+        tester.capture_failure_artifacts()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
