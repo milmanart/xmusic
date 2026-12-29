@@ -597,12 +597,16 @@ bool OggPacketReader::load_page(int64_t page_offset) {
         failed_ = true;
         return false;
     }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    local_test_ogg_page_loaded();
+#endif
     return true;
 }
 
 bool OggPacketReader::reset_anchor(const OggSeekAnchor& a) {
     if (a.page_offset < 0 || a.page_offset >= file_size_ || a.segment_offset < 0 || a.body_offset < 0 ||
-        a.page_end > file_size_ || a.page_end <= a.body_offset || a.segment_offset > a.body_offset) {
+        a.page_end > file_size_ || a.page_end <= a.body_offset || a.segment_offset > a.body_offset ||
+        a.segment_offset + static_cast<int64_t>(a.segment_count) > a.body_offset) {
         failed_ = true;
         return false;
     }
@@ -618,7 +622,7 @@ bool OggPacketReader::reset_anchor(const OggSeekAnchor& a) {
     body_offset_ = a.body_offset;
     body_len_ = static_cast<uint32_t>(a.page_end - a.body_offset);
     page_end_ = a.page_end;
-    flags_ = 0;  // anchors always begin a fresh (non-continued) packet
+    flags_ = 0;  // an anchor is a fresh packet start (page start or mid-page after a completed packet)
     seg_ = 0;
     body_pos_ = 0;
     packet_index_ = a.packet_index;
@@ -777,19 +781,29 @@ LocalStatus ogg_validate_opus(LocalReader& reader, OggStream& stream, OggOpusInf
         int64_t page_last_dur = 0;
         bool open_at_end = false;
 
-        // Sparse seek anchor: only a non-continued page whose first packet is audio (index >= 2).
+        // Sparse seek anchors: a page start that begins a fresh audio packet (non-continued page), or any
+        // fresh packet start inside a continued page after the continued packet completes. Anchors carry the
+        // actual lacing/body offsets of that packet so seeking never replays from page zero or backs up over
+        // all continued pages.
+        auto add_anchor = [&](int64_t page_offset, int64_t segment_offset, int64_t body_offset, int64_t page_end,
+                              uint16_t segment_count, int64_t sample, int64_t packet_index) -> bool {
+            if (!stream.anchors.empty() && sample - stream.anchors.back().sample < kAnchorSpacing) return true;
+            if (stream.anchors.size() >= kMaxAnchors) return false;
+            OggSeekAnchor a;
+            a.page_offset = page_offset;
+            a.segment_offset = segment_offset;
+            a.body_offset = body_offset;
+            a.page_end = page_end;
+            a.segment_count = segment_count;
+            a.sample = sample;
+            a.packet_index = packet_index;
+            stream.anchors.push_back(a);
+            return true;
+        };
         if (!continued && completed_before >= 2 && page.nsegs > 0) {
-            if (stream.anchors.empty() || cumulative_before - stream.anchors.back().sample >= kAnchorSpacing) {
-                if (stream.anchors.size() >= kMaxAnchors) return LocalStatus::Invalid;
-                OggSeekAnchor a;
-                a.page_offset = page.offset;
-                a.segment_offset = page.offset + 27;
-                a.body_offset = page.body_offset;
-                a.page_end = page.offset + page.page_size;
-                a.segment_count = static_cast<uint16_t>(page.nsegs);
-                a.sample = cumulative_before;
-                a.packet_index = completed_before;
-                stream.anchors.push_back(a);
+            if (!add_anchor(page.offset, page.offset + 27, page.body_offset, page.offset + page.page_size,
+                            static_cast<uint16_t>(page.nsegs), cumulative_before, completed_before)) {
+                return LocalStatus::Invalid;
             }
         }
 
@@ -833,6 +847,16 @@ LocalStatus ogg_validate_opus(LocalReader& reader, OggStream& stream, OggOpusInf
                     page_last_dur = ns;
                     last_dur = ns;
                     cur_packet.clear();
+                    // The next segment (if any) begins a new packet; record a sparse anchor at its exact
+                    // segment/body offsets even when this page itself is a continued page.
+                    if (i + 1 < page.nsegs) {
+                        if (!add_anchor(page.offset, page.offset + 27 + static_cast<int64_t>(i + 1),
+                                        page.body_offset + static_cast<int64_t>(body_index),
+                                        page.offset + page.page_size,
+                                        static_cast<uint16_t>(page.nsegs - (i + 1)), cumulative, completed + 1)) {
+                            return LocalStatus::Invalid;
+                        }
+                    }
                 } else if (packet_idx == 0) {
                     // OpusHead already validated; must be page 0 alone (first_page_completed == 1).
                 }
@@ -869,9 +893,11 @@ LocalStatus ogg_validate_opus(LocalReader& reader, OggStream& stream, OggOpusInf
                 }
                 if (origin < 0) return LocalStatus::Invalid;
             }
+            // Compare the already normalized granule against cumulative (both non-negative <= INT64_MAX, so
+            // the subtraction cannot overflow); origin + cumulative would overflow for crafted extreme origins.
             const int64_t norm = page.granule - origin;
             if (!eos) {
-                if (page.granule != origin + cumulative) return LocalStatus::Invalid;
+                if (norm != cumulative) return LocalStatus::Invalid;
             } else {
                 if (norm < 0 || norm > cumulative) return LocalStatus::Invalid;
                 if (!origin_derived_here) {

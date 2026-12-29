@@ -17,16 +17,6 @@ import kotlin.test.fail
  * xcore_tests executable controlled by XMUSIC_TEST_MEDIA_DIR.
  */
 class XCoreDecoderProbeTest {
-    private fun requirementFlag(property: String, envName: String): Boolean {
-        fun truthy(v: String?): Boolean =
-            v != null && (v.equals("true", ignoreCase = true) || v == "1")
-        return truthy(System.getProperty(property)) || truthy(System.getenv(envName))
-    }
-
-    private fun fullRigRequired(): Boolean =
-        requirementFlag("xmusic.require.fullRig", "XMUSIC_REQUIRE_FULL_RIG") ||
-            requirementFlag("xmusic.require.lc", "XMUSIC_REQUIRE_LC")
-
     private fun xcoreDir(): File {
         val rawDir = System.getProperty("xmusic.xcore.dir")?.trim()?.takeIf { it.isNotEmpty() }
             ?: fail(
@@ -67,13 +57,8 @@ class XCoreDecoderProbeTest {
         val pb = ProcessBuilder(cmd)
         if (work != null) pb.directory(work)
         pb.environment().putAll(env)
-        // M10/G: forward each effective full-rig requirement to the native fixture/mode child process.
-        if (requirementFlag("xmusic.require.fullRig", "XMUSIC_REQUIRE_FULL_RIG")) {
-            pb.environment()["XMUSIC_REQUIRE_FULL_RIG"] = "1"
-        }
-        if (requirementFlag("xmusic.require.lc", "XMUSIC_REQUIRE_LC")) {
-            pb.environment()["XMUSIC_REQUIRE_LC"] = "1"
-        }
+        // Propagate normalized full-rig/LC requirements to native children (fixture writer/suites).
+        applyNativeRequirementEnvironment(pb.environment())
         pb.redirectErrorStream(true)
         val log = Files.createTempFile("xmusic-w3a-proc-", ".log")
         pb.redirectOutput(log.toFile())

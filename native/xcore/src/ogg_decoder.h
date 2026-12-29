@@ -11,16 +11,17 @@
 
 namespace xc {
 
-// Sparse binary-searchable seek anchor: a page offset that begins a fresh packet (not continued), the file
-// offsets of its lacing table and packet body, its page length, the normalized cumulative decoded 48 kHz
-// sample count before that page, and its first packet index. Keeping the offsets avoids rescanning from page
-// zero or backing up over continued pages on seek.
+// Sparse binary-searchable seek anchor: a fresh packet start (page start on a non-continued page, or a
+// segment start inside a continued page after the continued packet completes), with the exact lacing/body
+// offsets of that packet, its page end, the normalized cumulative decoded 48 kHz sample count before that
+// packet, and its first packet index. Keeping the offsets avoids rescanning from page zero or backing up over
+// continued pages on seek.
 struct OggSeekAnchor {
-    int64_t page_offset = 0;
-    int64_t segment_offset = 0;  // page_offset + 27
-    int64_t body_offset = 0;     // segment_offset + segment_count
-    int64_t page_end = 0;        // body_offset + body_len
-    uint16_t segment_count = 0;
+    int64_t page_offset = 0;     // start of the containing Ogg page
+    int64_t segment_offset = 0;  // absolute offset of the packet's first lacing byte
+    int64_t body_offset = 0;     // absolute offset of the packet's first body byte
+    int64_t page_end = 0;        // end of the containing page (body_offset + remaining page body bytes)
+    uint16_t segment_count = 0;  // lacing entries from segment_offset to the end of the page
     int64_t sample = 0;
     int64_t packet_index = 0;
 };

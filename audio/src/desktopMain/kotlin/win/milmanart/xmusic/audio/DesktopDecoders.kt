@@ -45,6 +45,58 @@ const val LOCAL_ERROR_RUNTIME: Int = -2
 class LocalDecoderException(message: String) : Exception(message)
 
 /**
+ * Full-rig/lc requirement flag normalization shared by the desktop tests and native child-process launchers.
+ * Every supported source is ORed: a false/0 value in one source never suppresses a true/1 value in another.
+ * The two flags are aliases for the full acceptance gate (matching native full_rig_required() OR semantics).
+ */
+internal fun requirementFlagTruthy(value: String?): Boolean {
+    val v = value?.trim() ?: return false
+    return v == "1" || v.equals("true", ignoreCase = true)
+}
+
+internal fun requirementFlagsRequired(
+    fullRigProp: String?,
+    lcProp: String?,
+    fullRigEnv: String?,
+    lcEnv: String?,
+): Boolean = requirementFlagTruthy(fullRigProp) || requirementFlagTruthy(lcProp) ||
+    requirementFlagTruthy(fullRigEnv) || requirementFlagTruthy(lcEnv)
+
+internal fun fullRigRequired(): Boolean = requirementFlagsRequired(
+    System.getProperty("xmusic.require.fullRig"),
+    System.getProperty("xmusic.require.lc"),
+    System.getenv("XMUSIC_REQUIRE_FULL_RIG"),
+    System.getenv("XMUSIC_REQUIRE_LC"),
+)
+
+/**
+ * Child-process environment propagation for the native xcore_tests fixture writer/suites. Returns the
+ * requirement env entries ("1" normalized) or an empty map for explicit reduced mode (all sources false/unset).
+ */
+internal fun nativeRequirementEnvironment(
+    fullRigProp: String?,
+    lcProp: String?,
+    fullRigEnv: String?,
+    lcEnv: String?,
+): Map<String, String> {
+    if (!requirementFlagsRequired(fullRigProp, lcProp, fullRigEnv, lcEnv)) return emptyMap()
+    return mapOf("XMUSIC_REQUIRE_FULL_RIG" to "1", "XMUSIC_REQUIRE_LC" to "1")
+}
+
+internal fun applyNativeRequirementEnvironment(
+    env: MutableMap<String, String>,
+    fullRigProp: String? = System.getProperty("xmusic.require.fullRig"),
+    lcProp: String? = System.getProperty("xmusic.require.lc"),
+    fullRigEnv: String? = System.getenv("XMUSIC_REQUIRE_FULL_RIG"),
+    lcEnv: String? = System.getenv("XMUSIC_REQUIRE_LC"),
+): Boolean {
+    val required = nativeRequirementEnvironment(fullRigProp, lcProp, fullRigEnv, lcEnv)
+    if (required.isEmpty()) return false
+    env.putAll(required)
+    return true
+}
+
+/**
  * Seam over the JNI `trackCreateCached` symbol. A stale DLL that lacks the symbol throws LinkageError; the
  * missing-symbol latch disables local cached-track creation for the process without crashing and reports null.
  */

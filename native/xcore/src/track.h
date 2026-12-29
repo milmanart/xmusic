@@ -73,9 +73,15 @@ public:
     bool is_adts_local() const { return is_local() && local_is_adts_.load(std::memory_order_acquire); }
     bool needs_aac_context() const { return is_mp4() || is_adts_local(); }
     bool belongs_to(const std::shared_ptr<Shared>& sh) const { return sh_.get() == sh.get(); }
+    // Seek/assignment generation: bumped by Engine control changes and local decoder work snapshots it so
+    // obsolete seeks/reads abort and stale results are rejected before publication/eviction.
+    uint64_t op_generation() const { return op_generation_.load(std::memory_order_acquire); }
+    void bump_op_generation() { op_generation_.fetch_add(1, std::memory_order_acq_rel); }
 
     // ---- network / control side (any thread) ----
     int feed(int64_t offset, const uint8_t* data, size_t len);
+    // Non-mutating preflight matching feed()'s argument/kind/extent/error ordering (JNI chunked feed).
+    int feed_preflight(int64_t offset, size_t len);
     bool next_fetch(int32_t max_len, int64_t* from, int64_t* to);
     void set_fetch_limit_ms(int64_t ms) { fetch_limit_ms_.store(ms, std::memory_order_relaxed); }
     void info(xc_track_info* out);
@@ -93,6 +99,8 @@ public:
     // owned by Engine::decoder_main (Track never stores a COM pointer).
     bool decode_some(int64_t from, int64_t to, int max_packets, DecoderContext* ctx = nullptr);
     void evict(int64_t cursor);
+    // Evict only when no seek/assignment superseded expected_gen; stale callers must not evict the new window.
+    bool evict_if_generation(int64_t cursor, uint64_t expected_gen);
 
     // ---- Focus host: no engine and no audio callback ----
     // Decodes toward [from, to) on the calling thread; returns the first sample in [from, to) still missing
@@ -211,6 +219,7 @@ private:
     std::unique_ptr<LocalTrackState> local_;
     std::atomic<bool> local_is_adts_{false};
     std::atomic<bool> cancel_prepare_{false};
+    std::atomic<uint64_t> op_generation_{0};
 };
 
 }  // namespace xc

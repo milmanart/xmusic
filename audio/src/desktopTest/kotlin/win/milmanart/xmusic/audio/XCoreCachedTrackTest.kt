@@ -62,14 +62,6 @@ class XCoreCachedTrackTest {
         assertFalse(Files.exists(root), "cleanup left files behind under $root")
     }
 
-    private fun flagTruthy(value: String?): Boolean {
-        val v = value?.trim() ?: return false
-        return v == "1" || v.equals("true", ignoreCase = true)
-    }
-
-    private fun requirementFlag(property: String, environment: String): Boolean =
-        flagTruthy(System.getProperty(property)) || flagTruthy(System.getenv(environment))
-
     private fun runFixtureWriter(media: Path, work: Path): Pair<Int, String> {
         val exe = File(xcoreDir(), "xcore_tests.exe")
         assertTrue(exe.isFile, "xcore fixture writer is missing at ${exe.absolutePath}")
@@ -77,14 +69,9 @@ class XCoreCachedTrackTest {
         pb.directory(work.toFile())
         val env = pb.environment()
         env["XMUSIC_TEST_MEDIA_DIR"] = media.toString()
-        // Forward Gradle M10's JVM system properties into the native child so its full-rig/LC gates run
-        // under the same requirement as this test JVM.
-        if (requirementFlag("xmusic.require.fullRig", "XMUSIC_REQUIRE_FULL_RIG")) {
-            env["XMUSIC_REQUIRE_FULL_RIG"] = "1"
-        }
-        if (requirementFlag("xmusic.require.lc", "XMUSIC_REQUIRE_LC")) {
-            env["XMUSIC_REQUIRE_LC"] = "1"
-        }
+        // Forward normalized full-rig/LC requirements (system property OR inherited env) into the native
+        // child so its fixture writer and acceptance gates run under the same requirement as this test JVM.
+        applyNativeRequirementEnvironment(env)
         pb.redirectErrorStream(true)
         val log = Files.createTempFile("xmusic-w3g-proc-", ".log")
         pb.redirectOutput(log.toFile())
@@ -159,11 +146,19 @@ class XCoreCachedTrackTest {
             val engine = createAudioEngine()
             try {
                 val mask = probeDesktopDecoders(engine)
+                val requireFull = fullRigRequired()
                 assertTrue((mask and WAV) != 0, "WAV bit must be advertised: mask=$mask")
                 assertTrue((mask and FLAC) != 0, "FLAC bit must be advertised: mask=$mask")
                 assertTrue((mask and MP3) != 0, "MP3 bit must be advertised: mask=$mask")
                 assertTrue((mask and OGG_OPUS) != 0, "Ogg Opus bit must be advertised: mask=$mask")
                 assertEquals(0, mask and MP4_HE, "HE stays disabled: mask=$mask")
+                if (requireFull) {
+                    val fullMask = WEBM_OPUS or MP4_LC or ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
+                    assertEquals(
+                        fullMask, mask and fullMask,
+                        "full-rig acceptance requires every local/MF/WebM capability bit: mask=$mask",
+                    )
+                }
 
                 // Unicode private cache file: valid WAV creates its usual XCoreTrack without any range fetch.
                 val track = createCachedAudioTrack(engine, wav, wavSize, WAV)
@@ -211,6 +206,11 @@ class XCoreCachedTrackTest {
                 for (c in cases) {
                     val fileSize = Files.size(c.file)
                     if ((mask and c.bit) == 0) {
+                        if (requireFull) {
+                            fail(
+                                "full-rig acceptance requires kind bit ${c.bit} (${c.file.fileName}); mask=$mask",
+                            )
+                        }
                         // Contract (G4/G17): a compiled runtime-unavailable kind (ADTS without MF, or Vorbis
                         // on a reduced/stale backend) either throws synchronously when the build/export lacks
                         // it, or returns a handle whose preparation publishes a typed async runtime/unsupported
@@ -363,6 +363,7 @@ class XCoreCachedTrackTest {
             repeat(20) { round ->
                 val track = createCachedAudioTrack(engine, wav, wavSize, WAV)
                 val start = CountDownLatch(1)
+                val firstLiveOp = CountDownLatch(1)
                 val done = AtomicBoolean(false)
                 val errors = Collections.synchronizedList(ArrayList<Throwable>())
                 val worker = Thread({
@@ -371,7 +372,10 @@ class XCoreCachedTrackTest {
                         var i = 0
                         while (!done.get() || i < 100) {
                             when (i % 4) {
-                                0 -> track.info()
+                                0 -> {
+                                    track.info()
+                                    firstLiveOp.countDown()
+                                }
                                 1 -> track.nextFetch(4096)
                                 2 -> track.id
                                 else -> track.origRead(0, ShortArray(64 * 2), 64)
@@ -385,6 +389,12 @@ class XCoreCachedTrackTest {
                 }, "xcore-cached-track-race-$round")
                 worker.start()
                 start.countDown()
+                // Require a live-handle operation before release: otherwise a fast release can win before
+                // the worker ever touches the handle and the race assertion becomes vacuous.
+                assertTrue(
+                    firstLiveOp.await(5, TimeUnit.SECONDS),
+                    "worker performed no live-handle operation before release in round $round",
+                )
                 track.release()
                 done.set(true)
                 worker.join(5_000)
@@ -550,6 +560,99 @@ class XCoreCachedTrackTest {
             shutdownAudioEngine()
             deleteTree(work)
         }
+    }
+
+    @Test
+    fun trackFeedPreflightRejectsInvalidRangesWithoutMutation() {
+        requireNativeLibrary()
+        val os = System.getProperty("os.name").orEmpty()
+        if (!os.contains("Win", ignoreCase = true)) {
+            println("SKIP chunked trackFeed JNI test: Windows fixture writer only")
+            return
+        }
+        val work = Files.createTempDirectory("xmusic-w3g-feed-")
+        val media = Files.createDirectories(work.resolve("feed-测试"))
+        try {
+            generateFixtures(media, work)
+            val webm = Files.readAllBytes(media.resolve("tone_opus.webm"))
+            val exactSize = 300_000L
+            val exact = ByteArray(exactSize.toInt())
+            System.arraycopy(webm, 0, exact, 0, minOf(webm.size, exact.size))
+            val engine = XCoreNative.engineCreate(48_000, 0)
+            assertTrue(engine != 0L, "engineCreate failed")
+            try {
+                // Exact-fit request spanning two 256 KiB chunks is accepted (preflight must not reject it).
+                val exactTrack = XCoreNative.trackCreate(engine, exactSize, 0L)
+                assertTrue(exactTrack != 0L)
+                try {
+                    assertEquals(0, XCoreNative.trackFeed(exactTrack, 0L, exact, 0, exact.size))
+                    val info = LongArray(11)
+                    XCoreNative.trackInfo(exactTrack, info)
+                    assertTrue(info[0] != 0L, "exact-fit WebM feed must become header-ready: ${info.toList()}")
+                    assertEquals(0L, info[1], "exact-fit WebM feed error: ${info.toList()}")
+                    assertEquals(exactSize, info[8], "exact-fit WebM resident bytes: ${info.toList()}")
+                } finally {
+                    XCoreNative.trackRelease(exactTrack)
+                }
+                fun assertInvalidLeavesState(contentLen: Long, offset: Long, off: Int, len: Int, label: String) {
+                    val t = XCoreNative.trackCreate(engine, contentLen, 0L)
+                    assertTrue(t != 0L, "$label: trackCreate failed")
+                    try {
+                        val data = ByteArray(off + len) { 0x5A.toByte() }
+                        val rc = XCoreNative.trackFeed(t, offset, data, off, len)
+                        assertEquals(-1, rc, "$label must be rejected as XC_ERR_ARG")
+                        val info = LongArray(11)
+                        XCoreNative.trackInfo(t, info)
+                        assertEquals(0L, info[0], "$label mutated headerReady: ${info.toList()}")
+                        assertEquals(0L, info[1], "$label mutated error state: ${info.toList()}")
+                        assertEquals(0L, info[8], "$label mutated residency: ${info.toList()}")
+                    } finally {
+                        XCoreNative.trackRelease(t)
+                    }
+                }
+                // 262,145 bytes into a 262,144-byte track: previously ingested the first chunk before rejecting.
+                assertInvalidLeavesState(262_144L, 0L, 0, 262_145, "exact-fit plus one")
+                // Oversized by one byte across the 256 KiB chunk boundary.
+                assertInvalidLeavesState(300_000L, 0L, 0, 300_001, "oversized across chunk boundary")
+                // Nonzero offset whose first chunk fits but whose total extent exceeds the track.
+                assertInvalidLeavesState(300_000L, 1_000L, 0, 299_001, "oversized nonzero offset")
+                // Extreme jlong offset must be rejected by overflow preflight without mutating state.
+                assertInvalidLeavesState(300_000L, Long.MAX_VALUE, 0, 1, "Long.MAX_VALUE offset")
+                assertInvalidLeavesState(300_000L, Long.MAX_VALUE - 10, 0, 64, "near-MAX offset overflow")
+            } finally {
+                XCoreNative.engineDestroy(engine)
+            }
+        } finally {
+            deleteTree(work)
+            shutdownAudioEngine()
+        }
+    }
+
+    @Test
+    fun requirementFlagsNormalizeOrAndPropagate() {
+        assertFalse(requirementFlagTruthy(null))
+        assertFalse(requirementFlagTruthy("0"))
+        assertFalse(requirementFlagTruthy("false"))
+        assertTrue(requirementFlagTruthy("1"))
+        assertTrue(requirementFlagTruthy(" TRUE "))
+        // Conflicting sources: one false/0 source must never suppress a true source.
+        assertTrue(requirementFlagsRequired("0", "false", "1", "0"))
+        assertTrue(requirementFlagsRequired("false", "0", "0", "TRUE"))
+        assertTrue(requirementFlagsRequired("true", "0", "false", null))
+        assertFalse(requirementFlagsRequired("0", "false", null, "0"))
+        // Property-only invocation propagates normalized requirement env to the native child.
+        val propertyOnly = nativeRequirementEnvironment("true", null, null, null)
+        assertEquals(mapOf("XMUSIC_REQUIRE_FULL_RIG" to "1", "XMUSIC_REQUIRE_LC" to "1"), propertyOnly)
+        // Explicit reduced mode (all sources false/unset) propagates nothing and leaves env untouched.
+        val reduced = nativeRequirementEnvironment(null, "0", "false", null)
+        assertTrue(reduced.isEmpty(), "reduced mode must not set requirement env: $reduced")
+        val env = mutableMapOf("KEEP" to "value")
+        assertFalse(applyNativeRequirementEnvironment(env, "0", "false", null, null))
+        assertEquals(mapOf("KEEP" to "value"), env)
+        assertTrue(applyNativeRequirementEnvironment(env, null, "1", "0", null))
+        assertEquals("1", env["XMUSIC_REQUIRE_FULL_RIG"])
+        assertEquals("1", env["XMUSIC_REQUIRE_LC"])
+        assertEquals("value", env["KEEP"])
     }
 
     @Test
