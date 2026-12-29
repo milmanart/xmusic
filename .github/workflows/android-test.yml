@@ -80,8 +80,16 @@ jobs:
             find "$HOME" "$ANDROID_HOME" -maxdepth 5 -iname "$AVD_NAME*" 2>/dev/null || true
             exit 1
           fi
+          AVD_CONFIG="$ANDROID_AVD_HOME/$AVD_NAME.avd/config.ini"
+          if grep -q '^disk.dataPartition.size=' "$AVD_CONFIG" 2>/dev/null; then
+            sed -i -E 's/^disk\.dataPartition\.size=.*/disk.dataPartition.size=1024M/' "$AVD_CONFIG"
+          else
+            echo 'disk.dataPartition.size=1024M' >> "$AVD_CONFIG"
+          fi
           echo "=== AVD ==="
           ls -la "$ANDROID_AVD_HOME"
+          grep -E 'disk.dataPartition.size|image.sysdir' "$AVD_CONFIG" || true
+          df -h "$HOME" "$ANDROID_AVD_HOME" || true
 
           echo "=== /dev/kvm ==="
           ls -l /dev/kvm || true
