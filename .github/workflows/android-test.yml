@@ -195,8 +195,15 @@ jobs:
         timeout-minutes: 15
         shell: bash
         run: |
+          set -euo pipefail
+          APK_FILE="$(ls artifacts/*.apk 2>/dev/null | head -n 1 || true)"
+          if [ -z "$APK_FILE" ]; then
+            echo "Built APK was not preserved in artifacts/"
+            exit 1
+          fi
+          echo "Using APK: $APK_FILE"
           python3 .github/scripts/android_adb_tests.py \
-            --apk apps/android/build/outputs/apk/debug/android-debug.apk \
+            --apk "$APK_FILE" \
             --out-dir results
 
       - name: Collect logs and stop emulator
