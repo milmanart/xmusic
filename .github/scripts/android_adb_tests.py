@@ -280,7 +280,9 @@ class AdbTester:
             raise RuntimeError(
                 f"MainActivity is not the resumed activity ({name}). Resumed lines: {resumed[:5]}"
             )
-        if "ANR in win.milmanart.xmusic" in dump or "Application Not Responding" in dump:
+        # Only xMusic's own ANR matters here. A cold emulator can surface "Application Not Responding"
+        # dialogs for system packages (systemui, gms, phone) that appear in the same activity dump.
+        if "ANR in win.milmanart.xmusic" in dump or "Application Not Responding: win.milmanart.xmusic" in dump:
             raise RuntimeError("ANR detected for xMusic")
 
     def assert_page_markers(self, name: str, required_any: list[list[str]]) -> None:
