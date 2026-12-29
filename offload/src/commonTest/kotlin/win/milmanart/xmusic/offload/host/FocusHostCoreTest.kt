@@ -592,7 +592,9 @@ class FocusHostCoreTest {
             assertEquals(1, h.core.peers)
             assertTrue(h.messages("host.state").isNotEmpty(), "host.state on open")
             assertTrue(h.messages("host.state").first().strOf("t") == "host.state")
-            waitUntil(what = "the idle peer is closed") { h.link.closed.value }
+            // closePeerLocked() closes the link before removing the peer/counting it out: wait for both.
+            waitUntil(what = "the idle peer is closed") { h.link.closed.value && h.core.peers == 0 }
+            assertTrue(h.link.closed.value)
             assertEquals(0, h.core.peers)
 
             val second = HostTestLink()
@@ -600,8 +602,9 @@ class FocusHostCoreTest {
             h.awaitLoop()
             assertEquals(1, h.core.peers)
             second.state.value = LinkState.FAILED
-            waitUntil(what = "a failed link is dropped") { h.core.peers == 0 }
+            waitUntil(what = "a failed link is dropped") { second.closed.value && h.core.peers == 0 }
             assertTrue(second.closed.value)
+            assertEquals(0, h.core.peers)
         } finally {
             h.close()
         }
