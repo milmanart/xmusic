@@ -15,9 +15,6 @@ jobs:
     name: Build EXE, run desktop tests, smoke launch and upload artifacts
     runs-on: windows-latest
     timeout-minutes: 75
-    env:
-      TEMP: ${{ runner.temp }}
-      TMP: ${{ runner.temp }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -115,6 +112,9 @@ jobs:
 
       - name: Build native xcore, run native tests and build SMTC bridge
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           cmd.exe /d /s /c "call native\xcore\scripts\build_windows.cmd"
           if ($LASTEXITCODE -ne 0) { throw "native xcore build/tests failed (exit $LASTEXITCODE)" }
@@ -123,6 +123,9 @@ jobs:
 
       - name: Run desktop tests, JNI smoke and build EXE app image
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           .\gradlew.bat --console=plain --stacktrace `
             desktopTest `
