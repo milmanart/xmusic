@@ -94,7 +94,19 @@ bool track_src_to_ticks(int64_t src_frames, uint32_t timescale, int64_t rate, in
     *out = qv + add;
     return true;
 }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+std::atomic<int64_t> g_track_test_peak_resident{0};
+#endif
 }  // namespace
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void track_test_reset_peak() {
+    g_track_test_peak_resident.store(0, std::memory_order_relaxed);
+}
+int64_t track_test_peak_resident() {
+    return g_track_test_peak_resident.load(std::memory_order_relaxed);
+}
+#endif
 
 Track::Track(int64_t id_, std::shared_ptr<Shared> sh, int64_t content_length, int64_t index_end, bool allow_mp4)
     : id(id_),
@@ -193,34 +205,103 @@ bool Track::fits_pages_locked(int64_t a, int64_t b) const {
     return total <= kMaxResidentBytes;
 }
 
-void Track::set_mp4_pin_locked(int64_t a, int64_t b) {
-    clear_mp4_pin_locked();
+void Track::set_fetch_pin_locked(int64_t a, int64_t b) {
+    clear_fetch_pin_locked();
     const int64_t L = bytes_.length();
     if (L <= 0) return;
     if (a < 0) a = 0;
     if (b > L) b = L;
-    if (b <= a) return;
-    if (!fits_pages_locked(a, b)) return;  // parser/decoder pins are bounded well below the cap
-    mp4_pin_from_ = a;
-    mp4_pin_to_ = b;
-    mp4_pin_valid_ = true;
+    if (b <= a || !fits_pages_locked(a, b)) return;
+    fetch_pin_from_ = a;
+    fetch_pin_to_ = b;
+    fetch_pin_valid_ = true;
 }
 
-void Track::clear_mp4_pin_locked() {
-    mp4_pin_valid_ = false;
-    mp4_pin_from_ = mp4_pin_to_ = 0;
+void Track::set_dec_pin_locked(int64_t a, int64_t b) {
+    clear_dec_pin_locked();
+    const int64_t L = bytes_.length();
+    if (L <= 0) return;
+    if (a < 0) a = 0;
+    if (b > L) b = L;
+    if (b <= a || !fits_pages_locked(a, b)) return;
+    dec_pin_from_ = a;
+    dec_pin_to_ = b;
+    dec_pin_valid_ = true;
 }
 
-void Track::note_mp4_need_locked(const Need& n) {
+void Track::clear_fetch_pin_locked() {
+    fetch_pin_valid_ = false;
+    fetch_pin_from_ = fetch_pin_to_ = 0;
+}
+
+void Track::clear_dec_pin_locked() {
+    dec_pin_valid_ = false;
+    dec_pin_from_ = dec_pin_to_ = 0;
+}
+
+bool Track::current_pins_locked(int64_t* a, int64_t* b) const {
+    const int64_t L = bytes_.length();
+    if (L <= 0 || !a || !b) return false;
+    auto clamp = [&](bool valid, int64_t in_a, int64_t in_b, int64_t* oa, int64_t* ob) -> bool {
+        if (!valid) return false;
+        int64_t x = in_a < 0 ? 0 : in_a;
+        int64_t y = in_b > L ? L : in_b;
+        if (y <= x || !fits_pages_locked(x, y)) return false;
+        *oa = x;
+        *ob = y;
+        return true;
+    };
+    int64_t fa = 0, fb = 0, da = 0, db = 0;
+    const bool fv = clamp(fetch_pin_valid_, fetch_pin_from_, fetch_pin_to_, &fa, &fb);
+    const bool dv = clamp(dec_pin_valid_, dec_pin_from_, dec_pin_to_, &da, &db);
+    if (fv && dv) {
+        const int64_t ua = std::min(fa, da);
+        const int64_t ub = std::max(fb, db);
+        if (fits_pages_locked(ua, ub)) {
+            *a = ua;
+            *b = ub;
+        } else {
+            *a = da;  // active decoder pin takes priority over speculative fetch pin
+            *b = db;
+        }
+        return true;
+    }
+    if (fv) {
+        *a = fa;
+        *b = fb;
+        return true;
+    }
+    if (dv) {
+        *a = da;
+        *b = db;
+        return true;
+    }
+    return false;
+}
+
+void Track::note_fetch_need_locked(const Need& n) {
     if (n.valid()) {
-        mp4_need_from_ = n.from;
-        mp4_need_to_ = n.to;
+        fetch_need_from_ = n.from;
+        fetch_need_to_ = n.to;
     }
     int64_t a = 0, b = 0;
     if (mp4_.active_pin(&a, &b)) {
-        set_mp4_pin_locked(a, b);
+        set_fetch_pin_locked(a, b);
     } else if (n.valid()) {
-        set_mp4_pin_locked(n.from, n.to);
+        set_fetch_pin_locked(n.from, n.to);
+    }
+}
+
+void Track::note_dec_need_locked(const Need& n) {
+    if (n.valid()) {
+        dec_need_from_ = n.from;
+        dec_need_to_ = n.to;
+    }
+    int64_t a = 0, b = 0;
+    if (mp4_.active_pin(&a, &b)) {
+        set_dec_pin_locked(a, b);
+    } else if (n.valid()) {
+        set_dec_pin_locked(n.from, n.to);
     }
 }
 
@@ -271,18 +352,38 @@ void Track::apply_feed_retention_locked(int64_t fed_a, int64_t fed_b) {
     if (fed_b > L) fed_b = L;
     const bool have_fed = fed_b > fed_a && fits_pages_locked(fed_a, fed_b);
 
-    int64_t pin_a = mp4_pin_from_, pin_b = mp4_pin_to_;
-    if (pin_a < 0) pin_a = 0;
-    if (pin_b > L) pin_b = L;
-    const bool have_pin = mp4_pin_valid_ && pin_b > pin_a && fits_pages_locked(pin_a, pin_b);
+    // H3/M1: reserve the page-rounded incoming allocation before writing; keep unrelated resident pages
+    // while there is room, and trim even when a later header parse fails.
+    int64_t new_page_bytes = 0;
+    if (fed_b > fed_a) {
+        const int64_t P = ByteStore::kPage;
+        const int64_t p0 = fed_a / P;
+        const int64_t p1 = (fed_b - 1) / P;
+        for (int64_t pi = p0; pi <= p1; ++pi) {
+            const int64_t pa = pi * P;
+            const int64_t pb = std::min<int64_t>(L, pa + P);
+            if (pb > pa && !bytes_.has(pa, pb)) new_page_bytes += (pb - pa);
+        }
+    }
+    if (bytes_.resident() + new_page_bytes <= kMaxResidentBytes) return;
 
     int64_t wa = 0, wb = 0;
     const bool have_win = mp4_playhead_window_span_locked(playhead.load(std::memory_order_relaxed), &wa, &wb);
+    int64_t pin_a = 0, pin_b = 0;
+    const bool have_pin = current_pins_locked(&pin_a, &pin_b);
 
     int64_t keep_a = 0, keep_b = 0;
     bool have_keep = false;
-    auto extend_to = [&](int64_t a, int64_t b) {
-        if (b <= a) return;
+    auto add_range = [&](int64_t a, int64_t b) {
+        if (a < 0) a = 0;
+        if (b > L) b = L;
+        if (b <= a || !fits_pages_locked(a, b)) return;
+        if (!have_keep) {
+            keep_a = a;
+            keep_b = b;
+            have_keep = true;
+            return;
+        }
         const int64_t na = std::min(keep_a, a);
         const int64_t nb = std::max(keep_b, b);
         if (fits_pages_locked(na, nb)) {
@@ -290,23 +391,9 @@ void Track::apply_feed_retention_locked(int64_t fed_a, int64_t fed_b) {
             keep_b = nb;
         }
     };
-    if (have_pin) {
-        keep_a = pin_a;
-        keep_b = pin_b;
-        have_keep = true;
-        if (have_fed) extend_to(fed_a, fed_b);
-        if (have_win) extend_to(wa, wb);
-    } else if (have_fed) {
-        // Latest fed bytes are retained unless a pinned in-progress extent needs the budget.
-        keep_a = fed_a;
-        keep_b = fed_b;
-        have_keep = true;
-        if (have_win) extend_to(wa, wb);
-    } else if (have_win) {
-        keep_a = wa;
-        keep_b = wb;
-        have_keep = true;
-    }
+    if (have_fed) add_range(fed_a, fed_b);
+    if (have_pin) add_range(pin_a, pin_b);
+    if (have_win) add_range(wa, wb);
     if (have_keep) {
         bytes_.evict_outside(keep_a, keep_b);
     } else {
@@ -320,10 +407,8 @@ void Track::apply_mp4_eviction_locked(int64_t cursor) {
     if (L <= 0) return;
     int64_t wa = 0, wb = 0;
     const bool have_win = mp4_playhead_window_span_locked(cursor, &wa, &wb);
-    int64_t pin_a = mp4_pin_from_, pin_b = mp4_pin_to_;
-    if (pin_a < 0) pin_a = 0;
-    if (pin_b > L) pin_b = L;
-    const bool have_pin = mp4_pin_valid_ && pin_b > pin_a && fits_pages_locked(pin_a, pin_b);
+    int64_t pin_a = 0, pin_b = 0;
+    const bool have_pin = current_pins_locked(&pin_a, &pin_b);
     if (have_pin) {
         int64_t ka = pin_a, kb = pin_b;
         if (have_win) {
@@ -357,9 +442,18 @@ int Track::feed(int64_t offset, const uint8_t* data, size_t len) {
         if (!error_) {
             int64_t cur = offset;
             const int64_t end = offset + len64;
+            auto sample_peak = [&]() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                const int64_t r = bytes_.resident();
+                int64_t prev = g_track_test_peak_resident.load(std::memory_order_relaxed);
+                while (r > prev && !g_track_test_peak_resident.compare_exchange_weak(
+                                       prev, r, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                }
+#endif
+            };
             while (cur < end && !error_) {
                 const int kind = kind_.load(std::memory_order_acquire);
-                if (kind == kKindUnknown) {
+                if (kind == kKindUnknown && allow_mp4_) {
                     // R5: before sniffing, an MP4-enabled unknown track only ingests the sniff prefix
                     // (page 0). Sparse bytes in far pages are dropped rather than allocated/pinned; once
                     // the magic is known the loader's next_fetch will ask for the real holes.
@@ -370,20 +464,24 @@ int Track::feed(int64_t offset, const uint8_t* data, size_t len) {
                     }
                     const int64_t n = keep_end - cur;
                     bytes_.write(cur, data + (cur - offset), static_cast<size_t>(n));
+                    sample_peak();
                     cur += n;
                     if (!header_done_.load(std::memory_order_acquire)) try_header_locked();
-                    if (!error_ && kind_.load(std::memory_order_acquire) == kKindMp4) {
+                    if (kind_.load(std::memory_order_acquire) == kKindMp4) {
                         apply_feed_retention_locked(cur - n, cur);
                     }
                     continue;
                 }
                 // Bound individual writes so a huge feed cannot copy an unbounded batch before enforcing
-                // retention/error checks (R5).
+                // retention/error checks (R5). Reserve page-rounded room BEFORE allocation (M1).
                 const int64_t n = std::min<int64_t>(end - cur, ByteStore::kPage);
+                if (kind == kKindMp4) apply_feed_retention_locked(cur, cur + n);
                 bytes_.write(cur, data + (cur - offset), static_cast<size_t>(n));
+                sample_peak();
                 cur += n;
                 if (!header_done_.load(std::memory_order_acquire)) try_header_locked();
-                if (!error_ && kind_.load(std::memory_order_acquire) == kKindMp4) {
+                if (kind_.load(std::memory_order_acquire) == kKindMp4) {
+                    // Always re-trim on MP4 even if header parsing just failed, so peak residency is bounded.
                     apply_feed_retention_locked(cur - n, cur);
                 }
             }
@@ -488,7 +586,8 @@ void Track::try_header_locked() {
     // stalls at the end instead of firing TRACK_ENDED (Neon, 30.11.2026).
     if (est > 0) est = (est + 959) / 960 * 960;
     end_samples.store(std::max<int64_t>(est, 1), std::memory_order_release);
-    clear_mp4_pin_locked();
+    clear_fetch_pin_locked();
+    clear_dec_pin_locked();
     header_done_.store(true, std::memory_order_release);
     ready.store(true, std::memory_order_release);
 }
@@ -496,18 +595,33 @@ void Track::try_header_locked() {
 bool Track::try_header_mp4_locked() {
     Need need;
     for (;;) {
+        need = Need{};
         ReadResult r = mp4_.parse(bytes_, need);
+        if (r == ReadResult::Yield) {
+            // CPU-only continuation (per-call work ceiling): never a format error or a fabricated byte
+            // request. Schedule the next attempt for the next feed/next_fetch call.
+            header_retry_pending_ = true;
+            return false;
+        }
+        header_retry_pending_ = false;
         if (r == ReadResult::NeedBytes) {
             if (!need.valid()) {
                 mark_error_locked(XC_ERR_FORMAT, "mp4 need");
+                clear_fetch_pin_locked();
+                clear_dec_pin_locked();
                 return false;
             }
             need_from_ = need.from;
             need_to_ = need.to;
+            // H3: carry the demuxer's whole-box header pin (tail moov / large sidx) through every sparse
+            // NeedBytes so feed retention does not drop earlier pages of the in-progress box.
+            note_fetch_need_locked(need);
             return false;
         }
         if (r == ReadResult::Ready) break;
         mark_error_locked(XC_ERR_FORMAT, (r == ReadResult::Unsupported) ? "unsupported MP4 audio" : "invalid MP4 audio");
+        clear_fetch_pin_locked();
+        clear_dec_pin_locked();
         return false;
     }
     const Mp4Info& mi = mp4_.info();
@@ -535,11 +649,12 @@ bool Track::try_header_mp4_locked() {
         // expand to ~1115 output frames per 4-byte AU, which a byte-proportional bound under-estimates.
         // The bound is capped at the 24 h timeline ceiling; TrackInfo reports unknown separately.
         const int64_t rate = mi.sample_rate > 0 ? mi.sample_rate : 8000;
-        int64_t per_au = (1024LL * 48000 + rate - 1) / rate + 2;  // ceiling + resampler boundary margin
-        if (per_au < 1) per_au = 1;
-        if (per_au > kMaxFrames24h / 1000000LL) per_au = kMaxFrames24h / 1000000LL;
-        int64_t bound = per_au * 1000000LL;  // kMaxAuEntries
-        if (bound > kMaxFrames24h) bound = kMaxFrames24h;
+        const int64_t per_au = (1024LL * 48000 + rate - 1) / rate + 2;  // ceiling + resampler boundary margin
+        int64_t bound = kMaxFrames24h;
+        if (per_au < (kMaxFrames24h + 999999LL) / 1000000LL) {
+            bound = per_au * 1000000LL;  // kMaxAuEntries; checked above by the ceiling comparison
+            if (bound > kMaxFrames24h) bound = kMaxFrames24h;
+        }
         if (bound < PcmStore::kBlock * 2) bound = PcmStore::kBlock * 2;
         cap = bound;
     }
@@ -552,7 +667,8 @@ bool Track::try_header_mp4_locked() {
     if (est > cap) est = cap;
     if (est > 0) est = (est + 959) / 960 * 960;
     end_samples.store(std::max<int64_t>(est, 1), std::memory_order_release);
-    clear_mp4_pin_locked();
+    clear_fetch_pin_locked();
+    clear_dec_pin_locked();
     header_done_.store(true, std::memory_order_release);
     ready.store(true, std::memory_order_release);
     return true;
@@ -620,11 +736,16 @@ bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
         *to = cap;
         return *to > *from;
     };
-    // 1. Explicit missing parse/AU range from the decoder/parser (full range checked for the real first gap,
-    // so a prefilled AU prefix longer than max_len still exposes the missing suffix).
-    if (mp4_need_to_ > mp4_need_from_) {
-        if (emit_gap(mp4_need_from_, std::min<int64_t>(L, mp4_need_to_))) return true;
-        mp4_need_from_ = mp4_need_to_ = 0;
+    // 1. Explicit missing parse/AU ranges with independent owner lifetimes (H12): decoder consumption
+    // need first, then the fetch/parser read-ahead need (full range checked for the real first gap, so a
+    // prefilled AU prefix longer than max_len still exposes the missing suffix).
+    if (dec_need_to_ > dec_need_from_) {
+        if (emit_gap(dec_need_from_, std::min<int64_t>(L, dec_need_to_))) return true;
+        dec_need_from_ = dec_need_to_ = 0;
+    }
+    if (fetch_need_to_ > fetch_need_from_) {
+        if (emit_gap(fetch_need_from_, std::min<int64_t>(L, fetch_need_to_))) return true;
+        fetch_need_from_ = fetch_need_to_ = 0;
     }
     const Mp4Info& mi = mp4_.info();
     int64_t P = playhead.load(std::memory_order_relaxed);
@@ -686,15 +807,24 @@ bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
             int64_t sa = 0, sb = 0;
             if (!mp4_.au_byte_span(bytes_, from_f, to_f, &sa, &sb) || sb <= sa) return false;
             if (!fits_pages_locked(sa, sb)) return false;
-            if (mp4_pin_valid_ && !fits_pages_locked(std::min(sa, mp4_pin_from_), std::max(sb, mp4_pin_to_))) {
+            int64_t pa = 0, pb = 0;
+            if (current_pins_locked(&pa, &pb) && !fits_pages_locked(std::min(sa, pa), std::max(sb, pb))) {
                 return false;
             }
         }
         int64_t mo = -1, me = -1;
         Need n;
-        ReadResult r = mp4_.first_missing(bytes_, from_f, to_f, &mo, &me, n);
+        ReadResult r = ReadResult::Invalid;
+        // Yield is a CPU-only continuation: retry a small bounded number of times, never fabricate a byte
+        // request and never close the track. If the ceiling is still active defer to the next scheduler call.
+        for (int yield_retries = 0; yield_retries < 8; ++yield_retries) {
+            n = Need{};
+            r = mp4_.first_missing(bytes_, from_f, to_f, &mo, &me, n);
+            if (r != ReadResult::Yield) break;
+        }
+        if (r == ReadResult::Yield) return false;
         if (r == ReadResult::NeedBytes) {
-            note_mp4_need_locked(n);
+            note_fetch_need_locked(n);
             if (n.valid() && n.to > n.from && n.to <= L) {
                 if (emit_gap(n.from, n.to)) return true;
             }
@@ -712,10 +842,13 @@ bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
             if (!optional) {
                 // Pin at least the first missing AU's bytes (bounded by max AU + partial page) so feed()
                 // retention cannot evict them before decode uses them.
-                set_mp4_pin_locked(mo, std::min<int64_t>(me, mo + kMaxAacAuPin));
+                set_fetch_pin_locked(mo, std::min<int64_t>(me, mo + kMaxAacAuPin));
             }
             return emit_gap(mo, me);
         }
+        // Fetch/parser consumed its window with no missing range; clear only the fetch pin (never the
+        // decoder pin owned by decode_some).
+        clear_fetch_pin_locked();
         return false;
     };
     // 2. Current preroll/decode window first.
@@ -730,8 +863,9 @@ bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
             int64_t ua = 0, ub = 0;
             bool fit = mp4_.au_byte_span(bytes_, back_from, cur_to, &ua, &ub) && ub > ua &&
                        fits_pages_locked(ua, ub);
-            if (fit && mp4_pin_valid_) {
-                fit = fits_pages_locked(std::min(ua, mp4_pin_from_), std::max(ub, mp4_pin_to_));
+            int64_t pa = 0, pb = 0;
+            if (fit && current_pins_locked(&pa, &pb)) {
+                fit = fits_pages_locked(std::min(ua, pa), std::max(ub, pb));
             }
             if (fit && probe_window(back_from, back_to, true, &terminal)) return true;
         }
@@ -752,18 +886,28 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
         return true;
     };
     if (!header_done_.load(std::memory_order_relaxed)) {
-        int64_t range_to = std::max(need_to_, need_from_ + 1);
-        if (range_to > L) range_to = L;
-        if (range_to <= need_from_) return false;
-        auto g = bytes_.first_gap(need_from_, range_to);
-        if (g.first < g.second) {
-            *from = g.first;
-            int64_t cap = std::min<int64_t>(L, std::min<int64_t>(g.second, g.first + max_len));
-            if (cap <= *from) cap = std::min<int64_t>(L, *from + 1);
-            *to = cap;
-            return *to > *from;
+        if (header_retry_pending_) {
+            // A previous MP4 header parse yielded at the CPU work ceiling; resume it on this wake without
+            // consuming or fabricating a byte request.
+            header_retry_pending_ = false;
+            try_header_locked();
+            if (error_) return false;
+            if (header_retry_pending_) return false;  // still CPU-suspended: defer, never request bytes
         }
-        return false;
+        if (!header_done_.load(std::memory_order_relaxed)) {
+            int64_t range_to = std::max(need_to_, need_from_ + 1);
+            if (range_to > L) range_to = L;
+            if (range_to <= need_from_) return false;
+            auto g = bytes_.first_gap(need_from_, range_to);
+            if (g.first < g.second) {
+                *from = g.first;
+                int64_t cap = std::min<int64_t>(L, std::min<int64_t>(g.second, g.first + max_len));
+                if (cap <= *from) cap = std::min<int64_t>(L, *from + 1);
+                *to = cap;
+                return *to > *from;
+            }
+            return false;
+        }
     }
     if (kind_.load(std::memory_order_acquire) == kKindMp4) return next_fetch_mp4_locked(max_len, from, to);
     if (h_.clusters.empty()) return false;
@@ -835,7 +979,13 @@ bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* 
 bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
     bool hit_need = false;
     auto finish_pass = [&](bool result) -> bool {
-        if (!hit_need) clear_mp4_pin_locked();
+        if (!hit_need) {
+            // Decoder owns and clears only its own pin; never touch the fetch/parser read-ahead pin (H12).
+            clear_dec_pin_locked();
+            if (dec_need_to_ > dec_need_from_ && bytes_.has(dec_need_from_, dec_need_to_)) {
+                dec_need_from_ = dec_need_to_ = 0;
+            }
+        }
         return result;
     };
     try {
@@ -893,13 +1043,17 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
         const int64_t ctx_presentation_frames = exact_length ? aac_media_frames_ : 0;
         if (!ctx->configured()) {
             std::string err;
-            if (!ctx->configure(cfg, mi.trim_start_ticks, mi.timescale, ctx_presentation_frames, &err)) {
+            const int64_t origin_src = mp4_.trim_origin_source_frames();
+            const double origin_override = origin_src >= 0 ? static_cast<double>(origin_src) : -1.0;
+            if (!ctx->configure(cfg, mi.trim_start_ticks, mi.timescale, ctx_presentation_frames, &err,
+                                origin_override)) {
                 mark_error_locked(ctx->error_kind() == DecoderErrorKind::Runtime ? XC_ERR_STATE : XC_ERR_FORMAT,
                                   err.empty() ? "AAC configure failed" : err.c_str());
                 return finish_pass(false);
             }
         }
         bool need_reset = false;
+        bool backward_reset = false;
         if (ctx->instance_id() != aac_ctx_instance_) {
             // M4: a newly bound/recreated context must reset and relocate from preroll.
             aac_ctx_instance_ = ctx->instance_id();
@@ -913,6 +1067,22 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             // orig.first_missing reports exact written frames (not block-rounded readiness), so any need
             // before the produced cursor is a real backward hole and must reset immediately (L-D).
             need_reset = true;
+            backward_reset = need < aac_next_out48_;
+        }
+        if (backward_reset) {
+            // H5: terminate a repeated reset that fails to fill the same leading gap instead of spinning.
+            if (mp4_gap_need_ == need) {
+                if (++mp4_gap_repeats_ >= 2) {
+                    mark_error_locked(XC_ERR_FORMAT, "unfillable presentation gap");
+                    return finish_pass(false);
+                }
+            } else {
+                mp4_gap_need_ = need;
+                mp4_gap_repeats_ = 1;
+            }
+        } else if (!need_reset) {
+            mp4_gap_need_ = -1;
+            mp4_gap_repeats_ = 0;
         }
         if (need_reset) {
             ctx->reset();
@@ -942,10 +1112,16 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             const int64_t start_tick = target_tick > preroll_ticks ? target_tick - preroll_ticks : 0;
             AccessUnit au;
             Need n;
-            for (;;) {
+            for (int yield_retries = 0;;) {
+                n = Need{};
                 ReadResult r = mp4_.locate_media_tick(bytes_, start_tick, au, n);
+                if (r == ReadResult::Yield) {
+                    // CPU-only continuation (per-call work ceiling): bounded retry loop, never an error.
+                    if (++yield_retries <= 8) continue;
+                    return finish_pass(false);
+                }
                 if (r == ReadResult::NeedBytes) {
-                    note_mp4_need_locked(n);
+                    note_dec_need_locked(n);
                     hit_need = true;
                     return finish_pass(false);
                 }
@@ -957,12 +1133,20 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                 }
                 break;
             }
+            // H5: locate_media_tick() proves the first physical fragment and may establish an exact
+            // source-frame edit origin that was only a rounded tick at configure() time. Anchor the decoder
+            // before the first decode_au().
+            const int64_t proven_origin = mp4_.trim_origin_source_frames();
+            if (proven_origin >= 0) ctx->set_origin_source_frames(proven_origin);
             aac_au_ = au;
             const int64_t src_pos = mp4_.last_au_source_pos();
             aac_au_src_pos_ = src_pos >= 0 ? src_pos : -1;
             aac_pending_au_ = true;
             aac_dec_valid_ = true;
         }
+        const bool reset_this_pass = need_reset;
+        bool saw_first_chunk = false;
+        bool leading_gap_unfillable = false;
         int done = 0;
         bool wrote = false;
         bool write_failed = false;
@@ -985,21 +1169,46 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                 return finish_pass(false);
             }
         }
+        int64_t deferred_tail_limit = -1;
+        if (!exact_length && mp4_.has_deferred_itun_trim()) {
+            const int64_t cand = mp4_.deferred_itun_frames48();
+            if (cand > 0) {
+                if (cand > kMaxFrames24h - lead) {
+                    mark_error_locked(XC_ERR_FORMAT, "iTunSMPB presentation too long");
+                    return finish_pass(false);
+                }
+                deferred_tail_limit = lead + cand;
+                if (deferred_tail_limit > orig.capacity()) deferred_tail_limit = orig.capacity();
+            }
+        }
         auto write_chunk = [&](const std::vector<int16_t>& chunk, int64_t start_frame) -> bool {
             if (chunk.empty()) return false;
             const int64_t track_start = lead + start_frame;
             const int64_t frames = static_cast<int64_t>(chunk.size() / 2);
+            if (reset_this_pass && !saw_first_chunk) {
+                saw_first_chunk = true;
+                // H5: after a reset the very first decoder output must start at or before the first
+                // missing presentation frame; otherwise the leading gap is permanently unfillable.
+                if (track_start > need) leading_gap_unfillable = true;
+            }
             int64_t ws = std::max(track_start, aac_discard_below_);
             const int64_t cap = orig.capacity();
+            if (deferred_tail_limit >= 0 && track_start >= deferred_tail_limit) {
+                // H7: withhold unproven trailing padding beyond the candidate iTunSMPB end until EOF proves it.
+                return false;
+            }
             if (track_start + frames > cap) write_failed = true;  // unproven presentation exceeded safe capacity
             int64_t we = std::min<int64_t>(track_start + frames, cap);
+            if (deferred_tail_limit >= 0 && we > deferred_tail_limit) we = deferred_tail_limit;
             if (ws < 0) ws = 0;
             bool w = false;
             if (we > ws) {
                 if (!orig.write(ws, chunk.data() + (ws - track_start) * 2, we - ws)) write_failed = true;
                 else w = true;
             }
-            if (track_start + frames > aac_next_out48_) aac_next_out48_ = track_start + frames;
+            int64_t next_end = track_start + frames;
+            if (deferred_tail_limit >= 0 && next_end > deferred_tail_limit) next_end = deferred_tail_limit;
+            if (next_end > aac_next_out48_) aac_next_out48_ = next_end;
             return w;
         };
         auto finish_decode = [&](bool* ok) -> bool {
@@ -1015,6 +1224,10 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                 }
                 aac_stream_done_ = true;
                 if (got) wrote = write_chunk(aac_pcm_chunk_, start) || wrote;
+                if (leading_gap_unfillable) {
+                    mark_error_locked(XC_ERR_FORMAT, "unfillable presentation gap");
+                    return false;
+                }
                 if (write_failed) {
                     mark_error_locked(XC_ERR_STATE, "decoded presentation exceeds PCM capacity");
                     return false;
@@ -1077,13 +1290,21 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             *ok = true;
             return true;
         };
+        int next_yield_retries = 0;
         while (done < max_packets && !force_finish) {
             if (!aac_pending_au_) {
                 AccessUnit au_next;
                 Need n;
-                ReadResult r = mp4_.next(bytes_, au_next, n);
+                ReadResult r = ReadResult::Invalid;
+                for (;;) {
+                    n = Need{};
+                    r = mp4_.next(bytes_, au_next, n);
+                    if (r == ReadResult::Yield && ++next_yield_retries <= 8) continue;
+                    break;
+                }
+                if (r == ReadResult::Yield) return finish_pass(done > 0 || wrote);
                 if (r == ReadResult::NeedBytes) {
-                    note_mp4_need_locked(n);
+                    note_dec_need_locked(n);
                     hit_need = true;
                     break;
                 }
@@ -1111,17 +1332,17 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                 break;
             }
             if (!bytes_.has(au.offset, au.offset + static_cast<int64_t>(au.size))) {
-                mp4_need_from_ = au.offset;
-                mp4_need_to_ = au.offset + static_cast<int64_t>(au.size);
-                set_mp4_pin_locked(au.offset, au.offset + static_cast<int64_t>(au.size));
+                dec_need_from_ = au.offset;
+                dec_need_to_ = au.offset + static_cast<int64_t>(au.size);
+                set_dec_pin_locked(au.offset, au.offset + static_cast<int64_t>(au.size));
                 hit_need = true;
                 break;
             }
             aac_au_bytes_.resize(au.size);
             if (!bytes_.read(au.offset, aac_au_bytes_.data(), au.size)) {
-                mp4_need_from_ = au.offset;
-                mp4_need_to_ = au.offset + static_cast<int64_t>(au.size);
-                set_mp4_pin_locked(au.offset, au.offset + static_cast<int64_t>(au.size));
+                dec_need_from_ = au.offset;
+                dec_need_to_ = au.offset + static_cast<int64_t>(au.size);
+                set_dec_pin_locked(au.offset, au.offset + static_cast<int64_t>(au.size));
                 hit_need = true;
                 break;
             }
@@ -1136,6 +1357,10 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             }
             if (got && !aac_pcm_chunk_.empty()) {
                 wrote = write_chunk(aac_pcm_chunk_, start) || wrote;
+            }
+            if (leading_gap_unfillable) {
+                mark_error_locked(XC_ERR_FORMAT, "unfillable presentation gap");
+                return finish_pass(false);
             }
             if (write_failed) {
                 mark_error_locked(XC_ERR_STATE, "decoded presentation exceeds PCM capacity");
@@ -1595,7 +1820,8 @@ void Track::local_prepare_main() {
                 ls.next_out48 = 0;
                 local_is_adts_.store(kind == kDecoderAdtsLc, std::memory_order_release);
                 end_samples.store(frames48, std::memory_order_release);
-                clear_mp4_pin_locked();
+                clear_fetch_pin_locked();
+                clear_dec_pin_locked();
                 header_done_.store(true, std::memory_order_release);
                 ready.store(true, std::memory_order_release);
                 publish_ok = true;

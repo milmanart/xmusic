@@ -40,7 +40,9 @@ int probe_open_private_readonly(const wchar_t* path, int64_t expected_bytes, voi
 void probe_test_reset_stats();
 int64_t probe_test_peak_resident();
 int64_t probe_test_ops();
+void probe_test_note_peak(int64_t bytes);
 bool probe_test_parent_dir(const wchar_t* norm, wchar_t* out, size_t cap);
+void probe_test_set_alloc_fail_step(int step);
 #endif
 
 }  // namespace xc
