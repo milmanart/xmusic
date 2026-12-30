@@ -148,6 +148,10 @@ public static class XMusicShortcutIdentity {
             return false;
         }
     }
+    public static string GetValue(string path) {
+        string value;
+        return Get(path, out value) ? value : null;
+    }
     public static void NotifyAll() {
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
     }
