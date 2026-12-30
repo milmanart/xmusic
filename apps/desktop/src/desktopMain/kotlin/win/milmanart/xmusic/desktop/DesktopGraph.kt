@@ -63,11 +63,14 @@ import win.milmanart.xmusic.releaseHttpClient
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.canGoNext
 import win.milmanart.xmusic.xlog
+import win.milmanart.xmusic.desktop.update.UpdateInstalledTarget
+import win.milmanart.xmusic.desktop.update.UpdateRuntime
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -145,6 +148,10 @@ class DesktopGraph private constructor(
     private val decoderCapabilityProvider: (AudioEngine) -> DecoderCapabilitySnapshot,
     private val metadataEnricher: DesktopTrackEnricher,
     private val folderSettings: DesktopFolderSettings? = null,
+    /** Desktop in-app updater owned by the graph (wired into `App(updates = ...)` by Main). */
+    val updater: DesktopUpdater,
+    /** Explicit restart/update launcher sharing the graph player/prefs and install root. */
+    val relaunch: DesktopRelaunch,
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
     val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
@@ -247,6 +254,9 @@ class DesktopGraph private constructor(
     private val mediaSessionBindFailed = AtomicBoolean(false)
     private val visibilityLock = Any()
     private var windowVisible = false
+    private val exitLock = Any()
+    private var exitRequest: (() -> Unit)? = null
+    private var exitRequested = false
 
     /** Test-only hook awaited at the entry of every periodic resume save task. */
     @Volatile internal var beforePeriodicSave: suspend () -> Unit = {}
@@ -673,6 +683,7 @@ class DesktopGraph private constructor(
                 if (mediaSessionBindFailed.get()) {
                     states[FeatureKey.MEDIA_SESSION] = mediaSessionUnavailableState()
                 }
+                states[FeatureKey.UPDATES] = updater.capabilityState()
                 capabilities.setAll(states)
             }.onFailure { xlog("desktop: capability publish failed (${it::class.simpleName})") }
         }
@@ -822,12 +833,50 @@ class DesktopGraph private constructor(
     }
 
     /**
+     * Installs (or clears) the callback that ends the Compose application after an updater/restart flow. A request
+     * arriving before the UI is ready is remembered and replayed once the handler is registered.
+     */
+    internal fun setExitRequest(action: (() -> Unit)?) {
+        var replay: (() -> Unit)? = null
+        synchronized(exitLock) {
+            exitRequest = action
+            if (action != null && exitRequested) {
+                exitRequested = false
+                replay = action
+            }
+        }
+        val captured = replay
+        if (captured != null) {
+            runCatching { captured() }.onFailure {
+                xlog("desktop: exit request replay failed (${it::class.simpleName})")
+            }
+        }
+    }
+
+    /** Asks the UI/application to exit cleanly (used by the updater after a successful relaunch). */
+    internal fun requestExit() {
+        val handler: (() -> Unit)?
+        synchronized(exitLock) {
+            handler = exitRequest
+            if (handler == null) exitRequested = true
+        }
+        val captured = handler
+        if (captured != null) {
+            runCatching { captured() }.onFailure {
+                xlog("desktop: exit request failed (${it::class.simpleName})")
+            }
+        }
+    }
+
+    /**
      * Called on ordinary window focus/foreground: refreshes network state and lets an opt-in Connect session probe
      * its socket/reconnect. Never forces paused playback to start and never starts a new Home session.
      */
     fun onForeground() {
         if (isShuttingDown()) return
         refreshNetworkAndConnect()
+        runCatching { updater.onForeground() }
+            .onFailure { xlog("desktop: updater foreground trigger failed (${it::class.simpleName})") }
     }
 
     /**
@@ -846,6 +895,8 @@ class DesktopGraph private constructor(
         runCatching { personalization.onHomeForeground() }
             .onFailure { xlog("desktop: Home foreground failed (${it::class.simpleName})") }
         refreshNetworkAndConnect()
+        runCatching { updater.onForeground() }
+            .onFailure { xlog("desktop: updater foreground trigger failed (${it::class.simpleName})") }
     }
 
     /** Called on a visible -> hidden window/tray transition (idempotent). Stops the active Home session. */
@@ -914,6 +965,18 @@ class DesktopGraph private constructor(
             } catch (t: Throwable) {
                 recordFailure(name, t)
             }
+        }
+
+        // 0. Stop updater scheduling/install work before touching shared player/prefs/version resources.
+        val updaterClosed = try {
+            updater.closeAndJoin(BACKGROUND_SHUTDOWN_TIMEOUT_MS)
+        } catch (t: Throwable) {
+            recordFailure("updater close", t)
+            false
+        }
+        if (!updaterClosed) {
+            ok = false
+            xlog("desktop: updater shutdown incomplete")
         }
 
         // 1. Fence and join all observation jobs before touching shared resources.
@@ -1259,6 +1322,9 @@ class DesktopGraph private constructor(
             decoderAdapterAvailable: ((AudioEngine) -> Boolean)? = null,
             decoderCapabilityProvider: ((AudioEngine) -> DecoderCapabilitySnapshot)? = null,
             folderSecretProtector: SecretProtector? = null,
+            afterUpdate: Boolean = false,
+            installRoot: Path? = null,
+            runningVersion: String? = null,
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -1319,7 +1385,9 @@ class DesktopGraph private constructor(
             var createdAccounts: DesktopAccountRuntime? = null
             var createdRamSecrets: DesktopSecretStore? = null
             var createdEnricher: DesktopTrackEnricher? = null
+            var createdUpdater: DesktopUpdater? = null
             var graphForDecoderFailures: DesktopGraph? = null
+            val graphHolder = AtomicReference<DesktopGraph?>(null)
             val graphJob = SupervisorJob()
             val graphScope = CoroutineScope(graphJob + Dispatchers.Default)
             try {
@@ -1490,6 +1558,41 @@ class DesktopGraph private constructor(
                 val integration = integrationFactory()
                 createdIntegration = integration
 
+                // Desktop updater/relaunch: installed-layout detection and profile feed override, created before
+                // later fallible steps so create-failure unwind closes the updater too. Start happens only after
+                // the graph is constructed and ready (off UI via the updater's own IO scope).
+                val detectedTarget = if (smoke) {
+                    null
+                } else if (installRoot != null && runningVersion != null) {
+                    val normalizedRoot = installRoot.toAbsolutePath().normalize()
+                    val versionCandidate = runningVersion.trim()
+                    if (UpdateRuntime.isInstalledLayout(normalizedRoot, versionCandidate)) {
+                        UpdateInstalledTarget(normalizedRoot, versionCandidate)
+                    } else {
+                        UpdateRuntime.detectInstalledTarget()
+                    }
+                } else {
+                    UpdateRuntime.detectInstalledTarget()
+                }
+                val relaunch = DesktopRelaunch(
+                    prefs = prefs,
+                    player = player,
+                    installRoot = detectedTarget?.root ?: installRoot?.toAbsolutePath()?.normalize(),
+                    runningVersion = detectedTarget?.runningVersion ?: runningVersion,
+                )
+                val updater = DesktopUpdater(
+                    profileDir = dir,
+                    prefs = prefs,
+                    currentVersion = APP_VERSION,
+                    installedTarget = if (smoke) null else detectedTarget,
+                    relaunch = relaunch,
+                    shutdown = { graphHolder.get()?.shutdownBlocking() ?: false },
+                    exitApp = { graphHolder.get()?.requestExit() },
+                    smoke = smoke,
+                    afterUpdate = afterUpdate,
+                )
+                createdUpdater = updater
+
                 // Advertised playback capability follows the real engine (updated on device errors/recovery).
                 val capsPlayback = AtomicBoolean(engine !is UnavailableAudioEngine)
 
@@ -1588,14 +1691,26 @@ class DesktopGraph private constructor(
                     decoderCapabilityProvider = capabilityProvider,
                     metadataEnricher = enricher,
                     folderSettings = folderSettings,
+                    updater = updater,
+                    relaunch = relaunch,
                 )
                 graphForDecoderFailures = graph
+                graphHolder.set(graph)
+                updater.start()
                 return graph
             } catch (t: Throwable) {
                 // Same ownership ordering as normal shutdown, mirrored for partially created owners.
                 runCatching {
                     runBlocking(Dispatchers.IO) {
                         withContext(NonCancellable) {
+                            val updater = createdUpdater
+                            if (updater != null) {
+                                runCatching {
+                                    withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) {
+                                        updater.closeAndJoin(CONTROLLER_SHUTDOWN_TIMEOUT_MS)
+                                    }
+                                }
+                            }
                             runCatching { createdPlayer?.streamWarmer = null }
                             runCatching { createdPlayer?.metadataEnricher = null }
                             runCatching { createdPlayer?.onDecoderFailure = null }

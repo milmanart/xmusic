@@ -35,6 +35,28 @@ class SingleInstanceLock internal constructor(
 ) : AutoCloseable {
     constructor(profileDir: Path) : this(profileDir, ::atomicReplacePort)
 
+    constructor(profileDir: Path, afterUpdate: Boolean) : this(profileDir, ::atomicReplacePort) {
+        this.awaitRelease = afterUpdate
+    }
+
+    internal constructor(
+        profileDir: Path,
+        afterUpdate: Boolean,
+        waitTimeoutMs: Long,
+        pollIntervalMs: Long,
+        sleeper: (Long) -> Unit,
+    ) : this(profileDir, ::atomicReplacePort) {
+        this.awaitRelease = afterUpdate
+        this.waitTimeoutMs = waitTimeoutMs
+        this.pollIntervalMs = pollIntervalMs
+        this.sleeper = sleeper
+    }
+
+    private var awaitRelease: Boolean = false
+    private var waitTimeoutMs: Long = AFTER_UPDATE_WAIT_MS
+    private var pollIntervalMs: Long = AFTER_UPDATE_POLL_MS
+    private var sleeper: (Long) -> Unit = { ms -> Thread.sleep(ms) }
+
     private val lockFile: Path = profileDir.resolve(LOCK_FILE)
     private val portFile: Path = profileDir.resolve(PORT_FILE)
     private val monitor = Any()
@@ -49,63 +71,92 @@ class SingleInstanceLock internal constructor(
 
     /**
      * Tries to become the primary instance. Returns true only when this object owns a valid [FileLock]. Returns
-     * false after signalling the running instance when another process/object owns the profile lock. Any I/O or
-     * publication failure unwinds acquired resources and throws.
+     * false after signalling the running instance when another process/object owns the profile lock. In
+     * `--after-update` mode ([awaitRelease]) a contended lock is retried every [pollIntervalMs] for up to
+     * [waitTimeoutMs] while the previous process exits, and the existing instance is signalled only if the wait
+     * times out. Any I/O or publication failure unwinds acquired resources and throws.
      */
     fun tryAcquire(): Boolean {
-        var signal = false
-        var acquired = false
-        synchronized(monitor) {
-            if (closed) return false
-            if (hasValidOwnedLockLocked()) return true
-            if (channel != null || fileLock != null) {
-                runCatching { fileLock?.release() }
-                fileLock = null
-                runCatching { channel?.close() }
-                channel = null
-                publishedPort = null
-            }
-
-            var opened: FileChannel? = null
-            try {
-                Files.createDirectories(profileDir)
-                val ch = FileChannel.open(
-                    lockFile,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE,
-                )
-                opened = ch
-                val lock: FileLock? = try {
-                    ch.tryLock()
-                } catch (_: OverlappingFileLockException) {
-                    null
-                }
-                if (lock == null) {
-                    runCatching { ch.close() }
-                    opened = null
-                    signal = true
-                } else {
-                    if (!lock.isValid || !ch.isOpen) {
-                        runCatching { lock.release() }
-                        throw IOException("acquired instance lock is not valid")
-                    }
-                    channel = ch
-                    fileLock = lock
-                    opened = null
-                    startListenerLocked()
-                    acquired = true
-                }
-            } catch (t: Throwable) {
-                if (channel != null || fileLock != null || server != null || publishedPort != null) {
-                    unwindAcquiredLocked()
-                } else {
-                    runCatching { opened?.close() }
-                }
-                throw t
-            }
+        val maxWaitSteps = if (pollIntervalMs <= 0L) 0L else {
+            ((waitTimeoutMs.coerceAtLeast(0L) + pollIntervalMs - 1L) / pollIntervalMs).coerceAtLeast(0L)
         }
-        if (signal) signalExisting()
-        return acquired
+        var waitedSteps = 0L
+        while (true) {
+            var signal = false
+            var acquired = false
+            var contended = false
+            synchronized(monitor) {
+                if (closed) return false
+                if (hasValidOwnedLockLocked()) return true
+                if (channel != null || fileLock != null) {
+                    runCatching { fileLock?.release() }
+                    fileLock = null
+                    runCatching { channel?.close() }
+                    channel = null
+                    publishedPort = null
+                }
+
+                var opened: FileChannel? = null
+                try {
+                    Files.createDirectories(profileDir)
+                    val ch = FileChannel.open(
+                        lockFile,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE,
+                    )
+                    opened = ch
+                    val lock: FileLock? = try {
+                        ch.tryLock()
+                    } catch (_: OverlappingFileLockException) {
+                        null
+                    }
+                    if (lock == null) {
+                        runCatching { ch.close() }
+                        opened = null
+                        if (awaitRelease) contended = true else signal = true
+                    } else {
+                        if (!lock.isValid || !ch.isOpen) {
+                            runCatching { lock.release() }
+                            throw IOException("acquired instance lock is not valid")
+                        }
+                        channel = ch
+                        fileLock = lock
+                        opened = null
+                        startListenerLocked()
+                        acquired = true
+                    }
+                } catch (t: Throwable) {
+                    if (channel != null || fileLock != null || server != null || publishedPort != null) {
+                        unwindAcquiredLocked()
+                    } else {
+                        runCatching { opened?.close() }
+                    }
+                    throw t
+                }
+            }
+            if (acquired) return true
+            if (signal) {
+                signalExisting()
+                return false
+            }
+            if (contended) {
+                if (closed) return false
+                if (waitedSteps >= maxWaitSteps) {
+                    signalExisting()
+                    return false
+                }
+                try {
+                    sleeper(pollIntervalMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    signalExisting()
+                    return false
+                }
+                waitedSteps++
+                continue
+            }
+            return false
+        }
     }
 
     /** Installs the callback that restores/focuses the window; runs once immediately if a signal arrived earlier. */
@@ -307,6 +358,8 @@ class SingleInstanceLock internal constructor(
     companion object {
         const val LOCK_FILE = "app.lock"
         const val PORT_FILE = "instance.port"
+        const val AFTER_UPDATE_WAIT_MS = 60_000L
+        const val AFTER_UPDATE_POLL_MS = 500L
 
         private const val CLIENT_READ_TIMEOUT_MS = 500
         private const val CLOSE_JOIN_TIMEOUT_MS = 500L

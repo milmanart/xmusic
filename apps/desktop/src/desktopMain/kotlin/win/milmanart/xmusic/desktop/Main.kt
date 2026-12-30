@@ -156,6 +156,7 @@ fun main(args: Array<String>) {
 
     val smokeMs = DesktopSmokeArgs.parse(args)
     val smoke = smokeMs != null
+    val afterUpdate = DesktopRelaunch.parseAfterUpdate(args)
     // Stable AppUserModelID (xMusic.Player) before any window exists; skipped in smoke/non-Windows (no-op).
     WindowsShellIntegration.applyProcessIdentity(smoke)
     // Open the run profile before lock, AppLanguage, graph or Compose (smoke gets a disposable tree).
@@ -170,10 +171,10 @@ fun main(args: Array<String>) {
     val exitCode: Int = try {
         if (smoke) {
             withSmokeProfileOverride(runProfile) {
-                runDesktopApp(smokeMs, runProfile, startedAtNanos, smokePrinted)
+                runDesktopApp(smokeMs, runProfile, startedAtNanos, smokePrinted, afterUpdate)
             }
         } else {
-            runDesktopApp(smokeMs, runProfile, startedAtNanos, smokePrinted)
+            runDesktopApp(smokeMs, runProfile, startedAtNanos, smokePrinted, afterUpdate)
         }
     } catch (t: Throwable) {
         System.err.println("xMusic: failed (${t::class.simpleName ?: "error"})")
@@ -209,6 +210,7 @@ private fun runDesktopApp(
     runProfile: DesktopRunProfile,
     startedAtNanos: Long,
     smokePrinted: AtomicBoolean,
+    afterUpdate: Boolean,
 ): Int {
     val smoke = smokeMs != null
     val windowSizeRef = AtomicReference<DpSize?>(null)
@@ -224,7 +226,7 @@ private fun runDesktopApp(
             // Production: single-instance guard on the same resolved profile directory. Only contention returns 0;
             // acquisition/open errors are reported and exit non-zero without creating a graph.
             val lock = try {
-                SingleInstanceLock(runProfile.dir)
+                SingleInstanceLock(runProfile.dir, afterUpdate = afterUpdate)
             } catch (t: Throwable) {
                 showStartupFailure(tr("Не удалось заблокировать профиль", "Could not lock profile"), t)
                 exitCode = 1
@@ -267,6 +269,9 @@ private fun runDesktopApp(
                         integrationFactory = { if (smoke) DesktopIntegration.noop() else DesktopIntegration.forCurrentOs() },
                         restoreResume = !smoke,
                         smoke = smoke,
+                        afterUpdate = afterUpdate,
+                        installRoot = runProfile.installedLaunch?.root,
+                        runningVersion = runProfile.installedLaunch?.runningVersion,
                     )
                 }
             } catch (t: Throwable) {
@@ -414,6 +419,11 @@ private fun DesktopApplicationContent(
     val closing = remember { AtomicBoolean(false) }
     fun exitOnce() {
         if (closing.compareAndSet(false, true)) exitApp()
+    }
+    // Updater/relaunch shutdown flow requests a clean application exit through this handler (EDT marshalled).
+    DisposableEffect(graph) {
+        graph.setExitRequest { SwingUtilities.invokeLater { exitOnce() } }
+        onDispose { graph.setExitRequest(null) }
     }
 
     val initialSize = remember(graph) {
@@ -570,6 +580,7 @@ private fun DesktopApplicationContent(
                     System.err.println("xMusic: launcher state not confirmed: ${confirm.error}")
                     System.err.flush()
                 }
+                runCatching { graph.updater.onLauncherConfirmed(confirm) }
             }
             if (smokeMs != null) {
                 delay(smokeMs)
@@ -880,7 +891,7 @@ private fun DesktopApplicationContent(
                     player = graph.player,
                     prefs = graph.prefs,
                     version = DesktopGraph.APP_VERSION,
-                    updates = null,
+                    updates = graph.updater,
                     connect = graph.connect,
                     onGoogleSignIn = googleSignInCallback,
                     ytSyncOffer = ytSyncOffer,

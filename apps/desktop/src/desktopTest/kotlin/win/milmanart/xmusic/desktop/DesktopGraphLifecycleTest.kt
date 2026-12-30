@@ -30,6 +30,7 @@ import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.personalization.Telemetry
 import win.milmanart.xmusic.player.ResumePoint
+import win.milmanart.xmusic.desktop.update.UpdateFeedResolver
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -583,6 +584,94 @@ class DesktopGraphLifecycleTest {
                     mapOf("LOCALAPPDATA" to "C:\\Users\\tester\\AppData\\Local"),
                 ),
             )
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun graphOwnsUpdaterAndRelaunchAndClosesUpdaterOnShutdown(): Unit = runBlocking {
+        val dir = tempDir()
+        try {
+            val engine = FakeEngine()
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { engine },
+                integrationFactory = { DesktopIntegration.noop() },
+                restoreResume = false,
+            )
+            assertNotNull(graph.relaunch)
+            assertNotNull(graph.updater)
+            assertFalse(graph.updater.isClosed)
+            assertIs<FeatureState.Unavailable>(graph.capabilities.get(FeatureKey.UPDATES))
+            assertTrue(graph.shutdownBlocking(4_000), "graph cleanup must close the owned updater")
+            assertTrue(graph.updater.isClosed)
+            assertTrue(graph.updater.closeAndJoin(1_000), "updater close is idempotent")
+            assertTrue(graph.shutdownBlocking(1_000), "second shutdown remains clean")
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun installedLayoutGraphPublishesUpdatesReadyWithoutNetworkBeforeStartupDelay(): Unit = runBlocking {
+        val dir = tempDir()
+        val root = TestZips.createInstalledRoot(dir, version = "0.5.0-unified")
+        try {
+            val profile = dir.resolve("profile")
+            val emptyFeed = dir.resolve("empty-feed")
+            Files.createDirectories(profile)
+            Files.createDirectories(emptyFeed)
+            Files.writeString(profile.resolve(UpdateFeedResolver.FEED_FILE_NAME), emptyFeed.toString(), Charsets.UTF_8)
+            val engine = FakeEngine()
+            val graph = DesktopGraph.create(
+                profileDir = profile,
+                audioEngineFactory = { engine },
+                integrationFactory = { DesktopIntegration.noop() },
+                restoreResume = false,
+                installRoot = root,
+                runningVersion = "0.5.0-unified",
+            )
+            try {
+                val updates = graph.capabilities.get(FeatureKey.UPDATES)
+                assertIs<FeatureState.Ready>(updates, "installed layout exposes updater capability")
+                assertFalse(graph.updater.isClosed)
+            } finally {
+                assertTrue(graph.shutdownBlocking(4_000))
+                assertTrue(graph.updater.isClosed)
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun smokeGraphUpdaterPerformsNoIoAndClosesCleanly(): Unit = runBlocking {
+        val dir = tempDir()
+        val profile = dir.resolve("smoke-profile")
+        try {
+            val graph = DesktopGraph.create(
+                profileDir = profile,
+                audioEngineFactory = { FakeEngine() },
+                connectConfig = DesktopConnectConfig.Disabled,
+                integrationFactory = { DesktopIntegration.noop() },
+                restoreResume = false,
+                smoke = true,
+                afterUpdate = true,
+            )
+            try {
+                assertNotNull(graph.updater)
+                assertIs<FeatureState.Unavailable>(graph.capabilities.get(FeatureKey.UPDATES))
+                assertNull(graph.updater.ui.value.checkMessage)
+                graph.updater.checkNow(true)
+                graph.updater.install()
+                graph.updater.onForeground()
+                assertFalse(Files.exists(profile.resolve("updates"), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                assertFalse(Files.exists(profile.resolve(UpdateFeedResolver.FEED_FILE_NAME)))
+            } finally {
+                assertTrue(graph.shutdownBlocking(4_000))
+                assertTrue(graph.updater.isClosed)
+            }
         } finally {
             deleteRecursively(dir)
         }
