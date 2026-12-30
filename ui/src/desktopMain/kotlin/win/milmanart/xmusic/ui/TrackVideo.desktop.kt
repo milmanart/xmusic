@@ -105,26 +105,26 @@ internal fun resolveVideoWorkerExecutable(
         if (raw.isNullOrBlank()) continue
         val parsed = try { Paths.get(raw) } catch (_: Throwable) { null } ?: continue
         if (!parsed.isAbsolute) continue
-        absoluteCandidate(raw)?.let { candidates += it }
+        absoluteCandidate(raw)?.let { candidates.add(it) }
     }
     for (rawDir in listOf(inputs.explicitDir, inputs.envDir, inputs.xcoreDir, inputs.smtcDir)) {
         val dir = absoluteCandidate(rawDir) ?: continue
-        candidates += dir.resolve(workerName).normalize()
+        candidates.add(dir.resolve(workerName).normalize())
     }
-    candidates += userBase.resolve(workerName)
+    candidates.add(userBase.resolve(workerName))
     var walk: Path? = userBase
     repeat(3) {
         val base = walk ?: return@repeat
-        candidates += base.resolve("native").resolve("win_video").resolve("build").resolve("windows-x64").resolve(workerName)
+        candidates.add(base.resolve("native").resolve("win_video").resolve("build").resolve("windows-x64").resolve(workerName))
         walk = base.parent
     }
     absoluteCandidate(inputs.appPath)?.let { app ->
-        candidates += app.resolve(workerName).normalize()
+        candidates.add(app.resolve(workerName).normalize())
         val dir = app.parent
         if (dir != null) {
-            candidates += dir.resolve(workerName).normalize()
-            candidates += dir.resolve("app").resolve(workerName).normalize()
-            dir.parent?.let { candidates += it.resolve(workerName).normalize() }
+            candidates.add(dir.resolve(workerName).normalize())
+            candidates.add(dir.resolve("app").resolve(workerName).normalize())
+            dir.parent?.let { candidates.add(it.resolve(workerName).normalize()) }
         }
     }
     return candidates.firstOrNull { candidate ->
