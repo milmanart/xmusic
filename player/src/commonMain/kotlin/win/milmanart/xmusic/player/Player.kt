@@ -1403,6 +1403,10 @@ class Player(
             c0.sendCmd("next")
             return
         }
+        // A selection whose queue has not committed yet is not a playable queue: Next must not bump the
+        // selection intent and cancel that pending playQueue/playSong before it can populate the queue.
+        val beforeNext = _ui.value
+        if (beforeNext.queue.isEmpty() || beforeNext.index !in beforeNext.queue.indices) return
         val intent = nextSelectionIntent()
         invalidatePcRadio()
         cancelMetadataRepair()
