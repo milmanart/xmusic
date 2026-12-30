@@ -2746,7 +2746,7 @@ void Track::evict(int64_t cursor) {
         if (dec_valid_ && dec_cluster_ < h_.clusters.size()) {
             include(h_.clusters[dec_cluster_].offset, cluster_span_end(dec_cluster_));
         }
-        int64_t P = playhead.load(std::memory_order_relaxed);
+        int64_t P = op_position();
         if (P < 0) P = 0;
         if (P > kMaxFrames24h) P = kMaxFrames24h;
         const size_t fetch_ci = P <= kFetchBack ? 0 : cluster_for_sample_locked(P - kFetchBack);

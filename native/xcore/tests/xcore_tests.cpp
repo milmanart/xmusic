@@ -7580,7 +7580,7 @@ static void test_w3a_fix4_decode() {
                     t.orig.write(static_cast<int64_t>(i) * 480000, zeros.data(), 480000);
                 }
                 CHECK(t.orig.first_missing(0, 48000LL * 60) == 48000LL * 60);
-                t.playhead.store(0);
+                t.set_role_position_and_bump(t.op_role(), 0);
                 int64_t b_from = -1, b_to = -1;
                 for (int tries = 0; tries < 12; ++tries) {
                     int64_t from = 0, to = 0;
@@ -7680,7 +7680,7 @@ static void test_w3a_fix4_decode() {
             for (const auto& rg : plog.ranges) {
                 CHECK(t.feed(rg.first, mp4.data() + rg.first, static_cast<size_t>(rg.second - rg.first)) == XC_OK);
             }
-            t.playhead.store(seek);
+            t.set_role_position_and_bump(t.op_role(), seek);
             MtaThreadScope mta;
             CHECK(mta.ok());
             if (mta.ok()) {
@@ -7727,7 +7727,7 @@ static void test_w3a_fix4_decode() {
             auto sh = std::make_shared<Shared>();
             Track t(512, sh, static_cast<int64_t>(mp4.size()), 0, true);
             CHECK(t.feed(0, mp4.data(), mp4.size()) == XC_OK);
-            t.playhead.store(seek);
+            t.set_role_position_and_bump(t.op_role(), seek);
             MtaThreadScope mta;
             CHECK(mta.ok());
             if (mta.ok()) {
@@ -7873,7 +7873,7 @@ static void test_w3a_fix4_decode() {
             t.info(&ti);
             CHECK(ti.header_ready && ti.error == 0);
             const int64_t seek = 15000;
-            t.playhead.store(seek);
+            t.set_role_position_and_bump(t.op_role(), seek);
             MtaThreadScope mta;
             CHECK(mta.ok());
             if (mta.ok()) {
@@ -11378,7 +11378,7 @@ static void test_w3a_fix8_review() {
         const int au_idx = 30;
         const auto ar = ranges[static_cast<size_t>(au_idx)];
         t.forget_bytes_for_test(ar.first, ar.second);
-        t.playhead.store(static_cast<int64_t>(au_idx) * 1024 + 10);
+        t.set_role_position_and_bump(t.op_role(), static_cast<int64_t>(au_idx) * 1024 + 10);
         bool refetched = false;
         int loops = 0;
         for (int k = 0; k < 1000; ++k) {
@@ -13052,10 +13052,10 @@ static void test_w3a_fix8_review() {
             auto sh = std::make_shared<Shared>();
             Track t(9716, sh, static_cast<int64_t>(bytes.size()), 0, true);
             CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
-            t.role.store(kRoleCurrent);
+            t.set_role_and_bump(kRoleCurrent);
             const int64_t exact = 2975664;
             auto advance = [&](int64_t start, int calls) {
-                t.playhead.store(start);
+                t.set_role_position_and_bump(t.op_role(), start);
                 int progress = 0;
                 for (int i = 0; i < calls; ++i) {
                     progress += t.decode_some(start, start + 48000ll * 60, 50, nullptr) ? 1 : 0;
@@ -13182,7 +13182,7 @@ static void test_w3a_fix8_review() {
             auto sh = std::make_shared<Shared>();
             Track t(9719, sh, static_cast<int64_t>(bytes.size()), 0, true);
             t.set_fetch_limit_ms(30000);
-            t.role.store(kRoleNext);
+            t.set_role_and_bump(kRoleNext);
             const int64_t header_len = static_cast<int64_t>(bytes.size()) - compressed_audio;
             CHECK(t.feed(0, bytes.data(), static_cast<size_t>(header_len + 57)) == XC_OK);
             int64_t fetched = 57;
