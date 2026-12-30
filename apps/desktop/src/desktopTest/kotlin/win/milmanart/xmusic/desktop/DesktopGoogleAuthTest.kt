@@ -21,6 +21,7 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -159,7 +160,7 @@ class DesktopGoogleAuthTest {
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
 
-    private data class HttpResult(val status: Int, val body: String, val contentType: String?)
+    private data class HttpResult(val status: Int, val body: String, val contentType: String?, val csp: String?)
 
     private fun httpRequestResult(method: String, url: String, body: String? = null): HttpResult {
         val connection = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
@@ -176,9 +177,32 @@ class DesktopGoogleAuthTest {
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            return HttpResult(status, text, connection.contentType)
+            return HttpResult(status, text, connection.contentType, connection.getHeaderField("Content-Security-Policy"))
         } finally {
             connection.disconnect()
+        }
+    }
+
+    private fun rawHttp(port: Int, request: String): Pair<Int, String> {
+        Socket(loopback, port).use { socket ->
+            socket.soTimeout = 1_500
+            socket.getOutputStream().write(request.toByteArray(Charsets.UTF_8))
+            socket.getOutputStream().flush()
+            val out = StringBuilder()
+            val input = socket.getInputStream()
+            val buf = ByteArray(4096)
+            try {
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.append(String(buf, 0, n, Charsets.UTF_8))
+                }
+            } catch (_: java.net.SocketTimeoutException) {
+                // Keep whatever status/headers/body were already written.
+            }
+            val text = out.toString()
+            val status = text.lineSequence().firstOrNull()?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: 0
+            return status to text
         }
     }
 
@@ -864,6 +888,288 @@ class DesktopGoogleAuthTest {
             assertTrue(result.isFailure, "failed token exchange must fail sign-in")
             assertEquals(errorText, result.exceptionOrNull()?.message)
             assertEquals(1, tokenHits.get(), "token exchange must happen before the browser success page")
+        } finally {
+            runCatching { tokenServer.stop(0) }
+        }
+    }
+
+    @Test
+    fun l1RejectsJsonEscapedDuplicateClaimsAndNestedJwkDuplicates() {
+        val payload = claims().toString()
+        val escapedDuplicate = """{"iss":"$ISSUER_HTTPS","aud":"web-client","nonce":"nonce-1","n\u006fnce":"other","exp":${FIXED_NOW_SECONDS + 3600},"sub":"user-1"}"""
+        val fetcher = defaultFetcher()
+        val verifier = GoogleIdTokenVerifier(fetcher) { FIXED_NOW_MS }
+        assertTrue(verifier.verify(signedJwt(payload), "web-client", "nonce-1"))
+        assertFalse(
+            verifier.verify(signedJwt(escapedDuplicate), "web-client", "nonce-1"),
+            "escaped duplicate claim must be rejected",
+        )
+
+        val baseJwks = jwksJson("test-key-1" to RSA_KEY.public)
+        val dupN = baseJwks.replace("\"n\":\"", "\"n\":\"AAAA\",\"n\":\"")
+        assertFalse(
+            GoogleIdTokenVerifier(FakeJwksFetcher(GoogleJwksDocument(dupN))) { FIXED_NOW_MS }
+                .verify(signedJwt(payload), "web-client", "nonce-1"),
+            "duplicate JWK n must fail closed",
+        )
+        val dupKid = baseJwks.replace("\"kid\":\"test-key-1\"", "\"kid\":\"test-key-1\",\"kid\":\"test-key-1\"")
+        assertFalse(
+            GoogleIdTokenVerifier(FakeJwksFetcher(GoogleJwksDocument(dupKid))) { FIXED_NOW_MS }
+                .verify(signedJwt(payload), "web-client", "nonce-1"),
+            "duplicate JWK kid must fail closed",
+        )
+        val escapedDupKid = baseJwks.replace(
+            "\"kid\":\"test-key-1\"",
+            "\"kid\":\"test-key-1\",\"k\\u0069d\":\"test-key-1\"",
+        )
+        assertFalse(
+            GoogleIdTokenVerifier(FakeJwksFetcher(GoogleJwksDocument(escapedDupKid))) { FIXED_NOW_MS }
+                .verify(signedJwt(payload), "web-client", "nonce-1"),
+            "escaped duplicate JWK key must fail closed",
+        )
+    }
+
+    @Test
+    fun l1ParseJwksSkipsNonRs256CompanionKeysButFailsWhenNoUsableKeyRemains() {
+        val payload = claims().toString()
+        val token = signedJwt(payload)
+        val rsaEntry = jwksJson("test-key-1" to RSA_KEY.public).removePrefix("{\"keys\":[").removeSuffix("]}")
+        val companion = """{"kty":"EC","crv":"P-256","use":"sig","alg":"ES256","kid":"ec-1","x":"AAAA","y":"AAAA"}"""
+        val encRsa = """{"kty":"RSA","use":"enc","alg":"RSA-OAEP","kid":"enc-1","n":"AAAA","e":"AQAB"}"""
+        val mixed = """{"keys":[$rsaEntry,$companion,$encRsa]}"""
+        val verifier = GoogleIdTokenVerifier(FakeJwksFetcher(GoogleJwksDocument(mixed))) { FIXED_NOW_MS }
+        assertTrue(verifier.verify(token, "web-client", "nonce-1"), "companion keys must not discard RS256 keys")
+
+        val ecOnly = """{"keys":[$companion]}"""
+        val noUsable = GoogleIdTokenVerifier(FakeJwksFetcher(GoogleJwksDocument(ecOnly))) { FIXED_NOW_MS }
+        assertFalse(noUsable.verify(token, "web-client", "nonce-1"), "JWKS without RS256 keys must fail closed")
+
+        val malformed = """{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"broken"}]}"""
+        val broken = GoogleIdTokenVerifier(FakeJwksFetcher(GoogleJwksDocument(malformed))) { FIXED_NOW_MS }
+        assertFalse(broken.verify(token, "web-client", "nonce-1"), "malformed JWK entry must fail closed")
+    }
+
+    @Test
+    fun implicitAuthPageSetsStrictCspAndScrubsFragment() = runBlocking {
+        val port = freePort()
+        val auth = DesktopGoogleAuth(
+            GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port)),
+            jwksFetcher = defaultFetcher(),
+        )
+        val result = auth.signIn(
+            nonce = "nonce-csp",
+            timeoutMs = 10_000,
+            openBrowser = { url ->
+                val state = parseQuery(url).getValue("state")
+                val page = httpRequestResult("GET", "http://127.0.0.1:$port/")
+                assertEquals(200, page.status)
+                assertTrue(page.body.contains("location.hash"))
+                assertTrue(page.body.contains("history.replaceState"), "auth page must clear #id_token from URL/history")
+                val csp = page.csp.orEmpty()
+                assertTrue(csp.contains("default-src 'none'"), "unexpected CSP: $csp")
+                assertTrue(csp.contains("script-src 'sha256-"), "CSP must allow only the page script hash: $csp")
+                assertTrue(csp.contains("connect-src 'self'"))
+                val token = jwt("web-client", "nonce-csp")
+                val done = httpRequestResult(
+                    "POST",
+                    "http://127.0.0.1:$port/done",
+                    formEncode(mapOf("id_token" to token, "state" to state)),
+                )
+                assertEquals(200, done.status)
+                true
+            },
+        )
+        assertTrue(result.isSuccess, "implicit sign-in failed: ${result.exceptionOrNull()?.message}")
+    }
+
+    @Test
+    fun preStateMalformedAndOversizedRequestsDoNotAbortActiveImplicitSignIn() = runBlocking {
+        val port = freePort()
+        val auth = DesktopGoogleAuth(
+            GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port)),
+            jwksFetcher = defaultFetcher(),
+        )
+        val successText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
+        val token = jwt("web-client", "nonce-1")
+        val result = auth.signIn(
+            nonce = "nonce-1",
+            timeoutMs = 10_000,
+            openBrowser = { url ->
+                val state = parseQuery(url).getValue("state")
+                // Malformed percent-encoding in the query string: HTTP 400, active attempt stays alive.
+                val (malformedStatus, malformedBody) = rawHttp(
+                    port,
+                    "GET /?%ZZ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n",
+                )
+                assertEquals(400, malformedStatus)
+                assertFalse(malformedBody.contains(successText))
+                // Oversized POST /done body (>64 KiB): HTTP 413, active attempt stays alive.
+                val oversized = httpRequestResult(
+                    "POST",
+                    "http://127.0.0.1:$port/done",
+                    "id_token=" + "a".repeat(70 * 1024) + "&state=$state",
+                )
+                assertEquals(413, oversized.status)
+                // Malformed percent-encoding in the form body: HTTP 400, active attempt stays alive.
+                val malformedForm = httpRequestResult(
+                    "POST",
+                    "http://127.0.0.1:$port/done",
+                    "id_token=$token&state=%ZZ",
+                )
+                assertEquals(400, malformedForm.status)
+                // Wrong Origin on POST /done is rejected without failing the active attempt.
+                val conn = (URI("http://127.0.0.1:$port/done").toURL().openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                    setRequestProperty("Origin", "https://evil.example")
+                }
+                try {
+                    conn.outputStream.use {
+                        it.write(formEncode(mapOf("id_token" to token, "state" to state)).toByteArray(Charsets.UTF_8))
+                    }
+                    assertEquals(403, conn.responseCode)
+                } finally {
+                    conn.disconnect()
+                }
+                val valid = httpRequestResult(
+                    "POST",
+                    "http://127.0.0.1:$port/done",
+                    formEncode(mapOf("id_token" to token, "state" to state)),
+                )
+                assertEquals(200, valid.status)
+                assertTrue(valid.body.contains(successText))
+                true
+            },
+        )
+        assertTrue(result.isSuccess, "active sign-in must survive pre-state errors: ${result.exceptionOrNull()?.message}")
+        assertEquals(token, result.getOrNull())
+    }
+
+    @Test
+    fun pkceRejectsImplicitDoneAndAuthPageThenCompletesCodeFlow() = runBlocking<Unit> {
+        val tokenServer = HttpServer.create(InetSocketAddress(loopback, 0), 0)
+        val capturedNonce = AtomicReference("")
+        val issuedToken = AtomicReference("")
+        tokenServer.createContext("/token") { exchange ->
+            try {
+                exchange.requestBody.use { it.readBytes() }
+                val token = jwt("desktop-client-456", capturedNonce.get())
+                issuedToken.set(token)
+                val body = buildJsonObject { put("id_token", token) }.toString().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.set("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            } finally {
+                runCatching { exchange.close() }
+            }
+        }
+        tokenServer.start()
+        try {
+            val port = freePort()
+            val auth = DesktopGoogleAuth(
+                config = GoogleOAuthConfig("web-client", "desktop-client-456", listOf(port)),
+                tokenEndpoint = "http://127.0.0.1:${tokenServer.address.port}/token",
+                jwksFetcher = defaultFetcher(),
+            )
+            val successText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
+            val result = auth.signIn(
+                nonce = "pkce-nonce",
+                timeoutMs = 10_000,
+                openBrowser = { url ->
+                    val query = parseQuery(url)
+                    val state = query.getValue("state")
+                    capturedNonce.set(query.getValue("nonce"))
+                    val page = httpRequestResult("GET", "http://127.0.0.1:$port/")
+                    assertEquals(404, page.status, "PKCE mode must not serve implicit auth page")
+                    assertFalse(page.body.contains("location.hash"))
+                    assertEquals(404, rawHttp(
+                        port,
+                        "POST /done HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\n" +
+                            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    ).first)
+                    val implicitDone = httpRequestResult(
+                        "POST",
+                        "http://127.0.0.1:$port/done",
+                        formEncode(mapOf("id_token" to jwt("desktop-client-456", capturedNonce.get()), "state" to state)),
+                    )
+                    assertEquals(404, implicitDone.status, "PKCE mode must reject implicit POST /done")
+                    assertFalse(implicitDone.body.contains(successText))
+                    val callback = httpRequestResult(
+                        "GET",
+                        "http://127.0.0.1:$port/?code=auth-code-123&state=$state",
+                    )
+                    assertEquals(200, callback.status)
+                    assertTrue(callback.body.contains(successText))
+                    true
+                },
+            )
+            assertTrue(result.isSuccess, "PKCE flow failed: ${result.exceptionOrNull()?.message}")
+            assertEquals(issuedToken.get(), result.getOrNull())
+        } finally {
+            runCatching { tokenServer.stop(0) }
+        }
+    }
+
+    @Test
+    fun pkceExchangeRejectsRedirectsAndOversizedTokenResponses() = runBlocking<Unit> {
+        val tokenServer = HttpServer.create(InetSocketAddress(loopback, 0), 0)
+        val mode = AtomicReference("redirect")
+        val redirectTargetHits = AtomicInteger()
+        tokenServer.createContext("/token") { exchange ->
+            try {
+                exchange.requestBody.use { it.readBytes() }
+                when (mode.get()) {
+                    "redirect" -> {
+                        exchange.responseHeaders.set("Location", "http://127.0.0.1:${tokenServer.address.port}/token2")
+                        exchange.sendResponseHeaders(302, -1)
+                    }
+                    else -> {
+                        val huge = """{"id_token":"${"a".repeat(70 * 1024)}"}""".toByteArray(Charsets.UTF_8)
+                        exchange.responseHeaders.set("Content-Type", "application/json")
+                        exchange.sendResponseHeaders(200, huge.size.toLong())
+                        exchange.responseBody.use { it.write(huge) }
+                    }
+                }
+            } finally {
+                runCatching { exchange.close() }
+            }
+        }
+        tokenServer.createContext("/token2") { exchange ->
+            redirectTargetHits.incrementAndGet()
+            try {
+                val body = """{"id_token":"${jwt("desktop-client-456", "pkce-nonce")}"}""".toByteArray(Charsets.UTF_8)
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            } finally {
+                runCatching { exchange.close() }
+            }
+        }
+        tokenServer.start()
+        try {
+            val errorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
+            for (modeCase in listOf("redirect", "oversized")) {
+                mode.set(modeCase)
+                val port = freePort()
+                val auth = DesktopGoogleAuth(
+                    config = GoogleOAuthConfig("web-client", "desktop-client-456", listOf(port)),
+                    tokenEndpoint = "http://127.0.0.1:${tokenServer.address.port}/token",
+                    jwksFetcher = defaultFetcher(),
+                )
+                val result = auth.signIn(
+                    nonce = "pkce-nonce",
+                    timeoutMs = 10_000,
+                    openBrowser = { url ->
+                        val state = parseQuery(url).getValue("state")
+                        val callback = httpRequestResult("GET", "http://127.0.0.1:$port/?code=code-$modeCase&state=$state")
+                        assertTrue(callback.body.contains(errorText), "$modeCase must show error page: ${callback.body}")
+                        true
+                    },
+                )
+                assertTrue(result.isFailure, "$modeCase token response must fail sign-in")
+                assertEquals(errorText, result.exceptionOrNull()?.message)
+            }
+            assertEquals(0, redirectTargetHits.get(), "token exchange must not follow redirects")
         } finally {
             runCatching { tokenServer.stop(0) }
         }

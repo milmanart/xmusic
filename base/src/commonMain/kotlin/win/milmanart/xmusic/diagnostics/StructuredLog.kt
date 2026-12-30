@@ -46,7 +46,7 @@ object StructuredLog {
         "battery_saver", "schema", "gen",
     )
     private val SECRET_RE = Regex(
-        """(?i)(cookie|authorization|sapisid|bearer|token|sig|key|password)[=:\s]+[^\s,;]+""",
+        """(?i)(client_secret|secret|cookie|authorization|sapisid|bearer|token|sig|key|password|nonce)[=:\s]+[^\s,;]+""",
     )
     private val URL_QUERY_RE = Regex("""(https?://[^\s?#]+)\?[^\s#]+""")
     private val EMAIL_RE = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")

@@ -153,18 +153,14 @@ fun ConnectSettingsCard(
                     )
                 },
                 onFailure = { err ->
-                    val msg = err.message ?: tr("Ошибка входа", "Sign-in error")
-                    val cancelled = msg == tr("Вход отменён", "Sign-in cancelled")
+                    val cancelled = err.message == tr("Вход отменён", "Sign-in cancelled")
                     Telemetry.log("google_sign_in", source = "CONNECT", label = if (cancelled) "cancelled" else "picker_failed", payload = buildJsonObject {
                         put("stage", "picker")
-                        if (desktopMode) {
-                            // Desktop telemetry carries only the fixed stage and result category, never free error text.
-                            put("result", if (cancelled) "cancelled" else "failed")
-                        } else if (!cancelled) {
-                            put("error", msg.take(160))
-                        }
+                        put("result", if (cancelled) "cancelled" else "failed")
+                        if (!cancelled) put("error", connectErrorTag(err))
                     })
-                    if (!cancelled) onToast(msg)
+                    // Never echo arbitrary provider/exception text into UI strings.
+                    if (!cancelled) onToast(tr("Не удалось войти", "Sign-in failed"))
                 },
             )
         } finally {
@@ -397,9 +393,7 @@ fun ConnectSettingsCard(
                                     scope.launch {
                                         busy = true
                                         try {
-                                            Telemetry.log("connect_transfer", source = "CONNECT", label = d.name, payload = buildJsonObject {
-                                                put("targetDeviceId", d.deviceId)
-                                                put("targetName", d.name)
+                                            Telemetry.log("connect_transfer", source = "CONNECT", label = "requested", payload = buildJsonObject {
                                                 put("targetPlatform", d.platform)
                                                 put("sameLan", d.sameLanHint)
                                             })
@@ -422,10 +416,7 @@ fun ConnectSettingsCard(
                             onRevoke = if (d.deviceId != ui.deviceId) {
                                 {
                                     scope.launch {
-                                        Telemetry.log("device_revoke", source = "CONNECT", label = d.name, payload = buildJsonObject {
-                                            put("targetDeviceId", d.deviceId)
-                                            put("targetName", d.name)
-                                        })
+                                        Telemetry.log("device_revoke", source = "CONNECT", label = "requested")
                                         connect.revoke(d.deviceId)
                                     }
                                 }
@@ -741,9 +732,7 @@ fun DevicesSheet(
                             onSelect = {
                                 if (d.online && !d.isActive) {
                                     scope.launch {
-                                        Telemetry.log("connect_transfer", source = "CONNECT", label = d.name, payload = buildJsonObject {
-                                            put("targetDeviceId", d.deviceId)
-                                            put("targetName", d.name)
+                                        Telemetry.log("connect_transfer", source = "CONNECT", label = "requested", payload = buildJsonObject {
                                             put("targetPlatform", d.platform)
                                             put("sameLan", d.sameLanHint)
                                         })
@@ -810,12 +799,18 @@ fun YtSyncSheet(
                     onClose()
                 },
                 onFailure = { err ->
-                    val msg = err.message ?: tr("Не удалось прочитать QR", "Couldn't read the QR code")
-                    val cancelled = msg == tr("Сканирование отменено", "Scan cancelled")
+                    val cancelled = err.message == tr("Сканирование отменено", "Scan cancelled")
                     Telemetry.log("yt_qr_sync", source = "CONNECT", label = if (cancelled) "cancelled" else "failed", payload = buildJsonObject {
-                        if (!cancelled) put("error", msg.take(160))
+                        if (!cancelled) put("error", connectErrorTag(err))
                     })
-                    if (!cancelled) onToast(msg)
+                    if (!cancelled) {
+                        onToast(
+                            tr(
+                                "Не удалось получить сессию. Обновите код и повторите попытку",
+                                "Could not receive the session. Refresh the code and try again",
+                            ),
+                        )
+                    }
                 },
             )
         } finally {

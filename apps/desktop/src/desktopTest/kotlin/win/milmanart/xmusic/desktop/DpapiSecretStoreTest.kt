@@ -330,6 +330,132 @@ class DpapiSecretStoreTest {
         }
     }
 
+    @Test
+    fun rejectsSymlinkedSecretTargetAndParentAndBoundsReads() {
+        val dir = tempDir()
+        try {
+            val protector = FakeProtector()
+            val outsideDir = dir.resolve("outside")
+            Files.createDirectories(outsideDir)
+            val outside = outsideDir.resolve("real.bin")
+            val outsideStore = DpapiSecretStore(outside, purpose = "test", protector = protector)
+            outsideStore.put("outside-secret")
+
+            val targetLink = dir.resolve("secret.bin")
+            if (runCatching { Files.createSymbolicLink(targetLink, outside) }.isSuccess) {
+                val linked = DpapiSecretStore(targetLink, purpose = "test", protector = protector)
+                assertNull(linked.get(), "symlinked secret target must not be read")
+                assertFailsWith<Throwable> { linked.put("overwrite") }
+                assertEquals("outside-secret", outsideStore.get())
+            }
+
+            val realParent = dir.resolve("real-secrets")
+            Files.createDirectories(realParent)
+            val parentLink = dir.resolve("linked-secrets")
+            if (runCatching { Files.createSymbolicLink(parentLink, realParent) }.isSuccess) {
+                val throughLink = DpapiSecretStore(parentLink.resolve("secret.bin"), purpose = "test", protector = protector)
+                assertFailsWith<Throwable> { throughLink.put("secret") }
+                assertFalse(Files.exists(realParent.resolve("secret.bin")), "must not write through linked parent")
+                assertNull(throughLink.get())
+            }
+
+            // Oversized file is rejected by the bounded streaming read.
+            val big = dir.resolve("big.bin")
+            Files.write(big, ByteArray(DpapiSecretStore.MAX_BLOB_BYTES + 1) { 1 })
+            val bigStore = DpapiSecretStore(big, purpose = "test", protector = protector)
+            assertNull(bigStore.get())
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun windowsJunctionSecretPathIsRejected() {
+        if (!isWindows) return
+        val dir = tempDir()
+        val target = dir.resolve("real")
+        val link = dir.resolve("junc")
+        try {
+            Files.createDirectories(target)
+            val made = runCatching {
+                val p = ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), target.toString())
+                    .redirectErrorStream(true).start()
+                p.inputStream.readBytes()
+                p.waitFor() == 0
+            }.getOrDefault(false)
+            if (!made) return
+            assertTrue(DesktopPathSafety.isLinkOrReparsePoint(link))
+            val store = DpapiSecretStore(link.resolve("secret.bin"), purpose = "test", protector = FakeProtector())
+            assertFailsWith<Throwable> { store.put("secret") }
+            assertFalse(Files.exists(target.resolve("secret.bin")))
+            assertNull(store.get())
+        } finally {
+            runCatching {
+                val p = ProcessBuilder("cmd", "/c", "rmdir", link.toString()).start()
+                p.waitFor()
+            }
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun clearRetriesTransientFileSystemFailureAndTombstoneIsAtomic() {
+        val dir = tempDir()
+        try {
+            val file = dir.resolve("secret.bin")
+            val store = DpapiSecretStore(file, purpose = "test", protector = FakeProtector())
+            store.put("value")
+            assertTrue(Files.exists(file))
+            val attempts = AtomicInteger()
+            store.deleteForTest = { path ->
+                if (attempts.incrementAndGet() < 3) {
+                    throw java.nio.file.FileSystemException(path.toString(), null, "sharing violation")
+                }
+                Files.deleteIfExists(path)
+            }
+            store.clear()
+            assertEquals(3, attempts.get(), "clear must retry transient sharing violations")
+            assertFalse(Files.exists(file))
+            store.deleteForTest = null
+
+            // Tombstone and put/get/clear are serialized: concurrent access never exposes a torn/foreign value.
+            val threads = 4
+            val start = CountDownLatch(1)
+            val done = CountDownLatch(threads)
+            val failures = AtomicInteger()
+            repeat(threads) { i ->
+                Thread({
+                    try {
+                        start.await(5, TimeUnit.SECONDS)
+                        repeat(20) {
+                            when (i) {
+                                0 -> store.put("worker-0-value-$it")
+                                1 -> store.tombstone()
+                                else -> {
+                                    val seen = store.get()
+                                    if (seen != null && seen != DESKTOP_SECRET_TOMBSTONE && !WORKER_VALUE.matches(seen)) {
+                                        failures.incrementAndGet()
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        failures.incrementAndGet()
+                    } finally {
+                        done.countDown()
+                    }
+                }, "dpapi-tombstone-worker-$i").start()
+            }
+            start.countDown()
+            assertTrue(done.await(20, TimeUnit.SECONDS))
+            assertEquals(0, failures.get())
+            assertTrue(store.tombstone())
+            assertEquals(DESKTOP_SECRET_TOMBSTONE, store.get())
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
     private companion object {
         val WORKER_VALUE = Regex("""worker-\d+-value-\d+-z*""")
     }

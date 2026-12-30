@@ -9,8 +9,10 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class QrSyncTest {
     @Test
@@ -76,5 +78,37 @@ class QrSyncTest {
         assertEquals(cookies, decryptYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, nonce, ct))
         assertFailsWith<Throwable> { decryptYtSync(offer.key, offer.sid, "d_phone42", "d_other", challenge, nonce, ct) }
         assertFailsWith<Throwable> { decryptYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", "ch_wrong", nonce, ct) }
+    }
+
+    @Test
+    fun syncedCookiesAreSanitizedAndBounded() {
+        assertEquals("SAPISID=abc; __Secure-3PAPISID=def", sanitizeYouTubeCookieHeader("SAPISID=abc;\r\n\t__Secure-3PAPISID=def\u0001"))
+        assertNull(sanitizeYouTubeCookieHeader("   "))
+        assertNull(sanitizeYouTubeCookieHeader("SAPISID=abc; pad=" + "x".repeat(MAX_YOUTUBE_COOKIE_BYTES + 1)))
+        assertTrue(hasYouTubeSessionCookie("SAPISID=abc"))
+        assertFalse(hasYouTubeSessionCookie("PREF=abc"))
+
+        val offer = createYtSyncOffer("d_phone42")
+        val challenge = "ch_qr_99"
+        val dirty = "SAPISID=s1;\n__Secure-3PAPISID=s2\r\nX=1"
+        val (nonce, ct) = sealYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, dirty)
+        val clean = decryptYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, nonce, ct)
+        assertFalse('\n' in clean || '\r' in clean)
+        assertTrue("SAPISID=s1" in clean && "__Secure-3PAPISID=s2" in clean)
+
+        val huge = "SAPISID=s1; __Secure-3PAPISID=s2; pad=" + "x".repeat(MAX_YOUTUBE_COOKIE_BYTES + 1)
+        val (hugeNonce, hugeCt) = sealYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, huge)
+        assertFailsWith<Throwable> { decryptYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, hugeNonce, hugeCt) }
+    }
+
+    @Test
+    fun ackErrorsAreFixedCategoriesNotRawMessages() {
+        assertEquals("expired", stableYtSyncAckCategory(win.milmanart.xmusic.connect.ConnectException("expired")))
+        assertEquals("failed", stableYtSyncAckCategory(win.milmanart.xmusic.connect.ConnectException("SECRET-MARKER")))
+        assertEquals("failed", stableYtSyncAckCategory(IllegalStateException("SECRET-MARKER token=abc")))
+        assertEquals(
+            "failed",
+            stableYtSyncAckCategory(win.milmanart.xmusic.connect.ConnectException("x", "SECRET-MARKER broker text")),
+        )
     }
 }

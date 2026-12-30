@@ -12,6 +12,7 @@ import win.milmanart.xmusic.innertube.Prefs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ConnectLifecycleTest {
@@ -72,6 +73,43 @@ class ConnectLifecycleTest {
     }
 
     @Test
+    fun failedDurableSignOutMarkerFallsBackToTombstoneAndSuppressesRestore() = runBlocking {
+        val prefs = NonDurablePrefs()
+        val secrets = FailingClearSecrets("""{"device_token":"old","account_id":"a1","device_id":"me"}""")
+        val c = clientWith(secrets, prefs)
+        assertTrue(c.ui.value.linked)
+        c.signOut()
+        assertFalse(c.ui.value.linked)
+        assertTrue(c.ui.value.signOutPending)
+        assertNull(prefs.get("connect.signout.pending"), "failed durable marker must not look persisted")
+        assertEquals(SECRET_STORE_TOMBSTONE, secrets.value, "tombstone fallback must invalidate the token")
+        c.close()
+
+        // Restart with the marker absent: tombstone must still prevent restoring the old token.
+        val c2 = clientWith(secrets, prefs)
+        assertFalse(c2.ui.value.linked)
+        assertFalse(c2.ui.value.ready)
+        assertEquals(SECRET_STORE_TOMBSTONE, secrets.value)
+        c2.close()
+    }
+
+    @Test
+    fun signOutCancelsInFlightPairingAndNeverPersistsCredentials() = runBlocking {
+        val prefs = MemoryPrefs()
+        val secrets = MemorySecrets()
+        val c = clientWith(secrets, prefs)
+        val auth = async(Dispatchers.Default) { c.pair("123456") }
+        delay(150)
+        assertFalse(auth.isCompleted, "pair() should be waiting on the broker before sign-out")
+        withTimeout(2_000) { c.signOut() }
+        val res = withTimeout(2_000) { auth.await() }
+        assertTrue(res.isFailure, "pending pairing must fail after sign-out")
+        assertFalse(c.ui.value.linked)
+        assertEquals(null, secrets.get())
+        c.close()
+    }
+
+    @Test
     fun secretReadFailureDoesNotCrashOrRestoreAnything() = runBlocking {
         val prefs = MemoryPrefs()
         val secrets = object : SecretStore {
@@ -91,6 +129,16 @@ class ConnectLifecycleTest {
         override fun put(key: String, value: String?) {
             if (value == null) map.remove(key) else map[key] = value
         }
+    }
+
+    /** Simulates a preference store whose writes silently fail (e.g. FilePrefs with a failed disk snapshot). */
+    private class NonDurablePrefs : Prefs {
+        private val map = LinkedHashMap<String, String>()
+        override fun get(key: String): String? = map[key]
+        override fun put(key: String, value: String?) {
+            if (value == null) map.remove(key) else map[key] = value
+        }
+        override fun putDurable(key: String, value: String?): Boolean = false
     }
 
     private fun client(): ConnectClient = ConnectClient(

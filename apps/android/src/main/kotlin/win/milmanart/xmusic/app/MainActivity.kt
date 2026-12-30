@@ -180,7 +180,8 @@ class MainActivity : ComponentActivity() {
             intent?.getStringExtra("connect_pair")?.takeIf { it.isNotBlank() }?.let { code ->
                 lifecycleScope.launch {
                     val r = app.connect.pair(code)
-                    xlog("connect: debug pair ${if (r.isSuccess) "ok" else "failed (${r.exceptionOrNull()?.message})"}")
+                    val tag = if (r.isSuccess) "ok" else r.exceptionOrNull()?.let { it::class.simpleName } ?: "error"
+                    xlog("connect: debug pair $tag")
                 }
             }
         }
@@ -277,7 +278,14 @@ class MainActivity : ComponentActivity() {
                 },
                 onYouTubeSignOut = {
                     Telemetry.log("youtube_sign_out", source = "CONNECT")
-                    app.saveYouTubeCookie(null)
+                    if (!app.saveYouTubeCookie(null)) {
+                        app.player.showToast(
+                            tr(
+                                "Не удалось удалить сохранённую сессию — после перезапуска вход может восстановиться",
+                                "Could not remove the saved session — sign-in may return after restart",
+                            ),
+                        )
+                    }
                 },
                 onQrYouTubeSync = { scanAndSyncYouTube(this@MainActivity, app) },
                 ytSyncOffer = ytSyncOffer,

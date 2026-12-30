@@ -337,6 +337,60 @@ class DesktopConnectTest {
     }
 
     @Test
+    fun connectSignOutWithFailingClearAndRealFilePrefsWriteFailureStaysUnlinked() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val prefsFile = dir.resolve("prefs.json")
+            val prefs = FilePrefs(prefsFile)
+            val token = """{"device_token":"tok-secret","account_id":"a1","device_id":"me"}"""
+            class FailingClearStore(private var value: String?) : DesktopSecretStore {
+                override val isPersistent: Boolean = true
+                override fun get(): String? = value
+                override fun put(json: String) { value = json }
+                override fun clear() { throw java.io.IOException("locked") }
+                override fun close() = Unit
+            }
+            val secrets = FailingClearStore(token)
+            val endpoint = DpapiSecretStore.endpointId("wss://real-prefs.example.test/v1/ws")
+            val pendingKey = "${CONNECT_SIGNOUT_PENDING_KEY_PREFIX}.$endpoint"
+            fun client(p: FilePrefs, s: DesktopSecretStore): ConnectClient = ConnectClient(
+                http = HttpClient { install(WebSockets) },
+                secrets = s,
+                prefs = p,
+                device = { DeviceInfo("pc", "windows", "model", "1.0") },
+                urlProvider = { "ws://127.0.0.1:9/never-connected" },
+                userAgent = "xMusic/test",
+                signOutPendingKey = pendingKey,
+            )
+            val c = client(prefs, secrets)
+            try {
+                assertTrue(c.ui.value.linked)
+                prefs.writeFailureForTest = { true }
+                c.signOut()
+                assertTrue(c.ui.value.signOutPending)
+                assertEquals(DESKTOP_SECRET_TOMBSTONE, secrets.get(), "failing clear must tombstone the secret")
+                assertNull(prefs.get(pendingKey), "failed FilePrefs write must not be cached as a durable marker")
+            } finally {
+                c.close()
+            }
+            prefs.writeFailureForTest = null
+            // Reload from disk: both the marker write failed and the old token was tombstoned.
+            val reloaded = FilePrefs(prefsFile)
+            val c2 = client(reloaded, secrets)
+            try {
+                assertFalse(c2.ui.value.linked, "tombstoned credential must never restore after restart")
+                assertFalse(c2.ui.value.ready)
+                // A healthy prefs store may now durably record the pending clear for the next retry.
+                assertEquals("1", reloaded.get(pendingKey))
+            } finally {
+                c2.close()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
     fun connectCapabilityIsHonestForEveryStateAndLocalized() {
         val prev = Lang.current
         try {

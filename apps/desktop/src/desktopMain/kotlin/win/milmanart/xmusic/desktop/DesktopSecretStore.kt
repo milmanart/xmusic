@@ -1,15 +1,19 @@
 package win.milmanart.xmusic.desktop
 
 import com.sun.jna.platform.win32.Crypt32Util
-import win.milmanart.xmusic.connect.SecretStore
+import win.milmanart.xmusic.connect.DurableSecretStore
+import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 import win.milmanart.xmusic.xlog
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.OpenOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -17,7 +21,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 
 /** Non-restorable marker persisted as a last-resort logout fallback when deletion cannot be performed. */
-internal const val DESKTOP_SECRET_TOMBSTONE = "xmusic-desktop-secret-tombstone-v1"
+internal const val DESKTOP_SECRET_TOMBSTONE = SECRET_STORE_TOMBSTONE
 
 /**
  * Desktop-side [SecretStore] with explicit lifetime and persistence semantics.
@@ -27,19 +31,9 @@ internal const val DESKTOP_SECRET_TOMBSTONE = "xmusic-desktop-secret-tombstone-v
  * - [close] releases the store's session state. For RAM-only stores it wipes the value; for persistent stores it
  *   only drops any in-memory copy and **keeps** the encrypted credential on disk (sign-out calls [clear]).
  */
-interface DesktopSecretStore : SecretStore, AutoCloseable {
+interface DesktopSecretStore : DurableSecretStore, AutoCloseable {
     val isPersistent: Boolean
     override fun close()
-
-    /**
-     * Best-effort invalidation fallback for when [clear] fails: atomically overwrites the stored value with a
-     * non-restorable tombstone so a fresh process cannot restore the previous credential. Returns true only when
-     * the tombstone was written and read back; callers must still surface the original logout failure.
-     */
-    fun tombstone(): Boolean = runCatching {
-        put(DESKTOP_SECRET_TOMBSTONE)
-        get() == DESKTOP_SECRET_TOMBSTONE
-    }.getOrDefault(false)
 }
 
 /**
@@ -64,6 +58,11 @@ class InMemorySecretStore : DesktopSecretStore {
 
     override fun clear() {
         synchronized(lock) { value = null }
+    }
+
+    override fun tombstone(): Boolean = synchronized(lock) {
+        value = DESKTOP_SECRET_TOMBSTONE
+        value == DESKTOP_SECRET_TOMBSTONE
     }
 
     override fun close() = clear()
@@ -126,18 +125,34 @@ class DpapiSecretStore(
     private val target: Path = file.toAbsolutePath().normalize()
     private val entropy: ByteArray = buildEntropy(purpose)
 
+    /** Test seam used by [clear] to simulate transient Windows sharing violations without real OS races. */
+    @Volatile internal var deleteForTest: ((Path) -> Unit)? = null
+
     override val isPersistent: Boolean get() = true
 
     /** Persistent values live on disk; closing only forgets any session state (there is none to forget). */
     override fun close() = Unit
 
     override fun get(): String? = synchronized(lock) {
-        if (Files.isSymbolicLink(target)) return null
+        if (readPathUnsafe()) return null
         if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) return null
         val blob = try {
-            if (Files.size(target) > MAX_BLOB_BYTES) return null
-            Files.readAllBytes(target)
+            val options: Set<OpenOption> = setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+            Files.newByteChannel(target, options).use { channel ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteBuffer.allocate(8192)
+                while (true) {
+                    buffer.clear()
+                    val n = channel.read(buffer)
+                    if (n < 0) break
+                    if (out.size() + n > MAX_BLOB_BYTES) return null
+                    out.write(buffer.array(), 0, n)
+                }
+                out.toByteArray()
+            }
         } catch (_: IOException) {
+            return null
+        } catch (_: SecurityException) {
             return null
         }
         if (blob.isEmpty()) return null
@@ -164,24 +179,35 @@ class DpapiSecretStore(
             val blob = protector.protect(plain, entropy, description)
             check(blob.isNotEmpty()) { "protector returned an empty blob" }
             synchronized(lock) {
-                if (Files.isSymbolicLink(target)) throw IOException("refusing to write through a symbolic link")
+                ensureSafeWritePath()
                 val parent = target.parent
                 if (parent != null) {
-                    if (Files.exists(parent, LinkOption.NOFOLLOW_LINKS) &&
+                    createDirectoriesRestricted(parent)
+                    if (DesktopPathSafety.isLinkOrReparsePoint(parent) ||
                         !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)
                     ) {
-                        throw IOException("secret directory is missing or is not a real directory: $parent")
+                        throw IOException("secret directory is not a real directory")
                     }
-                    Files.createDirectories(parent)
                 }
                 val tmp = target.resolveSibling(
                     "${target.fileName}.${ProcessHandle.current().pid()}.${Thread.currentThread().threadId()}.${System.nanoTime()}.tmp",
                 )
                 try {
-                    FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { channel ->
+                    val posix = target.fileSystem.supportedFileAttributeViews().contains("posix")
+                    val options: Set<OpenOption> = setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+                    val channel = if (posix) {
+                        FileChannel.open(
+                            tmp,
+                            options,
+                            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")),
+                        )
+                    } else {
+                        FileChannel.open(tmp, options)
+                    }
+                    channel.use { ch ->
                         val buf = ByteBuffer.wrap(blob)
-                        while (buf.hasRemaining()) channel.write(buf)
-                        channel.force(true)
+                        while (buf.hasRemaining()) ch.write(buf)
+                        ch.force(true)
                     }
                     restrictPermissions(tmp)
                     moveReplacingAtomically(tmp, target)
@@ -196,8 +222,116 @@ class DpapiSecretStore(
 
     override fun clear() {
         synchronized(lock) {
-            // clear() deletes the file; a symlink is removed itself, never its target's contents.
-            Files.deleteIfExists(target)
+            if (writePathUnsafe()) throw IOException("refusing to clear secret through a linked path")
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isSymbolicLink(target) &&
+                !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw IOException("secret target is not a regular file")
+            }
+            var lastError: IOException? = null
+            for (attempt in 0 until DELETE_RETRIES) {
+                try {
+                    val hook = deleteForTest
+                    if (hook != null) {
+                        hook(target)
+                    } else {
+                        Files.deleteIfExists(target)
+                    }
+                    return
+                } catch (e: FileSystemException) {
+                    lastError = e
+                    if (attempt == DELETE_RETRIES - 1) break
+                    runCatching { Thread.sleep(20L) }
+                }
+            }
+            throw lastError ?: IOException("could not delete secret")
+        }
+    }
+
+    /**
+     * Atomic tombstone fallback under the same monitor as [put]/[get]/[clear]: a concurrent put cannot interleave
+     * between writing and verifying the tombstone.
+     */
+    override fun tombstone(): Boolean = synchronized(lock) {
+        runCatching {
+            put(DESKTOP_SECRET_TOMBSTONE)
+            get() == DESKTOP_SECRET_TOMBSTONE
+        }.getOrDefault(false)
+    }
+
+    private fun readPathUnsafe(): Boolean {
+        if (DesktopPathSafety.isLinkOrReparsePoint(target)) return true
+        val parent = target.parent
+        if (parent != null && DesktopPathSafety.isLinkOrReparsePoint(parent)) return true
+        val root = parent?.parent
+        if (root != null && DesktopPathSafety.isLinkOrReparsePoint(root)) return true
+        return false
+    }
+
+    private fun writePathUnsafe(): Boolean = readPathUnsafe()
+
+    private fun ensureSafeWritePath() {
+        if (readPathUnsafe()) throw IOException("refusing to write secret through a symbolic link or reparse point")
+        val parent = target.parent ?: throw IOException("secret path has no parent directory")
+        if (Files.exists(parent, LinkOption.NOFOLLOW_LINKS) &&
+            (!Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS) || DesktopPathSafety.isLinkOrReparsePoint(parent))
+        ) {
+            throw IOException("secret directory is missing or is not a real directory")
+        }
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) &&
+            (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) || DesktopPathSafety.isLinkOrReparsePoint(target))
+        ) {
+            throw IOException("secret target is not a regular file")
+        }
+    }
+
+    private fun createDirectoriesRestricted(parent: Path) {
+        if (Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
+            if (DesktopPathSafety.isLinkOrReparsePoint(parent) ||
+                !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw IOException("secret directory is not a real directory")
+            }
+            return
+        }
+        val missing = ArrayDeque<Path>()
+        var cursor: Path? = parent
+        while (cursor != null && !Files.exists(cursor, LinkOption.NOFOLLOW_LINKS)) {
+            missing.addFirst(cursor)
+            cursor = cursor.parent
+        }
+        if (cursor != null && DesktopPathSafety.isLinkOrReparsePoint(cursor)) {
+            throw IOException("secret directory ancestor is a symbolic link or reparse point")
+        }
+        val posix = parent.fileSystem.supportedFileAttributeViews().contains("posix")
+        for (dir in missing) {
+            try {
+                if (posix) {
+                    Files.createDirectory(
+                        dir,
+                        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")),
+                    )
+                } else {
+                    Files.createDirectory(dir)
+                }
+            } catch (_: FileAlreadyExistsException) {
+                // Raced with another creator; validate the resulting entry below.
+            }
+            if (DesktopPathSafety.isLinkOrReparsePoint(dir) ||
+                !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw IOException("secret directory is not a real directory")
+            }
+            restrictDirectoryPermissions(dir)
+        }
+    }
+
+    private fun restrictDirectoryPermissions(path: Path) {
+        runCatching {
+            if (path.fileSystem.supportedFileAttributeViews().contains("posix")) {
+                Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwx------"))
+            }
         }
     }
 
@@ -253,6 +387,7 @@ class DpapiSecretStore(
 
         const val MAX_PLAIN_BYTES = 64 * 1024
         const val MAX_BLOB_BYTES = 128 * 1024
+        private const val DELETE_RETRIES = 10
 
         const val DEFAULT_DESCRIPTION = "xMusic Unified secret"
         val ENDPOINT_ID_PATTERN = Regex("""[0-9a-f]{16,64}""")

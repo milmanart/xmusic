@@ -10,9 +10,11 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.TreeMap
 
 /**
@@ -58,6 +60,12 @@ class FilePrefs(val file: Path) : Prefs {
     override fun put(key: String, value: String?) {
         putChecked(key, value)
     }
+
+    /**
+     * Durable write used for security markers: the in-memory map changes only when the atomic snapshot write
+     * succeeded, so a failed disk write can never masquerade as a persisted marker via [get] caching.
+     */
+    override fun putDurable(key: String, value: String?): Boolean = putBatchTransactional(mapOf(key to value))
 
     /**
      * Same as [put], but reports whether the updated in-memory value was durably written. A failed write keeps the
@@ -168,8 +176,12 @@ class FilePrefs(val file: Path) : Prefs {
             values.clear()
             pendingFailClosed.clear()
             dirty = false
-            if (!Files.exists(file)) return
-            if (!Files.isRegularFile(file)) {
+            if (pathTraversesLinkOrReparsePoint(file)) {
+                xlog("prefs: ${file.fileName} is a symbolic link/reparse point; starting with empty preferences")
+                return
+            }
+            if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                 // Never move/delete a directory or device that happens to sit at the prefs path.
                 xlog("prefs: ${file.fileName} is not a regular file; starting with empty preferences")
                 return
@@ -201,9 +213,17 @@ class FilePrefs(val file: Path) : Prefs {
         }
     }
 
+    private fun pathTraversesLinkOrReparsePoint(path: Path): Boolean {
+        val absolute = path.toAbsolutePath()
+        if (DesktopPathSafety.isLinkOrReparsePoint(absolute)) return true
+        val parent = absolute.parent
+        return parent != null && DesktopPathSafety.isLinkOrReparsePoint(parent)
+    }
+
     /** Moves a corrupt file to `<name>.corrupt-<timestamp>`; if that fails the corrupt file is simply ignored. */
     private fun quarantineCorruptLocked() {
-        if (!Files.isRegularFile(file)) return
+        if (pathTraversesLinkOrReparsePoint(file)) return
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return
         val stamp = System.currentTimeMillis()
         var target = file.resolveSibling("${file.fileName}.corrupt-$stamp")
         var suffix = 1
@@ -238,8 +258,32 @@ class FilePrefs(val file: Path) : Prefs {
         return try {
             val absolute = file.toAbsolutePath()
             val dir = absolute.parent ?: throw IOException("prefs file has no parent directory: $file")
+            if (pathTraversesLinkOrReparsePoint(absolute)) {
+                throw IOException("refusing to write preferences through a symbolic link or reparse point")
+            }
+            if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("prefs directory is not a real directory")
+            }
             Files.createDirectories(dir)
-            val created = Files.createTempFile(dir, "${file.fileName}.", ".tmp")
+            if (pathTraversesLinkOrReparsePoint(absolute)) {
+                throw IOException("prefs path became a link during directory creation")
+            }
+            if (Files.exists(absolute, LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isRegularFile(absolute, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw IOException("prefs path is not a regular file")
+            }
+            val posix = dir.fileSystem.supportedFileAttributeViews().contains("posix")
+            val created = if (posix) {
+                Files.createTempFile(
+                    dir,
+                    "${file.fileName}.",
+                    ".tmp",
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")),
+                )
+            } else {
+                Files.createTempFile(dir, "${file.fileName}.", ".tmp")
+            }
             tmp = created
             FileChannel.open(created, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { channel ->
                 val buffer = ByteBuffer.wrap(bytes)

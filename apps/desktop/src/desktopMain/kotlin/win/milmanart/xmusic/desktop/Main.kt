@@ -375,8 +375,9 @@ private fun runDesktopApp(
 }
 
 private fun showStartupFailure(message: String, cause: Throwable? = null) {
-    System.err.println(message)
-    cause?.printStackTrace(System.err)
+    // Never print raw exception messages/stack traces at startup: they can embed paths or provider text.
+    val cls = cause?.let { it::class.simpleName ?: "error" }
+    System.err.println(if (cls == null) message else "$message ($cls)")
     System.err.flush()
 }
 

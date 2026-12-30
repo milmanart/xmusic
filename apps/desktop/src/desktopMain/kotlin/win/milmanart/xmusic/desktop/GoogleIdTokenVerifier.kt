@@ -24,6 +24,10 @@ import java.util.Base64
 /** Google's OpenID Connect signing-certificate endpoint (HTTPS only). */
 internal const val GOOGLE_CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs"
 
+private const val JWKS_CONNECT_TIMEOUT_MS = 5_000
+private const val JWKS_READ_TIMEOUT_MS = 5_000
+private const val MAX_JWKS_BYTES = 64 * 1024
+
 /** Google ID token issuer values accepted by Google's OpenID Connect verification guidance. */
 internal const val GOOGLE_ISSUER_HTTPS = "https://accounts.google.com"
 internal const val GOOGLE_ISSUER_BARE = "accounts.google.com"
@@ -242,34 +246,54 @@ class GoogleIdTokenVerifier(
 
     private fun parseJwks(body: String): Map<String, PublicKey> {
         if (body.isEmpty() || body.length > MAX_JWKS_CHARS) throw IllegalArgumentException("bad JWKS size")
-        if (hasDuplicateTopLevelKeys(body)) throw IllegalArgumentException("duplicate JWKS fields")
+        // Reject duplicate JSON keys anywhere in the JWKS document (root fields and every nested JWK entry),
+        // including keys written with JSON escape sequences that decode to the same name.
+        if (hasDuplicateJsonKeys(body)) throw IllegalArgumentException("duplicate JWKS fields")
         val root = json.parseToJsonElement(body) as? JsonObject ?: throw IllegalArgumentException("bad JWKS")
         val keys = root["keys"] as? JsonArray ?: throw IllegalArgumentException("missing keys")
         if (keys.isEmpty()) throw IllegalArgumentException("empty keys")
         val factory = KeyFactory.getInstance("RSA")
         val result = LinkedHashMap<String, PublicKey>()
+        val seenKids = HashSet<String>()
         for (entry in keys) {
             val obj = entry as? JsonObject ?: throw IllegalArgumentException("bad JWKS key entry")
-            if (stringValue(obj, "kty") != "RSA") throw IllegalArgumentException("unsupported key type")
-            if (obj.containsKey("use") && stringValue(obj, "use") != "sig") {
-                throw IllegalArgumentException("unsupported key use")
+            val kty = stringValue(obj, "kty") ?: throw IllegalArgumentException("missing key type")
+            val entryKid = stringValue(obj, "kid")?.takeIf { it.isNotBlank() && it.length <= MAX_KID_CHARS }
+            if (kty != "RSA") {
+                // Companion keys for other algorithms (ES256, encryption, ...) are valid RFC 7517 content; skip them
+                // without discarding otherwise usable RS256 signing keys, while still watching duplicate kids.
+                if (entryKid != null && !seenKids.add(entryKid)) throw IllegalArgumentException("duplicate kid")
+                continue
             }
-            if (obj.containsKey("alg") && stringValue(obj, "alg") != "RS256") {
-                throw IllegalArgumentException("unsupported key algorithm")
+            if (obj.containsKey("use")) {
+                val use = stringValue(obj, "use") ?: throw IllegalArgumentException("bad key use")
+                if (use != "sig") {
+                    if (entryKid != null && !seenKids.add(entryKid)) throw IllegalArgumentException("duplicate kid")
+                    continue
+                }
             }
-            val kid = stringValue(obj, "kid")?.takeIf { it.isNotBlank() && it.length <= MAX_KID_CHARS }
-                ?: throw IllegalArgumentException("missing kid")
-            if (result.containsKey(kid)) throw IllegalArgumentException("duplicate kid")
+            if (obj.containsKey("alg")) {
+                val alg = stringValue(obj, "alg") ?: throw IllegalArgumentException("bad key algorithm")
+                if (alg != "RS256") {
+                    if (entryKid != null && !seenKids.add(entryKid)) throw IllegalArgumentException("duplicate kid")
+                    continue
+                }
+            }
+            val kid = entryKid ?: throw IllegalArgumentException("missing kid")
+            if (!seenKids.add(kid)) throw IllegalArgumentException("duplicate kid")
             val nBytes = decodeBase64UrlSegment(stringValue(obj, "n") ?: throw IllegalArgumentException("missing n"), MAX_RSA_KEY_BYTES)
                 ?: throw IllegalArgumentException("bad n")
             val eBytes = decodeBase64UrlSegment(stringValue(obj, "e") ?: throw IllegalArgumentException("missing e"), MAX_RSA_EXPONENT_BYTES)
                 ?: throw IllegalArgumentException("bad e")
             val modulus = BigInteger(1, nBytes)
             val exponent = BigInteger(1, eBytes)
-            if (modulus.bitLength() < MIN_RSA_BITS) throw IllegalArgumentException("RSA key too small")
+            if (modulus.bitLength() < MIN_RSA_BITS || !modulus.testBit(0)) {
+                throw IllegalArgumentException("RSA key too small or invalid modulus")
+            }
             if (exponent <= BigInteger.ONE || !exponent.testBit(0)) throw IllegalArgumentException("bad RSA exponent")
             result[kid] = factory.generatePublic(RSAPublicKeySpec(modulus, exponent))
         }
+        if (result.isEmpty()) throw IllegalArgumentException("no usable RS256 signing keys")
         return result
     }
 
@@ -327,9 +351,6 @@ class GoogleIdTokenVerifier(
         const val FAILURE_BACKOFF_MS = 5_000L
         const val DEFAULT_CACHE_TTL_SECONDS = 300L
         const val MAX_CACHE_TTL_SECONDS = 6 * 3600L
-        const val JWKS_CONNECT_TIMEOUT_MS = 5_000
-        const val JWKS_READ_TIMEOUT_MS = 5_000
-        const val MAX_JWKS_BYTES = 64 * 1024
     }
 }
 
@@ -367,67 +388,104 @@ private fun readLimitedBytes(input: InputStream, max: Int): ByteArray {
 }
 
 /**
- * Detects duplicate keys in the top-level JSON object of [text]. The payload is still parsed by the
- * regular JSON parser afterwards; this guards against ambiguous duplicate security claims.
+ * Detects duplicate keys in the top-level JSON object of [text]. Kept as the narrow security-claim helper for
+ * JWT header/payload strings; decoded JSON string escapes are compared by their actual value.
  */
-internal fun hasDuplicateTopLevelKeys(text: String): Boolean {
-    val keys = HashSet<String>()
-    var depth = 0
-    var inString = false
-    var escaped = false
-    var expectKey = false
-    var capturingKey = false
-    val key = StringBuilder()
-    for (ch in text) {
-        if (inString) {
-            if (escaped) {
-                if (capturingKey) key.append(ch)
-                escaped = false
-            } else if (ch == '\\') {
-                if (capturingKey) key.append(ch)
-                escaped = true
-            } else if (ch == '"') {
-                inString = false
-                if (capturingKey) {
-                    capturingKey = false
-                    if (!keys.add(key.toString())) return true
-                    key.setLength(0)
-                }
-            } else if (capturingKey) {
-                key.append(ch)
-            }
-            continue
-        }
+internal fun hasDuplicateTopLevelKeys(text: String): Boolean = hasDuplicateJsonKeys(text)
+
+/**
+ * Detects duplicate member names in any JSON object in [text], including nested JWK objects, after decoding JSON
+ * string escapes (`\uXXXX`, surrogate pairs, `\/`, ...). Invalid string syntax fails closed (returns true).
+ */
+internal fun hasDuplicateJsonKeys(text: String): Boolean {
+    class Frame(val isObject: Boolean) {
+        val keys = HashSet<String>()
+        var expectingKey = false
+    }
+    val stack = ArrayList<Frame>()
+    var i = 0
+    while (i < text.length) {
+        val ch = text[i]
         when (ch) {
             '"' -> {
-                inString = true
-                capturingKey = depth == 1 && expectKey
-                if (capturingKey) key.setLength(0)
+                val parsed = parseJsonStringLiteral(text, i) ?: return true
+                val frame = stack.lastOrNull()
+                if (frame != null && frame.isObject && frame.expectingKey) {
+                    if (!frame.keys.add(parsed.first)) return true
+                    frame.expectingKey = false
+                }
+                i = parsed.second
             }
             '{' -> {
-                depth += 1
-                expectKey = depth == 1
-                capturingKey = false
-            }
-            '}' -> {
-                depth -= 1
-                expectKey = false
-                capturingKey = false
+                stack.add(Frame(isObject = true).apply { expectingKey = true })
+                i++
             }
             '[' -> {
-                depth += 1
-                expectKey = false
-                capturingKey = false
+                stack.add(Frame(isObject = false))
+                i++
+            }
+            '}' -> {
+                if (stack.isEmpty() || !stack.last().isObject) return true
+                stack.removeAt(stack.lastIndex)
+                i++
             }
             ']' -> {
-                depth -= 1
-                expectKey = false
-                capturingKey = false
+                if (stack.isEmpty() || stack.last().isObject) return true
+                stack.removeAt(stack.lastIndex)
+                i++
             }
-            ':' -> if (depth == 1) expectKey = false
-            ',' -> if (depth == 1) expectKey = true
-            else -> Unit
+            ',' -> {
+                stack.lastOrNull()?.let { if (it.isObject) it.expectingKey = true }
+                i++
+            }
+            ':' -> {
+                stack.lastOrNull()?.let { if (it.isObject) it.expectingKey = false }
+                i++
+            }
+            else -> i++
         }
     }
     return false
+}
+
+/** Parses one JSON string literal starting at [start] (a quote); returns its decoded value and the next index. */
+private fun parseJsonStringLiteral(text: String, start: Int): Pair<String, Int>? {
+    if (start >= text.length || text[start] != '"') return null
+    val out = StringBuilder()
+    var i = start + 1
+    while (i < text.length) {
+        val ch = text[i]
+        when {
+            ch == '"' -> return out.toString() to (i + 1)
+            ch == '\\' -> {
+                i++
+                if (i >= text.length) return null
+                when (val esc = text[i]) {
+                    '"' -> out.append('"')
+                    '\\' -> out.append('\\')
+                    '/' -> out.append('/')
+                    'b' -> out.append('\b')
+                    'f' -> out.append('\u000C')
+                    'n' -> out.append('\n')
+                    'r' -> out.append('\r')
+                    't' -> out.append('\t')
+                    'u' -> {
+                        if (i + 4 >= text.length) return null
+                        val hex = text.substring(i + 1, i + 5)
+                        val code = hex.toIntOrNull(16) ?: return null
+                        out.append(code.toChar())
+                        i += 4
+                    }
+                    else -> return null
+                }
+                i++
+            }
+            ch.code < 0x20 -> return null
+            else -> {
+                out.append(ch)
+                i++
+            }
+        }
+    }
+    return null
 }
