@@ -383,8 +383,8 @@ class DesktopGoogleAuthTest {
         val clock = AtomicLong(FIXED_NOW_MS)
         val fetcher = defaultFetcher()
         val verifier = GoogleIdTokenVerifier(fetcher) { clock.get() }
-        val key1Token = signedJwt(claims(exp = FIXED_NOW_SECONDS + 20_000L).toString(), key = RSA_KEY.private, kid = "test-key-1")
-        val key2Token = signedJwt(claims(exp = FIXED_NOW_SECONDS + 20_000L).toString(), key = OTHER_RSA_KEY.private, kid = "test-key-2")
+        val key1Token = signedJwt(claims(exp = FIXED_NOW_SECONDS + 1_000_000L).toString(), key = RSA_KEY.private, kid = "test-key-1")
+        val key2Token = signedJwt(claims(exp = FIXED_NOW_SECONDS + 1_000_000L).toString(), key = OTHER_RSA_KEY.private, kid = "test-key-2")
         assertTrue(verifier.verify(key1Token, "web-client", "nonce-1"))
         assertEquals(1, fetcher.fetchCount.get())
         assertTrue(verifier.verify(key1Token, "web-client", "nonce-1"))
