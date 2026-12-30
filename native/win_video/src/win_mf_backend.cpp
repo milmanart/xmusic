@@ -443,14 +443,14 @@ public:
             return false;
         }
         // Video-only: deselect every stream, then select only the first video stream. No audio stream is decoded.
-        reader_->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-        if (FAILED(reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) {
+        reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+        if (FAILED(reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE))) {
             error = "video stream unavailable";
             close();
             return false;
         }
         ComPtr<IMFMediaType> native;
-        hr = reader_->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, native.put());
+        hr = reader_->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, native.put());
         if (FAILED(hr) || !native) {
             error = "video type unavailable";
             close();
@@ -478,7 +478,7 @@ public:
         rgb->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         rgb->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
         rgb->SetUINT64(MF_MT_FRAME_SIZE, packed);
-        hr = reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rgb.get());
+        hr = reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, rgb.get());
         if (FAILED(hr)) {
             error = "rgb conversion unavailable";
             close();
@@ -486,7 +486,7 @@ public:
         }
         UINT32 strideU = 0;
         ComPtr<IMFMediaType> currentType;
-        if (SUCCEEDED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, currentType.put())) &&
+        if (SUCCEEDED(reader_->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), currentType.put())) &&
             currentType &&
             SUCCEEDED(currentType->GetUINT32(MF_MT_DEFAULT_STRIDE, &strideU))) {
             defaultStride_ = static_cast<int32_t>(strideU);
@@ -501,7 +501,7 @@ public:
         std::memset(&pv, 0, sizeof(pv));
         pv.vt = VT_EMPTY;
         uint64_t durationMs = 0;
-        if (SUCCEEDED(reader_->GetPresentationAttribute(MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_PD_DURATION, &pv))) {
+        if (SUCCEEDED(reader_->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), MF_PD_DURATION, &pv))) {
             if (pv.vt == VT_UI8) durationMs = pv.uhVal.QuadPart / 10000;
             else if (pv.vt == VT_I8 && pv.hVal.QuadPart > 0) durationMs = static_cast<uint64_t>(pv.hVal.QuadPart / 10000);
         }
@@ -526,7 +526,7 @@ public:
         std::memset(&pv, 0, sizeof(pv));
         pv.vt = VT_I8;
         pv.hVal.QuadPart = static_cast<LONGLONG>(ms) * 10000;
-        return SUCCEEDED(reader_->SetCurrentPosition(kNullGuid, &pv));
+        return SUCCEEDED(reader_->SetCurrentPosition(kNullGuid, pv));
     }
 
     ReadFrameStatus readFrame(DecodedFrame& out) override {
@@ -536,7 +536,7 @@ public:
             DWORD flags = 0;
             LONGLONG timestamp = 0;
             ComPtr<IMFSample> sample;
-            HRESULT hr = reader_->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIndex, &flags, &timestamp,
+            HRESULT hr = reader_->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &streamIndex, &flags, &timestamp,
                                              sample.put());
             if (FAILED(hr)) return ReadFrameStatus::Error;
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return ReadFrameStatus::EndOfStream;
