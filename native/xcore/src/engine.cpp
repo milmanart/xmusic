@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <stdexcept>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -143,6 +144,9 @@ void notif_cb(const ma_device_notification* n) {
 }
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 std::atomic<int> g_test_fail_worker_thread{0};
+std::atomic<bool> g_test_hk_gate_armed{false};
+std::atomic<bool> g_test_hk_gate_entered{false};
+std::atomic<bool> g_test_hk_gate_release{true};
 #endif
 }  // namespace
 
@@ -249,24 +253,86 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
 
 void Engine::cleanup_main() {
     for (;;) {
-        std::vector<std::shared_ptr<Track>> drop;
+        CleanupNode* list = nullptr;
         {
             std::unique_lock<std::mutex> lk(cleanup_mu_);
-            cleanup_cv_.wait(lk, [this] { return cleanup_stop_ || !cleanup_tracks_.empty(); });
-            drop.swap(cleanup_tracks_);
-            if (drop.empty() && cleanup_stop_) break;
+            cleanup_cv_.wait(lk, [this] { return cleanup_stop_ || cleanup_head_ != nullptr; });
+            list = cleanup_head_;
+            cleanup_head_ = cleanup_tail_ = nullptr;
+            if (!list && cleanup_stop_) {
+                cleanup_cv_.notify_all();
+                break;
+            }
+            cleanup_busy_ = true;
         }
-        drop.clear();  // potentially blocking Track/join work stays off decoder workers and control mutex
+        while (list != nullptr) {
+            CleanupNode* next = list->next;
+            std::shared_ptr<Track> track = std::move(list->track);
+            delete list;
+            track.reset();  // potentially blocking Track/join work stays on the cleanup worker
+            list = next;
+        }
+        {
+            std::lock_guard<std::mutex> lk(cleanup_mu_);
+            cleanup_busy_ = false;
+        }
+        cleanup_cv_.notify_all();
     }
 }
 
-void Engine::defer_track_release(std::shared_ptr<Track> sp) {
-    if (!sp) return;
+void Engine::enqueue_cleanup_node(CleanupNode* node) noexcept {
+    if (!node) return;
     {
         std::lock_guard<std::mutex> lk(cleanup_mu_);
-        cleanup_tracks_.push_back(std::move(sp));
+        node->next = nullptr;
+        if (cleanup_tail_) cleanup_tail_->next = node;
+        else cleanup_head_ = node;
+        cleanup_tail_ = node;
     }
     cleanup_cv_.notify_one();
+}
+
+bool Engine::defer_track_release(std::shared_ptr<Track>&& sp) noexcept {
+    if (!sp) return true;
+    CleanupNode* node = new (std::nothrow) CleanupNode();
+    if (!node) return false;
+    node->track = std::move(sp);
+    enqueue_cleanup_node(node);
+    return true;
+}
+
+void Engine::lock_slot_transition_locked() {
+    for (int spin = 0;; ++spin) {
+        bool expected = false;
+        if (slot_transition_.compare_exchange_weak(expected, true, std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+            return;
+        }
+        if (spin < 64) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void Engine::unlock_slot_transition_locked() {
+    slot_transition_.store(false, std::memory_order_release);
+}
+
+bool Engine::acquire_slot_transition_callback() {
+    // The audio callback must never block on a control-side lock: bounded spin, then defer the slot
+    // transition to a later callback/command.
+    for (int spin = 0; spin < 64; ++spin) {
+        bool expected = false;
+        if (slot_transition_.compare_exchange_weak(expected, true, std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+            return true;
+        }
+        std::this_thread::yield();
+    }
+    return false;
+}
+
+void Engine::release_slot_transition_callback() {
+    slot_transition_.store(false, std::memory_order_release);
 }
 
 Engine::~Engine() {
@@ -591,16 +657,20 @@ int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
     std::lock_guard<std::mutex> lk(mu_);
     if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
     const uint64_t seq = next_cmd_seq_locked();
-    for (auto& h : held_) {
-        // The old current slot is superseded at control publication time. Clearing its role under the new
-        // command identity means a later callback detachment cannot erase a newer assignment to the same
-        // track and any obsolete queued seek/assignment for it is skipped by command-sequence ownership.
-        if (h.get() != t.get() && h->op_role() == kRoleCurrent) h->ctrl_clear_role(kRoleCurrent, seq);
-    }
     uint64_t expected = 0;
-    if (t) {
-        if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
-        expected = t->ctrl_set_role_position_and_bump(kRoleCurrent, std::max<int64_t>(0, start_sample), seq);
+    {
+        lock_slot_transition_locked();
+        struct SlotUnlock {
+            Engine* e;
+            ~SlotUnlock() { e->unlock_slot_transition_locked(); }
+        } slot_unlock{this};
+        for (auto& h : held_) {
+            if (h.get() != t.get() && h->op_role() == kRoleCurrent) h->ctrl_clear_role(kRoleCurrent, seq);
+        }
+        if (t) {
+            if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
+            expected = t->ctrl_set_role_position_and_bump(kRoleCurrent, std::max<int64_t>(0, start_sample), seq);
+        }
     }
     Command c{Command::SetTrack, t.get(), start_sample, seq, expected};
     const int r = send_locked(c);
@@ -612,18 +682,25 @@ int Engine::set_next(const std::shared_ptr<Track>& t) {
     std::lock_guard<std::mutex> lk(mu_);
     if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
     const uint64_t seq = next_cmd_seq_locked();
-    for (auto& h : held_) {
-        if (h.get() != t.get() && h->op_role() == kRoleNext) h->ctrl_clear_role(kRoleNext, seq);
-    }
     uint64_t expected = 0;
-    if (t) {
-        if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
-        if (t->op_role() != kRoleCurrent) {
-            expected = t->ctrl_set_role_position_and_bump(kRoleNext, 0, seq);
-        } else {
-            // Current/next alias: invalidate in-flight snapshots only. This is cancellation, not a newer
-            // semantic command, so a queued seek's target and ctrl_seq_ ownership stay intact.
-            t->ctrl_bump_op_generation();
+    {
+        lock_slot_transition_locked();
+        struct SlotUnlock {
+            Engine* e;
+            ~SlotUnlock() { e->unlock_slot_transition_locked(); }
+        } slot_unlock{this};
+        for (auto& h : held_) {
+            if (h.get() != t.get() && h->op_role() == kRoleNext) h->ctrl_clear_role(kRoleNext, seq);
+        }
+        if (t) {
+            if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
+            if (t->op_role() != kRoleCurrent) {
+                expected = t->ctrl_set_role_position_and_bump(kRoleNext, 0, seq);
+            } else {
+                // Current/next alias: cancellation-only snapshot invalidation; a pending seek and its
+                // ownership stay intact, and the assignment identity of the current slot is unchanged.
+                t->ctrl_bump_op_generation();
+            }
         }
     }
     Command c{Command::SetNext, t.get(), 0, seq, expected};
@@ -658,20 +735,37 @@ int Engine::pause(int32_t fade_ms) {
 
 int Engine::seek(int64_t sample) {
     std::lock_guard<std::mutex> lk(mu_);
-    // Let the decoder and the loader react before the callback picks the command up. Bump the
-    // seek/assignment generation so an in-progress local seek/read aborts and stale results are discarded.
+    // The current-slot seek has one owner: validate role at token publication and retry routing if a
+    // concurrent gapless promotion moved kRoleCurrent to another track before publication completed.
     const uint64_t seq = next_cmd_seq_locked();
     uint64_t expected = 0;
-    for (auto& t : held_) {
-        const int r = t->op_role();
-        if (r == kRoleCurrent) {
-            // Coherently version the requested position with the new generation and mark a pending request so
-            // an older in-flight render cannot overwrite it before the callback applies the ordered command.
-            expected = t->ctrl_request_seek(std::max<int64_t>(0, sample), seq);
-        } else if (r == kRoleNext) {
-            // Current seek invalidates in-flight next-slot work (its stale snapshot can no longer publish/evict)
-            // without superseding that next-slot assignment's command ownership.
-            t->ctrl_bump_op_generation();
+    bool routed = false;
+    for (int attempt = 0; attempt < 64 && !routed; ++attempt) {
+        bool saw_current = false;
+        for (auto& t : held_) {
+            const int r = t->op_role();
+            if (r == kRoleCurrent) {
+                saw_current = true;
+                if (!routed) {
+                    bool published = false;
+                    const uint64_t token =
+                        t->ctrl_request_seek_current(std::max<int64_t>(0, sample), seq, &published);
+                    if (published) {
+                        expected = token;
+                        routed = true;
+                    }
+                }
+            } else if (r == kRoleNext) {
+                // Current seek invalidates in-flight next-slot work without superseding its assignment.
+                t->ctrl_bump_op_generation();
+            }
+        }
+        if (!routed) {
+            if (saw_current || slot_transition_.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+                continue;
+            }
+            break;
         }
     }
     Command c{Command::Seek, nullptr, sample, seq, expected};
@@ -717,9 +811,11 @@ bool Engine::apply(const Command& c, bool callback_context) {
                     c.track->cb_assign_current(c.seq, c.expected_token, assigned, &assigned);
                 if (r == TrackOpResult::Retry) return false;
                 if (r == TrackOpResult::Skipped && c.track->op_role() != kRoleCurrent) {
-                    // A newer control assignment/clear superseded this track before its command ran. Leave
-                    // the current callback state to the newer command in the ring.
+                    // A newer control assignment/clear superseded this track before its command ran. Preserve
+                    // ordered structural slot transitions: never leave a stale cb_.cur whose token no longer
+                    // owns kRoleCurrent (otherwise a later SetNext alias check would discard a real next slot).
                     if (cb_.next == c.track) cb_.next = nullptr;
+                    if (cb_.cur && cb_.cur->op_role() != kRoleCurrent) cb_.cur = nullptr;
                     return true;
                 }
                 // If Skipped while the track still owns kRoleCurrent, a newer seek superseded only the
@@ -760,9 +856,11 @@ bool Engine::apply(const Command& c, bool callback_context) {
                 cb_.next = nullptr;
                 return true;
             }
-            if (c.track == cb_.cur) {
+            if (cb_.cur && c.track == cb_.cur && cb_.cur->op_role() == kRoleCurrent) {
                 // Explicit current/next aliasing: never let the current track also occupy the next slot
-                // (gapless promotion would promote and then detach the same object).
+                // (gapless promotion would promote and then detach the same object). Only a track that still
+                // structurally owns kRoleCurrent is an alias; stale cb_.cur pointers must not discard a
+                // legitimate queued next assignment.
                 cb_.next = nullptr;
                 return true;
             }
@@ -1411,6 +1509,10 @@ void Engine::render_mixer(float* out, uint32_t frames) {
         cmds_.pop(&consumed);
         ++napplied;
     }
+    // Bind gapless promotion to the outgoing current assignment established before rendering. A control
+    // assignment/role change during the mixer invalidates this identity and aborts promotion cleanly.
+    Track* const outgoing_track = cb_.cur;
+    const uint64_t outgoing_assign_epoch = outgoing_track ? outgoing_track->assignment_epoch() : 0;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     test_mixer_after_commands_reach();
 #endif
@@ -1496,6 +1598,13 @@ void Engine::render_mixer(float* out, uint32_t frames) {
 
         const int64_t end = t->end_samples.load(std::memory_order_acquire);
         if (cb_.cursor >= end) {
+            const bool outgoing_valid = (t == outgoing_track && t->op_role() == kRoleCurrent &&
+                                         t->assignment_epoch() == outgoing_assign_epoch);
+            if (!outgoing_valid) {
+                // A newer assignment or role transition arrived during this callback. Do not detach/promote
+                // and do not emit TRACK_ENDED; the queued assignment command owns the next transition.
+                break;
+            }
             Track* nx = cb_.next;
             if (nx == t) {
                 // Defensive current/next aliasing: a track can never promote into itself.
@@ -1516,44 +1625,68 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                     }
                 }
                 if (promotable) {
-                    // Gapless promotion is callback-owned and lock-free: detach the finished current token
-                    // (only if it still owns the exact assignment generation captured here), then promote
-                    // the next token. A pending control seek on the outgoing current follows the promoted
-                    // current token so its queued Seek command still owns/applies to the new current slot.
-                    const uint64_t current_gen = t->op_generation();
-                    const uint64_t inherit_seq = t->ctrl_owner_seq();
-                    // Only carry a pending control request forward if it is newer than the next slot's
-                    // current command ownership (never regress ctrl_seq_ backwards across promotion).
-                    const bool inherit_pending = t->op_pending() && inherit_seq >= nx->ctrl_owner_seq();
-                    const int64_t inherit_pos = t->op_position();
-                    const TrackOpResult dr = t->cb_detach_promoted(current_gen);
-                    if (dr != TrackOpResult::Applied) {
-                        set_buffering(true, nx);
-                        break;
+                    bool promoted = false;
+                    bool inherited_seek = false;
+                    if (acquire_slot_transition_callback()) {
+                        struct SlotRelease {
+                            Engine* e;
+                            ~SlotRelease() { e->release_slot_transition_callback(); }
+                        } slot_release{this};
+                        // Re-validate both sides under the slot-transition claim. No other controller can
+                        // change slot roles until the role handoff completes.
+                        if (cb_.cur == t && cb_.next == nx && t->op_role() == kRoleCurrent &&
+                            t->assignment_epoch() == outgoing_assign_epoch && nx->op_role() == kRoleNext) {
+                            const int64_t old_token_pos = t->op_position();
+                            int64_t pending_pos = 0;
+                            uint64_t pending_seek = 0;
+                            const TrackOpResult dr = t->cb_detach_promoted(outgoing_assign_epoch, &pending_pos,
+                                                                           &pending_seek);
+                            if (dr == TrackOpResult::Applied) {
+                                const uint64_t detached_epoch = t->assignment_epoch();
+                                const bool has_seek = pending_seek != 0;
+                                int64_t promoted_cursor = 0;
+                                TrackOpResult pr = nx->cb_promote_current(has_seek, pending_pos, pending_seek,
+                                                                          &promoted_cursor);
+                                for (int rtry = 0; rtry < 4 && pr == TrackOpResult::Retry; ++rtry) {
+                                    pr = nx->cb_promote_current(has_seek, pending_pos, pending_seek,
+                                                                &promoted_cursor);
+                                }
+                                if (pr == TrackOpResult::Applied) {
+                                    cb_.cur = nx;
+                                    cb_.next = nullptr;
+                                    cb_.cursor = promoted_cursor;
+                                    cb_.g = 0.f;
+                                    cb_.g_on = false;
+                                    cb_.inst_dropped = false;
+                                    cb_.host_on = false;
+                                    cb_.host_mix = 0.f;
+                                    cb_.primed = false;
+                                    set_buffering(false, nx);
+                                    push_event(XC_EV_TRACK_CHANGED, 0, nx->id);
+                                    promoted = true;
+                                    inherited_seek = has_seek;
+                                } else {
+                                    // Failed promote after detach: restore the outgoing current assignment so a
+                                    // failed promotion never leaves a partially committed role transition.
+                                    TrackOpResult rr = t->cb_restore_promoted(detached_epoch, old_token_pos,
+                                                                              has_seek, pending_seek);
+                                    for (int rtry = 0; rtry < 4 && rr == TrackOpResult::Retry; ++rtry) {
+                                        rr = t->cb_restore_promoted(detached_epoch, old_token_pos, has_seek,
+                                                                    pending_seek);
+                                    }
+                                    (void)rr;
+                                }
+                            }
+                        }
                     }
-                    int64_t promoted_cursor = 0;
-                    const TrackOpResult pr =
-                        nx->cb_promote_current(inherit_pending, inherit_pos, inherit_seq, &promoted_cursor);
-                    if (pr != TrackOpResult::Applied) {
-                        set_buffering(true, nx);
-                        break;
+                    if (promoted) {
+                        // With an inherited pending seek, the queued Seek command is the single consumption
+                        // point: stop before rendering the promoted slot so the target interval is rendered
+                        // exactly once by the next callback after that command applies it.
+                        if (inherited_seek) break;
+                        continue;
                     }
-                    cb_.cur = nx;
-                    cb_.next = nullptr;
-                    cb_.cursor = promoted_cursor;
-                    cb_.g = 0.f;
-                    cb_.g_on = false;
-                    cb_.inst_dropped = false;
-                    cb_.host_on = false;
-                    cb_.host_mix = 0.f;
-                    cb_.primed = false;
-                    // Gapless tracks form one continuous playback stream: keep the EQ pipeline generation
-                    // running so buffered tail samples are not discarded and no latency gap is inserted at
-                    // the boundary. The FIR history flows continuously; explicit seeks/track switches still
-                    // bump eq_reset_req_ and reset the FIR state.
-                    set_buffering(false, nx);
-                    push_event(XC_EV_TRACK_CHANGED, 0, nx->id);
-                    continue;
+                    break;
                 }
                 set_buffering(true, nx);
                 break;
@@ -1996,18 +2129,51 @@ void Engine::housekeeping_locked_at(int64_t now) {
     if (pub_seq_.load(std::memory_order_acquire) != seq1) return;
     const uint64_t gen = sh_->gen.load(std::memory_order_acquire);
     for (auto it = held_.begin(); it != held_.end();) {
-        if (it->get() == c || it->get() == n || it->get() == x) {
+        if (it->get() == c || it->get() == n || it->get() == x || (*it)->op_role() != kRoleNone) {
+            // Never retire a slot that has just been assigned a role but whose published callback pointer
+            // is not visible yet; control clears superseded roles under the new command identity.
             ++it;
             continue;
         }
-        std::shared_ptr<Track> sp = *it;
-        sp->set_role_and_bump(kRoleNone);
-        // Keep the track alive through the callback grace period, then route the release to the cleanup
-        // worker instead of dropping a possibly final reference on a decoder worker (which would join a
-        // blocked preparation thread there and starve current playback).
-        sh_->retirer.retire([this, sp]() mutable { defer_track_release(std::move(sp)); }, gen);
-        defer_track_release(std::move(sp));
+        // Allocate both handoff nodes before mutating/erasing anything. If allocation or Retirer publication
+        // fails, leave the track in held_ and retry on a later housekeeping pass: the exception-safe handoff
+        // must never drop the final reference on the decoder worker.
+        CleanupNode* grace_node = new (std::nothrow) CleanupNode();
+        CleanupNode* release_node = new (std::nothrow) CleanupNode();
+        if (!grace_node || !release_node) {
+            delete grace_node;
+            delete release_node;
+            ++it;
+            continue;
+        }
+        std::shared_ptr<Track> keep = *it;
+        grace_node->track = keep;
+        try {
+            sh_->retirer.retire([this, grace_node]() noexcept { enqueue_cleanup_node(grace_node); }, gen);
+        } catch (...) {
+            grace_node->track.reset();
+            delete grace_node;
+            delete release_node;
+            ++it;
+            continue;
+        }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        {
+            if (g_test_hk_gate_armed.exchange(false, std::memory_order_acq_rel)) {
+                g_test_hk_gate_entered.store(true, std::memory_order_release);
+                while (!g_test_hk_gate_release.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                g_test_hk_gate_entered.store(false, std::memory_order_release);
+            }
+        }
+#endif
+        keep->set_role_and_bump(kRoleNone);
+        // Guaranteed strong reference `keep` spans held_.erase(); only after removal is the preallocated
+        // release node handed to cleanup (no allocation and no final destructor on this worker).
         it = held_.erase(it);
+        release_node->track = std::move(keep);
+        enqueue_cleanup_node(release_node);
     }
 }
 
@@ -2016,6 +2182,12 @@ void Engine::decoder_main() { decoder_main_worker(false); }
 void Engine::decoder_main_worker(bool next_worker) {
 #if defined(__ANDROID__) || defined(__linux__)
     pthread_setname_np(pthread_self(), next_worker ? "xcore-dec-next" : "xcore-decoder");
+#endif
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    struct DecoderThreadMarker {
+        DecoderThreadMarker() { track_test_set_decoder_thread(true); }
+        ~DecoderThreadMarker() { track_test_set_decoder_thread(false); }
+    } decoder_thread_marker;
 #endif
     // One checked outer MTA scope per decoder thread (H2). A failed initialization latches worker-wide:
     // AAC tracks get a late typed error, WebM decoding remains usable.
@@ -2155,7 +2327,7 @@ void Engine::decoder_main_worker(bool next_worker) {
                 std::lock_guard<std::mutex> lk(mu_);
                 for (auto& t : tracks) {
                     if (std::find(held_.begin(), held_.end(), t) == held_.end()) {
-                        defer_track_release(std::move(t));
+                        while (!defer_track_release(std::move(t))) std::this_thread::yield();
                     }
                 }
                 tracks.clear();  // remaining refs are still owned by held_
@@ -2216,6 +2388,32 @@ bool Engine::test_wait_worker_passes(uint64_t target, int timeout_ms) {
     return test_worker_gate_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this, target] {
         return test_worker_passes_.load(std::memory_order_acquire) >= target || quit_.load();
     });
+}
+
+bool Engine::test_wait_cleanup_idle(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(cleanup_mu_);
+    return cleanup_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {
+        return cleanup_head_ == nullptr && !cleanup_busy_;
+    });
+}
+
+void Engine::test_housekeeping_gate_arm(bool on) {
+    g_test_hk_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_hk_gate_release.store(!on, std::memory_order_release);
+    g_test_hk_gate_armed.store(on, std::memory_order_release);
+}
+
+bool Engine::test_housekeeping_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_hk_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void Engine::test_housekeeping_gate_release() {
+    g_test_hk_gate_release.store(true, std::memory_order_release);
 }
 
 void Engine::test_set_fake_device(bool on) {

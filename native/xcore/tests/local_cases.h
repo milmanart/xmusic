@@ -1693,8 +1693,8 @@ static void test_local_adts_index() {
               aac_test_active_samples() == 0 && aac_test_active_buffers() == 0);
         // (d) Failed decoder-thread MTA after successful preparation, then retire/reattach a held track.
         {
-            Engine e(48000, 0);
-            held_track = std::make_shared<Track>(e.next_track_id(), e.shared(), path,
+            auto e = std::make_unique<Engine>(48000, 0);
+            held_track = std::make_shared<Track>(e->next_track_id(), e->shared(), path,
                                                  static_cast<int64_t>(bytes.size()), kDecoderAdtsLc);
             xc_track_info ti{};
             for (int i = 0; i < 15000; ++i) {
@@ -1703,8 +1703,8 @@ static void test_local_adts_index() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             CHECK(ti.header_ready == 1 && ti.error == 0);
-            e.test_set_worker_mta_failed(true);
-            e.set_track(held_track, 0);
+            e->test_set_worker_mta_failed(true);
+            e->set_track(held_track, 0);
             bool failed = false;
             for (int i = 0; i < 2000; ++i) {
                 if (held_track->has_error()) { failed = true; break; }
@@ -1717,14 +1717,14 @@ static void test_local_adts_index() {
             // Retire and reattach the held track: still a late typed error, never a private context. Pause the
             // decoder worker at the worker gate, apply the reattach, then release and wait for a completed
             // worker pass (actual boundary acknowledgement instead of a fixed sleep).
-            e.test_worker_gate_arm(true);
-            CHECK(e.test_wait_worker_gate_entered(3000));
-            e.set_track(nullptr, 0);
-            e.set_track(held_track, 0);
-            const uint64_t passes_before = e.test_decoder_passes();
-            e.test_worker_gate_arm(false);
-            e.test_worker_gate_release();
-            CHECK(e.test_wait_decoder_passes(passes_before + 1, 3000));
+            e->test_worker_gate_arm(true);
+            CHECK(e->test_wait_worker_gate_entered(3000));
+            e->set_track(nullptr, 0);
+            e->set_track(held_track, 0);
+            const uint64_t passes_before = e->test_decoder_passes();
+            e->test_worker_gate_arm(false);
+            e->test_worker_gate_release();
+            CHECK(e->test_wait_decoder_passes(passes_before + 1, 3000));
             held_track->info(&ti);
             CHECK(ti.error == XC_ERR_STATE);
             CHECK(aac_test_lease_count() == 0 && aac_test_active_transforms() == 0);
@@ -1733,7 +1733,7 @@ static void test_local_adts_index() {
             Bytes wav = build_wav(pcm.data(), 1, 48000, 9600, 16, 1);
             const std::wstring wpath = tmp.file(L"g7.wav");
             CHECK(write_bytes(wpath, wav));
-            auto wavt = std::make_shared<Track>(e.next_track_id(), e.shared(), wpath,
+            auto wavt = std::make_shared<Track>(e->next_track_id(), e->shared(), wpath,
                                                 static_cast<int64_t>(wav.size()), kDecoderWav);
             for (int i = 0; i < 15000; ++i) {
                 wavt->info(&ti);
@@ -1741,20 +1741,20 @@ static void test_local_adts_index() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             CHECK(ti.header_ready == 1 && ti.error == 0);
-            e.set_track(wavt, 0);
+            e->set_track(wavt, 0);
             bool wav_ok = false;
             for (int i = 0; i < 3000; ++i) {
                 if (wavt->orig.first_missing(0, 9600) == 9600) { wav_ok = true; break; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             CHECK(wav_ok);
-            e.stop();
+            e->stop();
         }
         // (e) Healthy ADTS lifecycle: decode through decoder_main, retire and acknowledge context destruction,
         // then reattach and require uncached decoding through a freshly created DecoderContext.
         {
-            Engine e(48000, 0);
-            auto healthy = std::make_shared<Track>(e.next_track_id(), e.shared(), path,
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto healthy = std::make_shared<Track>(e->next_track_id(), e->shared(), path,
                                                    static_cast<int64_t>(bytes.size()), kDecoderAdtsLc);
             xc_track_info ti{};
             for (int i = 0; i < 15000; ++i) {
@@ -1764,7 +1764,7 @@ static void test_local_adts_index() {
             }
             CHECK(ti.header_ready == 1 && ti.error == 0);
             const int contexts_before_attach = aac_test_context_creations();
-            e.set_track(healthy, 0);
+            e->set_track(healthy, 0);
             bool decoded = false;
             for (int i = 0; i < 5000; ++i) {
                 if (healthy->orig.first_missing(0, 9600) == 9600) {
@@ -1779,7 +1779,7 @@ static void test_local_adts_index() {
             CHECK(aac_test_context_creations() > contexts_before_attach);
             CHECK(aac_test_lease_count() > 0);
             // Retire and wait for the decoder worker to actually destroy the per-track context.
-            e.set_track(nullptr, 0);
+            e->set_track(nullptr, 0);
             bool ctx_destroyed = false;
             for (int i = 0; i < 5000; ++i) {
                 if (aac_test_lease_count() == 0 && aac_test_active_transforms() == 0 &&
@@ -1794,7 +1794,7 @@ static void test_local_adts_index() {
             healthy->evict_range(0, 0);
             CHECK(healthy->orig.first_missing(0, 9600) == 0);
             const int contexts_before_reattach = aac_test_context_creations();
-            e.set_track(healthy, 0);
+            e->set_track(healthy, 0);
             bool fresh = false;
             for (int i = 0; i < 5000; ++i) {
                 if (healthy->orig.first_missing(0, 9600) == 9600) {
@@ -1807,8 +1807,8 @@ static void test_local_adts_index() {
             CHECK(aac_test_context_creations() > contexts_before_reattach);
             healthy->info(&ti);
             CHECK(ti.error == 0);
-            e.stop();
-            e.set_track(nullptr, 0);
+            e->stop();
+            e->set_track(nullptr, 0);
         }
         // Ownership past engine destruction: the held ADTS track owns no MF/COM context and stays queryable;
         // releasing it closes its reader.
@@ -2859,10 +2859,10 @@ static void test_ogg_vorbis_gate() {
         CHECK(write_bytes(vpath, vlong));
         local_test::reset_stats();
         {
-            Engine e(48000, 0);
-            auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), vpath,
                                                static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
-            auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+            auto nxt = std::make_shared<Track>(e->next_track_id(), e->shared(), vpath,
                                                static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
             xc_track_info ci{}, ni{};
             bool ready = false;
@@ -2881,10 +2881,10 @@ static void test_ogg_vorbis_gate() {
             CHECK(cur->orig.first_missing(target, target + 200) == target);  // uncached tail
             // Pause the current worker at its dispatch snapshot so the next worker reaches the mapped-read gate first.
             local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
-            e.set_track(cur, target);
+            e->set_track(cur, target);
             CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
             local_test::vorbis_mapped_gate_arm(true);
-            e.set_next(nxt);
+            e->set_next(nxt);
             const bool blocked = local_test::vorbis_mapped_gate_wait_entered(5000);
             CHECK(blocked);
             const int64_t reads_before = local_test::vorbis_reads();
@@ -2909,9 +2909,9 @@ static void test_ogg_vorbis_gate() {
             for (int i = 0; i < 3000 && local_test::vorbis_mapped_gate_entered(); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            e.stop();
-            e.set_track(nullptr, 0);
-            e.set_next(nullptr);
+            e->stop();
+            e->set_track(nullptr, 0);
+            e->set_next(nullptr);
         }
         // Always clear gates even if a CHECK above failed before the normal release path.
         local_test::vorbis_mapped_gate_release();
@@ -2935,8 +2935,8 @@ static void test_ogg_vorbis_gate() {
         CHECK(write_bytes(vpath, vlong));
         local_test::reset_stats();
         {
-            Engine e(48000, 0);
-            auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), vpath,
                                                static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
             xc_track_info ci{};
             bool ready = false;
@@ -2953,7 +2953,7 @@ static void test_ogg_vorbis_gate() {
             CHECK(cur->orig.first_missing(target, target + 200) == target);  // uncached tail
             // Block the next track's preparation worker inside mapped Vorbis open/header parsing.
             local_test::vorbis_open_gate_arm(true);
-            auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+            auto nxt = std::make_shared<Track>(e->next_track_id(), e->shared(), vpath,
                                                static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
             const bool open_blocked = local_test::vorbis_open_gate_wait_entered(5000);
             CHECK(open_blocked);
@@ -2961,12 +2961,12 @@ static void test_ogg_vorbis_gate() {
             // and release the caller's reference while the open is still blocked. Retiring the track must not
             // block the current decoder worker joining its preparation thread.
             local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
-            CHECK(e.set_track(cur, target) == XC_OK);
+            CHECK(e->set_track(cur, target) == XC_OK);
             CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
             CHECK(local_test::vorbis_open_gate_entered());
             const int64_t destroy_started_before = local_test::tracks_destroy_started();
-            CHECK(e.set_next(nxt) == XC_OK);
-            CHECK(e.set_next(nullptr) == XC_OK);
+            CHECK(e->set_next(nxt) == XC_OK);
+            CHECK(e->set_next(nullptr) == XC_OK);
             std::weak_ptr<Track> wnxt = nxt;
             nxt.reset();
             local_test::decode_dispatch_gate_release();
@@ -2981,15 +2981,20 @@ static void test_ogg_vorbis_gate() {
             }
             CHECK(destroy_started);  // destructor is now blocked joining the still-open prep worker
             CHECK(local_test::vorbis_open_gate_entered());
+            // Require a second uncached seek AFTER destruction starts (the first target could have been
+            // decoded before the worker reached its housekeeping/retirement pass).
+            const int64_t target2 = 240000;
+            CHECK(cur->orig.first_missing(target2, target2 + 200) == target2);
+            CHECK(e->seek(target2) == XC_OK);
             bool fresh = false;
             for (int i = 0; i < 5000 && open_blocked; ++i) {
-                if (cur->orig.first_missing(target, target + 200) == target + 200) {
+                if (cur->orig.first_missing(target2, target2 + 200) == target2 + 200) {
                     fresh = true;
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            CHECK(fresh);  // fresh current PCM appeared while next open/destruction remained blocked
+            CHECK(fresh);  // fresh decoder progress after retirement started while prep stayed blocked
             CHECK(local_test::vorbis_open_gate_entered());
             const int64_t destroyed_before_release = local_test::tracks_destroyed();
             local_test::vorbis_open_gate_release();
@@ -3005,9 +3010,9 @@ static void test_ogg_vorbis_gate() {
             CHECK(next_destroyed);
             cur->info(&ci);
             CHECK(ci.error == 0);
-            e.stop();
-            e.set_track(nullptr, 0);
-            e.set_next(nullptr);
+            e->stop();
+            e->set_track(nullptr, 0);
+            e->set_next(nullptr);
         }
         local_test::vorbis_open_gate_release();
         local_test::vorbis_open_gate_arm(false);
@@ -3115,17 +3120,17 @@ static void test_local_handoff_and_delete() {
     // ---- Both slot orders through Engine decode/render pipeline, off-grid exact EOF, gapless promotion ----
     for (int order = 0; order < 2; ++order) {
         {
-            Engine e(48000, 0);
+            auto e = std::make_unique<Engine>(48000, 0);
             const std::wstring& firstPath = order == 0 ? aPath : bPath;
             const std::wstring& secondPath = order == 0 ? bPath : aPath;
             const int64_t firstSize = order == 0 ? aSize : bSize;
             const int64_t secondSize = order == 0 ? bSize : aSize;
             const int64_t firstLen = order == 0 ? aLen : bLen;
             const int64_t secondLen = order == 0 ? bLen : aLen;
-            auto first = std::make_shared<Track>(e.next_track_id(), e.shared(), firstPath, firstSize, kDecoderWav);
-            auto second = std::make_shared<Track>(e.next_track_id(), e.shared(), secondPath, secondSize, kDecoderWav);
-            e.set_track(first, 0);
-            e.set_next(second);
+            auto first = std::make_shared<Track>(e->next_track_id(), e->shared(), firstPath, firstSize, kDecoderWav);
+            auto second = std::make_shared<Track>(e->next_track_id(), e->shared(), secondPath, secondSize, kDecoderWav);
+            e->set_track(first, 0);
+            e->set_next(second);
             bool first_ok = false, second_ok = false;
             for (int i = 0; i < 20000; ++i) {
                 xc_track_info ia{}, ib{};
@@ -3174,13 +3179,13 @@ static void test_local_handoff_and_delete() {
                 const int64_t total_frames = firstLen + secondLen;
                 const int max_blocks = static_cast<int>((total_frames + 960) / 960) + 16;
                 for (int block = 0; block < max_blocks && ended == 0; ++block) {
-                    e.render(out.data(), 960);
+                    e->render(out.data(), 960);
                     int nz = 0;
                     for (float v : out) nz += std::fabs(v) > 1e-5f ? 1 : 0;
                     if (nz > 100) ++audible_blocks;
                     all.insert(all.end(), out.begin(), out.end());
                     xc_event ev{};
-                    while (e.poll_event(&ev)) {
+                    while (e->poll_event(&ev)) {
                         if (ev.type == XC_EV_TRACK_CHANGED) {
                             ++changed;
                             changed_id = ev.track_id;
@@ -3220,16 +3225,16 @@ static void test_local_handoff_and_delete() {
                 }
                 if (mismatches != 0) std::printf("  render mismatches %s: %zu\n", label, mismatches);
                 CHECK(mismatches == 0);
-                e.render(out.data(), 960);
+                e->render(out.data(), 960);
                 for (float v : out) CHECK(std::fabs(v) < 1e-7f);
             };
-            e.play(0);
+            e->play(0);
             run_gapless_render("flat");
-            e.stop();
+            e->stop();
             // Exact decoded interval (partial final block included) for both tracks.
             CHECK(first->orig.first_missing(0, firstLen) == firstLen);
             CHECK(second->orig.first_missing(0, secondLen) == secondLen);
-            e.stop();
+            e->stop();
         }
         CHECK(local_test::active_readers() == 0);
         CHECK(local_test::active_opus_decoders() == 0);
@@ -3239,7 +3244,7 @@ static void test_local_handoff_and_delete() {
         for (int fir = 0; fir < 2; ++fir) {
             {
                 const std::vector<float> taps = active_eq_taps(fir == 0);
-                Engine e(48000, 0);
+                auto e = std::make_unique<Engine>(48000, 0);
                 const std::wstring& firstPath = order == 0 ? aPath : bPath;
                 const std::wstring& secondPath = order == 0 ? bPath : aPath;
                 const int64_t firstSize = order == 0 ? aSize : bSize;
@@ -3247,9 +3252,9 @@ static void test_local_handoff_and_delete() {
                 const int64_t firstLen = order == 0 ? aLen : bLen;
                 const int64_t secondLen = order == 0 ? bLen : aLen;
                 auto first =
-                    std::make_shared<Track>(e.next_track_id(), e.shared(), firstPath, firstSize, kDecoderWav);
+                    std::make_shared<Track>(e->next_track_id(), e->shared(), firstPath, firstSize, kDecoderWav);
                 auto second =
-                    std::make_shared<Track>(e.next_track_id(), e.shared(), secondPath, secondSize, kDecoderWav);
+                    std::make_shared<Track>(e->next_track_id(), e->shared(), secondPath, secondSize, kDecoderWav);
                 int64_t len1 = 0, len2 = 0;
                 std::vector<int16_t> r1, r2;
                 // Tracks are not attached yet: decode them on the test thread so the mixer has the complete
@@ -3257,7 +3262,7 @@ static void test_local_handoff_and_delete() {
                 decode_track_fully(*first, &len1, &r1);
                 decode_track_fully(*second, &len2, &r2);
                 CHECK(len1 == firstLen && len2 == secondLen);
-                run_active_eq_case(e, first, second, len1, len2, r1, r2, taps,
+                run_active_eq_case(*e, first, second, len1, len2, r1, r2, taps,
                                    fir == 0 ? (order == 0 ? "id-ab" : "id-ba")
                                             : (order == 0 ? "fir-ab" : "fir-ba"));
             }
@@ -3486,27 +3491,27 @@ static void test_local_handoff_and_delete() {
 
     // ---- G20: delayed next-slot publication at the handoff boundary ----
     {
-        Engine e(48000, 0);
+        auto e = std::make_unique<Engine>(48000, 0);
         const int64_t curLen = 3000;
-        auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), curLen * 2, 0);
+        auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), curLen * 2, 0);
         cur->orig.init(curLen + 48000);
         std::vector<int16_t> curPcm(static_cast<size_t>(curLen) * 2, 8000);
         CHECK(cur->orig.write(0, curPcm.data(), curLen));
         cur->orig.set_end(curLen);
         cur->end_samples.store(curLen, std::memory_order_release);
         cur->ready.store(true, std::memory_order_release);
-        auto next = std::make_shared<Track>(e.next_track_id(), e.shared(), 16384, 0);
+        auto next = std::make_shared<Track>(e->next_track_id(), e->shared(), 16384, 0);
         next->orig.init(8192);
         // next starts unready with zero duration and no PCM.
-        e.set_track(cur, 0);
-        e.set_next(next);
-        CHECK(e.play(0) == XC_OK);
+        e->set_track(cur, 0);
+        e->set_next(next);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(960 * 2, 0.f);
         int changed = 0, ended = 0;
         int64_t changed_id = 0, ended_id = 0;
         auto drain_events = [&] {
             xc_event ev{};
-            while (e.poll_event(&ev)) {
+            while (e->poll_event(&ev)) {
                 if (ev.type == XC_EV_TRACK_CHANGED) {
                     ++changed;
                     changed_id = ev.track_id;
@@ -3519,7 +3524,7 @@ static void test_local_handoff_and_delete() {
         auto render_blocks = [&](int n) {
             float peak = 0.f;
             for (int i = 0; i < n; ++i) {
-                e.render(out.data(), 960);
+                e->render(out.data(), 960);
                 for (float v : out) peak = std::max(peak, std::fabs(v));
                 drain_events();
             }
@@ -3528,7 +3533,7 @@ static void test_local_handoff_and_delete() {
         // Current ends while next is unready: buffering pause, no promotion/end event.
         (void)render_blocks(8);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(changed == 0 && ended == 0);
         CHECK(st.track_id == cur->id);
         CHECK(st.buffering == 1);
@@ -3536,7 +3541,7 @@ static void test_local_handoff_and_delete() {
         // never be acted on before a positive declared end is acquired.
         next->ready.store(true, std::memory_order_release);
         float peak = render_blocks(4);
-        e.status(&st);
+        e->status(&st);
         CHECK(changed == 0 && ended == 0);
         CHECK(st.track_id == cur->id);
         CHECK(st.buffering == 1);
@@ -3545,7 +3550,7 @@ static void test_local_handoff_and_delete() {
         next->orig.set_end(4096);
         next->end_samples.store(4096, std::memory_order_release);
         peak = render_blocks(4);
-        e.status(&st);
+        e->status(&st);
         CHECK(changed == 0 && ended == 0);
         CHECK(st.track_id == cur->id);
         CHECK(st.buffering == 1);
@@ -3554,18 +3559,18 @@ static void test_local_handoff_and_delete() {
         std::vector<int16_t> nextPcm(static_cast<size_t>(4096) * 2, 8000);
         CHECK(next->orig.write(0, nextPcm.data(), 3840));
         peak = render_blocks(3);
-        e.status(&st);
+        e->status(&st);
         CHECK(changed == 0 && ended == 0);
         CHECK(st.track_id == cur->id);
         CHECK(st.buffering == 1);
         CHECK(peak < 1e-7f);
         // Completing the required head promotes exactly once with the correct ID and audible PCM.
         CHECK(next->orig.write(3840, nextPcm.data() + 3840 * 2, 256));
-        e.render(out.data(), 960);
+        e->render(out.data(), 960);
         drain_events();
         CHECK(changed == 1 && changed_id == next->id);
         CHECK(ended == 0);
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == next->id);
         const float expect = 8000.f / 32768.f;
         for (int i = 0; i < 960; ++i) {
@@ -3574,11 +3579,11 @@ static void test_local_handoff_and_delete() {
         }
         // Continue to the exact end: one TRACK_ENDED for next, no extra changes.
         for (int i = 0; i < 20 && ended == 0; ++i) {
-            e.render(out.data(), 960);
+            e->render(out.data(), 960);
             drain_events();
         }
         CHECK(changed == 1 && ended == 1 && ended_id == next->id);
-        e.stop();
+        e->stop();
     }
 
     // ---- G6: actual blocked backend read: control polling and predecoded current playback keep progressing,
@@ -3586,8 +3591,8 @@ static void test_local_handoff_and_delete() {
     // shutdown during an in-progress read stay bounded with zero leaked local resources ----
     {
         {
-            Engine e(48000, 0);
-            auto t = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto t = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
             xc_track_info ti{};
             for (int i = 0; i < 15000; ++i) {
                 t->info(&ti);
@@ -3605,8 +3610,8 @@ static void test_local_handoff_and_delete() {
             const int64_t prefill_end = t->orig.first_missing(72000, aLen);
             CHECK(prefill_end < aLen);
             local_test::read_gate_arm(true);
-            e.set_track(t, 0);
-            CHECK(e.play(0) == XC_OK);
+            e->set_track(t, 0);
+            CHECK(e->play(0) == XC_OK);
             CHECK(local_test::read_gate_wait_entered(5000));
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 200; ++i) {
@@ -3622,20 +3627,20 @@ static void test_local_handoff_and_delete() {
             std::vector<float> out(960 * 2, 0.f);
             int audible_blocks = 0;
             for (int b = 0; b < 4; ++b) {
-                e.render(out.data(), 960);
+                e->render(out.data(), 960);
                 bool audible = false;
                 for (float v : out) audible = audible || std::fabs(v) > 1e-5f;
                 if (audible) ++audible_blocks;
             }
             CHECK(audible_blocks >= 3);
             xc_engine_status st{};
-            e.status(&st);
+            e->status(&st);
             CHECK(st.frames_played >= 4 * 960 - 720);
             CHECK(st.cursor >= 4 * 960);
             // A new seek bumps the assignment generation; the blocked read must abort promptly and the worker
             // must resume decoding the new window without marking a spurious error.
             const auto seek_t0 = std::chrono::steady_clock::now();
-            CHECK(e.seek(0) == XC_OK);
+            CHECK(e->seek(0) == XC_OK);
             bool aborted = false;
             for (int i = 0; i < 3000; ++i) {
                 if (!local_test::read_gate_entered()) {
@@ -3662,16 +3667,16 @@ static void test_local_handoff_and_delete() {
             CHECK(progressed);
             t->info(&ti);
             CHECK(ti.error == 0);
-            e.stop();
-            e.set_track(nullptr, 0);
+            e->stop();
+            e->set_track(nullptr, 0);
         }
         CHECK(local_test::active_readers() == 0);
         {
             // Slow next-slot backend read must not stall current playback/control calls; replacing the next
             // slot cancels the obsolete read through the assignment generation.
-            Engine e(48000, 0);
-            auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
-            auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
+            auto nxt = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
             xc_track_info ci{}, ni{};
             bool ready = false;
             for (int i = 0; i < 15000; ++i) {
@@ -3690,9 +3695,9 @@ static void test_local_handoff_and_delete() {
             }
             CHECK(cur->orig.first_missing(0, aLen) == aLen);
             local_test::read_gate_arm(true);
-            e.set_track(cur, 0);
-            CHECK(e.play(0) == XC_OK);
-            e.set_next(nxt);
+            e->set_track(cur, 0);
+            CHECK(e->play(0) == XC_OK);
+            e->set_next(nxt);
             CHECK(local_test::read_gate_wait_entered(5000));  // decoder worker blocked in next-slot read
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 200; ++i) {
@@ -3706,15 +3711,15 @@ static void test_local_handoff_and_delete() {
             std::vector<float> out(960 * 2, 0.f);
             float peak = 0.f;
             for (int b = 0; b < 4; ++b) {
-                e.render(out.data(), 960);
+                e->render(out.data(), 960);
                 for (float v : out) peak = std::max(peak, std::fabs(v));
             }
             CHECK(peak > 1e-5f);
             xc_engine_status st{};
-            e.status(&st);
+            e->status(&st);
             CHECK(st.cursor >= 3 * 960);
             const auto cancel_t0 = std::chrono::steady_clock::now();
-            e.set_next(nullptr);
+            e->set_next(nullptr);
             bool aborted = false;
             for (int i = 0; i < 3000; ++i) {
                 if (!local_test::read_gate_entered()) {
@@ -3733,14 +3738,14 @@ static void test_local_handoff_and_delete() {
             CHECK(after.error == 0);
             cur->info(&after);
             CHECK(after.error == 0);
-            e.stop();
-            e.set_track(nullptr, 0);
+            e->stop();
+            e->set_track(nullptr, 0);
         }
         CHECK(local_test::active_readers() == 0);
         {
             // Rapid current/next replacement and seeks: final slot pair still decodes cleanly.
-            Engine e(48000, 0);
-            auto t = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto t = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
             xc_track_info ti{};
             for (int i = 0; i < 15000; ++i) {
                 t->info(&ti);
@@ -3750,13 +3755,13 @@ static void test_local_handoff_and_delete() {
             CHECK(ti.header_ready == 1 && ti.error == 0);
             for (int i = 0; i < 60; ++i) {
                 if (i % 3 == 0) {
-                    e.set_track(t, (i * 37) % 1000);
-                    e.seek((i * 97) % 1000);
+                    e->set_track(t, (i * 37) % 1000);
+                    e->seek((i * 97) % 1000);
                 } else if (i % 2 == 0) {
-                    e.set_track(t, (i * 37) % 1000);
+                    e->set_track(t, (i * 37) % 1000);
                 }
             }
-            e.set_track(t, 0);
+            e->set_track(t, 0);
             bool decoded = false;
             for (int i = 0; i < 5000; ++i) {
                 if (t->orig.first_missing(0, 9600) == 9600) {
@@ -3766,15 +3771,15 @@ static void test_local_handoff_and_delete() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             CHECK(decoded);
-            e.stop();
-            e.set_track(nullptr, 0);
+            e->stop();
+            e->set_track(nullptr, 0);
         }
         {
             // Retirement boundary acknowledgement: after detaching, wait for the decoder worker to actually
             // retire/destroy the local Track (resources closed) instead of relying on a fixed sleep.
             const int64_t destroyed_before = local_test::tracks_destroyed();
-            Engine e(48000, 0);
-            auto a = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto a = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
             xc_track_info ti{};
             for (int i = 0; i < 15000; ++i) {
                 a->info(&ti);
@@ -3782,9 +3787,9 @@ static void test_local_handoff_and_delete() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             CHECK(ti.header_ready == 1 && ti.error == 0);
-            e.set_track(a, 0);
+            e->set_track(a, 0);
             a.reset();  // engine held_ holds the only remaining reference
-            e.set_track(nullptr, 0);
+            e->set_track(nullptr, 0);
             bool retired = false;
             for (int i = 0; i < 3000; ++i) {
                 if (local_test::tracks_destroyed() > destroyed_before) {
@@ -4281,14 +4286,14 @@ static void test_local_handoff_and_delete() {
     {
         std::vector<uint8_t> wb = tone_webm();
         for (int order = 0; order < 2; ++order) {
-            Engine e(48000, 0);
-            auto local = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
-            auto sparse = std::make_shared<Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(wb.size()), 0);
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto local = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
+            auto sparse = std::make_shared<Track>(e->next_track_id(), e->shared(), static_cast<int64_t>(wb.size()), 0);
             CHECK(sparse->feed(0, wb.data(), wb.size()) == XC_OK);
             auto first = (order == 0) ? local : sparse;
             auto second = (order == 0) ? sparse : local;
-            e.set_track(first, 0);
-            e.set_next(second);
+            e->set_track(first, 0);
+            e->set_next(second);
             xc_track_info ia{}, ib{};
             bool ok = false;
             // Establish full PCM coverage for both tracks before the accelerated render loop so promotion
@@ -4306,14 +4311,14 @@ static void test_local_handoff_and_delete() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             CHECK(ok);
-            e.play(0);
+            e->play(0);
             int changed = 0, ended = 0;
             int64_t changed_id = 0, ended_id = 0;
             std::vector<float> out(2 * 960);
             for (int block = 0; block < 20000 && ended == 0; ++block) {
-                e.render(out.data(), 960);
+                e->render(out.data(), 960);
                 xc_event ev{};
-                while (e.poll_event(&ev)) {
+                while (e->poll_event(&ev)) {
                     if (ev.type == XC_EV_TRACK_CHANGED) {
                         ++changed;
                         changed_id = ev.track_id;
@@ -4325,16 +4330,16 @@ static void test_local_handoff_and_delete() {
             }
             CHECK(changed == 1 && changed_id == second->id);
             CHECK(ended == 1 && ended_id == second->id);
-            e.stop();
+            e->stop();
         }
         // Waveform-level active EQ run across mixed sparse/local slots (both orders and FIRs).
         for (int order = 0; order < 2; ++order) {
             for (int fir = 0; fir < 2; ++fir) {
                 {
-                    Engine e(48000, 0);
-                    auto local = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
+                    auto e = std::make_unique<Engine>(48000, 0);
+                    auto local = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
                     auto sparse =
-                        std::make_shared<Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(wb.size()), 0);
+                        std::make_shared<Track>(e->next_track_id(), e->shared(), static_cast<int64_t>(wb.size()), 0);
                     CHECK(sparse->feed(0, wb.data(), wb.size()) == XC_OK);
                     int64_t localLen = 0, sparseLen = 0;
                     std::vector<int16_t> localRef, sparseRef;
@@ -4349,7 +4354,7 @@ static void test_local_handoff_and_delete() {
                     const int64_t secondLen = order == 0 ? sparseLen : localLen;
                     const auto& r1 = order == 0 ? localRef : sparseRef;
                     const auto& r2 = order == 0 ? sparseRef : localRef;
-                    run_active_eq_case(e, first, second, firstLen, secondLen, r1, r2, taps,
+                    run_active_eq_case(*e, first, second, firstLen, secondLen, r1, r2, taps,
                                        fir == 0 ? (order == 0 ? "mix-id-ls" : "mix-id-sl")
                                                 : (order == 0 ? "mix-fir-ls" : "mix-fir-sl"));
                 }
@@ -4457,8 +4462,8 @@ static void test_local_handoff_and_delete() {
             CHECK(write_bytes(vpath, vlong));
             local_test::reset_stats();
             {
-                Engine e(48000, 0);
-                auto tr = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+                auto e = std::make_unique<Engine>(48000, 0);
+                auto tr = std::make_shared<Track>(e->next_track_id(), e->shared(), vpath,
                                                   static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
                 xc_track_info ti{};
                 for (int i = 0; i < 15000; ++i) {
@@ -4473,7 +4478,7 @@ static void test_local_handoff_and_delete() {
                 CHECK(tr->orig.first_missing(480000, 480200) == 480000);
                 const int64_t reads_before_delete = local_test::vorbis_reads();
                 CHECK(DeleteFileW(vpath.c_str()) != 0);
-                e.set_track(tr, 480000);  // force decoding far tail after the file is deleted
+                e->set_track(tr, 480000);  // force decoding far tail after the file is deleted
                 int16_t pcm[200 * 2] = {};
                 bool got = false;
                 for (int i = 0; i < 5000; ++i) {
@@ -4487,8 +4492,8 @@ static void test_local_handoff_and_delete() {
                 CHECK(local_test::vorbis_reads() > reads_before_delete);  // post-deletion backend read via mapping
                 CHECK(local_test::active_mappings() == 1);
                 CHECK(pcm_is_silent(std::vector<int16_t>(pcm, pcm + 200 * 2), 0, 200));
-                e.stop();
-                e.set_track(nullptr, 0);
+                e->stop();
+                e->set_track(nullptr, 0);
             }
             CHECK(local_test::active_mappings() == 0);
             CHECK(local_test::active_vorbis_decoders() == 0);
@@ -4505,9 +4510,9 @@ static void test_local_handoff_and_delete() {
             CHECK(write_bytes(vpath, vlong));
             local_test::reset_stats();
             {
-                Engine e(48000, 0);
-                auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), aPath, aSize, kDecoderWav);
-                auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+                auto e = std::make_unique<Engine>(48000, 0);
+                auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
+                auto nxt = std::make_shared<Track>(e->next_track_id(), e->shared(), vpath,
                                                    static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
                 xc_track_info ci{}, ni{};
                 bool ready = false;
@@ -4523,8 +4528,8 @@ static void test_local_handoff_and_delete() {
                 CHECK(ready && ci.header_ready == 1 && ci.error == 0);
                 CHECK(ni.header_ready == 1 && ni.error == 0 && ni.duration_samples == long_granule);
                 CHECK(local_test::active_mappings() == 1);
-                e.set_track(cur, 0);
-                e.set_next(nxt);
+                e->set_track(cur, 0);
+                e->set_next(nxt);
                 // Confirm current WAV full readiness and the next head (10 s) before the accelerated render loop;
                 // the >10 s tail stays uncached before deletion.
                 bool cur_ready = false, head = false;
@@ -4539,15 +4544,15 @@ static void test_local_handoff_and_delete() {
                 CHECK(nxt->orig.first_missing(480000, 480200) == 480000);
                 const int64_t reads_before_delete = local_test::vorbis_reads();
                 CHECK(DeleteFileW(vpath.c_str()) != 0);
-                CHECK(e.play(0) == XC_OK);
+                CHECK(e->play(0) == XC_OK);
                 // Drive the short current WAV to its end so the next track is promoted; the promoted current
                 // then decodes the uncached tail from the next slot's mapping after deletion.
                 xc_event ev{};
                 bool promoted = false;
                 std::vector<float> out(960 * 2, 0.f);
                 for (int b = 0; b < 2000 && !promoted; ++b) {
-                    e.render(out.data(), 960);
-                    while (e.poll_event(&ev)) {
+                    e->render(out.data(), 960);
+                    while (e->poll_event(&ev)) {
                         if (ev.type == XC_EV_TRACK_CHANGED && ev.track_id == nxt->id) promoted = true;
                     }
                 }
@@ -4565,9 +4570,9 @@ static void test_local_handoff_and_delete() {
                 CHECK(local_test::vorbis_reads() > reads_before_delete);
                 CHECK(local_test::active_mappings() == 1);
                 CHECK(pcm_is_silent(std::vector<int16_t>(pcm, pcm + 200 * 2), 0, 200));
-                e.stop();
-                e.set_track(nullptr, 0);
-                e.set_next(nullptr);
+                e->stop();
+                e->set_track(nullptr, 0);
+                e->set_next(nullptr);
             }
             CHECK(local_test::active_mappings() == 0);
             CHECK(local_test::active_vorbis_decoders() == 0);

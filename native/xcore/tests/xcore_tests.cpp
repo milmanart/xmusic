@@ -12442,50 +12442,58 @@ static void test_w3a_fix8_review() {
             const int64_t b_abs = header_len + static_cast<int64_t>(ca.size());
             CHECK(b_abs == 2 * ByteStore::kPage);  // B begins exactly on a page boundary
             const int64_t declared_len = 49ll * 1024 * 1024;
-            auto sh = std::make_shared<Shared>();
-            Track t(9614, sh, declared_len, 0, false);
-            CHECK(t.feed(0, bytes.data(), static_cast<size_t>(a_abs)) == XC_OK);
-            int64_t off = -1, cs = 0, ce = 0;
-            // parse_header needs the first cluster header bytes; push one header fetch first.
-            int64_t from = 0, to = 0;
-            CHECK(t.next_fetch(64, &from, &to));
-            CHECK(from == a_abs && to > from && to <= static_cast<int64_t>(bytes.size()));
-            CHECK(t.feed(from, bytes.data() + from, static_cast<size_t>(to - from)) == XC_OK);
-            xc_track_info ti{};
-            t.info(&ti);
-            CHECK(ti.header_ready && ti.error == 0);
-            CHECK(t.cluster_at(0, &off, &cs, &ce) == XC_OK && off == a_abs);
-            bool progressed = false;
-            int cycles = 0;
-            int same_range = 0;
-            int64_t last_from = -1, last_to = -1;
-            for (; cycles < 200; ++cycles) {
-                const bool worked = t.decode_some(0, 4800, 32, nullptr);
+            for (int snapmode : {0, 1}) {
+                auto sh = std::make_shared<Shared>();
+                Track t(9614, sh, declared_len, 0, false);
+                CHECK(t.feed(0, bytes.data(), static_cast<size_t>(a_abs)) == XC_OK);
+                int64_t off = -1, cs = 0, ce = 0;
+                // parse_header needs the first cluster header bytes; push one header fetch first.
+                int64_t from = 0, to = 0;
+                CHECK(t.next_fetch(64, &from, &to));
+                CHECK(from == a_abs && to > from && to <= static_cast<int64_t>(bytes.size()));
+                CHECK(t.feed(from, bytes.data() + from, static_cast<size_t>(to - from)) == XC_OK);
+                xc_track_info ti{};
                 t.info(&ti);
-                if (ti.error != 0) break;
-                if (t.orig.first_missing(0, 168) == 168) {
-                    progressed = true;
-                    break;
+                CHECK(ti.header_ready && ti.error == 0);
+                CHECK(t.cluster_at(0, &off, &cs, &ce) == XC_OK && off == a_abs);
+                t.set_role_position_and_bump(kRoleCurrent, 0);
+                DecodeSnapshot snap = t.op_snapshot();
+                snap.from = 0;
+                snap.to = 4800;
+                bool progressed = false;
+                int cycles = 0;
+                int same_range = 0;
+                int64_t last_from = -1, last_to = -1;
+                for (; cycles < 200; ++cycles) {
+                    const bool worked = snapmode ? t.decode_some_snapshot(snap, 32, nullptr)
+                                                 : t.decode_some(0, 4800, 32, nullptr);
+                    t.info(&ti);
+                    if (ti.error != 0) break;
+                    if (t.orig.first_missing(0, 168) == 168) {
+                        progressed = true;
+                        break;
+                    }
+                    int64_t f2 = 0, t2 = 0;
+                    if (t.next_fetch(64, &f2, &t2)) {
+                        CHECK(f2 >= 0 && t2 > f2 && t2 <= static_cast<int64_t>(bytes.size()));
+                        if (f2 == last_from && t2 == last_to) ++same_range;
+                        last_from = f2;
+                        last_to = t2;
+                        CHECK(t.feed(f2, bytes.data() + f2, static_cast<size_t>(t2 - f2)) == XC_OK);
+                        if (snapmode) t.evict_if_snapshot(0, snap);
+                        else t.evict(0);
+                        continue;
+                    }
+                    if (!worked) break;
                 }
-                int64_t f2 = 0, t2 = 0;
-                if (t.next_fetch(64, &f2, &t2)) {
-                    CHECK(f2 >= 0 && t2 > f2 && t2 <= static_cast<int64_t>(bytes.size()));
-                    if (f2 == last_from && t2 == last_to) ++same_range;
-                    last_from = f2;
-                    last_to = t2;
-                    CHECK(t.feed(f2, bytes.data() + f2, static_cast<size_t>(t2 - f2)) == XC_OK);
-                    t.evict(0);
-                    continue;
+                if (!progressed || ti.error != 0 || same_range > 1) {
+                    std::printf("  fix8 H2 snap=%d eviction cycles=%d progress=%d err=%d same=%d a=%lld b=%lld last=%lld..%lld\n",
+                                snapmode, cycles, progressed ? 1 : 0, (int)ti.error, same_range,
+                                (long long)a_abs, (long long)b_abs, (long long)last_from, (long long)last_to);
                 }
-                if (!worked) break;
+                CHECK(progressed && ti.error == 0);
+                CHECK(cycles < 200 && same_range <= 1);
             }
-            if (!progressed || ti.error != 0 || same_range > 1) {
-                std::printf("  fix8 H2 eviction cycles=%d progress=%d err=%d same=%d a=%lld b=%lld last=%lld..%lld\n",
-                            cycles, progressed ? 1 : 0, (int)ti.error, same_range, (long long)a_abs,
-                            (long long)b_abs, (long long)last_from, (long long)last_to);
-            }
-            CHECK(progressed && ti.error == 0);
-            CHECK(cycles < 200 && same_range <= 1);
         }
         // H2 fix9: tied provisional starts at P + kLongWindowAhead (300,000/300,010 ms at P=0) also
         // require evict() to advance past ties so the page-boundary lookahead cluster B is retained.
@@ -12516,43 +12524,50 @@ static void test_w3a_fix8_review() {
             auto bytes = make_file(pad_body);
             const int64_t b_abs = static_cast<int64_t>(bytes.size() - cb.size());
             CHECK(b_abs == 2 * ByteStore::kPage);
-            auto sh = std::make_shared<Shared>();
-            Track t(9621, sh, 49ll * 1024 * 1024, 0, false);
-            CHECK(t.feed(0, bytes.data(), static_cast<size_t>(b_abs)) == XC_OK);
-            xc_track_info ti{};
-            t.info(&ti);
-            CHECK(ti.header_ready && ti.error == 0);
-            int cycles = 0;
-            int same_range = 0;
-            int64_t last_from = -1, last_to = -1;
-            bool fetched_all_b = false;
-            for (; cycles < 64; ++cycles) {
-                int64_t f = 0, to = 0;
-                if (!t.next_fetch(64, &f, &to)) break;
-                CHECK(f >= 0 && to > f && to <= static_cast<int64_t>(bytes.size()));
-                if (f == last_from && to == last_to) ++same_range;
-                last_from = f;
-                last_to = to;
-                CHECK(t.feed(f, bytes.data() + f, static_cast<size_t>(to - f)) == XC_OK);
-                t.evict(0);
-                std::vector<uint8_t> tmp(cb.size());
-                if (t.read_bytes(b_abs, tmp.data(), tmp.size()) == tmp.size()) {
-                    fetched_all_b = true;
-                    break;
+            for (int snapmode : {0, 1}) {
+                auto sh = std::make_shared<Shared>();
+                Track t(9621, sh, 49ll * 1024 * 1024, 0, false);
+                CHECK(t.feed(0, bytes.data(), static_cast<size_t>(b_abs)) == XC_OK);
+                xc_track_info ti{};
+                t.info(&ti);
+                CHECK(ti.header_ready && ti.error == 0);
+                t.set_role_position_and_bump(kRoleCurrent, 0);
+                DecodeSnapshot snap = t.op_snapshot();
+                snap.from = 0;
+                snap.to = 6000;
+                int cycles = 0;
+                int same_range = 0;
+                int64_t last_from = -1, last_to = -1;
+                bool fetched_all_b = false;
+                for (; cycles < 64; ++cycles) {
+                    int64_t f = 0, to = 0;
+                    if (!t.next_fetch(64, &f, &to)) break;
+                    CHECK(f >= 0 && to > f && to <= static_cast<int64_t>(bytes.size()));
+                    if (f == last_from && to == last_to) ++same_range;
+                    last_from = f;
+                    last_to = to;
+                    CHECK(t.feed(f, bytes.data() + f, static_cast<size_t>(to - f)) == XC_OK);
+                    if (snapmode) t.evict_if_snapshot(0, snap);
+                    else t.evict(0);
+                    std::vector<uint8_t> tmp(cb.size());
+                    if (t.read_bytes(b_abs, tmp.data(), tmp.size()) == tmp.size()) {
+                        fetched_all_b = true;
+                        break;
+                    }
                 }
-            }
-            if (!fetched_all_b || same_range > 1 || cycles >= 64) {
-                std::printf("  fix9 H2 pa-boundary cycles=%d same=%d all_b=%d a=%lld b=%lld last=%lld..%lld err=%d\n",
-                            cycles, same_range, fetched_all_b ? 1 : 0, (long long)b_abs,
-                            (long long)(b_abs + static_cast<int64_t>(cb.size())), (long long)last_from,
-                            (long long)last_to, (int)ti.error);
-            }
-            CHECK(fetched_all_b);
-            CHECK(same_range <= 1);
-            CHECK(cycles < 64);
-            int64_t f3 = 0, t3 = 0;
-            if (t.next_fetch(64, &f3, &t3)) {
-                CHECK(!(f3 < b_abs + static_cast<int64_t>(cb.size()) && t3 > b_abs));
+                if (!fetched_all_b || same_range > 1 || cycles >= 64) {
+                    std::printf("  fix9 H2 snap=%d pa-boundary cycles=%d same=%d all_b=%d a=%lld b=%lld last=%lld..%lld err=%d\n",
+                                snapmode, cycles, same_range, fetched_all_b ? 1 : 0, (long long)b_abs,
+                                (long long)(b_abs + static_cast<int64_t>(cb.size())), (long long)last_from,
+                                (long long)last_to, (int)ti.error);
+                }
+                CHECK(fetched_all_b);
+                CHECK(same_range <= 1);
+                CHECK(cycles < 64);
+                int64_t f3 = 0, t3 = 0;
+                if (t.next_fetch(64, &f3, &t3)) {
+                    CHECK(!(f3 < b_abs + static_cast<int64_t>(cb.size()) && t3 > b_abs));
+                }
             }
         }
     }
@@ -14617,17 +14632,269 @@ static void test_queued_seek_assignment_identity() {
         e.test_mixer_after_commands_release();
         renderer.join();
         e.test_mixer_after_commands_arm(false);
-        // Next render drains the queued seek against the promoted current track.
+        // Next render drains the queued seek against the promoted current track and renders the target
+        // interval once; the following render must continue with the next consecutive interval (never repeat
+        // the inherited target because promotion already rendered it).
         std::vector<float> out2(2 * 960, 0.f);
         e.render(out2.data(), 960);
         xc_engine_status st{};
         e.status(&st);
         CHECK(st.track_id == nxt->id);
-        // Playing PCM is already ready at the target: this callback applies the seek and renders one block.
-        CHECK(st.cursor >= target && st.cursor <= target + 960);
+        CHECK(st.cursor == target + 960);
         CHECK(nxt->op_snapshot().playhead == target);
         CHECK(nxt->op_role() == kRoleCurrent);
         CHECK(cur->op_role() == kRoleNone);
+        for (int i = 0; i < 960; ++i) {
+            const float want = next_pcm[static_cast<size_t>(target + i) * 2] / 32768.0f;
+            CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
+            CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
+        }
+        std::vector<float> out3(2 * 960, 0.f);
+        e.render(out3.data(), 960);
+        e.status(&st);
+        CHECK(st.cursor == target + 1920);
+        for (int i = 0; i < 960; ++i) {
+            const float want = next_pcm[static_cast<size_t>(target + 960 + i) * 2] / 32768.0f;
+            CHECK(std::fabs(out3[2 * i] - want) < 1e-4f);
+            CHECK(std::fabs(out3[2 * i + 1] - want) < 1e-4f);
+        }
+        CHECK(nxt->op_snapshot().playhead == target + 1920);
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // H1b: seek(192000) followed by set_next(B) while the A->B promotion render is paused. The pending
+    // seek must follow the promoted current slot and render the target once, not be lost/near zero.
+    {
+        const int64_t cur_frames = 960;
+        const int64_t next_frames = 48000 * 8;
+        std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
+        fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
+        std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
+        fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(e, next_pcm, next_frames);
+        CHECK(e.set_track(cur, 0) == XC_OK);
+        CHECK(e.set_next(nxt) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 1920, 0.f);
+        e.test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e.render(out.data(), 1920); });
+        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        const int64_t target = 192000;
+        CHECK(e.seek(target) == XC_OK);
+        CHECK(e.set_next(nxt) == XC_OK);  // re-publish B next while seek waits to be consumed
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        std::vector<float> out2(2 * 960, 0.f);
+        e.render(out2.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == nxt->id);
+        CHECK(st.cursor == target + 960);
+        CHECK(nxt->op_role() == kRoleCurrent);
+        CHECK(cur->op_role() == kRoleNone);
+        CHECK(!nxt->op_pending());
+        CHECK(nxt->op_snapshot().playhead == target);
+        for (int i = 0; i < 960; ++i) {
+            const float want = next_pcm[static_cast<size_t>(target + i) * 2] / 32768.0f;
+            CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
+            CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
+        }
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // H1b: B precedes A in held_, and promotion wins between seek sequence publication and token publication.
+    // The seek must validate role, retry routing to the promoted current B, and render its target once.
+    {
+        const int64_t cur_frames = 960;
+        const int64_t next_frames = 48000 * 8;
+        std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
+        fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
+        std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
+        fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(e, next_pcm, next_frames);
+        CHECK(e.set_next(nxt) == XC_OK);   // B first in held_
+        CHECK(e.set_track(cur, 0) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 1920, 0.f);
+        e.test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e.render(out.data(), 1920); });
+        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        const int64_t target = 192000;
+        track_ctrl_publish_test_arm(true);
+        int seek_rc = XC_ERR_STATE;
+        std::thread seeker([&] { seek_rc = e.seek(target); });
+        const bool ctrl_paused = track_ctrl_publish_test_wait_entered(3000);
+        CHECK(ctrl_paused);
+        // Let the promotion complete while control seek is paused between sequence and token publication.
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        CHECK(nxt->op_role() == kRoleCurrent);
+        CHECK(cur->op_role() == kRoleNone);
+        track_ctrl_publish_test_release();
+        seeker.join();
+        track_ctrl_publish_test_arm(false);
+        track_ctrl_publish_test_release();
+        CHECK(seek_rc == XC_OK);
+        std::vector<float> out2(2 * 960, 0.f);
+        e.render(out2.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == nxt->id);
+        CHECK(st.cursor == target + 960);
+        CHECK(nxt->op_snapshot().playhead == target);
+        for (int i = 0; i < 960; ++i) {
+            const float want = next_pcm[static_cast<size_t>(target + i) * 2] / 32768.0f;
+            CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
+            CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
+        }
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // H1a: newer current assignment during in-flight render must abort promotion (A stays current, no
+    // partially committed transition, B never left with a pending bit, and A's authoritative position
+    // continues advancing across subsequent renders).
+    {
+        const int64_t cur_frames = 4800;
+        const int64_t next_frames = 48000 * 8;
+        std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
+        fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
+        std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
+        fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto a = make_pcm_track(e, cur_pcm, cur_frames);
+        auto b = make_pcm_track(e, next_pcm, next_frames);
+        CHECK(e.set_track(a, 0) == XC_OK);
+        CHECK(e.set_next(b) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 9600, 0.f);
+        e.test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e.render(out.data(), 9600); });
+        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        CHECK(e.set_track(a, 0) == XC_OK);  // newer assignment while renderer is paused before mixer
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        CHECK(a->op_role() == kRoleCurrent);
+        CHECK(b->op_role() == kRoleNext);
+        CHECK(!b->op_pending());
+        std::vector<float> out2(2 * 960, 0.f);
+        e.render(out2.data(), 960);  // applies the newer A assignment from cursor 0
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == a->id);
+        const int64_t cursor_after_reset = st.cursor;
+        CHECK(cursor_after_reset > 0 && cursor_after_reset < 960);
+        CHECK(a->op_role() == kRoleCurrent);
+        CHECK(b->op_role() == kRoleNext);
+        CHECK(!b->op_pending());
+        e.render(out2.data(), 960);  // next consecutive block advances A's authoritative position
+        e.status(&st);
+        CHECK(st.track_id == a->id);
+        CHECK(st.cursor == cursor_after_reset + 960);
+        CHECK(a->op_snapshot().playhead == st.cursor);
+        CHECK(b->op_role() == kRoleNext);
+        CHECK(!b->op_pending());
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // Medium: queued current/next alias detection must use ordered structural slot transitions even when an
+    // earlier assignment is skipped by position/command supersession. A current, queue set_track(B),
+    // set_next(A), set_track(C): C must still promote A after C ends.
+    {
+        const int64_t short_frames = 960;
+        std::vector<int16_t> pcm_a(static_cast<size_t>(short_frames) * 2, 0);
+        std::vector<int16_t> pcm_b(static_cast<size_t>(short_frames) * 2, 0);
+        std::vector<int16_t> pcm_c(static_cast<size_t>(short_frames) * 2, 0);
+        fill_tone_pcm(pcm_a, short_frames, 300.0, 8000.0, 48000);
+        fill_tone_pcm(pcm_b, short_frames, 400.0, 8000.0, 48000);
+        fill_tone_pcm(pcm_c, short_frames, 500.0, 8000.0, 48000);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto a = make_pcm_track(e, pcm_a, short_frames);
+        auto b = make_pcm_track(e, pcm_b, short_frames);
+        auto c = make_pcm_track(e, pcm_c, short_frames);
+        CHECK(e.set_track(a, 0) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 960, 0.f);
+        e.render(out.data(), 960);  // establish A current/playing
+        CHECK(e.set_track(b, 0) == XC_OK);
+        CHECK(e.set_next(a) == XC_OK);
+        CHECK(e.set_track(c, 0) == XC_OK);
+        e.render(out.data(), 960);  // drain queued structural transitions and play C through its end
+        e.render(out.data(), 960);  // C ends -> legitimate next A promotes
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == a->id);
+        CHECK(a->op_role() == kRoleCurrent);
+        CHECK(c->op_role() == kRoleNone);
+        CHECK(!a->op_pending());
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // H1a: replacing current with C during in-flight promotion must never leave two kRoleCurrent tracks.
+    {
+        const int64_t cur_frames = 960;
+        const int64_t next_frames = 48000 * 8;
+        std::vector<int16_t> pcm_a(static_cast<size_t>(next_frames) * 2, 0);
+        std::vector<int16_t> pcm_b(static_cast<size_t>(next_frames) * 2, 0);
+        std::vector<int16_t> pcm_c(static_cast<size_t>(next_frames) * 2, 0);
+        fill_tone_pcm(pcm_a, next_frames, 300.0, 8000.0, 48000);
+        fill_tone_pcm(pcm_b, next_frames, 500.0, 8000.0, 48000);
+        fill_tone_pcm(pcm_c, next_frames, 700.0, 8000.0, 48000);
+        std::vector<int16_t> short_a(pcm_a.begin(), pcm_a.begin() + cur_frames * 2);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto a = make_pcm_track(e, short_a, cur_frames);
+        auto b = make_pcm_track(e, pcm_b, next_frames);
+        auto c = make_pcm_track(e, pcm_c, next_frames);
+        CHECK(e.set_track(a, 0) == XC_OK);
+        CHECK(e.set_next(b) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 1920, 0.f);
+        e.test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e.render(out.data(), 1920); });
+        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        CHECK(e.set_track(c, 0) == XC_OK);  // newer current assignment during promotion interval
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        auto current_count = [&] {
+            int n = 0;
+            if (a->op_role() == kRoleCurrent) ++n;
+            if (b->op_role() == kRoleCurrent) ++n;
+            if (c->op_role() == kRoleCurrent) ++n;
+            return n;
+        };
+        CHECK(current_count() == 1);
+        CHECK(c->op_role() == kRoleCurrent);
+        CHECK(b->op_role() == kRoleNext);
+        std::vector<float> out2(2 * 960, 0.f);
+        e.render(out2.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == c->id);
+        CHECK(current_count() == 1);
+        CHECK(c->op_role() == kRoleCurrent);
+        CHECK(b->op_role() == kRoleNext);
         e.stop();
         e.set_track(nullptr, 0);
         e.test_set_fake_device(false);
@@ -14780,8 +15047,42 @@ static void test_callback_generation_no_rollback() {
         CHECK(!t.op_reserve_snapshot(published));
         sh->retirer.collect(~0ull, true);
     }
+    // Pre-CAS ownership regression: the callback reads sequence 1 and pauses before loading the token; a
+    // newer same-position seek publishes sequence 2; the older callback must reject the token without
+    // clearing sequence 2's pending bit (which would otherwise let render progress overwrite the target).
+    {
+        auto sh = std::make_shared<Shared>();
+        Track t(902, sh, 4096, 0);
+        t.set_role_and_bump(kRoleCurrent);
+        const int64_t target = 1000;
+        const uint64_t expected1 = t.ctrl_request_seek(target, 1);
+        track_cb_precommit_test_arm(true);
+        TrackOpResult cb_res = TrackOpResult::Applied;
+        int64_t cursor = -1;
+        std::thread cb([&] { cb_res = t.cb_apply_seek(1, expected1, target, &cursor); });
+        CHECK(track_cb_precommit_test_wait_entered(3000));
+        const uint64_t expected2 = t.ctrl_request_seek(target, 2);  // newer same-target semantic seek
+        CHECK(t.op_pending());
+        const uint64_t newer_gen = t.op_generation();
+        track_cb_precommit_test_release();
+        cb.join();
+        track_cb_precommit_test_arm(false);
+        CHECK(cb_res == TrackOpResult::Skipped);
+        CHECK(cursor == -1);
+        CHECK(t.op_pending());
+        CHECK(t.op_snapshot().playhead == target);
+        CHECK(t.op_generation() == newer_gen);
+        CHECK(!t.update_render_progress(newer_gen, 2880));  // pending newer seek blocks progress overwrite
+        CHECK(t.op_snapshot().playhead == target);
+        int64_t cursor2 = -1;
+        CHECK(t.cb_apply_seek(2, expected2, target, &cursor2) == TrackOpResult::Applied);
+        CHECK(cursor2 == target && !t.op_pending());
+        sh->retirer.collect(~0ull, true);
+    }
     track_cb_commit_test_release();
     track_cb_commit_test_arm(false);
+    track_cb_precommit_test_release();
+    track_cb_precommit_test_arm(false);
     track_ctrl_publish_test_release();
     track_ctrl_publish_test_arm(false);
 #endif
@@ -14880,7 +15181,7 @@ static void test_pcm_readiness_page_replacement() {
 static void test_engine_partial_start_rollback() {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     using namespace xc;
-    for (int fail_ordinal : {2, 3}) {
+    for (int fail_ordinal : {2, 3, 4}) {
         engine_test_fail_thread_create(fail_ordinal);
         xc_engine* bad = xc_engine_create(48000, 0);
         CHECK(bad == nullptr);
@@ -14890,6 +15191,53 @@ static void test_engine_partial_start_rollback() {
         CHECK(good != nullptr);
         if (good) xc_engine_destroy(good);
     }
+#endif
+}
+
+// W3-G Astra2033 H4: deterministic forced scheduling order where the other decoder collects the retirement
+// grace lambda and cleanup drains all already-queued references before housekeeping erases held_. A guaranteed
+// local strong reference must span held_.erase() and the final Track destructor must run on cleanup, never on
+// a decoder worker.
+static void test_cleanup_final_destructor_handoff() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    track_test_reset_decoder_destroy_count();
+    Engine e(48000, 0);
+    const int64_t frames = 4800;
+    std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2, 0);
+    fill_tone_pcm(pcm, frames, 300.0, 8000.0, 48000);
+    auto t = make_pcm_track(e, pcm, frames);
+    std::weak_ptr<Track> wt = t;
+    CHECK(e.set_track(t, 0) == XC_OK);
+    t.reset();  // engine held_ holds the only remaining reference
+    e.test_housekeeping_gate_arm(true);
+    CHECK(e.set_track(nullptr, 0) == XC_OK);
+    const bool entered = e.test_housekeeping_gate_wait_entered(5000);
+    CHECK(entered);
+    if (entered) {
+        // Callback is idle: collect the retirement-grace lambda and wait for cleanup to drain every queued
+        // reference while housekeeping is still paused before removing held_'s reference.
+        e.shared()->retirer.collect(&e.shared()->gen);
+        CHECK(e.test_wait_cleanup_idle(3000));
+        CHECK(!wt.expired());
+        CHECK(track_test_decoder_destroy_count() == 0);
+        e.test_housekeeping_gate_release();
+        bool expired = false;
+        for (int i = 0; i < 5000; ++i) {
+            if (wt.expired()) {
+                expired = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(expired);
+        CHECK(track_test_decoder_destroy_count() == 0);
+    } else {
+        e.test_housekeeping_gate_release();
+    }
+    e.test_housekeeping_gate_arm(false);
+    e.test_housekeeping_gate_release();
+    CHECK(track_test_decoder_destroy_count() == 0);
 #endif
 }
 
@@ -15097,6 +15445,7 @@ int main() {
     std::printf("RUN test_output_device_change_rollback\n"); std::fflush(stdout); test_output_device_change_rollback();
     std::printf("RUN test_engine_create_destroy_repeated\n"); std::fflush(stdout); test_engine_create_destroy_repeated();
     std::printf("RUN test_engine_partial_start_rollback\n"); std::fflush(stdout); test_engine_partial_start_rollback();
+    std::printf("RUN test_cleanup_final_destructor_handoff\n"); std::fflush(stdout); test_cleanup_final_destructor_handoff();
     std::printf("RUN test_pcm_reclaim_callback_sync\n"); std::fflush(stdout); test_pcm_reclaim_callback_sync();
     std::printf("RUN test_track_cancel_generation_reorder\n"); std::fflush(stdout); test_track_cancel_generation_reorder();
     std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();
