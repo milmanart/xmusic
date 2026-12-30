@@ -42,7 +42,6 @@ import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.connect.connectHttpClient
-import win.milmanart.xmusic.connect.isSecretStoreTombstone
 import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
@@ -104,32 +103,28 @@ class XMusicApp : Application() {
 
     val prefs: Prefs by lazy { SharedPrefs(this) }
     val ytSecrets: DurableKeystoreSecretStore by lazy { DurableKeystoreSecretStore(this, "yt_cookie") }
+    private val ytPersistence: YouTubeSessionPersistence by lazy { YouTubeSessionPersistence(prefs, ytSecrets) }
     val jsSolver: WebViewJsSolver by lazy { WebViewJsSolver(this) }
     @Volatile var ytSessionEpoch: Long = 0L
         private set
+    /** True when pending-marker finalization failed and the stored YouTube login must stay fail-closed. */
+    val ytRecoveryRequired: Boolean get() = ytPersistence.recoveryRequired
+    internal val lastCookieCleanupReport: CookieCleanupReport? get() = WebViewCleanup.lastCookieCleanupReport
     val yt: InnerTube by lazy {
-        InnerTube(Platform.httpClient(), prefs, jsSolver).also { it.setCookie(loadYouTubeCookieOnStart()) }
+        InnerTube(Platform.httpClient(), prefs, jsSolver).also { it.setCookie(ytPersistence.restore()) }
     }
 
-    /** Applies the durable pending-clear marker/tombstone boundary before restoring YouTube cookies. */
-    private fun loadYouTubeCookieOnStart(): String? {
-        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") {
-            val cleared = runCatching { ytSecrets.clear() }
-            if (cleared.isSuccess) {
-                runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }
-            } else {
-                runCatching { ytSecrets.tombstone() }
-                xlog("yt: logout pending; saved session remains invalidated")
-                return null
+    /**
+     * Centralized WebView cookie cleanup: observes the asynchronous removal callback and flushes afterwards.
+     * Cleanup failure is tracked in [WebViewCleanup.lastCookieCleanupReport] independently from Keystore deletion.
+     */
+    internal fun cleanupWebViewCookies(onComplete: ((CookieCleanupReport) -> Unit)? = null) {
+        WebViewCleanup.clearAllCookies(AndroidCookieCleanupTarget(CookieManager.getInstance())) { report ->
+            if (!report.ok) {
+                xlog("yt: WebView cookie cleanup incomplete (requested=${report.requested} completed=${report.completed} flushed=${report.flushed})")
             }
+            onComplete?.invoke(report)
         }
-        val stored = runCatching { ytSecrets.get() }.getOrNull() ?: return null
-        if (isSecretStoreTombstone(stored)) {
-            runCatching { ytSecrets.clear() }
-            return null
-        }
-        val sanitized = sanitizeYouTubeCookieHeader(stored) ?: return null
-        return sanitized.takeIf(::hasYouTubeSessionCookie)
     }
 
     /**
@@ -158,43 +153,32 @@ class XMusicApp : Application() {
     }
 
     /** Cookie header currently valid for QR sender purposes, or null when signed out or logout is pending. */
-    fun currentYouTubeCookie(): String? {
-        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") return null
-        val stored = runCatching { ytSecrets.get() }.getOrNull() ?: return null
-        if (isSecretStoreTombstone(stored)) return null
-        return sanitizeYouTubeCookieHeader(stored)?.takeIf(::hasYouTubeSessionCookie)
-    }
+    fun currentYouTubeCookie(): String? = ytPersistence.current()
 
     /** Saves or clears YouTube Music session cookies and updates InnerTube auth in RAM. */
     fun saveYouTubeCookie(cookie: String?): Boolean {
         if (cookie.isNullOrBlank()) {
             yt.setCookie(null)
             ytSessionEpoch += 1
-            val cleared = runCatching { ytSecrets.clear() }
-            if (cleared.isSuccess) {
-                runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }
-            } else {
-                xlog("yt: could not clear cookies (${cleared.exceptionOrNull()?.let { it::class.simpleName } ?: "error"})")
-                val marker = runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, "1") }.getOrDefault(false)
-                val tombstoned = runCatching { ytSecrets.tombstone() }.getOrDefault(false)
-                if (!marker && !tombstoned) xlog("yt: logout could not persist marker or tombstone")
-            }
-            runCatching {
-                CookieManager.getInstance().removeAllCookies(null)
-                CookieManager.getInstance().flush()
-            }
-            return cleared.isSuccess
+            val cleared = ytPersistence.clear()
+            // WebView cleanup is asynchronous and tracked independently from Keystore/marker deletion.
+            cleanupWebViewCookies()
+            return cleared
         }
-        val sanitized = sanitizeYouTubeCookieHeader(cookie) ?: return false
-        if (!hasYouTubeSessionCookie(sanitized)) return false
-        val persisted = runCatching { ytSecrets.put(sanitized) }
-        if (persisted.isFailure) {
-            xlog("yt: could not persist cookies (${persisted.exceptionOrNull()?.let { it::class.simpleName } ?: "error"})")
+        val saved = ytPersistence.save(cookie)
+        if (!saved) {
+            if (ytPersistence.recoveryRequired) {
+                yt.setCookie(null)
+                ytSessionEpoch += 1
+                xlog("yt: login finalization failed; recovery required")
+            } else {
+                xlog("yt: could not persist cookies")
+            }
             return false
         }
+        val sanitized = sanitizeYouTubeCookieHeader(cookie) ?: return false
         yt.setCookie(sanitized)
         ytSessionEpoch += 1
-        runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }
         return true
     }
 

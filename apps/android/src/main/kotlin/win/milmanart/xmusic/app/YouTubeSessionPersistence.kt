@@ -1,0 +1,97 @@
+package win.milmanart.xmusic.app
+
+import win.milmanart.xmusic.connect.DurableSecretStore
+import win.milmanart.xmusic.connect.isSecretStoreTombstone
+import win.milmanart.xmusic.innertube.Prefs
+
+/**
+ * Serialized Android YouTube cookie persistence with durable pending-clear marker handling.
+ *
+ * A previously failed logout may leave [PREF_YOUTUBE_CLEAR_PENDING] = "1" on disk. A new login must durably remove
+ * that marker after writing the new secret; if marker removal fails the newly written blob is invalidated and
+ * [recoveryRequired] is set so the app reports failure instead of claiming a login that would be deleted on restart.
+ */
+internal class YouTubeSessionPersistence(
+    private val prefs: Prefs,
+    private val secrets: DurableSecretStore,
+) {
+    @Volatile
+    var recoveryRequired: Boolean = false
+        private set
+
+    @Synchronized
+    fun restore(): String? {
+        recoveryRequired = false
+        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") {
+            val cleared = runCatching { secrets.clear() }
+            if (cleared.isSuccess) {
+                if (!clearPendingMarkerIfPresent()) {
+                    recoveryRequired = true
+                    return null
+                }
+            } else {
+                runCatching { secrets.tombstone() }
+                recoveryRequired = true
+                return null
+            }
+        }
+        val stored = runCatching { secrets.get() }.getOrNull() ?: return null
+        if (isSecretStoreTombstone(stored)) {
+            runCatching { secrets.clear() }
+            return null
+        }
+        val sanitized = sanitizeYouTubeCookieHeader(stored) ?: return null
+        return sanitized.takeIf(::hasYouTubeSessionCookie)
+    }
+
+    @Synchronized
+    fun current(): String? {
+        if (recoveryRequired) return null
+        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") return null
+        val stored = runCatching { secrets.get() }.getOrNull() ?: return null
+        if (isSecretStoreTombstone(stored)) return null
+        return sanitizeYouTubeCookieHeader(stored)?.takeIf(::hasYouTubeSessionCookie)
+    }
+
+    @Synchronized
+    fun save(rawCookie: String): Boolean {
+        recoveryRequired = false
+        val sanitized = sanitizeYouTubeCookieHeader(rawCookie) ?: return false
+        if (!hasYouTubeSessionCookie(sanitized)) return false
+        val persisted = runCatching { secrets.put(sanitized) }
+        if (persisted.isFailure) return false
+        if (!clearPendingMarkerIfPresent()) {
+            // The old clear marker still shadows this credential on the next restore: fail closed and invalidate it.
+            val cleared = runCatching { secrets.clear() }.isSuccess
+            if (!cleared) runCatching { secrets.tombstone() }
+            recoveryRequired = true
+            return false
+        }
+        return true
+    }
+
+    @Synchronized
+    fun clear(): Boolean {
+        recoveryRequired = false
+        val cleared = runCatching { secrets.clear() }
+        if (cleared.isSuccess) {
+            if (!clearPendingMarkerIfPresent()) {
+                recoveryRequired = true
+                return false
+            }
+            return true
+        }
+        val marker = runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, "1") }.getOrDefault(false)
+        val tombstoned = runCatching { secrets.tombstone() }.getOrDefault(false)
+        if (!marker && !tombstoned) {
+            recoveryRequired = true
+            return false
+        }
+        return false
+    }
+
+    private fun clearPendingMarkerIfPresent(): Boolean {
+        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) != "1") return true
+        return runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }.getOrDefault(false)
+    }
+}

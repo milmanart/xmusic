@@ -115,11 +115,12 @@ internal fun validateGoogleIdTokenClaims(
     if (sub.isNullOrBlank()) return null
     val exp = (payload["exp"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: return null
     if (exp < nowSeconds - 60L) return null
-    for (claim in listOf("iat", "nbf")) {
-        if (payload.containsKey(claim)) {
-            val value = (payload[claim] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: return null
-            if (value > nowSeconds + 60L) return null
-        }
+    // OIDC Core 1.0 §2 requires iat; reject missing/non-numeric/future values.
+    val iat = (payload["iat"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: return null
+    if (iat > nowSeconds + 60L) return null
+    if (payload.containsKey("nbf")) {
+        val nbf = (payload["nbf"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: return null
+        if (nbf > nowSeconds + 60L) return null
     }
     return sub
 }
@@ -370,11 +371,11 @@ class YouTubeLoginActivity : ComponentActivity() {
             runCatching { wv.clearFormData() }
             runCatching { wv.destroy() }
         }
-        runCatching {
-            CookieManager.getInstance().apply {
-                removeAllCookies(null)
-                flush()
-            }
+        val app = application as? XMusicApp
+        if (app != null) {
+            app.cleanupWebViewCookies()
+        } else {
+            WebViewCleanup.clearAllCookies(AndroidCookieCleanupTarget(CookieManager.getInstance()))
         }
         webView = null
         super.onDestroy()

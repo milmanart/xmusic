@@ -137,6 +137,7 @@ class DesktopGoogleAuthTest {
             put("sub", "user-1")
             put("email", "user@example.com")
             put("exp", expSeconds)
+            put("iat", System.currentTimeMillis() / 1000L)
             if (nonce != null) put("nonce", nonce)
         }
         return signedJwt(payload.toString())
@@ -308,8 +309,18 @@ class DesktopGoogleAuthTest {
         check(claims(exp = null), false, "missing exp")
         check(claims(exp = FIXED_NOW_SECONDS - 61), false, "expired beyond skew")
         check(claims(exp = FIXED_NOW_SECONDS - 30), true, "expired within skew")
+        check(claims(iat = null), false, "missing iat")
         check(claims(iat = FIXED_NOW_SECONDS + 61), false, "iat too far future")
         check(claims(iat = FIXED_NOW_SECONDS + 30), true, "iat within skew")
+        val stringIat = buildJsonObject {
+            put("iss", ISSUER_HTTPS)
+            put("aud", "web-client")
+            put("nonce", "nonce-1")
+            put("exp", FIXED_NOW_SECONDS + 3600L)
+            put("iat", FIXED_NOW_SECONDS.toString())
+            put("sub", "user-1")
+        }
+        check(stringIat, false, "string iat must be rejected")
         check(claims(sub = null), false, "missing sub")
         check(claims(sub = ""), false, "empty sub")
         check(claims(sub = "   "), false, "blank sub")
@@ -318,6 +329,7 @@ class DesktopGoogleAuthTest {
             put("aud", "web-client")
             put("nonce", "nonce-1")
             put("exp", (FIXED_NOW_SECONDS + 3600L).toString())
+            put("iat", FIXED_NOW_SECONDS)
             put("sub", "user-1")
         }
         check(stringExp, false, "string exp must be rejected")
@@ -326,6 +338,7 @@ class DesktopGoogleAuthTest {
             put("aud", "web-client")
             put("nonce", "nonce-1")
             put("exp", FIXED_NOW_SECONDS + 3600L)
+            put("iat", FIXED_NOW_SECONDS)
             put("sub", 12345)
         }
         check(numericSub, false, "numeric sub must be rejected")

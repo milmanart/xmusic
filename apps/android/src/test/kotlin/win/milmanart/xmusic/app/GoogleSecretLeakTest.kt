@@ -46,20 +46,25 @@ class GoogleSecretLeakTest {
 
     @Test
     fun diagnosticsRedactGoogleSecretMarkerClasses() {
+        val reason = "id_token=$idMarker SAPISID=$cookieMarker email=$emailMarker qr_key=$qrKeyMarker " +
+            "https://accounts.google.com/?access_token=$idMarker"
+        val extra = "cookie=$cookieMarker token=$idMarker $emailMarker qr_key=$qrKeyMarker"
+        val inputs = reason + " " + extra
+        for (marker in listOf(idMarker, cookieMarker, emailMarker, qrKeyMarker)) {
+            assertTrue(marker in inputs, "diagnostic input must actually contain marker $marker")
+        }
         StructuredLog.record(
             code = DiagCode.CONNECT_FLAP,
             severity = DiagSeverity.WARN,
-            params = mapOf(
-                "reason" to "id_token=$idMarker SAPISID=$cookieMarker email=$emailMarker " +
-                    "https://accounts.google.com/?access_token=$idMarker",
-            ),
+            params = mapOf("reason" to reason),
         )
         val report = StructuredLog.buildManualReport(
             version = "test",
             device = "test",
             androidApi = 0,
-            extraSection = "cookie=$cookieMarker token=$idMarker $emailMarker",
+            extraSection = extra,
         )
+        assertTrue(report.contains("[redacted]"), "redaction must have run over diagnostic inputs")
         for (marker in listOf(idMarker, cookieMarker, emailMarker, qrKeyMarker)) {
             assertFalse(marker in report, "diagnostics report leaked marker $marker")
         }

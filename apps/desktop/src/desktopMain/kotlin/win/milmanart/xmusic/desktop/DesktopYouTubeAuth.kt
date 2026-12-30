@@ -23,6 +23,8 @@ data class YouTubeAuthState(
     val premium: Boolean = false,
     val loading: Boolean = false,
     val sessionExpiredNotice: Boolean = false,
+    /** True when a previous pending-clear marker could not be durably finalized; sign-in/logout stays fail-closed. */
+    val recoveryRequired: Boolean = false,
 )
 
 internal const val MAX_YOUTUBE_COOKIE_BYTES = 32 * 1024
@@ -122,8 +124,13 @@ class DesktopYouTubeAuth(
         return runCatching { p.putDurable(PREF_YOUTUBE_CLEAR_PENDING, "1") }.getOrDefault(false)
     }
 
-    private fun clearPendingMarkerLocked() {
-        runCatching { prefs?.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }
+    /** Durable removal of a pre-existing pending-clear marker; true when no marker remains or none existed. */
+    private fun clearPendingMarkerLocked(): Boolean {
+        val p = prefs ?: return true
+        if (p.get(PREF_YOUTUBE_CLEAR_PENDING) != "1") return true
+        val ok = runCatching { p.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }.getOrDefault(false)
+        if (!ok) xlog("desktop: YouTube pending-clear marker removal failed")
+        return ok
     }
 
     /**
@@ -152,6 +159,12 @@ class DesktopYouTubeAuth(
             "Could not remove the saved session — sign-in may return after restart",
         )
 
+    private fun couldNotFinalizeLoginMessage(): String =
+        tr(
+            "Не удалось завершить сохранение входа — попробуйте войти снова",
+            "Could not finalize the saved sign-in — please sign in again",
+        )
+
     /** Loads persisted YouTube cookies (if valid) and refreshes account + Premium in the background. */
     suspend fun restore() {
         var launchOp: Long? = null
@@ -162,14 +175,20 @@ class DesktopYouTubeAuth(
             if (prefs?.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") {
                 val cleared = runCatching { secrets.clear() }
                 if (cleared.isSuccess) {
-                    clearPendingMarkerLocked()
+                    if (!clearPendingMarkerLocked()) {
+                        invalidateOpsLocked()
+                        appliedCookie = null
+                        yt.setCookie(null)
+                        _state.value = YouTubeAuthState(recoveryRequired = true)
+                        return
+                    }
                 } else {
                     // Keep failing closed even if the marker is later lost: invalidate any remaining blob.
                     runCatching { secrets.tombstone() }
                     invalidateOpsLocked()
                     appliedCookie = null
                     yt.setCookie(null)
-                    _state.value = YouTubeAuthState()
+                    _state.value = YouTubeAuthState(recoveryRequired = true)
                     return
                 }
             }
@@ -326,12 +345,22 @@ class DesktopYouTubeAuth(
                         yt.setCookie(previousCookie)
                         _state.value = previousState.copy(loading = false)
                         false
+                    } else if (!clearPendingMarkerLocked()) {
+                        // A previous failed clear left a durable pending marker that could not be removed. The new
+                        // blob would be deleted on the next restore, so fail closed with explicit recovery state.
+                        val clearedNew = runCatching { secrets.clear() }.isSuccess
+                        if (!clearedNew) runCatching { secrets.tombstone() }
+                        putError = IllegalStateException(couldNotFinalizeLoginMessage())
+                        activeApplyOp = null
+                        opSeq += 1
+                        appliedCookie = previousCookie
+                        yt.setCookie(previousCookie)
+                        _state.value = previousState.copy(loading = false, recoveryRequired = true)
+                        bumpSessionEpochLocked()
+                        false
                     } else {
                         activeApplyOp = null
                         appliedCookie = sanitized
-                        // A previous failed clear may have left a durable pending marker; the new persisted session
-                        // owns the boundary now, so drop it or restoreOnStart would delete this login.
-                        clearPendingMarkerLocked()
                         bumpSessionEpochLocked()
                         _state.value = YouTubeAuthState(
                             signedIn = true,
@@ -384,6 +413,7 @@ class DesktopYouTubeAuth(
 
     private fun clearYoutubeSession(notice: Boolean): Result<Unit> {
         var clearFailed = false
+        var markerFailed = false
         synchronized(stateLock) {
             invalidateOpsLocked()
             appliedCookie = null
@@ -394,13 +424,14 @@ class DesktopYouTubeAuth(
             if (cleared.isFailure) {
                 clearFailed = true
                 markClearPendingOrTombstoneLocked()
-            } else {
-                clearPendingMarkerLocked()
+            } else if (!clearPendingMarkerLocked()) {
+                markerFailed = true
+                _state.value = YouTubeAuthState(sessionExpiredNotice = notice, recoveryRequired = true)
             }
             if (!notice) _notice.value = null
         }
         if (notice) publishNotice(expiredMessage())
-        return if (clearFailed) {
+        return if (clearFailed || markerFailed) {
             Result.failure(IllegalStateException(couldNotRemoveSavedMessage()))
         } else {
             Result.success(Unit)
@@ -459,8 +490,8 @@ class DesktopYouTubeAuth(
             val cleared = runCatching { secrets.clear() }
             if (cleared.isFailure) {
                 markClearPendingOrTombstoneLocked()
-            } else {
-                clearPendingMarkerLocked()
+            } else if (!clearPendingMarkerLocked()) {
+                _state.value = YouTubeAuthState(sessionExpiredNotice = true, recoveryRequired = true)
             }
         }
         publishNotice(expiredMessage())

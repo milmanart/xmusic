@@ -15,12 +15,21 @@ import win.milmanart.xmusic.diagnostics.DiagCode
 import win.milmanart.xmusic.diagnostics.DiagSeverity
 import win.milmanart.xmusic.diagnostics.StructuredLog
 import win.milmanart.xmusic.personalization.AnalyticsSnapshot
+import win.milmanart.xmusic.tr
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -84,6 +93,46 @@ class GoogleSecretLeakRegressionTest {
             System.setErr(original)
         }
         return err.toString("UTF-8")
+    }
+
+    private fun b64Url(text: String): String =
+        Base64.getUrlEncoder().withoutPadding().encodeToString(text.toByteArray(Charsets.UTF_8))
+
+    private fun parseQuery(url: String): Map<String, String> {
+        val raw = runCatching { URI(url).rawQuery }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (part in raw.split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            val k = URLDecoder.decode(if (eq < 0) part else part.substring(0, eq), "UTF-8")
+            val v = if (eq < 0) "" else URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+            out[k] = v
+        }
+        return out
+    }
+
+    private fun formEncode(params: Map<String, String>): String =
+        params.entries.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+        }
+
+    private fun postForm(url: String, body: String): Pair<Int, String> {
+        val connection = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 5_000
+            readTimeout = 5_000
+            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        }
+        try {
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            return status to text
+        } finally {
+            connection.disconnect()
+        }
     }
 
     @Test
@@ -161,23 +210,60 @@ class GoogleSecretLeakRegressionTest {
             assertFalse(emailMarker in stderr)
             assertFalse(clientSecretMarker in stderr)
 
-            // A failed Google OAuth attempt with sensitive response text must return only a localized error.
+            // A failed Google OAuth verification must exercise the real loopback callback and JWKS-fetch failure path.
             val freePort = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
-            val failingAuth = DesktopGoogleAuth(
-                GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(freePort)),
-                jwksFetcher = GoogleJwksFetcher { error("JWKS with marker $clientSecretMarker $accessTokenMarker") },
-            )
-            val oauthResult = failingAuth.signIn(
-                nonce = "nonce-marker",
-                timeoutMs = 1_000,
-                openBrowser = { false },
-            )
-            assertTrue(oauthResult.isFailure)
-            val oauthError = oauthResult.exceptionOrNull()?.message.orEmpty()
-            assertFalse(idTokenMarker in oauthError)
-            assertFalse(accessTokenMarker in oauthError)
-            assertFalse(clientSecretMarker in oauthError)
-            assertFalse(emailMarker in oauthError)
+            val fetchCalls = AtomicInteger()
+            val fetchFailure = buildString {
+                append("JWKS failure markers: ")
+                append(listOf(idTokenMarker, accessTokenMarker, cookieMarker, clientSecretMarker, emailMarker, nameMarker, qrKeyMarker).joinToString(" "))
+            }
+            val callbackStatus = AtomicInteger(0)
+            val callbackBody = AtomicReference("")
+            val oauthErrorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
+            val oauthStderr = captureStderr {
+                val failingAuth = DesktopGoogleAuth(
+                    GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(freePort)),
+                    jwksFetcher = GoogleJwksFetcher {
+                        fetchCalls.incrementAndGet()
+                        throw IllegalStateException(fetchFailure)
+                    },
+                )
+                val nowSeconds = System.currentTimeMillis() / 1000L
+                val jwt = b64Url("""{"alg":"RS256","typ":"JWT","kid":"leak-test-kid"}""") + "." +
+                    b64Url(
+                        """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-marker","sub":"$idTokenMarker","email":"$emailMarker","exp":${nowSeconds + 3600},"iat":$nowSeconds}""",
+                    ) + "." + b64Url("signature-marker")
+                val oauthResult = failingAuth.signIn(
+                    nonce = "nonce-marker",
+                    timeoutMs = 10_000,
+                    openBrowser = { url ->
+                        val query = parseQuery(url)
+                        val redirect = query.getValue("redirect_uri")
+                        val (status, body) = postForm(
+                            redirect.trimEnd('/') + "/done",
+                            formEncode(mapOf("id_token" to jwt, "state" to query.getValue("state"))),
+                        )
+                        callbackStatus.set(status)
+                        callbackBody.set(body)
+                        true
+                    },
+                )
+                assertTrue(oauthResult.isFailure, "JWKS failure must fail sign-in")
+                val oauthError = oauthResult.exceptionOrNull()?.message.orEmpty()
+                assertEquals(oauthErrorText, oauthError, "localized sanitized error expected")
+                for (marker in listOf(idTokenMarker, accessTokenMarker, clientSecretMarker, emailMarker, nameMarker, qrKeyMarker)) {
+                    assertFalse(marker in oauthError, "returned OAuth error leaked marker $marker")
+                }
+            }
+            assertTrue(fetchCalls.get() >= 1, "injected JWKS fetcher must be invoked by ID-token verification")
+            assertEquals(200, callbackStatus.get(), "loopback callback must respond with the sanitized failure text")
+            val body = callbackBody.get()
+            assertTrue(body.contains(oauthErrorText), "callback response should show the localized error")
+            assertTrue(body.isNotEmpty())
+            for (marker in listOf(idTokenMarker, accessTokenMarker, cookieMarker, clientSecretMarker, emailMarker, nameMarker, qrKeyMarker)) {
+                assertFalse(marker in body, "callback response leaked marker $marker")
+                assertFalse(marker in oauthStderr, "captured stderr leaked marker $marker")
+            }
         } finally {
             solver.close()
             deleteRecursively(dir)
@@ -188,9 +274,15 @@ class GoogleSecretLeakRegressionTest {
     fun diagnosticsAndEncryptedBackupExcludeGoogleSecretMarkers() = runBlocking {
         val dir = tempDir()
         try {
-            // Diagnostics redaction removes token/cookie/email/URL query marker classes from stored reports.
+            // Diagnostics redaction removes token/cookie/email/URL query/QR-key marker classes from stored reports.
             val rawDiagnostic = "id_token=$idTokenMarker SAPISID=$cookieMarker email=$emailMarker " +
-                "https://accounts.google.com/?access_token=$accessTokenMarker"
+                "qr_key=$qrKeyMarker https://accounts.google.com/?access_token=$accessTokenMarker"
+            val diagnosticsExtra = "client_secret=$clientSecretMarker refresh_token=$accessTokenMarker " +
+                "qr_key=$qrKeyMarker email=$emailMarker"
+            val diagnosticsInputs = rawDiagnostic + " " + diagnosticsExtra
+            for (marker in listOf(idTokenMarker, accessTokenMarker, cookieMarker, emailMarker, clientSecretMarker, qrKeyMarker)) {
+                assertTrue(marker in diagnosticsInputs, "diagnostic input must actually contain marker $marker")
+            }
             StructuredLog.record(
                 code = DiagCode.CONNECT_FLAP,
                 severity = DiagSeverity.WARN,
@@ -200,21 +292,26 @@ class GoogleSecretLeakRegressionTest {
                 version = "test",
                 device = "test",
                 androidApi = 0,
-                extraSection = "client_secret=$clientSecretMarker refresh_token=$accessTokenMarker",
+                extraSection = diagnosticsExtra,
             )
-            for (marker in listOf(idTokenMarker, accessTokenMarker, cookieMarker, emailMarker, clientSecretMarker)) {
+            assertTrue(report.contains("[redacted]"), "redaction must have run over diagnostic inputs")
+            for (marker in listOf(idTokenMarker, accessTokenMarker, cookieMarker, emailMarker, clientSecretMarker, qrKeyMarker)) {
                 assertFalse(marker in report, "diagnostics report leaked marker $marker")
             }
 
             // Export backup is scoped to analytics tables; secret stores and prefs must not appear in it.
-            val prefs = FilePrefs(dir.resolve("prefs.json"))
+            val prefsFile = dir.resolve("prefs.json")
+            val prefs = FilePrefs(prefsFile)
             prefs.put("connect.name", nameMarker)
+            assertTrue(nameMarker in Files.readString(prefsFile), "prefs input marker must actually be present")
             val secretFile = dir.resolve("secrets").resolve("youtube.v1.dpapi")
             val secretStore = DpapiSecretStore(secretFile, purpose = "youtube", protector = FakeProtector())
-            secretStore.put("SAPISID=$cookieMarker; __Secure-3PAPISID=$cookieMarker")
+            secretStore.put("SAPISID=$cookieMarker; __Secure-3PAPISID=$cookieMarker; qr_key=$qrKeyMarker")
+            assertTrue(assertNotNull(secretStore.get()).contains(cookieMarker), "secret input marker must be present")
+            assertTrue(assertNotNull(secretStore.get()).contains(qrKeyMarker), "QR key input marker must be present")
             val connectFile = dir.resolve("secrets").resolve("connect-0123456789abcdef0123456789abcdef.v1.dpapi")
             val connectStore = DpapiSecretStore(connectFile, purpose = "connect/0123456789abcdef0123456789abcdef", protector = FakeProtector())
-            connectStore.put("""{"device_token":"$accessTokenMarker","google_sub":"$idTokenMarker"}""")
+            connectStore.put("""{"device_token":"$accessTokenMarker","google_sub":"$idTokenMarker","email":"$emailMarker"}""")
 
             val service = DesktopPersonalizationService(dir, prefs) { null }
             try {

@@ -8,6 +8,7 @@ import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -17,6 +18,11 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class FilePrefsTest {
+    @AfterTest
+    fun reportFilesystemFixtureCounts() {
+        println(FilesystemTestFixtures.summaryLine())
+    }
+
     private fun tempDir(): Path = Files.createTempDirectory("xmusic-fileprefs-test-")
 
     private fun deleteRecursively(dir: Path) {
@@ -380,7 +386,7 @@ class FilePrefsTest {
     }
 
     @Test
-    fun rejectsSymlinkedPrefsTargetAndParentDirectory() {
+    fun rejectsSymlinkedPrefsTarget() {
         val dir = tempDir()
         try {
             val outsideDir = tempDir()
@@ -388,26 +394,13 @@ class FilePrefsTest {
                 val outside = outsideDir.resolve("real.json")
                 Files.writeString(outside, """{"ui.theme":"external"}""")
                 val link = dir.resolve("prefs-link.json")
-                val linked = runCatching { Files.createSymbolicLink(link, outside) }
-                if (linked.isSuccess) {
-                    val prefs = FilePrefs(link)
-                    assertNull(prefs.get("ui.theme"), "linked prefs target must not be read")
-                    prefs.put("ui.theme", "dark")
-                    assertFalse(prefs.flush(), "linked prefs target must not be written")
-                    assertEquals("""{"ui.theme":"external"}""", Files.readString(outside))
-                    assertTrue(Files.isSymbolicLink(link), "failed write must not replace the symlink")
-                }
-
-                val realParent = dir.resolve("real-parent")
-                Files.createDirectories(realParent)
-                val parentLink = dir.resolve("linked-parent")
-                val parentCreated = runCatching { Files.createSymbolicLink(parentLink, realParent) }
-                if (parentCreated.isSuccess) {
-                    val prefs = FilePrefs(parentLink.resolve("prefs.json"))
-                    prefs.put("ui.theme", "dark")
-                    assertFalse(prefs.flush(), "prefs under linked parent must refuse to write")
-                    assertFalse(Files.exists(realParent.resolve("prefs.json")), "must not write through parent link")
-                }
+                FilesystemTestFixtures.createSymlinkOrSkip(link, outside, "fileprefs-target")
+                val prefs = FilePrefs(link)
+                assertNull(prefs.get("ui.theme"), "linked prefs target must not be read")
+                prefs.put("ui.theme", "dark")
+                assertFalse(prefs.flush(), "linked prefs target must not be written")
+                assertEquals("""{"ui.theme":"external"}""", Files.readString(outside))
+                assertTrue(Files.isSymbolicLink(link), "failed write must not replace the symlink")
             } finally {
                 deleteRecursively(outsideDir)
             }
@@ -417,20 +410,34 @@ class FilePrefsTest {
     }
 
     @Test
+    fun rejectsSymlinkedPrefsParentDirectory() {
+        val dir = tempDir()
+        try {
+            val realParent = dir.resolve("real-parent")
+            Files.createDirectories(realParent)
+            val parentLink = dir.resolve("linked-parent")
+            FilesystemTestFixtures.createSymlinkOrSkip(parentLink, realParent, "fileprefs-parent")
+            val prefs = FilePrefs(parentLink.resolve("prefs.json"))
+            prefs.put("ui.theme", "dark")
+            assertFalse(prefs.flush(), "prefs under linked parent must refuse to write")
+            assertFalse(Files.exists(realParent.resolve("prefs.json")), "must not write through parent link")
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
     fun windowsJunctionPrefsPathIsRejected() {
-        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        FilesystemTestFixtures.skipUnlessWindows("fileprefs-junction")
         val dir = tempDir()
         val target = dir.resolve("real")
         val link = dir.resolve("junc")
         try {
             Files.createDirectories(target)
-            val made = runCatching {
-                val p = ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), target.toString())
-                    .redirectErrorStream(true).start()
-                p.inputStream.readBytes()
-                p.waitFor() == 0
-            }.getOrDefault(false)
-            if (!made) return
+            assertTrue(
+                FilesystemTestFixtures.createJunctionOrFail(link, target),
+                "Windows junction fixture creation must succeed in Windows CI",
+            )
             assertTrue(DesktopPathSafety.isLinkOrReparsePoint(link))
             val prefs = FilePrefs(link.resolve("prefs.json"))
             prefs.put("ui.theme", "dark")

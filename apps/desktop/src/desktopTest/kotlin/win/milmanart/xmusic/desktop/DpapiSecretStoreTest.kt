@@ -6,6 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -27,6 +28,11 @@ class DpapiSecretStoreTest {
     }
 
     private val isWindows: Boolean get() = DesktopOs.current() == DesktopOs.WINDOWS
+
+    @AfterTest
+    fun reportFilesystemFixtureCounts() {
+        println(FilesystemTestFixtures.summaryLine())
+    }
 
     private val endpointA: String = DpapiSecretStore.endpointId("wss://broker.example.test/v1/ws")
     private val endpointB: String = DpapiSecretStore.endpointId("wss://other.example.test/v1/ws")
@@ -82,7 +88,7 @@ class DpapiSecretStoreTest {
 
     @Test
     fun dpapiRoundTripPersistsCiphertextAndSurvivesNewStoreInstance() {
-        if (!isWindows) return
+        FilesystemTestFixtures.skipUnlessWindows("dpapi-roundtrip")
         val dir = tempDir()
         try {
             val store = DesktopSecretStores.connectToken(dir, endpointA, DesktopOs.WINDOWS)
@@ -135,7 +141,7 @@ class DpapiSecretStoreTest {
 
     @Test
     fun dpapiRejectsWrongEntropyTamperingTruncationAndGarbage() {
-        if (!isWindows) return
+        FilesystemTestFixtures.skipUnlessWindows("dpapi-tamper")
         val dir = tempDir()
         try {
             val store = DpapiSecretStore(
@@ -331,7 +337,7 @@ class DpapiSecretStoreTest {
     }
 
     @Test
-    fun rejectsSymlinkedSecretTargetAndParentAndBoundsReads() {
+    fun rejectsSymlinkedSecretTarget() {
         val dir = tempDir()
         try {
             val protector = FakeProtector()
@@ -340,26 +346,40 @@ class DpapiSecretStoreTest {
             val outside = outsideDir.resolve("real.bin")
             val outsideStore = DpapiSecretStore(outside, purpose = "test", protector = protector)
             outsideStore.put("outside-secret")
-
             val targetLink = dir.resolve("secret.bin")
-            if (runCatching { Files.createSymbolicLink(targetLink, outside) }.isSuccess) {
-                val linked = DpapiSecretStore(targetLink, purpose = "test", protector = protector)
-                assertNull(linked.get(), "symlinked secret target must not be read")
-                assertFailsWith<Throwable> { linked.put("overwrite") }
-                assertEquals("outside-secret", outsideStore.get())
-            }
+            FilesystemTestFixtures.createSymlinkOrSkip(targetLink, outside, "dpapi-secret-target")
+            val linked = DpapiSecretStore(targetLink, purpose = "test", protector = protector)
+            assertNull(linked.get(), "symlinked secret target must not be read")
+            assertFailsWith<Throwable> { linked.put("overwrite") }
+            assertEquals("outside-secret", outsideStore.get())
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
 
+    @Test
+    fun rejectsSymlinkedSecretParentDirectory() {
+        val dir = tempDir()
+        try {
+            val protector = FakeProtector()
             val realParent = dir.resolve("real-secrets")
             Files.createDirectories(realParent)
             val parentLink = dir.resolve("linked-secrets")
-            if (runCatching { Files.createSymbolicLink(parentLink, realParent) }.isSuccess) {
-                val throughLink = DpapiSecretStore(parentLink.resolve("secret.bin"), purpose = "test", protector = protector)
-                assertFailsWith<Throwable> { throughLink.put("secret") }
-                assertFalse(Files.exists(realParent.resolve("secret.bin")), "must not write through linked parent")
-                assertNull(throughLink.get())
-            }
+            FilesystemTestFixtures.createSymlinkOrSkip(parentLink, realParent, "dpapi-secret-parent")
+            val throughLink = DpapiSecretStore(parentLink.resolve("secret.bin"), purpose = "test", protector = protector)
+            assertFailsWith<Throwable> { throughLink.put("secret") }
+            assertFalse(Files.exists(realParent.resolve("secret.bin")), "must not write through linked parent")
+            assertNull(throughLink.get())
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
 
-            // Oversized file is rejected by the bounded streaming read.
+    @Test
+    fun rejectsOversizedSecretRead() {
+        val dir = tempDir()
+        try {
+            val protector = FakeProtector()
             val big = dir.resolve("big.bin")
             Files.write(big, ByteArray(DpapiSecretStore.MAX_BLOB_BYTES + 1) { 1 })
             val bigStore = DpapiSecretStore(big, purpose = "test", protector = protector)
@@ -371,19 +391,16 @@ class DpapiSecretStoreTest {
 
     @Test
     fun windowsJunctionSecretPathIsRejected() {
-        if (!isWindows) return
+        FilesystemTestFixtures.skipUnlessWindows("dpapi-junction")
         val dir = tempDir()
         val target = dir.resolve("real")
         val link = dir.resolve("junc")
         try {
             Files.createDirectories(target)
-            val made = runCatching {
-                val p = ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), target.toString())
-                    .redirectErrorStream(true).start()
-                p.inputStream.readBytes()
-                p.waitFor() == 0
-            }.getOrDefault(false)
-            if (!made) return
+            assertTrue(
+                FilesystemTestFixtures.createJunctionOrFail(link, target),
+                "Windows junction fixture creation must succeed in Windows CI",
+            )
             assertTrue(DesktopPathSafety.isLinkOrReparsePoint(link))
             val store = DpapiSecretStore(link.resolve("secret.bin"), purpose = "test", protector = FakeProtector())
             assertFailsWith<Throwable> { store.put("secret") }

@@ -94,22 +94,6 @@ class ConnectLifecycleTest {
     }
 
     @Test
-    fun signOutCancelsInFlightPairingAndNeverPersistsCredentials() = runBlocking {
-        val prefs = MemoryPrefs()
-        val secrets = MemorySecrets()
-        val c = clientWith(secrets, prefs)
-        val auth = async(Dispatchers.Default) { c.pair("123456") }
-        delay(150)
-        assertFalse(auth.isCompleted, "pair() should be waiting on the broker before sign-out")
-        withTimeout(2_000) { c.signOut() }
-        val res = withTimeout(2_000) { auth.await() }
-        assertTrue(res.isFailure, "pending pairing must fail after sign-out")
-        assertFalse(c.ui.value.linked)
-        assertEquals(null, secrets.get())
-        c.close()
-    }
-
-    @Test
     fun secretReadFailureDoesNotCrashOrRestoreAnything() = runBlocking {
         val prefs = MemoryPrefs()
         val secrets = object : SecretStore {

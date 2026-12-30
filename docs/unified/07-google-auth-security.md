@@ -23,22 +23,48 @@ Defense in depth applied to the implicit fallback:
   encoding and oversized bodies return HTTP 400/413 without aborting an active attempt; token exchange disables
   redirects and bounds the response size.
 
+## Desktop ID-token and credential lifecycle notes
+
+- `GoogleIdTokenVerifier` requires a numeric `iat` claim (OIDC Core 1.0 §2) and rejects missing, non-numeric, or
+  too-far-future values in addition to `exp`/`nbf` checks. Android local claim validation follows the same contract.
+- Connect authentication captures a sign-out generation when the auth request is created and carries it through the
+  broker reply, credential commit, welcome handling, and completion. `auth.google` subject persistence, manual-unlink
+  clearing, and the device token are written in one serialized, epoch-checked credential commit; a sign-out racing a
+  successful broker reply leaves no persisted credential and a fresh client stays unlinked.
+- Successful login after a failed clear requires checked durable removal of the prior pending-clear marker. If marker
+  removal fails, the new secret is rolled back/tombstoned and states report an explicit recovery/fail-closed condition
+  instead of claiming a login that would be deleted on restart.
+
 ## Android platform differences
 
 - **QR session transfer** (`YtSyncHost` / `YtSyncOfferState` / `QrSync`) now has desktop parity: one request per
-  code, exact recipient/SID ACK matching, key wipe on cancel/expiry/ACK, Connect session-ticket + YouTube session
-  epoch pinning, fixed ACK categories, allowlisted UI errors, and control-character/32 KiB cookie sanitization.
+  code, exact recipient/SID ACK matching, key wipe on cancel/expiry/successful ACK (`ok=true`; a failed ACK keeps
+  the one-time key until retry/cancel/expiry), Connect session-ticket + YouTube session epoch pinning, fixed ACK
+  categories, allowlisted UI errors, and control-character/32 KiB cookie sanitization.
 - **`YouTubeLoginActivity`** uses constant-time state/nonce comparison, validates local ID-token claims (RS256 header
-  without `crit`, Google issuer, expected audience/azp, nonce, exp/iat/nbf, non-empty subject) before calling
-  `ConnectClient.signInGoogle`, and logs only fixed categories/class names. **Difference:** the RS256 signature is
-  still verified authoritatively by the Connect broker (Android has no shared desktop JWKS verifier), so broker-side
-  verification remains a requirement for the Android path.
+  without `crit`, Google issuer, expected audience/azp, nonce, required numeric `exp`/`iat` and optional `nbf`,
+  non-empty subject) before calling `ConnectClient.signInGoogle`, and logs only fixed categories/class names.
+  **Difference:** the RS256 signature is still verified authoritatively by the Connect broker (Android has no shared
+  desktop JWKS verifier), so broker-side verification remains a requirement for the Android path.
 - **Android secret storage**: production wiring (`XMusicApp`) now uses `DurableKeystoreSecretStore` (new file), which
   writes/clears with synchronous `.commit()` (throwing on failure), binds ciphertext to the preference purpose via
-  AES-GCM AAD in a versioned `v2:` envelope, and migrates legacy `iv:ct` blobs once. The legacy
+  AES-GCM AAD in a versioned `v2:` envelope, and attempts a best-effort one-time migration of legacy `iv:ct` blobs:
+  the legacy blob is still readable once, and migration only rewrites it to `v2:` if that write succeeds (a failed
+  migration leaves the legacy ciphertext in place for a later attempt). The legacy
   `connect/src/androidMain/.../KeystoreSecretStore.kt` remains byte-identical because it is a sync-manifest `copy`
-  file; it is no longer used by production wiring. `XMusicApp.saveYouTubeCookie(null)` propagates clear failures,
-  persists a durable pending-clear marker, tombstones the secret, flushes `CookieManager`, and retries on startup.
+  file; it is no longer used by production wiring.
+- **WebView cookie cleanup**: `XMusicApp.cleanupWebViewCookies()` / `WebViewCleanup` centralize
+  `CookieManager.removeAllCookies(callback)` and call `flush()` only after the asynchronous callback completes;
+  cleanup failure (`requested/completed/flushed`) is tracked independently from Keystore/marker deletion.
+  `YouTubeLoginActivity.onDestroy` and `saveYouTubeCookie(null)` use this path. Deterministic JVM unit seams cover
+  late callbacks, failed removals/flushes, and separation from Keystore deletion. **Native-platform verification:**
+  real `CookieManager` completion/restart behavior still needs an Android instrumentation/ADB test on an emulator or
+  device; this repository has no instrumentation runner/Gradle dependency for it and such a test was not executed
+  locally (documented residual risk).
+- **Pending-marker recovery**: `YouTubeSessionPersistence` makes failed marker removal on re-login fail closed, rolls
+  back the new blob, exposes `ytRecoveryRequired`, and retries cleanup on a fresh instance. In the desktop tests,
+  Windows junction fixtures fail if creation fails, unsupported symbolic-link fixtures are explicit JUnit skips, and
+  executed fixture counts are printed into the test report (`FILESYSTEM_FIXTURE_COUNTS`).
 
 ## Confidential-data leak audit
 
@@ -60,8 +86,11 @@ Fixes applied:
 
 Residual risks: Connect broker-side ID-token verification and `yt.sync.*` authorization remain outside this
 repository; Android ID-token signature verification remains broker-authoritative; legacy `KeystoreSecretStore.kt`
-stays in the tree unused (manifest copy constraint); the live account card intentionally displays the signed-in
-user's own name/email in memory/UI (not logged or persisted); opening the system browser necessarily passes the
-short-lived OAuth auth URL (state/nonce/code_challenge, never `id_token`/tokens) to the browser launcher process;
-explicit `--xmusic-migrate-legacy` copies the legacy profile tree verbatim into `legacy-backup/` for wipe
-verification, so operators should revoke/remove old legacy credential files before migrating.
+stays in the tree unused (manifest copy constraint); native-platform WebView cookie cleanup completion/restart is
+covered by deterministic seams and must still be verified by an Android instrumentation/ADB run on real
+AndroidWebView; Windows DPAPI/junction safety requires the Windows CI job (junction fixture creation is now required
+to succeed and fixture counts are reported); the live account card intentionally displays the signed-in user's own
+name/email in memory/UI (not logged or persisted); opening the system browser necessarily passes the short-lived OAuth
+auth URL (state/nonce/code_challenge, never `id_token`/tokens) to the browser launcher process; explicit
+`--xmusic-migrate-legacy` copies the legacy profile tree verbatim into `legacy-backup/` for wipe verification, so
+operators should revoke/remove old legacy credential files before migrating.

@@ -49,7 +49,7 @@ class LoginHostTest {
         assertEquals("user-1", validateGoogleIdTokenClaims(token(), "web-client", "nonce-1", now))
         assertNull(
             validateGoogleIdTokenClaims(
-                token(payload = """{"iss":"https://accounts.google.com","aud":"other","nonce":"nonce-1","sub":"user-1","exp":${now + 3600}}"""),
+                token(payload = """{"iss":"https://accounts.google.com","aud":"other","nonce":"nonce-1","sub":"user-1","exp":${now + 3600},"iat":$now}"""),
                 "web-client",
                 "nonce-1",
                 now,
@@ -57,7 +57,7 @@ class LoginHostTest {
         )
         assertNull(
             validateGoogleIdTokenClaims(
-                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"wrong","sub":"user-1","exp":${now + 3600}}"""),
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"wrong","sub":"user-1","exp":${now + 3600},"iat":$now}"""),
                 "web-client",
                 "nonce-1",
                 now,
@@ -65,11 +65,38 @@ class LoginHostTest {
         )
         assertNull(
             validateGoogleIdTokenClaims(
-                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"user-1","exp":${now - 120}}"""),
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"user-1","exp":${now - 120},"iat":$now}"""),
                 "web-client",
                 "nonce-1",
                 now,
             ),
+        )
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"user-1","exp":${now + 3600}}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+            "missing iat must be rejected",
+        )
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"user-1","exp":${now + 3600},"iat":${now + 61}}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+            "future iat must be rejected",
+        )
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"user-1","exp":${now + 3600},"iat":"$now"}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+            "string iat must be rejected",
         )
         assertNull(
             validateGoogleIdTokenClaims(
@@ -89,7 +116,7 @@ class LoginHostTest {
         )
         assertNull(
             validateGoogleIdTokenClaims(
-                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"","exp":${now + 3600}}"""),
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"","exp":${now + 3600},"iat":$now}"""),
                 "web-client",
                 "nonce-1",
                 now,

@@ -16,8 +16,9 @@ import win.milmanart.xmusic.ui.YtSyncOfferUi
 /**
  * This phone as the sender of its YouTube Music session (the PC's «Показать QR»): it offers a short-lived QR, seals the
  * cookies for the one device that scans it and reports the outcome. Hardened to match the desktop host:
- * one request per code, exact recipient/SID ACK verification, key wipe on cancel/expiry/ACK, live Connect session
- * ticket + YouTube session epoch pinning, and allowlisted UI/ACK error categories.
+ * one request per code, exact recipient/SID ACK verification, key wipe on cancel/expiry/successful ACK (`ok=true`;
+ * a failed ACK keeps the key until retry/cancel/expiry), live Connect session ticket + YouTube session epoch pinning,
+ * and allowlisted UI/ACK error categories.
  */
 class YtSyncHost(private val app: XMusicApp) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("ytSyncHost"))
