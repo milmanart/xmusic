@@ -10,15 +10,12 @@ import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 /** One opened local Discord IPC pipe. Calls block no longer than the supplied timeout budget. */
@@ -381,16 +378,47 @@ object DiscordRpcPipeSelector {
  * Each call revalidates the current file so replacement cannot reuse stale trust.
  */
 object WindowsDiscordImageVerifier : DiscordImageVerifier {
+    private data class PreparedImagePath(
+        val raw: String,
+        val normalized: String,
+        val layoutRoot: String,
+        val path: Path,
+        val requiresAsar: Boolean,
+    )
+
     private val fileSystem = RealDiscordFileSystem()
 
-    /** Evaluates the current image on disk without caching so file replacement cannot reuse stale trust. */
+    /** Evaluates the current image through one stable file handle without caching. */
     override fun verify(rawPath: String?): DiscordVerifiedImage? {
         if (!WindowsDiscordProbes.isWindows) return null
+        val prepared = preparePath(rawPath) ?: return null
+        val handle = openFileHandle(prepared.raw) ?: return null
+        return try {
+            verifyPreparedWithHandle(prepared, handle)
+        } finally {
+            runCatching { DiscordIpcNative.api.CloseHandle(handle) }
+        }
+    }
+
+    /** Verifies a caller-owned stable file handle; the handle must refer to [rawPath] as prepared. */
+    internal fun verifyOpenFileHandle(rawPath: String?, fileHandle: Pointer): DiscordVerifiedImage? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        val prepared = preparePath(rawPath) ?: return null
+        return verifyPreparedWithHandle(prepared, fileHandle)
+    }
+
+    /** Opens a prepared verification file handle for callers that retain a separate process handle. */
+    internal fun openHandleForVerification(rawPath: String?): Pointer? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        val prepared = preparePath(rawPath) ?: return null
+        return openFileHandle(prepared.raw)
+    }
+
+    private fun preparePath(rawPath: String?): PreparedImagePath? {
         val trimmed = rawPath?.trim().orEmpty()
         val raw = if (trimmed.startsWith("\\\\?\\")) trimmed.removePrefix("\\\\?\\") else trimmed
         if (raw.isEmpty() || DiscordPathSafety.isDisallowedPathForm(raw)) return null
         val normalized = DiscordPeerPolicy.normalizeImagePath(raw) ?: return null
-        val requiresAsar = DiscordPeerPolicy.isElectronLayout(normalized)
         val layoutRoot = DiscordPeerPolicy.layoutInstallRoot(normalized) ?: return null
         val local = currentLocalAppData() ?: return null
         if (!normalized.startsWith(local + "\\")) return null
@@ -399,52 +427,46 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
         } catch (_: Throwable) {
             return null
         }
-        val size = try {
-            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null
-            Files.size(path)
-        } catch (_: Throwable) {
-            return null
-        }
-        return verifyUncached(raw, normalized, path, layoutRoot, requiresAsar, size)
+        if (!fileSystem.isRegularFile(path) || fileSystem.hasReparsePoint(path)) return null
+        return PreparedImagePath(
+            raw = raw,
+            normalized = normalized,
+            layoutRoot = layoutRoot,
+            path = path,
+            requiresAsar = DiscordPeerPolicy.isElectronLayout(normalized),
+        )
     }
 
-    private fun verifyUncached(
-        raw: String,
-        normalizedPath: String,
-        path: Path,
-        layoutRoot: String,
-        requiresAsar: Boolean,
-        size: Long,
-    ): DiscordVerifiedImage? {
+    private fun verifyPreparedWithHandle(prepared: PreparedImagePath, fileHandle: Pointer): DiscordVerifiedImage? {
         try {
-            if (size < 256L || size > 512L * 1024L * 1024L) return null
-            if (DiscordPathSafety.isDisallowedPathForm(raw)) return null
-            if (fileSystem.hasReparsePoint(path)) return null
-            if (requiresAsar) {
-                val asar = path.parent?.resolve("resources")?.resolve("app.asar") ?: return null
+            val identity = readHandleIdentity(fileHandle) ?: return null
+            if (identity.fileSize < 256L || identity.fileSize > 512L * 1024L * 1024L) return null
+            if (prepared.requiresAsar) {
+                val asar = prepared.path.parent?.resolve("resources")?.resolve("app.asar") ?: return null
                 if (!fileSystem.isRegularFile(asar) || fileSystem.hasReparsePoint(asar)) return null
             }
-            val identityBefore = openExecutableIdentity(raw) ?: return null
-            if (!isPeExecutable(path, size)) return null
-            val version = readVersionStrings(raw) ?: return null
-            if (!DiscordPeerPolicy.metadataConsistent(version.first, version.second, normalizedPath)) return null
-            val signer = verifyAuthenticodeSigner(raw) ?: return null
+            if (!isPeExecutableHandle(fileHandle, identity.fileSize)) return null
+            // GetFileVersionInfo uses a pathname; require that pathname to resolve to the same stable file identity.
+            val beforeVersionIdentity = openPathIdentity(prepared.raw) ?: return null
+            if (beforeVersionIdentity != identity) return null
+            val version = readVersionStrings(prepared.raw) ?: return null
+            val afterVersionIdentity = openPathIdentity(prepared.raw) ?: return null
+            if (afterVersionIdentity != identity) return null
+            if (!DiscordPeerPolicy.metadataConsistent(version.first, version.second, prepared.normalized)) return null
+            val signer = verifyAuthenticodeSignerByHandle(fileHandle) ?: return null
             if (!DiscordPeerPolicy.isApprovedDiscordSigner(signer)) return null
-            val identityAfter = openExecutableIdentity(raw) ?: return null
-            if (identityBefore != identityAfter) return null
             return DiscordVerifiedImage(
-                installRoot = layoutRoot,
+                installRoot = prepared.layoutRoot,
                 trust = DiscordImageTrust.AUTHENTICODE_SIGNED,
                 signer = signer,
-                executableIdentity = identityAfter,
+                executableIdentity = identity,
             )
         } catch (_: Throwable) {
             return null
         }
     }
 
-    private fun openExecutableIdentity(path: String): DiscordExecutableIdentity? {
-        if (!WindowsDiscordProbes.isWindows) return null
+    private fun openFileHandle(path: String): Pointer? {
         val api = DiscordIpcNative.api
         val handle = try {
             api.CreateFileW(
@@ -453,7 +475,7 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
                 FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
                 null,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL or FILE_FLAG_OPEN_REPARSE_POINT,
                 null,
             )
         } catch (_: Throwable) {
@@ -461,6 +483,12 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
         }
         val raw = handle?.let { Pointer.nativeValue(it) } ?: 0L
         if (handle == null || raw == 0L || raw == -1L) return null
+        return handle
+    }
+
+    private fun readHandleIdentity(handle: Pointer): DiscordExecutableIdentity? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        val api = DiscordIpcNative.api
         val info = Memory(52L)
         try {
             info.clear()
@@ -485,8 +513,16 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
         } catch (_: Throwable) {
             return null
         } finally {
-            runCatching { api.CloseHandle(handle) }
             releaseMemory(info)
+        }
+    }
+
+    private fun openPathIdentity(path: String): DiscordExecutableIdentity? {
+        val handle = openFileHandle(path) ?: return null
+        return try {
+            readHandleIdentity(handle)
+        } finally {
+            runCatching { DiscordIpcNative.api.CloseHandle(handle) }
         }
     }
 
@@ -497,21 +533,24 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
         return DiscordPeerPolicy.normalizeImagePath(raw)
     }
 
-    private fun isPeExecutable(path: Path, fileSize: Long): Boolean {
+    private fun isPeExecutableHandle(handle: Pointer, fileSize: Long): Boolean {
         val readLen = minOf(fileSize, 65_536L).toInt()
         if (readLen < 64) return false
+        val api = DiscordIpcNative.api
+        val buffer = Memory(readLen.toLong())
         val bytes = ByteArray(readLen)
         try {
-            Files.newInputStream(path).use { input ->
-                var offset = 0
-                while (offset < readLen) {
-                    val n = input.read(bytes, offset, readLen - offset)
-                    if (n <= 0) return false
-                    offset += n
-                }
-            }
+            if (api.SetFilePointer(handle, 0, null, FILE_BEGIN) == -1) return false
+            buffer.clear()
+            val read = IntByReference(0)
+            if (api.ReadFile(handle, buffer, readLen, read, null) == 0) return false
+            val got = read.value
+            if (got < 64 || got > readLen) return false
+            buffer.read(0L, bytes, 0, got)
         } catch (_: Throwable) {
             return false
+        } finally {
+            releaseMemory(buffer)
         }
         if (bytes[0] != 'M'.code.toByte() || bytes[1] != 'Z'.code.toByte()) return false
         val peOffset = readIntLe32(bytes, 0x3C)
@@ -596,15 +635,13 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
         }
     }
 
-    private fun verifyAuthenticodeSigner(path: String): DiscordSignerIdentity? {
+    private fun verifyAuthenticodeSignerByHandle(fileHandle: Pointer): DiscordSignerIdentity? {
         if (!WindowsDiscordProbes.isWindows) return null
-        val encoded = (path + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
-        val pathMemory = Memory(encoded.size.toLong())
         val actionId = Memory(16L)
         return try {
-            pathMemory.write(0L, encoded, 0, encoded.size)
             val fileInfo = WinTrustFileInfo()
-            fileInfo.pcwszFilePath = pathMemory
+            fileInfo.pcwszFilePath = null
+            fileInfo.hFile = fileHandle
             fileInfo.write()
             val data = WinTrustData()
             data.dwUIChoice = WTD_UI_NONE
@@ -644,7 +681,6 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
         } catch (_: Throwable) {
             null
         } finally {
-            releaseMemory(pathMemory)
             releaseMemory(actionId)
         }
     }
@@ -765,6 +801,9 @@ private const val CERT_NAME_ISSUER_FLAG = 0x1
 private const val PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 private const val FILE_SHARE_DELETE = 0x4
 private const val FILE_ATTRIBUTE_NORMAL = 0x80
+private const val FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+private const val FILE_BEGIN = 0
+private const val STILL_ACTIVE = 259
 
 private interface DiscordVersionApi : StdCallLibrary {
     fun GetFileVersionInfoSizeW(lptstrFilename: WString, lpdwHandle: IntByReference): Int
@@ -888,6 +927,8 @@ private interface DiscordIpcKernel32 : StdCallLibrary {
     ): Int
 
     fun GetFileInformationByHandle(hFile: Pointer, lpFileInformation: Pointer): Int
+    fun SetFilePointer(hFile: Pointer, lDistanceToMove: Int, lpDistanceToMoveHigh: Pointer?, dwMoveMethod: Int): Int
+    fun GetExitCodeProcess(hProcess: Pointer, lpExitCode: IntByReference): Int
 
     companion object {
         val INSTANCE: DiscordIpcKernel32 by lazy {
@@ -1191,13 +1232,7 @@ private fun runOverlapped(
     runCatching { cancelIo(handle, state.memory) }
     val established = awaitCancelledCompletion(api, handle, state, onAbandon)
     if (!established) throw DiscordRpcIoException("retired")
-    val retired = IntByReference(0)
-    val result = try {
-        api.GetOverlappedResult(handle, state.memory, retired, 0)
-    } catch (_: Throwable) {
-        0
-    }
-    if (result != 0 && retired.value > 0) return retired.value
+    // A completion observed during cancellation cleanup is never protocol success after the wait deadline.
     if (wait == WAIT_TIMEOUT) throw DiscordRpcTimeoutException()
     throw DiscordRpcIoException("wait")
 }
@@ -1264,8 +1299,16 @@ internal class WindowsNamedPipeConnection(
         handleToClose?.let { runCatching { DiscordIpcNative.api.CloseHandle(it) } }
     }
 
+    internal fun activeOperationCountForTest(): Int = synchronized(stateLock) { activeOperations }
+
     override fun serverProcessId(): Long? {
-        operationLock.lock()
+        val locked = try {
+            operationLock.tryLock(SERVER_PID_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        }
+        if (!locked) return null
         var counted = false
         try {
             val h = synchronized(stateLock) {
@@ -1304,12 +1347,23 @@ internal class WindowsNamedPipeConnection(
     }
 
     private fun <T> runNativeOperation(
+        deadlineNanos: Long,
         block: (workspace: IoWorkspace, generation: Long, handle: Pointer, onAbandon: () -> Unit) -> T,
     ): T {
+        if (deadlineNanos - System.nanoTime() <= 0L) throw DiscordRpcTimeoutException()
         if (!abandonedResources.tryAcquirePermit()) throw DiscordRpcIoException("busy")
         var permitTransferred = false
-        operationLock.lock()
+        var locked = false
         try {
+            val lockWaitNanos = deadlineNanos - System.nanoTime()
+            if (lockWaitNanos <= 0L) throw DiscordRpcTimeoutException()
+            locked = try {
+                operationLock.tryLock(lockWaitNanos, TimeUnit.NANOSECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw DiscordRpcIoException("interrupted")
+            }
+            if (!locked) throw DiscordRpcTimeoutException()
             val acquisition = synchronized(stateLock) {
                 if (closed || handle == null) throw DiscordRpcIoException("closed")
                 val current = workspace ?: IoWorkspace().also { workspace = it }
@@ -1344,7 +1398,7 @@ internal class WindowsNamedPipeConnection(
                 retireActiveOwnership(ws)
             }
         } finally {
-            operationLock.unlock()
+            if (locked) operationLock.unlock()
             if (!permitTransferred) abandonedResources.releasePermit()
         }
     }
@@ -1368,7 +1422,7 @@ internal class WindowsNamedPipeConnection(
         if (timeoutMs <= 0) throw DiscordRpcTimeoutException()
         val api = DiscordIpcNative.api
         val deadlineNanos = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
-        runNativeOperation { ws, generation, h, onAbandon ->
+        runNativeOperation(deadlineNanos) { ws, generation, h, onAbandon ->
             var offset = 0
             while (offset < data.size) {
                 ensureActive(generation)
@@ -1394,7 +1448,7 @@ internal class WindowsNamedPipeConnection(
         val api = DiscordIpcNative.api
         val deadlineNanos = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
         val out = ByteArray(count)
-        runNativeOperation { ws, generation, h, onAbandon ->
+        runNativeOperation(deadlineNanos) { ws, generation, h, onAbandon ->
             var offset = 0
             while (offset < count) {
                 ensureActive(generation)
@@ -1418,10 +1472,12 @@ internal class WindowsNamedPipeConnection(
         if (maxBytes <= 0 || timeoutMs <= 0) return ByteArray(0)
         val limit = minOf(maxBytes, IO_CHUNK_BYTES)
         val api = DiscordIpcNative.api
+        val deadlineNanos = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
         return try {
-            runNativeOperation { ws, generation, h, onAbandon ->
+            runNativeOperation(deadlineNanos) { ws, generation, h, onAbandon ->
                 ensureActive(generation)
-                val read = runOverlapped(h, ws, timeoutMs, cancelIo, onAbandon) { overlapped, transferred ->
+                val remaining = remainingTimeoutMs(deadlineNanos)
+                val read = runOverlapped(h, ws, remaining, cancelIo, onAbandon) { overlapped, transferred ->
                     submitChecked(generation) {
                         api.ReadFile(h, ws.readBuffer.memory, limit, transferred, overlapped)
                     }
@@ -1468,6 +1524,8 @@ internal class WindowsNamedPipeConnection(
         handleToClose?.let { runCatching { DiscordIpcNative.api.CloseHandle(it) } }
     }
 }
+
+private const val SERVER_PID_LOCK_TIMEOUT_MS = 1_000L
 
 internal fun defaultCancelIo(handle: Pointer, overlapped: Pointer?): Int =
     try {
@@ -1536,7 +1594,13 @@ internal fun discordSessionIdForPid(pid: Int): Int? {
     }
 }
 
-/** Read-only peer identity lookup bound to the running process handle and its verified image identity. */
+private data class ProcessBindingSnapshot(
+    val executablePath: String,
+    val startEpochMs: Long,
+    val active: Boolean,
+)
+
+/** Read-only peer identity lookup retaining the process handle throughout file verification. */
 object WindowsDiscordPeerSource : DiscordPeerSource {
     override fun currentSessionId(): Int? {
         if (!WindowsDiscordProbes.isWindows) return null
@@ -1547,19 +1611,10 @@ object WindowsDiscordPeerSource : DiscordPeerSource {
         }
     }
 
-    override fun lookup(pid: Long): DiscordPeerIdentity? {
-        if (!WindowsDiscordProbes.isWindows) return null
-        if (pid <= 0L || pid > Int.MAX_VALUE.toLong()) return null
-        val api = DiscordIpcNative.api
-        val process = try {
-            api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.toInt())
-        } catch (_: Throwable) {
-            null
-        }
-        val rawProcess = process?.let { Pointer.nativeValue(it) } ?: 0L
-        if (process == null || rawProcess == 0L || rawProcess == -1L) return null
+    private fun queryProcessBinding(api: DiscordIpcKernel32, process: Pointer): ProcessBindingSnapshot? {
         var executablePath: String? = null
         var startEpochMs: Long? = null
+        var active = false
         try {
             val nameBuffer = Memory(32_768L * 2L)
             try {
@@ -1585,26 +1640,65 @@ object WindowsDiscordPeerSource : DiscordPeerSource {
             } finally {
                 releaseMemory(times)
             }
+            val exitCode = IntByReference(0)
+            if (api.GetExitCodeProcess(process, exitCode) != 0 && exitCode.value == STILL_ACTIVE) {
+                active = true
+            }
         } catch (_: Throwable) {
-            // Keep an incomplete identity; policy rejects missing fields.
-        } finally {
-            runCatching { api.CloseHandle(process) }
+            return null
         }
         val path = executablePath ?: return null
-        val verified = try {
-            WindowsDiscordImageVerifier.verify(path)
+        val start = startEpochMs ?: return null
+        return ProcessBindingSnapshot(path, start, active)
+    }
+
+    override fun lookup(pid: Long): DiscordPeerIdentity? {
+        if (!WindowsDiscordProbes.isWindows) return null
+        if (pid <= 0L || pid > Int.MAX_VALUE.toLong()) return null
+        val api = DiscordIpcNative.api
+        val process = try {
+            api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.toInt())
         } catch (_: Throwable) {
             null
         }
-        return DiscordPeerIdentity(
-            pid = pid,
-            executablePath = path,
-            sessionId = discordSessionIdForPid(pid.toInt()),
-            startEpochMs = startEpochMs,
-            verifiedInstallRoot = verified?.installRoot,
-            imageTrust = verified?.trust,
-            signer = verified?.signer,
-            executableIdentity = verified?.executableIdentity,
-        )
+        val rawProcess = process?.let { Pointer.nativeValue(it) } ?: 0L
+        if (process == null || rawProcess == 0L || rawProcess == -1L) return null
+        try {
+            val before = queryProcessBinding(api, process) ?: return null
+            if (!before.active) return null
+            val fileHandle = try {
+                WindowsDiscordImageVerifier.openHandleForVerification(before.path)
+            } catch (_: Throwable) {
+                null
+            }
+            val verified = if (fileHandle != null) {
+                try {
+                    WindowsDiscordImageVerifier.verifyOpenFileHandle(before.path, fileHandle)
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    runCatching { api.CloseHandle(fileHandle) }
+                }
+            } else {
+                null
+            }
+            val after = queryProcessBinding(api, process) ?: return null
+            if (!after.active || after.startEpochMs != before.startEpochMs) return null
+            val beforePath = DiscordPeerPolicy.normalizeImagePath(before.executablePath) ?: return null
+            val afterPath = DiscordPeerPolicy.normalizeImagePath(after.executablePath) ?: return null
+            if (beforePath != afterPath) return null
+            return DiscordPeerIdentity(
+                pid = pid,
+                executablePath = before.executablePath,
+                sessionId = discordSessionIdForPid(pid.toInt()),
+                startEpochMs = before.startEpochMs,
+                verifiedInstallRoot = verified?.installRoot,
+                imageTrust = verified?.trust,
+                signer = verified?.signer,
+                executableIdentity = verified?.executableIdentity,
+            )
+        } finally {
+            runCatching { api.CloseHandle(process) }
+        }
     }
 }

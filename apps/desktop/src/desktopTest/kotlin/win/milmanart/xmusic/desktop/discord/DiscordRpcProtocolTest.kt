@@ -660,6 +660,34 @@ class DiscordRpcProtocolTest {
                 DiscordTrackMetadata(artists = listOf("AC/DC/private/path")),
             ),
         )
+        // Relative file locators are rejected in display and search metadata too.
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("./private-recording.wav")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("Artist ./private-recording.wav")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("../private-recording.wav")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "./private-recording.wav", artists = listOf("Artist")),
+                null,
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "Album ../private-recording.wav", artists = listOf("Artist")),
+                null,
+            ),
+        )
         assertNull(
             DiscordPresencePayloadBuilder.albumUrl(
                 DiscordTrackMetadata(album = "Album /home/me/music", artists = listOf("Artist")),
@@ -669,6 +697,45 @@ class DiscordRpcProtocolTest {
         assertNull(
             DiscordPresencePayloadBuilder.albumUrl(
                 DiscordTrackMetadata(album = "Album token=secret", artists = listOf("Artist")),
+                null,
+            ),
+        )
+        val relativeLocatorMetadata = DiscordPresencePayloadBuilder.buildActivity(
+            sample(
+                title = "Song ./private-recording.wav",
+                artists = listOf("./private-recording.wav"),
+                album = "../private-recording.wav",
+            ),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertFalse(relativeLocatorMetadata.containsKey("details"))
+        assertFalse(relativeLocatorMetadata.containsKey("state"))
+        assertFalse(relativeLocatorMetadata["assets"]!!.jsonObject.containsKey("large_text"))
+
+        // Large invalid artist/ID lists are processed under the same metadata bound; later valid entries are not scanned.
+        val largeInvalidArtists = (0 until 10_000).map { "./private-recording.wav" }
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = largeInvalidArtists),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = largeInvalidArtists + "Late Valid Artist"),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(
+                    artistIds = (0 until 10_000).map { "bad/./channel" } + "UC1234567890123456789012",
+                ),
+            ),
+        )
+        assertEquals(
+            "https://music.youtube.com/search?q=Album",
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "Album", artists = largeInvalidArtists + "Late Valid Artist"),
                 null,
             ),
         )
