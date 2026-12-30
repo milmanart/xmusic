@@ -251,4 +251,38 @@ class DesktopCacheRootBindingTest {
             deleteRecursively(base)
         }
     }
+
+    @Test
+    fun indeterminatePathLookupPreventsSafeDeleteAndMove() {
+        val base = tempDir()
+        try {
+            val root = Files.createDirectories(base.resolve("downloads"))
+            val backend = FakeWinBackend().also { b ->
+                b.existing = { Files.exists(it) }
+                b.attributesFor = { p -> if (Files.isDirectory(p)) WinAttributes.DIRECTORY else 0 }
+            }
+            val cache = DesktopCacheAccess(root, backend = backend)
+            assertTrue(cache.bindRoot())
+            val target = root.resolve("target.bin")
+            val source = root.resolve("source.bin")
+            Files.write(target, byteArrayOf(1, 2, 3))
+            Files.write(source, byteArrayOf(4, 5, 6))
+            backend.queryOverride = { p ->
+                when {
+                    same(p, target) -> PathAttributesQuery.Indeterminate(5)
+                    Files.exists(p) -> PathAttributesQuery.Present(
+                        PathAttributes(if (Files.isDirectory(p)) WinAttributes.DIRECTORY else 0, 0L, 0L),
+                    )
+                    else -> PathAttributesQuery.Missing
+                }
+            }
+            assertFalse(cache.safeDeleteFile(target), "indeterminate presence must fail closed, not report deleted")
+            assertTrue(Files.exists(target))
+            assertFalse(cache.safeMoveReplacing(source, target), "indeterminate target must never be replaced")
+            assertTrue(Files.exists(source))
+            assertTrue(Files.readAllBytes(target).contentEquals(byteArrayOf(1, 2, 3)))
+        } finally {
+            deleteRecursively(base)
+        }
+    }
 }
