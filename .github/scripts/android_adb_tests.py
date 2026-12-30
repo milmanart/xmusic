@@ -46,32 +46,72 @@ class AdbTester:
     def write_summary(self) -> None:
         (self.out_dir / "summary.txt").write_text("\n".join(self.steps) + "\n", encoding="utf-8")
 
-    def run(self, *args: str, timeout: int = 120, binary: bool = False, check: bool = True):
-        cmd = [self.adb, *args]
-        self.command_log.append("$ " + " ".join(cmd))
+    @staticmethod
+    def _is_transient_transport_error(text: str) -> bool:
+        lowered = text.casefold()
+        return any(
+            marker in lowered
+            for marker in (
+                "device offline",
+                "device not found",
+                "no devices/emulators found",
+                "device still authorizing",
+                "protocol fault",
+                "connection reset",
+                "closed",
+            )
+        )
+
+    def _recover_adb_transport(self, attempt: int, timeout: int = 30) -> bool:
+        """Waits briefly for a temporarily offline/restarting emulator ADB transport."""
+        self.log(f"ADB transport unavailable; waiting for device (retry {attempt})")
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            self.command_log.append(f"TIMEOUT after {timeout}s: {' '.join(cmd)}")
+            proc = subprocess.run([self.adb, "wait-for-device"], capture_output=True, timeout=timeout)
+            ok = proc.returncode == 0
+        except subprocess.TimeoutExpired:
+            ok = False
+        if ok:
+            time.sleep(1.5)
+        return ok
+
+    def run(self, *args: str, timeout: int = 120, binary: bool = False, check: bool = True, attempts: int = 4):
+        cmd = [self.adb, *args]
+        for attempt in range(1, attempts + 1):
+            self.command_log.append("$ " + " ".join(cmd))
+            try:
+                proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                self.command_log.append(f"TIMEOUT after {timeout}s: {' '.join(cmd)}")
+                (self.out_dir / "adb-commands.log").write_text("\n".join(self.command_log) + "\n", encoding="utf-8")
+                raise RuntimeError(f"ADB command timed out after {timeout}s: {' '.join(cmd)}") from exc
+            if binary:
+                out = proc.stdout
+                tail = proc.stderr.decode("utf-8", "replace")[-1000:]
+                text_stderr = proc.stderr.decode("utf-8", "replace")
+                text_stdout = ""
+            else:
+                out = proc.stdout.decode("utf-8", "replace")
+                tail = proc.stderr.decode("utf-8", "replace")[-1000:]
+                text_stderr = proc.stderr.decode("utf-8", "replace")
+                text_stdout = out
+            if proc.returncode != 0:
+                self.command_log.append(
+                    f"exit={proc.returncode} stdout={out[-1500:] if not binary else '<binary>'} stderr={tail}"
+                )
             (self.out_dir / "adb-commands.log").write_text("\n".join(self.command_log) + "\n", encoding="utf-8")
-            raise RuntimeError(f"ADB command timed out after {timeout}s: {' '.join(cmd)}") from exc
-        if binary:
-            out = proc.stdout
-            tail = proc.stderr.decode("utf-8", "replace")[-1000:]
-        else:
-            out = proc.stdout.decode("utf-8", "replace")
-            tail = proc.stderr.decode("utf-8", "replace")[-1000:]
-        if proc.returncode != 0:
-            self.command_log.append(
-                f"exit={proc.returncode} stdout={out[-1500:] if not binary else '<binary>'} stderr={tail}"
-            )
-        (self.out_dir / "adb-commands.log").write_text("\n".join(self.command_log) + "\n", encoding="utf-8")
-        if check and proc.returncode != 0:
-            raise RuntimeError(
-                f"ADB command failed ({proc.returncode}): {' '.join(cmd)}\n"
-                f"stdout: {out[-1500:] if not binary else '<binary>'}\nstderr: {tail}"
-            )
-        return out
+            transient = self._is_transient_transport_error(text_stderr + "\n" + text_stdout)
+            if transient and attempt < attempts:
+                if self._recover_adb_transport(attempt):
+                    continue
+                time.sleep(2.0)
+                continue
+            if check and proc.returncode != 0:
+                raise RuntimeError(
+                    f"ADB command failed ({proc.returncode}): {' '.join(cmd)}\n"
+                    f"stdout: {out[-1500:] if not binary else '<binary>'}\nstderr: {tail}"
+                )
+            return out
+        raise AssertionError("unreachable")
 
     def shell(self, *args: str, timeout: int = 60, check: bool = True) -> str:
         return self.run("shell", *args, timeout=timeout, check=check).strip()
@@ -157,7 +197,7 @@ class AdbTester:
 
     def assert_process_alive(self) -> None:
         pid = self.pid()
-        if not pid:
+        if not pid or not all(part.isdigit() for part in pid.split()):
             raise RuntimeError(f"xMusic process is not running ({PACKAGE})")
         self.log(f"Process alive: {PACKAGE} pid={pid}")
 
