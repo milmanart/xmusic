@@ -122,9 +122,9 @@ class XcoreHostSourceTest {
 
         // Decode normalizes negative starts, forwards ranges and clamps bad results.
         assertEquals(100L, source.decode(from = 50, to = 100))
-        assertEquals(listOf(50L to 100L), bridge.decodeCalls.last())
+        assertEquals(50L to 100L, bridge.decodeCalls.last())
         assertEquals(100L, source.decode(from = -5, to = 100))
-        assertEquals(listOf(0L to 100L), bridge.decodeCalls.last())
+        assertEquals(0L to 100L, bridge.decodeCalls.last())
         val beforeDecode = bridge.decodeCalls.size
         assertEquals(5L, source.decode(from = 5, to = 5))
         assertEquals(7L, source.decode(from = 7, to = 5))
