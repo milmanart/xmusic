@@ -1443,6 +1443,7 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
         uint64_t seek_cues_pos = 0;
         int64_t first_cluster_off = -1;
         bool before_first_cluster = true;
+        bool segment_seen_crc = false;
         auto persistent_without_cues = [&]() -> int64_t {
             return static_cast<int64_t>(cluster_spans.capacity() * sizeof(ProbeClusterSpan));
         };
@@ -1464,6 +1465,13 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 return err == 2 ? (io.budget_exceeded ? kProbeInvalid : kProbeIo) : kProbeInvalid;
             }
             if (eh.size != ebml::kUnknownSize && (el_end > wh.segment_end || el_end <= pos)) return kProbeInvalid;
+            if (eh.id == ebml::kCRC32) {
+                // RFC 8794 section 11.3.1: Segment CRC-32 is the unique first child with a 4-byte payload.
+                if (eh.size != 4 || pos != wh.segment_data || segment_seen_crc) return kProbeInvalid;
+                segment_seen_crc = true;
+                pos = el_end;
+                continue;
+            }
             if (eh.id == ebml::kCluster) {
                 before_first_cluster = false;
                 if (first_cluster_off < 0) first_cluster_off = pos;
@@ -1642,9 +1650,9 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
             for (const auto& pk : c.packets) {
                 int n = 0;
                 if (!decode_packet(c, pk, &n)) return kProbeInvalid;
+                const int64_t s = std::max<int64_t>(0, pk.start);
                 const int64_t pkt_end = pk.start + n - pk.trim_end;
-                if (pkt_end > 0) {
-                    const int64_t s = std::max<int64_t>(0, pk.start);
+                if (pkt_end > s) {
                     if (s > cov_end + 48) return kProbeInvalid;  // timestamp gap in presented coverage
                     if (pkt_end > cov_end) cov_end = pkt_end;
                     any_present = true;

@@ -160,13 +160,14 @@ bool parse_info(const uint8_t* b, size_t n, WebmHeader* h) {
 
 bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
     bool found = false;
-    for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s, int) {
+    bool ok = true;
+    const bool outer_ok = for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s, int) {
         if (id != ebml::kTrackEntry || found) return true;
         uint64_t number = 0, type = 0, delay = 0;
         std::string codec;
         const uint8_t* priv = nullptr;
         size_t priv_n = 0;
-        for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs, int) {
+        const bool entry_ok = for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs, int) {
             if (cid == ebml::kTrackNumber) number = ebml::read_uint(q, qs);
             else if (cid == ebml::kTrackType) type = ebml::read_uint(q, qs);
             else if (cid == ebml::kCodecID) codec.assign(reinterpret_cast<const char*>(q), qs);
@@ -174,6 +175,11 @@ bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
             else if (cid == ebml::kCodecDelay) delay = ebml::read_uint(q, qs);
             return true;
         });
+        if (!entry_ok) {
+            ok = false;
+            *err = "invalid TrackEntry";
+            return false;
+        }
         while (!codec.empty() && codec.back() == '\0') codec.pop_back();
         if (type != 2) return true;
         if (codec != "A_OPUS") {
@@ -199,6 +205,11 @@ bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
         err->clear();
         return true;
     });
+    if (!outer_ok || !ok) {
+        h->have_tracks = false;
+        if (err->empty()) *err = "invalid Tracks";
+        return false;
+    }
     h->have_tracks = found;
     if (!found && err->empty()) *err = "no audio track";
     return found;
@@ -375,18 +386,40 @@ public:
     int64_t size() const override { return limit_; }
     int header(int64_t pos, ebml::Header* eh, int64_t* end_off) override {
         // M1/H1: header lookahead is bounded by the containing Segment and requests only the exact
-        // header bytes, never a 64 KiB expansion or bytes outside the scan limit.
+        // variable-length ID+size bytes needed for this header, never a 64 KiB expansion, trailing
+        // payload bytes, or bytes outside the scan limit.
         const int64_t L = limit_;
         if (pos < 0 || pos >= L || !eh) return -1;
-        uint8_t hb[12];
-        const size_t n = static_cast<size_t>(std::min<int64_t>(12, L - pos));
-        if (!store_.has(pos, pos + static_cast<int64_t>(n))) {
-            set_need(pos, pos + static_cast<int64_t>(n));
+        if (!store_.has(pos, pos + 1)) {
+            set_need(pos, pos + 1);
             return 0;
         }
-        if (!store_.read(pos, hb, n)) return -1;
+        uint8_t first = 0;
+        if (!store_.read(pos, &first, 1)) return -1;
+        const int il = ebml::vint_len(first);
+        if (il <= 0 || il > 4) return -1;
+        if (pos + il >= L) return -1;
+        if (!store_.has(pos + il, pos + il + 1)) {
+            set_need(pos + il, pos + il + 1);
+            return 0;
+        }
+        uint8_t sfirst = 0;
+        if (!store_.read(pos + il, &sfirst, 1)) return -1;
+        const int sl = ebml::vint_len(sfirst);
+        if (sl <= 0) return -1;
+        const int64_t hlen = static_cast<int64_t>(il + sl);
+        if (hlen > 12 || pos > L - hlen) return -1;
+        if (!store_.has(pos, pos + hlen)) {
+            set_need(pos, pos + hlen);
+            return 0;
+        }
+        uint8_t hb[12];
+        if (!store_.read(pos, hb, static_cast<size_t>(hlen))) return -1;
         bool invalid = false;
-        if (!ebml::read_header(hb, n, eh, &invalid) || invalid || eh->id == 0 || eh->len <= 0) return -1;
+        if (!ebml::read_header(hb, static_cast<size_t>(hlen), eh, &invalid) || invalid || eh->id == 0 ||
+            eh->len <= 0) {
+            return -1;
+        }
         if (eh->size == ebml::kUnknownSize) {
             *end_off = -1;
             return 1;
@@ -644,7 +677,9 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
         size_t n = static_cast<size_t>(std::min<int64_t>(sizeof(hb), limit - pos));
         if (!store.read(pos, hb, n)) {
             *need_from = pos;
-            *need_to = std::min(limit, pos + kNeedChunk);
+            // Request only the exact element-header bytes needed here; a generic 64 KiB chunk can cross
+            // an in-window cluster boundary for compact clusters (H1).
+            *need_to = std::min(limit, pos + static_cast<int64_t>(n));
             return 0;
         }
         bool invalid = false;
@@ -683,6 +718,7 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
     h.segment_end = eh.size == ebml::kUnknownSize ? L : std::min(L, h.segment_data + static_cast<int64_t>(eh.size));
     pos = h.segment_data;
     int cues_elements = 0;
+    bool segment_seen_crc = false;
 
     while (pos < h.segment_end) {
         r = header_at(pos, &eh, h.segment_end);
@@ -690,6 +726,16 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
         if (r < 0) {
             *error = "bad element";
             return ParseResult::Error;
+        }
+        if (eh.id == ebml::kCRC32) {
+            // RFC 8794 section 11.3.1: Segment CRC-32 must be the unique first child with 4 payload bytes.
+            if (eh.size != 4 || pos != h.segment_data || segment_seen_crc) {
+                *error = "invalid Segment CRC-32";
+                return ParseResult::Error;
+            }
+            segment_seen_crc = true;
+            pos += eh.len + static_cast<int64_t>(eh.size);
+            continue;
         }
         if (eh.id == ebml::kCluster) {
             h.first_cluster = pos;
@@ -1040,6 +1086,7 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
             pk.start = start;
             pk.frames = frame_nb[i];
             pk.trim_end = 0;
+            pk.block_cont = i > 0;
             if (start > INT64_MAX - pk.frames || start < INT64_MIN + pk.frames) return reject();
             start += pk.frames;
             if (start > static_cast<int64_t>(frames_limit) * 3) return reject();

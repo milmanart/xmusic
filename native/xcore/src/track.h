@@ -165,6 +165,7 @@ private:
     int64_t webm_cue_val_need_to_ = 0;
     int64_t webm_scan_need_from_ = 0;
     int64_t webm_scan_need_to_ = 0;
+    int64_t webm_scan_need_owner_ = -1;  // owning cluster start offset (< limit_end = in-window)
     bool webm_endpoint_pending_ = false;
     Mp4Index mp4_;
     std::atomic<bool> header_done_{false};
@@ -217,6 +218,8 @@ private:
     size_t dec_packet_ = 0;
     int64_t dec_next_ = 0;
     int64_t discard_until_ = 0;
+    bool webm_trim_pending_ = false;  // a DiscardPadding trim left an unpresented gap
+    int64_t webm_presented_end_ = 0;  // last presented sample end of the current sequential run
     std::vector<uint8_t> pkt_;
     std::vector<int16_t> pcm_;
 
