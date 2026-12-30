@@ -141,8 +141,8 @@ jobs:
             :apps:desktop:stageReleaseAppImage `
             :apps:desktop:verifyReleaseAppImage `
             :apps:desktop:createDistributable `
-            -PreleaseVersion=0.0.0-ci `
-            -PrequireReleaseNative=true
+            "-PreleaseVersion=0.0.0-ci" `
+            "-PrequireReleaseNative=true"
 
       - name: Package EXE app image
         shell: pwsh
