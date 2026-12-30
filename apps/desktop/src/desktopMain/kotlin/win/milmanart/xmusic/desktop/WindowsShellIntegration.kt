@@ -153,7 +153,8 @@ public static class XMusicShortcutIdentity {
         return Get(path, out value) ? value : null;
     }
     public static void NotifyAll() {
-        SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+        // The string overload accepts null for the item argument; passing IntPtr.Zero here would not compile.
+        SHChangeNotify(0x08000000, 0, (string)null, IntPtr.Zero);
     }
 }
 """
