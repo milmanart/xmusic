@@ -122,7 +122,7 @@ public static class XMusicShortcutIdentity {
                 PropVariantClear(ref pv);
             }
             string actual;
-            if (!Get(path, out actual)) { LastFailure = "get-failed"; return false; }
+            if (!Get(path, out actual)) return false;
             if (!string.Equals(actual, appId, StringComparison.Ordinal)) { LastFailure = "value-mismatch"; return false; }
             SHChangeNotify(0x00002000, 0x0005, path, IntPtr.Zero);
             return true;
@@ -134,20 +134,24 @@ public static class XMusicShortcutIdentity {
     public static bool Get(string path, out string value) {
         value = null;
         try {
-            IPropertyStore store = Open(path, 0);
-            if (store == null) return false;
+            // Open read-write as well: some shell item stores return a reduced store (or fail) for GPS_DEFAULT
+            // while GPS_READWRITE always exposes the AppUserModel property after Commit.
+            IPropertyStore store = Open(path, 2);
+            if (store == null) { LastFailure = "get-open-failed"; return false; }
             PROPERTYKEY key = Key();
             PROPVARIANT pv;
             int hr = store.GetValue(ref key, out pv);
-            if (hr != 0) return false;
+            if (hr != 0) { LastFailure = "getvalue-0x" + hr.ToString("x8"); return false; }
             try {
-                if (pv.vt != 31 || pv.p == IntPtr.Zero) return false;
+                if (pv.vt != 31 || pv.p == IntPtr.Zero) { LastFailure = "get-vt-" + pv.vt; return false; }
                 value = Marshal.PtrToStringUni(pv.p);
-                return value != null;
+                if (value == null) { LastFailure = "get-null-string"; return false; }
+                return true;
             } finally {
                 PropVariantClear(ref pv);
             }
-        } catch {
+        } catch (Exception ex) {
+            LastFailure = "get-exception:" + ex.GetType().Name;
             return false;
         }
     }
