@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.desktop
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -13,7 +14,11 @@ import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.EngineEvent
 import win.milmanart.xmusic.audio.EngineStatus
 import win.milmanart.xmusic.audio.PlayState
+import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.FolderState
 import win.milmanart.xmusic.player.FolderStatus
 import java.nio.file.Files
@@ -126,59 +131,153 @@ class DesktopMusicFolderGraphTest {
         smoke = smoke,
     )
 
+    private class FakeDialog : FolderPickerDialogHandle {
+        @Volatile var onResult: ((Path?) -> Unit)? = null
+        val dismissals = AtomicInteger()
+        val shows = AtomicInteger()
+
+        override fun show(onResult: (Path?) -> Unit) {
+            shows.incrementAndGet()
+            this.onResult = onResult
+        }
+
+        override fun dismiss() {
+            dismissals.incrementAndGet()
+        }
+
+        fun complete(path: Path?) {
+            onResult?.invoke(path)
+        }
+    }
+
     @Test
-    fun pickerUsesDirectoriesOnlyRunsOnInjectedEdtAndHandlesCancelHeadlessAndErrors() {
+    fun pickerConfiguresDirectoriesOnlyAndHandlesHeadlessAndDuplicateRequests() {
+        val chooser = JFileChooser()
+        configureMusicFolderChooser(chooser, "Choose music folder")
+        assertEquals(JFileChooser.DIRECTORIES_ONLY, chooser.fileSelectionMode)
+        assertFalse(chooser.isMultiSelectionEnabled)
+        assertFalse(chooser.isAcceptAllFileFilterUsed)
+        assertEquals("Choose music folder", chooser.dialogTitle)
+
         val root = tempDir("xmusic-picker-")
         try {
-            var edtRuns = 0
-            var mode = -1
-            var multi = true
-            val picker = SwingDesktopFolderPicker(
-                headless = { false },
-                onEdt = { runnable ->
-                    edtRuns++
-                    runnable.run()
-                },
-                showDialog = { chooser ->
-                    mode = chooser.fileSelectionMode
-                    multi = chooser.isMultiSelectionEnabled
-                    chooser.selectedFile = root.toFile()
-                    JFileChooser.APPROVE_OPTION
-                },
-            )
-            assertEquals(root, picker.choose("Choose music folder"))
-            assertEquals(JFileChooser.DIRECTORIES_ONLY, mode)
-            assertFalse(multi)
-            assertEquals(1, edtRuns)
-
-            val cancel = SwingDesktopFolderPicker(
-                headless = { false },
-                onEdt = { it.run() },
-                showDialog = { JFileChooser.CANCEL_OPTION },
-            )
-            assertNull(cancel.choose("Cancel"))
-            assertNull(cancel.choose("Cancel"))
-
             var dialogCalls = 0
             val headless = SwingDesktopFolderPicker(
                 headless = { true },
-                onEdt = { it.run() },
-                showDialog = {
+                onEdt = { it() },
+                dialogFactory = {
                     dialogCalls++
-                    JFileChooser.APPROVE_OPTION
+                    FakeDialog()
                 },
             )
-            assertNull(headless.choose("Headless"))
+            assertNull(headless.open("Headless") { })
             assertEquals(0, dialogCalls)
+
+            val dialog = FakeDialog()
+            val picker = SwingDesktopFolderPicker(
+                headless = { false },
+                onEdt = { it() },
+                dialogFactory = { dialog },
+            )
+            val results = mutableListOf<Path?>()
+            val first = assertNotNull(picker.open("Choose") { results.add(it) })
+            assertTrue(first.isActive)
+            assertEquals(1, dialog.shows.get())
+            assertNull(picker.open("Duplicate") { results.add(it) }, "duplicate dialogs must be rejected")
+            assertEquals(1, dialog.shows.get())
+
+            dialog.complete(root)
+            assertFalse(first.isActive)
+            assertEquals(listOf<Path?>(root), results)
 
             val failing = SwingDesktopFolderPicker(
                 headless = { false },
-                onEdt = { it.run() },
-                showDialog = { throw IllegalStateException("dialog failed") },
+                onEdt = { it() },
+                dialogFactory = { object : FolderPickerDialogHandle {
+                    override fun show(onResult: (Path?) -> Unit): Unit = throw IllegalStateException("dialog failed")
+                    override fun dismiss() = Unit
+                } },
             )
-            assertNull(failing.choose("Fails"))
+            val failResults = mutableListOf<Path?>()
+            val failed = assertNotNull(failing.open("Fails") { failResults.add(it) })
+            assertFalse(failed.isActive)
+            assertEquals(listOf<Path?>(null), failResults)
+
+            // Failure before the dialog exists still completes the owned request exactly once.
+            val chooserFailResults = mutableListOf<Path?>()
+            SwingFolderPickerDialog(
+                title = "Chooser fails",
+                chooserFactory = { throw IllegalStateException("chooser failed") },
+            ).show { path -> chooserFailResults.add(path) }
+            assertEquals(listOf<Path?>(null), chooserFailResults)
         } finally {
             deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun pickerCancelDismissesOnceIgnoresLateCompletionAndReleasesGuard() {
+        val root = tempDir("xmusic-picker-cancel-")
+        try {
+            val dialogs = mutableListOf<FakeDialog>()
+            val picker = SwingDesktopFolderPicker(
+                headless = { false },
+                onEdt = { it() },
+                dialogFactory = {
+                    FakeDialog().also { dialogs.add(it) }
+                },
+            )
+            val results = mutableListOf<Path?>()
+            val request = assertNotNull(picker.open("Cancel") { results.add(it) })
+            val dialog = assertNotNull(dialogs.lastOrNull())
+            assertTrue(request.isActive)
+            request.cancel()
+            request.cancel()
+            assertFalse(request.isActive)
+            assertEquals(1, dialog.dismissals.get(), "cancel must dismiss the owned dialog exactly once")
+            assertEquals(listOf<Path?>(null), results)
+            // A late approval from the dismissed dialog must not deliver a second result or reopen the guard.
+            dialog.complete(root)
+            assertEquals(listOf<Path?>(null), results)
+
+            // Guard was released only after dismissal; a new request can open a fresh dialog.
+            val nextResults = mutableListOf<Path?>()
+            val next = assertNotNull(picker.open("Again") { nextResults.add(it) })
+            assertEquals(2, dialogs.size)
+            dialogs.last().complete(root)
+            assertFalse(next.isActive)
+            assertEquals(listOf<Path?>(root), nextResults)
+        } finally {
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun shutdownStartCallbackRunsBeforeCleanupFinishesAndRequestsCanBeInvalidated() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-shutdown-profile-")
+        val graph = createGraph(profile)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        graph.beforePersonalizationClose = {
+            entered.complete(Unit)
+            release.await()
+        }
+        var invalidations = 0
+        graph.onShutdownStart = { invalidations++ }
+        try {
+            assertTrue(graph.shutdownInProgress.not())
+            val job = launch { graph.shutdown() }
+            entered.await()
+            assertTrue(graph.shutdownInProgress, "shutdown must be observable as in-progress before completion")
+            assertFalse(graph.isShutdownFinished)
+            assertEquals(1, invalidations, "shutdown start callback fires before cleanup finishes")
+            release.complete(Unit)
+            job.join()
+            assertTrue(graph.isShutdownFinished)
+        } finally {
+            release.complete(Unit)
+            runCatching { graph.shutdownBlocking() }
+            deleteRecursively(profile)
         }
     }
 
@@ -202,15 +301,14 @@ class DesktopMusicFolderGraphTest {
             try {
                 assertEquals(DownloadsInitState.READY, graph1.downloads.awaitInitialized())
                 graph1.downloads.awaitIdle()
-                assertEquals(FolderStatus.NONE, graph1.folderState.value.status)
-                assertNull(graph1.folderState.value.name)
+                assertEquals(FolderStatus.NONE, graph1.folderSnapshot.value.folder.status)
+                assertNull(graph1.folderSnapshot.value.folder.name)
                 assertFalse(graph1.folderSessionOnly)
                 assertNull(graph1.folderNotice)
 
-                graph1.downloads.selectMusicFolder(root)
-                graph1.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph1.folderState.value.status == FolderStatus.READY })
-                val state = graph1.folderState.value
+                graph1.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph1.folderSnapshot.value.folder.status == FolderStatus.READY })
+                val state = graph1.folderSnapshot.value.folder
                 assertEquals(displayName, state.name, "only the sanitized basename is exposed")
                 assertNull(state.issue)
                 assertFalse(state.networkFallback)
@@ -224,25 +322,23 @@ class DesktopMusicFolderGraphTest {
                 assertFalse(rawPrefs.contains(displayName), "raw folder name is not stored")
                 assertNotNull(FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_FOLDER))
 
-                graph1.downloads.setFolderNetworkFallback(true)
-                graph1.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph1.folderState.value.networkFallback })
+                graph1.setFolderNetworkFallback(true)
+                assertTrue(awaitTrue { graph1.folderSnapshot.value.folder.networkFallback })
                 assertEquals("1", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
 
-                graph1.downloads.rescanMusicFolder()
-                graph1.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph1.folderState.value.status == FolderStatus.READY })
+                graph1.rescanMusicFolder()
+                assertTrue(awaitTrue { graph1.folderSnapshot.value.folder.status == FolderStatus.READY })
 
                 // Choosing a different folder starts hybrid fallback off again.
-                graph1.downloads.selectMusicFolder(root2)
-                graph1.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph1.folderState.value.status == FolderStatus.READY })
-                assertEquals(root2Display, graph1.folderState.value.name)
-                assertFalse(graph1.folderState.value.networkFallback)
+                graph1.selectMusicFolder(root2)
+                assertTrue(awaitTrue {
+                    val folder = graph1.folderSnapshot.value.folder
+                    folder.status == FolderStatus.READY && folder.name == root2Display
+                })
+                assertFalse(graph1.folderSnapshot.value.folder.networkFallback)
                 assertEquals("0", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
-                graph1.downloads.setFolderNetworkFallback(true)
-                graph1.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph1.folderState.value.networkFallback })
+                graph1.setFolderNetworkFallback(true)
+                assertTrue(awaitTrue { graph1.folderSnapshot.value.folder.networkFallback })
             } finally {
                 collector.cancel()
                 collectorScope.cancel()
@@ -254,25 +350,68 @@ class DesktopMusicFolderGraphTest {
             try {
                 assertEquals(DownloadsInitState.READY, graph2.downloads.awaitInitialized())
                 graph2.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph2.folderState.value.status == FolderStatus.READY })
-                val restored = graph2.folderState.value
-                assertEquals(root2Display, restored.name)
+                assertTrue(awaitTrue {
+                    val folder = graph2.folderSnapshot.value.folder
+                    folder.status == FolderStatus.READY && folder.name == root2Display
+                })
+                val restored = graph2.folderSnapshot.value.folder
                 assertTrue(restored.networkFallback)
                 assertFalse(graph2.folderSessionOnly)
                 assertFalse(restored.toString().contains(root2Canonical.toString()))
 
-                deleteRecursively(root2)
-                graph2.downloads.rescanMusicFolder()
+                // Keep a folder-backed cached copy to verify capability degradation preserves local playback.
+                graph2.downloads.save(listOf(Song("track-two", "Track Two")))
                 graph2.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph2.folderState.value.status == FolderStatus.UNAVAILABLE })
-                assertEquals(root2Display, graph2.folderState.value.name)
-                assertNotNull(graph2.folderState.value.issue)
-                assertFalse(graph2.folderState.value.toString().contains(root2Canonical.toString()))
+                val cached = assertNotNull(graph2.downloads.state.value.saved.singleOrNull())
+                assertEquals("folder", cached.source)
+                val cachedBytes = Files.readAllBytes(root2.resolve("track-two.webm"))
 
-                graph2.downloads.clearMusicFolder()
-                graph2.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph2.folderState.value.status == FolderStatus.NONE })
-                assertNull(graph2.folderState.value.name)
+                deleteRecursively(root2)
+                graph2.rescanMusicFolder()
+                assertTrue(awaitTrue {
+                    val snapshot = graph2.folderSnapshot.value
+                    snapshot.folder.status == FolderStatus.UNAVAILABLE && snapshot.folder.name == root2Display
+                })
+                val unavailable = graph2.folderSnapshot.value
+                assertNotNull(unavailable.folder.issue)
+                assertFalse(unavailable.folder.toString().contains(root2Canonical.toString()))
+                assertTrue(awaitTrue {
+                    val state = graph2.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)
+                    state is FeatureState.Degraded && state.reasonCode == ReasonCode.IO_ERROR
+                }, "inaccessible folder must degrade OFFLINE_DOWNLOADS: ${graph2.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)}")
+                val degraded = graph2.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) as FeatureState.Degraded
+                assertTrue(degraded.fallbackDetail.contains("Local WebM/Opus"))
+                val cachedHandle = assertNotNull(graph2.downloads.open("track-two"), "cached playback stays available")
+                try {
+                    val read = ByteArray(cachedBytes.size)
+                    cachedHandle.read(0, read, cachedBytes.size)
+                    assertTrue(read.contentEquals(cachedBytes))
+                } finally {
+                    cachedHandle.close()
+                }
+
+                // Disabling hybrid consent while the root is unplugged must still persist "0" after restart.
+                graph2.setFolderNetworkFallback(false)
+                assertFalse(graph2.folderSnapshot.value.folder.networkFallback)
+                assertEquals("0", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+                assertNull(graph2.folderSnapshot.value.notice, "withdrawn consent must not leave a stale save failure")
+                assertTrue(graph2.folderSnapshot.value.folder.status == FolderStatus.UNAVAILABLE)
+
+                Files.createDirectories(root2)
+                Files.write(root2.resolve("track-two.webm"), webmBytes("two"))
+                graph2.rescanMusicFolder()
+                assertTrue(awaitTrue {
+                    val folder = graph2.folderSnapshot.value.folder
+                    folder.status == FolderStatus.READY && folder.name == root2Display
+                })
+                assertFalse(graph2.folderSnapshot.value.folder.networkFallback)
+                assertTrue(awaitTrue {
+                    graph2.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Ready
+                }, "rescan recovery must restore OFFLINE_DOWNLOADS: ${graph2.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)}")
+
+                graph2.clearMusicFolder()
+                assertTrue(awaitTrue { graph2.folderSnapshot.value.folder.status == FolderStatus.NONE })
+                assertNull(graph2.folderSnapshot.value.folder.name)
                 val clearedPrefs = FilePrefs(profile.resolve("prefs.json"))
                 assertNull(clearedPrefs.get(DesktopFolderSettings.KEY_FOLDER))
                 assertNull(clearedPrefs.get(DesktopFolderSettings.KEY_NETWORK))
@@ -284,8 +423,8 @@ class DesktopMusicFolderGraphTest {
             try {
                 assertEquals(DownloadsInitState.READY, graph3.downloads.awaitInitialized())
                 graph3.downloads.awaitIdle()
-                assertEquals(FolderStatus.NONE, graph3.folderState.value.status)
-                assertNull(graph3.folderState.value.name)
+                assertEquals(FolderStatus.NONE, graph3.folderSnapshot.value.folder.status)
+                assertNull(graph3.folderSnapshot.value.folder.name)
             } finally {
                 assertTrue(graph3.shutdown())
             }
@@ -310,15 +449,14 @@ class DesktopMusicFolderGraphTest {
             val graph = createGraph(profile, protector = protector)
             try {
                 assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
-                graph.downloads.selectMusicFolder(root)
-                graph.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph.folderState.value.status == FolderStatus.READY })
-                assertEquals(displayName, graph.folderState.value.name)
+                graph.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                assertEquals(displayName, graph.folderSnapshot.value.folder.name)
                 assertTrue(graph.folderSessionOnly)
                 val notice = graph.folderNotice
                 assertNotNull(notice)
                 assertFalse(notice.contains(canonical.toString()))
-                assertFalse(graph.folderState.value.toString().contains(canonical.toString()))
+                assertFalse(graph.folderSnapshot.value.folder.toString().contains(canonical.toString()))
                 val prefsFile = profile.resolve("prefs.json")
                 if (Files.exists(prefsFile)) {
                     val rawPrefs = Files.readString(prefsFile)
@@ -329,6 +467,47 @@ class DesktopMusicFolderGraphTest {
                 assertTrue(graph.shutdown())
             }
 
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun failedFallbackWriteRevertsOptimisticStateSurfacesNoticeAndRestoresOnRestart() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-fail-profile-")
+        val root = tempDir("xmusic-folder-fail-root-")
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            val protector = FakeProtector()
+            val graph = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                protector.failProtect.set(true)
+                graph.setFolderNetworkFallback(true)
+                val failed = graph.folderSnapshot.value
+                assertFalse(failed.folder.networkFallback, "failed persistence must not keep optimistic fallback on")
+                assertNotNull(failed.notice, "failed persistence must surface a notice")
+                assertEquals("0", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+            } finally {
+                assertTrue(graph.shutdown())
+            }
+            protector.failProtect.set(false)
+            val restarted = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, restarted.downloads.awaitInitialized())
+                restarted.downloads.awaitIdle()
+                assertTrue(awaitTrue {
+                    val folder = restarted.folderSnapshot.value.folder
+                    folder.status == FolderStatus.READY && !folder.networkFallback
+                })
+                assertFalse(restarted.folderSnapshot.value.sessionOnly)
+                assertNull(restarted.folderSnapshot.value.notice)
+            } finally {
+                assertTrue(restarted.shutdown())
+            }
         } finally {
             deleteRecursively(profile)
             deleteRecursively(root)
@@ -369,8 +548,8 @@ class DesktopMusicFolderGraphTest {
                 graph.downloads.awaitIdle()
                 assertEquals(0, protectorCalls.get())
                 // Even a persisted folder setting is ignored by smoke: no restoration, no enumeration, no DPAPI.
-                assertEquals(FolderStatus.NONE, graph.folderState.value.status)
-                assertNull(graph.folderState.value.name)
+                assertEquals(FolderStatus.NONE, graph.folderSnapshot.value.folder.status)
+                assertNull(graph.folderSnapshot.value.folder.name)
                 assertFalse(graph.folderSessionOnly)
                 assertNull(graph.folderNotice)
                 assertFalse(graph.folderBlocked)

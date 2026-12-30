@@ -767,8 +767,22 @@ private fun DesktopApplicationContent(
         val keysUiState by graph.hotkeyController.keysUi.collectAsState()
         val playbackQuality by graph.playbackQuality.collectAsState()
         val decoderMask by graph.decoderMask.collectAsState()
-        val folderState by graph.folderState.collectAsState()
+        val folderSnapshot by graph.folderSnapshot.collectAsState()
         val folderPickGeneration = remember(graph) { AtomicLong(0L) }
+        val activeFolderPicker = remember(graph) { AtomicReference<DesktopFolderPickerRequest?>(null) }
+        val cancelFolderPicker: () -> Unit = remember(graph) {
+            {
+                folderPickGeneration.incrementAndGet()
+                activeFolderPicker.getAndSet(null)?.cancel()
+            }
+        }
+        DisposableEffect(graph, cancelFolderPicker) {
+            graph.onShutdownStart = cancelFolderPicker
+            onDispose {
+                if (graph.onShutdownStart === cancelFolderPicker) graph.onShutdownStart = null
+                cancelFolderPicker()
+            }
+        }
         val ytSyncOfferFlow = remember(graph) { accounts?.ytSyncOffer ?: MutableStateFlow(YtSyncOfferUi()) }
         val ytSyncOffer by ytSyncOfferFlow.collectAsState()
         val audioControlsAvailable = graph.engine !is UnavailableAudioEngine && !smoke
@@ -812,34 +826,64 @@ private fun DesktopApplicationContent(
             previewArtist = { artistId -> graph.previewArtist(artistId) },
             folder = DesktopFolderActions(
                 choose = {
-                    if (!smoke && !graph.isShutdownFinished) {
-                        val title = tr("Выбрать папку с музыкой", "Choose music folder")
-                        val request = folderPickGeneration.incrementAndGet()
-                        scope.launch {
-                            // The picker shows its dialog on the Swing EDT itself; run it off the Compose caller so
-                            // the UI thread is not blocked waiting for a coroutine dispatcher job on itself.
-                            val picked = withContext(Dispatchers.IO) {
-                                runCatching { chooseMusicFolder(title) }.getOrNull()
+                    if (!smoke && !graph.shutdownInProgress && !graph.isShutdownFinished) {
+                        activeFolderPicker.get()?.takeIf { !it.isActive }?.let { stale ->
+                            activeFolderPicker.compareAndSet(stale, null)
+                        }
+                        if (activeFolderPicker.get() == null) {
+                            val title = tr("Выбрать папку с музыкой", "Choose music folder")
+                            val requestId = folderPickGeneration.incrementAndGet()
+                            val handleRef = AtomicReference<DesktopFolderPickerRequest?>(null)
+                            val request = openMusicFolderPicker(title) { picked ->
+                                handleRef.get()?.let { handle ->
+                                    activeFolderPicker.compareAndSet(handle, null)
+                                }
+                                if (picked != null && folderPickGeneration.get() == requestId &&
+                                    !graph.shutdownInProgress && !graph.isShutdownFinished
+                                ) {
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            runCatching { graph.selectMusicFolder(picked) }
+                                        }
+                                    }
+                                }
                             }
-                            if (picked != null && folderPickGeneration.get() == request && !graph.isShutdownFinished) {
-                                withContext(Dispatchers.IO) {
-                                    runCatching { graph.downloads.selectMusicFolder(picked) }
+                            if (request != null) {
+                                handleRef.set(request)
+                                if (request.isActive && folderPickGeneration.get() == requestId &&
+                                    !graph.shutdownInProgress && !graph.isShutdownFinished
+                                ) {
+                                    activeFolderPicker.set(request)
+                                    // A synchronous/fast completion can arrive between the isActive check and set().
+                                    if (!request.isActive) activeFolderPicker.compareAndSet(request, null)
+                                } else {
+                                    request.cancel()
                                 }
                             }
                         }
                     }
                 },
-                clear = { if (!smoke) runCatching { graph.downloads.clearMusicFolder() } },
-                rescan = { if (!smoke) runCatching { graph.downloads.rescanMusicFolder() } },
-                setNetworkFallback = { enabled ->
-                    if (!smoke) runCatching { graph.downloads.setFolderNetworkFallback(enabled) }
+                clear = {
+                    if (!smoke) {
+                        // Disconnect invalidates any outstanding picker request/generation immediately.
+                        cancelFolderPicker()
+                        scope.launch(Dispatchers.IO) { runCatching { graph.clearMusicFolder() } }
+                    }
                 },
-                name = folderState.name,
-                status = folderState.status,
-                networkFallback = folderState.networkFallback,
-                issue = folderState.issue,
-                sessionOnly = graph.folderSessionOnly,
-                notice = graph.folderNotice,
+                rescan = {
+                    if (!smoke) scope.launch(Dispatchers.IO) { runCatching { graph.rescanMusicFolder() } }
+                },
+                setNetworkFallback = { enabled ->
+                    if (!smoke) {
+                        scope.launch(Dispatchers.IO) { runCatching { graph.setFolderNetworkFallback(enabled) } }
+                    }
+                },
+                name = folderSnapshot.folder.name,
+                status = folderSnapshot.folder.status,
+                networkFallback = folderSnapshot.folder.networkFallback,
+                issue = folderSnapshot.folder.issue,
+                sessionOnly = folderSnapshot.sessionOnly,
+                notice = folderSnapshot.notice,
             ),
         )
         val googleSignInCallback: (suspend (String?) -> Result<String>)? = if (

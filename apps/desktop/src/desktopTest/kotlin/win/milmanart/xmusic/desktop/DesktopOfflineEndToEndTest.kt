@@ -1,15 +1,25 @@
 package win.milmanart.xmusic.desktop
 
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.request.get
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import win.milmanart.xmusic.audio.ADTS_LC
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
-import win.milmanart.xmusic.audio.ClusterInfo
-import win.milmanart.xmusic.audio.EngineEvent
 import win.milmanart.xmusic.audio.EngineStatus
+import win.milmanart.xmusic.audio.FLAC
+import win.milmanart.xmusic.audio.MP3
+import win.milmanart.xmusic.audio.MP4_LC
+import win.milmanart.xmusic.audio.OGG_OPUS
+import win.milmanart.xmusic.audio.OGG_VORBIS
 import win.milmanart.xmusic.audio.PlayState
 import win.milmanart.xmusic.audio.TrackInfo
+import win.milmanart.xmusic.audio.WAV
 import win.milmanart.xmusic.audio.WEBM_OPUS
+import win.milmanart.xmusic.audio.createAudioEngine
+import win.milmanart.xmusic.audio.probeDesktopDecoders
 import win.milmanart.xmusic.innertube.AudioTier
 import win.milmanart.xmusic.innertube.FileIdentity
 import win.milmanart.xmusic.innertube.InnerTube
@@ -19,18 +29,26 @@ import win.milmanart.xmusic.innertube.StreamInfo
 import win.milmanart.xmusic.player.FolderStatus
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.player.ResumePoint
+import java.io.File
+import java.lang.reflect.InvocationHandler
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Comparator
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 class DesktopOfflineEndToEndTest {
     private fun tempDir(prefix: String): Path = Files.createTempDirectory(prefix)
@@ -44,20 +62,14 @@ class DesktopOfflineEndToEndTest {
         }
     }
 
-    private suspend fun awaitTrue(timeoutMs: Long = 6_000L, condition: () -> Boolean): Boolean {
+    private suspend fun awaitTrue(timeoutMs: Long = 15_000L, condition: () -> Boolean): Boolean {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
             if (condition()) return true
-            delay(15)
+            delay(20)
         }
         return condition()
     }
-
-    private fun webmBytes(tag: String): ByteArray =
-        byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()) +
-            "A_OPUS".toByteArray(Charsets.US_ASCII) +
-            tag.toByteArray(Charsets.US_ASCII) +
-            ByteArray(96) { (it * 5).toByte() }
 
     private fun partCount(profile: Path): Long {
         val dir = profile.resolve("downloads")
@@ -65,6 +77,49 @@ class DesktopOfflineEndToEndTest {
         return Files.list(dir).use { stream ->
             stream.filter { it.fileName.toString().endsWith(".part") }.count()
         }
+    }
+
+    private fun xcoreDir(): File {
+        val raw = System.getProperty("xmusic.xcore.dir")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fail("xmusic.xcore.dir is not set: run with -PxcoreDir=native/xcore/build/windows-x64")
+        return File(raw)
+    }
+
+    private fun requireFullRig(): Boolean {
+        fun truthy(value: String?): Boolean {
+            val v = value?.trim()
+            return v == "1" || v.equals("true", ignoreCase = true)
+        }
+        return truthy(System.getProperty("xmusic.require.fullRig")) ||
+            truthy(System.getProperty("xmusic.require.lc")) ||
+            truthy(System.getenv("XMUSIC_REQUIRE_FULL_RIG")) ||
+            truthy(System.getenv("XMUSIC_REQUIRE_LC"))
+    }
+
+    private fun generateFixtures(media: Path, work: Path): String {
+        val exe = File(xcoreDir(), "xcore_tests.exe")
+        assertTrue(exe.isFile, "xcore fixture writer is missing at ${exe.absolutePath}")
+        val pb = ProcessBuilder(listOf(exe.absolutePath))
+        pb.directory(work.toFile())
+        pb.environment()["XMUSIC_TEST_MEDIA_DIR"] = media.toString()
+        if (requireFullRig()) {
+            pb.environment()["XMUSIC_REQUIRE_FULL_RIG"] = "1"
+            pb.environment()["XMUSIC_REQUIRE_LC"] = "1"
+        }
+        pb.redirectErrorStream(true)
+        val log = Files.createTempFile("xmusic-w3j-fixture-", ".log")
+        pb.redirectOutput(log.toFile())
+        val proc = pb.start()
+        val done = proc.waitFor(180, TimeUnit.SECONDS)
+        if (!done) {
+            proc.destroyForcibly()
+            Files.deleteIfExists(log)
+            fail("fixture writer timed out")
+        }
+        val text = if (Files.exists(log)) String(Files.readAllBytes(log), Charsets.ISO_8859_1) else ""
+        Files.deleteIfExists(log)
+        assertEquals(0, proc.exitValue(), "fixture writer failed: $text")
+        return text
     }
 
     private class FakeSecretStore : DesktopSecretStore {
@@ -103,91 +158,6 @@ class DesktopOfflineEndToEndTest {
         }
     }
 
-    private class FakeAudioTrack(
-        private val trackId: Long,
-        private val contentLength: Long,
-        private val released: AtomicInteger,
-    ) : AudioTrack {
-        override val id: Long = trackId
-        @Volatile private var isReleased = false
-        override fun feed(offset: Long, data: ByteArray, off: Int, len: Int): Int = 0
-        override fun nextFetch(maxLen: Int): LongRange? = null
-        override fun setFetchLimitMs(ms: Long) = Unit
-        override fun info(): TrackInfo = TrackInfo(
-            headerReady = true,
-            error = false,
-            sampleRate = 48_000,
-            channels = 2,
-            preSkip = 0,
-            clusters = 0,
-            durationSamples = 96_000,
-            contentLength = contentLength,
-            bytesResident = 0,
-            pcmBytes = 0,
-            decodedUntil = 0,
-        )
-        override fun release() {
-            if (!isReleased) {
-                isReleased = true
-                released.incrementAndGet()
-            }
-        }
-        override fun readBytes(offset: Long, dst: ByteArray, len: Int): Int = 0
-        override fun clusterAt(sample: Long): ClusterInfo? = null
-        override fun instWrite(epoch: Int, firstSample: Long, pcm: ShortArray, frames: Int, host: Boolean): Boolean = false
-        override fun instReset(host: Boolean): Int = 0
-        override fun instReadyUntil(from: Long, host: Boolean): Long = 0
-        override fun hostInstSelected(): Boolean = false
-    }
-
-    private class PlaybackEngine : AudioEngine {
-        override val version: String = "offline-e2e-engine"
-        val setTrackCalls = AtomicInteger()
-        val playCalls = AtomicInteger()
-        val pauseCalls = AtomicInteger()
-        val closeCalls = AtomicInteger()
-        val releasedTracks = AtomicInteger()
-        private val nextId = AtomicLong(10L)
-        @Volatile private var currentTrackId = 0L
-        @Volatile private var currentState = PlayState.STOPPED
-
-        override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack {
-            val track = FakeAudioTrack(nextId.incrementAndGet(), contentLength, releasedTracks)
-            currentTrackId = track.id
-            return track
-        }
-        override fun setTrack(track: AudioTrack?, startSample: Long) {
-            setTrackCalls.incrementAndGet()
-            if (track != null) currentTrackId = track.id
-        }
-        override fun setNext(track: AudioTrack?) = Unit
-        override fun play(fadeMs: Int) {
-            playCalls.incrementAndGet()
-            currentState = PlayState.PLAYING
-        }
-        override fun pause(fadeMs: Int) {
-            pauseCalls.incrementAndGet()
-            currentState = PlayState.PAUSED
-        }
-        override fun seek(sample: Long) = Unit
-        override fun setVolume(volume: Float) = Unit
-        override fun setVocalOff(on: Boolean) = Unit
-        override fun status() = EngineStatus(
-            state = currentState,
-            buffering = false,
-            cursor = 0,
-            framesPlayed = 0,
-            underruns = 0,
-            sampleRate = 48_000,
-            vocalMix = 0,
-            trackId = currentTrackId,
-            softPauses = 0,
-        )
-        override fun pollEvent(): EngineEvent? = null
-        override fun stopDevice() = Unit
-        override fun close() { closeCalls.incrementAndGet() }
-    }
-
     private fun fieldOf(target: Any, name: String): Any? {
         var cls: Class<*>? = target::class.java
         while (cls != null) {
@@ -217,221 +187,475 @@ class DesktopOfflineEndToEndTest {
         error("field $name not found on ${target::class.java.name}")
     }
 
-    private fun installOfflineSeams(
-        player: Player,
-        resolverCalls: AtomicInteger,
-        radioCalls: AtomicInteger,
-        warmCalls: AtomicInteger,
-    ) {
-        val resolver: suspend (String, Quality, AudioTier, Set<String>, StreamInfo?, Set<FileIdentity>, Boolean) -> StreamInfo =
-            { _, _, _, _, _, _, _ ->
-                resolverCalls.incrementAndGet()
-                throw IllegalStateException("online resolver must not be called for downloads playback")
+    /**
+     * Real native xcore engine wrapper for output-device-independent playback tests. Track creation (sparse and
+     * cached local), feeding, decoding, setTrack/setNext/seek/close all delegate to the real native engine; only the
+     * output device state/cursor is simulated so CI does not require a physical speaker.
+     */
+    private class NativePlaybackSeam : AutoCloseable {
+        private val native: AudioEngine = createAudioEngine()
+        private val handleInterface: Class<*> = Class.forName("win.milmanart.xmusic.audio.XCoreEngineHandle")
+        private val lock = Any()
+        @Volatile var lastTrack: AudioTrack? = null
+            private set
+        @Volatile private var state: PlayState = PlayState.STOPPED
+        @Volatile private var trackId: Long = 0L
+        private var baseCursor: Long = 0L
+        private var baseNanos: Long = System.nanoTime()
+        @Volatile private var closed = false
+        val isClosed: Boolean get() = closed
+        val seekSamples = AtomicReference<Long?>(null)
+        val playCalls = AtomicInteger()
+
+        val engine: AudioEngine = Proxy.newProxyInstance(
+            handleInterface.classLoader ?: javaClass.classLoader,
+            arrayOf(AudioEngine::class.java, handleInterface),
+            InvocationHandler { proxy, method, args -> invoke(proxy, method, args ?: emptyArray()) },
+        ) as AudioEngine
+
+        private fun invokeNative(name: String, vararg args: Any?): Any? {
+            val method: Method = native.javaClass.methods.firstOrNull {
+                (it.name == name || it.name.startsWith("$name\$")) && it.parameterCount == args.size
+            } ?: error("native engine method $name not found")
+            return try {
+                method.isAccessible = true
+                method.invoke(native, *args)
+            } catch (e: InvocationTargetException) {
+                throw e.targetException
             }
-        setField(player, "streamResolverDetailed", resolver)
-        val radio: suspend (String) -> List<Song> = { _ ->
-            radioCalls.incrementAndGet()
-            emptyList()
         }
-        setField(player, "radioProvider", radio)
-        player.streamWarmer = { _, _, _ -> warmCalls.incrementAndGet() }
+
+        private fun invoke(proxy: Any, method: Method, args: Array<Any?>): Any? {
+            return when (method.name) {
+                "isOpen" -> invokeNative("isOpen")
+                "createCachedTrack" -> invokeNative("createCachedTrack", *args)
+                "createTrack" -> invokeNative("createTrack", *args)
+                "setTrack" -> {
+                    val track = args[0] as? AudioTrack
+                    synchronized(lock) {
+                        lastTrack = track
+                        trackId = track?.id ?: 0L
+                        baseCursor = (args[1] as Number).toLong().coerceAtLeast(0L)
+                        baseNanos = System.nanoTime()
+                        if (track == null) {
+                            state = PlayState.STOPPED
+                        } else if (state != PlayState.PLAYING) {
+                            state = PlayState.PAUSED
+                        }
+                    }
+                    invokeNative("setTrack", *args)
+                }
+                "setNext" -> invokeNative("setNext", *args)
+                "play" -> {
+                    playCalls.incrementAndGet()
+                    synchronized(lock) {
+                        state = PlayState.PLAYING
+                        baseNanos = System.nanoTime()
+                    }
+                    Unit
+                }
+                "pause" -> {
+                    synchronized(lock) { state = PlayState.PAUSED }
+                    Unit
+                }
+                "seek" -> {
+                    val sample = (args[0] as Number).toLong()
+                    seekSamples.set(sample)
+                    synchronized(lock) {
+                        baseCursor = sample
+                        baseNanos = System.nanoTime()
+                    }
+                    invokeNative("seek", *args)
+                    Unit
+                }
+                "status" -> {
+                    val nowState: PlayState
+                    val cursor: Long
+                    val id: Long
+                    synchronized(lock) {
+                        nowState = state
+                        id = trackId
+                        cursor = if (nowState == PlayState.PLAYING) {
+                            baseCursor + ((System.nanoTime() - baseNanos) / 1_000_000L) * 48L
+                        } else {
+                            baseCursor
+                        }
+                    }
+                    EngineStatus(nowState, false, cursor, 0, 0, 48_000, 0, id, 0, -1)
+                }
+                "pollEvent" -> null
+                "stopDevice" -> Unit
+                "setVolume" -> { invokeNative("setVolume", *args); Unit }
+                "setVocalOff" -> { invokeNative("setVocalOff", *args); Unit }
+                "getVersion" -> native.version
+                "listOutputDevices" -> emptyList<Any>()
+                "setOutputDevice" -> true
+                "setEqTaps" -> true
+                "setEqProfile" -> true
+                "close" -> {
+                    if (!closed) {
+                        closed = true
+                        runCatching { invokeNative("close") }
+                    }
+                    Unit
+                }
+                "equals" -> proxy === args[0]
+                "hashCode" -> System.identityHashCode(proxy)
+                "toString" -> "NativePlaybackSeam"
+                else -> invokeNative(method.name, *args)
+            }
+        }
+
+        override fun close() {
+            engine.close()
+        }
     }
+
+    private class NetworkGuard {
+        val httpRequests = AtomicInteger()
+        val resolverCalls = AtomicInteger()
+        val radioCalls = AtomicInteger()
+        val warmCalls = AtomicInteger()
+        val client: HttpClient = HttpClient(OkHttp) {
+            engine {
+                addInterceptor { _ ->
+                    httpRequests.incrementAndGet()
+                    throw java.io.IOException("offline e2e HTTP guard")
+                }
+            }
+        }
+
+        fun install(player: Player) {
+            val resolver: suspend (String, Quality, AudioTier, Set<String>, StreamInfo?, Set<FileIdentity>, Boolean) -> StreamInfo =
+                { _, _, _, _, _, _, _ ->
+                    resolverCalls.incrementAndGet()
+                    throw IllegalStateException("offline resolver guard")
+                }
+            setField(player, "streamResolverDetailed", resolver)
+            val radio: suspend (String) -> List<Song> = { _ ->
+                radioCalls.incrementAndGet()
+                emptyList()
+            }
+            setField(player, "radioProvider", radio)
+            player.streamWarmer = { _, _, _ -> warmCalls.incrementAndGet() }
+        }
+
+        fun assertNoNetwork() {
+            assertEquals(0, httpRequests.get(), "HTTP requests must stay zero")
+            assertEquals(0, resolverCalls.get(), "resolver calls must stay zero")
+            assertEquals(0, radioCalls.get(), "radio calls must stay zero")
+            assertEquals(0, warmCalls.get(), "warming calls must stay zero")
+        }
+    }
+
+    private data class FixtureSpec(
+        val videoId: String,
+        val fileName: String,
+        val fixtureName: String,
+        val codec: String,
+        val container: String,
+        val profile: String,
+        val bit: Int,
+        val silent: Boolean = false,
+    )
 
     private fun createGraph(
         profile: Path,
-        engine: PlaybackEngine,
+        seam: NativePlaybackSeam,
+        guard: NetworkGuard,
         protector: SecretProtector,
     ): DesktopGraph = DesktopGraph.create(
         profileDir = profile,
-        audioEngineFactory = { engine },
+        audioEngineFactory = { seam.engine },
         connectConfig = DesktopConnectConfig.Disabled,
         solverFactory = { DesktopJsSolver(denoPath = null) },
         youtubeSecretsFactory = { FakeSecretStore() },
         innerTubeFactory = { http, prefs, solver -> InnerTube(http, prefs, solver) },
         folderSecretProtector = protector,
+        httpClientFactory = { guard.client },
+        playerConfigurator = { player -> guard.install(player) },
     )
 
+    private fun readPcm(track: AudioTrack, frames: Int = 480): Int {
+        val pcm = ShortArray(frames * 2)
+        return track.origRead(0, pcm, frames)
+    }
+
     @Test
-    fun folderBackedTrackPlaysOfflineAcrossPauseRestartUnplugUnavailableAndCleanup() = runBlocking<Unit> {
+    fun allEightGeneratedFormatsPlaySeekRestorePausedOfflineAndCleanUp() = runBlocking<Unit> {
         val profile = tempDir("xmusic-offline-e2e-profile-")
         val base = tempDir("xmusic-offline-e2e-library-")
-        val libraryRoot = Files.createDirectory(base.resolve("Музыка"))
-        val bytes = webmBytes("folder-track")
-        val source = libraryRoot.resolve("offline-track.webm")
-        Files.write(source, bytes)
-        val sourceModified = Files.getLastModifiedTime(source)
+        val libraryRoot = Files.createDirectory(base.resolve("Музыка-音"))
+        val fixturesWork = tempDir("xmusic-offline-e2e-fixtures-")
+        val fixturesMedia = Files.createDirectories(fixturesWork.resolve("媒体"))
+        val work = tempDir("xmusic-offline-e2e-work-")
         val protector = FakeProtector()
-        val song = Song("offline-track", "Folder Track", artists = listOf("Folder Artist"), durationMs = 120_000)
         try {
-            val resolver1 = AtomicInteger()
-            val radio1 = AtomicInteger()
-            val warm1 = AtomicInteger()
-            val engine1 = PlaybackEngine()
-            val graph1 = createGraph(profile, engine1, protector)
+            val fixtureLog = generateFixtures(fixturesMedia, work)
+            val probeEngine = createAudioEngine()
+            val mask = try {
+                probeDesktopDecoders(probeEngine)
+            } finally {
+                probeEngine.close()
+            }
+            val mandatoryBits = WEBM_OPUS or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
+            assertEquals(
+                mandatoryBits,
+                mask and mandatoryBits,
+                "real native decoder mask must include mandatory formats: $mask; fixture writer log: $fixtureLog",
+            )
+            val canPlayMp4Lc = Files.isRegularFile(fixturesMedia.resolve("tone_48_stereo.mp4")) &&
+                (mask and MP4_LC) != 0
+            val canPlayAdtsLc = Files.isRegularFile(fixturesMedia.resolve("silent_44_stereo.aac")) &&
+                (mask and ADTS_LC) != 0
+            if (requireFullRig()) {
+                assertTrue(
+                    canPlayMp4Lc && canPlayAdtsLc,
+                    "full-rig requires generated MP4/AAC fixtures and MP4_LC/ADTS_LC decoder bits: mask=$mask; " +
+                        "fixture writer log: $fixtureLog",
+                )
+            } else {
+                if (!canPlayMp4Lc) {
+                    println("SKIP MP4/AAC offline playback: fixture or decoder unavailable (mask=$mask): $fixtureLog")
+                }
+                if (!canPlayAdtsLc) {
+                    println("SKIP ADTS/AAC offline playback: fixture or decoder unavailable (mask=$mask)")
+                }
+            }
+            if (canPlayMp4Lc && canPlayAdtsLc) {
+                val fullMask = WEBM_OPUS or MP4_LC or ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
+                assertEquals(fullMask, mask and fullMask, "real native decoder mask must include all eight formats: $mask")
+            }
+            val specs = listOf(
+                FixtureSpec("webm-fixture", "webm-fixture.webm", "tone_48_stereo.webm", "opus", "webm", "", WEBM_OPUS),
+                FixtureSpec("mp4-fixture", "mp4-fixture.m4a", "tone_48_stereo.mp4", "aac", "mp4", "lc", MP4_LC),
+                FixtureSpec("adts-fixture", "adts-fixture.aac", "silent_44_stereo.aac", "aac", "adts", "lc", ADTS_LC, silent = true),
+                FixtureSpec("wav-fixture", "wav-fixture.wav", "tone_44_mono.wav", "pcm", "wav", "", WAV),
+                FixtureSpec("flac-fixture", "flac-fixture.flac", "tone_44_mono_24.flac", "flac", "flac", "", FLAC),
+                FixtureSpec("mp3-fixture", "mp3-fixture.mp3", "tone_44_mono.mp3", "mp3", "mp3", "", MP3),
+                FixtureSpec("ogg-opus-fixture", "ogg-opus-fixture.opus", "tone_48_stereo.ogg", "opus", "ogg", "", OGG_OPUS),
+                FixtureSpec("ogg-vorbis-fixture", "ogg-vorbis-fixture.ogg", "tone_44_mono.ogg", "vorbis", "ogg", "", OGG_VORBIS),
+            ).filter { spec ->
+                when (spec.bit) {
+                    MP4_LC -> canPlayMp4Lc
+                    ADTS_LC -> canPlayAdtsLc
+                    else -> true
+                }
+            }
+            for (spec in specs) {
+                val fixture = fixturesMedia.resolve(spec.fixtureName)
+                assertTrue(
+                    Files.isRegularFile(fixture),
+                    "generated fixture missing: ${spec.fixtureName}; fixture writer log: $fixtureLog",
+                )
+                Files.copy(fixture, libraryRoot.resolve(spec.fileName))
+            }
+            val sourceBytes = specs.associate { spec ->
+                val file = libraryRoot.resolve(spec.fileName)
+                spec.videoId to (Files.readAllBytes(file) to Files.getLastModifiedTime(file))
+            }
+
+            val guard1 = NetworkGuard()
+            try {
+                guard1.client.get("https://offline.invalid/guard-probe")
+            } catch (_: Throwable) {
+            }
+            assertTrue(guard1.httpRequests.get() > 0, "offline HTTP guard must be instrumented")
+            guard1.httpRequests.set(0)
+            val seam1 = NativePlaybackSeam()
+            val graph1 = createGraph(profile, seam1, guard1, protector)
+            val songs = specs.map { spec ->
+                Song(
+                    spec.videoId,
+                    "Generated ${spec.codec}/${spec.container}",
+                    artists = listOf("Tone Artist"),
+                    durationMs = 1_000,
+                    thumb = "https://offline.invalid/thumb-${spec.videoId}.jpg",
+                )
+            }
             try {
                 assertEquals(DownloadsInitState.READY, graph1.downloads.awaitInitialized())
-                graph1.downloads.selectMusicFolder(libraryRoot)
+                val graphMask = probeDesktopDecoders(seam1.engine)
+                assertEquals(mask, graphMask, "graph engine decoder mask must match fixture probe: $graphMask vs $mask")
+                for (spec in specs) {
+                    assertTrue((graphMask and spec.bit) != 0, "${spec.videoId} decoder bit missing: mask=$graphMask")
+                }
+
+                graph1.selectMusicFolder(libraryRoot)
+                assertTrue(awaitTrue {
+                    val snapshot = graph1.folderSnapshot.value
+                    snapshot.folder.status == FolderStatus.READY && snapshot.folder.name == libraryRoot.toRealPath().fileName.toString()
+                })
+                graph1.downloads.save(songs)
                 graph1.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph1.folderState.value.status == FolderStatus.READY })
-                assertEquals("Музыка", graph1.folderState.value.name)
-
-                graph1.downloads.save(listOf(song))
-                graph1.downloads.awaitIdle()
-                val row = assertNotNull(graph1.downloads.state.value.saved.singleOrNull())
-                assertEquals("offline-track", row.song.videoId)
-                assertEquals("folder", row.source)
-                assertTrue(row.manual)
-                assertNotNull(row.format)
-                assertTrue(Files.readAllBytes(source).contentEquals(bytes), "source bytes are untouched")
-                assertEquals(sourceModified, Files.getLastModifiedTime(source), "source timestamps are untouched")
-                assertEquals(0L, partCount(profile), "no owned temporary parts remain")
-
-                val indexText = Files.readString(profile.resolve("downloads/index.json"))
-                assertFalse(indexText.contains(libraryRoot.toString()), "index never stores folder paths")
-                assertFalse(indexText.contains(source.fileName.toString()), "index never stores source names")
-                val prefsText = Files.readString(profile.resolve("prefs.json"))
-                assertFalse(prefsText.contains(libraryRoot.toString()), "prefs never store folder paths in plaintext")
-                assertFalse(prefsText.contains("Музыка"), "prefs never store the raw folder name")
-
-                installOfflineSeams(graph1.player, resolver1, radio1, warm1)
-                graph1.player.playQueue(listOf(row.song), 0, context = "downloads")
-                assertTrue(
-                    awaitTrue {
-                        graph1.player.ui.value.queueContext == "downloads" &&
-                            graph1.player.ui.value.current?.videoId == "offline-track" &&
-                            engine1.setTrackCalls.get() > 0
-                    },
-                    "folder-backed track must open locally",
-                )
-                assertFalse(graph1.player.ui.value.load is Load.Error)
-                assertNull(fieldOf(graph1.player, "offload"), "desktop graph attaches no Focus/offload transport")
-                assertEquals(0, resolver1.get(), "no stream resolver call")
-                assertEquals(0, radio1.get(), "no radio call")
-                assertEquals(0, warm1.get(), "no warming call")
-                assertTrue(graph1.yt.playbackDiagnostics().isBlank(), "no resolver diagnostics")
+                val saved = graph1.downloads.state.value.saved.associateBy { it.song.videoId }
+                assertEquals(specs.map { it.videoId }.toSet(), saved.keys)
+                for (spec in specs) {
+                    val row = assertNotNull(saved[spec.videoId])
+                    assertEquals("folder", row.source, "${spec.videoId} source")
+                    assertTrue(row.manual)
+                    val format = assertNotNull(row.format, "${spec.videoId} format")
+                    assertEquals(spec.codec, format.codec)
+                    assertEquals(spec.container, format.container)
+                    assertEquals(spec.profile, format.profile)
+                    assertEquals(0, format.itag)
+                    assertFalse(format.premium)
+                    val source = libraryRoot.resolve(spec.fileName)
+                    val (bytes, modified) = assertNotNull(sourceBytes[spec.videoId])
+                    assertTrue(Files.readAllBytes(source).contentEquals(bytes), "${spec.fileName} bytes untouched")
+                    assertEquals(modified, Files.getLastModifiedTime(source), "${spec.fileName} timestamp untouched")
+                }
                 assertEquals(0L, partCount(profile))
+                val indexText = Files.readString(profile.resolve("downloads/index.json"))
+                assertFalse(indexText.contains(libraryRoot.toString()), "index stores no folder path")
+                val prefsText = Files.readString(profile.resolve("prefs.json"))
+                assertFalse(prefsText.contains(libraryRoot.toString()), "prefs store no plaintext path")
+                assertFalse(prefsText.contains("Музыка-音"), "prefs store no raw folder name")
 
-                // Warming is explicitly ignored while the queue context is downloads.
-                graph1.player.warmTrack("offline-track")
-                delay(120)
-                assertEquals(0, warm1.get(), "downloads-context playback never warms")
-
-                // Pause keeps the local slot and context without any network.
-                graph1.player.pause()
-                assertTrue(awaitTrue { !graph1.player.ui.value.wantPlay })
-                assertEquals("downloads", graph1.player.ui.value.queueContext)
-                assertEquals(0, resolver1.get())
-                assertEquals(0, radio1.get())
-                assertEquals(0, warm1.get())
+                // Play every generated format through the real native playback/decoder paths (all eight when MF LC exists).
+                val sanitizedSongs = songs.map { it.copy(thumb = null) }
+                for ((index, spec) in specs.withIndex()) {
+                    graph1.player.playQueue(listOf(sanitizedSongs[index]), 0, context = "downloads")
+                    assertTrue(
+                        awaitTrue {
+                            val ui = graph1.player.ui.value
+                            ui.queueContext == "downloads" &&
+                                ui.current?.videoId == spec.videoId &&
+                                ui.load == Load.Idle &&
+                                ui.playing
+                        },
+                        "${spec.videoId} did not reach Idle/playing: ${graph1.player.ui.value}",
+                    )
+                    val track = awaitTrackReady(seam1, spec.videoId)
+                    val info = track.info()
+                    assertTrue(info.headerReady, "${spec.videoId} header not ready: $info")
+                    assertFalse(info.error, "${spec.videoId} native track error: $info")
+                    assertTrue(info.durationSamples > 0, "${spec.videoId} duration: $info")
+                    assertTrue(
+                        awaitTrue { readPcm(track) > 0 },
+                        "${spec.videoId} produced no decoded PCM: ${track.info()}",
+                    )
+                    if (!spec.silent) {
+                        val pcm = ShortArray(960)
+                        val got = track.origRead(0, pcm, 480)
+                        assertTrue(got > 0 && pcm.any { it != 0.toShort() }, "${spec.videoId} decoded PCM was silent")
+                    }
+                    val durationMs = (info.durationSamples / 48L).coerceAtLeast(0L)
+                    // Match Player.seekPosition's clamp (duration - 200 ms) so short fixtures seek to the same target.
+                    val targetMs = minOf(400L, (durationMs - 200L).coerceAtLeast(0L))
+                    seam1.seekSamples.set(null)
+                    graph1.player.seekTo(targetMs)
+                    assertTrue(
+                        awaitTrue {
+                            seam1.seekSamples.get() == targetMs * 48L &&
+                                graph1.player.progress.value.positionMs in (targetMs - 60L)..(targetMs + 60L)
+                        },
+                        "${spec.videoId} seek did not reach ${targetMs}ms: ${seam1.seekSamples.get()} / ${graph1.player.progress.value.positionMs}",
+                    )
+                    graph1.player.pause()
+                    assertTrue(awaitTrue { !graph1.player.ui.value.wantPlay })
+                    guard1.assertNoNetwork()
+                    assertTrue(graph1.yt.playbackDiagnostics().isBlank(), "no resolver diagnostics: ${graph1.yt.playbackDiagnostics()}")
+                }
+                assertNull(fieldOf(graph1.player, "offload"), "no Focus/offload transport attached")
+                assertTrue(graph1.player.ui.value.queue.all { it.thumb == null })
+                assertEquals(0L, partCount(profile))
             } finally {
                 assertTrue(graph1.shutdown())
             }
-            assertTrue(engine1.closeCalls.get() >= 1)
-            assertTrue(engine1.releasedTracks.get() >= 1, "slot/track released during shutdown")
+            guard1.assertNoNetwork()
+            assertTrue(seam1.isClosed)
             assertEquals(0L, partCount(profile))
             assertTrue(Files.exists(profile.resolve("downloads/index.json")))
 
-            // Restart paused: persisted folder/settings and paused downloads-context queue restore without resolving.
-            val resolver2 = AtomicInteger()
-            val radio2 = AtomicInteger()
-            val warm2 = AtomicInteger()
-            val engine2 = PlaybackEngine()
-            val graph2 = createGraph(profile, engine2, protector)
+            // Seed a paused downloads-context resume record WITH remote thumb URLs to prove graph restoration strips
+            // artwork before parking the queue. Network guards are installed before graph2 creation.
+            DesktopResume.saveAuto(
+                FilePrefs(profile.resolve("prefs.json")),
+                ResumePoint(
+                    queue = songs,
+                    index = 0,
+                    positionMs = 0L,
+                    playing = false,
+                    context = "downloads",
+                ),
+            )
+            assertTrue(Files.readString(profile.resolve("prefs.json")).contains("offline.invalid"))
+
+            val guard2 = NetworkGuard()
+            val seam2 = NativePlaybackSeam()
+            val graph2 = createGraph(profile, seam2, guard2, protector)
             try {
                 assertEquals(DownloadsInitState.READY, graph2.downloads.awaitInitialized())
                 graph2.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph2.folderState.value.status == FolderStatus.READY })
-                assertEquals("Музыка", graph2.folderState.value.name)
+                assertTrue(awaitTrue {
+                    val snapshot = graph2.folderSnapshot.value
+                    snapshot.folder.status == FolderStatus.READY &&
+                        snapshot.folder.name == libraryRoot.toRealPath().fileName.toString()
+                })
                 assertTrue(
                     awaitTrue {
-                        graph2.player.ui.value.queueContext == "downloads" &&
-                            graph2.player.ui.value.current?.videoId == "offline-track"
+                        val ui = graph2.player.ui.value
+                        ui.queueContext == "downloads" && ui.queue.size == specs.size &&
+                            ui.current?.videoId == "webm-fixture"
                     },
-                    "paused downloads-context queue must restore on restart",
+                    "paused downloads queue must restore on restart",
                 )
-                assertFalse(graph2.player.ui.value.wantPlay, "restored playback stays paused")
-                assertEquals(0, resolver2.get(), "restore must not resolve a stream")
-                val row2 = assertNotNull(graph2.downloads.state.value.saved.singleOrNull())
-                assertEquals("folder", row2.source)
-                installOfflineSeams(graph2.player, resolver2, radio2, warm2)
+                val restoredUi = graph2.player.ui.value
+                assertFalse(restoredUi.wantPlay, "restored playback stays paused")
+                assertTrue(
+                    restoredUi.queue.all { it.thumb == null },
+                    "restored downloads queue must drop thumbnail URLs: ${restoredUi.queue.map { it.thumb }}",
+                )
+                guard2.assertNoNetwork()
 
-                graph2.player.playQueue(listOf(row2.song), 0, context = "downloads")
+                // Play again from the restored queue with guards installed before creation.
+                graph2.player.playQueue(restoredUi.queue, 0, context = "downloads")
                 assertTrue(
                     awaitTrue {
-                        graph2.player.ui.value.current?.videoId == "offline-track" &&
-                            engine2.setTrackCalls.get() > 0
+                        val ui = graph2.player.ui.value
+                        ui.current?.videoId == "webm-fixture" && ui.load == Load.Idle && ui.playing
                     },
                 )
-                assertEquals(0, resolver2.get())
-                assertEquals(0, radio2.get())
-                assertEquals(0, warm2.get())
+                awaitTrackReady(seam2, "webm-fixture")
+                guard2.assertNoNetwork()
                 graph2.player.pause()
                 assertTrue(awaitTrue { !graph2.player.ui.value.wantPlay })
 
-                // Unplug the source tree: rescan reports UNAVAILABLE, cached copy stays readable and playable.
-                deleteRecursively(libraryRoot)
-                graph2.downloads.rescanMusicFolder()
-                graph2.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph2.folderState.value.status == FolderStatus.UNAVAILABLE })
-                assertEquals("Музыка", graph2.folderState.value.name)
-                assertNotNull(graph2.folderState.value.issue)
-                assertFalse(graph2.folderState.value.toString().contains(libraryRoot.toString()))
-                assertEquals("offline-track", graph2.downloads.state.value.saved.single().song.videoId)
-                val cachedHandle = assertNotNull(graph2.downloads.open("offline-track"))
-                try {
-                    val read = ByteArray(bytes.size)
-                    cachedHandle.read(0, read, bytes.size)
-                    assertTrue(read.contentEquals(bytes), "cached copy remains intact after source removal")
-                } finally {
-                    cachedHandle.close()
-                }
-                graph2.player.playQueue(listOf(row2.song), 0, context = "downloads")
-                assertTrue(
-                    awaitTrue {
-                        graph2.player.ui.value.queueContext == "downloads" &&
-                            graph2.player.ui.value.current?.videoId == "offline-track" &&
-                            graph2.player.ui.value.wantPlay
-                    },
-                )
-                assertEquals(0, resolver2.get())
-                assertEquals(0, radio2.get())
-                assertEquals(0, warm2.get())
-
-                // Temporary decoder loss marks the row unavailable (still visible) and playback fails closed.
-                graph2.downloads.refreshDecoderAvailability(0)
-                graph2.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph2.downloads.state.value.unavailableIds.contains("offline-track") })
-                assertEquals("offline-track", graph2.downloads.state.value.saved.single().song.videoId)
-                assertNull(graph2.downloads.open("offline-track"))
-                graph2.player.playQueue(listOf(row2.song), 0, context = "downloads")
-                assertTrue(
-                    awaitTrue { graph2.player.ui.value.load is Load.Error },
-                    "unavailable row must fail closed instead of using the network",
-                )
-                assertEquals(0, resolver2.get(), "unavailable local row never falls back to the resolver")
-                assertEquals(0, radio2.get())
-                assertEquals(0, warm2.get())
-
-                // Capability restoration revalidates cached availability without re-importing.
-                graph2.downloads.refreshDecoderAvailability(WEBM_OPUS)
-                graph2.downloads.awaitIdle()
-                assertTrue(awaitTrue { graph2.downloads.state.value.unavailableIds.isEmpty() })
-                assertNotNull(graph2.downloads.open("offline-track")).close()
-
-                // Cleanup: remove releases the row and leaves no owned parts.
-                graph2.downloads.remove("offline-track")
+                // Cleanup: remove all cached rows, leave no parts, and persist no artwork URLs.
+                for (song in songs) graph2.downloads.remove(song.videoId)
                 graph2.downloads.awaitIdle()
                 assertTrue(graph2.downloads.state.value.saved.isEmpty())
+                for (song in songs) assertNull(graph2.downloads.open(song.videoId))
                 assertEquals(0L, partCount(profile))
             } finally {
                 assertTrue(graph2.shutdown())
             }
-            assertTrue(engine2.closeCalls.get() >= 1)
+            guard2.assertNoNetwork()
+            assertTrue(seam2.isClosed)
             assertEquals(0L, partCount(profile))
+            val finalPrefs = Files.readString(profile.resolve("prefs.json"))
+            assertFalse(finalPrefs.contains("offline.invalid"), "resume prefs retain no artwork URL")
         } finally {
             deleteRecursively(profile)
             deleteRecursively(base)
+            deleteRecursively(fixturesWork)
+            deleteRecursively(fixturesMedia)
+            deleteRecursively(work)
             runCatching { deleteRecursively(libraryRoot) }
         }
+    }
+
+    private suspend fun awaitTrackReady(seam: NativePlaybackSeam, videoId: String): AudioTrack {
+        assertTrue(awaitTrue { seam.lastTrack != null }, "$videoId track was not published")
+        val started = assertNotNull(seam.lastTrack)
+        assertTrue(
+            awaitTrue {
+                val info = started.info()
+                info.headerReady && !info.error
+            },
+            "$videoId native track not ready: ${started.info()}",
+        )
+        return started
     }
 }

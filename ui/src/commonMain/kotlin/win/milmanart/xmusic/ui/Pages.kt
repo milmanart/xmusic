@@ -150,6 +150,13 @@ import win.milmanart.xmusic.update.UpdateUi
 enum class Page { HOME, SEARCH, LIBRARY, SETTINGS, COLLECTION }
 enum class SearchFilter { ALL, SONGS, VIDEOS, ARTISTS, ALBUMS, PLAYLISTS }
 
+/** Fixed privacy-safe telemetry categories for Downloads filter switches (never group titles or raw keys). */
+internal fun downloadFilterCategory(key: String): String = when (key) {
+    "" -> "all"
+    "smart" -> "smart"
+    else -> "group"
+}
+
 /** Page state that survives switching pages (the desktop keeps search results and the home feed the same way). */
 class PageCache {
     var query by mutableStateOf("")
@@ -1288,24 +1295,47 @@ fun LibraryPage(
                         ?.let { key -> offline.groups[key]?.ids?.mapNotNull { byId[it] } }
                         ?: offline.saved
                 }
-                val tracks = rows.map { it.song }
-                // Unavailable rows are shown with a reason and cannot be opened, while legacy/mobile hosts (no
-                // desktop folder actions) keep their previous presentation and click behavior.
+                // Unavailable rows are shown with a reason and cannot be opened; they never enter the playback
+                // queue. Legacy/mobile hosts without desktop folder actions keep their previous queue behavior.
                 val unavailableIds = offline.unavailableIds
+                val playableRows = if (strictUnavailable) {
+                    rows.filterNot { it.song.videoId in unavailableIds }
+                } else {
+                    rows
+                }
+                val playbackSongs = playableRows.map { row ->
+                    if (desktopHost) row.song.copy(thumb = null) else row.song
+                }
                 item("offline-filters") {
                     val mb = offline.saved.sumOf { it.bytes } / 1048576
+                    val activeCategory = downloadFilterCategory(activeFilter)
                     HorizontalShelfRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         item { Btn(tr("Все · $mb МБ", "All · $mb MB"), null, activeFilter.isEmpty()) {
-                            if (activeFilter.isNotEmpty()) Telemetry.log("download_filter", source = "DOWNLOADS", label = "all", payload = buildJsonObject { put("from", activeFilter) })
+                            if (activeFilter.isNotEmpty()) Telemetry.log(
+                                "download_filter",
+                                source = "DOWNLOADS",
+                                label = "all",
+                                payload = buildJsonObject { put("from", activeCategory) },
+                            )
                             filter = ""
                         } }
                         item { Btn(tr("Умные загрузки", "Smart downloads"), null, activeFilter == "smart") {
-                            if (activeFilter != "smart") Telemetry.log("download_filter", source = "DOWNLOADS", label = "smart", payload = buildJsonObject { put("from", activeFilter) })
+                            if (activeFilter != "smart") Telemetry.log(
+                                "download_filter",
+                                source = "DOWNLOADS",
+                                label = "smart",
+                                payload = buildJsonObject { put("from", activeCategory) },
+                            )
                             filter = "smart"
                         } }
                         offline.groups.forEach { (key, group) ->
                             item { Btn(group.title, null, activeFilter == key) {
-                                if (activeFilter != key) Telemetry.log("download_filter", source = "DOWNLOADS", label = group.title, payload = buildJsonObject { put("from", activeFilter) })
+                                if (activeFilter != key) Telemetry.log(
+                                    "download_filter",
+                                    source = "DOWNLOADS",
+                                    label = "group",
+                                    payload = buildJsonObject { put("from", activeCategory) },
+                                )
                                 filter = key
                             } }
                         }
@@ -1315,12 +1345,14 @@ fun LibraryPage(
                 items(rows.size, key = { "offline:" + rows[it].song.videoId + ":" + it }) { i ->
                     val song = rows[i].song
                     val unavailable = strictUnavailable && song.videoId in unavailableIds
+                    // Downloads rows never request remote artwork; playback/restored queues are sanitized too.
+                    val displaySong = if (desktopHost) song.copy(thumb = null) else song
                     TrackRow(
                         n = i + 1,
-                        song = song,
+                        song = displaySong,
                         current = !unavailable && song.videoId == ui.current?.videoId,
                         onOpenArtist = onOpenArtist,
-                        onLongPress = { onSongLongPress?.invoke(song) },
+                        onLongPress = { onSongLongPress?.invoke(displaySong) },
                         warmEnabled = false,
                         offline = true,
                         previewEnabled = !desktopHost,
@@ -1353,8 +1385,11 @@ fun LibraryPage(
                         },
                     ) {
                         if (!unavailable) {
-                            if (desktopHost) player.playQueue(tracks, i, context = "downloads")
-                            else player.playQueue(tracks, i)
+                            val playIndex = playbackSongs.indexOfFirst { it.videoId == song.videoId }
+                            if (playIndex >= 0) {
+                                if (desktopHost) player.playQueue(playbackSongs, playIndex, context = "downloads")
+                                else player.playQueue(playbackSongs, playIndex)
+                            }
                         }
                     }
                 }

@@ -118,24 +118,18 @@ private fun DesktopSmartDownloadsCard(downloads: Downloads, offline: win.milmana
     val committedMib = smartTargetMiB(offline.maxBytes)
     var sliderMib by remember { mutableIntStateOf(committedMib) }
     var dragging by remember { mutableStateOf(false) }
-    var pendingCommit by remember { mutableStateOf<Int?>(null) }
-    LaunchedEffect(committedMib, dragging, pendingCommit) {
-        val pending = pendingCommit
-        when {
-            dragging -> Unit
-            pending != null -> {
-                if (committedMib == pending) {
-                    pendingCommit = null
-                    sliderMib = committedMib
-                }
-            }
-            sliderMib != committedMib -> sliderMib = committedMib
-        }
+    // The store snapshot is authoritative whenever the user is not dragging: delayed, rejected or superseded
+    // writes always reconcile back to the committed value (and follow later external changes).
+    LaunchedEffect(committedMib, dragging) {
+        if (!dragging) sliderMib = committedMib
     }
     fun commitTargetMiB(raw: Int) {
         val clamped = clampSmartTargetMiB(raw)
         val bytes = smartTargetBytes(clamped)
-        if (bytes == offline.maxBytes) return
+        if (bytes == offline.maxBytes) {
+            if (!dragging) sliderMib = committedMib
+            return
+        }
         Telemetry.log(
             "download_limit_set",
             source = "DOWNLOADS",
@@ -144,8 +138,6 @@ private fun DesktopSmartDownloadsCard(downloads: Downloads, offline: win.milmana
                 put("toBytes", bytes)
             },
         )
-        sliderMib = clamped
-        pendingCommit = clamped
         downloads.setMaxBytes(bytes)
     }
     val sliderColors = SliderDefaults.colors(
@@ -203,7 +195,11 @@ private fun DesktopSmartDownloadsCard(downloads: Downloads, offline: win.milmana
             },
             onValueChangeFinished = {
                 dragging = false
-                commitTargetMiB(sliderMib)
+                val requested = sliderMib
+                commitTargetMiB(requested)
+                // Reconcile to the authoritative store snapshot even if no key changes (rejected/write failure);
+                // a synchronous or delayed acceptance will arrive as a new committedMib key change.
+                sliderMib = committedMib
             },
             valueRange = DESKTOP_MIN_SMART_MIB.toFloat()..DESKTOP_MAX_SMART_MIB.toFloat(),
             steps = 0,

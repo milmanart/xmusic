@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -26,8 +27,15 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import win.milmanart.xmusic.AppLanguage
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.Platform
@@ -69,6 +77,41 @@ import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
+
+/** Coherent, sanitized music-folder state published only after persistence/scanning settles. */
+internal data class DesktopFolderSnapshot(
+    val folder: FolderState = FolderState(),
+    val sessionOnly: Boolean = false,
+    val notice: String? = null,
+    val blocked: Boolean = false,
+)
+
+private const val RESUME_RECORD_KEY = "resume.record.v1"
+private val resumeArtworkJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+/** Removes remote artwork URLs from a pending downloads-context local resume record before it is restored. */
+private fun scrubDownloadsArtworkFromPendingResume(prefs: FilePrefs) {
+    val raw = runCatching { prefs.get(RESUME_RECORD_KEY) }.getOrNull() ?: return
+    val root = runCatching { resumeArtworkJson.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+    val point = root["point"] as? JsonObject ?: return
+    val context = (point["context"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    if (context != "downloads") return
+    val queue = point["queue"] as? JsonArray ?: return
+    var changed = false
+    val cleaned = JsonArray(queue.map { element ->
+        val obj = element as? JsonObject ?: return@map element
+        if (obj.containsKey("thumb")) {
+            changed = true
+            JsonObject(obj - "thumb")
+        } else {
+            obj
+        }
+    })
+    if (!changed) return
+    val newPoint = JsonObject(point + ("queue" to cleaned))
+    val newRoot = JsonObject(root + ("point" to newPoint))
+    runCatching { prefs.put(RESUME_RECORD_KEY, newRoot.toString()) }
+}
 
 /**
  * Per-process dependency graph of the unified desktop client (guest catalog by default, opt-in Connect and an
@@ -145,6 +188,7 @@ class DesktopGraph private constructor(
     private val decoderCapabilityProvider: (AudioEngine) -> DecoderCapabilitySnapshot,
     private val metadataEnricher: DesktopTrackEnricher,
     private val folderSettings: DesktopFolderSettings? = null,
+    private val ownsHttpClientLease: Boolean = true,
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
     val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
@@ -165,27 +209,135 @@ class DesktopGraph private constructor(
     internal val decoderMask: StateFlow<Int> get() = decoderMaskFlow
 
     /**
-     * Sanitized music-folder state (display basename, status, hybrid consent and issue only; never the root path).
-     * Safe to forward to the shared UI bindings.
+     * Coherent sanitized folder snapshot: the folder state plus persistence/blocked/notice indicators are published
+     * together on a background thread only after folder actions and persistence settle. Main/UI observes this flow
+     * instead of reading settings locks during composition.
      */
-    val folderState: StateFlow<FolderState> = downloads.state
+    private val _folderSnapshot = MutableStateFlow(DesktopFolderSnapshot(folder = downloads.state.value.folder))
+    internal val folderSnapshot: StateFlow<DesktopFolderSnapshot> = _folderSnapshot.asStateFlow()
+
+    /** Backwards-compatible sanitized folder state view; the root path is never included. */
+    val folderState: StateFlow<FolderState> = _folderSnapshot
         .map { it.folder }
         .distinctUntilChanged()
-        .stateIn(graphScope, SharingStarted.Eagerly, downloads.state.value.folder)
+        .stateIn(graphScope, SharingStarted.Eagerly, _folderSnapshot.value.folder)
 
-    /**
-     * True while the active music folder is usable only for this process (protection/persistence failed, or no
-     * persistent settings store exists for this graph/smoke configuration).
-     */
-    val folderSessionOnly: Boolean
-        get() = folderSettings?.sessionOnly == true ||
-            (folderSettings == null && downloads.state.value.folder.status != FolderStatus.NONE)
+    /** Snapshot-backed getters (no settings lock acquisition). */
+    val folderSessionOnly: Boolean get() = _folderSnapshot.value.sessionOnly
+    val folderNotice: String? get() = _folderSnapshot.value.notice
+    val folderBlocked: Boolean get() = _folderSnapshot.value.blocked
 
-    /** Localized folder settings notice (session-only/save/clear failure); never contains a path. */
-    val folderNotice: String? get() = folderSettings?.notice
+    private val folderMutationLock = Mutex()
+    private val folderPublishLock = Any()
+    private val folderMutationActive = AtomicBoolean(false)
+    @Volatile private var ignoreInvalidRootNotice = false
+    @Volatile private var folderNoticeOverride: String? = null
+    @Volatile private var networkFallbackOverride: Boolean? = null
+    private var folderObserver: Job? = null
 
-    /** True while persisted folder settings are blocked and require an explicit choose/clear action. */
-    val folderBlocked: Boolean get() = folderSettings?.blocked == true
+    /** Invoked exactly once when shutdown starts so owners can dismiss modal picker requests immediately. */
+    @Volatile internal var onShutdownStart: (() -> Unit)? = null
+
+    private fun computeFolderSnapshot(): DesktopFolderSnapshot {
+        val settings = folderSettings
+        val state = downloads.state.value.folder
+        val sessionOnly = settings?.sessionOnly == true ||
+            (settings == null && state.status != FolderStatus.NONE)
+        val blocked = settings?.blocked == true || state.status == FolderStatus.BLOCKED
+        val lastError = settings?.lastError
+        val notice = folderNoticeOverride ?: if (ignoreInvalidRootNotice && lastError == FolderSettingsError.INVALID_ROOT) {
+            null
+        } else {
+            settings?.notice
+        }
+        val fallback = networkFallbackOverride ?: state.networkFallback
+        return DesktopFolderSnapshot(
+            folder = state.copy(networkFallback = fallback),
+            sessionOnly = sessionOnly,
+            notice = notice,
+            blocked = blocked,
+        )
+    }
+
+    private fun publishFolderSnapshot() {
+        val next = runCatching { computeFolderSnapshot() }.getOrElse { _folderSnapshot.value }
+        synchronized(folderPublishLock) {
+            if (_folderSnapshot.value != next) _folderSnapshot.value = next
+        }
+    }
+
+    /** Serializes folder actions and publishes only the post-persistence coherent snapshot. */
+    private suspend fun runFolderAction(block: suspend () -> Unit) = folderMutationLock.withLock {
+        folderMutationActive.set(true)
+        try {
+            block()
+        } finally {
+            folderMutationActive.set(false)
+            publishFolderSnapshot()
+        }
+    }
+
+    suspend fun selectMusicFolder(root: Path) = runFolderAction {
+        ignoreInvalidRootNotice = false
+        folderNoticeOverride = null
+        networkFallbackOverride = null
+        downloads.selectMusicFolder(root)
+        downloads.awaitIdle()
+    }
+
+    suspend fun clearMusicFolder() = runFolderAction {
+        ignoreInvalidRootNotice = false
+        folderNoticeOverride = null
+        networkFallbackOverride = null
+        downloads.clearMusicFolder()
+        downloads.awaitIdle()
+    }
+
+    suspend fun rescanMusicFolder() = runFolderAction {
+        downloads.rescanMusicFolder()
+        downloads.awaitIdle()
+    }
+
+    suspend fun setFolderNetworkFallback(enabled: Boolean) = runFolderAction {
+        ignoreInvalidRootNotice = false
+        folderNoticeOverride = null
+        networkFallbackOverride = null
+        val settings = folderSettings
+        downloads.setFolderNetworkFallback(enabled)
+        downloads.awaitIdle()
+        if (settings != null) {
+            val folderBlob = prefs.get(DesktopFolderSettings.KEY_FOLDER)
+            val persistedEnabled = prefs.get(DesktopFolderSettings.KEY_NETWORK) == "1"
+            val stateNow = downloads.state.value.folder
+            val configured = folderBlob != null && stateNow.status != FolderStatus.NONE
+            if (configured) {
+                if (enabled && !persistedEnabled) {
+                    // Persistence failed: restore the in-memory toggle to the persisted consent and surface the
+                    // settings failure instead of leaving the optimistic value on screen.
+                    val failureNotice = if (settings.lastError != null) settings.notice else null
+                    if (stateNow.networkFallback) {
+                        downloads.setFolderNetworkFallback(false)
+                        downloads.awaitIdle()
+                    }
+                    folderNoticeOverride = failureNotice
+                    networkFallbackOverride = false
+                } else if (!enabled && persistedEnabled) {
+                    // Withdrawal must not depend on the root being reachable right now (e.g. unplugged drive).
+                    val wrote = runCatching {
+                        prefs.putBatch(mapOf(DesktopFolderSettings.KEY_NETWORK to "0"))
+                    }.getOrDefault(false)
+                    if (wrote) {
+                        if (settings.lastError == FolderSettingsError.INVALID_ROOT) {
+                            ignoreInvalidRootNotice = true
+                        }
+                    } else {
+                        // Could not withdraw consent: reflect the persisted value and keep the failure notice.
+                        networkFallbackOverride = true
+                    }
+                }
+            }
+        }
+    }
 
     /** Artist summary/preview lookup through the graph's single metadata enricher. */
     internal suspend fun previewArtist(artistId: String): TrackArtist? = metadataEnricher.preview(artistId)
@@ -260,6 +412,9 @@ class DesktopGraph private constructor(
     /** True once the independent cleanup job has completed (regardless of whether it succeeded). */
     internal val isShutdownFinished: Boolean get() = synchronized(shutdownLock) { shutdownComplete }
 
+    /** True as soon as shutdown has been requested (before cleanup completes). */
+    internal val shutdownInProgress: Boolean get() = isShuttingDown()
+
     init {
         player.onAudioDeviceError = { code -> onAudioDeviceError(code) }
         player.onDecoderFailure = { format -> requestDecoderReprobe(format) }
@@ -294,11 +449,23 @@ class DesktopGraph private constructor(
                 }
             }
         }
-        // OFFLINE_DOWNLOADS follows storage initialization and real playback availability.
+        // OFFLINE_DOWNLOADS follows storage initialization, folder availability and real playback availability.
         downloadsObserver = backgroundScope.launch {
-            downloads.initState.collect {
+            combine(
+                downloads.initState,
+                folderState.map { it.status }.distinctUntilChanged(),
+            ) { _, _ -> Unit }.collect {
                 if (!isShuttingDown()) publishCapabilities()
             }
+        }
+        // Coherent folder snapshot observer: settings locks are only touched on this background collector.
+        folderObserver = backgroundScope.launch {
+            downloads.state
+                .map { it.folder }
+                .distinctUntilChanged()
+                .collect {
+                    if (!folderMutationActive.get() && !isShuttingDown()) publishFolderSnapshot()
+                }
         }
         // EQUALIZER / device state changes from the serialized audio controller.
         audioSettingsObserver = backgroundScope.launch {
@@ -495,13 +662,14 @@ class DesktopGraph private constructor(
         publishCapabilities()
     }
 
-    /** Live OFFLINE_DOWNLOADS state: storage initialization + real playback availability + decoder snapshot. */
+    /** Live OFFLINE_DOWNLOADS state: storage initialization + folder availability + playback + decoder snapshot. */
     private fun currentDownloadsState(): FeatureState = downloadsCapabilityState(
         init = downloads.initState.value,
         engineUnavailableReason = (engine as? UnavailableAudioEngine)?.reason,
         deviceErrorCode = deviceErrorCode,
         mask = decoderMaskFlow.value,
         adapterAvailable = decoderAdapterAvailable && engine !is UnavailableAudioEngine,
+        folderStatus = _folderSnapshot.value.folder.status,
     )
 
     /**
@@ -874,6 +1042,7 @@ class DesktopGraph private constructor(
             shutdownLaunchOnce.compareAndSet(false, true)
         }
         if (!launch) return
+        runCatching { onShutdownStart?.invoke() }
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             val ok = try {
                 withContext(NonCancellable) { runCleanup() }
@@ -923,6 +1092,8 @@ class DesktopGraph private constructor(
         sleepObserver = null
         joinObserver("downloads_observer", downloadsObserver)
         downloadsObserver = null
+        joinObserver("folder_observer", folderObserver)
+        folderObserver = null
         joinObserver("sync_status_observer", syncStatusObserver)
         syncStatusObserver = null
         joinObserver("audio_settings_observer", audioSettingsObserver)
@@ -1150,7 +1321,7 @@ class DesktopGraph private constructor(
             recordFailure("capabilities reset", t)
         }
         try {
-            releaseHttpClient()
+            if (ownsHttpClientLease) releaseHttpClient() else http.close()
         } catch (t: Throwable) {
             recordFailure("releaseHttpClient", t)
         }
@@ -1259,6 +1430,8 @@ class DesktopGraph private constructor(
             decoderAdapterAvailable: ((AudioEngine) -> Boolean)? = null,
             decoderCapabilityProvider: ((AudioEngine) -> DecoderCapabilitySnapshot)? = null,
             folderSecretProtector: SecretProtector? = null,
+            httpClientFactory: (() -> HttpClient)? = null,
+            playerConfigurator: ((Player) -> Unit)? = null,
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -1284,6 +1457,7 @@ class DesktopGraph private constructor(
                     null
                 }
             }
+            if (!smoke) scrubDownloadsArtworkFromPendingResume(prefs)
             // Smoke never opens a broker socket, even if a profile/env happens to configure one.
             val resolvedConnect = if (smoke) DesktopConnectConfig.Disabled else (connectConfig ?: DesktopConnectConfig.resolve(prefs))
             val capabilities = CapabilityRegistry()
@@ -1305,8 +1479,10 @@ class DesktopGraph private constructor(
                 else -> { engineArg -> probeDesktopDecoderCapability(engineArg) }
             }
 
-            // Shared OkHttp client (no disk cache) with owner reference counting; released on shutdown.
-            val http = acquireHttpClient()
+            // Shared OkHttp client (no disk cache) with owner reference counting; released on shutdown. Tests may
+            // inject a guarded/counting client through httpClientFactory; the graph then owns/closes that client.
+            val http = if (httpClientFactory != null) httpClientFactory.invoke() else acquireHttpClient()
+            val ownsHttpClientLease = httpClientFactory == null
             var createdEngine: AudioEngine? = null
             var createdSession: DesktopConnectSession? = null
             var createdDownloads: DesktopDownloads? = null
@@ -1462,6 +1638,7 @@ class DesktopGraph private constructor(
                     }
                     createdPlayer = p
                 }
+                playerConfigurator?.invoke(player)
                 // One metadata enricher wired to the shared catalog/session; attached before the first open/restore.
                 val enricher = DesktopTrackEnricher(
                     scope = graphScope,
@@ -1588,6 +1765,7 @@ class DesktopGraph private constructor(
                     decoderCapabilityProvider = capabilityProvider,
                     metadataEnricher = enricher,
                     folderSettings = folderSettings,
+                    ownsHttpClientLease = ownsHttpClientLease,
                 )
                 graphForDecoderFailures = graph
                 return graph
@@ -1662,7 +1840,7 @@ class DesktopGraph private constructor(
                         }
                     }
                 }
-                runCatching { releaseHttpClient() }
+                if (ownsHttpClientLease) runCatching { releaseHttpClient() } else runCatching { http.close() }
                 throw t
             }
         }
@@ -1774,6 +1952,7 @@ class DesktopGraph private constructor(
             deviceErrorCode: Int?,
             mask: Int = WEBM_OPUS,
             adapterAvailable: Boolean = false,
+            folderStatus: FolderStatus = FolderStatus.NONE,
         ): FeatureState {
             val ru = Lang.isRu
             return when {
@@ -1791,6 +1970,24 @@ class DesktopGraph private constructor(
                     ReasonCode.HARDWARE_MISSING,
                     audioEngineDeviceErrorMessage(deviceErrorCode),
                 )
+                folderStatus == FolderStatus.UNAVAILABLE || folderStatus == FolderStatus.BLOCKED -> {
+                    val detail = if (!adapterAvailable) {
+                        "Local WebM/Opus"
+                    } else {
+                        desktopSupportedDetail(mask).ifBlank {
+                            tr("Нет поддерживаемых форматов", "No supported formats")
+                        }
+                    }
+                    FeatureState.Degraded(
+                        reasonCode = ReasonCode.IO_ERROR,
+                        message = if (ru) {
+                            "Папка музыки недоступна; сохранённые копии остаются доступны"
+                        } else {
+                            "Music folder is unavailable; saved copies remain available"
+                        },
+                        fallbackDetail = detail,
+                    )
+                }
                 !adapterAvailable -> FeatureState.Ready("Local WebM/Opus")
                 desktopBaselineComplete(mask) -> FeatureState.Ready(desktopSupportedDetail(mask))
                 else -> {

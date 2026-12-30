@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.MouseButton
@@ -26,6 +27,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.text.font.FontFamily
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +55,7 @@ class DesktopDownloadControlsTest {
         val smartCalls = mutableListOf<Boolean>()
         val removed = mutableListOf<String>()
         var refreshCalls = 0
+        var autoApplyMaxBytes = true
 
         override fun refreshStorage() { refreshCalls++ }
         override fun smart(enabled: Boolean) {
@@ -61,7 +64,7 @@ class DesktopDownloadControlsTest {
         }
         override fun setMaxBytes(bytes: Long) {
             maxBytesCalls.add(bytes)
-            mutable.value = mutable.value.copy(maxBytes = bytes)
+            if (autoApplyMaxBytes) mutable.value = mutable.value.copy(maxBytes = bytes)
         }
         override fun save(songs: List<Song>, group: String, title: String) = Unit
         override fun remove(id: String) { removed.add(id) }
@@ -204,6 +207,62 @@ class DesktopDownloadControlsTest {
                     .assertTextEquals(smartTargetLabel(smartTargetMiB(committed)))
                 waitForIdle()
                 assertEquals(1, fake.maxBytesCalls.size, "recomposition must not re-commit")
+            }
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun sliderReconcilesDelayedRejectedAndSupersededWrites() {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            runDesktopComposeUiTest(width = 900, height = 1400) {
+                val fake = newFake()
+                fake.autoApplyMaxBytes = false
+                setContent {
+                    DownloadTestTheme {
+                        Box(Modifier.fillMaxSize()) {
+                            DesktopDownloadSettings(fake, folder = null)
+                        }
+                    }
+                }
+                waitForIdle()
+                val slider = onNodeWithTag("desktop-smart-target")
+
+                // Delayed write: UI reconciles to authoritative state until the host accepts the value.
+                slider.performSemanticsAction(SemanticsActions.SetProgress) { it(1024f) }
+                waitForIdle()
+                assertEquals(listOf(1_073_741_824L), fake.maxBytesCalls)
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("500 МиБ")
+                fake.mutable.value = fake.mutable.value.copy(maxBytes = 1_073_741_824L)
+                waitForIdle()
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("1 ГиБ")
+
+                // Rejected write: authoritative state never changes; no uncommitted value remains stuck.
+                slider.performSemanticsAction(SemanticsActions.SetProgress) { it(2048f) }
+                waitForIdle()
+                assertEquals(2, fake.maxBytesCalls.size)
+                assertEquals(2_147_483_648L, fake.maxBytesCalls.last())
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("1 ГиБ")
+
+                // Superseded/delayed writes reconcile through every authoritative update to the final value.
+                slider.performSemanticsAction(SemanticsActions.SetProgress) { it(5120f) }
+                waitForIdle()
+                assertEquals(3, fake.maxBytesCalls.size)
+                assertEquals(5_368_709_120L, fake.maxBytesCalls.last())
+                fake.mutable.value = fake.mutable.value.copy(maxBytes = 2_147_483_648L)
+                waitForIdle()
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("2 ГиБ")
+                fake.mutable.value = fake.mutable.value.copy(maxBytes = 5_368_709_120L)
+                waitForIdle()
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("5 ГиБ")
+
+                // Later external changes are never blocked by an old pending commit.
+                fake.mutable.value = fake.mutable.value.copy(maxBytes = 500L * mib)
+                waitForIdle()
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("500 МиБ")
             }
         } finally {
             Lang.set(previous)

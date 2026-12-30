@@ -2,10 +2,14 @@ package win.milmanart.xmusic.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
@@ -17,13 +21,21 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.annotation.DelicateCoilApi
+import coil3.network.ktor3.KtorNetworkFetcherFactory
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.okhttp.OkHttp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicInteger
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
@@ -41,13 +53,16 @@ import win.milmanart.xmusic.player.FolderStatus
 import win.milmanart.xmusic.player.HostDeviceKind
 import win.milmanart.xmusic.player.OfflineFile
 import win.milmanart.xmusic.player.OfflineList
+import win.milmanart.xmusic.personalization.AnalyticsEvent
+import win.milmanart.xmusic.personalization.Telemetry
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.player.PlayerUi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-@OptIn(ExperimentalTestApi::class)
+@OptIn(ExperimentalTestApi::class, DelicateCoilApi::class)
 class OfflineLibraryUiTest {
     private val alpha = Song("vid-off-a", "Alpha Song", listOf("Artist Alpha"), listOf("UCa"), durationMs = 120_000)
     private val beta = Song("vid-off-b", "Beta Song", listOf("Artist Beta"), listOf("UCb"), durationMs = 130_000)
@@ -186,14 +201,14 @@ class OfflineLibraryUiTest {
             waitForIdle()
             assertEquals(listOf(beta.videoId), downloads.removed)
 
-            // All filter: clicking an available row keeps the visible list order and PC downloads context.
+            // All filter: unavailable rows are excluded from playback; the clicked row maps into the playable list.
             onNodeWithText("Gamma Song").performClick()
             waitUntil(timeoutMillis = 5_000) {
                 player.ui.value.queueContext == "downloads" &&
                     player.ui.value.queue.map { it.videoId } ==
-                    listOf(alpha.videoId, beta.videoId, gamma.videoId, delta.videoId)
+                    listOf(alpha.videoId, gamma.videoId, delta.videoId)
             }
-            assertEquals(2, player.ui.value.index)
+            assertEquals(1, player.ui.value.index)
 
             // Smart filter: only non-manual rows (Beta unavailable + Delta available).
             onNodeWithText("Умные загрузки").performClick()
@@ -206,16 +221,16 @@ class OfflineLibraryUiTest {
             onNodeWithText("Beta Song").performClick()
             waitForIdle()
             assertEquals(
-                listOf(alpha.videoId, beta.videoId, gamma.videoId, delta.videoId),
+                listOf(alpha.videoId, gamma.videoId, delta.videoId),
                 player.ui.value.queue.map { it.videoId },
                 "clicking unavailable smart row must not change the queue",
             )
             onNodeWithText("Delta Song").performClick()
             waitUntil(timeoutMillis = 5_000) {
                 player.ui.value.queueContext == "downloads" &&
-                    player.ui.value.queue.map { it.videoId } == listOf(beta.videoId, delta.videoId)
+                    player.ui.value.queue.map { it.videoId } == listOf(delta.videoId)
             }
-            assertEquals(1, player.ui.value.index)
+            assertEquals(0, player.ui.value.index)
 
             // Group filter: group order is preserved and maps the clicked row to its filtered index.
             onNodeWithText("Road Trip").performClick()
@@ -287,7 +302,7 @@ class OfflineLibraryUiTest {
             waitUntil(timeoutMillis = 5_000) {
                 player.ui.value.queueContext == "downloads" &&
                     player.ui.value.queue.map { it.videoId } ==
-                    listOf(alpha.videoId, beta.videoId, gamma.videoId, delta.videoId)
+                    listOf(alpha.videoId, gamma.videoId, delta.videoId)
             }
             assertEquals(0, player.ui.value.index)
 
@@ -307,12 +322,179 @@ class OfflineLibraryUiTest {
             onNodeWithText("Delta Song").performClick()
             waitUntil(timeoutMillis = 5_000) {
                 player.ui.value.queueContext == "downloads" &&
-                    player.ui.value.index == 3 &&
+                    player.ui.value.index == 2 &&
                     player.ui.value.queue.map { it.videoId } ==
-                    listOf(alpha.videoId, beta.videoId, gamma.videoId, delta.videoId)
+                    listOf(alpha.videoId, gamma.videoId, delta.videoId)
             }
-            assertEquals(3, player.ui.value.index)
+            assertEquals(2, player.ui.value.index)
         } finally {
+            runBlocking { player.shutdown() }
+            http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun downloadsRowsAndPlaybackNeverRequestRemoteArtworkFromColdCoilCache() = runDesktopComposeUiTest(
+        width = 1000,
+        height = 900,
+    ) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val requests = AtomicInteger()
+        val countingHttp = HttpClient(OkHttp) {
+            engine {
+                addInterceptor { _ ->
+                    requests.incrementAndGet()
+                    throw java.io.IOException("offline artwork guard")
+                }
+            }
+        }
+        SingletonImageLoader.setUnsafe { context ->
+            ImageLoader.Builder(context)
+                .components { add(KtorNetworkFetcherFactory(httpClient = { countingHttp })) }
+                .build()
+        }
+        val http = HttpClient().apply { close() }
+        val player = Player(InnerTube(http), http, OfflineTestEngine(), hostDeviceKind = HostDeviceKind.PC)
+        val state = downloadsState()
+        val withThumbs = state.copy(
+            saved = state.saved.map { row ->
+                row.copy(song = row.song.copy(thumb = "https://offline.invalid/thumb-${row.song.videoId}.jpg"))
+            },
+        )
+        val downloads = FakeDownloads(withThumbs)
+        player.downloads = downloads
+        val cache = PageCache().apply { libraryTab = 1 }
+        val desktop = desktopBindings()
+        try {
+            var showControl by mutableStateOf(true)
+            setContent {
+                OfflineLibraryTheme {
+                    if (showControl) {
+                        Art("https://offline.invalid/control.jpg", Modifier.size(24.dp), 0.dp)
+                    } else {
+                        CompositionLocalProvider(
+                            LocalChrome provides ChromeState(),
+                            LocalWindowLayout provides WindowLayout.EXPANDED,
+                            LocalDesktopPlaybackUi provides DesktopPlaybackUi(desktop, openSound = {}),
+                            LocalUriHandler provides object : UriHandler {
+                                override fun openUri(uri: String) = Unit
+                            },
+                        ) {
+                            Box(Modifier.fillMaxSize()) {
+                                LibraryPage(
+                                    cache = cache,
+                                    yt = InnerTube(http),
+                                    ytSignedIn = true,
+                                    player = player,
+                                    ui = PlayerUi(),
+                                    open = {},
+                                    onOpenArtist = { _, _ -> },
+                                    downloadsEnabled = true,
+                                    onDesktopAccount = {},
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            // Prove the Coil HTTP instrumentation is live, then clear the cold cache before Downloads renders.
+            waitUntil(timeoutMillis = 5_000) { requests.get() >= 1 }
+            runBlocking { delay(150) }
+            waitForIdle()
+            val baseline = requests.get()
+            runOnUiThread { showControl = false }
+            waitForIdle()
+            runBlocking { delay(250) }
+            waitForIdle()
+            assertEquals(baseline, requests.get(), "Downloads rows must not request remote thumbnails")
+            onNodeWithText("Beta Song").assertExists()
+            onNodeWithText("Gamma Song").assertExists()
+
+            onNodeWithText("Gamma Song").performClick()
+            waitUntil(timeoutMillis = 5_000) {
+                player.ui.value.queueContext == "downloads" &&
+                    player.ui.value.queue.map { it.videoId } ==
+                    listOf(alpha.videoId, gamma.videoId, delta.videoId)
+            }
+            assertTrue(
+                player.ui.value.queue.all { it.thumb == null },
+                "playback queue must carry no remote artwork URLs: ${player.ui.value.queue.map { it.thumb }}",
+            )
+            assertTrue(player.ui.value.current?.thumb == null)
+            assertEquals(baseline, requests.get(), "downloads-context playback must not fetch artwork")
+        } finally {
+            SingletonImageLoader.reset()
+            countingHttp.close()
+            runBlocking { player.shutdown() }
+            http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun downloadsFilterTelemetryUsesOnlyFixedCategories() = runDesktopComposeUiTest(width = 1000, height = 900) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val http = HttpClient().apply { close() }
+        val player = Player(InnerTube(http), http, OfflineTestEngine(), hostDeviceKind = HostDeviceKind.PC)
+        val downloads = FakeDownloads(downloadsState())
+        player.downloads = downloads
+        val cache = PageCache().apply { libraryTab = 1 }
+        val desktop = desktopBindings()
+        val events = mutableListOf<AnalyticsEvent>()
+        Telemetry.install(Telemetry.Config(writer = { events.add(it) }))
+        try {
+            setContent {
+                OfflineLibraryTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides ChromeState(),
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                        LocalDesktopPlaybackUi provides DesktopPlaybackUi(desktop, openSound = {}),
+                        LocalUriHandler provides object : UriHandler {
+                            override fun openUri(uri: String) = Unit
+                        },
+                    ) {
+                        Box(Modifier.fillMaxSize()) {
+                            LibraryPage(
+                                cache = cache,
+                                yt = InnerTube(http),
+                                ytSignedIn = true,
+                                player = player,
+                                ui = PlayerUi(),
+                                open = {},
+                                onOpenArtist = { _, _ -> },
+                                downloadsEnabled = true,
+                                onDesktopAccount = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText("Road Trip").performClick()
+            waitForIdle()
+            onNodeWithText("Умные загрузки").performClick()
+            waitForIdle()
+            onNodeWithText("Все · 0 МБ").performClick()
+            waitForIdle()
+            val filters = events.filter { it.type == "download_filter" }
+            assertEquals(listOf("group", "smart", "all"), filters.map { it.label })
+            for (event in filters) {
+                assertTrue(event.label in setOf("all", "smart", "group"))
+                val payload = event.payloadJson.orEmpty()
+                assertFalse(payload.contains("Road Trip"), "group title leaked: $payload")
+                assertFalse(payload.contains("group-1"), "group key leaked: $payload")
+                assertTrue(
+                    payload.contains("\"from\":\"all\"") ||
+                        payload.contains("\"from\":\"smart\"") ||
+                        payload.contains("\"from\":\"group\""),
+                    "payload must use fixed categories only: $payload",
+                )
+            }
+        } finally {
+            Telemetry.uninstall()
             runBlocking { player.shutdown() }
             http.close()
             Lang.set(previous)
