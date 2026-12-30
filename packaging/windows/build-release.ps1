@@ -204,6 +204,7 @@ if (-not $SkipLauncherBuild) {
         $ctest = (Get-Command ctest.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
         if ($null -eq $ctest) { $ctest = Get-Command ctest -ErrorAction SilentlyContinue | Select-Object -First 1 }
         if ($null -eq $ctest) { Fail "ctest was not found in PATH" }
+        # Runs launcher_tests and installer_tests plus the remaining native CTest targets.
         & $ctest.Source --test-dir $launcherBuild -C $Configuration --output-on-failure
         if ($LASTEXITCODE -ne 0) { Fail "launcher/installer core tests failed" }
     }

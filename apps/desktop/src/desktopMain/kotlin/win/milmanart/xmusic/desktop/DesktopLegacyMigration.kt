@@ -314,7 +314,7 @@ internal object DesktopLegacyMigration {
             return LegacyWipeResult(ok = false, error = "backup manifest does not match this legacy source")
         }
         val sourceTree = runCatching { scanPlainTree(sourceAbs) }.getOrNull()
-            ?: return LegacyWipeResult(ok = false, error = "legacy source contains links or exceeds bounds")
+            ?: return LegacyWipeResult(ok = false, error = "legacy source is unavailable or locked, contains links, or exceeds bounds")
         val backupTree = runCatching { scanPlainTree(backupAbs, allowedExtraFile = MANIFEST_FILE_NAME) }.getOrNull()
             ?: return LegacyWipeResult(ok = false, error = "backup contains links or exceeds bounds")
         val manifestSnapshot = snapshotFromManifest(manifest)
