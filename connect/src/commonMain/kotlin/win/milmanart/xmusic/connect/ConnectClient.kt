@@ -174,6 +174,8 @@ class ConnectClient(
     private val playbackMetadata = MutableStateFlow(false)
     val supportsPlaybackMetadata: Boolean get() = playbackMetadata.value
     private val pendingAuth = MutableStateFlow<PendingAuth?>(null)
+    /** Auth picked up by runLoopLocked and currently blocked on the broker; cancellable by signOut/close. */
+    private var activeAuth: PendingAuth? = null
     private var authSeq = 0L
     /** Incremented for every local sign-out; an in-flight auth session must never persist after a newer epoch. */
     @Volatile
@@ -1039,6 +1041,7 @@ class ConnectClient(
             val auth = platformLocked(closeLock) {
                 val a = pendingAuth.value
                 pendingAuth.value = null
+                activeAuth = a
                 a
             }
             val token = withLock { deviceToken }
@@ -1097,6 +1100,8 @@ class ConnectClient(
                 }
                 setError(e)
                 failAuth(auth, e)
+            } finally {
+                platformLocked(closeLock) { if (activeAuth === auth) activeAuth = null }
             }
 
             if (!started.value || loopGeneration != gen) break
@@ -1703,12 +1708,16 @@ class ConnectClient(
 
     private fun cancelPendingAuth(code: String, message: String) {
         val pending = platformLocked(closeLock) {
-            val cur = pendingAuth.value
+            val queued = pendingAuth.value
             pendingAuth.value = null
-            cur
+            val running = activeAuth
+            activeAuth = null
+            listOfNotNull(queued, running)
         }
-        if (pending != null && !pending.result.isCompleted) {
-            pending.result.complete(Result.failure(ConnectException(code, message)))
+        for (p in pending) {
+            if (!p.result.isCompleted) {
+                p.result.complete(Result.failure(ConnectException(code, message)))
+            }
         }
     }
 
