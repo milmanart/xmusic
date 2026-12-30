@@ -138,7 +138,7 @@ class XcoreHostSource internal constructor(
         return synchronized(lock) {
             val start = from.coerceAtLeast(0L)
             val h = handle
-            if (h == 0L || closed || to < start) return@synchronized start
+            if (h == 0L || closed || to <= start) return@synchronized start
             val result = runCatching { bridge.decode(h, start, to) }.getOrDefault(start)
             result.coerceIn(start, to)
         }

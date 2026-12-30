@@ -113,7 +113,8 @@ class RtcLinkDesktopTest {
         val link = DesktopRtcLink(launcher, fastConfig(), {}, { listOf("10.0.0.5") })
         val offer = withTimeout(2_000) { link.offer() }
         // 192.168.1.5 is not on a local 10.0.0.0/24 interface, so the host candidate line is dropped.
-        assertFalse(offer.contains("192.168.1.5"))
+        // (The SDP origin line may still carry the worker-reported address; only candidate lines are filtered.)
+        assertFalse(offer.lines().any { it.startsWith("a=candidate:") && it.contains("192.168.1.5") })
         val worker = launcher.processes.single()
         // Local ICE host candidate from the worker is dropped for the same reason; gathering end still flows.
         val ice = withTimeout(1_000) { link.localIce.first() }
