@@ -1,0 +1,601 @@
+package win.milmanart.xmusic.desktop
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.HostInfo
+import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.offload.IceCand
+import win.milmanart.xmusic.offload.IceFilter
+import win.milmanart.xmusic.offload.LinkState
+import win.milmanart.xmusic.offload.RtcAnswerer
+import win.milmanart.xmusic.offload.createRtcAnswerer
+import win.milmanart.xmusic.offload.host.AnswererHostLink
+import win.milmanart.xmusic.offload.host.FocusHostCore
+import win.milmanart.xmusic.offload.host.HostLink
+import win.milmanart.xmusic.offload.host.HostSeparator
+import win.milmanart.xmusic.offload.host.HostSourceFactory
+import win.milmanart.xmusic.offload.host.HostTiming
+import win.milmanart.xmusic.offload.host.XcoreHostSourceFactory
+import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.ui.FocusHostUi
+import win.milmanart.xmusic.xlog
+import kotlin.math.round
+import kotlin.concurrent.Volatile
+
+/** Backend contract of local Focus used by the desktop host controller (injectable fake in tests). */
+interface DesktopFocusHostBackend {
+    val capabilityStates: StateFlow<Map<FeatureKey, FeatureState>>
+    val hostModelReady: Boolean
+    val hostModelId: String
+    val hostModelVersion: String
+    val hostBackendLabel: String
+    suspend fun refreshCapability()
+    suspend fun separateForHost(window: ShortArray, out: ShortArray, ahead: () -> Long): Boolean
+}
+
+/** Pure host capability policy (spec B4/B4-5) shared with the broker `caps` contract. */
+internal object DesktopFocusHostCapsPolicy {
+    const val BUSY_LOAD = 0.9
+
+    fun roundLoad(load: Double): Double = round(load.coerceIn(0.0, 1.0) * 20.0) / 20.0
+
+    fun available(enabled: Boolean, modelReady: Boolean, rtcReady: Boolean, load: Double): Boolean =
+        enabled && modelReady && rtcReady && load < BUSY_LOAD
+}
+
+/** Path-free snapshot of host readiness used by capabilities and diagnostics. */
+data class DesktopFocusHostCaps(
+    val enabled: Boolean = false,
+    val supported: Boolean = false,
+    val modelReady: Boolean = false,
+    val rtcReady: Boolean = true,
+    val load: Double = 0.0,
+    val available: Boolean = false,
+    val busy: Boolean = false,
+)
+
+/** Path-free host diagnostics (no SDP/ICE/addresses/audio bytes/filesystem paths). */
+data class DesktopFocusHostDiagnostics(
+    val enabled: Boolean = false,
+    val modelReady: Boolean = false,
+    val rtcReady: Boolean = true,
+    val load: Double = 0.0,
+    val available: Boolean = false,
+    val busy: Boolean = false,
+    val peers: Int = 0,
+    val jobsActive: Int = 0,
+    val lastError: String = "",
+) {
+    fun lines(): List<String> = listOf(
+        "Focus host: enabled=$enabled modelReady=$modelReady rtcReady=$rtcReady load=$load " +
+            "available=$available busy=$busy peers=$peers jobsActive=$jobsActive " +
+            "lastError=${lastError.ifBlank { "none" }}",
+    )
+}
+
+/**
+ * Desktop Focus host: owns one [FocusHostCore] (shared with local Focus through [DesktopFocusHostBackend]),
+ * answers WebRTC offers through [RtcAnswerer]/[AnswererHostLink] and publishes truthful host caps/capabilities.
+ * The host works without local playback ([playerProvider] may return null); role takeover from the broker
+ * (`host.release`) disables hosting and updates caps; separator/worker failures degrade the capability and
+ * leave the local Focus path on dry/original audio.
+ */
+class DesktopFocusHostController(
+    private val scope: CoroutineScope,
+    private val prefs: Prefs,
+    private val backend: DesktopFocusHostBackend?,
+    private val connectProvider: () -> ConnectClient? = { null },
+    private val playerProvider: () -> Player? = { null },
+    private val clock: () -> Long = { Platform.monoMs() },
+    private val sourceFactory: HostSourceFactory = XcoreHostSourceFactory,
+    private val timing: HostTiming = HostTiming(),
+    private val answererFactory: () -> RtcAnswerer? = { runCatching { createRtcAnswerer() }.getOrNull() },
+    /** Test seam replacing `connectProvider().updateCaps(hostTakeover)`. */
+    internal val capsUpdater: ((Boolean) -> Unit)? = null,
+    private val log: (String) -> Unit = { xlog("focusHost: $it") },
+    private val runLoops: Boolean = true,
+    private val capsRefreshMs: Long = 5_000L,
+) : AutoCloseable {
+    /** Playback availability for the broker `playback` cap (set by DesktopGraph from its live engine state). */
+    @Volatile var playbackAvailable: () -> Boolean = { true }
+
+    val modelId: String get() = backend?.hostModelId ?: "inst_hq_4"
+    val modelVersion: String get() = backend?.hostModelVersion.orEmpty()
+    val backendLabel: String get() = backend?.hostBackendLabel ?: "Unavailable"
+
+    private val lock = Any()
+    private val separator = object : HostSeparator {
+        override val model: String get() = modelId
+        override val device: String get() = backend?.hostBackendLabel ?: "Unavailable"
+
+        override suspend fun separate(window: ShortArray, out: ShortArray, ahead: () -> Long): Boolean {
+            val b = backend ?: return false
+            return b.separateForHost(window, out, ahead)
+        }
+    }
+
+    private val core = FocusHostCore(
+        scope = scope,
+        sourceFactory = sourceFactory,
+        separator = separator,
+        clock = clock,
+        log = log,
+        timing = timing,
+    )
+
+    val jobsActive: StateFlow<Int> = core.jobsActive
+    val load: Double get() = core.load()
+
+    @Volatile private var enabled: Boolean = prefs.get(PREF_HOST) == "1"
+    @Volatile private var rtcReady: Boolean = true
+    @Volatile private var started: Boolean = false
+    @Volatile private var closed: Boolean = false
+    private var backendCollector: Job? = null
+    private var capsLoop: Job? = null
+    @Volatile private var lastCapsSignature: String = ""
+    private val answerers = LinkedHashMap<String, Peer>()
+    private val pendingIce = HashMap<String, MutableList<PendingIce>>()
+    private val pendingFrom = HashMap<String, String>()
+    private var controllerGen = 0L
+
+    private data class PendingIce(val from: String, val candidate: String, val mid: String?, val index: Int)
+
+    private class Peer(
+        val sid: String,
+        val from: String,
+        val answerer: RtcAnswerer,
+        val iceJob: Job,
+        val stateJob: Job,
+    )
+
+    private val _ui = MutableStateFlow(FocusHostUi(enabled = enabled))
+    val ui: StateFlow<FocusHostUi> = _ui.asStateFlow()
+
+    private val _capsState = MutableStateFlow(DesktopFocusHostCaps(enabled = enabled))
+    val capsState: StateFlow<DesktopFocusHostCaps> = _capsState.asStateFlow()
+
+    private val _capabilityState = MutableStateFlow<FeatureState>(initialCapability())
+    val capabilityState: StateFlow<FeatureState> = _capabilityState.asStateFlow()
+
+    private val _diagnostics = MutableStateFlow(DesktopFocusHostDiagnostics(enabled = enabled))
+    val diagnostics: StateFlow<DesktopFocusHostDiagnostics> = _diagnostics.asStateFlow()
+
+    /** Idempotent app start: observes backend readiness and refreshes host caps while enabled. */
+    fun start() {
+        synchronized(lock) {
+            if (closed || started) return
+            started = true
+        }
+        val b = backend
+        if (b != null) {
+            backendCollector = scope.launch {
+                b.capabilityStates.collect {
+                    refreshAvailability()
+                }
+            }
+        }
+        if (runLoops) {
+            capsLoop = scope.launch(Dispatchers.Default) {
+                while (isActive && !closed) {
+                    delay(capsRefreshMs.coerceAtLeast(250L))
+                    if (closed) break
+                    refreshAvailability()
+                    if (enabled) pushCapsIfChanged()
+                }
+            }
+        }
+        refreshAvailability()
+        if (enabled) {
+            // A persisted host preference at startup asks without stealing the role from another device.
+            applyEnable(byUser = false, persist = false)
+        } else {
+            core.setAvailable(false)
+        }
+    }
+
+    /** Wires Connect signalling/caps callbacks for one connected client (called before client.start()). */
+    fun attachConnect(client: ConnectClient) {
+        client.onRtcHost = { msg -> scope.launch { onRtcHost(msg, client) } }
+        client.onHostRelease = { host -> scope.launch { handleRoleRelease(host) } }
+        client.capsProvider = { capsJson() }
+        refreshAvailability()
+    }
+
+    /** Detaches Connect callbacks so a closed session cannot deliver stale host events. */
+    fun detachConnect(client: ConnectClient?) {
+        if (client == null) return
+        runCatching { if (client.onRtcHost != null) client.onRtcHost = null }
+        runCatching { if (client.onHostRelease != null) client.onHostRelease = null }
+    }
+
+    fun enable(byUser: Boolean = true) = applyEnable(byUser = byUser, persist = true)
+
+    fun disable(byUser: Boolean = true) = applyDisable(byUser = byUser)
+
+    val isEnabled: Boolean get() = enabled
+
+    fun refreshAvailability() {
+        if (closed) return
+        val modelReady = backend?.hostModelReady == true
+        val c = connectProvider()?.ui?.value
+        val self = c?.deviceId
+        val other = c?.host
+            ?.takeIf { it.deviceId.isNotBlank() && it.deviceId != self }
+            ?.name
+            ?.takeIf { it.isNotBlank() }
+        val currentLoad = core.load()
+        synchronized(lock) {
+            val busy = currentLoad >= DesktopFocusHostCapsPolicy.BUSY_LOAD
+            val available = DesktopFocusHostCapsPolicy.available(enabled, modelReady, rtcReady, currentLoad)
+            val caps = DesktopFocusHostCaps(
+                enabled = enabled,
+                supported = modelReady,
+                modelReady = modelReady,
+                rtcReady = rtcReady,
+                load = DesktopFocusHostCapsPolicy.roundLoad(currentLoad),
+                available = available,
+                busy = busy,
+            )
+            _capsState.value = caps
+            _ui.value = FocusHostUi(
+                supported = modelReady || enabled,
+                enabled = enabled,
+                otherHostName = other,
+            )
+            _capabilityState.value = capabilityForLocked(caps)
+            _diagnostics.value = DesktopFocusHostDiagnostics(
+                enabled = enabled,
+                modelReady = modelReady,
+                rtcReady = rtcReady,
+                load = caps.load,
+                available = available,
+                busy = busy,
+                peers = core.peers,
+                jobsActive = core.jobsActive.value,
+                lastError = _diagnostics.value.lastError,
+            )
+        }
+        core.setAvailable(available)
+        if (enabled) {
+            val signature = capsJson().toString()
+            if (lastCapsSignature.isNotEmpty() && signature != lastCapsSignature) {
+                lastCapsSignature = signature
+                val updater = capsUpdater
+                if (updater != null) {
+                    runCatching { updater(false) }
+                } else {
+                    runCatching { connectProvider()?.updateCaps(hostTakeover = false) }
+                }
+            }
+        }
+    }
+
+    private fun initialCapability(): FeatureState = if (enabled) {
+        FeatureState.Unavailable(ReasonCode.MODEL_MISSING, "Focus host needs a verified Focus model")
+    } else {
+        FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER, "Focus host is turned off")
+    }
+
+    private fun capabilityForLocked(caps: DesktopFocusHostCaps): FeatureState {
+        if (!caps.enabled) {
+            return FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER, "Focus host is turned off")
+        }
+        if (!caps.modelReady) {
+            val local = backend?.capabilityStates?.value?.get(FeatureKey.FOCUS_LOCAL)
+            return when (local) {
+                is FeatureState.NeedsConsent -> FeatureState.NeedsConsent(
+                    local.summary.ifBlank { "Focus host needs a model" },
+                )
+                is FeatureState.Unavailable -> FeatureState.Unavailable(
+                    local.reasonCode,
+                    "Focus host needs a verified Focus model: ${local.message}",
+                )
+                else -> FeatureState.Unavailable(
+                    ReasonCode.MODEL_MISSING,
+                    "Focus host needs a verified Focus model",
+                )
+            }
+        }
+        if (!caps.rtcReady) {
+            return FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING, "RTC worker is unavailable for Focus host")
+        }
+        if (caps.busy) {
+            return FeatureState.Degraded(
+                reasonCode = ReasonCode.SERVICE_UNAVAILABLE,
+                message = "Focus host is busy",
+                fallbackDetail = backendLabel,
+            )
+        }
+        return FeatureState.Ready(backendLabel.ifBlank { "Focus host" })
+    }
+
+    private fun applyEnable(byUser: Boolean, persist: Boolean) {
+        if (closed) return
+        if (persist) prefs.put(PREF_HOST, "1")
+        synchronized(lock) { enabled = true }
+        refreshAvailability()
+        pushCaps(hostTakeover = byUser)
+        log("enabled (${if (byUser) "takeover" else "start"})")
+    }
+
+    private fun applyDisable(byUser: Boolean) {
+        val was = synchronized(lock) {
+            val prev = enabled
+            enabled = false
+            prev
+        }
+        prefs.put(PREF_HOST, null)
+        controllerGen++
+        synchronized(lock) {
+            pendingFrom.clear()
+            pendingIce.clear()
+            val sidList = answerers.keys.toList()
+            for (sid in sidList) detachLocked(sid)
+        }
+        core.closeAll()
+        refreshAvailability()
+        if (was || byUser) pushCaps(hostTakeover = false)
+        log("disabled")
+    }
+
+    /** `host.release` from the broker: the account's Focus host role moved to another device. */
+    internal fun handleRoleRelease(host: HostInfo?) {
+        if (!enabled) return
+        applyDisable(byUser = false)
+        val name = host?.name?.takeIf { it.isNotBlank() } ?: tr("другое устройство", "another device")
+        playerProvider()?.showToast(
+            tr("Хост Фокуса теперь «$name», здесь он выключен", "The Focus host is now \"$name\"; it is off here"),
+        )
+        log("role moved to another device")
+    }
+
+    fun capsJson(): JsonObject {
+        val modelReady = backend?.hostModelReady == true
+        val currentLoad = core.load()
+        val available = DesktopFocusHostCapsPolicy.available(enabled, modelReady, rtcReady, currentLoad)
+        return buildJsonObject {
+            put("playback", runCatching { playbackAvailable() }.getOrDefault(false))
+            put("gpu_host", enabled)
+            put("host_available", available)
+            put("host_load", DesktopFocusHostCapsPolicy.roundLoad(currentLoad))
+            put("npu", false)
+        }
+    }
+
+    private fun pushCaps(hostTakeover: Boolean) {
+        val updater = capsUpdater
+        if (updater != null) {
+            runCatching { updater(hostTakeover) }
+        } else {
+            runCatching { connectProvider()?.updateCaps(hostTakeover = hostTakeover) }
+        }
+        lastCapsSignature = capsJson().toString()
+    }
+
+    private fun pushCapsIfChanged() {
+        if (closed) return
+        refreshAvailability()
+        val json = capsJson()
+        val signature = json.toString()
+        if (signature != lastCapsSignature) {
+            lastCapsSignature = signature
+            val updater = capsUpdater
+            if (updater != null) {
+                runCatching { updater(false) }
+            } else {
+                runCatching { connectProvider()?.updateCaps(hostTakeover = false) }
+            }
+        }
+    }
+
+    /** Test seam: attach a [HostLink] directly to the host core (same path used by answered RTC offers). */
+    internal fun attachHostLink(peerId: String, sid: String, link: HostLink) {
+        core.attach(peerId, sid, link)
+    }
+
+    internal fun detachHostLink(sid: String) {
+        core.detach(sid)
+    }
+
+    // ---- answering sessions --------------------------------------------------------------------------------------
+
+    internal suspend fun onRtcHost(msg: JsonObject, connect: ConnectClient? = connectProvider()) {
+        if (!enabled || closed) return
+        val t = msg.str("t") ?: return
+        val sid = msg.str("sid") ?: return
+        when (t) {
+            "rtc.offer" -> {
+                val from = msg.str("from") ?: return
+                val sdp = msg.str("sdp") ?: return
+                answerOffer(from, sid, sdp, connect)
+            }
+            "rtc.ice" -> {
+                val candidate = msg.str("candidate") ?: ""
+                if (candidate.isBlank() || !IceFilter.isHostCandidate(candidate)) return
+                val mid = msg.str("sdp_mid")
+                val index = msg.str("sdp_mline_index")?.toIntOrNull() ?: 0
+                val sender = msg.str("from") ?: return
+                val peer = synchronized(lock) { answerers[sid] }
+                if (peer == null) {
+                    if (pendingFrom[sid] != sender) return
+                    val queue = pendingIce[sid] ?: return
+                    if (queue.size < MAX_PENDING_ICE) queue.add(PendingIce(sender, candidate, mid, index))
+                    return
+                }
+                if (peer.from != sender) return
+                peer.answerer.addRemoteIce(candidate, mid, index)
+            }
+            "rtc.close" -> {
+                val sender = msg.str("from") ?: return
+                synchronized(lock) {
+                    if (pendingFrom[sid] == sender) {
+                        pendingFrom.remove(sid)
+                        pendingIce.remove(sid)
+                    }
+                    if (answerers[sid]?.from == sender) detachLocked(sid)
+                }
+            }
+            "error" -> {
+                if (msg.str("from") == null) {
+                    synchronized(lock) { if (answerers.containsKey(sid)) detachLocked(sid) }
+                }
+            }
+        }
+    }
+
+    private suspend fun answerOffer(from: String, sid: String, sdp: String, connect: ConnectClient?) {
+        if (connect == null) return
+        val existing = synchronized(lock) { pendingFrom[sid] }
+        if (existing != null && existing != from) return
+        synchronized(lock) { if (answerers.containsKey(sid)) detachLocked(sid) }
+        while (synchronized(lock) { answerers.size + pendingFrom.size } >= MAX_PEERS) {
+            val oldest = synchronized(lock) { answerers.keys.firstOrNull() } ?: break
+            synchronized(lock) { detachLocked(oldest) }
+        }
+        var myGen = 0L
+        synchronized(lock) {
+            if (answerers.size + pendingFrom.size >= MAX_PEERS) return
+            myGen = ++controllerGen
+            pendingFrom[sid] = from
+            pendingIce[sid] = mutableListOf()
+        }
+        val answerer = answererFactory()
+        if (answerer == null) {
+            synchronized(lock) { pendingFrom.remove(sid); pendingIce.remove(sid) }
+            rtcReady = false
+            refreshAvailability()
+            pushCaps(hostTakeover = false)
+            return
+        }
+        val answer = try {
+            answerer.accept(sdp)
+        } catch (e: CancellationException) {
+            synchronized(lock) { pendingFrom.remove(sid); pendingIce.remove(sid) }
+            answerer.close()
+            throw e
+        } catch (_: Throwable) {
+            synchronized(lock) { pendingFrom.remove(sid); pendingIce.remove(sid) }
+            answerer.close()
+            return
+        }
+        var currentGen = 0L
+        var stillEnabled = false
+        synchronized(lock) {
+            currentGen = controllerGen
+            stillEnabled = enabled
+        }
+        synchronized(lock) { pendingFrom.remove(sid) }
+        if (!stillEnabled || currentGen != myGen) {
+            synchronized(lock) { pendingIce.remove(sid) }
+            answerer.close()
+            return
+        }
+        val early = synchronized(lock) { pendingIce.remove(sid) } ?: emptyList()
+        for (p in early) if (p.from == from) answerer.addRemoteIce(p.candidate, p.mid, p.index)
+        val answered = runCatching {
+            connect.sendRtc("rtc.answer", from, sid, buildJsonObject { put("sdp", answer) })
+        }.isSuccess
+        if (!answered || !enabled) {
+            answerer.close()
+            return
+        }
+        val iceJob = scope.launch {
+            try {
+                answerer.localIce.collect { candidate -> sendIce(connect, from, sid, candidate) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                log("ICE signalling failed")
+            }
+        }
+        val stateJob = scope.launch {
+            answerer.state.collect { state ->
+                if (state == LinkState.FAILED || state == LinkState.CLOSED) {
+                    synchronized(lock) { if (answerers[sid]?.answerer === answerer) detachLocked(sid) }
+                }
+            }
+        }
+        synchronized(lock) {
+            if (!enabled) {
+                iceJob.cancel()
+                stateJob.cancel()
+                answerer.close()
+            } else {
+                answerers[sid] = Peer(sid, from, answerer, iceJob, stateJob)
+                core.attach(from, sid, AnswererHostLink(answerer))
+            }
+        }
+        log("answered offer")
+    }
+
+    private suspend fun sendIce(connect: ConnectClient, to: String, sid: String, candidate: IceCand?) {
+        if (candidate != null && candidate.candidate.isNotBlank() && !IceFilter.isHostCandidate(candidate.candidate)) return
+        runCatching {
+            connect.sendRtc(
+                "rtc.ice",
+                to,
+                sid,
+                buildJsonObject {
+                    put("candidate", candidate?.candidate ?: "")
+                    put("sdp_mid", candidate?.sdpMid ?: "0")
+                    put("sdp_mline_index", candidate?.sdpMLineIndex ?: 0)
+                },
+            )
+        }
+    }
+
+    private fun detachLocked(sid: String) {
+        pendingFrom.remove(sid)
+        pendingIce.remove(sid)
+        val peer = answerers.remove(sid) ?: return
+        peer.iceJob.cancel()
+        peer.stateJob.cancel()
+        core.detach(sid)
+        runCatching { peer.answerer.close() }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        runCatching { detachConnect(connectProvider()) }
+        synchronized(lock) {
+            for (sid in answerers.keys.toList()) detachLocked(sid)
+            pendingFrom.clear()
+            pendingIce.clear()
+        }
+        core.closeAll()
+        backendCollector?.cancel()
+        backendCollector = null
+        capsLoop?.cancel()
+        capsLoop = null
+    }
+
+    private fun JsonObject.str(name: String): String? =
+        (this[name] as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.content
+            ?.takeIf { it.isNotEmpty() }
+
+    companion object {
+        const val PREF_HOST = "focus.host"
+        private const val MAX_PEERS = 4
+        private const val MAX_PENDING_ICE = 32
+    }
+}

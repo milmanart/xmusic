@@ -53,6 +53,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
@@ -1585,6 +1586,96 @@ fun QueueContent(
 
 // ---- Настройки ----
 
+@Composable
+private fun DesktopFocusSettingsControls(
+    focus: DesktopFocusUi,
+    focusState: FeatureState?,
+    developerMode: Boolean,
+    langRu: Boolean,
+) {
+    val x = LocalX.current
+    val focusUsable = focusState == null || focusState.isUsable || focusState is FeatureState.NeedsConsent
+    Spacer(Modifier.height(10.dp))
+    SetRow(
+        tr("Качество Focus", "Focus quality"),
+        when (focus.preset) {
+            "light" -> tr("Самая низкая нагрузка", "Lowest load")
+            "max" -> tr("Максимально чистый фон", "Cleanest background")
+            else -> tr("Баланс нагрузки и качества", "Balanced load and quality")
+        },
+    ) {
+        Segment(
+            listOf(
+                "light" to tr("Лёгкое", "Light"),
+                "balanced" to tr("Баланс", "Balanced"),
+                "max" to tr("Максимум", "Maximum"),
+            ),
+            focus.preset,
+        ) { focus.onPreset(it) }
+    }
+    SetRow(
+        tr("Где считать", "Compute device"),
+        tr("DirectML работает на видеокартах NVIDIA, AMD и Intel", "DirectML runs on NVIDIA, AMD and Intel GPUs"),
+    ) {
+        Segment(
+            listOf(
+                "auto" to tr("Авто", "Auto"),
+                "dml" to tr("Видеокарта", "GPU"),
+                "cpu" to tr("Процессор", "CPU"),
+            ),
+            focus.device,
+        ) { focus.onDevice(it) }
+    }
+    SetRow(
+        tr("Щадящий режим", "Low-load mode"),
+        tr("Фоновая подготовка идёт неспешно и уступает видеокарту играм", "Background preparation is paced and yields to games"),
+    ) {
+        Switch(checked = focus.lowLoad, onCheckedChange = { focus.onLowLoad(it) })
+    }
+    SetRow(
+        tr("Режим фокуса", "Focus mode"),
+        tr("Убирает вокал в реальном времени; выбор запоминается", "Removes vocals in real time; the choice is remembered"),
+    ) {
+        Switch(
+            checked = focus.instrumental,
+            enabled = focus.onInstrumentalToggle != null && (focus.instrumental || focusUsable),
+            onCheckedChange = { if (it != focus.instrumental) focus.onInstrumentalToggle?.invoke() },
+        )
+    }
+    if (focus.onHostToggle != null) {
+        SetRow(
+            tr("Хост Фокуса", "Focus host"),
+            when {
+                focus.hostBusy -> tr(
+                    "Хост занят: новые задачи не принимаются",
+                    "Focus host is busy: not accepting new jobs",
+                )
+                focus.hostOtherName != null && !focus.hostEnabled -> tr(
+                    "Сейчас хост «${focus.hostOtherName}». Включите здесь, и там он выключится",
+                    "The host is now \"${focus.hostOtherName}\". Turn it on here and it turns off there",
+                )
+                else -> tr(
+                    "Считать минус для телефонов в этой Wi-Fi сети. Хост у аккаунта один",
+                    "Compute the instrumental for phones on this Wi-Fi network. An account has one host",
+                )
+            },
+        ) {
+            Switch(checked = focus.hostEnabled, onCheckedChange = { focus.onHostToggle?.invoke(it) })
+        }
+    }
+    if (developerMode && focus.diagnostics.isNotEmpty()) {
+        Spacer(Modifier.height(10.dp))
+        Text(tr("Диагностика Focus", "Focus diagnostics"), style = t(13, FontWeight.SemiBold, x.onSurface))
+        focus.diagnostics.forEach { line ->
+            Text(
+                line,
+                style = t(11, color = x.onSurfaceVariant),
+                modifier = Modifier.testTag("desktop-focus-diagnostics"),
+            )
+        }
+    }
+}
+
 private val QUALITY_INFO: Map<Quality, String> get() = mapOf(
     Quality.AUTO to tr("Подстраивается под интернет: на быстром — максимум, при медленном или затыках — легче, чтобы не прерывалось.",
         "Adapts to your connection: maximum on fast internet, lighter on slow or stuttering links so playback keeps going."),
@@ -1955,6 +2046,14 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                             focusCapabilityTitle(key, langRu),
                                             capabilities[key],
                                             testTag = "capability-${key.name}",
+                                        )
+                                    }
+                                    desktop?.focus?.let { focusUi ->
+                                        DesktopFocusSettingsControls(
+                                            focus = focusUi,
+                                            focusState = focusState,
+                                            developerMode = developerMode,
+                                            langRu = langRu,
                                         )
                                     }
                                     if (showFocusRecovery) {

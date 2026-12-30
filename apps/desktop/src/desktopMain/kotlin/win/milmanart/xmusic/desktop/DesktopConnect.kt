@@ -186,13 +186,22 @@ internal fun verifyBrokerConfigSignature(
     return Ed25519.verify(publicKey, signedPayload, signature)
 }
 
-/** Capabilities advertised to the broker: playback only when the real engine can play; never Focus host/NPU/GPU. */
-fun desktopDeviceCaps(playback: Boolean): JsonObject = buildJsonObject {
+/**
+ * Capabilities advertised to the broker. [playback] reflects the real engine; the host fields are filled from the
+ * live [DesktopFocusHostController] (defaults keep the honest disabled shape for callers without Focus wiring).
+ */
+fun desktopDeviceCaps(
+    playback: Boolean,
+    gpuHost: Boolean = false,
+    hostAvailable: Boolean = false,
+    hostLoad: Double = 0.0,
+    npu: Boolean = false,
+): JsonObject = buildJsonObject {
     put("playback", playback)
-    put("gpu_host", false)
-    put("host_available", false)
-    put("host_load", 0.0)
-    put("npu", false)
+    put("gpu_host", gpuHost)
+    put("host_available", hostAvailable)
+    put("host_load", hostLoad)
+    put("npu", npu)
 }
 
 /**

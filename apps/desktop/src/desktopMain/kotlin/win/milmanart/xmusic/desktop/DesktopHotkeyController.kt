@@ -402,6 +402,17 @@ internal class DesktopHotkeyController(
         }
     }
 
+    /**
+     * Re-evaluates the Focus-gated instrumental binding after local/host Focus readiness changes. A no-op edit keeps
+     * the persisted configuration unchanged and never clears a user binding: only the effective registration map is
+     * rebuilt (conflict-safe via [DesktopHotkeyPolicy.buildRegistrationMap]).
+     */
+    fun refreshBindings() {
+        if (closed) return
+        if (!started) return
+        enqueueEdit { it }
+    }
+
     /** Applies the loaded configuration once at graph startup (outside smoke). */
     fun start() {
         val shouldRegister: Boolean

@@ -30,6 +30,28 @@ data class DesktopUiBindings(
     val formatNotice: String? = null,
     val previewArtist: (suspend (String) -> TrackArtist?)? = null,
     val folder: DesktopFolderActions? = null,
+    val focus: DesktopFocusUi? = null,
+)
+
+/**
+ * Desktop Focus settings state and actions. All strings are stable machine values (`light|balanced|max`,
+ * `auto|dml|cpu`) and diagnostics are path-free telemetry lines supplied by the desktop host.
+ */
+data class DesktopFocusUi(
+    val preset: String = "balanced",
+    val device: String = "auto",
+    val lowLoad: Boolean = true,
+    val instrumental: Boolean = false,
+    val hostEnabled: Boolean = false,
+    val hostSupported: Boolean = false,
+    val hostBusy: Boolean = false,
+    val hostOtherName: String? = null,
+    val diagnostics: List<String> = emptyList(),
+    val onPreset: (String) -> Unit = {},
+    val onDevice: (String) -> Unit = {},
+    val onLowLoad: (Boolean) -> Unit = {},
+    val onInstrumentalToggle: (() -> Unit)? = null,
+    val onHostToggle: ((Boolean) -> Unit)? = null,
 )
 
 /**

@@ -1,0 +1,445 @@
+package win.milmanart.xmusic.desktop
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.HostInfo
+import win.milmanart.xmusic.offload.LinkState
+import win.milmanart.xmusic.offload.XaFrame
+import win.milmanart.xmusic.offload.host.HostLink
+import win.milmanart.xmusic.offload.host.HostSource
+import win.milmanart.xmusic.offload.host.HostSourceFactory
+import win.milmanart.xmusic.offload.host.HostTiming
+import win.milmanart.xmusic.ml.WindowsMdxGrid
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class DesktopFocusHostControllerTest {
+    private class FakeHostBackend(
+        override var hostModelReady: Boolean = true,
+        initialCapability: FeatureState = FeatureState.Ready("CPU (ONNX Runtime)"),
+    ) : DesktopFocusHostBackend {
+        override val capabilityStates = MutableStateFlow<Map<FeatureKey, FeatureState>>(
+            mapOf(FeatureKey.FOCUS_LOCAL to initialCapability),
+        )
+        override val hostModelId: String = "focus-mdx"
+        override val hostModelVersion: String = "1.0.0"
+        override val hostBackendLabel: String = "CPU (ONNX Runtime)"
+        @Volatile var separateResult: Boolean = true
+        var separateCalls: Int = 0
+
+        override suspend fun refreshCapability() = Unit
+
+        override suspend fun separateForHost(window: ShortArray, out: ShortArray, ahead: () -> Long): Boolean {
+            separateCalls++
+            if (!separateResult) return false
+            for (i in out.indices) out[i] = (i % 7).toShort()
+            return true
+        }
+    }
+
+    private class TestHostSource(
+        override val durationSamples: Long,
+    ) : HostSource {
+        override var headerReady: Boolean = true
+        override fun feed(offset: Long, data: ByteArray, off: Int, len: Int): Boolean = true
+        override fun decode(from: Long, to: Long): Long = to
+        override fun read(first: Long, dst: ShortArray, frames: Int): Boolean {
+            for (i in 0 until frames * 2) dst[i] = 3
+            return true
+        }
+        override fun evict(keepFrom: Long, keepTo: Long) = Unit
+        override fun close() = Unit
+    }
+
+    private class TestHostLink : HostLink {
+        private val xaFlow = MutableSharedFlow<ByteArray>(extraBufferCapacity = 64)
+        private val xcFlow = MutableSharedFlow<String>(extraBufferCapacity = 64)
+        override val xaIn: Flow<ByteArray> = xaFlow
+        override val xcIn: Flow<String> = xcFlow
+        private val stateFlow = MutableStateFlow(LinkState.OPEN)
+        override val state: StateFlow<LinkState> get() = stateFlow
+        val frames = ArrayList<XaFrame>()
+        val ctrl = ArrayList<JsonObject>()
+        @Volatile var buffered: Long = 0L
+        @Volatile var closed = false
+
+        override fun sendXa(bytes: ByteArray): Boolean {
+            if (closed) return false
+            frames.add(XaFrame.unpack(bytes))
+            return true
+        }
+
+        override fun sendXc(text: String): Boolean {
+            if (closed) return false
+            val obj = Json.parseToJsonElement(text) as? JsonObject ?: return false
+            ctrl.add(obj)
+            return true
+        }
+
+        override val xaBuffered: Long get() = buffered
+        override fun close() {
+            closed = true
+            stateFlow.value = LinkState.CLOSED
+        }
+
+        fun pushXa(frame: XaFrame) {
+            xaFlow.tryEmit(frame.pack())
+        }
+
+        fun pushCtrl(message: JsonObject) {
+            xcFlow.tryEmit(message.toString())
+        }
+    }
+
+    private fun scope() = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private suspend fun awaitTrue(timeoutMs: Long = 3_000L, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (condition()) return true
+            delay(10L)
+        }
+        return condition()
+    }
+
+    @Test
+    fun hostWorksWithoutLocalPlaybackAndRoleTakeoverDisablesAndUpdatesCaps() {
+        val sc = scope()
+        val backend = FakeHostBackend()
+        val capsEvents = ArrayList<Boolean>()
+        val prefs = FocusTestPrefs()
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = prefs,
+            backend = backend,
+            playerProvider = { null },
+            clock = { 1_000L },
+            capsUpdater = { capsEvents.add(it) },
+            runLoops = false,
+        )
+        try {
+            controller.playbackAvailable = { false }
+            controller.start()
+            assertFalse(controller.isEnabled)
+            assertEquals(ReasonCode.DISABLED_BY_USER, assertIs<FeatureState.Unavailable>(controller.capabilityState.value).reasonCode)
+            assertFalse(controller.capsJson()["gpu_host"]!!.toString().toBoolean())
+
+            controller.enable(byUser = true)
+            assertTrue(controller.isEnabled)
+            assertTrue(controller.ui.value.enabled)
+            assertTrue(controller.ui.value.supported)
+            assertIs<FeatureState.Ready>(controller.capabilityState.value)
+            val caps = controller.capsJson()
+            assertEquals("true", caps["gpu_host"].toString())
+            assertEquals("true", caps["host_available"].toString())
+            assertEquals("false", caps["playback"].toString())
+            assertEquals("0.0", caps["host_load"].toString())
+            assertEquals("false", caps["npu"].toString())
+            assertTrue(capsEvents.last())
+            assertEquals("1", prefs.get(DesktopFocusHostController.PREF_HOST))
+
+            controller.handleRoleRelease(HostInfo(deviceId = "phone", name = "Phone", platform = "android", online = true))
+            assertFalse(controller.isEnabled)
+            assertFalse(controller.ui.value.enabled)
+            assertNull(prefs.get(DesktopFocusHostController.PREF_HOST))
+            assertFalse(capsEvents.last(), "role takeover publishes host_takeover=false/disabled caps")
+            assertEquals("false", controller.capsJson()["host_available"].toString())
+            assertEquals("false", controller.capsJson()["gpu_host"].toString())
+            assertEquals(ReasonCode.DISABLED_BY_USER, assertIs<FeatureState.Unavailable>(controller.capabilityState.value).reasonCode)
+            // Diagnostics stay path-free.
+            val lines = controller.diagnostics.value.lines().joinToString("\n")
+            assertTrue(lines.contains("Focus host:"))
+            assertFalse(lines.contains("/"))
+            assertFalse(lines.contains("\\"))
+        } finally {
+            controller.close()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun hostCapabilityIsHonestForNeedsConsentMissingModelAndWorkerFailure() {
+        val sc = scope()
+        val backend = FakeHostBackend(
+            hostModelReady = false,
+            initialCapability = FeatureState.NeedsConsent("Download 8 B (focus-mdx 1.0.0)"),
+        )
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = FocusTestPrefs(),
+            backend = backend,
+            capsUpdater = {},
+            runLoops = false,
+        )
+        try {
+            controller.start()
+            controller.enable(byUser = true)
+            val consent = assertIs<FeatureState.NeedsConsent>(controller.capabilityState.value)
+            assertTrue(consent.summary.contains("focus-mdx"))
+            assertEquals("false", controller.capsJson()["host_available"].toString())
+
+            backend.capabilityStates.value = mapOf(
+                FeatureKey.FOCUS_LOCAL to FeatureState.Unavailable(ReasonCode.MODEL_MISSING, "No verified Focus model"),
+            )
+            controller.refreshAvailability()
+            val missing = assertIs<FeatureState.Unavailable>(controller.capabilityState.value)
+            assertEquals(ReasonCode.MODEL_MISSING, missing.reasonCode)
+
+            // Worker/runtime failure after being ready: readiness flips false and capability degrades honestly.
+            backend.hostModelReady = true
+            backend.capabilityStates.value = mapOf(FeatureKey.FOCUS_LOCAL to FeatureState.Ready("CPU (ONNX Runtime)"))
+            controller.refreshAvailability()
+            assertIs<FeatureState.Ready>(controller.capabilityState.value)
+            assertTrue(controller.capsState.value.available)
+
+            backend.hostModelReady = false
+            backend.capabilityStates.value = mapOf(
+                FeatureKey.FOCUS_LOCAL to FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING, "worker failed"),
+            )
+            controller.refreshAvailability()
+            val failed = assertIs<FeatureState.Unavailable>(controller.capabilityState.value)
+            assertFalse(failed.isUsable)
+            assertFalse(controller.capsState.value.available)
+            assertFalse(controller.capsState.value.modelReady)
+            assertFalse(controller.capsJson()["host_available"].toString().toBoolean())
+        } finally {
+            controller.close()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun busyLoadThresholdAndRoundingAreHonest() {
+        assertFalse(
+            DesktopFocusHostCapsPolicy.available(enabled = true, modelReady = true, rtcReady = true, load = 0.9),
+        )
+        assertFalse(
+            DesktopFocusHostCapsPolicy.available(enabled = true, modelReady = true, rtcReady = true, load = 0.95),
+        )
+        assertTrue(
+            DesktopFocusHostCapsPolicy.available(enabled = true, modelReady = true, rtcReady = true, load = 0.89),
+        )
+        assertFalse(
+            DesktopFocusHostCapsPolicy.available(enabled = false, modelReady = true, rtcReady = true, load = 0.0),
+        )
+        assertFalse(
+            DesktopFocusHostCapsPolicy.available(enabled = true, modelReady = false, rtcReady = true, load = 0.0),
+        )
+        assertFalse(
+            DesktopFocusHostCapsPolicy.available(enabled = true, modelReady = true, rtcReady = false, load = 0.0),
+        )
+        assertEquals(0.0, DesktopFocusHostCapsPolicy.roundLoad(-1.0))
+        assertEquals(1.0, DesktopFocusHostCapsPolicy.roundLoad(2.0))
+        assertEquals(0.95, DesktopFocusHostCapsPolicy.roundLoad(0.96))
+    }
+
+    @Test
+    fun hostCoreSeparatesThroughControllerAndHandlesSeekEpochs() = runBlocking {
+        val sc = scope()
+        val backend = FakeHostBackend()
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = FocusTestPrefs(),
+            backend = backend,
+            sourceFactory = HostSourceFactory { _, _ -> TestHostSource(2L * WindowsMdxGrid.STEP_48) },
+            timing = HostTiming(
+                jobWaitMs = 20L,
+                bufferPollMs = 5L,
+                needIdleMs = 10L,
+                needRepeatMs = 20L,
+                earlyHoldMs = 100L,
+                idleGcMs = 60_000L,
+                idleCloseMs = 60_000L,
+                jobStallMs = 5_000L,
+                sendBackpressureMs = 50L,
+            ),
+            capsUpdater = {},
+            runLoops = false,
+        )
+        try {
+            controller.start()
+            controller.enable(byUser = true)
+            val link = TestHostLink()
+            controller.attachHostLink("peer", "sid1", link)
+            delay(20L)
+            link.pushCtrl(
+                buildJsonObject {
+                    put("t", "job.open")
+                    put("job", 1)
+                    put("epoch", 1)
+                    put("track_id", "t1")
+                    put("itag", "251")
+                    put("codec", "opus")
+                    put("container", "webm")
+                    put("sr", 48_000)
+                    put("channels", 2)
+                    put("duration_samples", 2L * WindowsMdxGrid.STEP_48)
+                    put("content_length", 1_000)
+                    put("init_size", 0)
+                    put("from", 0)
+                    put("until", 2L * WindowsMdxGrid.STEP_48)
+                },
+            )
+            assertTrue(awaitTrue { link.frames.any { it.kind == XaFrame.KIND_INST_PCM && it.epoch == 1 } })
+            link.pushCtrl(
+                buildJsonObject {
+                    put("t", "job.seek")
+                    put("job", 1)
+                    put("epoch", 2)
+                    put("from", WindowsMdxGrid.STEP_48)
+                    put("until", 2L * WindowsMdxGrid.STEP_48)
+                },
+            )
+            assertTrue(awaitTrue { link.frames.any { it.kind == XaFrame.KIND_INST_PCM && it.epoch == 2 } })
+            assertTrue(link.ctrl.any { it["t"]?.toString() == "\"job.ack\"" })
+        } finally {
+            controller.close()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun workerFailureProducesJobErrorAndDryFallbackWithoutCrashingHost() = runBlocking {
+        val sc = scope()
+        val backend = FakeHostBackend()
+        backend.separateResult = false
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = FocusTestPrefs(),
+            backend = backend,
+            sourceFactory = HostSourceFactory { _, _ -> TestHostSource(WindowsMdxGrid.STEP_48.toLong()) },
+            timing = HostTiming(
+                jobWaitMs = 10L,
+                bufferPollMs = 5L,
+                needIdleMs = 10L,
+                needRepeatMs = 20L,
+                earlyHoldMs = 100L,
+                idleGcMs = 60_000L,
+                idleCloseMs = 60_000L,
+                jobStallMs = 5_000L,
+                sendBackpressureMs = 50L,
+            ),
+            capsUpdater = {},
+            runLoops = false,
+        )
+        try {
+            controller.start()
+            controller.enable(byUser = true)
+            val link = TestHostLink()
+            controller.attachHostLink("peer", "sid2", link)
+            delay(20L)
+            link.pushCtrl(
+                buildJsonObject {
+                    put("t", "job.open")
+                    put("job", 1)
+                    put("epoch", 1)
+                    put("track_id", "t1")
+                    put("itag", "251")
+                    put("codec", "opus")
+                    put("container", "webm")
+                    put("sr", 48_000)
+                    put("channels", 2)
+                    put("duration_samples", WindowsMdxGrid.STEP_48.toLong())
+                    put("content_length", 1_000)
+                    put("init_size", 0)
+                    put("from", 0)
+                    put("until", WindowsMdxGrid.STEP_48.toLong())
+                },
+            )
+            assertTrue(
+                awaitTrue {
+                    link.ctrl.any { it["t"]?.toString() == "\"job.error\"" && it["code"]?.toString() == "\"model\"" }
+                },
+                "failed separator must surface a model job.error: ${link.ctrl}",
+            )
+            assertTrue(link.frames.isEmpty())
+            assertTrue(backend.separateCalls >= 3)
+            controller.refreshAvailability()
+            assertTrue(controller.isEnabled)
+        } finally {
+            controller.close()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun sendBackpressureTimeoutSurfacesJobError() = runBlocking {
+        val sc = scope()
+        val backend = FakeHostBackend()
+        var clock = 0L
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = FocusTestPrefs(),
+            backend = backend,
+            clock = { clock += 10L; clock },
+            sourceFactory = HostSourceFactory { _, _ -> TestHostSource(WindowsMdxGrid.STEP_48.toLong()) },
+            timing = HostTiming(
+                jobWaitMs = 10L,
+                bufferPollMs = 2L,
+                needIdleMs = 10L,
+                needRepeatMs = 20L,
+                earlyHoldMs = 100L,
+                idleGcMs = 60_000L,
+                idleCloseMs = 60_000L,
+                jobStallMs = 5_000L,
+                sendBackpressureMs = 20L,
+            ),
+            capsUpdater = {},
+            runLoops = false,
+        )
+        try {
+            controller.start()
+            controller.enable(byUser = true)
+            val link = TestHostLink()
+            link.buffered = 4L * 1024L * 1024L
+            controller.attachHostLink("peer", "sid3", link)
+            delay(20L)
+            link.pushCtrl(
+                buildJsonObject {
+                    put("t", "job.open")
+                    put("job", 1)
+                    put("epoch", 1)
+                    put("track_id", "t1")
+                    put("itag", "251")
+                    put("codec", "opus")
+                    put("container", "webm")
+                    put("sr", 48_000)
+                    put("channels", 2)
+                    put("duration_samples", WindowsMdxGrid.STEP_48.toLong())
+                    put("content_length", 1_000)
+                    put("init_size", 0)
+                    put("from", 0)
+                    put("until", WindowsMdxGrid.STEP_48.toLong())
+                },
+            )
+            assertTrue(
+                awaitTrue {
+                    link.ctrl.any { it["t"]?.toString() == "\"job.error\"" && it["code"]?.toString() == "\"timeout\"" }
+                },
+                "stalled send buffer must close the job with timeout: ${link.ctrl}",
+            )
+        } finally {
+            controller.close()
+            sc.cancel()
+        }
+    }
+}

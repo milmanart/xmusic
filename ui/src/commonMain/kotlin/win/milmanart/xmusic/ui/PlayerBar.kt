@@ -1103,7 +1103,7 @@ internal fun statusLine(ui: PlayerUi, song: Song?): String {
             ui.vocalOff && ui.vocalDownloadPct != null ->
                 tr("Скачиваю модель · ${ui.vocalDownloadPct} %", "Downloading the model · ${ui.vocalDownloadPct} %")
             ui.vocalOff && ui.vocalPreparing ->
-                tr("Настраиваю НПУ, в первый раз до 2 мин…", "Setting up the NPU, up to 2 min the first time…")
+                tr("Подготавливаю Focus…", "Preparing Focus…")
             else -> song.artistLine
         }
     }
@@ -1206,6 +1206,24 @@ internal fun SeekRow(player: Player) {
             val thumbX = (w * frac - 7.dp).coerceIn(0.dp, (w - 14.dp).coerceAtLeast(0.dp))
             Box(Modifier.fillMaxWidth().height(trackH).clip(RoundedCornerShape(999.dp)).background(x.surfaceContainerHigh)) {
                 Box(Modifier.fillMaxHeight().fillMaxWidth(p.loaded).background(x.outlineVariant.copy(alpha = .7f)))
+                if (dur > 0) {
+                    val total = dur.toFloat()
+                    Box(Modifier.matchParentSize().testTag("seekInst")) {
+                        if (ui.instRanges.isNotEmpty()) {
+                            ui.instRanges.forEach { range ->
+                                val start = (range.startMs.toFloat() / total).coerceIn(0f, 1f)
+                                val end = (range.endMs.toFloat() / total).coerceIn(0f, 1f)
+                                if (end > start) {
+                                    Box(
+                                        Modifier.offset(x = w * start).width(w * (end - start)).fillMaxHeight()
+                                            .background(x.primary.copy(alpha = .38f))
+                                            .testTag("seekInstSegment"),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 Box(Modifier.fillMaxHeight().fillMaxWidth(frac).clip(RoundedCornerShape(999.dp)).background(x.primary))
             }
             Box(

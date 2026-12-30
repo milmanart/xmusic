@@ -119,6 +119,10 @@ class OffloadNow(
     val nextTrackId: String = "",
     val nextItag: String = "",
     val nextDurationSamples: Long = 0,
+    /** WebM/Opus remote host transport is possible for this track (never folder copies / decoded private formats). */
+    val transportEligible: Boolean = true,
+    /** Local PCM separation is possible for this track (desktop allows AAC / private cached formats). */
+    val localFocusEligible: Boolean = true,
 )
 
 /**
@@ -153,10 +157,18 @@ class OffloadClient(
                 else -> tr("Трансляция с телефона", "Streaming from phone")
             }
         }
+        val control = localFocus as? DesktopLocalFocusControl
+        val backendLabel = control?.backendLabel?.trim().orEmpty()
         return when (val ls = localFocus?.state?.value) {
-            is LocalFocusState.Downloading -> tr("НПУ · ${ls.pct}%", "NPU · ${ls.pct}%")
-            LocalFocusState.Loading -> tr("НПУ…", "NPU…")
-            LocalFocusState.Compiling -> tr("НПУ: настройка…", "NPU: setting up…")
+            is LocalFocusState.Downloading -> control?.transientBadge(ls)
+                ?: if (backendLabel.isNotEmpty()) tr("$backendLabel · ${ls.pct}%", "$backendLabel · ${ls.pct}%")
+                else tr("Модель · ${ls.pct}%", "Model · ${ls.pct}%")
+            LocalFocusState.Loading -> control?.transientBadge(ls)
+                ?: if (backendLabel.isNotEmpty()) tr("$backendLabel…", "$backendLabel…")
+                else tr("Загрузка модели…", "Loading model…")
+            LocalFocusState.Compiling -> control?.transientBadge(ls)
+                ?: if (backendLabel.isNotEmpty()) tr("$backendLabel: подготовка…", "$backendLabel: preparing…")
+                else tr("Подготовка…", "Preparing…")
             is LocalFocusState.Active -> ls.backend
             is LocalFocusState.NeedsConsent -> tr("Нужна модель", "Model needed")
             is LocalFocusState.Unavailable -> ls.hint ?: tr("Фокус недоступен", "Focus unavailable")
@@ -368,6 +380,20 @@ class OffloadClient(
         }
         val playingTrack = n.track.id
         val remaining = (n.durationSamples - n.cursor).coerceAtLeast(0)
+        if (!n.transportEligible) {
+            // Local PCM separation is independent of the WebM/Opus-only host transport. A private AAC/cached
+            // track stays on local Focus; folder/unsupported media never reach this point as eligible.
+            closeJobs()
+            if (c != null) idleCloseLink(c)
+            val lf = localFocus
+            if (n.localFocusEligible && lf != null) {
+                lf.setActive(true) { now?.invoke() }
+                setStatus(localFocusStatus(lf))
+            } else {
+                setStatus(OffloadStatus.UNAVAILABLE)
+            }
+            return
+        }
         if (npuFallbackTrack == playingTrack && npuBuffered(n, min(NPU_KEEP_BUFFER_SAMPLES, remaining))) {
             localFocus?.setActive(true) { now?.invoke() }
             setStatus(OffloadStatus.ACTIVE)
@@ -375,7 +401,14 @@ class OffloadClient(
         }
         npuFallbackTrack = null
         if (c == null) {
-            unavailable("no connect")
+            // Local Focus works without Connect/host at all.
+            val lf = localFocus
+            if (lf != null) {
+                lf.setActive(true) { now?.invoke() }
+                setStatus(localFocusStatus(lf))
+            } else {
+                unavailable("no connect")
+            }
             return
         }
         val l = link
@@ -959,6 +992,13 @@ class OffloadClient(
             xlog("offload: unavailable ($reason)")
         }
     }
+
+    private fun localFocusStatus(lf: LocalFocus): OffloadStatus =
+        if (lf.state.value is LocalFocusState.Unavailable || lf.state.value is LocalFocusState.NeedsConsent) {
+            OffloadStatus.UNAVAILABLE
+        } else {
+            OffloadStatus.ACTIVE
+        }
 
     private fun setStatus(s: OffloadStatus) {
         if (_status.value != s) _status.value = s
