@@ -2172,11 +2172,27 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
         if (target > 0) {
             ci = cluster_for_sample_locked(target);
             if (!ensure_parsed_locked(ci)) return false;
-            // Cue times are only a hint: if this cluster's first packet starts after the target, the pre-roll
-            // begins in the previous cluster (step back until a packet covers the target).
-            while (ci > 0 && (h_.clusters[ci].packets.empty() || h_.clusters[ci].packets.front().start > target)) {
-                --ci;
-                if (!ensure_parsed_locked(ci)) return false;
+            auto cluster_packet_end = [&](size_t idx) -> int64_t {
+                const auto& cps = h_.clusters[idx].packets;
+                return cps.empty() ? cluster_start_locked(idx) : cps.back().start + cps.back().frames;
+            };
+            if (ci + 1 < h_.clusters.size() && target >= cluster_packet_end(ci) &&
+                cluster_start_locked(ci + 1) > target) {
+                // Target falls in a timeline gap before the next cluster: start at the first available packet
+                // instead of the previous cluster's tail, so the gap is not published as a corrupt discontinuity.
+                do {
+                    ++ci;
+                    if (!ensure_parsed_locked(ci)) return false;
+                } while (ci + 1 < h_.clusters.size() && target >= cluster_packet_end(ci) &&
+                         cluster_start_locked(ci + 1) > target);
+            } else {
+                // Cue times are only a hint: if this cluster's first packet starts after the target, the pre-roll
+                // begins in the previous cluster (step back until a packet covers the target).
+                while (ci > 0 &&
+                       (h_.clusters[ci].packets.empty() || h_.clusters[ci].packets.front().start > target)) {
+                    --ci;
+                    if (!ensure_parsed_locked(ci)) return false;
+                }
             }
             const auto& pk = h_.clusters[ci].packets;
             if (!pk.empty()) {
@@ -2252,6 +2268,9 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
             }
         }
         int64_t s = pk.start;
+        // A packet at or beyond the requested window end is not a gap inside this window: stop this call and
+        // leave the cursor before it (the caller may seek across the region later, e.g. sparse WebM prefetch).
+        if (s >= to) break;
         if (!dec_has_output_) {
             // H3: an unfillable leading/gap interval must terminate instead of re-decoding the same
             // packets forever; tiny <= 48-sample offsets snap onto the requested continuation.
