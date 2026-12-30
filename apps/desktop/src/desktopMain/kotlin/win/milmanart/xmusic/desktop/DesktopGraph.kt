@@ -269,13 +269,12 @@ class DesktopGraph private constructor(
     /** Invoked exactly once when shutdown starts so owners can dismiss modal picker requests immediately. */
     @Volatile internal var onShutdownStart: (() -> Unit)? = null
 
-    private fun computeFolderSnapshot(): DesktopFolderSnapshot {
+    private fun computeFolderSnapshot(publication: FolderPublication): DesktopFolderSnapshot {
         val settings = folderSettings
-        // Read the atomically published folder state/generation pair; never sample them separately.
-        val publication = downloads.folderPublication.value
         val state = publication.folder
         val generation = publication.generation
         val transitional = folderTransitionGeneration == generation
+        // Transitional snapshots must never acquire the settings lock (persistence may be blocked on it).
         val sessionOnly = if (transitional) {
             false
         } else {
@@ -286,10 +285,10 @@ class DesktopGraph private constructor(
         } else {
             settings?.blocked == true || state.status == FolderStatus.BLOCKED
         }
-        val lastError = settings?.lastError
         val notice = if (transitional) {
             null
         } else {
+            val lastError = settings?.lastError
             folderNoticeOverride ?: if (ignoreInvalidRootNotice && lastError == FolderSettingsError.INVALID_ROOT) {
                 null
             } else {
@@ -307,9 +306,27 @@ class DesktopGraph private constructor(
     }
 
     private fun publishFolderSnapshot() {
-        val next = runCatching { computeFolderSnapshot() }.getOrElse { _folderSnapshot.value }
+        // Compute from a captured publication and re-validate it inside the publish lock before committing;
+        // an older/later computation can never overwrite a newer folder generation/state pair.
+        repeat(4) {
+            val captured = downloads.folderPublication.value
+            val next = runCatching { computeFolderSnapshot(captured) }.getOrNull() ?: return
+            val committed = synchronized(folderPublishLock) {
+                if (downloads.folderPublication.value != captured) {
+                    false
+                } else {
+                    if (_folderSnapshot.value != next) _folderSnapshot.value = next
+                    true
+                }
+            }
+            if (committed) return
+        }
+        val captured = downloads.folderPublication.value
+        val next = runCatching { computeFolderSnapshot(captured) }.getOrNull() ?: return
         synchronized(folderPublishLock) {
-            if (_folderSnapshot.value != next) _folderSnapshot.value = next
+            if (downloads.folderPublication.value == captured && _folderSnapshot.value != next) {
+                _folderSnapshot.value = next
+            }
         }
     }
 
@@ -319,6 +336,39 @@ class DesktopGraph private constructor(
     /** Invalidates every pending folder selection immediately (disconnect/close/shutdown). */
     internal fun invalidateFolderSelection() {
         synchronized(folderCommandLock) { folderSelectionEpoch++ }
+    }
+
+    private data class FolderCommandStart(val job: Job?, val startedGen: Long)
+
+    private fun startSelectMusicFolder(
+        root: Path,
+        expectedGeneration: Long?,
+        selectionToken: Long?,
+    ): FolderCommandStart? {
+        synchronized(folderCommandLock) {
+            if (isShuttingDown()) return null
+            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return null
+            if (selectionToken != null && selectionToken != folderSelectionEpoch) return null
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+            val job = downloads.selectMusicFolder(root, expectedGeneration = expectedGeneration)
+            val startedGen = downloads.folderGeneration
+            if (job == null) return null
+            folderTransitionGeneration = startedGen
+            return FolderCommandStart(job, startedGen)
+        }
+    }
+
+    private suspend fun finishSelectMusicFolder(start: FolderCommandStart) {
+        start.job?.join()
+        if (folderTransitionGeneration == start.startedGen) folderTransitionGeneration = null
+        if (downloads.folderGeneration == start.startedGen) {
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+        }
+        publishFolderSnapshot()
     }
 
     /**
@@ -331,26 +381,43 @@ class DesktopGraph private constructor(
         expectedGeneration: Long? = null,
         selectionToken: Long? = null,
     ) {
-        var job: Job? = null
-        var startedGen = 0L
-        var initiated = false
+        val start = startSelectMusicFolder(root, expectedGeneration, selectionToken) ?: return
+        publishFolderSnapshot()
+        finishSelectMusicFolder(start)
+    }
+
+    /** Non-blocking host dispatch: synchronous command submission, then completion publication off the caller. */
+    internal fun submitSelectMusicFolder(
+        root: Path,
+        expectedGeneration: Long? = null,
+        selectionToken: Long? = null,
+    ) {
+        val start = startSelectMusicFolder(root, expectedGeneration, selectionToken) ?: return
+        publishFolderSnapshot()
+        graphScope.launch { finishSelectMusicFolder(start) }
+    }
+
+    private fun startClearMusicFolder(expectedGeneration: Long?): FolderCommandStart? {
         synchronized(folderCommandLock) {
-            if (isShuttingDown()) return
-            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
-            if (selectionToken != null && selectionToken != folderSelectionEpoch) return
+            if (isShuttingDown()) return null
+            // Obsolete disconnect controls are rejected: a stale generation must not clear a newer root.
+            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return null
+            val beforeGen = downloads.folderGeneration
             ignoreInvalidRootNotice = false
             folderNoticeOverride = null
             networkFallbackOverride = null
-            job = downloads.selectMusicFolder(root, expectedGeneration = expectedGeneration)
-            startedGen = downloads.folderGeneration
-            if (job != null) folderTransitionGeneration = startedGen
-            initiated = job != null
+            val job = downloads.clearMusicFolder(expectedGeneration = expectedGeneration)
+            val startedGen = downloads.folderGeneration
+            if (startedGen != beforeGen) folderTransitionGeneration = startedGen
+            if (job == null && startedGen == beforeGen) return null
+            return FolderCommandStart(job, startedGen)
         }
-        if (!initiated) return
-        publishFolderSnapshot()
-        job?.join()
-        if (folderTransitionGeneration == startedGen) folderTransitionGeneration = null
-        if (downloads.folderGeneration == startedGen) {
+    }
+
+    private suspend fun finishClearMusicFolder(start: FolderCommandStart) {
+        start.job?.join()
+        if (folderTransitionGeneration == start.startedGen) folderTransitionGeneration = null
+        if (downloads.folderGeneration == start.startedGen) {
             ignoreInvalidRootNotice = false
             folderNoticeOverride = null
             networkFallbackOverride = null
@@ -359,76 +426,79 @@ class DesktopGraph private constructor(
     }
 
     suspend fun clearMusicFolder(expectedGeneration: Long? = null) {
-        var job: Job? = null
-        var startedGen = 0L
-        var initiated = false
-        synchronized(folderCommandLock) {
-            if (isShuttingDown()) return
-            // Obsolete disconnect controls are rejected: a stale generation must not clear a newer root.
-            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
-            val beforeGen = downloads.folderGeneration
-            ignoreInvalidRootNotice = false
-            folderNoticeOverride = null
-            networkFallbackOverride = null
-            job = downloads.clearMusicFolder(expectedGeneration = expectedGeneration)
-            startedGen = downloads.folderGeneration
-            if (startedGen != beforeGen) folderTransitionGeneration = startedGen
-            initiated = job != null || startedGen != beforeGen
-        }
-        if (!initiated) return
+        val start = startClearMusicFolder(expectedGeneration) ?: return
         // Disconnect/revocation becomes visible immediately, before any persistence/other work finishes.
         publishFolderSnapshot()
-        job?.join()
-        if (folderTransitionGeneration == startedGen) folderTransitionGeneration = null
-        if (downloads.folderGeneration == startedGen) {
-            ignoreInvalidRootNotice = false
-            folderNoticeOverride = null
-            networkFallbackOverride = null
-        }
+        finishClearMusicFolder(start)
+    }
+
+    internal fun submitClearMusicFolder(expectedGeneration: Long? = null) {
+        val start = startClearMusicFolder(expectedGeneration) ?: return
         publishFolderSnapshot()
+        graphScope.launch { finishClearMusicFolder(start) }
+    }
+
+    private fun startRescanMusicFolder(expectedGeneration: Long?): FolderCommandStart? {
+        synchronized(folderCommandLock) {
+            if (isShuttingDown()) return null
+            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return null
+            val job = downloads.rescanMusicFolder(expectedGeneration = expectedGeneration) ?: return null
+            return FolderCommandStart(job, downloads.folderGeneration)
+        }
+    }
+
+    private suspend fun finishRescanMusicFolder(start: FolderCommandStart) {
+        start.job?.join()
+        if (downloads.folderGeneration == start.startedGen) publishFolderSnapshot()
     }
 
     suspend fun rescanMusicFolder(expectedGeneration: Long? = null) {
-        var job: Job? = null
-        var startedGen = 0L
-        synchronized(folderCommandLock) {
-            if (isShuttingDown()) return
-            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
-            job = downloads.rescanMusicFolder(expectedGeneration = expectedGeneration)
-            startedGen = downloads.folderGeneration
-        }
-        val started = job ?: return
+        val start = startRescanMusicFolder(expectedGeneration) ?: return
         publishFolderSnapshot()
-        started.join()
-        if (downloads.folderGeneration == startedGen) publishFolderSnapshot()
+        finishRescanMusicFolder(start)
+    }
+
+    internal fun submitRescanMusicFolder(expectedGeneration: Long? = null) {
+        val start = startRescanMusicFolder(expectedGeneration) ?: return
+        publishFolderSnapshot()
+        graphScope.launch { finishRescanMusicFolder(start) }
+    }
+
+    private fun startSetFolderNetworkFallback(enabled: Boolean, expectedGeneration: Long?): FolderCommandStart? {
+        synchronized(folderCommandLock) {
+            if (isShuttingDown()) return null
+            // Every consent mutation is bound to the displayed root generation; stale controls are rejected.
+            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return null
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+            val job = downloads.setFolderNetworkFallback(enabled, expectedGeneration = expectedGeneration)
+            return FolderCommandStart(job, downloads.folderGeneration)
+        }
+    }
+
+    private suspend fun finishSetFolderNetworkFallback(start: FolderCommandStart) {
+        start.job?.join()
+        if (downloads.folderGeneration == start.startedGen) {
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+        }
+        publishFolderSnapshot()
     }
 
     suspend fun setFolderNetworkFallback(enabled: Boolean, expectedGeneration: Long? = null) {
-        var job: Job? = null
-        var startedGen = 0L
-        var accepted = false
-        synchronized(folderCommandLock) {
-            if (isShuttingDown()) return
-            // Every consent mutation is bound to the displayed root generation; stale controls are rejected.
-            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
-            ignoreInvalidRootNotice = false
-            folderNoticeOverride = null
-            networkFallbackOverride = null
-            job = downloads.setFolderNetworkFallback(enabled, expectedGeneration = expectedGeneration)
-            startedGen = downloads.folderGeneration
-            accepted = true
-        }
-        if (!accepted) return
+        val start = startSetFolderNetworkFallback(enabled, expectedGeneration) ?: return
         // Withdrawal is effective immediately (fail-closed); a grant becomes effective only when the serialized
         // settings job commits it.
         publishFolderSnapshot()
-        job?.join()
-        if (downloads.folderGeneration == startedGen) {
-            ignoreInvalidRootNotice = false
-            folderNoticeOverride = null
-            networkFallbackOverride = null
-        }
+        finishSetFolderNetworkFallback(start)
+    }
+
+    internal fun submitSetFolderNetworkFallback(enabled: Boolean, expectedGeneration: Long? = null) {
+        val start = startSetFolderNetworkFallback(enabled, expectedGeneration) ?: return
         publishFolderSnapshot()
+        graphScope.launch { finishSetFolderNetworkFallback(start) }
     }
 
     /** Artist summary/preview lookup through the graph's single metadata enricher. */

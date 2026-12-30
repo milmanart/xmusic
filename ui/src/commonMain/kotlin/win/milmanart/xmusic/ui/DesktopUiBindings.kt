@@ -68,6 +68,8 @@ data class DesktopFolderActions(
     val name: String? = null,
     val status: FolderStatus = FolderStatus.NONE,
     val networkFallback: Boolean = false,
+    /** Requested consent including a grant still awaiting persistence; Off must be clickable while pending. */
+    val networkFallbackRequested: Boolean = networkFallback,
     val issue: SaveIssue? = null,
     val sessionOnly: Boolean = false,
     val notice: String? = null,

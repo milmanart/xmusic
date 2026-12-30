@@ -359,6 +359,58 @@ class PlayerQueueContextTest {
     }
 
     @Test
+    fun downloadsInsertionsRejectedAgainstForeignQueueLocallyAndRemotely() = runBlocking {
+        val http = HttpClient()
+        val prefs = MemoryPrefs()
+        val engine = WaveEngine()
+        val player = Player(InnerTube(http, prefs), http, engine, hostDeviceKind = HostDeviceKind.PC)
+        player.downloads = WaveDownloads()
+        var resolverCalls = 0
+        var providerCalls = 0
+        player.radioProvider = { providerCalls++; emptyList() }
+        player.streamResolverDetailed = { videoId, _, _, _, _, _, _ ->
+            resolverCalls++
+            waveStream(videoId, itag = 251, contentLength = 1000L, lastModified = "v1")
+        }
+        val connect = newConnectClient(http, prefs)
+        val json = Json { encodeDefaults = true }
+        try {
+            val a = song("aaaaaaaaaaa", "Ordinary")
+            val downloaded = Song("ddddddddddd", "Downloaded", durationMs = 180_000L, thumb = "https://offline.invalid/d.jpg")
+            player.restore(ResumePoint(listOf(a), 0, 0L, playing = false, context = "radio"))
+            awaitRecovery { player.ui.value.current?.videoId == a.videoId && player.ui.value.queueContext == "radio" }
+
+            // Local enqueue/play-next with Downloads origin must reject against a nonempty ordinary queue.
+            player.enqueue(downloaded, context = "downloads")
+            player.playNext(downloaded, context = "downloads")
+            delay(250)
+            assertEquals(listOf(a.videoId), player.ui.value.queue.map { it.videoId })
+            assertEquals("radio", player.ui.value.queueContext)
+            assertEquals(0, resolverCalls, "rejected local Downloads insertions must not trigger resolution")
+            assertEquals(0, providerCalls)
+
+            // Incoming Connect commands with a stale Downloads-context sender snapshot must reject at the receiver.
+            player.attachConnect(connect)
+            val onCmd = requireNotNull(connect.onCmd)
+            val args = buildJsonObject {
+                put("item", json.encodeToJsonElement(Song.serializer(), downloaded))
+                put("context", "downloads")
+            }
+            assertFalse(onCmd("enqueue", args))
+            assertFalse(onCmd("play_next", args))
+            delay(250)
+            assertEquals(listOf(a.videoId), player.ui.value.queue.map { it.videoId })
+            assertEquals("radio", player.ui.value.queueContext)
+            assertEquals(0, resolverCalls, "rejected remote Downloads insertions must not trigger resolution")
+            assertEquals(0, providerCalls)
+        } finally {
+            player.shutdown()
+            connect.close()
+            http.close()
+        }
+    }
+
+    @Test
     fun yieldTakeFallbackAndSyntheticMarkerPreserveContext() = runBlocking {
         val http = HttpClient()
         val prefs = MemoryPrefs()

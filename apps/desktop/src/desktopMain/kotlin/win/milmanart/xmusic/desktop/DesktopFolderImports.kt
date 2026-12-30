@@ -36,11 +36,13 @@ internal fun buildFolderState(
     status: FolderStatus,
     networkFallback: Boolean,
     issue: SaveIssue?,
+    networkFallbackRequested: Boolean = networkFallback,
 ): FolderState = FolderState(
     name = name,
     status = status,
     networkFallback = networkFallback,
     issue = issue,
+    networkFallbackRequested = networkFallbackRequested,
 )
 
 internal fun saveIssueForCachedFailure(reason: CachedFormatFailure): SaveIssue = when (reason) {

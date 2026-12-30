@@ -12,14 +12,19 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.DownloadRepresentationLost
+import win.milmanart.xmusic.player.FolderStatus
 import win.milmanart.xmusic.player.downloadTrackAudioDetailed
 import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
 import java.net.InetSocketAddress
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -291,6 +296,143 @@ class DesktopRangeTransferTest {
             }.exceptionOrNull()
             assertIs<DownloadRepresentationLost>(failure)
             assertEquals(0, sink.bytes().size, "mismatched range total must not be written")
+        }
+    }
+
+    @Test
+    fun withdrawalBeforeNextRangeStopsActualProductionAdapterHttpRequests() = runBlocking<Unit> {
+        val chunk = 1_048_576
+        val total = chunk + 777
+        val bytes = data(total)
+        val firstRequest = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val authorized = AtomicBoolean(true)
+        RangeHarness({ _ -> playerResponse("vidWithdraw1", total.toLong()) }, { exchange, call, range ->
+            if (call == 1) {
+                firstRequest.countDown()
+                releaseFirst.await(10, TimeUnit.SECONDS)
+            }
+            serve206(exchange, bytes, range)
+        }).use { h ->
+            // Authorization false prevents even the initial resolution request.
+            val blockedResult = downloadTrackAudioDetailed(
+                h.yt, h.http, "vidWithdraw0", Quality.HIGH, total.toLong(),
+                writeChunk = { _, _ -> }, authorize = { false },
+            )
+            assertNull(blockedResult)
+            assertEquals(0, h.playerCalls.get())
+            assertEquals(0, h.cdnCalls.get())
+
+            val sink = Sink()
+            val result = CompletableDeferred<win.milmanart.xmusic.player.DownloadedStream?>()
+            val job = launch(Dispatchers.IO) {
+                result.complete(
+                    downloadTrackAudioDetailed(
+                        h.yt, h.http, "vidWithdraw1", Quality.HIGH, total.toLong(),
+                        writeChunk = sink.write, authorize = { authorized.get() },
+                    ),
+                )
+            }
+            try {
+                assertTrue(firstRequest.await(10, TimeUnit.SECONDS), "first range request should start")
+                // Withdraw consent while the first HTTP range request is in flight; second range must not be sent.
+                authorized.set(false)
+                releaseFirst.countDown()
+                withTimeout(5_000) { job.join() }
+                assertNull(withTimeout(2_000) { result.await() })
+                assertEquals(1, h.cdnCalls.get(), "withdrawal must prevent the second range HTTP request")
+                assertEquals(1, h.ranges.size)
+                assertTrue(sink.bytes().contentEquals(bytes.copyOfRange(0, chunk)), "only first verified range reached sink")
+            } finally {
+                releaseFirst.countDown()
+                withTimeout(3_000) { job.join() }
+            }
+        }
+    }
+
+    private class EmptyFolderFs(private val root: Path) : MusicFileSystem {
+        override fun validateRoot(root: Path, forbiddenRoots: List<Path>): ValidatedRoot {
+            val normalized = root.toAbsolutePath().normalize()
+            if (!FolderPathPolicy.samePath(normalized, this.root.toAbsolutePath().normalize())) {
+                throw FolderException(win.milmanart.xmusic.player.SaveIssue.IO)
+            }
+            val stamp = FileStamp(7L, 1L, 0L, 1000L, WinAttributes.DIRECTORY, 1)
+            return ValidatedRoot(normalized, listOf(StampedPath(normalized, stamp)), 7L)
+        }
+
+        override fun attributes(path: Path): PathAttributes? =
+            if (FolderPathPolicy.samePath(path, root)) PathAttributes(WinAttributes.DIRECTORY, 0L, 1000L) else null
+
+        override fun listDirectory(directory: Path): List<String>? = emptyList()
+
+        override fun stamp(path: Path): FileStamp? =
+            if (FolderPathPolicy.samePath(path, root)) {
+                FileStamp(7L, 1L, 0L, 1000L, WinAttributes.DIRECTORY, 1)
+            } else {
+                null
+            }
+        override fun copyVerified(
+            validatedRoot: ValidatedRoot,
+            directoryStamps: Map<String, FileStamp>,
+            sourcePath: Path,
+            expectedFileStamp: FileStamp,
+            part: Path,
+            limit: Long,
+            freeSpace: (Path) -> Long,
+            stillCurrent: () -> Boolean,
+            checkCancelled: () -> Unit,
+        ): Long = 0L
+    }
+
+    @Test
+    fun desktopDownloadsProductionWiringPassesWithdrawalToActualAdapter() = runBlocking<Unit> {
+        val chunk = 1_048_576
+        val total = chunk + 555
+        val bytes = data(total)
+        val firstRequest = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        RangeHarness({ _ -> playerResponse("missing", total.toLong()) }, { exchange, _, range ->
+            firstRequest.countDown()
+            releaseFirst.await(10, TimeUnit.SECONDS)
+            serve206(exchange, bytes, range)
+        }).use { h ->
+            val profile = Files.createTempDirectory("xmusic-w3j-http-")
+            val root = Files.createTempDirectory("xmusic-w3j-http-root-")
+            val scanner = DesktopMusicFolderScanner(
+                fs = EmptyFolderFs(root),
+                forbiddenRoots = { emptyList() },
+                freeSpace = { Long.MAX_VALUE },
+            )
+            val store = DesktopDownloads.create(
+                profileDir = profile,
+                yt = h.yt,
+                http = h.http,
+                qualityProvider = { Quality.HIGH },
+                toast = {},
+                maskProvider = { 0 },
+                scanner = scanner,
+                ioDispatcher = Dispatchers.IO.limitedParallelism(1),
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                assertEquals(FolderStatus.READY, store.state.value.folder.status)
+                store.setFolderNetworkFallback(true)
+                store.awaitIdle()
+                store.save(listOf(Song("missing", "Missing")))
+                assertTrue(firstRequest.await(10, TimeUnit.SECONDS), "production adapter should start range 1")
+                store.setFolderNetworkFallback(false)
+                releaseFirst.countDown()
+                store.awaitIdle()
+                assertTrue(store.state.value.saved.isEmpty())
+                assertEquals(1, h.cdnCalls.get(), "withdrawal propagated into production transfer loop")
+            } finally {
+                releaseFirst.countDown()
+                store.closeAndJoin()
+                runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+                runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+            }
         }
     }
 

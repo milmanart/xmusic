@@ -203,12 +203,15 @@ suspend fun downloadTrackAudioDetailed(
     quality: Quality,
     maxBytes: Long,
     exclude: Set<FileIdentity> = emptySet(),
+    authorize: () -> Boolean = { true },
     writeChunk: (ByteArray, Int) -> Unit,
 ): DownloadedStream? {
     if (maxBytes <= 0L) return null
+    if (!authorize()) return null
     val tier = if (quality == Quality.LOW) AudioTier.LOW else AudioTier.HIGH
     val sessionGeneration = yt.catalogGeneration
     val supportRevision = yt.streamSupportRevision
+    if (!authorize()) return null
     var stream = try {
         yt.stream(videoId, quality, tier, exclude = exclude)
     } catch (e: CancellationException) {
@@ -222,7 +225,9 @@ suspend fun downloadTrackAudioDetailed(
         return null
     }
     if (yt.catalogGeneration != sessionGeneration || yt.streamSupportRevision != supportRevision) return null
+    if (!authorize()) return null
     if (!awaitDownloadAvailable(stream)) return null
+    if (!authorize()) return null
     if (yt.catalogGeneration != sessionGeneration || yt.streamSupportRevision != supportRevision) return null
     val totalLength = stream.contentLength
     if (totalLength <= 0L || totalLength > maxBytes) return null
@@ -232,6 +237,8 @@ suspend fun downloadTrackAudioDetailed(
     val refusedClients = mutableSetOf<String>()
     val buf = ByteArray(64 * 1024)
     while (offset < totalLength) {
+        // Withdrawal/access loss must stop every subsequent range request.
+        if (!authorize()) return null
         val end = minOf(offset + DOWNLOAD_CHUNK_BYTES - 1L, totalLength - 1L)
         try {
             http.prepareGet(stream.url) {
@@ -280,12 +287,14 @@ suspend fun downloadTrackAudioDetailed(
         } catch (e: DownloadRepresentationLost) {
             throw e
         } catch (e: DownloadRefused) {
+            if (!authorize()) return null
             if (refreshes >= 1) throw DownloadRepresentationLost(stream.identity)
             refreshes++
             refusedClients += stream.client
             val old = stream
             val genBefore = yt.catalogGeneration
             val revBefore = yt.streamSupportRevision
+            if (!authorize()) return null
             val fresh = try {
                 yt.stream(videoId, quality, tier, skip = refusedClients, sameFileAs = old, exclude = exclude)
             } catch (e2: CancellationException) {
@@ -299,11 +308,13 @@ suspend fun downloadTrackAudioDetailed(
                 throw DownloadRepresentationLost(old.identity)
             }
             if (yt.catalogGeneration != genBefore || yt.streamSupportRevision != revBefore) return null
+            if (!authorize()) return null
             if (!sameDownloadIdentity(fresh.identity, old.identity)) {
                 // Never mix two representations in one write-only sink.
                 throw DownloadRepresentationLost(old.identity)
             }
             if (!awaitDownloadAvailable(fresh)) throw DownloadRepresentationLost(old.identity)
+            if (!authorize()) return null
             if (yt.catalogGeneration != genBefore || yt.streamSupportRevision != revBefore) return null
             stream = fresh
         } catch (_: DownloadTransport) {
@@ -312,6 +323,7 @@ suspend fun downloadTrackAudioDetailed(
             return null
         }
     }
+    if (!authorize()) return null
     if (offset != totalLength) return null
     if (yt.catalogGeneration != sessionGeneration || yt.streamSupportRevision != supportRevision) return null
     return DownloadedStream(bytes = totalLength, format = stream.format, identity = stream.identity)
@@ -328,9 +340,12 @@ suspend fun downloadTrackAudio(
     quality: Quality,
     maxBytes: Long,
     writeChunk: (ByteArray, Int) -> Unit,
+    authorize: () -> Boolean = { true },
 ): Long {
     return try {
-        downloadTrackAudioDetailed(yt, http, videoId, quality, maxBytes, writeChunk = writeChunk)?.bytes ?: 0L
+        downloadTrackAudioDetailed(
+            yt, http, videoId, quality, maxBytes, authorize = authorize, writeChunk = writeChunk,
+        )?.bytes ?: 0L
     } catch (_: DownloadRepresentationLost) {
         0L
     }

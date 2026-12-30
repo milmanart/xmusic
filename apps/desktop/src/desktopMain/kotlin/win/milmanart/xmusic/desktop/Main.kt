@@ -35,6 +35,7 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
@@ -806,6 +807,14 @@ private fun DesktopApplicationContent(
         val folderSnapshot by graph.folderSnapshot.collectAsState()
         // Immutable snapshot for this composition: controls built from an older snapshot capture its exact generation.
         val folderUiSnapshot = folderSnapshot
+        // Single ordered folder-command queue: UI submissions (including delayed On -> Off consent reversals)
+        // reach the graph in exact click order instead of racing independent Dispatchers.IO launches.
+        val folderCommandChannel = remember(graph) { Channel<() -> Unit>(Channel.UNLIMITED) }
+        LaunchedEffect(graph, folderCommandChannel) {
+            for (command in folderCommandChannel) {
+                runCatching { command() }
+            }
+        }
         val folderPickerRegistration = remember(graph) { DesktopFolderPickerRegistration() }
         val cancelFolderPicker: () -> Unit = remember(graph, folderPickerRegistration) {
             {
@@ -892,17 +901,14 @@ private fun DesktopApplicationContent(
                                 folderPickerRegistration.release(handle)
                             }
                             if (picked != null) {
-                                scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        // Re-check and bind at the actual mutation, not only before IO dispatch:
-                                        // the graph validates the token/generation atomically under its command lock.
-                                        if (!folderPickerRegistration.isCurrent(requestId) ||
-                                            graph.shutdownInProgress || graph.isShutdownFinished
-                                        ) {
-                                            return@withContext
-                                        }
+                                folderCommandChannel.trySend {
+                                    // Re-check and bind at the actual mutation, not only before dispatch:
+                                    // the graph validates the token/generation atomically under its command lock.
+                                    if (folderPickerRegistration.isCurrent(requestId) &&
+                                        !graph.shutdownInProgress && !graph.isShutdownFinished
+                                    ) {
                                         runCatching {
-                                            graph.selectMusicFolder(
+                                            graph.submitSelectMusicFolder(
                                                 picked,
                                                 expectedGeneration = expectedGeneration,
                                                 selectionToken = selectionToken,
@@ -929,30 +935,33 @@ private fun DesktopApplicationContent(
                         // control is bound to the generation it was constructed from.
                         val expectedGeneration = folderUiSnapshot.generation
                         cancelFolderPicker()
-                        scope.launch(Dispatchers.IO) {
-                            runCatching { graph.clearMusicFolder(expectedGeneration = expectedGeneration) }
+                        folderCommandChannel.trySend {
+                            runCatching { graph.submitClearMusicFolder(expectedGeneration = expectedGeneration) }
                         }
                     }
                 },
                 rescan = {
                     if (!smoke) {
                         val expectedGeneration = folderUiSnapshot.generation
-                        scope.launch(Dispatchers.IO) {
-                            runCatching { graph.rescanMusicFolder(expectedGeneration = expectedGeneration) }
+                        folderCommandChannel.trySend {
+                            runCatching { graph.submitRescanMusicFolder(expectedGeneration = expectedGeneration) }
                         }
                     }
                 },
                 setNetworkFallback = { enabled ->
                     if (!smoke) {
                         val expectedGeneration = folderUiSnapshot.generation
-                        scope.launch(Dispatchers.IO) {
-                            runCatching { graph.setFolderNetworkFallback(enabled, expectedGeneration = expectedGeneration) }
+                        folderCommandChannel.trySend {
+                            runCatching {
+                                graph.submitSetFolderNetworkFallback(enabled, expectedGeneration = expectedGeneration)
+                            }
                         }
                     }
                 },
                 name = folderUiSnapshot.folder.name,
                 status = folderUiSnapshot.folder.status,
                 networkFallback = folderUiSnapshot.folder.networkFallback,
+                networkFallbackRequested = folderUiSnapshot.folder.networkFallbackRequested,
                 issue = folderUiSnapshot.folder.issue,
                 sessionOnly = folderUiSnapshot.sessionOnly,
                 notice = folderUiSnapshot.notice,

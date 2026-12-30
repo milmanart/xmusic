@@ -1571,6 +1571,8 @@ class Player(
         noteOfflineAction()
         scope.launch {
             val u = _ui.value
+            // A Downloads-origin item must never be appended to an ordinary queue and inherit network policy.
+            if (u.queue.isNotEmpty() && requestedContext == "downloads" && u.queueContext != "downloads") return@launch
             val inDownloads = requestedContext == "downloads" || u.queueContext == "downloads"
             val item = if (inDownloads) song.copy(thumb = null) else song
             if (u.queue.isEmpty()) setQueue(listOf(item), 0, context = requestedContext ?: u.queueContext)
@@ -1636,17 +1638,21 @@ class Player(
             return
         }
         noteOfflineAction()
-        scope.launch { insertPlayNextLocal(song, requestedContext) }
+        scope.launch {
+            if (!insertPlayNextLocal(song, requestedContext)) return@launch
+        }
     }
 
     /** Inserts [song] into the FIFO play-next cursor: the first goes after the current track, later ones after those. */
-    private fun insertPlayNextLocal(song: Song, requestedContext: String? = null) {
+    private fun insertPlayNextLocal(song: Song, requestedContext: String? = null): Boolean {
         val u = _ui.value
+        // Reject Downloads-origin insertion into a nonempty ordinary queue at the actual local/receiving mutation.
+        if (u.queue.isNotEmpty() && requestedContext == "downloads" && u.queueContext != "downloads") return false
         val inDownloads = requestedContext == "downloads" || u.queueContext == "downloads"
         val item = if (inDownloads) song.copy(thumb = null) else song
         if (u.queue.isEmpty()) {
             setQueue(listOf(item), 0, context = requestedContext ?: u.queueContext)
-            return
+            return true
         }
         val trackId = u.current?.videoId
         val at = nextInsertAt?.takeIf { nextInsertTrackId == trackId && it in 0..u.queue.size }
@@ -1664,6 +1670,7 @@ class Player(
             plannedShuffleNext = plannedShuffleNext?.let { if (at <= it) it + 1 else it }
         }
         publishState()
+        return true
     }
 
     fun removeAt(index: Int) {
@@ -3615,11 +3622,12 @@ class Player(
         if (closed) return false
         val song = parseSong(el) ?: return false
         if (asNext) {
-            insertPlayNextLocal(song, requestedContext)
-            return true
+            return insertPlayNextLocal(song, requestedContext)
         }
         val u = _ui.value
         val context = requestedContext ?: u.queueContext
+        // A stale remote sender snapshot can target a queue that changed to ordinary in the meantime.
+        if (context == "downloads" && u.queue.isNotEmpty() && u.queueContext != "downloads") return false
         val item = if (context == "downloads") song.copy(thumb = null) else song
         if (u.queue.isEmpty()) {
             setQueue(listOf(item), 0, context = context)

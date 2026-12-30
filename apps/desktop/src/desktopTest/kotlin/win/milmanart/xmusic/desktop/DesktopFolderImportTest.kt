@@ -437,9 +437,13 @@ class DesktopFolderImportTest {
         @Volatile var copyFailure: FolderException? = null
         @Volatile var copyFreeSpaceOverride: Long? = null
         @Volatile var rootFileId: Long = 1L
-        @Volatile var listGateArmed: Boolean = false
+        @Volatile var gateOnListCall: Int? = null
         @Volatile var listEntered: CompletableDeferred<Unit>? = null
         @Volatile var listGate: CountDownLatch? = null
+
+        fun removeRoot(root: Path) {
+            roots.keys.removeAll { FolderPathPolicy.samePath(it, root) }
+        }
 
         private fun locate(path: Path): Pair<Path, LinkedHashMap<String, ByteArray>>? {
             val norm = path.toAbsolutePath().normalize()
@@ -476,8 +480,8 @@ class DesktopFolderImportTest {
         }
 
         override fun listDirectory(directory: Path): List<String>? {
-            listCalls.incrementAndGet()
-            if (listGateArmed) {
+            val call = listCalls.incrementAndGet()
+            if (gateOnListCall == call) {
                 listEntered?.complete(Unit)
                 listGate?.await(10, TimeUnit.SECONDS)
             }
@@ -639,7 +643,7 @@ class DesktopFolderImportTest {
             assertTrue(store.state.value.folder.networkFallback)
 
             // The drive disappears while the freshly scanned index remains cached and no rescan runs.
-            fs.roots.remove(root)
+            fs.removeRoot(root)
             store.save(listOf(Song("missing", "Missing")))
             store.awaitIdle()
             assertTrue(store.state.value.saved.isEmpty())
@@ -950,11 +954,14 @@ class DesktopFolderImportTest {
             store.awaitIdle()
             assertTrue(store.state.value.folder.networkFallback)
 
+            // Gate exactly the second root listing (the fallback validation after authorization was captured).
+            val secondValidation = fs.listCalls.get() + 2
+            fs.gateOnListCall = secondValidation
             fs.listEntered = entered
             fs.listGate = release
-            fs.listGateArmed = true
             store.save(listOf(Song("missing", "Missing")))
             entered.await()
+            assertEquals(secondValidation, fs.listCalls.get(), "gate must hold the second root listing")
             // Withdraw consent while root revalidation is suspended.
             store.setFolderNetworkFallback(false)
             assertFalse(store.state.value.folder.networkFallback)
@@ -964,7 +971,7 @@ class DesktopFolderImportTest {
             assertEquals(0, downloader.calls, "withdrawal during validation must prevent the network attempt")
         } finally {
             release.countDown()
-            fs.listGateArmed = false
+            fs.gateOnListCall = null
             store.closeAndJoin()
             deleteRecursively(profile)
         }
@@ -1023,6 +1030,69 @@ class DesktopFolderImportTest {
     }
 
     @Test
+    fun accessLossDuringFirstAttemptPreventsRepresentationRetry() = runBlocking<Unit> {
+        for (scenario in listOf("denied", "unplug", "rescan-unavailable")) {
+            val root = fakeFolderPath("Retry-${scenario.replace('-', '_')}-Library")
+            val fs = FakeMusicFs(mapOf(root to mapOf("song.wav" to wavBytes("song"))))
+            val profile = tempDir()
+            val firstAttemptEntered = CompletableDeferred<Unit>()
+            val releaseFirstAttempt = CountDownLatch(1)
+            val detailedCalls = AtomicInteger()
+            val store = DesktopDownloads(
+                profileDir = profile,
+                downloadAudio = { _, _, _, _ -> 0L },
+                qualityProvider = { Quality.HIGH },
+                toast = {},
+                freeSpace = { 10L * DesktopDownloads.MAX_TRACK_FILE_BYTES + DOWNLOAD_HEADROOM_BYTES },
+                maskProvider = { maskAll },
+                cachedProbe = contentProbe(),
+                scanner = scanner(fs),
+                ioDispatcher = Dispatchers.IO.limitedParallelism(1),
+                downloadDetailed = { videoId, _, _, _, _ ->
+                    detailedCalls.incrementAndGet()
+                    firstAttemptEntered.complete(Unit)
+                    releaseFirstAttempt.await(10, TimeUnit.SECONDS)
+                    throw DownloadRepresentationLost(
+                        FileIdentity(videoId, 251, "opus", "webm", "opus", 1000L, 0L, "v1"),
+                    )
+                },
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                assertEquals(FolderStatus.READY, store.state.value.folder.status)
+                store.setFolderNetworkFallback(true)
+                store.awaitIdle()
+                assertTrue(store.state.value.folder.networkFallback)
+
+                store.save(listOf(Song("missing", "Missing")))
+                firstAttemptEntered.await()
+                when (scenario) {
+                    "denied" -> fs.deniedDirectories = setOf("")
+                    "unplug" -> fs.removeRoot(root)
+                    else -> {
+                        // Rescan reports UNAVAILABLE while the first representation attempt is still in flight.
+                        fs.deniedDirectories = setOf("")
+                        val rescan = assertNotNull(store.rescanMusicFolder())
+                        rescan.join()
+                        assertEquals(FolderStatus.UNAVAILABLE, store.state.value.folder.status)
+                    }
+                }
+                releaseFirstAttempt.countDown()
+                store.awaitIdle()
+                assertEquals(1, detailedCalls.get(), "$scenario: access loss must prevent the representation retry")
+                assertTrue(store.state.value.saved.isEmpty())
+                assertEquals(FolderStatus.UNAVAILABLE, store.state.value.folder.status)
+            } finally {
+                releaseFirstAttempt.countDown()
+                store.closeAndJoin()
+                deleteRecursively(profile)
+            }
+        }
+    }
+
+    @Test
     fun delayedGrantFollowedByWithdrawalNeverEnablesNetworkAndPersistsZero() = runBlocking<Unit> {
         val profile = tempDir()
         val root = tempDir("xmusic-sett-order-root-")
@@ -1054,6 +1124,7 @@ class DesktopFolderImportTest {
                 assertTrue(entered.await(10, TimeUnit.SECONDS))
                 // Pending grant must not authorize fallback or network access.
                 assertFalse(store.state.value.folder.networkFallback)
+                assertTrue(store.state.value.folder.networkFallbackRequested)
                 store.save(listOf(Song("missing", "Missing")))
                 val deadline = System.nanoTime() + 5_000_000_000L
                 while (store.state.value.folder.issue != SaveIssue.NO_MATCH && System.nanoTime() < deadline) {
@@ -1065,6 +1136,7 @@ class DesktopFolderImportTest {
                 // Withdraw immediately while the grant write is still delayed.
                 val withdrawJob = assertNotNull(store.setFolderNetworkFallback(false, expectedGeneration = gen))
                 assertFalse(store.state.value.folder.networkFallback)
+                assertFalse(store.state.value.folder.networkFallbackRequested)
                 release.countDown()
                 grantJob.join()
                 withdrawJob.join()
@@ -1133,6 +1205,57 @@ class DesktopFolderImportTest {
             deleteRecursively(profile)
             deleteRecursively(rootA)
             deleteRecursively(rootB)
+        }
+    }
+
+    @Test
+    fun failedDisconnectKeepsNetworkRoutingBlockedForManualAndSmartSaves() = runBlocking<Unit> {
+        val profile = tempDir()
+        val root = tempDir("xmusic-sett-clearfail-root-")
+        try {
+            Files.write(root.resolve("keep.wav"), wavBytes("keep"))
+            val prefsFile = profile.resolve("prefs.json")
+            val prefs = FilePrefs(prefsFile)
+            val protector = FakeProtector()
+            val settings = DesktopFolderSettings(prefs, protector)
+            val downloader = RecordingDownloader()
+            val store = store(profile, downloader, folderSettings = settings)
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                assertEquals(FolderStatus.READY, store.state.value.folder.status)
+                val gen = store.folderGeneration
+
+                prefs.writeFailureForTest = { true }
+                val clearJob = assertNotNull(store.clearMusicFolder(expectedGeneration = gen))
+                clearJob.join()
+                store.awaitIdle()
+                assertEquals(FolderStatus.BLOCKED, store.state.value.folder.status)
+                assertNull(store.state.value.folder.name)
+
+                // Manual save must not take the root==null network route while clear persistence is failed.
+                store.save(listOf(Song("manual-missing", "Manual Missing")))
+                store.awaitIdle()
+                assertTrue(store.state.value.saved.isEmpty())
+                assertEquals(0, downloader.calls)
+
+                // Smart refresh/save is equally blocked.
+                store.smart(true)
+                store.awaitIdle()
+                repeat(4) {
+                    store.heard(Song("smart-missing", "Smart Missing"), allowNetwork = true)
+                    store.awaitIdle()
+                }
+                assertTrue(store.state.value.saved.isEmpty())
+                assertEquals(0, downloader.calls, "failed clear must block network routing for manual and smart saves")
+            } finally {
+                prefs.writeFailureForTest = null
+                runCatching { store.closeAndJoin() }
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(root)
         }
     }
 
