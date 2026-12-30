@@ -751,7 +751,8 @@ class DesktopFolderImportTest {
             store.awaitIdle()
             assertTrue(store.state.value.saved.isEmpty())
             assertEquals(SaveIssue.NO_MATCH, store.state.value.folder.issue)
-            assertEquals(initialLists, fs.listCalls.get(), "fresh index is reused without rescanning")
+            // A fresh index is reused without a rescan; only the required root availability revalidation lists the root.
+            assertEquals(initialLists + 1, fs.listCalls.get(), "fresh index is reused without rescanning")
 
             // Older than 5 minutes: the save triggers a new generation-stamped scan and then matches.
             mono.addAndGet(5L * 60L * 1000L + 1L)
