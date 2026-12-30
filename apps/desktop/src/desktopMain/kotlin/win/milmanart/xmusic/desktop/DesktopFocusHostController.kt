@@ -243,9 +243,9 @@ class DesktopFocusHostController(
             ?.name
             ?.takeIf { it.isNotBlank() }
         val currentLoad = core.load()
+        val busy = currentLoad >= DesktopFocusHostCapsPolicy.BUSY_LOAD
+        val available = DesktopFocusHostCapsPolicy.available(enabled, modelReady, rtcReady, currentLoad)
         synchronized(lock) {
-            val busy = currentLoad >= DesktopFocusHostCapsPolicy.BUSY_LOAD
-            val available = DesktopFocusHostCapsPolicy.available(enabled, modelReady, rtcReady, currentLoad)
             val caps = DesktopFocusHostCaps(
                 enabled = enabled,
                 supported = modelReady,
