@@ -653,7 +653,7 @@ class WindowsDiscordRpcTest {
     private fun publisher(
         clock: FakeClock,
         pipes: FakePipeSource,
-        transport: FakeTransport,
+        transport: DiscordRpcTransport,
         peers: DiscordPeerSource = FakePeerSource(),
         processes: FakeProcessSource = FakeProcessSource(verifiedClientProcesses()),
         imageVerifier: DiscordImageVerifier = FakeImageVerifier(),
