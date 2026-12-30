@@ -1471,7 +1471,7 @@ class DesktopGraph private constructor(
          * @param connectHttpFactory WebSocket HTTP client factory for Connect; injectable for tests.
          * @param connectSecretsFactory endpoint-scoped secret store factory for Connect; injectable for tests.
          */
-        fun create(
+        internal fun create(
             profileDir: Path = DesktopProfile.resolveProfileDir(),
             audioEngineFactory: () -> AudioEngine = { createAudioEngine() },
             connectConfig: DesktopConnectConfig? = null,
