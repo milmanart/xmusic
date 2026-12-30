@@ -79,6 +79,7 @@ import win.milmanart.xmusic.player.HostDeviceKind
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.releaseHttpClient
 import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.ui.DesktopVideoRuntime
 import win.milmanart.xmusic.ui.canGoNext
 import win.milmanart.xmusic.xlog
 import win.milmanart.xmusic.desktop.update.UpdateInstalledTarget
@@ -2330,11 +2331,15 @@ class DesktopGraph private constructor(
             states[FeatureKey.CONNECT_SYNC] = connectState
             states[FeatureKey.YOUTUBE_SIGN_IN] = youtubeState
             states[FeatureKey.OFFLINE_DOWNLOADS] = downloadsState
-            states[FeatureKey.TRACK_VIDEO] = unavailable(
-                ReasonCode.NOT_IMPLEMENTED,
-                "Видеоклипы треков пока недоступны на компьютере",
-                "Track music videos are not available on desktop yet",
-            )
+            states[FeatureKey.TRACK_VIDEO] = if (DesktopVideoRuntime.available) {
+                FeatureState.Ready("Media Foundation")
+            } else {
+                unavailable(
+                    ReasonCode.NOT_IMPLEMENTED,
+                    "Видеоклипы треков пока недоступны на компьютере",
+                    "Track music videos are not available on desktop yet",
+                )
+            }
             states[FeatureKey.SUBTITLE_TRANSLATION] = unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
                 "Перевод субтитров на устройстве пока недоступен на компьютере",

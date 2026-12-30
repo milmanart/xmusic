@@ -232,6 +232,20 @@ private fun SharedTransitionScope.CompactPlayerBar(
     val p by player.progress.collectAsStateWithLifecycle()
     val frac = if (p.durationMs > 0) (p.positionMs.toFloat() / p.durationMs).coerceIn(0f, 1f) else 0f
     val barShape = RoundedCornerShape(20.dp)
+    val hoverClipLoader: suspend (Song) -> TrackClip? = { target ->
+        if (ui.queueContext == "downloads") {
+            null
+        } else {
+            try {
+                val clipId = player.trackMedia(target.videoId)?.clipId
+                if (clipId != null) player.trackClip(clipId) else null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
     Box(
         modifier.fillMaxWidth()
             .sharedBounds(container, avs, enter = fadeIn(tween(160)), exit = fadeOut(tween(140)), boundsTransform = MorphBounds)
@@ -244,48 +258,59 @@ private fun SharedTransitionScope.CompactPlayerBar(
             .pressable(.985f, .97f, focusShape = barShape, onClick = onExpand)
             .testTag("player"),
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // `.np`
-            Box(
-                Modifier.size(44.dp).sharedElement(cover, avs, boundsTransform = MorphBounds)
-                    .shadow(4.dp, RoundedCornerShape(10.dp), spotColor = Color.Black.copy(alpha = .35f))
-                    .clip(RoundedCornerShape(10.dp)).background(x.surfaceContainer),
+        NowPlayingHoverHost(
+            song = song,
+            progress = player.progress,
+            playing = ui.playing && ui.load == Load.Idle,
+            clipLoader = hoverClipLoader,
+            onOpen = onExpand,
+            modifier = Modifier.fillMaxWidth(),
+        ) { hoverTargets ->
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (song?.thumb != null) {
-                    AsyncImage(model = song.thumb, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                // `.np`
+                Box(
+                    Modifier.size(44.dp).sharedElement(cover, avs, boundsTransform = MorphBounds)
+                        .shadow(4.dp, RoundedCornerShape(10.dp), spotColor = Color.Black.copy(alpha = .35f))
+                        .clip(RoundedCornerShape(10.dp)).background(x.surfaceContainer)
+                        .then(hoverTargets.primary),
+                ) {
+                    if (song?.thumb != null) {
+                        AsyncImage(model = song.thumb, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    }
                 }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val title = song?.title.orEmpty()
+                        Text(title, style = t(14, FontWeight.SemiBold), maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false).copyableText(title, onCopyText, onExpand)
+                                .then(hoverTargets.secondary))
+                        if (song != null) PlaybackQualityBadge(ui, "compact")
+                        val focusBadge = ui.focusBadge
+                        if (song != null && ui.vocalOff && focusBadge != null) QualityBadge(focusBadge, ui.vocalReady)
+                    }
+                    val status = statusLine(ui, song)
+                    val lineColor = if (ui.load is Load.Error) x.err else x.onSurfaceVariant
+                    // The artist names, not a loading line: each one opens its page (as on the PC).
+                    if (song != null && status == song.artistLine) {
+                        ArtistLine(song, lineColor, onOpenArtist, onCopyText, onExpand)
+                    } else {
+                        Text(status, style = t(13, color = lineColor), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    val remoteDevice = ui.remoteDevice
+                    if (remoteDevice != null && onOpenDevices != null) {
+                        RemotePlaybackLabel(remoteDevice, onOpenDevices)
+                    }
+                }
+                if (focusAvailable) VocalBtn(ui.vocalOff, size = 48.dp, iconSize = 26.dp) { player.toggleVocal() }
+                PlayBtn(ui.wantPlay, size = 52.dp) { player.toggle() }
+                IconBtn(XIcons.Next, tr("Дальше", "Next"), size = 52.dp, iconSize = 30.dp,
+                    enabled = canGoNext(ui)) { player.next() }
             }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val title = song?.title.orEmpty()
-                    Text(title, style = t(14, FontWeight.SemiBold), maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false).copyableText(title, onCopyText, onExpand))
-                    if (song != null) PlaybackQualityBadge(ui, "compact")
-                    val focusBadge = ui.focusBadge
-                    if (song != null && ui.vocalOff && focusBadge != null) QualityBadge(focusBadge, ui.vocalReady)
-                }
-                val status = statusLine(ui, song)
-                val lineColor = if (ui.load is Load.Error) x.err else x.onSurfaceVariant
-                // The artist names, not a loading line: each one opens its page (as on the PC).
-                if (song != null && status == song.artistLine) {
-                    ArtistLine(song, lineColor, onOpenArtist, onCopyText, onExpand)
-                } else {
-                    Text(status, style = t(13, color = lineColor), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                val remoteDevice = ui.remoteDevice
-                if (remoteDevice != null && onOpenDevices != null) {
-                    RemotePlaybackLabel(remoteDevice, onOpenDevices)
-                }
-            }
-            if (focusAvailable) VocalBtn(ui.vocalOff, size = 48.dp, iconSize = 26.dp) { player.toggleVocal() }
-            PlayBtn(ui.wantPlay, size = 52.dp) { player.toggle() }
-            IconBtn(XIcons.Next, tr("Дальше", "Next"), size = 52.dp, iconSize = 30.dp,
-                enabled = canGoNext(ui)) { player.next() }
         }
         // The played part of the track, along the card's bottom inside.
         Box(

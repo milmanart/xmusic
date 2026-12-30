@@ -95,6 +95,16 @@ val rtcDir: String? = run {
     }
 }
 
+// -PvideoDir=<path relative to the repository root or absolute>, or native/win_video/build/windows-x64 when present.
+val videoDir: String? = run {
+    val prop = providers.gradleProperty("videoDir").orNull
+    when {
+        prop != null -> rootProject.file(prop).absolutePath
+        rootProject.file("native/win_video/build/windows-x64").isDirectory -> rootProject.file("native/win_video/build/windows-x64").absolutePath
+        else -> null
+    }
+}
+
 val isWindowsHost: Boolean = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
 
 // Native SMTC is required for tests when -PsmtcDir was explicitly supplied or the default DLL exists.
@@ -158,6 +168,7 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
     inputs.property("smtcDir", smtcDir ?: "")
     inputs.property("focusDir", focusDir ?: "")
     inputs.property("rtcDir", rtcDir ?: "")
+    inputs.property("videoDir", videoDir ?: "")
     inputs.property("stageRoot", stageDir.get().asFile.absolutePath)
     inputs.property("isWindowsHost", isWindowsHost)
     inputs.property("launcherJavaHome", System.getProperty("java.home") ?: "")
@@ -186,6 +197,7 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
         if (smtcDir != null) args += quotedRuntimeOption("xmusic.smtc.dir", smtcDir)
         if (focusDir != null) args += quotedRuntimeOption("xmusic.focus.worker.dir", focusDir)
         if (rtcDir != null) args += quotedRuntimeOption("xmusic.rtc.worker.dir", rtcDir)
+        if (videoDir != null) args += quotedRuntimeOption("xmusic.video.dir", videoDir)
         if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
         args += "-Dfile.encoding=UTF-8"
         args += "-cp"
@@ -235,6 +247,7 @@ val verifyDesktopArgfile by tasks.registering {
         if (smtcDir != null) verifyOption("xmusic.smtc.dir", smtcDir)
         if (focusDir != null) verifyOption("xmusic.focus.worker.dir", focusDir)
         if (rtcDir != null) verifyOption("xmusic.rtc.worker.dir", rtcDir)
+        if (videoDir != null) verifyOption("xmusic.video.dir", videoDir)
     }
 }
 
@@ -263,6 +276,7 @@ val releaseXcoreDll: File? = xcoreDir?.let { File(it, "xcore.dll") }?.takeIf { i
 val releaseSmtcDll: File? = smtcDir?.let { File(it, "win_smtc.dll") }?.takeIf { it.isFile }
 val releaseFocusWorker: File? = focusDir?.let { File(it, "xmusic-focus-worker.exe") }?.takeIf { it.isFile }
 val releaseRtcWorker: File? = rtcDir?.let { File(it, "xmusic-rtc-worker.exe") }?.takeIf { it.isFile }
+val releaseVideoExe: File? = videoDir?.let { File(it, "xmusic-video-worker.exe") }?.takeIf { it.isFile }
 val releaseAppDir = layout.buildDirectory.dir("release/versions/$releaseVersion/app")
 val releaseRepoRootPath = rootProject.projectDir.absolutePath
 val releaseBuildDirPath = layout.buildDirectory.get().asFile.absolutePath
@@ -279,11 +293,13 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
     if (releaseSmtcDll != null) from(releaseSmtcDll)
     if (releaseFocusWorker != null) from(releaseFocusWorker)
     if (releaseRtcWorker != null) from(releaseRtcWorker)
+    if (releaseVideoExe != null) from(releaseVideoExe)
     inputs.property("releaseVersion", releaseVersion)
     inputs.property("hasXcoreDll", releaseXcoreDll != null)
     inputs.property("hasSmtcDll", releaseSmtcDll != null)
     inputs.property("hasFocusWorker", releaseFocusWorker != null)
     inputs.property("hasRtcWorker", releaseRtcWorker != null)
+    inputs.property("hasVideoExe", releaseVideoExe != null)
     inputs.property("isWindowsHost", isWindowsHost)
     outputs.file(releaseAppDir.map { it.file("jvmArgs.txt") })
     doLast {
@@ -306,6 +322,7 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
         if (releaseSmtcDll != null) args += "\"-Dxmusic.smtc.dir=.\""
         if (releaseFocusWorker != null) args += "\"-Dxmusic.focus.worker.dir=.\""
         if (releaseRtcWorker != null) args += "\"-Dxmusic.rtc.worker.dir=.\""
+        if (releaseVideoExe != null) args += "\"-Dxmusic.video.dir=.\""
         if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
         args += "-Dfile.encoding=UTF-8"
         args += "-cp"
@@ -315,7 +332,8 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
         logger.lifecycle(
             "stageReleaseAppImage: versions/$releaseVersion/app (${entries.size} jars, " +
                 "xcore=${releaseXcoreDll != null}, smtc=${releaseSmtcDll != null}, " +
-                "focus=${releaseFocusWorker != null}, rtc=${releaseRtcWorker != null})",
+                "focus=${releaseFocusWorker != null}, rtc=${releaseRtcWorker != null}, " +
+                "video=${releaseVideoExe != null})",
         )
     }
 }
@@ -354,7 +372,8 @@ val verifyReleaseAppImage by tasks.registering {
             !normalizedText.contains("native/xcore") &&
                 !normalizedText.contains("native/win_smtc") &&
                 !normalizedText.contains("native/win_focus_worker") &&
-                !normalizedText.contains("native/win_rtc"),
+                !normalizedText.contains("native/win_rtc") &&
+                !normalizedText.contains("native/win_video"),
         ) {
             "verifyReleaseAppImage: jvmArgs.txt leaks repository native paths"
         }
@@ -390,6 +409,7 @@ val verifyReleaseAppImage by tasks.registering {
                 "-Dxmusic.smtc.dir=",
                 "-Dxmusic.focus.worker.dir=",
                 "-Dxmusic.rtc.worker.dir=",
+                "-Dxmusic.video.dir=",
                 "-Djava.library.path=",
                 "-Dcompose.application.resources.dir=",
             ).firstOrNull { unquoted.startsWith(it) }
@@ -416,6 +436,7 @@ val verifyReleaseAppImage by tasks.registering {
             "win_smtc.dll",
             "xmusic-focus-worker.exe",
             "xmusic-rtc-worker.exe",
+            "xmusic-video-worker.exe",
         )
         if (requireReleaseNative) {
             for (artifact in nativeArtifacts) {
@@ -438,6 +459,11 @@ val verifyReleaseAppImage by tasks.registering {
             !File(appDir, "xmusic-rtc-worker.exe").isFile
         ) {
             error("verifyReleaseAppImage: jvmArgs.txt references rtc worker dir but xmusic-rtc-worker.exe is missing")
+        }
+        if (options.any { it.startsWith("-Dxmusic.video.dir=") } &&
+            !File(appDir, "xmusic-video-worker.exe").isFile
+        ) {
+            error("verifyReleaseAppImage: jvmArgs.txt references video dir but xmusic-video-worker.exe is missing")
         }
     }
 }

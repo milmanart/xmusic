@@ -43,8 +43,8 @@ Authoritative background:
     <ver>/
       app/                    immutable app image for one version
         lib/...jars
-        xcore.dll, win_smtc.dll, xmusic-focus-worker.exe, xmusic-rtc-worker.exe
-                              (copied by release task when available; full Windows release requires all four)
+        xcore.dll, win_smtc.dll, xmusic-focus-worker.exe, xmusic-rtc-worker.exe, xmusic-video-worker.exe
+                              (copied by release task when available; full Windows release requires all five)
         jvmArgs.txt           Java @argfile; non-empty, <= 256 KiB, relative classpath/native paths
 ```
 
@@ -203,29 +203,31 @@ parse failure) returns 4 rather than guessing.
 ### Gradle tasks (`apps/desktop/build.gradle.kts`)
 
 - Existing `stageDesktopRuntime` / `verifyDesktopArgfile` remain available for dev/smoke (`build/stage`, absolute
-  dev paths including `-PfocusDir`/`-PrtcDir` worker dirs, `xmusic.bat`).
+  dev paths including `-PfocusDir`/`-PrtcDir`/`-PvideoDir` worker dirs, `xmusic.bat`).
 - `stageReleaseAppImage` (Sync, no new plugins/dependencies) assembles
   `build/release/versions/<releaseVersion>/app`:
   - `lib/<app jar + runtime classpath jars>` (deduplicated by name),
-  - `xcore.dll` / `win_smtc.dll` / `xmusic-focus-worker.exe` / `xmusic-rtc-worker.exe` copied from
-    `-PxcoreDir` / `-PsmtcDir` / `-PfocusDir` / `-PrtcDir` (or default `native/*/build/windows-x64`) when
-    available,
+  - `xcore.dll` / `win_smtc.dll` / `xmusic-focus-worker.exe` / `xmusic-rtc-worker.exe` /
+    `xmusic-video-worker.exe` copied from `-PxcoreDir` / `-PsmtcDir` / `-PfocusDir` / `-PrtcDir` /
+    `-PvideoDir` (or default `native/*/build/windows-x64`) when available,
   - `jvmArgs.txt` with **relative** classpath entries (`;`-separated `lib/...jar`), relative native dirs
     (`-Dxmusic.xcore.dir=.` / `-Dxmusic.smtc.dir=.` / `-Dxmusic.focus.worker.dir=.` /
-    `-Dxmusic.rtc.worker.dir=.` when copied), trust-store/encoding flags, and
+    `-Dxmusic.rtc.worker.dir=.` / `-Dxmusic.video.dir=.` when copied), trust-store/encoding flags, and
     `win.milmanart.xmusic.desktop.MainKt`.
   - `releaseVersion` default `0.5.0-unified` (override `-PreleaseVersion=...`), validated as a safe single path
     component (same rules as `current.json`).
 - `verifyReleaseAppImage` validates size/whitespace of `jvmArgs.txt`, rejects absolute/repo/build paths and
-  `native/...` leakage, asserts every classpath jar exists under `lib/`, verifies referenced focus/rtc worker
+  `native/...` leakage, asserts every classpath jar exists under `lib/`, verifies referenced focus/rtc/video worker
   artifacts exist, and with `-PrequireReleaseNative=true` requires `xcore.dll`, `win_smtc.dll`,
-  `xmusic-focus-worker.exe` and `xmusic-rtc-worker.exe`.
-- Native Focus/RTC workers are built by `native\win_focus_worker\scripts\build_windows.cmd` and
-  `native\win_rtc\scripts\build_windows.cmd` into `native\...\build\windows-x64` (CMake Ninja + `ctest`;
+  `xmusic-focus-worker.exe`, `xmusic-rtc-worker.exe` and `xmusic-video-worker.exe`.
+- Native Focus/RTC/Video workers are built by `native\win_focus_worker\scripts\build_windows.cmd`,
+  `native\win_rtc\scripts\build_windows.cmd` and `native\win_video\scripts\build_windows.cmd` into
+  `native\...\build\windows-x64` (CMake Ninja + `ctest`;
   Focus also builds the portable fake `onnxruntime.dll`, RTC defaults to the honest unavailable backend without
-  libdatachannel; neither downloads ORT/DirectML/libdatachannel). Packaged discovery accepts only existing,
+  libdatachannel, Video defaults to the honest unavailable backend without Media Foundation/libmpv; none downloads
+  ORT/DirectML/libdatachannel). Packaged discovery accepts only existing,
   absolute, normalized, regular non-symlink worker files with the exact expected name via explicit
-  `-Dxmusic.focus.worker.dir`/`-Dxmusic.rtc.worker.dir` (or file override properties/env) and packaged candidates
+  `-Dxmusic.focus.worker.dir`/`-Dxmusic.rtc.worker.dir`/`-Dxmusic.video.dir` (or file override properties/env) and packaged candidates
   next to the app (`user.dir`, jar/codeSource dir and its parent app dir, Compose resources dir,
   `jpackage.app-path` parent); missing or invalid candidates stay honestly Unavailable.
 
@@ -233,7 +235,8 @@ parse failure) returns 4 rather than guessing.
 .\gradlew.bat :apps:desktop:stageReleaseAppImage :apps:desktop:verifyReleaseAppImage `
   -PreleaseVersion=0.5.0-unified -PrequireReleaseNative=true `
   -PxcoreDir=native\xcore\build\windows-x64 -PsmtcDir=native\win_smtc\build\windows-x64 `
-  -PfocusDir=native\win_focus_worker\build\windows-x64 -PrtcDir=native\win_rtc\build\windows-x64
+  -PfocusDir=native\win_focus_worker\build\windows-x64 -PrtcDir=native\win_rtc\build\windows-x64 `
+  -PvideoDir=native\win_video\build\windows-x64
 ```
 
 ### `packaging/windows/build-release.ps1`
@@ -243,8 +246,9 @@ Orchestrates the full unsigned dev layout on Windows:
 1. CMake configure/build of `native/win_launcher` (produces `xMusic.exe`) and `ctest` (`launcher_tests` +
    `installer_tests`, unless `-SkipTests`).
 2. Gradle `stageReleaseAppImage`, `verifyReleaseAppImage`, `createDistributable` (jpackage runtime image);
-   requires `xcore.dll` + `win_smtc.dll` + `xmusic-focus-worker.exe` + `xmusic-rtc-worker.exe` in the app
-   image unless `-AllowMissingNative` (dev only). `-FocusDir`/`-RtcDir` map to Gradle `-PfocusDir`/`-PrtcDir`.
+   requires `xcore.dll` + `win_smtc.dll` + `xmusic-focus-worker.exe` + `xmusic-rtc-worker.exe` +
+   `xmusic-video-worker.exe` in the app image unless `-AllowMissingNative` (dev only). `-FocusDir`/`-RtcDir`/`-VideoDir`
+   map to Gradle `-PfocusDir`/`-PrtcDir`/`-PvideoDir`.
 3. Assembles `xMusic-<ver>-win-x64/`: copies the app image to `versions/<ver>/app`, copies the relocatable
    `runtime/` from the jpackage image (or `-RuntimeDir`), copies `xMusic.exe`, optional owner-provided
    `xmusic.ico` / `Uninstall xMusic.exe` from `packaging/windows/`, writes `current.json` atomically via temp +
@@ -267,7 +271,7 @@ Validates an extracted image/archive layout without Gradle or a JDK:
 - `jvmArgs.txt` 1..256 KiB, non-whitespace, contains `-cp`/`-classpath`, every classpath entry is a safe relative
   `lib/...jar` that exists, native path properties are safe relative paths, no absolute drive paths or repo native
   path leakage, referenced native artifacts present (`xcore.dll`, `win_smtc.dll`, `xmusic-focus-worker.exe`,
-  `xmusic-rtc-worker.exe`);
+  `xmusic-rtc-worker.exe`, `xmusic-video-worker.exe`);
 - `manifest.json` schemaVersion/kind/version/app/runtime/launcher consistency, every listed path safe and
   existing with matching size + SHA-256, every image file except `manifest.json` listed (complete inventory), and
   `runtime.sha256` matches the deterministic runtime tree hash.

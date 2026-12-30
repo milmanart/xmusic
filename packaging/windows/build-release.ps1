@@ -6,6 +6,7 @@ param(
     [string]$SmtcDir = "",
     [string]$FocusDir = "",
     [string]$RtcDir = "",
+    [string]$VideoDir = "",
     [string]$RuntimeDir = "",
     [switch]$SkipLauncherBuild,
     [switch]$SkipGradle,
@@ -174,6 +175,7 @@ if (-not $SkipGradle) {
     if ($SmtcDir -ne "") { $gradleArgs += "-PsmtcDir=$SmtcDir" }
     if ($FocusDir -ne "") { $gradleArgs += "-PfocusDir=$FocusDir" }
     if ($RtcDir -ne "") { $gradleArgs += "-PrtcDir=$RtcDir" }
+    if ($VideoDir -ne "") { $gradleArgs += "-PvideoDir=$VideoDir" }
     & $gradlew @gradleArgs
     if ($LASTEXITCODE -ne 0) { Fail "Gradle release build failed" }
 }
@@ -183,7 +185,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $appSource "jvmArgs.txt") -PathType 
     Fail "release app image has no jvmArgs.txt: $appSource"
 }
 if ($requireNative) {
-    foreach ($artifact in @("xcore.dll", "win_smtc.dll", "xmusic-focus-worker.exe", "xmusic-rtc-worker.exe")) {
+    foreach ($artifact in @("xcore.dll", "win_smtc.dll", "xmusic-focus-worker.exe", "xmusic-rtc-worker.exe", "xmusic-video-worker.exe")) {
         if (-not (Test-Path -LiteralPath (Join-Path $appSource $artifact) -PathType Leaf)) {
             Fail "required native artifact missing from app image: $artifact"
         }

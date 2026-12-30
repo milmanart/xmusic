@@ -347,7 +347,7 @@ if ($null -ne $appRelative) {
                     $index += 2
                     continue
                 }
-                foreach ($property in @("-Dxmusic.xcore.dir=", "-Dxmusic.smtc.dir=", "-Dxmusic.focus.worker.dir=", "-Dxmusic.rtc.worker.dir=", "-Djava.library.path=", "-Dcompose.application.resources.dir=")) {
+                foreach ($property in @("-Dxmusic.xcore.dir=", "-Dxmusic.smtc.dir=", "-Dxmusic.focus.worker.dir=", "-Dxmusic.rtc.worker.dir=", "-Dxmusic.video.dir=", "-Djava.library.path=", "-Dcompose.application.resources.dir=")) {
                     if ($unquoted.StartsWith($property)) {
                         $value = $unquoted.Substring($property.Length)
                         if (-not (Test-SafeRelativePath $value)) {
@@ -377,12 +377,12 @@ if ($null -ne $appRelative) {
             if ($normArgText -match '(?i)(^|[\s"=;])[A-Za-z]:[\\/]') {
                 Add-Problem "jvmArgs.txt contains an absolute drive path"
             }
-            if ($normArgText -match 'native/xcore|native/win_smtc|native/win_focus_worker|native/win_rtc') {
+            if ($normArgText -match 'native/xcore|native/win_smtc|native/win_focus_worker|native/win_rtc|native/win_video') {
                 Add-Problem "jvmArgs.txt leaks repository native paths"
             }
         }
     }
-    foreach ($dll in @("xcore.dll", "win_smtc.dll", "xmusic-focus-worker.exe", "xmusic-rtc-worker.exe")) {
+    foreach ($dll in @("xcore.dll", "win_smtc.dll", "xmusic-focus-worker.exe", "xmusic-rtc-worker.exe", "xmusic-video-worker.exe")) {
         $dllPath = Join-Path $appDir $dll
         if (Test-Path -LiteralPath $dllPath) {
             if (-not (Test-PlainFile $dllPath "$appRelative/$dll")) { }
@@ -399,6 +399,9 @@ if ($null -ne $appRelative) {
     }
     if ($null -ne $argText -and $argText -match '-Dxmusic\.rtc\.worker\.dir=' -and -not [System.IO.File]::Exists((Join-Path $appDir "xmusic-rtc-worker.exe"))) {
         Add-Problem "jvmArgs.txt references rtc worker dir but xmusic-rtc-worker.exe is missing"
+    }
+    if ($null -ne $argText -and $argText -match '-Dxmusic\.video\.dir=' -and -not [System.IO.File]::Exists((Join-Path $appDir "xmusic-video-worker.exe"))) {
+        Add-Problem "jvmArgs.txt references video dir but xmusic-video-worker.exe is missing"
     }
 }
 

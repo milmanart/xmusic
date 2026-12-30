@@ -53,7 +53,7 @@
         "argFile": {
           "type": "string",
           "pattern": "^versions/[A-Za-z0-9][A-Za-z0-9._+-]{0,95}/app/jvmArgs\\.txt$",
-          "description": "Java @argfile passed by xMusic.exe as @<install-root>/versions/<version>/app/jvmArgs.txt with cwd versions/<version>/app. Use paths relative to app/ (lib/..., xcore.dll, win_smtc.dll, xmusic-focus-worker.exe, xmusic-rtc-worker.exe) or absolute paths, never build-machine paths."
+          "description": "Java @argfile passed by xMusic.exe as @<install-root>/versions/<version>/app/jvmArgs.txt with cwd versions/<version>/app. Use paths relative to app/ (lib/..., xcore.dll, win_smtc.dll, xmusic-focus-worker.exe, xmusic-rtc-worker.exe, xmusic-video-worker.exe) or absolute paths, never build-machine paths."
         },
         "files": {
           "type": "array",

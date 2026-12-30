@@ -1,5 +1,7 @@
 package win.milmanart.xmusic.desktop
 
+import win.milmanart.xmusic.ui.DesktopVideoRuntime
+
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -342,7 +344,6 @@ class DesktopGraphLifecycleTest {
                     FeatureKey.AUDIO_FEATURES to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.CONNECT_SYNC to ReasonCode.DISABLED_BY_USER,
                     FeatureKey.YOUTUBE_SIGN_IN to ReasonCode.DISABLED_BY_USER,
-                    FeatureKey.TRACK_VIDEO to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.SUBTITLE_TRANSLATION to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.UPDATES to ReasonCode.NOT_IMPLEMENTED,
                     FeatureKey.WIDGETS to ReasonCode.NOT_IMPLEMENTED,
@@ -357,6 +358,7 @@ class DesktopGraphLifecycleTest {
                         FeatureKey.OFFLINE_DOWNLOADS,
                         FeatureKey.PERSONALIZATION_SYNC,
                         FeatureKey.EQUALIZER,
+                        FeatureKey.TRACK_VIDEO,
                     ),
                     expectedReasons.keys,
                     "test table must cover every dynamic key",
@@ -379,6 +381,14 @@ class DesktopGraphLifecycleTest {
                     assertTrue(state.message.isNotBlank(), "$key must explain why it is unavailable")
                     assertFalse(snapshot.isUsable(key), "$key must not claim to be usable")
                     assertFalse(state.isReady, "$key must never be Ready")
+                }
+                // Wave 6 video capability is honest: Ready only when the verified worker handshake succeeds.
+                val videoState = snapshot[FeatureKey.TRACK_VIDEO]
+                if (DesktopVideoRuntime.available) {
+                    assertIs<FeatureState.Ready>(videoState, "TRACK_VIDEO should be Ready with the built video worker: $videoState")
+                } else {
+                    val unavailable = assertIs<FeatureState.Unavailable>(videoState, "TRACK_VIDEO must be Unavailable without worker: $videoState")
+                    assertEquals(ReasonCode.NOT_IMPLEMENTED, unavailable.reasonCode)
                 }
 
                 // ---- player wiring: downloads attached, guest-only, no connect/offload, prefs restored ----

@@ -124,6 +124,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "win_focus_worker build/tests failed (exit $LASTEXITCODE)" }
           cmd.exe /d /s /c "call native\win_rtc\scripts\build_windows.cmd"
           if ($LASTEXITCODE -ne 0) { throw "win_rtc build/tests failed (exit $LASTEXITCODE)" }
+          cmd.exe /d /s /c "call native\win_video\scripts\build_windows.cmd"
+          if ($LASTEXITCODE -ne 0) { throw "win_video worker build failed (exit $LASTEXITCODE)" }
 
       - name: Run desktop tests, JNI smoke and build EXE app image
         shell: pwsh
@@ -173,7 +175,12 @@ jobs:
           }
           Copy-Item "native\win_rtc\build\windows-x64\xmusic-rtc-worker.exe" $appDir -Force
           Copy-Item "native\win_rtc\build\windows-x64\xmusic-rtc-worker.exe" $imageDir -Force
-          if (Select-String -Path (Join-Path $appDir "*.cfg") -Pattern "native[\\/]xcore|native[\\/]win_smtc|native[\\/]win_focus_worker|native[\\/]win_rtc|xmusic\.xcore\.dir|xmusic\.smtc\.dir|xmusic\.focus\.worker\.dir|xmusic\.focus\.worker\.exe|xmusic\.rtc\.worker\.dir|xmusic\.rtc\.worker" -Quiet) {
+          if (-not (Test-Path "native\win_video\build\windows-x64\xmusic-video-worker.exe" -PathType Leaf)) {
+            throw "xmusic-video-worker.exe was not built; packaged app requires it"
+          }
+          Copy-Item "native\win_video\build\windows-x64\xmusic-video-worker.exe" $appDir -Force
+          Copy-Item "native\win_video\build\windows-x64\xmusic-video-worker.exe" $imageDir -Force
+          if (Select-String -Path (Join-Path $appDir "*.cfg") -Pattern "native[\\/]xcore|native[\\/]win_smtc|native[\\/]win_focus_worker|native[\\/]win_rtc|native[\\/]win_video|xmusic\.xcore\.dir|xmusic\.smtc\.dir|xmusic\.focus\.worker\.dir|xmusic\.focus\.worker\.exe|xmusic\.rtc\.worker\.dir|xmusic\.rtc\.worker|xmusic\.video\.dir|xmusic\.video\.worker" -Quiet) {
             throw "Packaged launcher cfg still contains build-tree native paths"
           }
           Compress-Archive -Path (Join-Path $imageDir "*") -DestinationPath "results\xmusic-windows-app-image.zip" -Force
