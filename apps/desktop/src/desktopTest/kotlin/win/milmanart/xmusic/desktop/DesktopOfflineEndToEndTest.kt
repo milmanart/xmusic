@@ -304,7 +304,7 @@ class DesktopOfflineEndToEndTest {
                     "folder-backed track must open locally",
                 )
                 assertFalse(graph1.player.ui.value.load is Load.Error)
-                assertNull(fieldOf(graph1.player, "offload"), "desktop graph attaches no Focus/offload transport")
+                assertNotNull(fieldOf(graph1.player, "offload"), "desktop graph attaches local Focus offload even without Connect")
                 assertEquals(0, resolver1.get(), "no stream resolver call")
                 assertEquals(0, radio1.get(), "no radio call")
                 assertEquals(0, warm1.get(), "no warming call")

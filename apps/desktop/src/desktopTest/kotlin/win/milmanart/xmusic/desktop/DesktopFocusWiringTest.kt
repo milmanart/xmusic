@@ -115,7 +115,7 @@ class DesktopFocusWiringTest {
                 assertNotNull(manager.lastBindings["Ctrl+Alt+V"])
                 manager.lastBindings.getValue("Ctrl+Alt+V").invoke()
                 assertTrue(awaitTrue { graph.player.ui.value.vocalOff }, "hotkey must toggle Focus mode")
-                assertTrue(awaitTrue { prefs.get(DesktopFocusConfigStore.PREF_INSTRUMENTAL) == "1" })
+                assertTrue(awaitTrue { FilePrefs(root.resolve("prefs.json")).get(DesktopFocusConfigStore.PREF_INSTRUMENTAL) == "1" })
 
                 // Developer diagnostics are path-free telemetry.
                 val diagnostics = graph.focusDiagnosticsLines().joinToString("\n")
