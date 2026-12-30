@@ -516,7 +516,7 @@ void Engine::stop_locked() {
     Command c;
     uint64_t n = 0;
     while (cmds_.pop(&c)) {
-        apply(c);
+        apply_blocking(c);
         ++n;
     }
     cb_.fade = cb_.state == XC_PLAYING ? cb_.fade : 0.f;
@@ -531,7 +531,7 @@ int Engine::send_locked(const Command& c) {
             if (!ma_device_is_started(&dev_) || now_ms() >= deadline) {
                 XLOG("send_locked: command ring stalled, stopping output device");
                 stop_locked();
-                apply(c);
+                apply_blocking(c);
                 publish(1);
                 if (cb_.state == XC_PLAYING) {
                     const int r = start_locked();
@@ -548,7 +548,7 @@ int Engine::send_locked(const Command& c) {
         }
         return XC_OK;
     } else {
-        apply(c);
+        apply_blocking(c);
         publish(1);
         return XC_OK;
     }
@@ -557,14 +557,15 @@ int Engine::send_locked(const Command& c) {
 int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
     std::lock_guard<std::mutex> lk(mu_);
     if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
+    const uint64_t seq = next_cmd_seq_locked();
     for (auto& h : held_) {
-        if (h.get() != t.get() && h->op_role() == kRoleCurrent) h->bump_op_generation();
+        if (h.get() != t.get() && h->op_role() == kRoleCurrent) h->ctrl_bump_op_generation(seq);
     }
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
-        t->set_role_position_and_bump(kRoleCurrent, std::max<int64_t>(0, start_sample));
+        t->ctrl_set_role_position_and_bump(kRoleCurrent, std::max<int64_t>(0, start_sample), seq);
     }
-    Command c{Command::SetTrack, t.get(), start_sample};
+    Command c{Command::SetTrack, t.get(), start_sample, seq};
     const int r = send_locked(c);
     sh_->wake();
     return r;
@@ -573,18 +574,19 @@ int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
 int Engine::set_next(const std::shared_ptr<Track>& t) {
     std::lock_guard<std::mutex> lk(mu_);
     if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
+    const uint64_t seq = next_cmd_seq_locked();
     for (auto& h : held_) {
-        if (h.get() != t.get() && h->op_role() == kRoleNext) h->bump_op_generation();
+        if (h.get() != t.get() && h->op_role() == kRoleNext) h->ctrl_bump_op_generation(seq);
     }
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
         if (t->op_role() != kRoleCurrent) {
-            t->set_role_position_and_bump(kRoleNext, 0);
+            t->ctrl_set_role_position_and_bump(kRoleNext, 0, seq);
         } else {
-            t->bump_op_generation();
+            t->ctrl_bump_op_generation(seq);
         }
     }
-    Command c{Command::SetNext, t.get(), 0};
+    Command c{Command::SetNext, t.get(), 0, seq};
     const int r = send_locked(c);
     sh_->wake();
     return r;
@@ -603,14 +605,14 @@ int Engine::play(int32_t fade_ms) {
         push_event(XC_EV_DEVICE_ERROR, r, pub_track_id_.load());
         return r;
     }
-    Command c{Command::Play, nullptr, fade_ms};
+    Command c{Command::Play, nullptr, fade_ms, next_cmd_seq_locked()};
     return send_locked(c);
 }
 
 int Engine::pause(int32_t fade_ms) {
     std::lock_guard<std::mutex> lk(mu_);
     watchdog_reset_locked();
-    Command c{Command::Pause, nullptr, fade_ms};
+    Command c{Command::Pause, nullptr, fade_ms, next_cmd_seq_locked()};
     return send_locked(c);
 }
 
@@ -618,18 +620,19 @@ int Engine::seek(int64_t sample) {
     std::lock_guard<std::mutex> lk(mu_);
     // Let the decoder and the loader react before the callback picks the command up. Bump the
     // seek/assignment generation so an in-progress local seek/read aborts and stale results are discarded.
+    const uint64_t seq = next_cmd_seq_locked();
     for (auto& t : held_) {
         const int r = t->op_role();
         if (r == kRoleCurrent) {
-            // Coherently version the requested position with the new generation and mark a pending seek so
-            // an older in-flight render cannot overwrite it before the callback applies the queued command.
-            t->request_seek(std::max<int64_t>(0, sample));
+            // Coherently version the requested position with the new generation and mark a pending request so
+            // an older in-flight render cannot overwrite it before the callback applies the ordered command.
+            t->ctrl_request_seek(std::max<int64_t>(0, sample), seq);
         } else if (r == kRoleNext) {
             // Current seek invalidates in-flight next-slot work (its stale snapshot can no longer publish/evict).
-            t->bump_op_generation();
+            t->ctrl_bump_op_generation(seq);
         }
     }
-    Command c{Command::Seek, nullptr, sample};
+    Command c{Command::Seek, nullptr, sample, seq};
     const int r = send_locked(c);
     sh_->wake();
     return r;
@@ -637,11 +640,11 @@ int Engine::seek(int64_t sample) {
 
 void Engine::set_vocal_off(bool on) {
     std::lock_guard<std::mutex> lk(mu_);
-    Command c{Command::Vocal, nullptr, on ? 1 : 0};
+    Command c{Command::Vocal, nullptr, on ? 1 : 0, next_cmd_seq_locked()};
     send_locked(c);
 }
 
-void Engine::apply(const Command& c) {
+bool Engine::apply(const Command& c) {
     auto step = [this](float ms) { return ms <= 0.f ? 1.f : 1.f / (ms * static_cast<float>(sample_rate_) / 1000.f); };
     const int64_t xf_frames = static_cast<int64_t>(kSeekFadeMs) * sample_rate_ / 1000;
     const int64_t start_ahead = kStartAheadMs * sample_rate_ / 1000;
@@ -663,13 +666,20 @@ void Engine::apply(const Command& c) {
     };
     switch (c.kind) {
         case Command::SetTrack: {
+            // Apply ordered track-token transitions first; a bounded-CAS Retry leaves CbState untouched so the
+            // command stays at the ring front and is retried by the next callback.
+            if (cb_.cur && cb_.cur != c.track) {
+                const TrackOpResult r = (cb_.cur != cb_.next) ? cb_.cur->cb_clear_role(kRoleNone, c.seq)
+                                                              : cb_.cur->cb_bump_generation(c.seq);
+                if (r == TrackOpResult::Retry) return false;
+            }
+            int64_t assigned = std::max<int64_t>(0, c.value);
+            if (c.track) {
+                const TrackOpResult r = c.track->cb_assign_current(c.seq, assigned, &assigned);
+                if (r == TrackOpResult::Retry) return false;
+            }
             eq_reset_req_.fetch_add(1, std::memory_order_release);
             tail_out(cb_.cur);
-            if (cb_.cur && cb_.cur != c.track && cb_.cur != cb_.next) {
-                cb_.cur->set_role_and_bump(kRoleNone);
-            } else if (cb_.cur && cb_.cur != c.track) {
-                cb_.cur->bump_op_generation();
-            }
             if (cb_.next == c.track) cb_.next = nullptr;
             cb_.cur = c.track;
             cb_.g = 0.f;
@@ -684,9 +694,9 @@ void Engine::apply(const Command& c) {
                 cb_.state = XC_STOPPED;
                 cb_.fade = cb_.fade_target = 0.f;
                 cb_.waiting = false;
-                break;
+                return true;
             }
-            cb_.cursor = c.track->apply_current_assignment(std::max<int64_t>(0, c.value));
+            cb_.cursor = assigned;
             if (cb_.state == XC_STOPPED || cb_.state == XC_ENDED) cb_.state = XC_PAUSED;
             // Start rule: sound begins only with >= 1.5 s decoded ahead, then a 15 ms fade-in.
             cb_.waiting = true;
@@ -694,41 +704,42 @@ void Engine::apply(const Command& c) {
             cb_.resume_fade_ms = kSeekFadeMs;
             cb_.fade = 0.f;
             cb_.fade_target = 0.f;
-            break;
+            return true;
         }
-        case Command::SetNext:
+        case Command::SetNext: {
             if (cb_.next && cb_.next != cb_.cur && cb_.next != c.track) {
-                cb_.next->set_role_and_bump(kRoleNone);
+                if (cb_.next->cb_clear_role(kRoleNone, c.seq) == TrackOpResult::Retry) return false;
             } else if (cb_.next && cb_.next != c.track) {
-                cb_.next->bump_op_generation();
+                if (cb_.next->cb_bump_generation(c.seq) == TrackOpResult::Retry) return false;
+            }
+            if (c.track && c.track != cb_.cur) {
+                if (c.track->cb_set_role_position(kRoleNext, 0, c.seq) == TrackOpResult::Retry) return false;
             }
             cb_.next = c.track;
-            if (c.track && c.track != cb_.cur) {
-                if (c.track->op_role() != kRoleNext) c.track->set_role_position_and_bump(kRoleNext, 0);
-                else c.track->bump_op_generation();
-            }
-            break;
+            return true;
+        }
         case Command::Play:
-            if (!cb_.cur) break;
+            if (!cb_.cur) return true;
             cb_.state = XC_PLAYING;
             cb_.fade_target = cb_.waiting ? 0.f : 1.f;
             cb_.fade_step = step(static_cast<float>(c.value));
             if (c.value <= 0 && !cb_.waiting) cb_.fade = 1.f;
-            break;
+            return true;
         case Command::Pause:
-            if (cb_.state != XC_PLAYING) break;
+            if (cb_.state != XC_PLAYING) return true;
             cb_.state = XC_PAUSED;
             cb_.starving = false;
             cb_.fade_target = 0.f;
             cb_.fade_step = step(static_cast<float>(c.value));
             if (c.value <= 0) cb_.fade = 0.f;
-            break;
+            return true;
         case Command::Seek: {
-            if (!cb_.cur) break;
+            if (!cb_.cur) return true;
             int64_t target = 0;
-            // Apply consumes the latest pending request and bumps the generation again, invalidating any
-            // decode work started under an obsolete window/generation; superseded duplicate commands no-op.
-            if (!cb_.cur->apply_pending_seek(&target)) break;
+            const TrackOpResult sr =
+                cb_.cur->cb_apply_seek(c.seq, std::max<int64_t>(0, c.value), &target);
+            if (sr == TrackOpResult::Retry) return false;
+            if (sr == TrackOpResult::Skipped) return true;  // a newer control request owns the token
             eq_reset_req_.fetch_add(1, std::memory_order_release);
             const int64_t end = cb_.cur->end_samples.load(std::memory_order_acquire);
             const bool audible = tail_out(cb_.cur);
@@ -752,12 +763,19 @@ void Engine::apply(const Command& c) {
                 cb_.fade = 0.f;
                 cb_.fade_target = 0.f;
             }
-            break;
+            return true;
         }
         case Command::Vocal:
             cb_.vocal = c.value != 0;
             cb_.inst_dropped = false;
-            break;
+            return true;
+    }
+    return true;
+}
+
+void Engine::apply_blocking(const Command& c) {
+    while (!apply(c)) {
+        std::this_thread::yield();
     }
 }
 
@@ -1326,8 +1344,10 @@ void Engine::render_mixer(float* out, uint32_t frames) {
     const uint64_t progress_gen = progress_track ? progress_track->op_generation() : 0;
     Command c;
     uint64_t napplied = 0;
-    while (cmds_.pop(&c)) {
-        apply(c);
+    while (cmds_.peek(&c)) {
+        if (!apply(c)) break;  // bounded-CAS contention: retry the same command next callback
+        Command consumed;
+        cmds_.pop(&consumed);
         ++napplied;
     }
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
@@ -1360,8 +1380,9 @@ void Engine::render_mixer(float* out, uint32_t frames) {
     };
     // Reads n frames of the fading-out old position into x16 (zeros where nothing is decoded).
     auto read_tail = [&](int64_t n) {
-        int64_t r = cb_.xf_track ? cb_.xf_track->orig.ready_run(cb_.xf_from, n) : 0;
-        if (r > 0) cb_.xf_track->orig.read(cb_.xf_from, r, x16);
+        // Bind readiness to the concrete page instance copied in the same lock-free operation.
+        int64_t r = cb_.xf_track ? cb_.xf_track->orig.read_ready(cb_.xf_from, n, x16) : 0;
+        if (r < 0) r = 0;
         if (r < n) std::memset(x16 + r * 2, 0, static_cast<size_t>(n - r) * 2 * sizeof(int16_t));
     };
     auto tail_gain = [&](int64_t i) {  // weight of the old position at frame i of the current chunk
@@ -1429,18 +1450,24 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                     }
                 }
                 if (promotable) {
-                    // Gapless: the next track continues on the very next sample.
-                    t->set_role_and_bump(kRoleNone);
+                    // Gapless promotion is callback-owned and lock-free: transition the next token first,
+                    // then detach the finished current token, both with bounded atomic CAS (no blocking lock).
+                    int64_t promoted_cursor = 0;
+                    const TrackOpResult pr = nx->cb_promote_current(&promoted_cursor);
+                    if (pr == TrackOpResult::Retry) {
+                        set_buffering(true, nx);
+                        break;
+                    }
+                    t->cb_detach_promoted();
                     cb_.cur = nx;
                     cb_.next = nullptr;
-                    cb_.cursor = 0;
+                    cb_.cursor = promoted_cursor;
                     cb_.g = 0.f;
                     cb_.g_on = false;
                     cb_.inst_dropped = false;
                     cb_.host_on = false;
                     cb_.host_mix = 0.f;
                     cb_.primed = false;
-                    nx->set_role_position_and_bump(kRoleCurrent, 0);
                     // Gapless tracks form one continuous playback stream: keep the EQ pipeline generation
                     // running so buffered tail samples are not discarded and no latency gap is inserted at
                     // the boundary. The FIR history flows continuously; explicit seeks/track switches still
@@ -1476,7 +1503,7 @@ void Engine::render_mixer(float* out, uint32_t frames) {
 
         int64_t want = std::min<int64_t>({static_cast<int64_t>(frames - pos), kChunk, remaining});
         if (cb_.xf_left > 0) want = std::min(want, cb_.xf_left);
-        const int64_t got = t->orig.ready_run(cb_.cursor, want);
+        const int64_t got = t->orig.read_ready(cb_.cursor, want, o16);
         if (got <= 0) {
             // Ran dry (should not happen thanks to the low-water pause): wait for 3 s ahead.
             if (cb_.state == XC_PLAYING) {
@@ -1492,7 +1519,6 @@ void Engine::render_mixer(float* out, uint32_t frames) {
             cb_.xf_track = nullptr;
             break;
         }
-        t->orig.read(cb_.cursor, got, o16);
         const bool xf = cb_.xf_left > 0;
         if (xf) read_tail(got);
 
@@ -1518,8 +1544,21 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                 const int64_t thr = cb_.inst_dropped ? ms(kInstBackMs) : ms(kInstOnMs);
                 if (inst_run >= std::min(thr, remaining)) cb_.g_on = true;
             }
-            if (local_run > 0) t->inst.read(cb_.cursor, std::min(local_run, got), i16);
-            if (host_run > 0) t->host_inst.read(cb_.cursor, std::min(host_run, got), h16);
+            // Bind instrumental readiness/copy to the concrete page instances: if an eviction races this
+            // chunk, mix only the frames actually copied from validated pages (never a replacement page).
+            const int64_t local_observe = local_run;
+            const int64_t host_observe = host_run;
+            local_run = 0;
+            host_run = 0;
+            if (local_observe > 0) {
+                const int64_t w = std::min(local_observe, got);
+                local_run = t->inst.read_ready(cb_.cursor, w, i16);
+            }
+            if (host_observe > 0) {
+                const int64_t w = std::min(host_observe, got);
+                host_run = t->host_inst.read_ready(cb_.cursor, w, h16);
+            }
+            inst_run = std::max(local_run, host_run);
         } else {
             cb_.host_on = false;
             cb_.host_mix = 0.f;

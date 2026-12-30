@@ -166,6 +166,14 @@ struct PendingPipe {
         ok = true;
     }
     void* read_handle() const { return ok ? static_cast<void*>(client) : nullptr; }
+    // Complete a suppressed CancelIoEx pending read by closing the pipe's write side (kernel later
+    // completes the client ReadFile with ERROR_BROKEN_PIPE and signals its event).
+    bool complete_pending() {
+        if (server == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(server);
+        server = INVALID_HANDLE_VALUE;
+        return true;
+    }
     ~PendingPipe() {
         if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
         if (server != INVALID_HANDLE_VALUE) CloseHandle(server);
@@ -2841,7 +2849,7 @@ static void test_ogg_vorbis_gate() {
 
     // ---- G6/fix5: next-slot mapped Vorbis read blocked -> current uncached Vorbis seek/PCM still progresses.
     // The blocked mapped access is genuinely inside the next worker's read leaf and ignores cancellation until
-    // released; the current slot shares no global Vorbis operation lock and only takes a shared CRC read lock.
+    // released; the current slot shares no global Vorbis operation/CRC lock.
     {
         const int long_packets = 3900;
         const int64_t long_granule = static_cast<int64_t>(long_packets - 1) * 128;
@@ -2908,6 +2916,85 @@ static void test_ogg_vorbis_gate() {
         // Always clear gates even if a CHECK above failed before the normal release path.
         local_test::vorbis_mapped_gate_release();
         local_test::vorbis_mapped_gate_arm(false);
+        local_test::decode_dispatch_gate_release();
+        local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
+        CHECK(local_test::active_mappings() == 0);
+        CHECK(local_test::active_vorbis_decoders() == 0);
+        CHECK(local_test::active_readers() == 0);
+        local_test::reset_stats();
+    }
+
+    // ---- W3-G fix6 H4: blocked next-slot Vorbis prep open (mapped header/length discovery) must not
+    // starve current-track seek/decode: fresh current PCM is required before the open gate is released.
+    {
+        const int long_packets = 3900;
+        const int64_t long_granule = static_cast<int64_t>(long_packets - 1) * 128;
+        Bytes vlong = build_ogg_vorbis(1, 48000, long_packets, static_cast<int>(long_granule), 0x62u);
+        const std::wstring vpath = tmp.file(L"open_isolate.ogg");
+        CHECK(!vlong.empty());
+        CHECK(write_bytes(vpath, vlong));
+        local_test::reset_stats();
+        {
+            Engine e(48000, 0);
+            auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+                                               static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
+            xc_track_info ci{};
+            bool ready = false;
+            for (int i = 0; i < 15000; ++i) {
+                cur->info(&ci);
+                if (ci.header_ready || ci.error != 0) {
+                    ready = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ready && ci.header_ready == 1 && ci.error == 0);
+            const int64_t target = 480000;
+            CHECK(cur->orig.first_missing(target, target + 200) == target);  // uncached tail
+            // Block the next track's preparation worker inside mapped Vorbis open/header parsing.
+            local_test::vorbis_open_gate_arm(true);
+            auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+                                               static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
+            const bool open_blocked = local_test::vorbis_open_gate_wait_entered(5000);
+            CHECK(open_blocked);
+            // Pause current dispatch until the next open is already blocked, then let current seek/decode run.
+            local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
+            CHECK(e.set_track(cur, target) == XC_OK);
+            CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
+            CHECK(local_test::vorbis_open_gate_entered());
+            local_test::decode_dispatch_gate_release();
+            local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
+            bool fresh = false;
+            for (int i = 0; i < 5000 && open_blocked; ++i) {
+                if (cur->orig.first_missing(target, target + 200) == target + 200) {
+                    fresh = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(fresh);  // fresh current PCM appeared while next open remained blocked
+            CHECK(local_test::vorbis_open_gate_entered());
+            local_test::vorbis_open_gate_release();
+            local_test::vorbis_open_gate_arm(false);
+            xc_track_info ni{};
+            bool next_ready = false;
+            for (int i = 0; i < 15000; ++i) {
+                nxt->info(&ni);
+                if (ni.header_ready || ni.error != 0) {
+                    next_ready = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(next_ready && ni.header_ready == 1 && ni.error == 0);
+            cur->info(&ci);
+            CHECK(ci.error == 0);
+            e.stop();
+            e.set_track(nullptr, 0);
+            e.set_next(nullptr);
+        }
+        local_test::vorbis_open_gate_release();
+        local_test::vorbis_open_gate_arm(false);
         local_test::decode_dispatch_gate_release();
         local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
         CHECK(local_test::active_mappings() == 0);
@@ -3947,6 +4034,130 @@ static void test_local_handoff_and_delete() {
                 local_test::pending_io_pipe_arm(nullptr);
                 local_test::pending_io_gate_arm(false);
             }
+        }
+        CHECK(local_test::active_readers() == 0);
+        local_test::reset_stats();
+
+        // ---- W3-G fix6 H5: pre-issue allocation and reaper-startup failures are safe and leave the reader
+        // usable; delayed kernel completion (event genuinely unsignalled) retains all resources across
+        // teardown and releases them only after the pipe later completes, on both worker roles.
+        {
+            local_test::reset_stats();
+            LocalReader r;
+            CHECK(r.open_private(bp.c_str(), static_cast<int64_t>(bigwav.size())) == LocalStatus::Ok);
+            CHECK(local_test::active_readers() == 1);
+            uint8_t b[16] = {};
+            for (int stage = 1; stage <= 4; ++stage) {
+                local_test::fail_next_overlapped_io_stage(stage);
+                CHECK(!r.read_at(0, b, sizeof(b)));
+                CHECK(local_test::active_readers() == 1);
+                CHECK(r.is_open());
+            }
+            local_test::fail_next_reaper_startup(true);
+            CHECK(!r.read_at(0, b, sizeof(b)));
+            CHECK(local_test::active_readers() == 1);
+            CHECK(r.read_at(0, b, sizeof(b)));
+            CHECK(std::memcmp(b, bigwav.data(), sizeof(b)) == 0);
+            r.close();
+            CHECK(local_test::active_readers() == 0);
+            local_test::fail_next_overlapped_io_stage(0);
+            local_test::fail_next_reaper_startup(false);
+            local_test::pending_io_suppress_cancel_arm(false);
+        }
+        for (int role_case = 0; role_case < 2; ++role_case) {
+            const bool next_role = role_case == 1;
+            PendingPipe pipe;
+            CHECK(pipe.ok);
+            if (!pipe.ok) continue;
+            local_test::reset_stats();
+            bool ready = false;
+            if (!next_role) {
+                xc_engine* xe = xc_engine_create(48000, 0);
+                CHECK(xe != nullptr);
+                xc_track* bt = xe ? xc_track_create_cached(xe, bp.c_str(), static_cast<int64_t>(bigwav.size()),
+                                                           kDecoderWav)
+                                  : nullptr;
+                CHECK(bt != nullptr);
+                if (xe && bt) {
+                    xc_track_info bi{};
+                    ready = wait_ready(bt, &bi) && bi.header_ready == 1 && bi.error == 0;
+                    CHECK(ready);
+                    CHECK(local_test::active_readers() == 1);
+                    local_test::pending_io_pipe_arm(pipe.read_handle());
+                    local_test::pending_io_gate_arm(true);
+                    local_test::pending_io_suppress_cancel_arm(true);
+                    CHECK(xc_engine_set_track(xe, bt, 0) == XC_OK);
+                    CHECK(local_test::pending_io_gate_wait_entered(5000));
+                    xc_track_release(bt);
+                    const auto s0 = std::chrono::steady_clock::now();
+                    xc_engine_destroy(xe);
+                    const auto teardown_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::steady_clock::now() - s0)
+                                                   .count();
+                    CHECK(!local_test::pending_io_gate_entered());
+                    CHECK(teardown_ms < 1500);
+                    // Kernel completion is still outstanding (no CancelIoEx): the reader/handle stay retained.
+                    CHECK(local_test::active_readers() == 1);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    CHECK(local_test::active_readers() == 1);
+                    CHECK(pipe.complete_pending());
+                    bool drained = false;
+                    for (int i = 0; i < 5000; ++i) {
+                        if (local_test::active_readers() == 0) {
+                            drained = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    CHECK(drained);
+                } else if (xe) {
+                    xc_engine_destroy(xe);
+                }
+            } else {
+                auto e = std::make_unique<Engine>(48000, 0);
+                auto nt = std::make_shared<Track>(e->next_track_id(), e->shared(), bp,
+                                                  static_cast<int64_t>(bigwav.size()), kDecoderWav);
+                xc_track_info ti{};
+                for (int i = 0; i < 15000; ++i) {
+                    nt->info(&ti);
+                    if (ti.header_ready || ti.error != 0) {
+                        ready = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(ready && ti.header_ready == 1 && ti.error == 0);
+                CHECK(local_test::active_readers() == 1);
+                local_test::pending_io_pipe_arm(pipe.read_handle());
+                local_test::pending_io_gate_arm(true);
+                local_test::pending_io_suppress_cancel_arm(true);
+                e->set_next(nt);
+                CHECK(local_test::pending_io_gate_wait_entered(5000));
+                const auto s1 = std::chrono::steady_clock::now();
+                e.reset();
+                const auto teardown_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - s1)
+                                                 .count();
+                CHECK(!local_test::pending_io_gate_entered());
+                CHECK(teardown_ms < 1500);
+                nt.reset();  // deferred CloseHandle until the delayed completion is reaped
+                CHECK(local_test::active_readers() == 1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                CHECK(local_test::active_readers() == 1);
+                CHECK(pipe.complete_pending());
+                bool drained = false;
+                for (int i = 0; i < 5000; ++i) {
+                    if (local_test::active_readers() == 0) {
+                        drained = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(drained);
+            }
+            local_test::pending_io_pipe_arm(nullptr);
+            local_test::pending_io_gate_arm(false);
+            local_test::pending_io_suppress_cancel_arm(false);
         }
         CHECK(local_test::active_readers() == 0);
         local_test::reset_stats();

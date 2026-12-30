@@ -64,9 +64,9 @@ public:
     void unmap();
     bool mapped() const;
     int64_t mapping_bytes() const;
+    struct Impl;  // internal state shared with the overlapped completion reaper
 
 private:
-    struct Impl;
     std::shared_ptr<Impl> impl_;
 };
 
@@ -192,6 +192,13 @@ bool pending_io_gate_entered();
 // Test-only: route the next overlapped ReadFile through a borrowed overlapped pipe handle so the
 // pending operation is genuinely kernel-pending and cancellable through production CancelIoEx/GetOverlappedResult.
 void pending_io_pipe_arm(void* os_handle);
+// Test-only: suppress the next production CancelIoEx so a genuinely pending kernel operation remains
+// outstanding (event unsignalled) across engine teardown until the test completes the pipe.
+void pending_io_suppress_cancel_arm(bool on);
+// Test-only: inject allocation/reaper-startup failures before an overlapped ReadFile is issued
+// (stage 1 = OverlappedOp, 2 = buffer, 3 = event, 4 = reaper thread startup).
+void fail_next_overlapped_io_stage(int stage);
+void fail_next_reaper_startup(bool on);
 // Test-only: hold the reaper before it finalizes a cancelled operation so teardown/resource retention can
 // be measured while completion/reaping is still outstanding.
 void pending_io_reap_gate_arm(bool on);
@@ -204,6 +211,12 @@ void vorbis_mapped_gate_arm(bool on);
 bool vorbis_mapped_gate_wait_entered(int timeout_ms);
 void vorbis_mapped_gate_release();
 bool vorbis_mapped_gate_entered();
+// Test-only: block a Vorbis open in mapped header/length parsing (ignores cancellation until released)
+// used to prove current-track seek/decode is not starved by a blocked next-slot prep open.
+void vorbis_open_gate_arm(bool on);
+bool vorbis_open_gate_wait_entered(int timeout_ms);
+void vorbis_open_gate_release();
+bool vorbis_open_gate_entered();
 // Deterministic barriers around decode dispatch and local eviction commit (generation snapshot coherence).
 void decode_dispatch_gate_arm(bool on, int role);
 bool decode_dispatch_gate_wait_entered(int timeout_ms);

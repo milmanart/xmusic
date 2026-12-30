@@ -4885,6 +4885,44 @@ static void test_aac_decode_only_silence() {
     }
     std::printf("  silent LC frames=%lld peak=%d nonzero=%d\n", (long long)total48, peak, nonzero);
     CHECK(peak <= 2 && nonzero <= static_cast<int>(seq.size() / 100));
+    // W3-G fix6 H3: invalidate the next-slot generation between AAC AU consumption and PCM publication.
+    // The rejected stale output must clear aac_pending_au_ and invalidate decoder continuation so the next
+    // pass resets and relocates from preroll instead of resubmitting the consumed AU (MF format error).
+    {
+        auto sh = std::make_shared<Shared>();
+        Track t(778, sh, static_cast<int64_t>(mp4.size()), 0, true);
+        CHECK(t.feed(0, mp4.data(), mp4.size()) == XC_OK);
+        CHECK(t.ready.load());
+        MtaThreadScope mta;
+        CHECK(mta.ok());
+        if (mta.ok()) {
+            DecoderContext ctx;
+            t.set_role_and_bump(kRoleNext);
+            track_test_invalidate_after_decoded_aus(4);
+            bool done = false;
+            for (int i = 0; i < 4000; ++i) {
+                DecodeSnapshot snap = t.op_snapshot();
+                snap.from = 0;
+                snap.to = total48;
+                const bool worked = t.decode_some_snapshot(snap, 8, &ctx);
+                xc_track_info ti{};
+                t.info(&ti);
+                if (ti.error != 0) break;
+                if (t.orig.first_missing(0, total48) == total48) {
+                    done = true;
+                    break;
+                }
+                (void)worked;
+            }
+            track_test_invalidate_after_decoded_aus(0);
+            xc_track_info ti{};
+            t.info(&ti);
+            CHECK(ti.error == 0);
+            CHECK(done);
+            CHECK(t.orig.first_missing(0, total48) == total48);
+        }
+        sh->retirer.collect(~0ull, true);
+    }
 #else
     report_skip_or_fail_suite("decode-only silent LC suite (non-Windows MF unavailable)");
 #endif
@@ -7059,9 +7097,14 @@ static void test_running_seek_render_barrier() {
     e.render(out.data(), 960);
     CHECK(t->op_generation() > gen_before_apply);
     CHECK(t->op_snapshot().playhead == target);
-    // Progress publication resumes on the next clean render.
-    e.render(out.data(), 960);
-    CHECK(t->op_snapshot().playhead > target);
+    // Progress publication resumes on a clean render; account for bounded CAS retry by allowing a few
+    // subsequent callbacks rather than assuming a single immediate progress commit.
+    bool progressed = false;
+    for (int i = 0; i < 16 && !progressed; ++i) {
+        e.render(out.data(), 960);
+        if (t->op_snapshot().playhead > target) progressed = true;
+    }
+    CHECK(progressed);
     e.stop();
     e.set_track(nullptr, 0);
     e.test_set_fake_device(false);
@@ -7183,17 +7226,161 @@ static void test_sparse_next_eviction_snapshot() {
     }
     CHECK(fresh);
     CHECK(local_test::decode_evict_gate_entered());
+    // Pause current decoding after establishing the fresh window: a stale eviction must not be allowed to
+    // discard it and then mask the violation by letting the current worker refill before the assertion.
+    local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
+    e.shared()->wake();
+    CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
     const uint64_t next_passes_before = e.test_next_passes();
+    local_test::decode_evict_done_arm(true);
     local_test::decode_evict_gate_release();
     local_test::decode_evict_gate_arm(false, kRoleNext);
+    CHECK(local_test::decode_evict_done_wait_entered(3000));
+    // The delayed next-slot eviction snapshot is stale and must not discard the fresh current window; the
+    // current worker is still paused so no refill can hide an erroneous eviction.
+    CHECK(nxt->orig.first_missing(target, target + 4800) == target + 4800);
+    local_test::decode_evict_done_release();
+    local_test::decode_evict_done_arm(false);
     CHECK(e.test_wait_next_passes(next_passes_before + 1, 3000));
-    // The delayed next-slot eviction snapshot is stale and must not discard the fresh current window.
     CHECK(nxt->orig.first_missing(target, target + 4800) == target + 4800);
     xc_track_info ti{};
     nxt->info(&ti);
     CHECK(ti.error == 0);
+    local_test::decode_dispatch_gate_release();
+    local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
     e.stop();
     e.set_track(nullptr, 0);
+#endif
+}
+
+// W3-G fix6 H1: ordered queued assignments/seeks carry control identities; an earlier assignment must not
+// consume/clear a newer pending seek, including across gapless promotion in an in-flight render.
+static void test_queued_seek_assignment_identity() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    const int64_t frames = 48000 * 8;
+    std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2, 0);
+    fill_tone_pcm(pcm, frames, 440.0, 8000.0, 48000);
+    // set_next(t), set_track(t, 0), seek(192000) queued before a render.
+    {
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto t = make_pcm_track(e, pcm, frames);
+        CHECK(e.set_next(t) == XC_OK);
+        CHECK(e.set_track(t, 0) == XC_OK);
+        CHECK(t->op_snapshot().playhead == 0);
+        CHECK(e.seek(192000) == XC_OK);
+        CHECK(t->op_snapshot().playhead == 192000);
+        std::vector<float> out(2 * 960, 0.f);
+        e.render(out.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.cursor == 192000);
+        CHECK(t->op_snapshot().playhead == 192000);
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // Two consecutive SetTrack assignments followed by Seek.
+    {
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto t = make_pcm_track(e, pcm, frames);
+        CHECK(e.set_track(t, 0) == XC_OK);
+        CHECK(e.set_track(t, 0) == XC_OK);
+        CHECK(e.seek(192000) == XC_OK);
+        std::vector<float> out(2 * 960, 0.f);
+        e.render(out.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.cursor == 192000);
+        CHECK(t->op_snapshot().playhead == 192000);
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // Promotion during an in-flight render must not lose a seek queued while the render is paused.
+    {
+        const int64_t cur_frames = 960;
+        const int64_t next_frames = 48000 * 8;
+        std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
+        fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
+        std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
+        fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(e, next_pcm, next_frames);
+        CHECK(e.set_track(cur, 0) == XC_OK);
+        CHECK(e.set_next(nxt) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 1920, 0.f);
+        e.test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e.render(out.data(), 1920); });
+        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        const int64_t target = 192000;
+        CHECK(e.seek(target) == XC_OK);
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        // Next render drains the queued seek against the promoted current track.
+        std::vector<float> out2(2 * 960, 0.f);
+        e.render(out2.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == nxt->id);
+        // Playing PCM is already ready at the target: this callback applies the seek and renders one block.
+        CHECK(st.cursor >= target && st.cursor <= target + 960);
+        CHECK(nxt->op_snapshot().playhead == target);
+        CHECK(nxt->op_role() == kRoleCurrent);
+        CHECK(cur->op_role() == kRoleNone);
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+#endif
+}
+
+// W3-G fix6 H6: readiness is bound to the exact page instance copied, and an evicted page is retained
+// through the callback grace period even when a replacement page is published before the copy proceeds.
+static void test_pcm_readiness_page_replacement() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    auto sh = std::make_shared<Shared>();
+    PcmStore p;
+    p.init(48000 * 2);
+    std::vector<int16_t> oldpcm(960 * 2, 111);
+    std::vector<int16_t> newpcm(480 * 2, 222);
+    CHECK(p.write(0, oldpcm.data(), 960));
+    CHECK(p.ready_run(0, 960) == 960);
+    pcmstore_test_read_ready_gate_arm(true);
+    std::vector<int16_t> out(960 * 2, 0);
+    int64_t got = 0;
+    std::thread reader([&] { got = p.read_ready(0, 960, out.data()); });
+    CHECK(pcmstore_test_read_ready_gate_wait_entered(3000));
+    // Replace page 0 with a new page holding only 480 frames (incomplete block) while the reader is between
+    // readiness observation and copy.
+    p.evict_outside(48000, 48000, &sh->retirer, &sh->gen);
+    CHECK(p.write(0, newpcm.data(), 480));
+    CHECK(p.ready_run(0, 960) == 0);
+    pcmstore_test_read_ready_gate_release();
+    reader.join();
+    pcmstore_test_read_ready_gate_arm(false);
+    CHECK(got == 960);
+    bool all_old = true;
+    for (int16_t v : out) {
+        if (v != 111) {
+            all_old = false;
+            break;
+        }
+    }
+    CHECK(all_old);  // no replacement samples and no zeros leaked into the bound 960-frame read
+    std::vector<int16_t> second(960 * 2, 0);
+    CHECK(p.read_ready(0, 960, second.data()) == 0);
+    sh->retirer.collect(~0ull, true);
 #endif
 }
 
@@ -7422,6 +7609,8 @@ int main() {
     std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();
     std::printf("RUN test_next_eviction_completion_gate\n"); std::fflush(stdout); test_next_eviction_completion_gate();
     std::printf("RUN test_sparse_next_eviction_snapshot\n"); std::fflush(stdout); test_sparse_next_eviction_snapshot();
+    std::printf("RUN test_queued_seek_assignment_identity\n"); std::fflush(stdout); test_queued_seek_assignment_identity();
+    std::printf("RUN test_pcm_readiness_page_replacement\n"); std::fflush(stdout); test_pcm_readiness_page_replacement();
     std::printf("RUN test_resampler_evidence\n"); std::fflush(stdout); test_resampler_evidence();
     std::printf("RUN test_mp4_progressive_ranges\n"); std::fflush(stdout); test_mp4_progressive_ranges();
     std::printf("RUN test_mp4_fragment_ranges\n"); std::fflush(stdout); test_mp4_fragment_ranges();
