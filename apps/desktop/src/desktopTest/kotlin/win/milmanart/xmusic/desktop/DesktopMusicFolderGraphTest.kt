@@ -22,6 +22,7 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.FolderState
 import win.milmanart.xmusic.player.FolderStatus
+import win.milmanart.xmusic.player.SaveIssue
 import java.awt.Component
 import java.nio.file.Files
 import java.nio.file.Path
