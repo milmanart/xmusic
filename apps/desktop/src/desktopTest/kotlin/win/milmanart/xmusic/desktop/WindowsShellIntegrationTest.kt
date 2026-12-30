@@ -307,8 +307,8 @@ class WindowsShellIntegrationTest {
                 port = port,
             )
             assertFalse(restoreFailed.ok)
-            assertEquals(mapOf("DisplayName" to "Old", "InstallLocation" to root.toString()), port.registryStrings[key])
-            assertEquals(mapOf("NoModify" to 1, "OldDword" to 7), port.registryDwords[key])
+            assertEquals(mapOf<String, String>("DisplayName" to "Old", "InstallLocation" to root.toString()), port.registryStrings[key])
+            assertEquals(mapOf<String, Int>("NoModify" to 1, "OldDword" to 7), port.registryDwords[key])
 
             // Lookup error is distinguished from missing key and aborts before any writes.
             port.failStringName = null
