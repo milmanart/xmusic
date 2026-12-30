@@ -74,6 +74,10 @@ if(XMUSIC_WIN_RTC_USE_LIBDATACHANNEL)
         target_include_directories(win_rtc_core PUBLIC "${LIBDATACHANNEL_INCLUDE_DIR}")
         target_link_libraries(win_rtc_core PUBLIC "${LIBDATACHANNEL_LIBRARY}")
     endif()
+    if(WIN32)
+        # OpenSSL's Windows certificate store integration (used by libdatachannel TLS) needs crypt32.
+        target_link_libraries(win_rtc_core PUBLIC crypt32)
+    endif()
 endif()
 
 add_executable(xmusic-rtc-worker src/main.cpp)
