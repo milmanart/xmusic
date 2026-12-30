@@ -76,9 +76,11 @@ class FilePrefs(val file: Path) : Prefs {
      * Transactional batch update: every key goes through the same secret-key validation as [put], then a complete
      * candidate snapshot is written and atomically moved into place. The in-memory [values] map is updated only
      * after the durable write succeeds, so a failed grant can never be resurrected by a later unrelated flush.
-     * Returns true when the file on disk reflects [changes] (or nothing needed writing).
+     * Returns true when the file on disk reflects [changes] (or nothing needed writing). When
+     * [applyInMemoryOnFailure] is true (non-consent settings that are intentionally volatile on a read-only
+     * profile), the in-memory values are updated even if persistence fails and [dirty] remains set for retry.
      */
-    internal fun putBatch(changes: Map<String, String?>): Boolean {
+    internal fun putBatch(changes: Map<String, String?>, applyInMemoryOnFailure: Boolean = false): Boolean {
         for (key in changes.keys) {
             require(!looksLikeSecretKey(key)) {
                 "FilePrefs stores plaintext service preferences only; key '$key' looks like a secret. " +
@@ -102,6 +104,11 @@ class FilePrefs(val file: Path) : Prefs {
                 values.putAll(candidate)
                 pendingFailClosed.clear()
                 dirty = false
+            } else if (applyInMemoryOnFailure) {
+                for ((key, value) in changes) {
+                    if (value == null) values.remove(key) else values.put(key, value)
+                }
+                dirty = true
             }
             return persisted
         }

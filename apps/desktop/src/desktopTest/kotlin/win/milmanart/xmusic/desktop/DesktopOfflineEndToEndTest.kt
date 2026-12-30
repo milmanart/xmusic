@@ -385,9 +385,9 @@ class DesktopOfflineEndToEndTest {
         playerConfigurator = { player -> guard.install(player) },
     )
 
-    private fun readPcm(track: AudioTrack, frames: Int = 480): Int {
+    private fun readPcm(track: AudioTrack, frames: Int = 480, offset: Long = 0L): Int {
         val pcm = ShortArray(frames * 2)
-        return track.origRead(0, pcm, frames)
+        return track.origRead(offset, pcm, frames)
     }
 
     private fun assertNoReaderLeasesOrDeferredCacheFiles(graph: DesktopGraph, profile: Path) {
@@ -668,9 +668,10 @@ class DesktopOfflineEndToEndTest {
                     },
                 )
                 val resumedTrack = awaitTrackReady(seam2, lastVideoId)
+                val resumeSample = shutdownPositionMs * 48L
                 assertTrue(
-                    awaitTrue { readPcm(resumedTrack) > 0 },
-                    "$lastVideoId produced no decoded PCM after resume: ${resumedTrack.info()}",
+                    awaitTrue { readPcm(resumedTrack, offset = resumeSample) > 0 },
+                    "$lastVideoId produced no decoded PCM at resumed sample $resumeSample: ${resumedTrack.info()}",
                 )
                 assertEquals(
                     shutdownPositionMs * 48L,
