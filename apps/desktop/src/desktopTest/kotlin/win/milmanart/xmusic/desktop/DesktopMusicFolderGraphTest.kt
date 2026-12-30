@@ -413,7 +413,7 @@ class DesktopMusicFolderGraphTest {
             val genA = graph.folderSnapshot.value.generation
             assertTrue(genA > 0L)
 
-            val selecting = launch { graph.selectMusicFolder(rootB) }
+            val selecting = launch(Dispatchers.Default) { graph.selectMusicFolder(rootB) }
             listEntered.await()
             assertTrue(
                 awaitTrue {
@@ -489,7 +489,7 @@ class DesktopMusicFolderGraphTest {
                         release.await(10, TimeUnit.SECONDS)
                     }
                 }
-                val selecting = launch { graph.selectMusicFolder(rootB) }
+                val selecting = launch(Dispatchers.Default) { graph.selectMusicFolder(rootB) }
                 assertTrue(entered.await(10, TimeUnit.SECONDS), "replacement settings write should be in progress")
                 val transitionalPublished = awaitTrue(1_500L) {
                     val f = graph.folderSnapshot.value.folder
