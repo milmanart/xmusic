@@ -340,6 +340,17 @@ class DesktopGoogleAuth internal constructor(
                 readLimitedBytes(exchange.requestBody, MAX_BODY_BYTES)
             } catch (_: IOException) {
                 // Oversized/malformed request body: reject this request without aborting the active sign-in.
+                // Drain a bounded remainder first so a loopback client still writing the body receives the
+                // 413 response instead of racing a connection reset/broken pipe (notably on Windows).
+                runCatching {
+                    val sink = ByteArray(4096)
+                    var drained = 0
+                    while (drained < MAX_BODY_BYTES * 2) {
+                        val n = exchange.requestBody.read(sink)
+                        if (n < 0) break
+                        drained += n
+                    }
+                }
                 respondText(exchange, signInFailedMessage(), 413)
                 closeExchange(exchange)
                 return
