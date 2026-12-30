@@ -5213,7 +5213,7 @@ struct Mp4Index::Impl {
             size_t slot = find_slot_by_offset(fm.slot_moof);
             if (slot >= frags.size()) return fail(ReadResult::Invalid, "missing slot");
             const bool need_detail =
-                !(fm.sample >= 0 && static_cast<uint64_t>(fm.sample) < frags[slot].sample_count);
+                fm.sample >= 0 && static_cast<uint64_t>(fm.sample) < frags[slot].sample_count;
             if (need_detail) {
                 ReadResult gr = ensure_slot_grid(store, slot, need);
                 if (gr == ReadResult::NeedBytes) return gr;

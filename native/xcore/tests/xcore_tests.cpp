@@ -10807,6 +10807,73 @@ static void test_w3a_fix8_review() {
         mp4_test_set_index_budget(16ll << 20);
     }
 
+    // Regression (fix8 follow-up): normal MP4 next_fetch/evicted-AU refetch and long-stream edit preload
+    // must still discover missing audio AUs after header/full-prefix states.
+    {
+        AacFixture f = synthetic_fixture(48000, 2, 60);
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = true;
+        o.split_truns = true;
+        o.fragment_count = 6;
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        auto bytes = build_mp4(f, o, &ranges);
+        auto sh = std::make_shared<Shared>();
+        Track t(963, sh, static_cast<int64_t>(bytes.size()), 0, true);
+        CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+        const int au_idx = 30;
+        const auto ar = ranges[static_cast<size_t>(au_idx)];
+        t.forget_bytes_for_test(ar.first, ar.second);
+        t.playhead.store(static_cast<int64_t>(au_idx) * 1024 + 10);
+        bool refetched = false;
+        int loops = 0;
+        for (int k = 0; k < 1000; ++k) {
+            int64_t from = 0, to = 0;
+            if (!t.next_fetch(4096, &from, &to)) break;
+            if (from < ar.second && to > ar.first) refetched = true;
+            CHECK(t.feed(from, bytes.data() + from, static_cast<size_t>(to - from)) == XC_OK);
+            ++loops;
+        }
+        CHECK(refetched);
+        CHECK(loops > 0 && loops < 50);
+    }
+    {
+        AacFixture f = synthetic_fixture(48000, 2, 120);
+        f.trim_delay_ticks = 128;
+        f.presentation_frames = 30000;
+        Mp4Options o;
+        o.fragmented = true;
+        o.with_sidx = false;
+        o.use_elst = true;
+        o.fragment_count = 1;
+        o.between_fragment_padding = 49ll * 1024 * 1024;
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        auto bytes = build_mp4(f, o, &ranges);
+        auto sh = std::make_shared<Shared>();
+        Track t(964, sh, static_cast<int64_t>(bytes.size()), 0, true);
+        t.set_fetch_limit_ms(30000);
+        int64_t fed = 0;
+        bool fetched_audio = false;
+        int steps = 0;
+        for (; steps < 20000; ++steps) {
+            int64_t from = 0, to = 0;
+            if (!t.next_fetch(128 * 1024, &from, &to)) break;
+            if (intersects_any(ranges, from, to)) fetched_audio = true;
+            CHECK(t.feed(from, bytes.data() + from, static_cast<size_t>(to - from)) == XC_OK);
+            fed += to - from;
+        }
+        xc_track_info ti{};
+        t.info(&ti);
+        if (!fetched_audio || fed >= 2ll * 1024 * 1024) {
+            std::printf("  fix8 follow-up preload steps=%d fed=%lld audio=%d err=%d\n", steps, (long long)fed,
+                        fetched_audio ? 1 : 0, (int)ti.error);
+        }
+        CHECK(steps < 20000);
+        CHECK(fetched_audio);
+        CHECK(fed < static_cast<int64_t>(bytes.size()) / 5 && fed < 2ll * 1024 * 1024);
+        CHECK(ti.header_ready && ti.error == 0);
+    }
+
     // Finding 3 (H4/M2): a hinted lookup through leading empty fragments near the box cap followed by
     // authoritative validation must count each fragment's nested boxes once.
     {
