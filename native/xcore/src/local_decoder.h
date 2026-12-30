@@ -215,6 +215,14 @@ bool decode_evict_gate_wait_entered(int timeout_ms);
 void decode_evict_gate_release();
 bool decode_evict_gate_entered();
 bool decode_evict_gate_reach(const std::atomic<bool>& cancel, int role);
+// Specific gated-eviction completion acknowledgement: after the eviction attempt for a gate-armed call
+// finishes (e.g. stale snapshot rejected), signal completion and optionally hold that worker before its
+// next pass until released.
+void decode_evict_done_arm(bool on);
+bool decode_evict_done_wait_entered(int timeout_ms);
+void decode_evict_done_release();
+bool decode_evict_done_entered();
+void decode_evict_gate_done_reach(const std::atomic<bool>& cancel);
 }  // namespace local_test
 #endif
 

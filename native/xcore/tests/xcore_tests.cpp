@@ -7068,6 +7068,60 @@ static void test_running_seek_render_barrier() {
 #endif
 }
 
+// W3-G fix5 follow-up: seek invalidation of a paused next-slot eviction is acknowledged through the specific
+// eviction-completion gate before detaching next or allowing the next worker pass to run.
+static void test_next_eviction_completion_gate() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    Engine e(48000, 0);
+    e.test_set_auto_housekeeping(false);
+    std::vector<int16_t> cur_pcm(4800 * 2, 0);
+    fill_tone_pcm(cur_pcm, 4800, 300.0, 8000.0, 48000);
+    auto cur = make_pcm_track(e, cur_pcm, 4800);
+    auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), std::wstring(L"nonexistent-evict.wav"), 100, 0);
+    for (int i = 0; i < 5000 && !nxt->has_error() && !nxt->ready.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const int64_t cap = 20 * 48000;
+    const int64_t marker_off = 16 * 48000;
+    nxt->orig.init(cap);
+    nxt->orig.set_end(cap);
+    nxt->end_samples.store(cap, std::memory_order_release);
+    std::vector<int16_t> marker(960 * 2, 1234);
+    CHECK(nxt->orig.write(marker_off, marker.data(), 960));
+    nxt->ready.store(true, std::memory_order_release);
+
+    CHECK(e.set_track(cur, 0) == XC_OK);
+    local_test::decode_evict_gate_arm(true, kRoleNext);
+    CHECK(e.set_next(nxt) == XC_OK);
+    CHECK(local_test::decode_evict_gate_wait_entered(5000));
+    const uint64_t gen_before = nxt->op_generation();
+    CHECK(e.seek(0) == XC_OK);
+    CHECK(nxt->op_role() == kRoleNext);
+    CHECK(nxt->op_generation() != gen_before);
+    local_test::decode_evict_done_arm(true);
+    local_test::decode_evict_gate_release();
+    local_test::decode_evict_gate_arm(false, kRoleNext);
+    CHECK(local_test::decode_evict_done_wait_entered(3000));
+    CHECK(nxt->op_role() == kRoleNext);
+    CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
+    const uint64_t passes_before = e.test_next_passes();
+    CHECK(e.set_next(nullptr) == XC_OK);
+    CHECK(nxt->op_role() == kRoleNone);
+    local_test::decode_evict_done_release();
+    local_test::decode_evict_done_arm(false);
+    CHECK(e.test_wait_next_passes(passes_before + 1, 3000));
+    CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
+    local_test::decode_evict_gate_release();
+    local_test::decode_evict_gate_arm(false, kRoleNext);
+    local_test::decode_evict_done_release();
+    local_test::decode_evict_done_arm(false);
+    e.stop();
+    e.set_track(nullptr, 0);
+    e.set_next(nullptr);
+#endif
+}
+
 // W3-G fix5: sparse WebM worker snapshot validation across promotion, distant seek and delayed eviction.
 static void test_sparse_next_eviction_snapshot() {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
@@ -7366,6 +7420,7 @@ int main() {
     std::printf("RUN test_pcm_reclaim_callback_sync\n"); std::fflush(stdout); test_pcm_reclaim_callback_sync();
     std::printf("RUN test_track_cancel_generation_reorder\n"); std::fflush(stdout); test_track_cancel_generation_reorder();
     std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();
+    std::printf("RUN test_next_eviction_completion_gate\n"); std::fflush(stdout); test_next_eviction_completion_gate();
     std::printf("RUN test_sparse_next_eviction_snapshot\n"); std::fflush(stdout); test_sparse_next_eviction_snapshot();
     std::printf("RUN test_resampler_evidence\n"); std::fflush(stdout); test_resampler_evidence();
     std::printf("RUN test_mp4_progressive_ranges\n"); std::fflush(stdout); test_mp4_progressive_ranges();

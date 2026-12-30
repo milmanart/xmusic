@@ -1633,6 +1633,12 @@ bool Track::evict_pcm_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
 bool Track::evict_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
     if (!ready.load(std::memory_order_acquire)) return false;
     if (!op_matches(snap)) return false;
+    auto finish = [&](bool result) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        local_test::decode_evict_gate_done_reach(sh_->cancel);
+#endif
+        return result;
+    };
     if (kind_.load(std::memory_order_acquire) == kKindLocal) {
         if (!local_) return false;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
@@ -1640,7 +1646,7 @@ bool Track::evict_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
 #endif
         if (cursor < 0) cursor = 0;
         if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
-        return evict_pcm_if_snapshot(cursor, snap);
+        return finish(evict_pcm_if_snapshot(cursor, snap));
     }
     // Sparse WebM/MP4: the worker may have validated its snapshot before pausing; validate again at the
     // store writer locks during PCM eviction and under the track mutation lock before compressed-byte eviction.
@@ -1649,24 +1655,24 @@ bool Track::evict_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
 #endif
     if (cursor < 0) cursor = 0;
     if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
-    if (!evict_pcm_if_snapshot(cursor, snap)) return false;
-    if (snap.role == kRoleNext) return true;
+    if (!evict_pcm_if_snapshot(cursor, snap)) return finish(false);
+    if (snap.role == kRoleNext) return finish(true);
     if (bytes_.length() > kMaxResidentBytes) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!op_matches(snap)) return false;
+        if (!op_matches(snap)) return finish(false);
         if (kind_.load(std::memory_order_acquire) == kKindMp4) {
             // R4: one page-aware retention policy; active parse/AU pins take priority over the playhead
             // window and backfill so worker eviction after NeedBytes never drops an in-progress box.
             apply_mp4_eviction_locked(cursor);
-            return true;
+            return finish(true);
         }
-        if (h_.clusters.empty()) return true;
+        if (h_.clusters.empty()) return finish(true);
         int64_t a = h_.clusters[cluster_for_sample_locked(std::max<int64_t>(0, cursor - kLongWindowBehind))].offset;
         size_t cj = cluster_for_sample_locked(cursor + kLongWindowAhead);
         int64_t b = cj + 1 < h_.clusters.size() ? h_.clusters[cj + 1].offset : bytes_.length();
         bytes_.evict_outside(a, b);  // never drops page 0 (header)
     }
-    return true;
+    return finish(true);
 }
 
 void Track::evict(int64_t cursor) {

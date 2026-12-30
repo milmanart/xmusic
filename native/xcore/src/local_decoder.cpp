@@ -81,6 +81,10 @@ std::atomic<bool> g_test_evict_gate_armed{false};
 std::atomic<bool> g_test_evict_gate_entered{false};
 std::atomic<bool> g_test_evict_gate_release{false};
 std::atomic<int> g_test_evict_gate_role{0};
+thread_local bool t_evict_gate_was_paused{false};
+std::atomic<bool> g_test_evict_done_armed{false};
+std::atomic<bool> g_test_evict_done_entered{false};
+std::atomic<bool> g_test_evict_done_release{true};
 #else
 inline void local_test_unused_() {}
 #endif
@@ -218,6 +222,9 @@ void reset_stats() {
     g_test_evict_gate_entered.store(false, std::memory_order_relaxed);
     g_test_evict_gate_release.store(false, std::memory_order_relaxed);
     g_test_evict_gate_role.store(0, std::memory_order_relaxed);
+    g_test_evict_done_armed.store(false, std::memory_order_relaxed);
+    g_test_evict_done_entered.store(false, std::memory_order_relaxed);
+    g_test_evict_done_release.store(true, std::memory_order_relaxed);
     set_vorbis_selftest_failure(false);
 }
 int active_readers() { return g_test_active_readers.load(std::memory_order_relaxed); }
@@ -378,6 +385,7 @@ bool decode_evict_gate_wait_entered(int timeout_ms) {
 void decode_evict_gate_release() { g_test_evict_gate_release.store(true, std::memory_order_release); }
 bool decode_evict_gate_entered() { return g_test_evict_gate_entered.load(std::memory_order_acquire); }
 bool decode_evict_gate_reach(const std::atomic<bool>& cancel, int role) {
+    t_evict_gate_was_paused = false;
     if (!g_test_evict_gate_armed.load(std::memory_order_acquire)) return true;
     const int want_role = g_test_evict_gate_role.load(std::memory_order_relaxed);
     if (want_role != 0 && want_role != role) return true;
@@ -388,7 +396,37 @@ bool decode_evict_gate_reach(const std::atomic<bool>& cancel, int role) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     g_test_evict_gate_entered.store(false, std::memory_order_release);
-    return !cancel.load(std::memory_order_acquire);
+    if (cancel.load(std::memory_order_acquire)) return false;
+    t_evict_gate_was_paused = true;
+    return true;
+}
+void decode_evict_done_arm(bool on) {
+    g_test_evict_done_entered.store(false, std::memory_order_relaxed);
+    g_test_evict_done_release.store(!on, std::memory_order_release);
+    g_test_evict_done_armed.store(on, std::memory_order_release);
+}
+bool decode_evict_done_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_evict_done_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void decode_evict_done_release() { g_test_evict_done_release.store(true, std::memory_order_release); }
+bool decode_evict_done_entered() {
+    return g_test_evict_done_entered.load(std::memory_order_acquire);
+}
+void decode_evict_gate_done_reach(const std::atomic<bool>& cancel) {
+    if (!t_evict_gate_was_paused) return;
+    t_evict_gate_was_paused = false;
+    if (!g_test_evict_done_armed.exchange(false, std::memory_order_acq_rel)) return;
+    g_test_evict_done_entered.store(true, std::memory_order_release);
+    while (!g_test_evict_done_release.load(std::memory_order_acquire) &&
+           !cancel.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_test_evict_done_entered.store(false, std::memory_order_release);
 }
 }  // namespace local_test
 #endif

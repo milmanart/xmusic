@@ -3818,17 +3818,29 @@ static void test_local_handoff_and_delete() {
             local_test::decode_evict_gate_arm(true, kRoleNext);
             e->set_next(nxt);
             CHECK(local_test::decode_evict_gate_wait_entered(5000));
-            // Seek (not detachment) invalidates the paused next-slot snapshot; keep the next slot attached.
+            // Seek alone (next still attached) invalidates the paused next-slot snapshot.
             CHECK(e->seek(0) == XC_OK);
             CHECK(nxt->op_role() == kRoleNext);
-            const uint64_t next_passes_before = e->test_next_passes();
+            // Hold the worker at completion of this specific gated eviction so the next worker pass cannot
+            // legitimately re-evict the marker before we observe the stale-eviction decision.
+            local_test::decode_evict_done_arm(true);
             local_test::decode_evict_gate_release();
             local_test::decode_evict_gate_arm(false, kRoleNext);
-            CHECK(e->test_wait_next_passes(next_passes_before + 1, 3000));
+            CHECK(local_test::decode_evict_done_wait_entered(3000));
             CHECK(nxt->op_role() == kRoleNext);
             CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);  // stale eviction skipped
+            // Detach only after the specific stale eviction has completed; verify the completed pass too.
+            const uint64_t next_passes_before = e->test_next_passes();
+            e->set_next(nullptr);
+            CHECK(nxt->op_role() == kRoleNone);
+            local_test::decode_evict_done_release();
+            local_test::decode_evict_done_arm(false);
+            CHECK(e->test_wait_next_passes(next_passes_before + 1, 3000));
+            CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
             nxt->info(&ni);
             CHECK(ni.error == 0);
+            local_test::decode_evict_done_release();
+            local_test::decode_evict_done_arm(false);
             e->stop();
             e->set_track(nullptr, 0);
             e->set_next(nullptr);
