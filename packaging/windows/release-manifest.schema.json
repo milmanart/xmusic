@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xmusic.milmanart.win/schemas/windows/release-manifest.schema.json",
+  "title": "xMusic Windows release manifest (Wave 5a prototype)",
+  "description": "Prototype metadata for a relocatable Windows release archive (xMusic-<version>-win-x64.zip). It describes the archive layout and file inventory; it does not define signing keys or certificates. Archive/manifest authenticity is out of scope here: Wave 5b uses a detached Ed25519 manifest signature (e.g. latest.json.sig) with an owner-approved trust root, and installer/Authenticode signing uses owner-provided certificates outside the repository. Paths are relative to the archive root, use forward slashes, and must not be absolute or contain '..' components or backslashes. The complete archive is expected to contain: xMusic.exe, runtime/, versions/<version>/app/, and (when packaging adds them) xmusic.ico, Uninstall xMusic.exe, manifest.json, and current.json generated according to current.schema.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "version", "runtime", "app", "launcher", "files"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "kind": {
+      "description": "full = complete install/portable image (runtime + one app version + launcher); app-update = app-only payload staged into versions/.<version>.tmp by the updater.",
+      "enum": ["full", "app-update"]
+    },
+    "version": {
+      "$ref": "#/$defs/versionName"
+    },
+    "minLauncherVersion": {
+      "description": "Optional minimum xMusic.exe launcher version required to run this payload safely.",
+      "$ref": "#/$defs/versionName"
+    },
+    "runtime": {
+      "description": "Shared relocatable JRE image promoted to <install-root>/runtime. For app-update payloads this describes the runtime the app was built against; updater replaces runtime/ only when its sha256 differs from the installed image.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "entrypoint", "sha256"],
+      "properties": {
+        "path": { "const": "runtime" },
+        "entrypoint": { "const": "runtime/bin/javaw.exe" },
+        "jreVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256",
+          "description": "SHA-256 of the deterministic runtime tree/build identity; compared by the updater to decide whether runtime/ must be replaced."
+        }
+      }
+    },
+    "app": {
+      "description": "Immutable per-version app image, promoted from versions/.<version>.tmp to versions/<version> atomically after validation.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "argFile", "files"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^versions/[A-Za-z0-9][A-Za-z0-9._+-]{0,95}/app$"
+        },
+        "argFile": {
+          "type": "string",
+          "pattern": "^versions/[A-Za-z0-9][A-Za-z0-9._+-]{0,95}/app/jvmArgs\\.txt$",
+          "description": "Java @argfile passed by xMusic.exe as @<install-root>/versions/<version>/app/jvmArgs.txt with cwd versions/<version>/app. Use paths relative to app/ (lib/..., xcore.dll, win_smtc.dll) or absolute paths, never build-machine paths."
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/fileEntry" }
+        }
+      }
+    },
+    "launcher": {
+      "description": "Stable root launcher (promoted before activation; never replaced while running).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "size"],
+      "properties": {
+        "path": { "const": "xMusic.exe" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size": { "$ref": "#/$defs/fileSize" }
+      }
+    },
+    "uninstaller": {
+      "description": "Optional root uninstaller (promoted if present in the archive). Naming and implementation pending owner approval.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "size"],
+      "properties": {
+        "path": { "const": "Uninstall xMusic.exe" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size": { "$ref": "#/$defs/fileSize" }
+      }
+    },
+    "icon": {
+      "description": "Optional root shell icon promoted to <install-root>/xmusic.ico.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "size"],
+      "properties": {
+        "path": { "const": "xmusic.ico" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size": { "$ref": "#/$defs/fileSize" }
+      }
+    },
+    "files": {
+      "description": "Complete archive inventory (all files except manifest.json itself if the manifest is not self-listed). Every path must stay inside the extracted archive root; duplicate case-insensitive paths are forbidden by the updater.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/fileEntry" }
+    }
+  },
+  "$defs": {
+    "versionName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96,
+      "pattern": "^(?!.*\\.[tT][mM][pP]$)(?!.*\\.$)[A-Za-z0-9][A-Za-z0-9._+-]{0,95}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "fileSize": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1073741824
+    },
+    "archivePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "allOf": [
+        { "pattern": "^[A-Za-z0-9._+\\-/ ]+$" },
+        { "not": { "pattern": "^/" } },
+        { "not": { "pattern": "(^|/)\\.\\.(/|$)" } },
+        { "not": { "pattern": "\\\\" } },
+        { "not": { "pattern": "(^|/)\\.(/|$)" } }
+      ]
+    },
+    "fileEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "size"],
+      "properties": {
+        "path": { "$ref": "#/$defs/archivePath" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size": { "$ref": "#/$defs/fileSize" }
+      }
+    }
+  },
+  "examples": [
+    {
+      "schemaVersion": 1,
+      "kind": "full",
+      "version": "0.4.0",
+      "runtime": {
+        "path": "runtime",
+        "entrypoint": "runtime/bin/javaw.exe",
+        "jreVersion": "21.0.10",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "app": {
+        "path": "versions/0.4.0/app",
+        "argFile": "versions/0.4.0/app/jvmArgs.txt",
+        "files": [
+          {
+            "path": "versions/0.4.0/app/jvmArgs.txt",
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "size": 123
+          }
+        ]
+      },
+      "launcher": {
+        "path": "xMusic.exe",
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "size": 81920
+      },
+      "icon": {
+        "path": "xmusic.ico",
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "size": 65536
+      },
+      "files": [
+        {
+          "path": "xMusic.exe",
+          "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "size": 81920
+        },
+        {
+          "path": "versions/0.4.0/app/jvmArgs.txt",
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "size": 123
+        }
+      ]
+    }
+  ]
+}

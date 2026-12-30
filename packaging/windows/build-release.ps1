@@ -1,0 +1,344 @@
+param(
+    [string]$Version = "0.5.0-unified",
+    [string]$Configuration = "Release",
+    [string]$OutputDir = "",
+    [string]$XcoreDir = "",
+    [string]$SmtcDir = "",
+    [string]$RuntimeDir = "",
+    [switch]$SkipLauncherBuild,
+    [switch]$SkipGradle,
+    [switch]$SkipTests,
+    [switch]$AllowMissingNative
+)
+
+# Wave 5a Windows release orchestrator (unsigned dev layout; signing is an owner decision, see README.md).
+# Steps: CMake launcher build + portable tests (launcher_tests, installer_tests) -> Gradle relocatable app image + verify + jpackage runtime ->
+# assemble xMusic-<ver>-win-x64/ (xMusic.exe, runtime/, versions/<ver>/app/, current.json, manifest.json) ->
+# verify-image.ps1 -> unsigned zip + SHA-256 sidecar. No signing certificate or key material is embedded or required.
+
+$ErrorActionPreference = "Stop"
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDir "..\.."))
+
+function Fail([string]$Message) {
+    throw "build-release: $Message"
+}
+
+function Get-FileSha256Hex([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try { $hash = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+    } finally {
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
+}
+
+function Get-StringSha256Hex([string]$Text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Text)
+        $hash = $sha.ComputeHash($bytes)
+    } finally {
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
+}
+
+function Get-DirectoryTreeSha256([string]$Root, [string[]]$RelativeFiles) {
+    [string[]]$sorted = @($RelativeFiles)
+    [System.Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($rel in $sorted) {
+        $full = Join-Path $Root ($rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+        [void]$builder.Append((Get-FileSha256Hex $full) + "  " + $rel + "`n")
+    }
+    return Get-StringSha256Hex $builder.ToString()
+}
+
+function Test-IsReparse([string]$Path) {
+    try {
+        $attrs = [System.IO.File]::GetAttributes($Path)
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
+    } catch {
+    }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($null -ne $item.LinkType -and $item.LinkType.ToString() -ne "") { return $true }
+    } catch {
+    }
+    return $false
+}
+
+function Copy-PlainTree([string]$Source, [string]$Destination) {
+    if (-not [System.IO.Directory]::Exists($Source)) { Fail "source directory missing: $Source" }
+    if (Test-IsReparse $Source) { Fail "source directory is a link/reparse point: $Source" }
+    [void][System.IO.Directory]::CreateDirectory($Destination)
+    foreach ($child in @(Get-ChildItem -LiteralPath $Source -Force)) {
+        if (Test-IsReparse $child.FullName) { Fail "refusing to copy link/reparse point: $($child.FullName)" }
+        $target = Join-Path $Destination $child.Name
+        if ($child.PSIsContainer) {
+            Copy-PlainTree $child.FullName $target
+        } else {
+            [System.IO.File]::Copy($child.FullName, $target, $true)
+        }
+    }
+}
+
+function Get-PlainTreeFiles([string]$Root) {
+    $result = New-Object System.Collections.Generic.List[string]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        foreach ($child in @(Get-ChildItem -LiteralPath $dir -Force)) {
+            if (Test-IsReparse $child.FullName) { Fail "link/reparse point in release tree: $($child.FullName)" }
+            if ($child.PSIsContainer) {
+                $stack.Push($child.FullName)
+            } else {
+                $prefix = $Root.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+                if (-not $child.FullName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Fail "entry escapes release root: $($child.FullName)"
+                }
+                $result.Add($child.FullName.Substring($prefix.Length).Replace('\', '/')) | Out-Null
+            }
+        }
+    }
+    return $result
+}
+
+function Test-SafeVersionName([string]$Name) {
+    if ([string]::IsNullOrEmpty($Name) -or $Name.Length -gt 96) { return $false }
+    if ($Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]{0,95}$') { return $false }
+    if ($Name.EndsWith(".") -or $Name.ToLowerInvariant().EndsWith(".tmp")) { return $false }
+    $base = ($Name.Split(".")[0]).ToUpperInvariant()
+    if (@("CON", "PRN", "AUX", "NUL") -contains $base) { return $false }
+    if ($base -match '^(COM|LPT)[1-9]$') { return $false }
+    return $true
+}
+
+if (-not (Test-SafeVersionName $Version)) { Fail "invalid version name: $Version" }
+
+# ---- 1. Stable C++ launcher (CMake) ----
+$launcherDir = Join-Path $repoRoot "native\win_launcher"
+$launcherBuild = Join-Path $launcherDir "build"
+$launcherExe = $null
+if (-not $SkipLauncherBuild) {
+    $cmake = (Get-Command cmake.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($null -eq $cmake) { $cmake = Get-Command cmake -ErrorAction SilentlyContinue | Select-Object -First 1 }
+    if ($null -eq $cmake) { Fail "cmake was not found in PATH" }
+    & $cmake.Source -S $launcherDir -B $launcherBuild "-DCMAKE_BUILD_TYPE=$Configuration"
+    if ($LASTEXITCODE -ne 0) { Fail "CMake configure failed" }
+    & $cmake.Source --build $launcherBuild --config $Configuration
+    if ($LASTEXITCODE -ne 0) { Fail "CMake build failed" }
+    if (-not $SkipTests) {
+        $ctest = (Get-Command ctest.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($null -eq $ctest) { $ctest = Get-Command ctest -ErrorAction SilentlyContinue | Select-Object -First 1 }
+        if ($null -eq $ctest) { Fail "ctest was not found in PATH" }
+        & $ctest.Source --test-dir $launcherBuild -C $Configuration --output-on-failure
+        if ($LASTEXITCODE -ne 0) { Fail "launcher/installer core tests failed" }
+    }
+}
+foreach ($candidate in @(
+    (Join-Path $launcherBuild "$Configuration\xMusic.exe"),
+    (Join-Path $launcherBuild "xMusic.exe")
+)) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $launcherExe = $candidate; break }
+}
+if ($null -eq $launcherExe) {
+    $found = @(Get-ChildItem -LiteralPath $launcherBuild -Recurse -Filter "xMusic.exe" -ErrorAction SilentlyContinue |
+        Select-Object -First 1)
+    if ($found.Count -gt 0) { $launcherExe = $found[0].FullName }
+}
+if ($null -eq $launcherExe -or -not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) {
+    Fail "xMusic.exe was not produced under $launcherBuild (run without -SkipLauncherBuild on Windows)"
+}
+
+# ---- 2. Relocatable app image + runtime (Gradle/jpackage) ----
+$requireNative = -not $AllowMissingNative
+$gradlew = Join-Path $repoRoot "gradlew.bat"
+if (-not $SkipGradle) {
+    if (-not (Test-Path -LiteralPath $gradlew -PathType Leaf)) { Fail "gradlew.bat not found at $gradlew" }
+    $gradleArgs = @(
+        "--console=plain",
+        ":apps:desktop:stageReleaseAppImage",
+        ":apps:desktop:verifyReleaseAppImage",
+        ":apps:desktop:createDistributable",
+        "-PreleaseVersion=$Version",
+        "-PrequireReleaseNative=$($requireNative.ToString().ToLowerInvariant())"
+    )
+    if ($XcoreDir -ne "") { $gradleArgs += "-PxcoreDir=$XcoreDir" }
+    if ($SmtcDir -ne "") { $gradleArgs += "-PsmtcDir=$SmtcDir" }
+    & $gradlew @gradleArgs
+    if ($LASTEXITCODE -ne 0) { Fail "Gradle release build failed" }
+}
+$appSource = Join-Path $repoRoot ("apps\desktop\build\release\versions\" + $Version + "\app")
+if (-not (Test-Path -LiteralPath $appSource -PathType Container)) { Fail "release app image missing: $appSource" }
+if (-not (Test-Path -LiteralPath (Join-Path $appSource "jvmArgs.txt") -PathType Leaf)) {
+    Fail "release app image has no jvmArgs.txt: $appSource"
+}
+if ($requireNative) {
+    foreach ($dll in @("xcore.dll", "win_smtc.dll")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $appSource $dll) -PathType Leaf)) {
+            Fail "required native library missing from app image: $dll"
+        }
+    }
+}
+
+$runtimeSource = $null
+if ($RuntimeDir -ne "") {
+    $runtimeSource = [System.IO.Path]::GetFullPath($RuntimeDir)
+} else {
+    $binariesRoot = Join-Path $repoRoot "apps\desktop\build\compose\binaries"
+    if (Test-Path -LiteralPath $binariesRoot -PathType Container) {
+        $javaw = @(Get-ChildItem -LiteralPath $binariesRoot -Recurse -Filter "javaw.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq "bin" -and $_.Directory.Parent.Name -eq "runtime" } |
+            Select-Object -First 1)
+        if ($javaw.Count -gt 0) { $runtimeSource = $javaw[0].Directory.Parent.FullName }
+    }
+}
+if ($null -eq $runtimeSource -or -not (Test-Path -LiteralPath (Join-Path $runtimeSource "bin\javaw.exe") -PathType Leaf)) {
+    Fail "relocatable runtime image not found (expected runtime/bin/javaw.exe from createDistributable or -RuntimeDir)"
+}
+
+# ---- 3. Assemble release image ----
+$outRoot = if ($OutputDir -ne "") { [System.IO.Path]::GetFullPath($OutputDir) } else { Join-Path $repoRoot "dist\windows" }
+[void][System.IO.Directory]::CreateDirectory($outRoot)
+$imageName = "xMusic-$Version-win-x64"
+$imageDir = Join-Path $outRoot $imageName
+if (-not $imageDir.StartsWith($outRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    Fail "output image path escapes output directory"
+}
+if (Test-Path -LiteralPath $imageDir) {
+    if (Test-IsReparse $imageDir) { Fail "refusing to replace link/reparse output: $imageDir" }
+    Remove-Item -LiteralPath $imageDir -Recurse -Force
+}
+[void][System.IO.Directory]::CreateDirectory($imageDir)
+[void][System.IO.Directory]::CreateDirectory((Join-Path $imageDir "versions"))
+[void][System.IO.Directory]::CreateDirectory((Join-Path $imageDir ("versions\" + $Version)))
+
+Copy-PlainTree $appSource (Join-Path $imageDir ("versions\" + $Version + "\app"))
+Copy-PlainTree $runtimeSource (Join-Path $imageDir "runtime")
+[System.IO.File]::Copy($launcherExe, (Join-Path $imageDir "xMusic.exe"), $true)
+
+# Optional icon/uninstaller assets are only promoted if the owner provides them in packaging/windows/.
+foreach ($optionalName in @("xmusic.ico", "Uninstall xMusic.exe")) {
+    $optionalSource = Join-Path $scriptDir $optionalName
+    if (Test-Path -LiteralPath $optionalSource -PathType Leaf) {
+        [System.IO.File]::Copy($optionalSource, (Join-Path $imageDir $optionalName), $true)
+    }
+}
+
+# current.json: portable/full image is not pending (fresh selection, no previous). Write temp + rename.
+$nowSeconds = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$currentJson = '{"version":"' + $Version + '","previous":"","pending":false,"tries":0,"started_at":' +
+    [string]$nowSeconds + ',"rolledBackFrom":""}' + "`n"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$currentTmp = Join-Path $imageDir "current.json.tmp"
+$currentPath = Join-Path $imageDir "current.json"
+[System.IO.File]::WriteAllText($currentTmp, $currentJson, $utf8NoBom)
+if ([System.IO.File]::Exists($currentPath)) { [System.IO.File]::Delete($currentPath) }
+[System.IO.File]::Move($currentTmp, $currentPath)
+
+# ---- 4. Release manifest with SHA-256 hashes (schema: release-manifest.schema.json) ----
+$allRel = @(Get-PlainTreeFiles $imageDir)
+[string[]]$sortedRel = $allRel
+[System.Array]::Sort($sortedRel, [System.StringComparer]::Ordinal)
+$fileEntries = New-Object System.Collections.Generic.List[object]
+$filesByPath = @{}
+foreach ($rel in $sortedRel) {
+    if ($rel -eq "manifest.json") { continue }
+    $full = Join-Path $imageDir ($rel -replace '/', '\')
+    $entry = [ordered]@{
+        path = $rel
+        sha256 = (Get-FileSha256Hex $full)
+        size = [long]([System.IO.FileInfo]::new($full).Length)
+    }
+    $fileEntries.Add($entry) | Out-Null
+    $filesByPath[$rel] = $entry
+}
+
+$runtimeRel = @()
+foreach ($rel in $sortedRel) {
+    if ($rel.StartsWith("runtime/")) { $runtimeRel += $rel.Substring("runtime/".Length) }
+}
+if ($runtimeRel.Count -eq 0) { Fail "runtime image contains no files" }
+$runtimeHash = Get-DirectoryTreeSha256 (Join-Path $imageDir "runtime") $runtimeRel
+$jreVersion = $null
+$releaseFile = Join-Path $imageDir "runtime\release"
+if (Test-Path -LiteralPath $releaseFile -PathType Leaf) {
+    $releaseText = [System.IO.File]::ReadAllText($releaseFile)
+    if ($releaseText -match 'JAVA_VERSION="([^"]+)"') { $jreVersion = $Matches[1] }
+}
+
+$appPrefix = "versions/$Version/app/"
+$appEntries = @()
+foreach ($entry in $fileEntries) {
+    if ($entry.path.StartsWith($appPrefix)) { $appEntries += $entry }
+}
+if ($appEntries.Count -lt 1) { Fail "manifest app.files is empty" }
+
+$runtimeManifest = [ordered]@{
+    path = "runtime"
+    entrypoint = "runtime/bin/javaw.exe"
+    sha256 = $runtimeHash
+}
+if ($null -ne $jreVersion -and $jreVersion -ne "") { $runtimeManifest["jreVersion"] = $jreVersion }
+$appManifest = [ordered]@{
+    path = ("versions/" + $Version + "/app")
+    argFile = ("versions/" + $Version + "/app/jvmArgs.txt")
+    files = $appEntries
+}
+$launcherEntry = $filesByPath["xMusic.exe"]
+if ($null -eq $launcherEntry) { Fail "xMusic.exe missing from release inventory" }
+$manifest = [ordered]@{
+    schemaVersion = 1
+    kind = "full"
+    version = $Version
+    runtime = $runtimeManifest
+    app = $appManifest
+    launcher = [ordered]@{
+        path = "xMusic.exe"
+        sha256 = $launcherEntry.sha256
+        size = $launcherEntry.size
+    }
+    files = $fileEntries.ToArray()
+}
+if ($filesByPath.ContainsKey("xmusic.ico")) {
+    $iconEntry = $filesByPath["xmusic.ico"]
+    $manifest["icon"] = [ordered]@{ path = "xmusic.ico"; sha256 = $iconEntry.sha256; size = $iconEntry.size }
+}
+if ($filesByPath.ContainsKey("Uninstall xMusic.exe")) {
+    $unEntry = $filesByPath["Uninstall xMusic.exe"]
+    $manifest["uninstaller"] = [ordered]@{ path = "Uninstall xMusic.exe"; sha256 = $unEntry.sha256; size = $unEntry.size }
+}
+$manifestJson = ($manifest | ConvertTo-Json -Depth 12) + "`n"
+[System.IO.File]::WriteAllText((Join-Path $imageDir "manifest.json"), $manifestJson, $utf8NoBom)
+
+# ---- 5. Validate assembled image ----
+$verifier = Join-Path $repoRoot ".github\scripts\verify-image.ps1"
+if (-not (Test-Path -LiteralPath $verifier -PathType Leaf)) { Fail "verify-image.ps1 missing: $verifier" }
+& $verifier -ImageDir $imageDir
+if ($LASTEXITCODE -ne 0) { Fail "verify-image.ps1 rejected the assembled image" }
+
+# ---- 6. Unsigned zip + SHA-256 sidecar ----
+$zipPath = Join-Path $outRoot ($imageName + ".zip")
+if (Test-Path -LiteralPath $zipPath -PathType Leaf) { Remove-Item -LiteralPath $zipPath -Force }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $imageDir,
+    $zipPath,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+)
+$zipHash = Get-FileSha256Hex $zipPath
+[System.IO.File]::WriteAllText($zipPath + ".sha256", ($zipHash + "  " + (Split-Path -Leaf $zipPath) + "`n"), $utf8NoBom)
+
+Write-Host "build-release: OK (unsigned dev layout)"
+Write-Host "  image:  $imageDir"
+Write-Host "  zip:    $zipPath ($((Get-Item -LiteralPath $zipPath).Length) bytes)"
+Write-Host "  sha256: $zipHash"
+Write-Host "  manifest runtime.sha256: $runtimeHash"
+Write-Host "Signing (Authenticode) is an owner decision and was not performed; see packaging/windows/README.md."
+exit 0
