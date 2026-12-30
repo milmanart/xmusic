@@ -153,13 +153,18 @@ class DesktopVideoRuntimeTest {
 
             Files.write(exe, byteArrayOf(1, 2, 3))
             assertEquals(exe, resolveVideoWorkerExecutable(WorkerPathInputs(userDir = dir.toString()), isWindows = true))
-            // Explicit worker override must be absolute.
-            assertNull(
-                resolveVideoWorkerExecutable(
-                    WorkerPathInputs(explicitWorker = "xmusic-video-worker.exe", userDir = dir.toString()),
-                    isWindows = true,
-                ),
-            )
+            // Explicit worker override must be absolute (it is skipped, not resolved against userDir).
+            val emptyDir = Files.createTempDirectory("xmusic-video-worker-empty")
+            try {
+                assertNull(
+                    resolveVideoWorkerExecutable(
+                        WorkerPathInputs(explicitWorker = "xmusic-video-worker.exe", userDir = emptyDir.toString()),
+                        isWindows = true,
+                    ),
+                )
+            } finally {
+                Files.deleteIfExists(emptyDir)
+            }
             assertEquals(
                 exe,
                 resolveVideoWorkerExecutable(WorkerPathInputs(explicitWorker = exe.toString()), isWindows = true),

@@ -92,7 +92,7 @@ class NowPlayingHoverUiTest {
         assertEquals(0, clipCalls.size, "clip must not load before the hover delay")
         waitUntil(timeoutMillis = 3_000) { clipCalls == listOf("song-1") }
         waitUntil(timeoutMillis = 3_000) {
-            onAllNodesWithTag("fake-hover-video").fetchSemanticsNodes().isNotEmpty()
+            onAllNodesWithTag("fake-hover-video", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
         }
         waitForIdle()
         assertEquals(1, mounts)
@@ -162,7 +162,7 @@ class NowPlayingHoverUiTest {
         onNodeWithTag("now-playing-hover").assertExists()
         waitUntil(timeoutMillis = 3_000) { clipCalls == listOf("song-1") }
         waitUntil(timeoutMillis = 3_000) {
-            onAllNodesWithTag("fake-hover-video").fetchSemanticsNodes().isNotEmpty()
+            onAllNodesWithTag("fake-hover-video", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
         }
         waitForIdle()
         // Escape dismisses and tears down the clip.
@@ -260,7 +260,7 @@ class NowPlayingHoverUiTest {
         waitUntil(timeoutMillis = 3_000) { mounts == 1 }
         waitUntil(timeoutMillis = 3_000) { disposals == 1 }
         waitForIdle()
-        onAllNodesWithTag("fake-hover-video").assertCountEquals(0)
+        onAllNodesWithTag("fake-hover-video", useUnmergedTree = true).assertCountEquals(0)
         // Poster fallback card stays open and usable after the video runtime reports unavailable.
         onNodeWithTag("now-playing-hover").assertExists()
         assertTrue(mounts == 1 && disposals == 1)
