@@ -20,20 +20,25 @@ if not exist "%XCORE_VCVARS%" (
 )
 
 call "%XCORE_VCVARS%" >nul
-if %errorlevel% neq 0 exit /b %errorlevel%
+if errorlevel 1 exit /b 1
 
 if not defined CMAKE_EXE set "CMAKE_EXE=cmake"
 where "%CMAKE_EXE%" >nul 2>nul
-if %errorlevel% equ 0 (
-    set "BUILD=%ROOT%\build\windows-x64"
-    "%CMAKE_EXE%" -S "%ROOT%" -B "%BUILD%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%XCORE_BUILD_TYPE%
-    if %errorlevel% neq 0 exit /b %errorlevel%
-    "%CMAKE_EXE%" --build "%BUILD%" --target xmusic-video-worker
-    if %errorlevel% neq 0 exit /b %errorlevel%
-    echo Built "%BUILD%\xmusic-video-worker.exe"
-    exit /b 0
-)
+if errorlevel 1 goto :cl_fallback
 
+set "BUILD=%ROOT%\build\windows-x64"
+"%CMAKE_EXE%" -S "%ROOT%" -B "%BUILD%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%XCORE_BUILD_TYPE%
+if errorlevel 1 exit /b 1
+"%CMAKE_EXE%" --build "%BUILD%" --target xmusic-video-worker
+if errorlevel 1 exit /b 1
+if not exist "%BUILD%\xmusic-video-worker.exe" (
+    echo ERROR: xmusic-video-worker.exe was not produced under "%BUILD%"
+    exit /b 1
+)
+echo Built "%BUILD%\xmusic-video-worker.exe"
+exit /b 0
+
+:cl_fallback
 rem No CMake: compile directly with cl (portable core + Windows backend).
 set "OUT=%ROOT%\build\windows-x64"
 if not exist "%OUT%" mkdir "%OUT%"
@@ -46,7 +51,11 @@ cl /nologo /std:c++17 /EHsc /MD /utf-8 %OPT% /DUNICODE /D_UNICODE /DWIN32_LEAN_A
     "%ROOT%\src\worker_core.cpp" "%ROOT%\src\win_mf_backend.cpp" "%ROOT%\src\worker_main_win.cpp" ^
     /Fo"%OUT%\\" /Fe:"%OUT%\xmusic-video-worker.exe" ^
     /link mfuuid.lib
-if %errorlevel% neq 0 exit /b %errorlevel%
+if errorlevel 1 exit /b 1
+if not exist "%OUT%\xmusic-video-worker.exe" (
+    echo ERROR: xmusic-video-worker.exe was not produced under "%OUT%"
+    exit /b 1
+)
 
 echo Built "%OUT%\xmusic-video-worker.exe"
 exit /b 0
