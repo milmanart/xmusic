@@ -219,6 +219,15 @@ internal object TestZips {
         Files.write(root.resolve("xMusic.exe"), "old-launcher".toByteArray())
         Files.write(root.resolve("xmusic.ico"), "old-icon".toByteArray())
         Files.write(root.resolve("Uninstall xMusic.exe"), "old-uninstaller".toByteArray())
+        // Wave 5a installation ownership marker and relocatable runtime required by confirmStarted validation.
+        Files.writeString(
+            root.resolve(DesktopLauncherProtocol.INSTALL_MARKER_NAME),
+            DesktopLauncherProtocol.INSTALL_MARKER_CONTENT,
+            Charsets.UTF_8,
+        )
+        val runtimeBin = root.resolve("runtime").resolve("bin")
+        Files.createDirectories(runtimeBin)
+        Files.write(runtimeBin.resolve("javaw.exe"), "fake-javaw".toByteArray())
         val state = InstalledReleaseState(
             version = version,
             previous = previous,
