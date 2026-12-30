@@ -36,14 +36,16 @@ internal class ReflectiveXCoreHostBridge(
         return try {
             val clazz = Class.forName(className, true, ReflectiveXCoreHostBridge::class.java.classLoader)
             val instance = runCatching { clazz.getField("INSTANCE").get(null) }.getOrNull()
-            val specs = listOf(
-                "hostTrackCreate" to listOf(Long.TYPE, Long.TYPE),
-                "feed" to listOf(Long.TYPE, Long.TYPE, Long.TYPE, ByteArray::class.java, Int.TYPE, Int.TYPE),
-                "decode" to listOf(Long.TYPE, Long.TYPE, Long.TYPE),
-                "read" to listOf(Long.TYPE, Long.TYPE, ShortArray::class.java, Int.TYPE),
-                "evict" to listOf(Long.TYPE, Long.TYPE, Long.TYPE),
-                "info" to listOf(Long.TYPE, LongArray::class.java),
-                "release" to listOf(Long.TYPE),
+            val longType: Class<*> = java.lang.Long.TYPE
+            val intType: Class<*> = java.lang.Integer.TYPE
+            val specs: List<Pair<String, List<Class<*>>>> = listOf(
+                "hostTrackCreate" to listOf(longType, longType),
+                "feed" to listOf(longType, longType, longType, ByteArray::class.java, intType, intType),
+                "decode" to listOf(longType, longType, longType),
+                "read" to listOf(longType, longType, ShortArray::class.java, intType),
+                "evict" to listOf(longType, longType, longType),
+                "info" to listOf(longType, LongArray::class.java),
+                "release" to listOf(longType),
             )
             val methods = LinkedHashMap<String, Method>()
             for ((name, params) in specs) {

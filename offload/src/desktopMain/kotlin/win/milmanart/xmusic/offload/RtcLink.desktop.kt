@@ -415,9 +415,9 @@ internal object RtcWire {
         return decoded
     }
 
-    private fun checkedByte(value: Int, name: String): Byte {
+    private fun checkedByte(value: Int, name: String): Int {
         require(value in 0..255) { "$name out of range" }
-        return value.toByte()
+        return value
     }
 
     private fun checkedU16(value: Int, name: String): Int {
@@ -872,14 +872,14 @@ internal abstract class DesktopRtcSession(
                 attempts++
                 var gen = 0
                 val acceptedDeferred = CompletableDeferred<RtcFrame.Accepted>()
-                val sdpDeferred = CompletableDeferred<String>()
+                val sdpAnswerDeferred = CompletableDeferred<String>()
                 val nonce = UUID.randomUUID().toString().replace("-", "")
                 synchronized(lock) {
                     if (finished) throw FatalAttemptException("RTC session closed")
                     gen = ++generation
                     activeGeneration = gen
                     handshakeDeferred = acceptedDeferred
-                    sdpDeferred = sdpDeferred
+                    sdpDeferred = sdpAnswerDeferred
                     expectedNonce = nonce
                     negotiated = RtcLimits()
                 }
@@ -933,7 +933,7 @@ internal abstract class DesktopRtcSession(
                     if (accepted.major != RTC_PROTOCOL_MAJOR) throw FatalAttemptException("RTC worker protocol mismatch")
                     val start = startFrame()
                     if (!process.send(start)) throw RetryableAttemptException("RTC worker $label send failed")
-                    val sdp = withTimeoutOrNull(config.sdpTimeoutMs) { sdpDeferred.await() }
+                    val sdp = withTimeoutOrNull(config.sdpTimeoutMs) { sdpAnswerDeferred.await() }
                         ?: throw FatalAttemptException("RTC worker $label timeout")
                     synchronized(lock) {
                         if (finished) throw FatalAttemptException("RTC session closed")
@@ -1091,7 +1091,8 @@ internal abstract class DesktopRtcSession(
             if (gen != activeGeneration || finished) return
             when (frame) {
                 is RtcFrame.Accepted -> {
-                    if (handshakeDeferred == null || handshakeDeferred.isCompleted) {
+                    val pendingAccept = handshakeDeferred
+                    if (pendingAccept == null || pendingAccept.isCompleted) {
                         failure = "RTC worker unexpected acceptance"
                     } else if (frame.major != RTC_PROTOCOL_MAJOR || frame.minor !in 1..RTC_PROTOCOL_MINOR ||
                         frame.nonce != expectedNonce || !RTC_REQUIRED_FEATURES.all { it in frame.features } ||
@@ -1099,10 +1100,10 @@ internal abstract class DesktopRtcSession(
                     ) {
                         failure = "RTC worker invalid acceptance"
                         completionError = FatalAttemptException(failure!!)
-                        pendingH = handshakeDeferred
+                        pendingH = pendingAccept
                     } else {
                         negotiated = frame.limits
-                        pendingH = handshakeDeferred
+                        pendingH = pendingAccept
                         acceptedResult = frame
                     }
                 }

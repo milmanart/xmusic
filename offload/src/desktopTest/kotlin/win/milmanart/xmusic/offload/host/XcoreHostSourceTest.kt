@@ -139,7 +139,7 @@ class XcoreHostSourceTest {
         assertTrue(source.read(first = -100, dst = dst, frames = 3))
         assertEquals(-100L, bridge.lastReadFirst)
         assertEquals(3, bridge.lastReadFrames)
-        assertContentEquals(shortArrayOf(1, -1, 2, -2, 3, -3), dst)
+        assertContentEquals(shortArrayOf(1.toShort(), (-1).toShort(), 2.toShort(), (-2).toShort(), 3.toShort(), (-3).toShort()), dst)
         bridge.readResult = false
         assertFalse(source.read(first = 0, dst = dst, frames = 3))
         val reads = bridge.readCalls.size
