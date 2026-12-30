@@ -148,6 +148,9 @@ internal const val DESKTOP_CLEANUP_SHUTDOWN_TIMEOUT_MS = DesktopGraph.DEFAULT_SH
  * DWM and OS integration, starts on an empty Search page and exits with one metrics line.
  */
 fun main(args: Array<String>) {
+    // Headless installer/uninstaller/migration/confirmation commands invoked by the shipped native wrappers and
+    // the Windows release lifecycle gate; never open a window or touch the user profile in these modes.
+    DesktopInstallerCli.run(args)?.let { exitCode -> exitProcess(exitCode) }
     // Captured as early as possible for first-frame / uptime metrics.
     val startedAtNanos = System.nanoTime()
     // FIRST: on Windows trust the OS root store before any TLS/HTTP client is created (Norton/enterprise

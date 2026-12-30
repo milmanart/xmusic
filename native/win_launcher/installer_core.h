@@ -13,6 +13,9 @@
 
 namespace xmusic::installer {
 
+// Persistent per-install transaction journal (removed after successful activation/cleanup).
+inline constexpr const char* TRANSACTION_JOURNAL_NAME = ".xmusic-transaction.json";
+
 class InstallerFs {
 public:
     virtual ~InstallerFs() = default;
@@ -35,8 +38,18 @@ public:
     // Removes a plain file or plain directory tree without following links; fails atomically on links.
     virtual bool removeTree(const std::filesystem::path& path, std::string& error) = 0;
     virtual bool writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) = 0;
+    // Exclusively creates a new plain file (CREATE_NEW / O_EXCL, rejecting links).
+    virtual bool writeFileExclusive(const std::filesystem::path& path, const std::string& data,
+                                    std::string& error) = 0;
     virtual bool readFileCapped(const std::filesystem::path& path, size_t maxBytes, std::string& out,
                                 std::string& error) = 0;
+    virtual bool hashFileSha256(const std::filesystem::path& path, uint64_t maxBytes, std::string& outHex,
+                                uint64_t& outSize, std::string& error) = 0;
+    // Resolves links/junctions of existing ancestors (weakly canonical) for containment comparisons.
+    virtual bool canonicalPath(const std::filesystem::path& path, std::filesystem::path& out, std::string& error) = 0;
+    // Installation-scoped cross-process lock (<root>/.xmusic-install.lock).
+    virtual bool acquireInstallLock(const std::filesystem::path& root, std::string& error) = 0;
+    virtual void releaseInstallLock(const std::filesystem::path& root) = 0;
     // Reports true when the plain file (or any file in a directory tree) is held open by another process.
     virtual bool isLocked(const std::filesystem::path& path, std::string& error) = 0;
 };
@@ -59,9 +72,25 @@ public:
                      std::string& error) override;
     bool removeTree(const std::filesystem::path& path, std::string& error) override;
     bool writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) override;
+    bool writeFileExclusive(const std::filesystem::path& path, const std::string& data,
+                            std::string& error) override;
     bool readFileCapped(const std::filesystem::path& path, size_t maxBytes, std::string& out,
                         std::string& error) override;
+    bool hashFileSha256(const std::filesystem::path& path, uint64_t maxBytes, std::string& outHex,
+                        uint64_t& outSize, std::string& error) override;
+    bool canonicalPath(const std::filesystem::path& path, std::filesystem::path& out, std::string& error) override;
+    bool acquireInstallLock(const std::filesystem::path& root, std::string& error) override;
+    void releaseInstallLock(const std::filesystem::path& root) override;
     bool isLocked(const std::filesystem::path& path, std::string& error) override;
+
+private:
+    bool lockHeld_ = false;
+    std::filesystem::path lockPath_;
+#ifdef _WIN32
+    void* lockHandle_ = nullptr;
+#else
+    int lockFd_ = -1;
+#endif
 };
 
 struct InstallRequest {
@@ -76,20 +105,22 @@ struct InstallResult {
     bool freshInstall = false;
     bool upgraded = false;
     bool runtimeReplaced = false;
+    bool runtimeKeptCompatible = false;
     bool launcherReplaced = false;
     std::string previousVersion;
-    std::vector<std::string> prunedVersions;
+    std::vector<std::string> prunedVersions;  // pruning is deferred to confirmation; always empty here
     std::string error;
 };
 
 // Safe install/upgrade:
-// - validates version name, source layout, relative jvmArgs.txt and rejects links in the source;
-// - preflights locks before mutating existing files (xMusic.exe, runtime, same version, current.json);
-// - stages app/runtime/launcher files under owned temporary names, then promotes with rollback;
-// - fresh install writes current.json {version, previous="", pending=false}; upgrade keeps the previous complete
-//   version and writes pending=true so the launcher verifies the new version and can roll back;
-// - preserves unrelated files/directories and never follows links; repeated upgrades prune only old complete
-//   safe-named versions outside {version, previous}; an interrupted/failed activation leaves old state intact.
+// - validates version name, source release manifest/inventory/hashes, referenced jvmArgs artifacts/entry point,
+//   and rejects links in the source; recovers any persisted interrupted transaction first (independent of the
+//   newly requested version);
+// - holds the installation-scoped cross-process lock; uses unique transaction-owned staging/backup names;
+// - preserves the last confirmed version across pending upgrades (or refuses when none is usable), keeps a
+//   compatible runtime (same manifest runtime sha256) untouched, and defers version pruning until confirmation;
+// - persists a transaction journal and rolls back interrupted/failed promotions; failed-restoration backups are
+//   retained together with the journal for a later recovery attempt.
 InstallResult installRelease(InstallerFs& fs, const InstallRequest& request);
 
 struct UninstallRequest {
@@ -97,6 +128,9 @@ struct UninstallRequest {
     bool wipeUserData = false;
     bool wipeConfirmed = false;  // must be true together with wipeUserData for any user data deletion
     std::vector<std::filesystem::path> userDataDirs;
+    // Parent roots under which recognized xMusic profile directories (xMusic / xMusic-Unified) may be wiped.
+    // Callers supply %LOCALAPPDATA%, %APPDATA% etc.; empty means no wipe target is recognized.
+    std::vector<std::filesystem::path> allowedProfileRoots;
 };
 
 struct UninstallResult {
@@ -107,10 +141,10 @@ struct UninstallResult {
     std::string error;
 };
 
-// Safe uninstall: preflights locks and reserved wipe validation before deleting anything; removes only managed
-// release entries (xMusic.exe, Uninstall xMusic.exe, xmusic.ico, runtime/, versions/, manifest.json,
-// current.json[.tmp]), preserves unrelated files and all user data by default (wipe only when both
-// wipeUserData and wipeConfirmed are explicitly true), and never follows links/reparse points.
+// Safe uninstall: requires a validated xMusic ownership marker, preflights links/locks and recognized wipe
+// targets before deleting anything (canonicalized, protected/overlapping roots rejected), removes only managed
+// release entries and validates versions before removing them, never classifies generic dot/".tmp" dirs as owned,
+// and wipes user profile data only when both wipeUserData and wipeConfirmed are true.
 UninstallResult uninstallRelease(InstallerFs& fs, const UninstallRequest& request);
 
 }  // namespace xmusic::installer

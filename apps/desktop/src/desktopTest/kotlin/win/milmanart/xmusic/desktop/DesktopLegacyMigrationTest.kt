@@ -1,7 +1,13 @@
 package win.milmanart.xmusic.desktop
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import kotlin.test.Test
@@ -314,6 +320,108 @@ class DesktopLegacyMigrationTest {
             assertTrue(Files.isRegularFile(backup.resolve(DesktopLegacyMigration.MANIFEST_FILE_NAME)))
             assertEquals("keep", Files.readString(sibling.resolve("keep.txt")))
             assertFalse(DesktopLegacyMigration.wipeLegacyData(source, backup, explicitConsent = true, confirmWipe = true).ok)
+        } finally {
+            deleteTree(base)
+        }
+    }
+
+    @Test
+    fun wipeRejectsSourceChangesOmittedFilesConcurrentMutationAndLocks() {
+        val base = tempDir()
+        try {
+            fun freshFixture(name: String): Triple<Path, Path, Path> {
+                val fixtureBase = base.resolve(name)
+                val source = makeLegacySource(fixtureBase)
+                val destination = fixtureBase.resolve("profile")
+                val backup = assertNotNull(
+                    DesktopLegacyMigration.backupLegacyData(
+                        source, destination, consent = true, hooks = LegacyMigrationHooks(backupId = "valid"),
+                    ).backupDir,
+                )
+                return Triple(fixtureBase, source, backup)
+            }
+
+            // Added file after backup.
+            run {
+                val (_, source, backup) = freshFixture("added")
+                writeFile(source.resolve("new-history.db"), "unbacked")
+                assertFalse(DesktopLegacyMigration.wipeLegacyData(source, backup, true, true).ok)
+                assertTrue(Files.exists(source.resolve("new-history.db")))
+                assertTrue(Files.exists(source.resolve("prefs.json")))
+            }
+            // Changed file after backup.
+            run {
+                val (_, source, backup) = freshFixture("changed")
+                writeFile(source.resolve("prefs.json"), "{\"theme\":\"changed\"}")
+                assertFalse(DesktopLegacyMigration.wipeLegacyData(source, backup, true, true).ok)
+                assertTrue(Files.exists(source.resolve("prefs.json")))
+            }
+            // Removed file after backup.
+            run {
+                val (_, source, backup) = freshFixture("removed")
+                Files.delete(source.resolve("history").resolve("notes.txt"))
+                assertFalse(DesktopLegacyMigration.wipeLegacyData(source, backup, true, true).ok)
+                assertTrue(Files.exists(source.resolve("prefs.json")))
+            }
+            // Omitted manifest entry (backup independently scanned) and extra backup file.
+            run {
+                val (_, source, backup) = freshFixture("omitted")
+                val manifestPath = backup.resolve(DesktopLegacyMigration.MANIFEST_FILE_NAME)
+                val obj = Json.parseToJsonElement(Files.readString(manifestPath)) as JsonObject
+                val files = (obj["files"] as JsonArray).filter { element ->
+                    ((element as JsonObject)["path"] as JsonPrimitive).content != "history/notes.txt"
+                }
+                val modified = JsonObject(obj.toMutableMap().also { it["files"] = JsonArray(files) })
+                Files.writeString(manifestPath, modified.toString() + "\n", Charsets.UTF_8)
+                // Backup still has notes.txt which manifest omits -> independent backup scan mismatch.
+                assertFalse(DesktopLegacyMigration.wipeLegacyData(source, backup, true, true).ok)
+                assertTrue(Files.exists(source.resolve("history").resolve("notes.txt")))
+                // Remove the unlisted backup file too: manifest/backup agree but source has an extra file.
+                Files.delete(backup.resolve("history").resolve("notes.txt"))
+                assertFalse(DesktopLegacyMigration.wipeLegacyData(source, backup, true, true).ok)
+                assertTrue(Files.exists(source.resolve("history").resolve("notes.txt")))
+                assertTrue(Files.exists(source.resolve("prefs.json")))
+            }
+            // Concurrent mutation injected after validation before deletion is detected and nothing is deleted.
+            run {
+                val (_, source, backup) = freshFixture("concurrent")
+                val refused = DesktopLegacyMigration.wipeLegacyData(
+                    source,
+                    backup,
+                    explicitConsent = true,
+                    confirmWipe = true,
+                    hooks = LegacyWipeHooks(afterValidation = {
+                        Files.writeString(source.resolve("prefs.json"), "{\"theme\":\"raced\"}")
+                    }),
+                )
+                assertFalse(refused.ok)
+                assertTrue(Files.exists(source.resolve("prefs.json")))
+                assertTrue(Files.exists(source.resolve("history").resolve("notes.txt")))
+            }
+            // Locked file fails before deleting anything.
+            run {
+                val (_, source, backup) = freshFixture("locked")
+                val lockedPath = source.resolve("prefs.json")
+                FileChannel.open(lockedPath, StandardOpenOption.WRITE).use { channel ->
+                    val heldLock = channel.lock()
+                    try {
+                        val refused = DesktopLegacyMigration.wipeLegacyData(source, backup, true, true)
+                        assertFalse(refused.ok)
+                        assertTrue(refused.error.orEmpty().contains("locked"))
+                        assertTrue(Files.exists(lockedPath))
+                        assertTrue(Files.exists(source.resolve("history").resolve("notes.txt")))
+                    } finally {
+                        heldLock.release()
+                    }
+                }
+            }
+            // Extra file added into committed backup after backup is caught by independent scan.
+            run {
+                val (_, source, backup) = freshFixture("extra-backup")
+                writeFile(backup.resolve("extra.txt"), "extra")
+                assertFalse(DesktopLegacyMigration.wipeLegacyData(source, backup, true, true).ok)
+                assertTrue(Files.exists(source.resolve("prefs.json")))
+            }
         } finally {
             deleteTree(base)
         }

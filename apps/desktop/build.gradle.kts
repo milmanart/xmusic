@@ -242,9 +242,10 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
     group = "application"
     description = "Assembles relocatable release app image versions/$releaseVersion/app with relative jvmArgs.txt."
     dependsOn("desktopJar")
-    into(releaseAppDir.map { it.dir("lib") })
-    from(tasks.named<Jar>("desktopJar").flatMap { it.archiveFile })
-    from(desktopRuntimeClasspath)
+    // App root receives native artifacts and jvmArgs.txt; only JARs are placed inside lib/.
+    into(releaseAppDir)
+    from(tasks.named<Jar>("desktopJar").flatMap { it.archiveFile }) { into("lib") }
+    from(desktopRuntimeClasspath) { into("lib") }
     if (releaseXcoreDll != null) from(releaseXcoreDll)
     if (releaseSmtcDll != null) from(releaseSmtcDll)
     inputs.property("releaseVersion", releaseVersion)
@@ -377,5 +378,103 @@ val verifyReleaseAppImage by tasks.registering {
             val file = File(appDir, dll)
             if (file.exists()) check(file.isFile) { "verifyReleaseAppImage: $dll is not a regular file" }
         }
+        val trimmedLines = lines.map { it.trim().removeSurrounding("\"") }
+        val hasXcore = trimmedLines.any { it.startsWith("-Dxmusic.xcore.dir=") }
+        val hasSmtc = trimmedLines.any { it.startsWith("-Dxmusic.smtc.dir=") }
+        check(File(appDir, "xcore.dll").isFile == hasXcore) {
+            "verifyReleaseAppImage: xcore.dll root artifact and jvmArgs -Dxmusic.xcore.dir must agree"
+        }
+        check(File(appDir, "win_smtc.dll").isFile == hasSmtc) {
+            "verifyReleaseAppImage: win_smtc.dll root artifact and jvmArgs -Dxmusic.smtc.dir must agree"
+        }
+        val allowedRootEntries = setOf("lib", "jvmArgs.txt", "xcore.dll", "win_smtc.dll")
+        val unexpected = appDir.listFiles().orEmpty()
+            .map { it.name }
+            .filter { it !in allowedRootEntries }
+        check(unexpected.isEmpty()) {
+            "verifyReleaseAppImage: unexpected/stale files in app root: $unexpected"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Dedicated release runtime image (H2): jlink WITHOUT --strip-native-commands so runtime/bin/javaw.exe is
+// retained for the native launcher. Deterministic output directory consumed by build-release.ps1.
+// No new plugins/dependencies: uses the running JDK's jlink binary and jmods.
+// ---------------------------------------------------------------------------------------------------------
+val releaseRuntimeDir = layout.buildDirectory.dir("release/runtime")
+val releaseRuntimeModules: List<String> = buildList {
+    addAll(
+        listOf(
+            "java.base",
+            "java.compiler",
+            "java.datatransfer",
+            "java.desktop",
+            "java.instrument",
+            "java.logging",
+            "java.management",
+            "java.naming",
+            "java.net.http",
+            "java.prefs",
+            "java.rmi",
+            "java.scripting",
+            "java.security.jgss",
+            "java.security.sasl",
+            "java.sql",
+            "java.transaction.xa",
+            "java.xml",
+            "jdk.charsets",
+            "jdk.crypto.ec",
+            "jdk.localedata",
+            "jdk.unsupported",
+            "jdk.zipfs",
+        ),
+    )
+    if (isWindowsHost) add("jdk.crypto.mscapi")
+}
+val stageReleaseRuntime by tasks.registering {
+    group = "application"
+    description = "Builds the relocatable release JRE with jlink while retaining javaw.exe and required modules."
+    inputs.property("releaseRuntimeModules", releaseRuntimeModules.joinToString(","))
+    inputs.property("javaHome", System.getProperty("java.home") ?: "")
+    inputs.property("isWindowsHost", isWindowsHost)
+    outputs.dir(releaseRuntimeDir)
+    doLast {
+        val outDir = releaseRuntimeDir.get().asFile
+        if (outDir.exists()) {
+            check(outDir.deleteRecursively()) { "stageReleaseRuntime: cannot clean ${outDir.absolutePath}" }
+        }
+        val javaHome = File(System.getProperty("java.home"))
+        val exeName = if (isWindowsHost) "jlink.exe" else "jlink"
+        val jlink = File(File(javaHome, "bin"), exeName)
+        check(jlink.isFile) { "stageReleaseRuntime: jlink not found at ${jlink.absolutePath}" }
+        val jmods = File(javaHome, "jmods")
+        check(jmods.isDirectory) { "stageReleaseRuntime: jmods directory missing at ${jmods.absolutePath}" }
+        val command = listOf(
+            jlink.absolutePath,
+            "--module-path", jmods.absolutePath,
+            "--add-modules", releaseRuntimeModules.joinToString(","),
+            "--output", outDir.absolutePath,
+            "--no-header-files",
+            "--no-man-pages",
+            "--strip-debug",
+            "--compress=2",
+        )
+        val result = providers.exec {
+            commandLine(command)
+        }.result.get()
+        if (result.exitValue != 0) {
+            error("stageReleaseRuntime: jlink failed with exit code ${result.exitValue}")
+        }
+        val runtimeBin = File(outDir, "bin")
+        val javaExe = File(runtimeBin, exeName)
+        check(javaExe.isFile) { "stageReleaseRuntime: runtime/bin/$exeName is missing" }
+        if (isWindowsHost) {
+            val javaw = File(runtimeBin, "javaw.exe")
+            check(javaw.isFile && javaw.length() > 0) {
+                "stageReleaseRuntime: runtime/bin/javaw.exe must be retained (do not pass --strip-native-commands)"
+            }
+        }
+        logger.lifecycle("stageReleaseRuntime: ${outDir.absolutePath} modules=${releaseRuntimeModules.joinToString(",")}")
     }
 }

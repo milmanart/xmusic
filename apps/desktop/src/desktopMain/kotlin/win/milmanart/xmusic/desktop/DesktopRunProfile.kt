@@ -6,9 +6,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
 import java.io.File
 import java.io.IOException
 import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -17,6 +21,8 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import java.security.MessageDigest
+import java.util.UUID
 import kotlin.math.floor
 
 /**
@@ -314,9 +320,10 @@ internal data class ConfirmStartedOutcome(
  * Detection is passive and never creates or repairs files. Confirmation is only called by Main after the graph
  * is ready and the first window frame rendered; it verifies that `current.json` still selects the running
  * version, atomically clears `pending`/`tries` (old state stays byte-identical on failure), and safely prunes old
- * complete versions except `{version, previous, runningVersion}` plus stale `.`/`.tmp` staging directories.
- * Missing/corrupt/mismatched `current.json` is reported honestly without rewriting or pruning (the native
- * launcher owns recovery before launch). Links/reparse points and unrelated files are never followed or deleted.
+ * complete versions except `{version, previous, runningVersion}` plus owned `.<safeVersion>.tmp` staging
+ * directories, under an installation-scoped lock and validated ownership marker. Missing/corrupt/mismatched
+ * `current.json` is reported honestly without rewriting or pruning (the native launcher owns recovery before
+ * launch). Generic dot/`*.tmp` dirs, links/reparse points and unrelated files are never followed or deleted.
  */
 internal object DesktopLauncherProtocol {
     const val INSTALL_ROOT_PROPERTY = "xmusic.install.root"
@@ -324,6 +331,10 @@ internal object DesktopLauncherProtocol {
     const val CURRENT_TMP_NAME = "current.json.tmp"
     const val MAX_CURRENT_JSON_BYTES = 64 * 1024
     const val MAX_JVM_ARGS_BYTES = 256 * 1024
+    const val MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+    const val INSTALL_MARKER_NAME = "xmusic-install.json"
+    const val INSTALL_MARKER_CONTENT = "{\"schemaVersion\":1,\"product\":\"xMusic\",\"marker\":\"xmusic-install-v1\"}\n"
+    const val INSTALL_LOCK_NAME = ".xmusic-install.lock"
 
     private val VERSION_CHARS = Regex("^[A-Za-z0-9][A-Za-z0-9._+-]{0,95}$")
     private val RESERVED_DEVICE_NAMES = setOf("CON", "PRN", "AUX", "NUL") +
@@ -344,16 +355,39 @@ internal object DesktopLauncherProtocol {
         javaHome: Path? = System.getProperty("java.home")?.let { runCatching { Paths.get(it) }.getOrNull() },
         overrideRoot: String? = System.getProperty(INSTALL_ROOT_PROPERTY),
         os: DesktopOs = DesktopOs.current(),
+        launcherVersion: String? = System.getenv("XMUSIC_LAUNCH_VERSION"),
+        launcherRoot: String? = System.getenv("XMUSIC_LAUNCH_ROOT"),
     ): InstalledLaunch? {
-        val candidates = ArrayList<Pair<Path, String?>>()
+        val candidates = ArrayList<Pair<Path, String>>()
         val seen = LinkedHashSet<String>()
+        val launcherIdentityRoot = launcherRoot?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+            runCatching { Paths.get(raw).toAbsolutePath().normalize() }.getOrNull()
+        }
+        val launcherKnownVersion = launcherVersion?.trim()?.takeIf { it.isNotEmpty() && isSafeVersionName(it) }
+
+        fun samePath(a: Path, b: Path): Boolean {
+            val left = a.toAbsolutePath().normalize().toString()
+            val right = b.toAbsolutePath().normalize().toString()
+            return left.equals(right, ignoreCase = os == DesktopOs.WINDOWS)
+        }
 
         fun addCandidate(root: Path, knownVersion: String?) {
             val normalized = root.toAbsolutePath().normalize()
-            if (!looksLikeInstallRoot(normalized)) return
+            if (knownVersion == null || !isSafeVersionName(knownVersion)) return
+            // Running version must come from the actual app location or launcher-provided identity, never from
+            // current.json self-reference, and the installation layout/marker must validate.
+            if (!validateInstalledRoot(normalized, os)) return
+            if (!isCompleteVersionDir(normalized, knownVersion)) return
             val key = normalized.toString().let { if (os == DesktopOs.WINDOWS) it.lowercase() else it }
             if (!seen.add(key)) return
             candidates.add(normalized to knownVersion)
+        }
+
+        fun rootForLauncherIdentity(root: Path): String? {
+            if (launcherKnownVersion == null) return null
+            val identityRoot = launcherIdentityRoot
+            if (identityRoot != null && !samePath(identityRoot, root)) return null
+            return launcherKnownVersion
         }
 
         cwd?.let { rawCwd ->
@@ -366,28 +400,30 @@ internal object DesktopLauncherProtocol {
                 if (root != null && versionsDir?.fileName?.toString() == "versions" &&
                     version != null && isSafeVersionName(version)
                 ) {
-                    addCandidate(root, version)
+                    val identityVersion = rootForLauncherIdentity(root)
+                    if (identityVersion == null || identityVersion.equals(version, ignoreCase = os == DesktopOs.WINDOWS)) {
+                        addCandidate(root, version)
+                    }
                 }
             }
         }
         javaHome?.let { rawJavaHome ->
             val homeAbs = runCatching { rawJavaHome.toAbsolutePath().normalize() }.getOrNull()
             if (homeAbs != null && homeAbs.fileName?.toString() == "runtime") {
-                homeAbs.parent?.let { root -> addCandidate(root, null) }
+                homeAbs.parent?.let { root -> addCandidate(root, rootForLauncherIdentity(root)) }
             }
         }
         overrideRoot?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
             runCatching { Paths.get(raw).toAbsolutePath().normalize() }.getOrNull()?.let { root ->
-                addCandidate(root, null)
+                addCandidate(root, rootForLauncherIdentity(root))
             }
         }
+        if (launcherIdentityRoot != null && launcherKnownVersion != null) {
+            addCandidate(launcherIdentityRoot, launcherKnownVersion)
+        }
 
-        for ((root, knownVersion) in candidates) {
+        for ((root, runningVersion) in candidates) {
             val (state, stateError) = readCurrentState(root)
-            val runningVersion = knownVersion
-                ?: state?.version?.takeIf { isSafeVersionName(it) }
-                ?: ""
-            if (runningVersion.isEmpty() && stateError == null && state == null) return null
             return InstalledLaunch(
                 root = root,
                 runningVersion = runningVersion,
@@ -399,14 +435,34 @@ internal object DesktopLauncherProtocol {
         return null
     }
 
-    private fun looksLikeInstallRoot(root: Path): Boolean = runCatching {
-        if (!Files.isDirectory(root)) return false
-        val current = root.resolve(CURRENT_FILE_NAME)
-        val javaw = root.resolve("runtime").resolve("bin").resolve("javaw.exe")
-        Files.exists(current, LinkOption.NOFOLLOW_LINKS) ||
-            Files.exists(javaw, LinkOption.NOFOLLOW_LINKS) ||
-            Files.exists(root.resolve("versions"), LinkOption.NOFOLLOW_LINKS)
+    internal fun validateInstalledRoot(root: Path, os: DesktopOs = DesktopOs.current()): Boolean = runCatching {
+        val normalized = root.toAbsolutePath().normalize()
+        if (DesktopPathSafety.isLinkOrReparsePoint(normalized)) return false
+        if (!isPlainDirectory(normalized)) return false
+        val marker = normalized.resolve(INSTALL_MARKER_NAME)
+        if (!isPlainRegularFile(marker)) return false
+        val markerSize = Files.size(marker)
+        if (markerSize <= 0 || markerSize > 4096) return false
+        if (String(Files.readAllBytes(marker), Charsets.UTF_8) != INSTALL_MARKER_CONTENT) return false
+        if (!isPlainDirectory(normalized.resolve("versions"))) return false
+        val runtimeBin = normalized.resolve("runtime").resolve("bin")
+        if (!isPlainDirectory(normalized.resolve("runtime")) || !isPlainDirectory(runtimeBin)) return false
+        if (!isPlainRegularFile(runtimeBin.resolve("javaw.exe"))) return false
+        val current = normalized.resolve(CURRENT_FILE_NAME)
+        if (Files.exists(current, LinkOption.NOFOLLOW_LINKS) && !isPlainRegularFile(current)) return false
+        true
     }.getOrDefault(false)
+
+    internal fun versionIdentity(name: String, os: DesktopOs = DesktopOs.current()): String =
+        if (os == DesktopOs.WINDOWS) name.lowercase() else name
+
+    internal fun isOwnedVersionStagingName(name: String): Boolean {
+        if (!name.startsWith(".") || name.length < 3) return false
+        if (!name.endsWith(".tmp", ignoreCase = true)) return false
+        val middle = name.substring(1, name.length - 4)
+        if (middle.isEmpty() || middle[0] !in '0'..'9') return false
+        return isSafeVersionName(middle)
+    }
 
     private fun isPlainDirectory(path: Path): Boolean = runCatching {
         !DesktopPathSafety.isLinkOrReparsePoint(path) &&
@@ -422,6 +478,163 @@ internal object DesktopLauncherProtocol {
             }
     }.getOrDefault(false)
 
+    private fun safeRelativeEntry(value: String): Boolean {
+        if (value.isEmpty() || value.length > 512) return false
+        if (value.startsWith("/") || value.startsWith("\\")) return false
+        if (value.length >= 2 && value[0].isLetter() && value[1] == ':') return false
+        if (value.any { it == ':' || it == '"' || it.code < 0x20 || it == '\u007f' }) return false
+        return value.split('/', '\\').none { it.isEmpty() || it == ".." }
+    }
+
+    private fun parseJvmArgsForCompleteness(content: String, appDir: Path): Boolean {
+        val lines = content.split("\n").map { it.trim() }
+        var expectingClasspath = false
+        val classpath = ArrayList<String>()
+        var hasMain = false
+        var needsXcore = false
+        var needsSmtc = false
+        fun unquote(v: String): String = if (v.length >= 2 && v.startsWith("\"") && v.endsWith("\"")) v.substring(1, v.length - 1) else v
+        fun addClasspath(raw: String): Boolean {
+            val value = unquote(raw)
+            if (value.isEmpty()) return false
+            for (entry in value.split(';')) {
+                if (entry.isEmpty() || !safeRelativeEntry(entry)) return false
+                classpath.add(entry)
+            }
+            return true
+        }
+        for (raw in lines) {
+            if (raw.isEmpty()) continue
+            val option = unquote(raw)
+            if (expectingClasspath) {
+                if (!addClasspath(option)) return false
+                expectingClasspath = false
+                continue
+            }
+            when {
+                option == "-cp" || option == "-classpath" -> {
+                    expectingClasspath = true
+                    continue
+                }
+                option.startsWith("-cp=") -> {
+                    if (!addClasspath(option.removePrefix("-cp="))) return false
+                    continue
+                }
+                option.startsWith("-classpath=") -> {
+                    if (!addClasspath(option.removePrefix("-classpath="))) return false
+                    continue
+                }
+                option == "-Dxmusic.xcore.dir=." -> needsXcore = true
+                option == "-Dxmusic.smtc.dir=." -> needsSmtc = true
+            }
+            if (!option.startsWith("-") && option.endsWith("MainKt")) hasMain = true
+        }
+        if (expectingClasspath || classpath.isEmpty() || !hasMain) return false
+        for (entry in classpath) {
+            val path = appDir.resolve(entry.replace('\\', '/')).normalize()
+            if (!DesktopPathSafety.isSameOrDescendantPath(path, appDir)) return false
+            if (entry.endsWith(".jar", ignoreCase = true)) {
+                if (!isPlainRegularFile(path)) return false
+            } else if (!isPlainRegularFile(path) && !isPlainDirectory(path)) {
+                return false
+            }
+        }
+        if (needsXcore && !isPlainRegularFile(appDir.resolve("xcore.dll"))) return false
+        if (needsSmtc && !isPlainRegularFile(appDir.resolve("win_smtc.dll"))) return false
+        return true
+    }
+
+    private fun scanAppTreePlain(appDir: Path, maxEntries: Int = 50000): List<String>? {
+        val files = ArrayList<String>()
+        var visited = 0
+        fun visit(dir: Path, prefix: String): Boolean {
+            val children = try {
+                Files.newDirectoryStream(dir).use { it.toList() }
+            } catch (_: Throwable) {
+                return false
+            }
+            for (child in children) {
+                if (++visited > maxEntries) return false
+                if (DesktopPathSafety.isLinkOrReparsePoint(child)) return false
+                val attrs = try {
+                    Files.readAttributes(child, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: Throwable) {
+                    return false
+                }
+                if (attrs.isSymbolicLink || attrs.isOther) return false
+                val name = child.fileName?.toString() ?: return false
+                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                if (attrs.isDirectory) {
+                    if (!visit(child, rel)) return false
+                } else if (attrs.isRegularFile) {
+                    files.add(rel)
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        if (!visit(appDir, "")) return null
+        files.sort()
+        return files
+    }
+
+    private fun sha256Hex(path: Path): String? = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
+    private fun validateVersionManifest(root: Path, version: String, appDir: Path, appFiles: List<String>): Boolean {
+        val manifest = root.resolve("manifest.json")
+        if (!Files.exists(manifest, LinkOption.NOFOLLOW_LINKS)) return true
+        if (!isPlainRegularFile(manifest)) return false
+        val size = runCatching { Files.size(manifest) }.getOrNull() ?: return false
+        if (size <= 0 || size > MAX_MANIFEST_BYTES) return false
+        val raw = runCatching { String(Files.readAllBytes(manifest), Charsets.UTF_8) }.getOrNull() ?: return false
+        val obj = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return false
+        val manifestVersion = (obj["version"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+        if (manifestVersion != version) return true
+        val app = obj["app"] as? JsonObject ?: return false
+        val appPath = (app["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+        val argFile = (app["argFile"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+        val expectedPath = "versions/$version/app"
+        if (appPath != expectedPath || argFile != "$expectedPath/jvmArgs.txt") return false
+        val entries = app["files"] as? kotlinx.serialization.json.JsonArray ?: return false
+        if (entries.isEmpty()) return false
+        val expected = LinkedHashMap<String, Pair<String?, Long>>()
+        val prefix = "$expectedPath/"
+        var hasArg = false
+        for (element in entries) {
+            val entry = element as? JsonObject ?: return false
+            val path = (entry["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+            val sha = (entry["sha256"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+            val entrySize = (entry["size"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: return false
+            if (!path.startsWith(prefix) || !Regex("^[0-9a-f]{64}$").matches(sha) || entrySize < 0) return false
+            val rel = path.substring(prefix.length)
+            if (!safeRelativeEntry(rel)) return false
+            if (expected.put(rel, sha to entrySize) != null) return false
+            if (path == argFile) hasArg = true
+        }
+        if (!hasArg || expected.keys.toSet() != appFiles.toSet()) return false
+        for (rel in appFiles) {
+            val entry = expected[rel] ?: return false
+            val file = appDir.resolve(rel)
+            if (!isPlainRegularFile(file)) return false
+            val actualSize = runCatching { Files.size(file) }.getOrNull() ?: return false
+            if (actualSize != entry.second) return false
+            if (sha256Hex(file) != entry.first) return false
+        }
+        return true
+    }
+
     private fun isCompleteVersionDir(root: Path, version: String): Boolean {
         if (!isSafeVersionName(version)) return false
         val versionsDir = root.resolve("versions")
@@ -432,12 +645,18 @@ internal object DesktopLauncherProtocol {
         if (!isPlainDirectory(appDir)) return false
         val argFile = appDir.resolve("jvmArgs.txt")
         if (!isPlainRegularFile(argFile)) return false
+        val argSize = runCatching { Files.size(argFile) }.getOrNull() ?: return false
+        if (argSize <= 0 || argSize > MAX_JVM_ARGS_BYTES) return false
         val bytes = runCatching { Files.readAllBytes(argFile) }.getOrNull() ?: return false
-        if (bytes.size > MAX_JVM_ARGS_BYTES) return false
-        return bytes.any { byte ->
-            val c = byte.toInt() and 0xFF
-            c != ' '.code && c != '\t'.code && c != '\r'.code && c != '\n'.code
-        }
+        if (!bytes.any { byte ->
+                val c = byte.toInt() and 0xFF
+                c != ' '.code && c != '\t'.code && c != '\r'.code && c != '\n'.code
+            }
+        ) return false
+        val appFiles = scanAppTreePlain(appDir) ?: return false
+        if (!appFiles.contains("jvmArgs.txt")) return false
+        if (!parseJvmArgsForCompleteness(String(bytes, Charsets.UTF_8), appDir)) return false
+        return validateVersionManifest(root, version, appDir, appFiles)
     }
 
     private fun readCurrentState(root: Path): Pair<InstalledReleaseState?, String?> {
@@ -566,22 +785,40 @@ internal object DesktopLauncherProtocol {
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && !isPlainRegularFile(target)) {
             return "current.json is not a plain regular file"
         }
-        val tmp = rootDir.resolve(CURRENT_TMP_NAME)
-        if (Files.exists(tmp, LinkOption.NOFOLLOW_LINKS)) {
-            if (!isPlainRegularFile(tmp)) return "current.json.tmp is not a plain regular file"
-            runCatching { Files.delete(tmp) }.onFailure { return "cannot remove stale current.json.tmp" }
-        }
         val data = serializeCurrentJson(state).toByteArray(Charsets.UTF_8)
+        var tmp: Path? = null
         try {
-            FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { channel ->
-                var buffer = java.nio.ByteBuffer.wrap(data)
-                while (buffer.hasRemaining()) channel.write(buffer)
-                channel.force(true)
+            var channel: FileChannel? = null
+            for (attempt in 0 until 8) {
+                val candidate = rootDir.resolve(".current.json.${ProcessHandle.current().pid()}.${UUID.randomUUID()}.tmp")
+                try {
+                    channel = FileChannel.open(
+                        candidate,
+                        StandardOpenOption.CREATE_NEW,
+                        StandardOpenOption.WRITE,
+                    )
+                    tmp = candidate
+                    break
+                } catch (_: FileAlreadyExistsException) {
+                    continue
+                }
             }
-            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            val opened = channel ?: return "cannot create unique current.json temporary file"
+            opened.use { ch ->
+                var buffer = java.nio.ByteBuffer.wrap(data)
+                while (buffer.hasRemaining()) ch.write(buffer)
+                ch.force(true)
+            }
+            val createdTmp = tmp ?: return "cannot create unique current.json temporary file"
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && !isPlainRegularFile(target)) {
+                return "current.json is not a plain regular file"
+            }
+            Files.move(createdTmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            tmp = null
             return null
         } catch (t: Throwable) {
-            runCatching { Files.deleteIfExists(tmp) }
+            val createdTmp = tmp
+            if (createdTmp != null) runCatching { Files.deleteIfExists(createdTmp) }
             return "atomic current.json write failed: ${t::class.simpleName ?: "error"}"
         }
     }
@@ -637,78 +874,130 @@ internal object DesktopLauncherProtocol {
             return ConfirmStartedOutcome(ok = false, error = installed.stateError ?: "current.json state unavailable")
         }
         val root = installed.root
-        // Re-read current.json on every call so confirmation is idempotent and never overwrites a newer
-        // launcher state written by another launch/update.
-        val (state, freshError) = readCurrentState(root)
-        if (state == null || freshError != null) {
-            return ConfirmStartedOutcome(ok = false, error = freshError ?: "current.json state unavailable")
+        if (!validateInstalledRoot(root)) {
+            return ConfirmStartedOutcome(ok = false, error = "installation ownership/layout validation failed")
         }
-        val runningVersion = installed.runningVersion
-        if (!isSafeVersionName(runningVersion) || runningVersion != state.version) {
+        val lockPath = root.resolve(INSTALL_LOCK_NAME)
+        if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS) && !isPlainRegularFile(lockPath)) {
+            return ConfirmStartedOutcome(ok = false, error = "installation lock path is not a plain regular file")
+        }
+        var lockChannel: FileChannel? = null
+        var lock: FileLock? = null
+        var lockFailure: String? = null
+        for (attempt in 0 until 200) {
+            var candidate: FileChannel? = null
+            try {
+                candidate = if (DesktopOs.current() == DesktopOs.WINDOWS) {
+                    FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+                } else {
+                    FileChannel.open(
+                        lockPath,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE,
+                        LinkOption.NOFOLLOW_LINKS,
+                    )
+                }
+                lock = candidate.lock()
+                lockChannel = candidate
+                break
+            } catch (t: Throwable) {
+                runCatching { candidate?.close() }
+                lockChannel = null
+                lock = null
+                lockFailure = t::class.simpleName ?: "error"
+                if (t is OverlappingFileLockException || t !is IOException) break
+                Thread.sleep(25)
+            }
+        }
+        val heldChannel = lockChannel
+        val heldLock = lock
+        if (heldChannel == null || heldLock == null) {
             return ConfirmStartedOutcome(
                 ok = false,
-                error = "current.json selects a different version (${state.version})",
+                error = "cannot acquire installation lock: ${lockFailure ?: "timeout"}",
             )
         }
-        val versionsDir = root.resolve("versions")
-        if (!isPlainDirectory(versionsDir)) {
-            return ConfirmStartedOutcome(ok = false, error = "versions/ is missing or not a plain directory")
-        }
-        if (!isCompleteVersionDir(root, runningVersion)) {
-            return ConfirmStartedOutcome(ok = false, error = "running version is not complete")
-        }
-        val current = root.resolve(CURRENT_FILE_NAME)
-        if (!isPlainRegularFile(current)) {
-            return ConfirmStartedOutcome(ok = false, error = "current.json is not a plain regular file")
-        }
-
-        var confirmed = state
-        var stateChanged = false
-        if (state.pending || state.tries != 0) {
-            confirmed = state.copy(pending = false, tries = 0)
-            val writeError = writeCurrentJsonAtomic(root, confirmed)
-            if (writeError != null) {
-                return ConfirmStartedOutcome(ok = false, error = writeError)
+        try {
+            // Re-read current.json under the lock so confirmation is idempotent and serialized with launcher/installer.
+            val (state, freshError) = readCurrentState(root)
+            if (state == null || freshError != null) {
+                return ConfirmStartedOutcome(ok = false, error = freshError ?: "current.json state unavailable")
             }
-            stateChanged = true
-        }
+            val runningVersion = installed.runningVersion
+            if (!isSafeVersionName(runningVersion) ||
+                versionIdentity(runningVersion) != versionIdentity(state.version)
+            ) {
+                return ConfirmStartedOutcome(
+                    ok = false,
+                    error = "current.json selects a different version (${state.version})",
+                )
+            }
+            val versionsDir = root.resolve("versions")
+            if (!isPlainDirectory(versionsDir)) {
+                return ConfirmStartedOutcome(ok = false, error = "versions/ is missing or not a plain directory")
+            }
+            if (!isCompleteVersionDir(root, runningVersion)) {
+                return ConfirmStartedOutcome(ok = false, error = "running version is not complete")
+            }
+            val current = root.resolve(CURRENT_FILE_NAME)
+            if (!isPlainRegularFile(current)) {
+                return ConfirmStartedOutcome(ok = false, error = "current.json is not a plain regular file")
+            }
 
-        val keep = linkedSetOf(confirmed.version, runningVersion)
-        if (confirmed.previous.isNotEmpty()) keep.add(confirmed.previous)
-        val removedVersions = ArrayList<String>()
-        val removedStaging = ArrayList<String>()
-        val kept = ArrayList<String>()
-        val entries = try {
-            Files.newDirectoryStream(versionsDir).use { stream -> stream.toList() }
-        } catch (_: Throwable) {
-            return ConfirmStartedOutcome(ok = true, stateChanged = stateChanged)
-        }
-        for (entry in entries) {
-            if (DesktopPathSafety.isLinkOrReparsePoint(entry)) continue
-            val name = entry.fileName?.toString() ?: continue
-            val attrs = try {
-                Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            var confirmed = state
+            var stateChanged = false
+            if (state.pending || state.tries != 0) {
+                confirmed = state.copy(pending = false, tries = 0)
+                val writeError = writeCurrentJsonAtomic(root, confirmed)
+                if (writeError != null) {
+                    return ConfirmStartedOutcome(ok = false, error = writeError)
+                }
+                stateChanged = true
+            }
+
+            val keep = linkedSetOf(
+                versionIdentity(confirmed.version),
+                versionIdentity(runningVersion),
+            )
+            if (confirmed.previous.isNotEmpty()) keep.add(versionIdentity(confirmed.previous))
+            val removedVersions = ArrayList<String>()
+            val removedStaging = ArrayList<String>()
+            val kept = ArrayList<String>()
+            val entries = try {
+                Files.newDirectoryStream(versionsDir).use { stream -> stream.toList() }
             } catch (_: Throwable) {
-                continue
+                return ConfirmStartedOutcome(ok = true, stateChanged = stateChanged)
             }
-            if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) continue
-            if (name in keep) {
-                kept.add(name)
-                continue
+            for (entry in entries) {
+                if (DesktopPathSafety.isLinkOrReparsePoint(entry)) continue
+                val name = entry.fileName?.toString() ?: continue
+                val attrs = try {
+                    Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: Throwable) {
+                    continue
+                }
+                if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) continue
+                if (versionIdentity(name) in keep) {
+                    kept.add(name)
+                    continue
+                }
+                val staging = isOwnedVersionStagingName(name)
+                if (!staging && (!isSafeVersionName(name) || !isCompleteVersionDir(root, name))) continue
+                if (!staging && versionIdentity(name) == versionIdentity(confirmed.previous)) continue
+                if (deletePlainTree(entry)) {
+                    if (staging) removedStaging.add(name) else removedVersions.add(name)
+                }
             }
-            val staging = name.startsWith(".") || name.endsWith(".tmp", ignoreCase = true)
-            if (!staging && (!isSafeVersionName(name) || !isCompleteVersionDir(root, name))) continue
-            if (!staging && name == confirmed.previous) continue
-            if (deletePlainTree(entry)) {
-                if (staging) removedStaging.add(name) else removedVersions.add(name)
-            }
+            return ConfirmStartedOutcome(
+                ok = true,
+                stateChanged = stateChanged,
+                removedVersions = removedVersions,
+                removedStaging = removedStaging,
+                keptVersions = kept,
+            )
+        } finally {
+            runCatching { heldLock.release() }
+            runCatching { heldChannel.close() }
         }
-        return ConfirmStartedOutcome(
-            ok = true,
-            stateChanged = stateChanged,
-            removedVersions = removedVersions,
-            removedStaging = removedStaging,
-            keptVersions = kept,
-        )
     }
 }

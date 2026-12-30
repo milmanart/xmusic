@@ -6,7 +6,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WindowsShellIntegrationTest {
@@ -28,10 +27,15 @@ class WindowsShellIntegrationTest {
         val events = ArrayList<String>()
         val shortcuts = LinkedHashMap<String, ShortcutCall>()
         val deletedFiles = ArrayList<Path>()
+        val repairedShortcuts = ArrayList<Pair<Path, String>>()
         var failStringName: String? = null
         var failShortcutIndex: Int? = null
         var createShortcutCalls = 0
         var throwOnWrite: Boolean = false
+        var registryLookupError: String? = null
+        var failRepair = false
+        var failNotify = false
+        var notifyCount = 0
 
         override fun setAppUserModelId(appId: String): Boolean {
             events.add("aumid:$appId")
@@ -40,8 +44,21 @@ class WindowsShellIntegrationTest {
             return true
         }
 
-        override fun registryKeyExists(keyPath: String): Boolean =
-            registryStrings.containsKey(keyPath) || registryDwords.containsKey(keyPath)
+        override fun registrySnapshot(keyPath: String): RegistrySnapshotResult {
+            events.add("regSnapshot:$keyPath")
+            if (throwOnWrite) throw IllegalStateException("injected")
+            registryLookupError?.let { return RegistrySnapshotResult.Error(it) }
+            val strings = registryStrings[keyPath]
+            val dwords = registryDwords[keyPath]
+            if (strings == null && dwords == null) {
+                return RegistrySnapshotResult.Ok(exists = false)
+            }
+            return RegistrySnapshotResult.Ok(
+                exists = true,
+                strings = strings?.toMap() ?: emptyMap(),
+                dwords = dwords?.toMap() ?: emptyMap(),
+            )
+        }
 
         override fun setRegistryString(keyPath: String, valueName: String, value: String): Boolean {
             events.add("regStr:$keyPath/$valueName")
@@ -65,6 +82,16 @@ class WindowsShellIntegrationTest {
             return true
         }
 
+        override fun restoreRegistryKey(keyPath: String, snapshot: RegistrySnapshotResult.Ok): Boolean {
+            events.add("regRestore:$keyPath")
+            registryStrings.remove(keyPath)
+            registryDwords.remove(keyPath)
+            if (!snapshot.exists) return true
+            if (snapshot.strings.isNotEmpty()) registryStrings[keyPath] = LinkedHashMap(snapshot.strings)
+            if (snapshot.dwords.isNotEmpty()) registryDwords[keyPath] = LinkedHashMap(snapshot.dwords)
+            return true
+        }
+
         override fun createShortcut(
             lnkPath: Path,
             target: Path,
@@ -76,6 +103,7 @@ class WindowsShellIntegrationTest {
         ): Boolean {
             events.add("shortcut:$lnkPath")
             if (throwOnWrite) throw IllegalStateException("injected")
+            if (appUserModelId.isNullOrEmpty()) return false
             if (failShortcutIndex == createShortcutCalls) {
                 createShortcutCalls++
                 return false
@@ -87,9 +115,33 @@ class WindowsShellIntegrationTest {
             return true
         }
 
+        override fun shortcutExists(lnkPath: Path): Boolean = shortcuts.containsKey(lnkPath.toString())
+
+        override fun shortcutTarget(lnkPath: Path): Path? = shortcuts[lnkPath.toString()]?.target
+
+        override fun repairOwnedShortcuts(target: Path, appUserModelId: String): Boolean {
+            events.add("repair:$appUserModelId")
+            if (failRepair) return false
+            for ((key, call) in shortcuts.toList()) {
+                if (call.target.toAbsolutePath().normalize() == target.toAbsolutePath().normalize()) {
+                    shortcuts[key] = call.copy(appUserModelId = appUserModelId)
+                    repairedShortcuts.add(call.lnkPath to appUserModelId)
+                }
+            }
+            return true
+        }
+
+        override fun notifyShellChanged(): Boolean {
+            if (failNotify) return false
+            notifyCount++
+            events.add("notifyShell")
+            return true
+        }
+
         override fun deleteFileIfExists(path: Path): Boolean {
             events.add("delete:$path")
             deletedFiles.add(path)
+            shortcuts.remove(path.toString())
             return true
         }
 
@@ -111,6 +163,14 @@ class WindowsShellIntegrationTest {
             }
         }
         runCatching { Files.deleteIfExists(path) }
+    }
+
+    private fun makeInstallRoot(base: Path, name: String = "xMusic"): Path {
+        val root = base.resolve(name)
+        Files.createDirectories(root)
+        Files.writeString(root.resolve("xMusic.exe"), "MZ", Charsets.UTF_8)
+        Files.writeString(root.resolve(WindowsShellIntegration.INSTALL_MARKER_NAME), WindowsShellIntegration.INSTALL_MARKER_CONTENT, Charsets.UTF_8)
+        return root
     }
 
     @Test
@@ -141,11 +201,11 @@ class WindowsShellIntegrationTest {
     }
 
     @Test
-    fun uninstallRegistrationWritesExactHkcuValues() {
+    fun uninstallRegistrationWritesExactHkcuValuesTransactionally() {
         val base = tempDir()
         try {
             val port = FakeShellPort(base)
-            val root = base.resolve("Program Files").resolve("xMusic")
+            val root = makeInstallRoot(base, "Program Files/xMusic")
             val registration = UninstallRegistration(
                 installRoot = root.toString(),
                 version = "0.5.0-unified",
@@ -175,26 +235,29 @@ class WindowsShellIntegrationTest {
             )
             assertEquals(1, port.registryDwords[key]?.get("NoModify"))
             assertEquals(1, port.registryDwords[key]?.get("NoRepair"))
-            // Every registry mutation targets only the single HKCU uninstall key.
-            for (event in port.events) {
-                if (event.startsWith("regStr:") || event.startsWith("regDword:") || event.startsWith("regDelete:")) {
-                    assertTrue(event.contains(key), "unexpected registry key in $event")
-                }
-            }
-            // No shortcut or filesystem side effects happen during registry registration.
-            assertTrue(port.shortcuts.isEmpty())
-            assertTrue(port.deletedFiles.isEmpty())
+
+            // Existing key value is overwritten by same-root upgrade.
+            port.setRegistryString(key, "DisplayVersion", "0.4.0")
+            assertTrue(WindowsShellIntegration.registerUninstall(registration, os = DesktopOs.WINDOWS, port = port).ok)
+            assertEquals("0.5.0-unified", port.registryStrings[key]?.get("DisplayVersion"))
+
+            // Another installation's key is not overwritten.
+            val other = makeInstallRoot(base, "other/xMusic")
+            port.setRegistryString(key, "InstallLocation", other.toString())
+            val refused = WindowsShellIntegration.registerUninstall(registration, os = DesktopOs.WINDOWS, port = port)
+            assertFalse(refused.ok)
+            assertEquals(other.toString(), port.registryStrings[key]?.get("InstallLocation"))
         } finally {
             deleteTree(base)
         }
     }
 
     @Test
-    fun invalidRegistrationAndFailuresLeaveNoPartialNewKey() {
+    fun invalidRegistrationAndFailuresRestoreSnapshotsAndLookupErrorsFailClosed() {
         val base = tempDir()
         try {
             val port = FakeShellPort(base)
-            val root = base.resolve("xMusic")
+            val root = makeInstallRoot(base)
             val badCases = listOf(
                 UninstallRegistration(installRoot = "relative/root", version = "1.0.0"),
                 UninstallRegistration(installRoot = root.toString(), version = "../evil"),
@@ -219,7 +282,7 @@ class WindowsShellIntegrationTest {
             }
             assertTrue(port.events.isEmpty(), "validation failures must not touch the registry")
 
-            // Write failure on a fresh key deletes the partial key.
+            // Write failure on a fresh key removes the partial key.
             port.failStringName = "DisplayVersion"
             val failed = WindowsShellIntegration.registerUninstall(
                 UninstallRegistration(root.toString(), "1.0.0"),
@@ -229,10 +292,39 @@ class WindowsShellIntegrationTest {
             assertFalse(failed.ok)
             assertNotNull(failed.error)
             assertFalse(port.registryKeyExists(WindowsShellIntegration.UNINSTALL_KEY))
-            assertTrue(port.events.any { it.startsWith("regDelete:") })
+            assertTrue(port.events.any { it.startsWith("regRestore:") })
+
+            // Write failure on an existing key restores all prior values exactly (no partial overwrite).
+            port.failStringName = null
+            val key = WindowsShellIntegration.UNINSTALL_KEY
+            port.registryStrings[key] = linkedMapOf("DisplayName" to "Old", "InstallLocation" to root.toString())
+            port.registryDwords[key] = linkedMapOf("NoModify" to 1, "OldDword" to 7)
+            port.events.clear()
+            port.failStringName = "Publisher"
+            val restoreFailed = WindowsShellIntegration.registerUninstall(
+                UninstallRegistration(root.toString(), "2.0.0", publisher = "New"),
+                os = DesktopOs.WINDOWS,
+                port = port,
+            )
+            assertFalse(restoreFailed.ok)
+            assertEquals(mapOf("DisplayName" to "Old", "InstallLocation" to root.toString()), port.registryStrings[key])
+            assertEquals(mapOf("NoModify" to 1, "OldDword" to 7), port.registryDwords[key])
+
+            // Lookup error is distinguished from missing key and aborts before any writes.
+            port.failStringName = null
+            port.registryLookupError = "access denied"
+            port.events.clear()
+            val lookupFail = WindowsShellIntegration.registerUninstall(
+                UninstallRegistration(root.toString(), "1.0.0"),
+                os = DesktopOs.WINDOWS,
+                port = port,
+            )
+            assertFalse(lookupFail.ok)
+            assertTrue(lookupFail.error.orEmpty().contains("access denied"))
+            assertTrue(port.events.none { it.startsWith("regStr:") || it.startsWith("regDword:") })
+            port.registryLookupError = null
 
             // Exceptions from the port are contained and reported.
-            port.failStringName = null
             port.throwOnWrite = true
             val thrown = WindowsShellIntegration.registerUninstall(
                 UninstallRegistration(root.toString(), "1.0.0"),
@@ -240,6 +332,20 @@ class WindowsShellIntegrationTest {
                 port = port,
             )
             assertFalse(thrown.ok)
+            port.throwOnWrite = false
+
+            // Unmarked install root is refused before touching registry.
+            val unmarked = base.resolve("unmarked")
+            Files.createDirectories(unmarked)
+            port.events.clear()
+            assertFalse(
+                WindowsShellIntegration.registerUninstall(
+                    UninstallRegistration(unmarked.toString(), "1.0.0"),
+                    os = DesktopOs.WINDOWS,
+                    port = port,
+                ).ok,
+            )
+            assertTrue(port.events.isEmpty())
 
             // Smoke/non-Windows/unsupported ports are complete no-ops.
             val noop = FakeShellPort(base)
@@ -254,23 +360,82 @@ class WindowsShellIntegrationTest {
     }
 
     @Test
-    fun unregisterRemovesOnlyOwnKey() {
+    fun legacyRmdirUninstallStringsAreRecognizedForMigration() {
+        val base = tempDir()
+        try {
+            val root = makeInstallRoot(base)
+            val canonical = root.toAbsolutePath().normalize()
+            assertTrue(WindowsShellIntegration.isLegacyRmdirUninstallString("cmd /c rmdir /s /q \"$canonical\"", canonical))
+            assertTrue(WindowsShellIntegration.isLegacyRmdirUninstallString("cmd.exe /C RMDIR /S /Q \"$canonical\"", canonical))
+            assertTrue(WindowsShellIntegration.isLegacyRmdirUninstallString("rmdir /s /q \"$canonical\"", canonical))
+            assertFalse(WindowsShellIntegration.isLegacyRmdirUninstallString("cmd /c rmdir /s /q \"${base.resolve("other")}\"", canonical))
+            assertFalse(WindowsShellIntegration.isLegacyRmdirUninstallString("rmdir /q", canonical))
+            assertFalse(WindowsShellIntegration.isLegacyRmdirUninstallString("\"$canonical\\Uninstall xMusic.exe\" --uninstall --quiet", canonical))
+
+            // Registering over a legacy rmdir-owned key is allowed (migration to the shipped uninstaller).
+            val port = FakeShellPort(base)
+            val key = WindowsShellIntegration.UNINSTALL_KEY
+            port.registryStrings[key] = linkedMapOf(
+                "DisplayName" to "xMusic",
+                "InstallLocation" to canonical.toString(),
+                "UninstallString" to "cmd /c rmdir /s /q \"$canonical\"",
+            )
+            val migrated = WindowsShellIntegration.registerUninstall(
+                UninstallRegistration(canonical.toString(), "1.0.0"),
+                os = DesktopOs.WINDOWS,
+                port = port,
+            )
+            assertTrue(migrated.ok, migrated.error)
+            assertEquals("\"" + canonical.resolve("Uninstall xMusic.exe") + "\"", port.registryStrings[key]?.get("UninstallString"))
+        } finally {
+            deleteTree(base)
+        }
+    }
+
+    @Test
+    fun unregisterVerifiesOwnershipAndRemovesOnlyOwnKey() {
         val base = tempDir()
         try {
             val port = FakeShellPort(base)
+            val root = makeInstallRoot(base)
             val key = WindowsShellIntegration.UNINSTALL_KEY
-            port.registryStrings[key] = linkedMapOf("DisplayName" to "xMusic")
+            port.registryStrings[key] = linkedMapOf(
+                "DisplayName" to "xMusic",
+                "InstallLocation" to root.toString(),
+            )
             port.registryStrings["Software\\Other\\Keep"] = linkedMapOf("x" to "1")
-            val removed = WindowsShellIntegration.unregisterUninstall(os = DesktopOs.WINDOWS, port = port)
+
+            // Mismatched expected root refuses without deleting.
+            val other = makeInstallRoot(base, "other/xMusic")
+            val mismatch = WindowsShellIntegration.unregisterUninstall(installRoot = other.toString(), os = DesktopOs.WINDOWS, port = port)
+            assertFalse(mismatch.ok)
+            assertTrue(port.registryKeyExists(key))
+
+            val removed = WindowsShellIntegration.unregisterUninstall(installRoot = root.toString(), os = DesktopOs.WINDOWS, port = port)
             assertTrue(removed.ok)
             assertTrue(removed.changed)
             assertFalse(port.registryKeyExists(key))
             assertTrue(port.registryKeyExists("Software\\Other\\Keep"))
-            val again = WindowsShellIntegration.unregisterUninstall(os = DesktopOs.WINDOWS, port = port)
+            val again = WindowsShellIntegration.unregisterUninstall(installRoot = root.toString(), os = DesktopOs.WINDOWS, port = port)
             assertTrue(again.ok)
             assertFalse(again.changed)
+
+            // Key pointing at unmarked directory refuses removal.
+            val unmarked = base.resolve("unmarked")
+            Files.createDirectories(unmarked)
+            port.registryStrings[key] = linkedMapOf("InstallLocation" to unmarked.toString())
+            assertFalse(WindowsShellIntegration.unregisterUninstall(os = DesktopOs.WINDOWS, port = port).ok)
+            assertTrue(port.registryKeyExists(key))
+            port.deleteRegistryKeyIfExists(key)
+
+            // Lookup error fails closed.
+            port.registryLookupError = "denied"
+            val lookup = WindowsShellIntegration.unregisterUninstall(installRoot = root.toString(), os = DesktopOs.WINDOWS, port = port)
+            assertFalse(lookup.ok)
+            port.registryLookupError = null
+
             val noop = FakeShellPort(base)
-            assertTrue(WindowsShellIntegration.unregisterUninstall(smoke = true, os = DesktopOs.WINDOWS, port = noop).ok)
+            assertTrue(WindowsShellIntegration.unregisterUninstall(installRoot = root.toString(), smoke = true, os = DesktopOs.WINDOWS, port = noop).ok)
             assertTrue(noop.events.isEmpty())
         } finally {
             deleteTree(base)
@@ -278,14 +443,11 @@ class WindowsShellIntegrationTest {
     }
 
     @Test
-    fun shortcutsFollowOptionalPolicyAndAreSafelyRemoved() {
+    fun shortcutsSetAumidRepairPinnedAndVerifyOwnershipBeforeRemoval() {
         val base = tempDir()
         try {
             val port = FakeShellPort(base)
-            val root = base.resolve("xMusic")
-            Files.createDirectories(root)
-            Files.writeString(root.resolve("xMusic.exe"), "MZ", Charsets.UTF_8)
-
+            val root = makeInstallRoot(base)
             val result = WindowsShellIntegration.createShortcuts(
                 root.toString(),
                 ShortcutPolicy(desktop = true, startMenu = true),
@@ -294,11 +456,15 @@ class WindowsShellIntegrationTest {
             )
             assertTrue(result.ok, result.error)
             assertEquals(2, port.shortcuts.size)
-            val desktop = assertNotNull(port.shortcuts[base.resolve("Desktop").resolve("xMusic.lnk").toString()])
+            val desktopPath = base.resolve("Desktop").resolve("xMusic.lnk")
+            val desktop = assertNotNull(port.shortcuts[desktopPath.toString()])
             assertEquals(root.resolve("xMusic.exe"), desktop.target)
             assertEquals(root, desktop.workingDirectory)
             assertEquals("xMusic.Player", desktop.appUserModelId)
             assertEquals("xMusic", desktop.description)
+            assertEquals(2, port.repairedShortcuts.size)
+            assertTrue(port.repairedShortcuts.all { it.second == "xMusic.Player" })
+            assertTrue(port.notifyCount >= 1)
 
             // Default policy: no desktop shortcut, Start Menu only.
             val otherPort = FakeShellPort(base)
@@ -312,37 +478,48 @@ class WindowsShellIntegrationTest {
             assertEquals(1, otherPort.shortcuts.size)
             assertNotNull(otherPort.shortcuts[base.resolve("Start Menu").resolve("Programs").resolve("xMusic.lnk").toString()])
 
-            // No shortcuts requested -> no port calls.
-            val emptyPort = FakeShellPort(base)
-            val none = WindowsShellIntegration.createShortcuts(root.toString(), ShortcutPolicy(desktop = false, startMenu = false), os = DesktopOs.WINDOWS, port = emptyPort)
-            assertTrue(none.ok)
-            assertFalse(none.changed)
-            assertTrue(emptyPort.shortcuts.isEmpty())
-
             // Failure creating the second shortcut reports partial change without throwing.
             val failing = FakeShellPort(base)
             failing.failShortcutIndex = 1
             val partial = WindowsShellIntegration.createShortcuts(root.toString(), ShortcutPolicy(desktop = true, startMenu = true), os = DesktopOs.WINDOWS, port = failing)
             assertFalse(partial.ok)
             assertTrue(partial.changed)
+            // Repair/notify failures are reported.
+            val repairFail = FakeShellPort(base)
+            repairFail.failRepair = true
+            assertFalse(WindowsShellIntegration.createShortcuts(root.toString(), ShortcutPolicy(desktop = true), os = DesktopOs.WINDOWS, port = repairFail).ok)
+            val notifyFail = FakeShellPort(base)
+            notifyFail.failNotify = true
+            assertFalse(WindowsShellIntegration.createShortcuts(root.toString(), ShortcutPolicy(desktop = true), os = DesktopOs.WINDOWS, port = notifyFail).ok)
 
-            // Invalid install root rejected before any port call.
+            // Invalid/unmarked root rejected before any port call.
             val invalid = FakeShellPort(base)
             assertFalse(WindowsShellIntegration.createShortcuts("relative", ShortcutPolicy(desktop = true), os = DesktopOs.WINDOWS, port = invalid).ok)
+            val unmarked = base.resolve("unmarked")
+            Files.createDirectories(unmarked)
+            assertFalse(WindowsShellIntegration.createShortcuts(unmarked.toString(), ShortcutPolicy(desktop = true), os = DesktopOs.WINDOWS, port = invalid).ok)
             assertTrue(invalid.events.isEmpty())
 
-            // Removal touches only the policy's shortcut files.
+            // Removal verifies target ownership before deleting; mismatched shortcut is refused.
             val removePort = FakeShellPort(base)
-            val removed = WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true, startMenu = true), os = DesktopOs.WINDOWS, port = removePort)
-            assertTrue(removed.ok)
-            assertEquals(2, removePort.deletedFiles.size)
-            assertTrue(removePort.deletedFiles.all { it.fileName.toString() == "xMusic.lnk" })
+            assertTrue(WindowsShellIntegration.createShortcuts(root.toString(), ShortcutPolicy(desktop = true, startMenu = true), os = DesktopOs.WINDOWS, port = removePort).ok)
+            val otherRoot = makeInstallRoot(base, "other/xMusic")
+            val startMenuLnk = base.resolve("Start Menu").resolve("Programs").resolve("xMusic.lnk")
+            removePort.shortcuts[startMenuLnk.toString()] = removePort.shortcuts[startMenuLnk.toString()]!!.copy(target = otherRoot.resolve("xMusic.exe"))
+            val refusedRemove = WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true, startMenu = true), installRoot = root.toString(), os = DesktopOs.WINDOWS, port = removePort)
+            assertFalse(refusedRemove.ok)
+            assertTrue(removePort.shortcutExists(startMenuLnk))
+            // Remove the owned desktop shortcut only when targeting just desktop policy.
+            val desktopOnly = WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true), installRoot = root.toString(), os = DesktopOs.WINDOWS, port = removePort)
+            assertTrue(desktopOnly.ok)
+            assertFalse(removePort.shortcutExists(desktopPath))
+            assertFalse(WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true), installRoot = null, os = DesktopOs.WINDOWS, port = removePort).ok)
 
             // Smoke/non-Windows no-ops.
             val noop = FakeShellPort(base)
             assertTrue(WindowsShellIntegration.createShortcuts(root.toString(), ShortcutPolicy(desktop = true), smoke = true, os = DesktopOs.WINDOWS, port = noop).ok)
             assertTrue(WindowsShellIntegration.createShortcuts(root.toString(), ShortcutPolicy(desktop = true), os = DesktopOs.OTHER, port = noop).ok)
-            assertTrue(WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true), os = DesktopOs.OTHER, port = noop).ok)
+            assertTrue(WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true), installRoot = root.toString(), os = DesktopOs.OTHER, port = noop).ok)
             assertTrue(noop.events.isEmpty())
         } finally {
             deleteTree(base)

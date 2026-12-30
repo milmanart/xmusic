@@ -77,24 +77,34 @@ class LauncherPackagingTest {
         assertTrue(gradle.contains("val verifyDesktopArgfile by tasks.registering"))
         assertTrue(gradle.contains("val stageReleaseAppImage by tasks.registering(Sync::class)"))
         assertTrue(gradle.contains("val verifyReleaseAppImage by tasks.registering"))
+        assertTrue(gradle.contains("val stageReleaseRuntime by tasks.registering"))
         assertTrue(gradle.contains("requireReleaseNative"))
         assertTrue(gradle.contains("-Dxmusic.xcore.dir=.") || gradle.contains("xmusic.xcore.dir=."))
+        assertTrue(gradle.contains("into(releaseAppDir)"))
+        assertTrue(gradle.contains("into(\"lib\")"))
         assertTrue(gradle.contains("lib/\$name"))
         assertTrue(gradle.contains("jvmArgs.txt"))
+        assertTrue(gradle.contains("--strip-native-commands") || gradle.contains("javaw.exe"))
+        assertFalse(gradle.contains("--strip-native-commands\n"))
 
         val buildRelease = read(root, "packaging/windows/build-release.ps1")
         for (token in listOf(
             "stageReleaseAppImage",
             "verifyReleaseAppImage",
-            "createDistributable",
+            "stageReleaseRuntime",
+            "xMusicSetup.exe",
+            "Uninstall xMusic.exe",
+            "xmusic-install.json",
             "verify-image.ps1",
             "xMusic.exe",
             "javaw.exe",
             "current.json",
             "manifest.json",
+            "release.json",
             "sha256",
             "installer_tests",
             "ctest",
+            "xmusic-stage-",
         )) {
             assertTrue(buildRelease.contains(token), "build-release.ps1 must reference $token")
         }
@@ -130,7 +140,12 @@ class LauncherPackagingTest {
             "native/win_launcher/installer_core.h",
             "native/win_launcher/installer_core.cpp",
             "native/win_launcher/installer_tests.cpp",
+            "native/win_launcher/installer_main.cpp",
+            "native/win_launcher/sha256.cpp",
+            "native/win_launcher/release_manifest.cpp",
             "native/win_launcher/CMakeLists.txt",
+            "apps/desktop/src/desktopMain/kotlin/win/milmanart/xmusic/desktop/DesktopInstallerCli.kt",
+            ".github/scripts/windows-release-lifecycle.ps1",
             "packaging/windows/README.md",
             "packaging/windows/current.schema.json",
             "packaging/windows/release-manifest.schema.json",
@@ -140,6 +155,8 @@ class LauncherPackagingTest {
         }
         val cmake = read(root, "native/win_launcher/CMakeLists.txt")
         assertTrue(cmake.contains("xmusic_installer_core"))
+        assertTrue(cmake.contains("xMusicSetup"))
+        assertTrue(cmake.contains("xMusicUninstaller"))
         assertTrue(cmake.contains("add_test(NAME launcher_tests"))
         assertTrue(cmake.contains("add_test(NAME installer_tests"))
         val launcherTests = read(root, "native/win_launcher/launcher_tests.cpp")
@@ -172,5 +189,26 @@ class LauncherPackagingTest {
         assertTrue(readme.contains("xMusic.Player"))
         assertTrue(readme.contains("HKCU"))
         assertTrue(readme.contains("Unsigned"))
+        assertTrue(readme.contains("latest.json"))
+        assertTrue(readme.contains("Wave 5b handoff"))
+        assertTrue(readme.contains("xmusic-install.json"))
+        assertTrue(readme.contains("transaction journal"))
+
+        val lifecycle = read(root, ".github/scripts/windows-release-lifecycle.ps1")
+        for (token in listOf(
+            "verify-image.ps1",
+            "xMusicSetup.exe",
+            "Uninstall xMusic.exe",
+            "--xmusic-confirm-and-exit",
+            "--uninstall",
+            "--quiet",
+            "javaw.exe",
+        )) {
+            assertTrue(lifecycle.contains(token), "lifecycle gate must reference $token")
+        }
+        val workflow = read(root, ".github/workflows/windows-test.yml")
+        assertTrue(workflow.contains("build-release.ps1"))
+        assertTrue(workflow.contains("windows-release-lifecycle.ps1"))
+        assertTrue(workflow.contains("ctest"))
     }
 }
