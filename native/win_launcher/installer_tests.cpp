@@ -125,7 +125,7 @@ public:
         const std::string dirKey = key(path);
         for (const auto& [nodeKey, node] : nodes) {
             if (nodeKey == dirKey) continue;
-            fs::path nodePath(nodeKey);
+            fs::path nodePath = fs::u8path(nodeKey);
             if (key(nodePath.parent_path()) != dirKey) continue;
             names.push_back(nodePath.filename().generic_string());
         }
