@@ -75,6 +75,13 @@ data class DiscordVerifiedImage(
     val executableIdentity: DiscordExecutableIdentity,
 )
 
+/** Test-only diagnostic result for the native Authenticode path. */
+internal data class AuthenticodeProbeResult(
+    val signer: DiscordSignerIdentity?,
+    val verifyStatus: Int?,
+    val failure: String?,
+)
+
 /** Verifies a local Discord image; injectable so publisher evidence tests stay deterministic. */
 interface DiscordImageVerifier {
     fun verify(rawPath: String?): DiscordVerifiedImage?
@@ -452,13 +459,18 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
     ): Boolean = sameExecutableIdentity(first, second)
 
     /** Positive Windows test hook: verifies a real Authenticode signature without requiring the Discord layout. */
-    internal fun verifyAuthenticodeSignerForTest(rawPath: String): DiscordSignerIdentity? {
-        if (!WindowsDiscordProbes.isWindows) return null
+    internal fun verifyAuthenticodeSignerForTest(rawPath: String): DiscordSignerIdentity? =
+        probeAuthenticodeForTest(rawPath).signer
+
+    /** Diagnostic test hook exposing the WinVerifyTrust status/failure stage without leaking any path data. */
+    internal fun probeAuthenticodeForTest(rawPath: String): AuthenticodeProbeResult {
+        if (!WindowsDiscordProbes.isWindows) return AuthenticodeProbeResult(null, null, "unsupported")
         val path = rawPath.trim()
-        if (path.isEmpty()) return null
-        val handle = openFileHandle(path) ?: return null
+        if (path.isEmpty()) return AuthenticodeProbeResult(null, null, "empty")
+        val handle = openFileHandle(path) ?: return AuthenticodeProbeResult(null, null, "open")
         return try {
-            verifyAuthenticodeSignerByHandle(handle, path)
+            val outcome = verifyAuthenticodeOutcome(handle, path)
+            AuthenticodeProbeResult(outcome.signer, outcome.verifyStatus, outcome.failure)
         } finally {
             runCatching { DiscordIpcNative.api.CloseHandle(handle) }
         }
@@ -728,8 +740,17 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
         return memory
     }
 
-    private fun verifyAuthenticodeSignerByHandle(fileHandle: Pointer, path: String): DiscordSignerIdentity? {
-        if (!WindowsDiscordProbes.isWindows) return null
+    private data class AuthenticodeOutcome(
+        val signer: DiscordSignerIdentity?,
+        val verifyStatus: Int?,
+        val failure: String?,
+    )
+
+    private fun verifyAuthenticodeSignerByHandle(fileHandle: Pointer, path: String): DiscordSignerIdentity? =
+        verifyAuthenticodeOutcome(fileHandle, path).signer
+
+    private fun verifyAuthenticodeOutcome(fileHandle: Pointer, path: String): AuthenticodeOutcome {
+        if (!WindowsDiscordProbes.isWindows) return AuthenticodeOutcome(null, null, "unsupported")
         val actionId = Memory(16L)
         // WINTRUST_FILE_INFO requires a non-null full pathname even when hFile is supplied. Keep both the
         // UTF-16 pathname storage and the handle alive through WinVerifyTrust verification and state cleanup.
@@ -759,15 +780,27 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
             actionId.setByte(14L, 0x95.toByte())
             actionId.setByte(15L, 0xEE.toByte())
             val api = DiscordWinTrustApi.INSTANCE
+            var verifyStatus: Int? = null
             var signer: DiscordSignerIdentity? = null
+            var failure: String? = null
             try {
                 val result = api.WinVerifyTrust(null, actionId, data.pointer)
+                verifyStatus = result
                 if (result == 0) {
-                    runCatching {
+                    val parsed = runCatching {
                         data.read()
-                        signer = readSignerIdentity(data)
+                        readSignerIdentity(data)
+                    }.getOrNull()
+                    if (parsed != null) {
+                        signer = parsed
+                    } else {
+                        failure = "signer"
                     }
+                } else {
+                    failure = "verify"
                 }
+            } catch (_: Throwable) {
+                failure = "verify_exception"
             } finally {
                 runCatching {
                     data.read()
@@ -778,9 +811,9 @@ object WindowsDiscordImageVerifier : DiscordImageVerifier {
             }
             // Keep the WINTRUST_FILE_INFO structure storage live through verification and state cleanup.
             runCatching { fileInfo.read() }
-            return signer
+            return AuthenticodeOutcome(signer, verifyStatus, failure)
         } catch (_: Throwable) {
-            return null
+            return AuthenticodeOutcome(null, null, "exception")
         } finally {
             releaseMemory(actionId)
             releaseMemory(pathMemory)

@@ -3278,18 +3278,50 @@ class WindowsDiscordRpcTest {
     @Test
     fun realWindowsAuthenticodeVerificationAcceptsKnownSignedExecutable() {
         if (!WindowsDiscordProbes.isWindows) return
-        val root = System.getenv("SystemRoot") ?: return
-        val candidates = listOf(
-            Path.of(root, "System32", "cmd.exe"),
-            Path.of(root, "System32", "notepad.exe"),
-            Path.of(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-        ).filter { Files.isRegularFile(it) }
-        var signer: DiscordSignerIdentity? = null
-        for (candidate in candidates) {
-            signer = WindowsDiscordImageVerifier.verifyAuthenticodeSignerForTest(candidate.toString())
-            if (signer != null) break
+        // Windows inbox binaries such as cmd.exe/notepad.exe are catalog-signed and intentionally fail the
+        // embedded-signature WinVerifyTrust path. Prefer the signed JDK launchers used to run this test, then
+        // other commonly embedded-signed runner executables, while keeping real native positive coverage.
+        val candidates = LinkedHashSet<Path>()
+        System.getProperty("java.home")?.trim()?.takeIf { it.isNotEmpty() }?.let { home ->
+            val bin = Path.of(home, "bin")
+            candidates += bin.resolve("java.exe")
+            candidates += bin.resolve("javaw.exe")
+            candidates += bin.resolve("javac.exe")
         }
-        val verified = assertNotNull(signer, "known signed Windows executable failed Authenticode verification")
+        System.getenv("ProgramFiles")?.trim()?.takeIf { it.isNotEmpty() }?.let { pf ->
+            val root = Path.of(pf)
+            candidates += root.resolve("PowerShell").resolve("7").resolve("pwsh.exe")
+            candidates += root.resolve("Git").resolve("cmd").resolve("git.exe")
+            candidates += root.resolve("Git").resolve("bin").resolve("git.exe")
+            candidates += root.resolve("nodejs").resolve("node.exe")
+            candidates += root.resolve("dotnet").resolve("dotnet.exe")
+        }
+        System.getenv("SystemRoot")?.trim()?.takeIf { it.isNotEmpty() }?.let { root ->
+            val win = Path.of(root)
+            candidates += win.resolve("explorer.exe")
+            candidates += win.resolve("System32").resolve("drivers").resolve("ntfs.sys")
+            candidates += win.resolve("System32").resolve("WindowsPowerShell").resolve("v1.0").resolve("powershell.exe")
+            candidates += win.resolve("System32").resolve("msiexec.exe")
+            candidates += win.resolve("System32").resolve("curl.exe")
+        }
+        val existing = candidates.filter { Files.isRegularFile(it) }
+        assertTrue(existing.isNotEmpty(), "no known embedded-signed executable candidate is available")
+        val attempts = ArrayList<String>()
+        var signer: DiscordSignerIdentity? = null
+        for (candidate in existing) {
+            val probe = WindowsDiscordImageVerifier.probeAuthenticodeForTest(candidate.toString())
+            val verified = probe.signer
+            if (verified != null) {
+                signer = verified
+                break
+            }
+            val status = probe.verifyStatus?.let { "0x" + Integer.toHexString(it) } ?: "none"
+            attempts += "${candidate.fileName}:status=$status,failure=${probe.failure}"
+        }
+        val verified = assertNotNull(
+            signer,
+            "known embedded-signed Windows executable failed Authenticode verification: ${attempts.joinToString("; ")}",
+        )
         assertTrue(verified.subject.isNotBlank())
         assertTrue(verified.issuer.isNotBlank())
         assertEquals(64, verified.certificateSha256.length)
