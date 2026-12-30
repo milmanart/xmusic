@@ -100,7 +100,7 @@ public static class XMusicShortcutIdentity {
         Guid iid = new Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99");
         IPropertyStore store;
         int hr = SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, flags, ref iid, out store);
-        if (hr != 0) return null;
+        if (hr < 0) return null;
         return store;
     }
     public static string LastFailure = "";
@@ -115,9 +115,9 @@ public static class XMusicShortcutIdentity {
             pv.p = Marshal.StringToCoTaskMemUni(appId);
             try {
                 int hr = store.SetValue(ref key, ref pv);
-                if (hr != 0) { LastFailure = "setvalue-0x" + hr.ToString("x8"); return false; }
+                if (hr < 0) { LastFailure = "setvalue-0x" + hr.ToString("x8"); return false; }
                 hr = store.Commit();
-                if (hr != 0) { LastFailure = "commit-0x" + hr.ToString("x8"); return false; }
+                if (hr < 0) { LastFailure = "commit-0x" + hr.ToString("x8"); return false; }
             } finally {
                 PropVariantClear(ref pv);
             }
@@ -138,7 +138,7 @@ public static class XMusicShortcutIdentity {
         PROPERTYKEY key = Key();
         PROPVARIANT pv;
         int hr = store.GetValue(ref key, out pv);
-        if (hr != 0) { LastFailure = "getvalue-0x" + hr.ToString("x8"); return false; }
+        if (hr < 0) { LastFailure = "getvalue-0x" + hr.ToString("x8"); return false; }
         try {
             if (pv.vt != 31 || pv.p == IntPtr.Zero) { LastFailure = "get-vt-" + pv.vt; return false; }
             value = Marshal.PtrToStringUni(pv.p);
