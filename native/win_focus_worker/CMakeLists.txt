@@ -16,6 +16,7 @@ add_library(focus_worker_core STATIC
 )
 target_include_directories(focus_worker_core PUBLIC include PRIVATE src)
 if(MSVC)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     target_compile_options(focus_worker_core PRIVATE /W3 /utf-8)
 else()
     target_compile_options(focus_worker_core PRIVATE -Wall -Wextra -Wpedantic)

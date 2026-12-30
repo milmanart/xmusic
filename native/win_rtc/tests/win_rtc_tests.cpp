@@ -282,12 +282,12 @@ void test_protocol_rejects_malformed_and_oversized() {
     // Frame cap and negotiated limits.
     std::vector<uint8_t> huge(kMaxFrameBody + 1, 0x30);
     REQUIRE(!decode_frame(huge.data(), huge.size(), kHardLimits, f, &err));
-    Limits small = kHardLimits;
-    small.max_xa_frame_bytes = 1024;
+    Limits small_limits = kHardLimits;
+    small_limits.max_xa_frame_bytes = 1024;
     std::vector<uint8_t> xa_1025(1025, 1);
     std::vector<uint8_t> body;
     REQUIRE(encode_frame(make_xa(xa_1025), kHardLimits, body, &err));
-    REQUIRE(!decode_frame(body.data(), body.size(), small, f, &err));
+    REQUIRE(!decode_frame(body.data(), body.size(), small_limits, f, &err));
 
     // Zero-length XA and oversized XA / XC.
     raw = {static_cast<uint8_t>(FrameType::XaData)};

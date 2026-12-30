@@ -728,10 +728,10 @@ static void test_inference_roundtrip_and_placement() {
 
 static void test_tensor_mismatches_and_queue_limits() {
     CoreFixture fixture;
-    Limits small;
-    small.max_slots = 1;
-    small.max_queue_depth = 1;
-    CHECK(fixture.accept_handshake({"separate", "cancel", "progress", "placement"}, small));
+    Limits small_limits;
+    small_limits.max_slots = 1;
+    small_limits.max_queue_depth = 1;
+    CHECK(fixture.accept_handshake({"separate", "cancel", "progress", "placement"}, small_limits));
     const std::string sha = fixture.model.sha;
     std::vector<int32_t> dims = {1, 4};
     std::vector<float> input = tensor_values(4);
