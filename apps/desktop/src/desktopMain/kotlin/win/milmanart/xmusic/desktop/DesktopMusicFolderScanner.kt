@@ -147,18 +147,26 @@ internal class DesktopMusicFolderScanner(
                 complete = false
                 continue
             }
+            val isRootDirectory = depth == 0 || FolderPathPolicy.samePath(directory, canonicalRoot)
             val names = try {
                 fs.listDirectory(directory)
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (_: FolderException) {
+            } catch (e: FolderException) {
+                if (isRootDirectory) throw e
                 complete = false
                 continue
             } catch (_: Exception) {
                 complete = false
                 continue
             }
-            if (names == null) continue
+            if (names == null) {
+                // Denied/inaccessible enumeration is never treated as an empty directory: a root failure fails
+                // the scan as unavailable, while a nested failure makes the index incomplete (no hybrid fallback).
+                if (isRootDirectory) throw FolderException(SaveIssue.IO)
+                complete = false
+                continue
+            }
             if (depth >= maxDepth) {
                 if (names.isNotEmpty()) complete = false
                 continue
@@ -286,6 +294,23 @@ internal class DesktopMusicFolderScanner(
             )
         }
         index
+    }
+
+    /** Cheap root accessibility revalidation without walking the tree (used before cached-index/hybrid paths). */
+    suspend fun validateRootAvailability(root: Path): Boolean = withContext(Dispatchers.IO) {
+        val forbidden = try {
+            forbiddenRoots()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        try {
+            fs.validateRoot(root, forbidden)
+            true
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun match(index: FolderIndex, song: Song): FolderMatch {

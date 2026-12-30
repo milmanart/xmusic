@@ -167,7 +167,7 @@ fun SharedTransitionScope.PlayerOverlay(
     onSongContextMenu: ((Song) -> Unit)? = null,
     onAccountSettings: (() -> Unit)? = null,
 ) {
-    val song = ui.current
+    val song = ui.current?.let { if (ui.queueContext == "downloads") it.copy(thumb = null) else it }
     val container = rememberSharedContentState("player")
     val cover = rememberSharedContentState("player-cover")
     AnimatedContent(
@@ -228,7 +228,7 @@ private fun SharedTransitionScope.CompactPlayerBar(
     modifier: Modifier = Modifier,
 ) {
     val x = LocalX.current
-    val song = ui.current
+    val song = ui.current?.let { if (ui.queueContext == "downloads") it.copy(thumb = null) else it }
     val p by player.progress.collectAsStateWithLifecycle()
     val frac = if (p.durationMs > 0) (p.positionMs.toFloat() / p.durationMs).coerceIn(0f, 1f) else 0f
     val barShape = RoundedCornerShape(20.dp)
@@ -350,7 +350,7 @@ private fun SharedTransitionScope.ExpandedPlayer(
     onAccountSettings: (() -> Unit)? = null,
 ) {
     val x = LocalX.current
-    val song = ui.current ?: return
+    val song = ui.current?.let { if (ui.queueContext == "downloads") it.copy(thumb = null) else it } ?: return
     val isCompact = LocalWindowLayout.current == WindowLayout.COMPACT
     // Real platform support (trackVideoAvailable / SubtitleTranslator.languages) stays the base condition; a
     // supplied capability snapshot can only hide a feature that the registry reports as not usable.
@@ -1435,7 +1435,7 @@ fun MiniPlayerBar(
     modifier: Modifier = Modifier,
 ) {
     val x = LocalX.current
-    val song = ui.current
+    val song = ui.current?.let { if (ui.queueContext == "downloads") it.copy(thumb = null) else it }
     var showVolumePopover by remember { mutableStateOf(false) }
     AnimatedVisibility(
         visible = song != null,

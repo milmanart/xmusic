@@ -429,6 +429,7 @@ class DesktopFolderImportTest {
         val copyCalls = AtomicInteger()
         @Volatile var validateFailure: FolderException? = null
         @Volatile var partialDirectories: Set<String> = emptySet()
+        @Volatile var deniedDirectories: Set<String> = emptySet()
         @Volatile var copyStarted: CompletableDeferred<Unit>? = null
         @Volatile var copyGate: CountDownLatch? = null
         @Volatile var copyFailure: FolderException? = null
@@ -473,6 +474,7 @@ class DesktopFolderImportTest {
             val (root, files) = locate(directory) ?: return null
             val rel = relative(root, directory)
             if (rel in partialDirectories) throw FolderException(SaveIssue.IO)
+            if (rel in deniedDirectories) return null
             val prefix = if (rel.isEmpty()) "" else "$rel/"
             val names = LinkedHashSet<String>()
             for (key in files.keys) {
@@ -578,6 +580,62 @@ class DesktopFolderImportTest {
             store.awaitIdle()
             assertTrue(store.state.value.saved.isEmpty())
             assertEquals(0, downloader.calls, "lost permission never falls back to the network")
+        } finally {
+            store.closeAndJoin()
+            deleteRecursively(profile)
+        }
+    }
+
+    @Test
+    fun deniedRootListingFailsScanAsUnavailableAndNeverFallsBack() = runBlocking<Unit> {
+        val root = fakeFolderPath("DeniedLibrary")
+        val fs = FakeMusicFs(mapOf(root to mapOf("song.wav" to wavBytes("song"))))
+        fs.deniedDirectories = setOf("")
+        val downloader = RecordingDownloader()
+        val profile = tempDir()
+        val store = store(profile, downloader, scanner = scanner(fs))
+        try {
+            assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+            store.selectMusicFolder(root)
+            store.awaitIdle()
+            assertEquals(FolderStatus.UNAVAILABLE, store.state.value.folder.status)
+            assertEquals(SaveIssue.IO, store.state.value.folder.issue)
+            store.setFolderNetworkFallback(true)
+            store.awaitIdle()
+            store.save(listOf(Song("song", "Song")))
+            store.awaitIdle()
+            assertTrue(store.state.value.saved.isEmpty())
+            assertEquals(0, downloader.calls, "denied root enumeration must never use hybrid fallback")
+        } finally {
+            store.closeAndJoin()
+            deleteRecursively(profile)
+        }
+    }
+
+    @Test
+    fun unpluggedRootWithFreshIndexIsRevalidatedBeforeHybridFallbackWithoutRescan() = runBlocking<Unit> {
+        val root = fakeFolderPath("UnplugLibrary")
+        val fs = FakeMusicFs(mapOf(root to mapOf("song.wav" to wavBytes("song"))))
+        val downloader = RecordingDownloader()
+        val profile = tempDir()
+        val store = store(profile, downloader, scanner = scanner(fs))
+        try {
+            assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+            store.selectMusicFolder(root)
+            store.awaitIdle()
+            assertEquals(FolderStatus.READY, store.state.value.folder.status)
+            store.setFolderNetworkFallback(true)
+            store.awaitIdle()
+            assertTrue(store.state.value.folder.networkFallback)
+
+            // The drive disappears while the freshly scanned index remains cached and no rescan runs.
+            fs.roots.remove(root)
+            store.save(listOf(Song("missing", "Missing")))
+            store.awaitIdle()
+            assertTrue(store.state.value.saved.isEmpty())
+            assertEquals(0, downloader.calls, "unplugged drive must never fall back to the network")
+            assertEquals(FolderStatus.UNAVAILABLE, store.state.value.folder.status)
+            assertEquals(SaveIssue.IO, store.state.value.folder.issue)
         } finally {
             store.closeAndJoin()
             deleteRecursively(profile)

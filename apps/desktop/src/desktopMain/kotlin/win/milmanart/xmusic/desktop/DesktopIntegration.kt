@@ -331,7 +331,8 @@ fun mediaSessionState(ui: PlayerUi, progress: Progress): MediaSessionState? {
         positionMs = position / 1000L * 1000L,
         durationMs = duration,
         videoId = song.videoId,
-        artworkUrl = song.thumb,
+        // Downloads-context playback never exposes a remote artwork URL to the OS media session.
+        artworkUrl = if (ui.queueContext == "downloads") null else song.thumb,
         canNext = canGoNext(ui),
     )
 }

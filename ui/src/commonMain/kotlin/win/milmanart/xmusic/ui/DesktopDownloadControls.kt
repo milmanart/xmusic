@@ -118,18 +118,27 @@ private fun DesktopSmartDownloadsCard(downloads: Downloads, offline: win.milmana
     val committedMib = smartTargetMiB(offline.maxBytes)
     var sliderMib by remember { mutableIntStateOf(committedMib) }
     var dragging by remember { mutableStateOf(false) }
+    // Last request that has not yet reconciled with the authoritative store snapshot (delayed/rejected write).
+    var pendingRequestMib by remember { mutableStateOf<Int?>(null) }
     // The store snapshot is authoritative whenever the user is not dragging: delayed, rejected or superseded
     // writes always reconcile back to the committed value (and follow later external changes).
     LaunchedEffect(committedMib, dragging) {
         if (!dragging) sliderMib = committedMib
+        val pending = pendingRequestMib
+        if (pending != null && smartTargetBytes(pending) == offline.maxBytes) pendingRequestMib = null
     }
     fun commitTargetMiB(raw: Int) {
         val clamped = clampSmartTargetMiB(raw)
         val bytes = smartTargetBytes(clamped)
-        if (bytes == offline.maxBytes) {
+        val pending = pendingRequestMib
+        // Only a genuinely unchanged selection is a no-op; matching the still-committed value while a different
+        // request is pending is a deliberate reversal and must supersede that pending write.
+        val unchanged = bytes == offline.maxBytes && (pending == null || smartTargetBytes(pending) == bytes)
+        if (unchanged) {
             if (!dragging) sliderMib = committedMib
             return
         }
+        pendingRequestMib = clamped
         Telemetry.log(
             "download_limit_set",
             source = "DOWNLOADS",

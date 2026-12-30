@@ -420,6 +420,7 @@ internal class DesktopAudioSettings(
                     PREF_EQ_PRESET to profile.effectivePresetId,
                     PREF_EQ_CUSTOM to formatGains(profile.customGains),
                 ),
+                applyInMemoryOnFailure = true,
             )
             val notice = if (wasPersisted) null else eqNotSavedMessage()
             confirmedProfile = profile

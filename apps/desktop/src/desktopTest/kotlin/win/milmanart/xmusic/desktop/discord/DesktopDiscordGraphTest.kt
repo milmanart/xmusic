@@ -14,6 +14,8 @@ import win.milmanart.xmusic.audio.EngineEvent
 import win.milmanart.xmusic.audio.EngineStatus
 import win.milmanart.xmusic.audio.PlayState
 import win.milmanart.xmusic.desktop.DesktopConnectConfig
+import win.milmanart.xmusic.desktop.DesktopFolderPicker
+import win.milmanart.xmusic.desktop.DesktopFolderPickerRequest
 import win.milmanart.xmusic.desktop.DesktopGraph
 import win.milmanart.xmusic.desktop.DesktopIntegration
 import win.milmanart.xmusic.desktop.DesktopJsSolver
@@ -254,6 +256,31 @@ class DesktopDiscordGraphTest {
         }
     }
 
+    private class FakeFolderPickerRequest : DesktopFolderPickerRequest {
+        @Volatile var active = true
+        @Volatile var cancelled = false
+        val cancelCalls = AtomicInteger()
+        override val isActive: Boolean get() = active
+        override fun cancel() {
+            cancelCalls.incrementAndGet()
+            cancelled = true
+            active = false
+        }
+    }
+
+    private class FakeFolderPicker : DesktopFolderPicker {
+        val requests = Collections.synchronizedList(ArrayList<FakeFolderPickerRequest>())
+        @Volatile var callback: ((Path?) -> Unit)? = null
+        @Volatile var beforeReturn: (() -> Unit)? = null
+        override fun open(title: String, onResult: (Path?) -> Unit): DesktopFolderPickerRequest? {
+            callback = onResult
+            val request = FakeFolderPickerRequest()
+            requests.add(request)
+            beforeReturn?.invoke()
+            return request
+        }
+    }
+
     private class FakeEngine : AudioEngine {
         override val version: String = "discord-test-engine"
         override fun createTrack(contentLength: Long, indexEnd: Long): AudioTrack = error("no audio")
@@ -321,6 +348,7 @@ class DesktopDiscordGraphTest {
         scannerCheckouts: MutableList<Path?>? = null,
         clock: DiscordClock = FixedClock(),
         ioDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
+        folderPicker: DesktopFolderPicker? = null,
     ): DesktopDiscordService {
         val fs = RealDiscordFileSystem()
         val roots = DiscordRoots(
@@ -347,6 +375,7 @@ class DesktopDiscordGraphTest {
             runtimeAvailable = true,
             externalScope = null,
             ioDispatcher = ioDispatcher,
+            folderPicker = folderPicker,
         )
     }
 
@@ -1801,6 +1830,103 @@ class DesktopDiscordGraphTest {
                 release1.countDown()
                 release2.countDown()
                 serviceWithPicker.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun asyncCheckoutPickerClearRejectsDelayedSelection() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val checkout = createCheckout(base, "checkout-delayed-clear").toRealPath()
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val picker = FakeFolderPicker()
+            val service = newService(profile, prefs, folderPicker = picker)
+            try {
+                service.chooseVencordCheckout()
+                val request = picker.requests.single()
+                assertTrue(request.isActive)
+                service.clearVencordCheckout()
+                assertNull(service.state.value.checkoutDisplayName)
+                picker.callback?.invoke(checkout)
+                assertNull(
+                    service.state.value.checkoutDisplayName,
+                    "delayed picker selection after checkout clear must be ignored",
+                )
+                assertNull(prefs.get(DesktopDiscordService.KEY_VENCORD_CHECKOUT))
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun asyncCheckoutPickerCloseCancelsRequestAndRejectsLateSelection() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val checkout = createCheckout(base, "checkout-late-close").toRealPath()
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val picker = FakeFolderPicker()
+            val service = newService(profile, prefs, folderPicker = picker)
+            try {
+                service.chooseVencordCheckout()
+                val request = picker.requests.single()
+                assertFalse(request.cancelled)
+                service.close()
+                assertTrue(request.cancelled, "close must cancel the active checkout picker request")
+                picker.callback?.invoke(checkout)
+                assertNull(service.state.value.checkoutDisplayName)
+                assertNull(prefs.get(DesktopDiscordService.KEY_VENCORD_CHECKOUT))
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun asyncCheckoutPickerCloseDuringOpenCancelsUnregisteredRequest() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val picker = FakeFolderPicker().apply {
+                beforeReturn = {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    Unit
+                }
+            }
+            val service = newService(profile, prefs, folderPicker = picker)
+            try {
+                val chooser = Thread { service.chooseVencordCheckout() }
+                chooser.start()
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                val closer = Thread { runBlocking { service.close() } }
+                closer.start()
+                release.countDown()
+                chooser.join(5_000)
+                closer.join(5_000)
+                val request = picker.requests.single()
+                assertTrue(request.cancelled, "close must cancel a picker request rejected before registration")
+                assertFalse(request.isActive)
+                assertNull(service.state.value.checkoutDisplayName)
+                assertNull(prefs.get(DesktopDiscordService.KEY_VENCORD_CHECKOUT))
+            } finally {
+                release.countDown()
+                service.close()
             }
         } finally {
             deleteRecursively(base)

@@ -264,6 +264,51 @@ class FilePrefsTest {
     }
 
     @Test
+    fun putBatchIsTransactionalOnFailedWriteAndPendingFailClosedSurvivesNextFlush() {
+        val dir = tempDir()
+        try {
+            val file = dir.resolve("prefs.json")
+            val prefs = FilePrefs(file)
+            prefs.put("consent", "0")
+            prefs.put("other", "keep")
+            var fail = true
+            prefs.writeFailureForTest = { fail }
+
+            // A failed batch never mutates the in-memory map and is not resurrected by a later write/flush.
+            assertFalse(prefs.putBatch(mapOf("consent" to "1", "added" to "x")))
+            assertEquals("0", prefs.get("consent"))
+            assertNull(prefs.get("added"))
+            assertEquals("0", FilePrefs(file).get("consent"))
+            fail = false
+            assertTrue(prefs.flush())
+            assertEquals("0", FilePrefs(file).get("consent"))
+            assertNull(FilePrefs(file).get("added"))
+
+            // Failed withdrawal keeps the durable value visible while queuing a fail-closed revocation.
+            prefs.put("consent", "1")
+            fail = true
+            assertFalse(prefs.putBatch(mapOf("consent" to "0")))
+            assertEquals("1", prefs.get("consent"))
+            prefs.stageFailClosed("consent", "0")
+            assertTrue(prefs.hasPendingFailClosed("consent"))
+            // Even an unrelated failed write leaves both durable view and pending revocation intact.
+            assertFalse(prefs.putBatch(mapOf("other" to "later")))
+            assertEquals("1", prefs.get("consent"))
+            assertEquals("keep", prefs.get("other"))
+            assertTrue(prefs.hasPendingFailClosed("consent"))
+            // Once writes recover, the next flush persists the revocation and never the stale grant.
+            fail = false
+            assertTrue(prefs.flush())
+            assertFalse(prefs.hasPendingFailClosed("consent"))
+            assertEquals("0", prefs.get("consent"))
+            assertEquals("0", FilePrefs(file).get("consent"))
+            assertEquals("keep", FilePrefs(file).get("other"))
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
     fun secretLikeKeysAreRejectedAndNeverWritten() {
         val dir = tempDir()
         try {

@@ -29,7 +29,6 @@ import win.milmanart.xmusic.innertube.StreamInfo
 import win.milmanart.xmusic.player.FolderStatus
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.Player
-import win.milmanart.xmusic.player.ResumePoint
 import java.io.File
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.InvocationTargetException
@@ -198,6 +197,8 @@ class DesktopOfflineEndToEndTest {
         private val lock = Any()
         @Volatile var lastTrack: AudioTrack? = null
             private set
+        @Volatile var lastStartSample: Long = -1L
+            private set
         @Volatile private var state: PlayState = PlayState.STOPPED
         @Volatile private var trackId: Long = 0L
         private var baseCursor: Long = 0L
@@ -242,7 +243,8 @@ class DesktopOfflineEndToEndTest {
                     synchronized(lock) {
                         lastTrack = track
                         trackId = track?.id ?: 0L
-                        baseCursor = (args[1] as Number).toLong().coerceAtLeast(0L)
+                        lastStartSample = (args[1] as Number).toLong().coerceAtLeast(0L)
+                        baseCursor = lastStartSample
                         baseNanos = System.nanoTime()
                         if (track == null) {
                             state = PlayState.STOPPED
@@ -383,9 +385,31 @@ class DesktopOfflineEndToEndTest {
         playerConfigurator = { player -> guard.install(player) },
     )
 
-    private fun readPcm(track: AudioTrack, frames: Int = 480): Int {
+    private fun readPcm(track: AudioTrack, frames: Int = 480, offset: Long = 0L): Int {
         val pcm = ShortArray(frames * 2)
-        return track.origRead(0, pcm, frames)
+        return track.origRead(offset, pcm, frames)
+    }
+
+    private fun assertNoReaderLeasesOrDeferredCacheFiles(graph: DesktopGraph, profile: Path) {
+        val downloads = graph.downloads
+        assertTrue(
+            (fieldOf(downloads, "activeHandles") as Map<*, *>).isEmpty(),
+            "shutdown must close every offline reader lease",
+        )
+        assertTrue((fieldOf(downloads, "pendingReplace") as Map<*, *>).isEmpty(), "deferred replacements remain")
+        assertTrue((fieldOf(downloads, "pendingDelete") as Map<*, *>).isEmpty(), "deferred deletes remain")
+        assertTrue((fieldOf(downloads, "pendingTrash") as Collection<*>).isEmpty(), "deferred trash remains")
+        assertTrue((fieldOf(downloads, "ownedParts") as Collection<*>).isEmpty(), "owned parts remain")
+        val dir = profile.resolve("downloads")
+        if (Files.isDirectory(dir)) {
+            val leftovers = Files.list(dir).use { stream ->
+                stream.map { it.fileName.toString() }.filter { name ->
+                    name.endsWith(".part") || name.endsWith(".remove") ||
+                        name.endsWith(".rollback") || name.endsWith(".tmp")
+                }.toList()
+            }
+            assertTrue(leftovers.isEmpty(), "deferred cache files remain after shutdown: $leftovers")
+        }
     }
 
     @Test
@@ -461,8 +485,10 @@ class DesktopOfflineEndToEndTest {
                 val file = libraryRoot.resolve(spec.fileName)
                 spec.videoId to (Files.readAllBytes(file) to Files.getLastModifiedTime(file))
             }
+            val libraryDisplayName = libraryRoot.toRealPath().fileName.toString()
 
             val guard1 = NetworkGuard()
+            var shutdownPositionMs = 0L
             try {
                 guard1.client.get("https://offline.invalid/guard-probe")
             } catch (_: Throwable) {
@@ -491,7 +517,7 @@ class DesktopOfflineEndToEndTest {
                 graph1.selectMusicFolder(libraryRoot)
                 assertTrue(awaitTrue {
                     val snapshot = graph1.folderSnapshot.value
-                    snapshot.folder.status == FolderStatus.READY && snapshot.folder.name == libraryRoot.toRealPath().fileName.toString()
+                    snapshot.folder.status == FolderStatus.READY && snapshot.folder.name == libraryDisplayName
                 })
                 graph1.downloads.save(songs)
                 graph1.downloads.awaitIdle()
@@ -559,14 +585,33 @@ class DesktopOfflineEndToEndTest {
                         },
                         "${spec.videoId} seek did not reach ${targetMs}ms: ${seam1.seekSamples.get()} / ${graph1.player.progress.value.positionMs}",
                     )
+                    // Verify real decoded output at the post-seek sample position, not just the simulated cursor.
+                    val postSeekPcm = ShortArray(960)
+                    val postSeekSample = targetMs * 48L
+                    assertTrue(
+                        awaitTrue {
+                            val got = track.origRead(postSeekSample, postSeekPcm, 480)
+                            got > 0 && (spec.silent || postSeekPcm.any { it != 0.toShort() })
+                        },
+                        "${spec.videoId} post-seek decoded output failed: ${track.info()}",
+                    )
                     graph1.player.pause()
                     assertTrue(awaitTrue { !graph1.player.ui.value.wantPlay })
+                    assertTrue(awaitTrue { seam1.engine.status().state == PlayState.PAUSED })
                     guard1.assertNoNetwork()
                     assertTrue(graph1.yt.playbackDiagnostics().isBlank(), "no resolver diagnostics: ${graph1.yt.playbackDiagnostics()}")
                 }
                 assertNotNull(fieldOf(graph1.player, "offload"), "desktop graph attaches local Focus offload even without Connect")
                 assertTrue(graph1.player.ui.value.queue.all { it.thumb == null })
                 assertEquals(0L, partCount(profile))
+
+                // Preserve the real nonzero shutdown point written by graph shutdown (never a synthetic zero record).
+                val lastSpec = specs.last()
+                val shutdownPoint = assertNotNull(graph1.player.resumePoint(), "resume point before shutdown")
+                assertEquals("downloads", shutdownPoint.context)
+                assertEquals(listOf(lastSpec.videoId), shutdownPoint.queue.map { it.videoId })
+                assertTrue(shutdownPoint.positionMs > 0L, "shutdown point must be nonzero: ${shutdownPoint.positionMs}")
+                shutdownPositionMs = shutdownPoint.positionMs
             } finally {
                 assertTrue(graph1.shutdown())
             }
@@ -574,20 +619,15 @@ class DesktopOfflineEndToEndTest {
             assertTrue(seam1.isClosed)
             assertEquals(0L, partCount(profile))
             assertTrue(Files.exists(profile.resolve("downloads/index.json")))
+            assertNoReaderLeasesOrDeferredCacheFiles(graph1, profile)
 
-            // Seed a paused downloads-context resume record WITH remote thumb URLs to prove graph restoration strips
-            // artwork before parking the queue. Network guards are installed before graph2 creation.
-            DesktopResume.saveAuto(
-                FilePrefs(profile.resolve("prefs.json")),
-                ResumePoint(
-                    queue = songs,
-                    index = 0,
-                    positionMs = 0L,
-                    playing = false,
-                    context = "downloads",
-                ),
-            )
-            assertTrue(Files.readString(profile.resolve("prefs.json")).contains("offline.invalid"))
+            // Detach the source audio from the configured folder before restart: cached copies must stand alone.
+            val detachedSource = Files.createDirectories(base.resolve("detached-source"))
+            for (spec in specs) {
+                val source = libraryRoot.resolve(spec.fileName)
+                Files.move(source, detachedSource.resolve(spec.fileName))
+                assertFalse(Files.exists(source), "${spec.fileName} source must be detached before restart")
+            }
 
             val guard2 = NetworkGuard()
             val seam2 = NativePlaybackSeam()
@@ -597,39 +637,52 @@ class DesktopOfflineEndToEndTest {
                 graph2.downloads.awaitIdle()
                 assertTrue(awaitTrue {
                     val snapshot = graph2.folderSnapshot.value
-                    snapshot.folder.status == FolderStatus.READY &&
-                        snapshot.folder.name == libraryRoot.toRealPath().fileName.toString()
+                    snapshot.folder.status == FolderStatus.READY && snapshot.folder.name == libraryDisplayName
                 })
+                val lastVideoId = specs.last().videoId
                 assertTrue(
                     awaitTrue {
                         val ui = graph2.player.ui.value
-                        ui.queueContext == "downloads" && ui.queue.size == specs.size &&
-                            ui.current?.videoId == "webm-fixture"
+                        ui.queueContext == "downloads" && ui.queue.size == 1 &&
+                            ui.current?.videoId == lastVideoId &&
+                            graph2.player.progress.value.positionMs == shutdownPositionMs
                     },
-                    "paused downloads queue must restore on restart",
+                    "paused downloads queue must restore the actual shutdown point: ${graph2.player.ui.value} / " +
+                        "${graph2.player.progress.value.positionMs} vs $shutdownPositionMs",
                 )
                 val restoredUi = graph2.player.ui.value
                 assertFalse(restoredUi.wantPlay, "restored playback stays paused")
+                assertTrue(shutdownPositionMs > 0L)
                 assertTrue(
                     restoredUi.queue.all { it.thumb == null },
                     "restored downloads queue must drop thumbnail URLs: ${restoredUi.queue.map { it.thumb }}",
                 )
                 guard2.assertNoNetwork()
 
-                // Play again from the restored queue with guards installed before creation.
-                graph2.player.playQueue(restoredUi.queue, 0, context = "downloads")
+                // Resume the actual nonzero point rather than replaying a fresh queue from zero.
+                graph2.player.play()
                 assertTrue(
                     awaitTrue {
                         val ui = graph2.player.ui.value
-                        ui.current?.videoId == "webm-fixture" && ui.load == Load.Idle && ui.playing
+                        ui.current?.videoId == lastVideoId && ui.load == Load.Idle && ui.playing
                     },
                 )
-                awaitTrackReady(seam2, "webm-fixture")
+                val resumedTrack = awaitTrackReady(seam2, lastVideoId)
+                val resumeSample = shutdownPositionMs * 48L
+                assertTrue(
+                    awaitTrue { readPcm(resumedTrack, offset = resumeSample) > 0 },
+                    "$lastVideoId produced no decoded PCM at resumed sample $resumeSample: ${resumedTrack.info()}",
+                )
+                assertEquals(
+                    shutdownPositionMs * 48L,
+                    seam2.lastStartSample,
+                    "resume must start the local track at the preserved nonzero position",
+                )
                 guard2.assertNoNetwork()
                 graph2.player.pause()
                 assertTrue(awaitTrue { !graph2.player.ui.value.wantPlay })
 
-                // Cleanup: remove all cached rows, leave no parts, and persist no artwork URLs.
+                // Cleanup: remove all cached rows (including the still-open reader), leave no parts/leases/deferred files.
                 for (song in songs) graph2.downloads.remove(song.videoId)
                 graph2.downloads.awaitIdle()
                 assertTrue(graph2.downloads.state.value.saved.isEmpty())
@@ -641,6 +694,11 @@ class DesktopOfflineEndToEndTest {
             guard2.assertNoNetwork()
             assertTrue(seam2.isClosed)
             assertEquals(0L, partCount(profile))
+            assertNoReaderLeasesOrDeferredCacheFiles(graph2, profile)
+            val audioFilesLeft = Files.list(profile.resolve("downloads")).use { stream ->
+                stream.filter { it.fileName.toString().endsWith(".audio") }.count()
+            }
+            assertEquals(0L, audioFilesLeft, "removed download files must be gone after shutdown")
             val finalPrefs = Files.readString(profile.resolve("prefs.json"))
             assertFalse(finalPrefs.contains("offline.invalid"), "resume prefs retain no artwork URL")
         } finally {

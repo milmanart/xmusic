@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.AudioTrack
 import win.milmanart.xmusic.audio.EngineEvent
@@ -21,11 +22,14 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.FolderState
 import win.milmanart.xmusic.player.FolderStatus
+import win.milmanart.xmusic.player.SaveIssue
 import java.awt.Component
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.JDialog
@@ -122,6 +126,7 @@ class DesktopMusicFolderGraphTest {
         profile: Path,
         protector: SecretProtector? = FakeProtector(),
         smoke: Boolean = false,
+        scanner: DesktopMusicFolderScanner? = null,
     ): DesktopGraph = DesktopGraph.create(
         profileDir = profile,
         audioEngineFactory = { FakeEngine() },
@@ -130,6 +135,7 @@ class DesktopMusicFolderGraphTest {
         youtubeSecretsFactory = { FakeSecretStore() },
         innerTubeFactory = { http, prefs, solver -> InnerTube(http, prefs, solver) },
         folderSecretProtector = protector,
+        folderScanner = scanner,
         smoke = smoke,
     )
 
@@ -255,6 +261,242 @@ class DesktopMusicFolderGraphTest {
             assertFalse(next.isActive)
             assertEquals(listOf<Path?>(root), nextResults)
         } finally {
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun pickerCancellationWinsAgainstQueuedApprovalAndRejectsBeforeDialogCreation() {
+        val root = tempDir("xmusic-picker-queued-")
+        try {
+            val tasks = ArrayDeque<() -> Unit>()
+            val dialogs = mutableListOf<FakeDialog>()
+            val picker = SwingDesktopFolderPicker(
+                headless = { false },
+                onEdt = { task -> tasks.addLast(task) },
+                dialogFactory = { FakeDialog().also { dialogs.add(it) } },
+            )
+
+            // Cancellation before the queued creation task runs prevents the dialog from ever being created.
+            val firstResults = mutableListOf<Path?>()
+            val first = assertNotNull(picker.open("First") { firstResults.add(it) })
+            assertTrue(first.isActive)
+            first.cancel()
+            first.cancel()
+            assertFalse(first.isActive)
+            assertEquals(0, dialogs.size)
+            while (tasks.isNotEmpty()) tasks.removeFirst().invoke()
+            assertEquals(0, dialogs.size)
+            assertEquals(listOf<Path?>(null), firstResults)
+
+            // Queued approval after cancel must not deliver a path; the guard is released only after dismissal.
+            val secondResults = mutableListOf<Path?>()
+            val second = assertNotNull(picker.open("Second") { secondResults.add(it) })
+            assertTrue(tasks.isNotEmpty())
+            tasks.removeFirst().invoke()
+            val dialog = dialogs.single()
+            assertEquals(1, dialog.shows.get())
+            second.cancel()
+            assertFalse(second.isActive)
+            dialog.complete(root)
+            assertEquals(emptyList(), secondResults, "approval after cancel must not deliver a path")
+            assertNull(picker.open("Duplicate") { }, "guard stays held until queued dismissal finishes")
+            while (tasks.isNotEmpty()) tasks.removeFirst().invoke()
+            assertEquals(1, dialog.dismissals.get(), "cancellation dismisses the owned dialog exactly once")
+            assertEquals(listOf<Path?>(null), secondResults)
+
+            // Guard is released after dismissal; a fresh request completes normally.
+            val thirdResults = mutableListOf<Path?>()
+            val third = assertNotNull(picker.open("Third") { thirdResults.add(it) })
+            tasks.removeFirst().invoke()
+            dialogs.last().complete(root)
+            assertFalse(third.isActive)
+            assertEquals(listOf<Path?>(root), thirdResults)
+        } finally {
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun pickerConcurrentCancelAndCompletionDeliverExactlyOneTerminalResult() {
+        val root = tempDir("xmusic-picker-race-")
+        try {
+            val dialogs = mutableListOf<FakeDialog>()
+            val picker = SwingDesktopFolderPicker(
+                headless = { false },
+                onEdt = { it() },
+                dialogFactory = { FakeDialog().also { dialogs.add(it) } },
+            )
+            repeat(50) {
+                val results = CopyOnWriteArrayList<Path?>()
+                val request = assertNotNull(picker.open("Race") { results.add(it) })
+                val dialog = dialogs.last()
+                val start = CountDownLatch(1)
+                val cancelThread = Thread {
+                    start.await(5, TimeUnit.SECONDS)
+                    request.cancel()
+                }
+                val completeThread = Thread {
+                    start.await(5, TimeUnit.SECONDS)
+                    dialog.complete(root)
+                }
+                cancelThread.start()
+                completeThread.start()
+                start.countDown()
+                cancelThread.join(5_000)
+                completeThread.join(5_000)
+                assertFalse(request.isActive)
+                assertEquals(1, results.size, "cancel/complete race must invoke the callback exactly once: $results")
+                // Let any queued cancellation dismissal finish before the next iteration.
+                assertNotNull(picker.open("Probe") { })
+                dialogs.last().complete(null)
+            }
+        } finally {
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun slowReplacePublishesTransitionalRootRejectsStaleCommandsAndRevokesWithoutWaitingForTransfers() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-transition-profile-")
+        val rootA = tempDir("xmusic-folder-transition-a-")
+        val rootB = tempDir("xmusic-folder-transition-b-")
+        val listEntered = CompletableDeferred<Unit>()
+        val listRelease = CountDownLatch(1)
+        val copyEntered = CompletableDeferred<Unit>()
+        var copyGate: CountDownLatch? = null
+        var blockListB = true
+        val baseFs = WindowsMusicFileAccess()
+        val scanner = DesktopMusicFolderScanner(
+            fs = object : MusicFileSystem by baseFs {
+                override fun listDirectory(directory: Path): List<String>? {
+                    if (blockListB && FolderPathPolicy.samePath(directory, rootB.toRealPath())) {
+                        listEntered.complete(Unit)
+                        listRelease.await(10, TimeUnit.SECONDS)
+                    }
+                    return baseFs.listDirectory(directory)
+                }
+
+                override fun copyVerified(
+                    validatedRoot: ValidatedRoot,
+                    directoryStamps: Map<String, FileStamp>,
+                    sourcePath: Path,
+                    expectedFileStamp: FileStamp,
+                    part: Path,
+                    limit: Long,
+                    freeSpace: (Path) -> Long,
+                    stillCurrent: () -> Boolean,
+                    checkCancelled: () -> Unit,
+                ): Long {
+                    copyEntered.complete(Unit)
+                    copyGate?.await(10, TimeUnit.SECONDS)
+                    return baseFs.copyVerified(
+                        validatedRoot, directoryStamps, sourcePath, expectedFileStamp, part, limit, freeSpace,
+                        stillCurrent, checkCancelled,
+                    )
+                }
+            },
+            forbiddenRoots = { emptyList() },
+        )
+        val graph = createGraph(profile, protector = FakeProtector(), scanner = scanner)
+        try {
+            Files.write(rootA.resolve("a.webm"), webmBytes("a"))
+            Files.write(rootB.resolve("b.webm"), webmBytes("b"))
+            val nameA = rootA.toRealPath().fileName.toString()
+            val nameB = rootB.toRealPath().fileName.toString()
+            assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+            graph.selectMusicFolder(rootA)
+            assertTrue(awaitTrue {
+                val f = graph.folderSnapshot.value.folder
+                f.status == FolderStatus.READY && f.name == nameA
+            })
+            val genA = graph.folderSnapshot.value.generation
+            assertTrue(genA > 0L)
+
+            val selecting = launch { graph.selectMusicFolder(rootB) }
+            listEntered.await()
+            assertTrue(
+                awaitTrue {
+                    val f = graph.folderSnapshot.value.folder
+                    f.status == FolderStatus.SCANNING && f.name == nameB
+                },
+                "transitional root B must be published immediately, not hidden behind root A",
+            )
+            val transitional = graph.folderSnapshot.value
+            assertTrue(transitional.generation > genA)
+
+            // A grant bound to the previously displayed root A generation is rejected.
+            graph.setFolderNetworkFallback(true, expectedGeneration = genA)
+            assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+
+            // A command bound to the displayed root B generation applies to B during the slow scan.
+            graph.setFolderNetworkFallback(true, expectedGeneration = transitional.generation)
+            assertTrue(awaitTrue { graph.folderSnapshot.value.folder.networkFallback })
+
+            blockListB = false
+            listRelease.countDown()
+            selecting.join()
+            assertTrue(awaitTrue {
+                val f = graph.folderSnapshot.value.folder
+                f.status == FolderStatus.READY && f.name == nameB
+            })
+            assertTrue(graph.folderSnapshot.value.folder.networkFallback)
+            val genB = graph.folderSnapshot.value.generation
+
+            // A blocked transfer must not delay withdrawal: effective revocation and durable "0" apply immediately.
+            val copyRelease = CountDownLatch(1)
+            copyGate = copyRelease
+            graph.downloads.save(listOf(Song("b", "B")))
+            copyEntered.await()
+            withTimeout(3_000L) {
+                graph.setFolderNetworkFallback(false, expectedGeneration = genB)
+            }
+            assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+            assertEquals("0", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+            copyRelease.countDown()
+            graph.downloads.awaitIdle()
+        } finally {
+            listRelease.countDown()
+            copyGate?.countDown()
+            runCatching { graph.shutdownBlocking() }
+            deleteRecursively(profile)
+            deleteRecursively(rootA)
+            deleteRecursively(rootB)
+        }
+    }
+
+    @Test
+    fun staleOrClosedFolderSelectionNeverCommits() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-selection-token-")
+        val root = tempDir("xmusic-folder-selection-root-")
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            val graph = createGraph(profile)
+            var snapshotBeforeClose: DesktopFolderSnapshot? = null
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.downloads.awaitIdle()
+                val token = graph.folderSelectionToken()
+                // Disconnect/close invalidates the picker epoch before the delayed IO selection runs.
+                graph.invalidateFolderSelection()
+                graph.selectMusicFolder(root, selectionToken = token)
+                val ignored = graph.folderSnapshot.value
+                assertEquals(FolderStatus.NONE, ignored.folder.status)
+                assertNull(ignored.folder.name)
+                assertNull(graph.downloads.state.value.folder.name)
+
+                val liveToken = graph.folderSelectionToken()
+                val existing = graph.folderSnapshot.value.generation
+                graph.selectMusicFolder(root, expectedGeneration = existing, selectionToken = liveToken)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                snapshotBeforeClose = graph.folderSnapshot.value
+            } finally {
+                assertTrue(graph.shutdown())
+            }
+            graph.selectMusicFolder(root)
+            assertEquals(snapshotBeforeClose, graph.folderSnapshot.value, "selection after shutdown must be ignored")
+        } finally {
+            deleteRecursively(profile)
             deleteRecursively(root)
         }
     }
@@ -512,6 +754,115 @@ class DesktopMusicFolderGraphTest {
                 })
                 assertFalse(restarted.folderSnapshot.value.sessionOnly)
                 assertNull(restarted.folderSnapshot.value.notice)
+            } finally {
+                assertTrue(restarted.shutdown())
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
+    private fun filePrefsOf(graph: DesktopGraph): FilePrefs {
+        val field = DesktopGraph::class.java.getDeclaredField("prefs")
+        field.isAccessible = true
+        return field.get(graph) as FilePrefs
+    }
+
+    @Test
+    fun unpluggedRootWithFreshIndexDegradesOfflineDownloadsBeforeAnyHybridFallback() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-unplug-profile-")
+        val root = tempDir("xmusic-folder-unplug-root-")
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            val graph = createGraph(profile)
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                graph.setFolderNetworkFallback(true)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.networkFallback })
+                assertTrue(awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Ready })
+
+                // Remove the source without rescanning: the cached index is fresh but the root is gone.
+                deleteRecursively(root)
+                graph.downloads.save(listOf(Song("missing", "Missing")))
+                graph.downloads.awaitIdle()
+                assertTrue(graph.downloads.state.value.saved.isEmpty(), "unplugged root must not fall back")
+                assertTrue(awaitTrue {
+                    graph.folderSnapshot.value.folder.status == FolderStatus.UNAVAILABLE
+                }, "availability loss must be reflected in the snapshot")
+                assertEquals(SaveIssue.IO, graph.folderSnapshot.value.folder.issue)
+                assertTrue(awaitTrue {
+                    val cap = graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)
+                    cap is FeatureState.Degraded && cap.reasonCode == ReasonCode.IO_ERROR
+                }, "unplugged folder must degrade OFFLINE_DOWNLOADS: ${graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS)}")
+            } finally {
+                assertTrue(graph.shutdown())
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun actualWriteFailuresForGrantAndWithdrawalNeverResurrectConsentAcrossFlushAndRestart() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-tx-graph-profile-")
+        val root = tempDir("xmusic-folder-tx-graph-root-")
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            val protector = FakeProtector()
+            val graph = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                val prefs = filePrefsOf(graph)
+
+                // Failed grant: effective consent reverts, durable "0" stays untouched and a later flush keeps it.
+                prefs.writeFailureForTest = { true }
+                graph.setFolderNetworkFallback(true)
+                val failedGrant = graph.folderSnapshot.value
+                assertFalse(failedGrant.folder.networkFallback)
+                assertNotNull(failedGrant.notice)
+                assertEquals("0", prefs.get(DesktopFolderSettings.KEY_NETWORK))
+                assertEquals("0", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+                prefs.writeFailureForTest = null
+                assertTrue(prefs.flush())
+                assertEquals("0", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+
+                // Successful grant, then failed withdrawal: effective consent fails closed immediately even though
+                // the durable value still reads "1" until the queued fail-closed revocation is flushed.
+                graph.setFolderNetworkFallback(true)
+                assertTrue(graph.folderSnapshot.value.folder.networkFallback)
+                assertEquals("1", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+                prefs.writeFailureForTest = { true }
+                graph.setFolderNetworkFallback(false)
+                val failedWithdrawal = graph.folderSnapshot.value
+                assertFalse(failedWithdrawal.folder.networkFallback, "withdrawal must fail closed")
+                assertNotNull(failedWithdrawal.notice)
+                assertEquals("1", prefs.get(DesktopFolderSettings.KEY_NETWORK), "durable view stays old until flush")
+                assertEquals("1", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+                assertTrue(prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK))
+                prefs.writeFailureForTest = null
+                assertTrue(prefs.flush())
+                assertEquals("0", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+            } finally {
+                assertTrue(graph.shutdown())
+            }
+
+            val restarted = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, restarted.downloads.awaitInitialized())
+                restarted.downloads.awaitIdle()
+                assertTrue(awaitTrue {
+                    val folder = restarted.folderSnapshot.value.folder
+                    folder.status == FolderStatus.READY && !folder.networkFallback
+                })
+                assertFalse(restarted.folderSnapshot.value.folder.networkFallback)
+                assertNull(restarted.folderSnapshot.value.notice)
+                assertFalse(restarted.folderSessionOnly)
             } finally {
                 assertTrue(restarted.shutdown())
             }

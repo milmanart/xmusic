@@ -349,6 +349,7 @@ class DesktopDiscordService(
     private val serviceScope = externalScope ?: CoroutineScope(serviceJob + ioDispatcher)
     private val lock = Any()
     private val checkoutLock = Any()
+    private val pickerStartLock = Any()
     private val refreshLock = Any()
     private val closed = AtomicBoolean(false)
     @Volatile private var fenced = false
@@ -983,35 +984,54 @@ class DesktopDiscordService(
         val title = tr("Выбрать исходники Vencord", "Choose Vencord source checkout")
         val asyncPicker = folderPicker
         if (asyncPicker != null) {
-            var requestRef: DesktopFolderPickerRequest? = null
-            requestRef = asyncPicker.open(title) { picked ->
+            // Serialize picker startup/registration with close(): close must never abandon a request that was
+            // already opened but not yet recorded as active.
+            synchronized(pickerStartLock) {
+                if (closed.get() || fenced) return
+                val startGeneration = synchronized(checkoutLock) { checkoutGeneration }
+                var requestRef: DesktopFolderPickerRequest? = null
+                val request = asyncPicker.open(title) { picked ->
+                    synchronized(checkoutLock) {
+                        if (requestRef != null && activePickerRequest === requestRef) activePickerRequest = null
+                    }
+                    if (picked != null && !closed.get() && !fenced) {
+                        serviceScope.launch { applyChosenVencordCheckout(picked, startGeneration) }
+                    }
+                }
+                requestRef = request
+                if (request == null) return
+                var cancelRequest: DesktopFolderPickerRequest? = null
+                var previousRequest: DesktopFolderPickerRequest? = null
                 synchronized(checkoutLock) {
-                    if (requestRef != null && activePickerRequest === requestRef) activePickerRequest = null
+                    if (closed.get() || fenced) {
+                        cancelRequest = request
+                    } else if (request.isActive) {
+                        val previous = activePickerRequest
+                        if (previous != null && previous !== request) previousRequest = previous
+                        activePickerRequest = request
+                    }
                 }
-                if (picked != null && !closed.get() && !fenced) {
-                    serviceScope.launch { applyChosenVencordCheckout(picked) }
-                }
-            }
-            val request = requestRef
-            if (request != null) {
-                synchronized(checkoutLock) {
-                    if (!closed.get() && !fenced && request.isActive) activePickerRequest = request
-                }
+                previousRequest?.let { runCatching { it.cancel() } }
+                cancelRequest?.let { runCatching { it.cancel() } }
             }
             return
         }
+        val startGeneration = synchronized(checkoutLock) { checkoutGeneration }
         val picked = try {
             picker(title)
         } catch (_: Throwable) {
             null
         } ?: return
-        applyChosenVencordCheckout(picked)
+        applyChosenVencordCheckout(picked, startGeneration)
     }
 
-    private fun applyChosenVencordCheckout(picked: Path) {
+    private fun applyChosenVencordCheckout(picked: Path, expectedGeneration: Long? = null) {
         if (closed.get() || fenced) return
         synchronized(checkoutLock) {
             if (closed.get() || fenced) return
+            // Generation is validated under the same mutation lock as clear/apply: a delayed picker result must
+            // never overwrite a checkout that changed or was cleared after the dialog opened.
+            if (expectedGeneration != null && checkoutGeneration != expectedGeneration) return
             val check = try {
                 vencordManager.validateCheckout(picked)
             } catch (_: Throwable) {
@@ -1175,10 +1195,12 @@ class DesktopDiscordService(
 
     override suspend fun close() {
         if (!closed.compareAndSet(false, true)) return
-        val pendingPicker = synchronized(checkoutLock) {
-            val pending = activePickerRequest
-            activePickerRequest = null
-            pending
+        val pendingPicker = synchronized(pickerStartLock) {
+            synchronized(checkoutLock) {
+                val pending = activePickerRequest
+                activePickerRequest = null
+                pending
+            }
         }
         runCatching { pendingPicker?.cancel() }
         fenced = true

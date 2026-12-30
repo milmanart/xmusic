@@ -1195,6 +1195,7 @@ fun LibraryPage(
     signInAvailable: Boolean = true,
     downloadsEnabled: Boolean = true,
     onDesktopAccount: (() -> Unit)? = null,
+    onOfflineSongLongPress: ((Song) -> Unit)? = null,
 ) {
     // Without usable offline downloads the «Скачанное» tab is not offered; a previously selected tab falls back to
     // the library itself instead of opening an empty/dead downloads view.
@@ -1353,7 +1354,9 @@ fun LibraryPage(
                         song = displaySong,
                         current = !unavailable && song.videoId == ui.current?.videoId,
                         onOpenArtist = onOpenArtist,
-                        onLongPress = { onSongLongPress?.invoke(displaySong) },
+                        onLongPress = (onOfflineSongLongPress ?: onSongLongPress)?.let { callback ->
+                            { callback(displaySong) }
+                        },
                         warmEnabled = false,
                         offline = true,
                         previewEnabled = !desktopHost,
@@ -1594,12 +1597,13 @@ fun QueueContent(
                 items((ui.index.coerceAtLeast(0) until ui.queue.size).toList()) { i ->
                     val song = ui.queue[i]
                     val localOnly = ui.queueContext == "downloads"
+                    val displaySong = if (localOnly) song.copy(thumb = null) else song
                     TrackRow(
                         n = i + 1,
-                        song = song,
+                        song = displaySong,
                         current = i == ui.index,
                         onOpenArtist = onOpenArtist,
-                        onLongPress = onSongLongPress?.let { { it(song) } },
+                        onLongPress = onSongLongPress?.let { { it(displaySong) } },
                         compact = compact,
                         trailing = if (i != ui.index) {
                             {

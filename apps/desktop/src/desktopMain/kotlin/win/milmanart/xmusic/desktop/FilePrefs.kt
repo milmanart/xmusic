@@ -34,7 +34,15 @@ import java.util.TreeMap
 class FilePrefs(val file: Path) : Prefs {
     private val lock = Any()
     private val values = TreeMap<String, String>()
+    /**
+     * Fail-closed values waiting for the next durable write (for example a withdrawal of network consent whose
+     * persistence attempt failed). They are never exposed by [get] until the write succeeds, so durable and
+     * pending/effective state stay distinct; every subsequent persist writes them together with [values].
+     */
+    private val pendingFailClosed = TreeMap<String, String>()
     private var dirty = false
+    /** Test seam: return true to simulate an actual snapshot write failure before touching the filesystem. */
+    @Volatile internal var writeFailureForTest: (() -> Boolean)? = null
 
     init {
         loadFromDisk()
@@ -61,6 +69,7 @@ class FilePrefs(val file: Path) : Prefs {
                 "Use a SecretStore implementation instead."
         }
         synchronized(lock) {
+            pendingFailClosed.remove(key)
             val previous = if (value == null) values.remove(key) else values.put(key, value)
             if (previous == value) return if (dirty) persistLocked() else true
             dirty = true
@@ -69,10 +78,14 @@ class FilePrefs(val file: Path) : Prefs {
     }
 
     /**
-     * Transactional batch update: applies all [changes] and persists once. If the disk write fails, the previous
-     * in-memory values are restored so a session-only value can never be flushed later by an unrelated write.
+     * Transactional batch update: every key goes through the same secret-key validation as [put], then a complete
+     * candidate snapshot is written and atomically moved into place. The in-memory [values] map is updated only
+     * after the durable write succeeds, so a failed grant can never be resurrected by a later unrelated flush.
+     * Returns true when the file on disk reflects [changes] (or nothing needed writing). When
+     * [applyInMemoryOnFailure] is true (non-consent settings that are intentionally volatile on a read-only
+     * profile), the in-memory values are updated even if persistence fails and [dirty] remains set for retry.
      */
-    internal fun putBatchTransactional(changes: Map<String, String?>): Boolean {
+    internal fun putBatch(changes: Map<String, String?>, applyInMemoryOnFailure: Boolean = false): Boolean {
         for (key in changes.keys) {
             require(!looksLikeSecretKey(key)) {
                 "FilePrefs stores plaintext service preferences only; key '$key' looks like a secret. " +
@@ -80,44 +93,58 @@ class FilePrefs(val file: Path) : Prefs {
             }
         }
         synchronized(lock) {
-            val previous = LinkedHashMap<String, String?>()
-            for (key in changes.keys) previous[key] = values[key]
-            val previousDirty = dirty
+            val candidate = TreeMap(values)
+            candidate.putAll(pendingFailClosed)
             var changed = false
             for ((key, value) in changes) {
-                val old = if (value == null) values.remove(key) else values.put(key, value)
-                if (old != value) changed = true
+                val previous = if (value == null) candidate.remove(key) else candidate.put(key, value)
+                if (previous != value) changed = true
             }
-            if (!changed) return if (dirty) persistLocked() else true
-            dirty = true
-            val persisted = persistLocked()
-            if (!persisted) {
-                for ((key, value) in previous) {
+            val needsWrite = changed || pendingFailClosed.isNotEmpty() || dirty
+            if (!needsWrite) return true
+            if (!changed && pendingFailClosed.isEmpty()) return persistLocked()
+            val persisted = writeSnapshotLocked(candidate)
+            if (persisted) {
+                values.clear()
+                values.putAll(candidate)
+                pendingFailClosed.clear()
+                dirty = false
+            } else if (applyInMemoryOnFailure) {
+                for ((key, value) in changes) {
                     if (value == null) values.remove(key) else values.put(key, value)
                 }
-                dirty = previousDirty
+                dirty = true
             }
             return persisted
         }
     }
 
-    internal fun putBatch(changes: Map<String, String?>): Boolean {
-        for (key in changes.keys) {
-            require(!looksLikeSecretKey(key)) {
-                "FilePrefs stores plaintext service preferences only; key '$key' looks like a secret. " +
-                    "Use a SecretStore implementation instead."
-            }
+    /**
+     * Transactional batch update that leaves in-memory preferences untouched on a failed write. Used for
+     * consent/folder state where a failed grant must never become effective or be flushed later.
+     */
+    internal fun putBatchTransactional(changes: Map<String, String?>): Boolean = putBatch(changes)
+
+    /**
+     * Records a value that must be written by the next durable persist without mutating [values] now. Used for a
+     * failed withdrawal of consent: the durable value stays visible to [get] until a later [flush] or write
+     * succeeds, while the effective runtime consent fails closed immediately and the next persist revokes it.
+     */
+    internal fun stageFailClosed(key: String, value: String) {
+        require(!looksLikeSecretKey(key)) {
+            "FilePrefs stores plaintext service preferences only; key '$key' looks like a secret. " +
+                "Use a SecretStore implementation instead."
         }
         synchronized(lock) {
-            var changed = false
-            for ((key, value) in changes) {
-                val previous = if (value == null) values.remove(key) else values.put(key, value)
-                if (previous != value) changed = true
-            }
-            if (!changed) return if (dirty) persistLocked() else true
+            if (pendingFailClosed[key] == value) return
+            pendingFailClosed[key] = value
             dirty = true
-            return persistLocked()
         }
+    }
+
+    /** True when a failed-withdrawal value is queued for the next durable persist. */
+    internal fun hasPendingFailClosed(key: String): Boolean = synchronized(lock) {
+        pendingFailClosed.containsKey(key)
     }
 
     /**
@@ -139,6 +166,7 @@ class FilePrefs(val file: Path) : Prefs {
     private fun loadFromDisk() {
         synchronized(lock) {
             values.clear()
+            pendingFailClosed.clear()
             dirty = false
             if (!Files.exists(file)) return
             if (!Files.isRegularFile(file)) {
@@ -192,16 +220,20 @@ class FilePrefs(val file: Path) : Prefs {
         }
     }
 
-    private fun serializeLocked(): String {
-        val obj = LinkedHashMap<String, JsonPrimitive>(values.size * 2)
+    private fun serializeSnapshot(snapshot: Map<String, String>): String {
+        val obj = LinkedHashMap<String, JsonPrimitive>(snapshot.size * 2)
         // TreeMap keeps keys sorted, so the file is stable/diff-friendly.
-        for ((key, value) in values) obj[key] = JsonPrimitive(value)
+        for ((key, value) in snapshot) obj[key] = JsonPrimitive(value)
         return JsonObject(obj).toString()
     }
 
-    /** Must be called while holding [lock]. Returns true when the file was replaced successfully. */
-    private fun persistLocked(): Boolean {
-        val bytes = serializeLocked().toByteArray(StandardCharsets.UTF_8)
+    /** Writes [snapshot] atomically without touching the in-memory maps. Must be called under [lock]. */
+    private fun writeSnapshotLocked(snapshot: Map<String, String>): Boolean {
+        if (runCatching { writeFailureForTest?.invoke() == true }.getOrDefault(false)) {
+            xlog("prefs: failed to save ${file.fileName} (simulated write failure)")
+            return false
+        }
+        val bytes = serializeSnapshot(snapshot).toByteArray(StandardCharsets.UTF_8)
         var tmp: Path? = null
         return try {
             val absolute = file.toAbsolutePath()
@@ -223,13 +255,26 @@ class FilePrefs(val file: Path) : Prefs {
                 Files.move(created, absolute, StandardCopyOption.REPLACE_EXISTING)
             }
             tmp = null
-            dirty = false
             true
         } catch (t: Throwable) {
             xlog("prefs: failed to save ${file.fileName} (${t::class.simpleName})")
             if (tmp != null) runCatching { Files.deleteIfExists(tmp) }
             false
         }
+    }
+
+    /** Must be called while holding [lock]. Returns true when the file was replaced successfully. */
+    private fun persistLocked(): Boolean {
+        val snapshot = TreeMap(values)
+        snapshot.putAll(pendingFailClosed)
+        val ok = writeSnapshotLocked(snapshot)
+        if (ok) {
+            values.clear()
+            values.putAll(snapshot)
+            pendingFailClosed.clear()
+            dirty = false
+        }
+        return ok
     }
 
     private fun looksLikeSecretKey(key: String): Boolean {

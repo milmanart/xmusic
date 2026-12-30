@@ -27,8 +27,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -98,6 +96,7 @@ internal data class DesktopFolderSnapshot(
     val sessionOnly: Boolean = false,
     val notice: String? = null,
     val blocked: Boolean = false,
+    val generation: Long = 0L,
 )
 
 private const val RESUME_RECORD_KEY = "resume.record.v1"
@@ -252,9 +251,11 @@ class DesktopGraph private constructor(
     val folderNotice: String? get() = _folderSnapshot.value.notice
     val folderBlocked: Boolean get() = _folderSnapshot.value.blocked
 
-    private val folderMutationLock = Mutex()
+    private val folderCommandLock = Any()
     private val folderPublishLock = Any()
-    private val folderMutationActive = AtomicBoolean(false)
+    @Volatile private var folderSelectionEpoch = 0L
+    /** Root generation whose transitional snapshot must not inherit transient flags from the previous folder. */
+    @Volatile private var folderTransitionGeneration: Long? = null
     @Volatile private var ignoreInvalidRootNotice = false
     @Volatile private var folderNoticeOverride: String? = null
     @Volatile private var networkFallbackOverride: Boolean? = null
@@ -266,14 +267,27 @@ class DesktopGraph private constructor(
     private fun computeFolderSnapshot(): DesktopFolderSnapshot {
         val settings = folderSettings
         val state = downloads.state.value.folder
-        val sessionOnly = settings?.sessionOnly == true ||
-            (settings == null && state.status != FolderStatus.NONE)
-        val blocked = settings?.blocked == true || state.status == FolderStatus.BLOCKED
+        val generation = downloads.folderGeneration
+        val transitional = folderTransitionGeneration == generation
+        val sessionOnly = if (transitional) {
+            false
+        } else {
+            settings?.sessionOnly == true || (settings == null && state.status != FolderStatus.NONE)
+        }
+        val blocked = if (transitional) {
+            state.status == FolderStatus.BLOCKED
+        } else {
+            settings?.blocked == true || state.status == FolderStatus.BLOCKED
+        }
         val lastError = settings?.lastError
-        val notice = folderNoticeOverride ?: if (ignoreInvalidRootNotice && lastError == FolderSettingsError.INVALID_ROOT) {
+        val notice = if (transitional) {
             null
         } else {
-            settings?.notice
+            folderNoticeOverride ?: if (ignoreInvalidRootNotice && lastError == FolderSettingsError.INVALID_ROOT) {
+                null
+            } else {
+                settings?.notice
+            }
         }
         val fallback = networkFallbackOverride ?: state.networkFallback
         return DesktopFolderSnapshot(
@@ -281,6 +295,7 @@ class DesktopGraph private constructor(
             sessionOnly = sessionOnly,
             notice = notice,
             blocked = blocked,
+            generation = generation,
         )
     }
 
@@ -291,77 +306,123 @@ class DesktopGraph private constructor(
         }
     }
 
-    /** Serializes folder actions and publishes only the post-persistence coherent snapshot. */
-    private suspend fun runFolderAction(block: suspend () -> Unit) = folderMutationLock.withLock {
-        folderMutationActive.set(true)
-        try {
-            block()
-        } finally {
-            folderMutationActive.set(false)
-            publishFolderSnapshot()
+    /** Token for binding a picker selection to the folder-command epoch at the time the dialog opened. */
+    internal fun folderSelectionToken(): Long = synchronized(folderCommandLock) { folderSelectionEpoch }
+
+    /** Invalidates every pending folder selection immediately (disconnect/close/shutdown). */
+    internal fun invalidateFolderSelection() {
+        synchronized(folderCommandLock) { folderSelectionEpoch++ }
+    }
+
+    /**
+     * Selects a folder and waits only for its own select+scan job, never for unrelated transfers. The transitional
+     * snapshot (new root name/status/generation) is published immediately; [expectedGeneration] and
+     * [selectionToken] are validated atomically against the current command state before any mutation.
+     */
+    suspend fun selectMusicFolder(
+        root: Path,
+        expectedGeneration: Long? = null,
+        selectionToken: Long? = null,
+    ) {
+        var job: Job? = null
+        var startedGen = 0L
+        var initiated = false
+        synchronized(folderCommandLock) {
+            if (isShuttingDown()) return
+            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
+            if (selectionToken != null && selectionToken != folderSelectionEpoch) return
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+            job = downloads.selectMusicFolder(root)
+            startedGen = downloads.folderGeneration
+            if (job != null) folderTransitionGeneration = startedGen
+            initiated = job != null
         }
+        if (!initiated) return
+        publishFolderSnapshot()
+        job?.join()
+        if (folderTransitionGeneration == startedGen) folderTransitionGeneration = null
+        if (downloads.folderGeneration == startedGen) {
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+        }
+        publishFolderSnapshot()
     }
 
-    suspend fun selectMusicFolder(root: Path) = runFolderAction {
-        ignoreInvalidRootNotice = false
-        folderNoticeOverride = null
-        networkFallbackOverride = null
-        downloads.selectMusicFolder(root)
-        downloads.awaitIdle()
-    }
-
-    suspend fun clearMusicFolder() = runFolderAction {
-        ignoreInvalidRootNotice = false
-        folderNoticeOverride = null
-        networkFallbackOverride = null
-        downloads.clearMusicFolder()
-        downloads.awaitIdle()
-    }
-
-    suspend fun rescanMusicFolder() = runFolderAction {
-        downloads.rescanMusicFolder()
-        downloads.awaitIdle()
-    }
-
-    suspend fun setFolderNetworkFallback(enabled: Boolean) = runFolderAction {
-        ignoreInvalidRootNotice = false
-        folderNoticeOverride = null
-        networkFallbackOverride = null
-        val settings = folderSettings
-        downloads.setFolderNetworkFallback(enabled)
-        downloads.awaitIdle()
-        if (settings != null) {
-            val folderBlob = prefs.get(DesktopFolderSettings.KEY_FOLDER)
-            val persistedEnabled = prefs.get(DesktopFolderSettings.KEY_NETWORK) == "1"
-            val stateNow = downloads.state.value.folder
-            val configured = folderBlob != null && stateNow.status != FolderStatus.NONE
-            if (configured) {
-                if (enabled && !persistedEnabled) {
-                    // Persistence failed: restore the in-memory toggle to the persisted consent and surface the
-                    // settings failure instead of leaving the optimistic value on screen.
-                    val failureNotice = if (settings.lastError != null) settings.notice else null
-                    if (stateNow.networkFallback) {
-                        downloads.setFolderNetworkFallback(false)
-                        downloads.awaitIdle()
-                    }
-                    folderNoticeOverride = failureNotice
-                    networkFallbackOverride = false
-                } else if (!enabled && persistedEnabled) {
-                    // Withdrawal must not depend on the root being reachable right now (e.g. unplugged drive).
-                    val wrote = runCatching {
-                        prefs.putBatch(mapOf(DesktopFolderSettings.KEY_NETWORK to "0"))
-                    }.getOrDefault(false)
-                    if (wrote) {
-                        if (settings.lastError == FolderSettingsError.INVALID_ROOT) {
-                            ignoreInvalidRootNotice = true
-                        }
-                    } else {
-                        // Could not withdraw consent: reflect the persisted value and keep the failure notice.
-                        networkFallbackOverride = true
-                    }
-                }
+    suspend fun clearMusicFolder(expectedGeneration: Long? = null) {
+        var job: Job? = null
+        var startedGen = 0L
+        var initiated = false
+        synchronized(folderCommandLock) {
+            if (isShuttingDown()) return
+            val beforeGen = downloads.folderGeneration
+            // Disconnect is a fail-closed revocation: a mismatched displayed generation must never block it.
+            if (expectedGeneration != null && beforeGen != expectedGeneration) {
+                // stale control: still clear the current root
             }
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+            job = downloads.clearMusicFolder()
+            startedGen = downloads.folderGeneration
+            if (startedGen != beforeGen) folderTransitionGeneration = startedGen
+            initiated = job != null || startedGen != beforeGen
         }
+        if (!initiated) return
+        // Disconnect/revocation becomes visible immediately, before any persistence/other work finishes.
+        publishFolderSnapshot()
+        job?.join()
+        if (folderTransitionGeneration == startedGen) folderTransitionGeneration = null
+        if (downloads.folderGeneration == startedGen) {
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+        }
+        publishFolderSnapshot()
+    }
+
+    suspend fun rescanMusicFolder(expectedGeneration: Long? = null) {
+        var job: Job? = null
+        var startedGen = 0L
+        synchronized(folderCommandLock) {
+            if (isShuttingDown()) return
+            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
+            job = downloads.rescanMusicFolder()
+            startedGen = downloads.folderGeneration
+        }
+        val started = job ?: return
+        publishFolderSnapshot()
+        started.join()
+        if (downloads.folderGeneration == startedGen) publishFolderSnapshot()
+    }
+
+    suspend fun setFolderNetworkFallback(enabled: Boolean, expectedGeneration: Long? = null) {
+        var job: Job? = null
+        var startedGen = 0L
+        var accepted = false
+        synchronized(folderCommandLock) {
+            if (isShuttingDown()) return
+            // Withdrawal is fail-closed even for a stale displayed generation; only grants are generation-bound.
+            if (enabled && expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+            job = downloads.setFolderNetworkFallback(enabled)
+            startedGen = downloads.folderGeneration
+            accepted = true
+        }
+        if (!accepted) return
+        // Revocation is effective immediately; grants show their optimistic transition until persistence settles.
+        publishFolderSnapshot()
+        job?.join()
+        if (downloads.folderGeneration == startedGen) {
+            ignoreInvalidRootNotice = false
+            folderNoticeOverride = null
+            networkFallbackOverride = null
+        }
+        publishFolderSnapshot()
     }
 
     /** Artist summary/preview lookup through the graph's single metadata enricher. */
@@ -499,7 +560,7 @@ class DesktopGraph private constructor(
                 .map { it.folder }
                 .distinctUntilChanged()
                 .collect {
-                    if (!folderMutationActive.get() && !isShuttingDown()) publishFolderSnapshot()
+                    if (!isShuttingDown()) publishFolderSnapshot()
                 }
         }
         // EQUALIZER / device state changes from the serialized audio controller.
@@ -1699,7 +1760,7 @@ class DesktopGraph private constructor(
          * @param connectHttpFactory WebSocket HTTP client factory for Connect; injectable for tests.
          * @param connectSecretsFactory endpoint-scoped secret store factory for Connect; injectable for tests.
          */
-        fun create(
+        internal fun create(
             profileDir: Path = DesktopProfile.resolveProfileDir(),
             audioEngineFactory: () -> AudioEngine = { createAudioEngine() },
             connectConfig: DesktopConnectConfig? = null,
@@ -1719,6 +1780,7 @@ class DesktopGraph private constructor(
             decoderAdapterAvailable: ((AudioEngine) -> Boolean)? = null,
             decoderCapabilityProvider: ((AudioEngine) -> DecoderCapabilitySnapshot)? = null,
             folderSecretProtector: SecretProtector? = null,
+            folderScanner: DesktopMusicFolderScanner? = null,
             httpClientFactory: (() -> HttpClient)? = null,
             playerConfigurator: ((Player) -> Unit)? = null,
             discordOs: DesktopOs = DesktopOs.current(),
@@ -1947,6 +2009,7 @@ class DesktopGraph private constructor(
                     legacyWebmOnly = !adapterAvailable && engine !is UnavailableAudioEngine &&
                         (smoke || !isNativeDecoderEngine(engine)),
                     folderSettings = folderSettings,
+                    scanner = folderScanner ?: DesktopMusicFolderScanner(),
                 )
                 createdDownloads = downloads
 
@@ -2439,7 +2502,8 @@ class DesktopGraph private constructor(
                     ReasonCode.HARDWARE_MISSING,
                     audioEngineDeviceErrorMessage(deviceErrorCode),
                 )
-                folderStatus == FolderStatus.UNAVAILABLE || folderStatus == FolderStatus.BLOCKED -> {
+                folderStatus == FolderStatus.UNAVAILABLE || folderStatus == FolderStatus.BLOCKED ||
+                    folderStatus == FolderStatus.PARTIAL -> {
                     val detail = if (!adapterAvailable) {
                         "Local WebM/Opus"
                     } else {
@@ -2449,7 +2513,13 @@ class DesktopGraph private constructor(
                     }
                     FeatureState.Degraded(
                         reasonCode = ReasonCode.IO_ERROR,
-                        message = if (ru) {
+                        message = if (folderStatus == FolderStatus.PARTIAL) {
+                            if (ru) {
+                                "Поиск в папке музыки не завершён; сохранённые копии остаются доступны"
+                            } else {
+                                "Music folder scan is incomplete; saved copies remain available"
+                            }
+                        } else if (ru) {
                             "Папка музыки недоступна; сохранённые копии остаются доступны"
                         } else {
                             "Music folder is unavailable; saved copies remain available"
