@@ -3284,25 +3284,25 @@ class WindowsDiscordRpcTest {
         val candidates = LinkedHashSet<Path>()
         System.getProperty("java.home")?.trim()?.takeIf { it.isNotEmpty() }?.let { home ->
             val bin = Path.of(home, "bin")
-            candidates += bin.resolve("java.exe")
-            candidates += bin.resolve("javaw.exe")
-            candidates += bin.resolve("javac.exe")
+            candidates.add(bin.resolve("java.exe"))
+            candidates.add(bin.resolve("javaw.exe"))
+            candidates.add(bin.resolve("javac.exe"))
         }
         System.getenv("ProgramFiles")?.trim()?.takeIf { it.isNotEmpty() }?.let { pf ->
             val root = Path.of(pf)
-            candidates += root.resolve("PowerShell").resolve("7").resolve("pwsh.exe")
-            candidates += root.resolve("Git").resolve("cmd").resolve("git.exe")
-            candidates += root.resolve("Git").resolve("bin").resolve("git.exe")
-            candidates += root.resolve("nodejs").resolve("node.exe")
-            candidates += root.resolve("dotnet").resolve("dotnet.exe")
+            candidates.add(root.resolve("PowerShell").resolve("7").resolve("pwsh.exe"))
+            candidates.add(root.resolve("Git").resolve("cmd").resolve("git.exe"))
+            candidates.add(root.resolve("Git").resolve("bin").resolve("git.exe"))
+            candidates.add(root.resolve("nodejs").resolve("node.exe"))
+            candidates.add(root.resolve("dotnet").resolve("dotnet.exe"))
         }
         System.getenv("SystemRoot")?.trim()?.takeIf { it.isNotEmpty() }?.let { root ->
             val win = Path.of(root)
-            candidates += win.resolve("explorer.exe")
-            candidates += win.resolve("System32").resolve("drivers").resolve("ntfs.sys")
-            candidates += win.resolve("System32").resolve("WindowsPowerShell").resolve("v1.0").resolve("powershell.exe")
-            candidates += win.resolve("System32").resolve("msiexec.exe")
-            candidates += win.resolve("System32").resolve("curl.exe")
+            candidates.add(win.resolve("explorer.exe"))
+            candidates.add(win.resolve("System32").resolve("drivers").resolve("ntfs.sys"))
+            candidates.add(win.resolve("System32").resolve("WindowsPowerShell").resolve("v1.0").resolve("powershell.exe"))
+            candidates.add(win.resolve("System32").resolve("msiexec.exe"))
+            candidates.add(win.resolve("System32").resolve("curl.exe"))
         }
         val existing = candidates.filter { Files.isRegularFile(it) }
         assertTrue(existing.isNotEmpty(), "no known embedded-signed executable candidate is available")
