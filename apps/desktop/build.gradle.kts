@@ -467,8 +467,9 @@ val stageReleaseRuntime by tasks.registering {
             error("stageReleaseRuntime: jlink failed with exit code ${result.exitValue}")
         }
         val runtimeBin = File(outDir, "bin")
-        val javaExe = File(runtimeBin, exeName)
-        check(javaExe.isFile) { "stageReleaseRuntime: runtime/bin/$exeName is missing" }
+        val javaExeName = if (isWindowsHost) "java.exe" else "java"
+        val javaExe = File(runtimeBin, javaExeName)
+        check(javaExe.isFile) { "stageReleaseRuntime: runtime/bin/$javaExeName is missing" }
         if (isWindowsHost) {
             val javaw = File(runtimeBin, "javaw.exe")
             check(javaw.isFile && javaw.length() > 0) {
