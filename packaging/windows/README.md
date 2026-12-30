@@ -43,7 +43,7 @@ Authoritative background:
     <ver>/
       app/                    immutable app image for one version
         lib/...jars
-        xcore.dll, win_smtc.dll (copied by release task when available; full Windows release requires both)
+        xcore.dll, win_smtc.dll, xmusic-video-worker.exe (copied by release task when available; full Windows release requires all three)
         jvmArgs.txt           Java @argfile; non-empty, <= 256 KiB, relative classpath/native paths
 ```
 
@@ -205,20 +205,20 @@ parse failure) returns 4 rather than guessing.
 - `stageReleaseAppImage` (Sync, no new plugins/dependencies) assembles
   `build/release/versions/<releaseVersion>/app`:
   - `lib/<app jar + runtime classpath jars>` (deduplicated by name),
-  - `xcore.dll` / `win_smtc.dll` copied from `-PxcoreDir` / `-PsmtcDir` (or default
-    `native/*/build/windows-x64`) when available,
+  - `xcore.dll` / `win_smtc.dll` / `xmusic-video-worker.exe` copied from `-PxcoreDir` / `-PsmtcDir` / `-PvideoDir`
+    (or default `native/*/build/windows-x64`) when available,
   - `jvmArgs.txt` with **relative** classpath entries (`;`-separated `lib/...jar`), relative native dirs
-    (`-Dxmusic.xcore.dir=.` / `-Dxmusic.smtc.dir=.` when copied), trust-store/encoding flags, and
+    (`-Dxmusic.xcore.dir=.` / `-Dxmusic.smtc.dir=.` / `-Dxmusic.video.dir=.` when copied), trust-store/encoding flags, and
     `win.milmanart.xmusic.desktop.MainKt`.
   - `releaseVersion` default `0.5.0-unified` (override `-PreleaseVersion=...`), validated as a safe single path
     component (same rules as `current.json`).
 - `verifyReleaseAppImage` validates size/whitespace of `jvmArgs.txt`, rejects absolute/repo/build paths and
   `native/...` leakage, asserts every classpath jar exists under `lib/`, and with `-PrequireReleaseNative=true`
-  requires `xcore.dll` and `win_smtc.dll`.
+  requires `xcore.dll`, `win_smtc.dll` and `xmusic-video-worker.exe`.
 
 ```powershell
 .\gradlew.bat :apps:desktop:stageReleaseAppImage :apps:desktop:verifyReleaseAppImage `
-  -PreleaseVersion=0.5.0-unified -PrequireReleaseNative=true -PxcoreDir=native\xcore\build\windows-x64 -PsmtcDir=native\win_smtc\build\windows-x64
+  -PreleaseVersion=0.5.0-unified -PrequireReleaseNative=true -PxcoreDir=native\xcore\build\windows-x64 -PsmtcDir=native\win_smtc\build\windows-x64 -PvideoDir=native\win_video\build\windows-x64
 ```
 
 ### `packaging/windows/build-release.ps1`
@@ -228,7 +228,7 @@ Orchestrates the full unsigned dev layout on Windows:
 1. CMake configure/build of `native/win_launcher` (produces `xMusic.exe`) and `ctest` (`launcher_tests` +
    `installer_tests`, unless `-SkipTests`).
 2. Gradle `stageReleaseAppImage`, `verifyReleaseAppImage`, `createDistributable` (jpackage runtime image);
-   requires `xcore.dll` + `win_smtc.dll` in the app image unless `-AllowMissingNative` (dev only).
+   requires `xcore.dll` + `win_smtc.dll` + `xmusic-video-worker.exe` in the app image unless `-AllowMissingNative` (dev only).
 3. Assembles `xMusic-<ver>-win-x64/`: copies the app image to `versions/<ver>/app`, copies the relocatable
    `runtime/` from the jpackage image (or `-RuntimeDir`), copies `xMusic.exe`, optional owner-provided
    `xmusic.ico` / `Uninstall xMusic.exe` from `packaging/windows/`, writes `current.json` atomically via temp +

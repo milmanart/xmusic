@@ -73,6 +73,16 @@ val smtcDir: String? = run {
     }
 }
 
+// -PvideoDir=<path relative to the repository root or absolute>, or native/win_video/build/windows-x64 when present.
+val videoDir: String? = run {
+    val prop = providers.gradleProperty("videoDir").orNull
+    when {
+        prop != null -> rootProject.file(prop).absolutePath
+        rootProject.file("native/win_video/build/windows-x64").isDirectory -> rootProject.file("native/win_video/build/windows-x64").absolutePath
+        else -> null
+    }
+}
+
 val isWindowsHost: Boolean = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
 
 // Native SMTC is required for tests when -PsmtcDir was explicitly supplied or the default DLL exists.
@@ -134,6 +144,7 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
     // changes (e.g. after moving the repository); declare them as outputs and path/flag inputs explicitly.
     inputs.property("xcoreDir", xcoreDir ?: "")
     inputs.property("smtcDir", smtcDir ?: "")
+    inputs.property("videoDir", videoDir ?: "")
     inputs.property("stageRoot", stageDir.get().asFile.absolutePath)
     inputs.property("isWindowsHost", isWindowsHost)
     inputs.property("launcherJavaHome", System.getProperty("java.home") ?: "")
@@ -160,6 +171,7 @@ val stageDesktopRuntime by tasks.registering(Sync::class) {
         val args = mutableListOf<String>()
         if (xcoreDir != null) args += quotedRuntimeOption("xmusic.xcore.dir", xcoreDir)
         if (smtcDir != null) args += quotedRuntimeOption("xmusic.smtc.dir", smtcDir)
+        if (videoDir != null) args += quotedRuntimeOption("xmusic.video.dir", videoDir)
         if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
         args += "-Dfile.encoding=UTF-8"
         args += "-cp"
@@ -207,6 +219,7 @@ val verifyDesktopArgfile by tasks.registering {
         }
         if (xcoreDir != null) verifyOption("xmusic.xcore.dir", xcoreDir)
         if (smtcDir != null) verifyOption("xmusic.smtc.dir", smtcDir)
+        if (videoDir != null) verifyOption("xmusic.video.dir", videoDir)
     }
 }
 
@@ -233,6 +246,7 @@ val releaseVersion: String = run {
 
 val releaseXcoreDll: File? = xcoreDir?.let { File(it, "xcore.dll") }?.takeIf { it.isFile }
 val releaseSmtcDll: File? = smtcDir?.let { File(it, "win_smtc.dll") }?.takeIf { it.isFile }
+val releaseVideoExe: File? = videoDir?.let { File(it, "xmusic-video-worker.exe") }?.takeIf { it.isFile }
 val releaseAppDir = layout.buildDirectory.dir("release/versions/$releaseVersion/app")
 val releaseRepoRootPath = rootProject.projectDir.absolutePath
 val releaseBuildDirPath = layout.buildDirectory.get().asFile.absolutePath
@@ -247,9 +261,11 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
     from(desktopRuntimeClasspath)
     if (releaseXcoreDll != null) from(releaseXcoreDll)
     if (releaseSmtcDll != null) from(releaseSmtcDll)
+    if (releaseVideoExe != null) from(releaseVideoExe)
     inputs.property("releaseVersion", releaseVersion)
     inputs.property("hasXcoreDll", releaseXcoreDll != null)
     inputs.property("hasSmtcDll", releaseSmtcDll != null)
+    inputs.property("hasVideoExe", releaseVideoExe != null)
     inputs.property("isWindowsHost", isWindowsHost)
     outputs.file(releaseAppDir.map { it.file("jvmArgs.txt") })
     doLast {
@@ -270,6 +286,7 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
         val args = mutableListOf<String>()
         if (releaseXcoreDll != null) args += "\"-Dxmusic.xcore.dir=.\""
         if (releaseSmtcDll != null) args += "\"-Dxmusic.smtc.dir=.\""
+        if (releaseVideoExe != null) args += "\"-Dxmusic.video.dir=.\""
         if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
         args += "-Dfile.encoding=UTF-8"
         args += "-cp"
@@ -278,7 +295,7 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
         File(appDir, "jvmArgs.txt").writeText(args.joinToString("\n") + "\n", Charsets.UTF_8)
         logger.lifecycle(
             "stageReleaseAppImage: versions/$releaseVersion/app (${entries.size} jars, " +
-                "xcore=${releaseXcoreDll != null}, smtc=${releaseSmtcDll != null})",
+                "xcore=${releaseXcoreDll != null}, smtc=${releaseSmtcDll != null}, video=${releaseVideoExe != null})",
         )
     }
 }
@@ -346,6 +363,7 @@ val verifyReleaseAppImage by tasks.registering {
             val pathProperty = listOf(
                 "-Dxmusic.xcore.dir=",
                 "-Dxmusic.smtc.dir=",
+                "-Dxmusic.video.dir=",
                 "-Djava.library.path=",
                 "-Dcompose.application.resources.dir=",
             ).firstOrNull { unquoted.startsWith(it) }
@@ -367,7 +385,7 @@ val verifyReleaseAppImage by tasks.registering {
             check(entry.startsWith("lib/")) { "verifyReleaseAppImage: classpath entry must be under lib/: '$entry'" }
             check(File(appDir, entry).isFile) { "verifyReleaseAppImage: classpath jar is missing: '$entry'" }
         }
-        val dlls = listOf("xcore.dll", "win_smtc.dll")
+        val dlls = listOf("xcore.dll", "win_smtc.dll", "xmusic-video-worker.exe")
         if (requireReleaseNative) {
             for (dll in dlls) {
                 check(File(appDir, dll).isFile) { "verifyReleaseAppImage: required native library is missing: $dll" }
