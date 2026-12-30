@@ -4064,13 +4064,16 @@ static void test_local_handoff_and_delete() {
             local_test::fail_next_reaper_startup(false);
             local_test::pending_io_suppress_cancel_arm(false);
         }
+        // Windows cancels pending I/O issued by a thread when that thread terminates; Engine destruction joins
+        // both decoder workers, so genuine kernel-delayed retention is exercised while the engine (and issuing
+        // worker) stay alive and the assigned track is detached, which cancels the read without CancelIoEx and
+        // closes the reader only after the delayed kernel completion is reaped.
         for (int role_case = 0; role_case < 2; ++role_case) {
             const bool next_role = role_case == 1;
             PendingPipe pipe;
             CHECK(pipe.ok);
             if (!pipe.ok) continue;
             local_test::reset_stats();
-            bool ready = false;
             if (!next_role) {
                 xc_engine* xe = xc_engine_create(48000, 0);
                 CHECK(xe != nullptr);
@@ -4080,22 +4083,31 @@ static void test_local_handoff_and_delete() {
                 CHECK(bt != nullptr);
                 if (xe && bt) {
                     xc_track_info bi{};
-                    ready = wait_ready(bt, &bi) && bi.header_ready == 1 && bi.error == 0;
-                    CHECK(ready);
+                    CHECK(wait_ready(bt, &bi));
+                    CHECK(bi.header_ready == 1 && bi.error == 0);
                     CHECK(local_test::active_readers() == 1);
                     local_test::pending_io_pipe_arm(pipe.read_handle());
                     local_test::pending_io_gate_arm(true);
                     local_test::pending_io_suppress_cancel_arm(true);
                     CHECK(xc_engine_set_track(xe, bt, 0) == XC_OK);
                     CHECK(local_test::pending_io_gate_wait_entered(5000));
-                    xc_track_release(bt);
                     const auto s0 = std::chrono::steady_clock::now();
-                    xc_engine_destroy(xe);
+                    // Detach without destroying the engine: generation bump cancels the pending read.
+                    CHECK(xc_engine_set_track(xe, nullptr, 0) == XC_OK);
+                    bool gate_cleared = false;
+                    for (int i = 0; i < 5000; ++i) {
+                        if (!local_test::pending_io_gate_entered()) {
+                            gate_cleared = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
                     const auto teardown_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                    std::chrono::steady_clock::now() - s0)
                                                    .count();
-                    CHECK(!local_test::pending_io_gate_entered());
+                    CHECK(gate_cleared);
                     CHECK(teardown_ms < 1500);
+                    xc_track_release(bt);
                     // Kernel completion is still outstanding (no CancelIoEx): the reader/handle stay retained.
                     CHECK(local_test::active_readers() == 1);
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -4110,14 +4122,14 @@ static void test_local_handoff_and_delete() {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     }
                     CHECK(drained);
-                } else if (xe) {
-                    xc_engine_destroy(xe);
                 }
+                if (xe) xc_engine_destroy(xe);
             } else {
                 auto e = std::make_unique<Engine>(48000, 0);
                 auto nt = std::make_shared<Track>(e->next_track_id(), e->shared(), bp,
                                                   static_cast<int64_t>(bigwav.size()), kDecoderWav);
                 xc_track_info ti{};
+                bool ready = false;
                 for (int i = 0; i < 15000; ++i) {
                     nt->info(&ti);
                     if (ti.header_ready || ti.error != 0) {
@@ -4134,11 +4146,19 @@ static void test_local_handoff_and_delete() {
                 e->set_next(nt);
                 CHECK(local_test::pending_io_gate_wait_entered(5000));
                 const auto s1 = std::chrono::steady_clock::now();
-                e.reset();
+                e->set_next(nullptr);  // generation bump cancels the pending next read while the worker stays alive
+                bool gate_cleared = false;
+                for (int i = 0; i < 5000; ++i) {
+                    if (!local_test::pending_io_gate_entered()) {
+                        gate_cleared = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 const auto teardown_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                  std::chrono::steady_clock::now() - s1)
                                                  .count();
-                CHECK(!local_test::pending_io_gate_entered());
+                CHECK(gate_cleared);
                 CHECK(teardown_ms < 1500);
                 nt.reset();  // deferred CloseHandle until the delayed completion is reaped
                 CHECK(local_test::active_readers() == 1);
@@ -4154,6 +4174,7 @@ static void test_local_handoff_and_delete() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
                 CHECK(drained);
+                e.reset();
             }
             local_test::pending_io_pipe_arm(nullptr);
             local_test::pending_io_gate_arm(false);
