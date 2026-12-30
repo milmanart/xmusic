@@ -33,6 +33,7 @@ import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.desktop.discord.DesktopDiscordCard
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.Btn
 import win.milmanart.xmusic.ui.CapabilityStatusRow
@@ -211,6 +212,9 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
             testTag = "desktop-capability-SLEEP_INHIBIT",
         )
     }
+    Spacer(Modifier.height(14.dp))
+    // Collapsible Discord section (opt-in RPC, filters, checkout); status stays local to the desktop card.
+    DesktopDiscordCard(graph)
 }
 
 private const val PREF_CLOSE_TO_TRAY = "ui.closeToTray"

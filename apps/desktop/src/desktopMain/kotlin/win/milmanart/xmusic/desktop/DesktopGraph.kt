@@ -53,6 +53,12 @@ import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.connectHttpClient
+import win.milmanart.xmusic.desktop.discord.DesktopDiscordAvailability
+import win.milmanart.xmusic.desktop.discord.DesktopDiscordController
+import win.milmanart.xmusic.desktop.discord.DesktopDiscordService
+import win.milmanart.xmusic.desktop.discord.DesktopDiscordServiceEnv
+import win.milmanart.xmusic.desktop.discord.DiscordPlaybackSnapshot
+import win.milmanart.xmusic.desktop.discord.NoopDesktopDiscordService
 import win.milmanart.xmusic.innertube.AudioFormat
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.JsChallengeSolver
@@ -189,6 +195,8 @@ class DesktopGraph private constructor(
     private val metadataEnricher: DesktopTrackEnricher,
     private val folderSettings: DesktopFolderSettings? = null,
     private val ownsHttpClientLease: Boolean = true,
+    /** Off-UI Discord controller: no-op in smoke/non-Windows; state is local to the desktop settings card. */
+    val discord: DesktopDiscordController = NoopDesktopDiscordService(DesktopDiscordAvailability.UNAVAILABLE),
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
     val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
@@ -391,6 +399,7 @@ class DesktopGraph private constructor(
     private var downloadsObserver: Job? = null
     private var sleepObserver: Job? = null
     private var mediaSessionObserver: Job? = null
+    private var discordObserver: Job? = null
     private var resumeRestoreJob: Job? = null
     private var resumeSaveJob: Job? = null
     private val sleepHeld = AtomicBoolean(false)
@@ -536,6 +545,19 @@ class DesktopGraph private constructor(
                     }
             }
         }
+        // Opt-in Discord RPC follows local playback only (same remote guard as SMTC/sleep); no-op service stays idle
+        // in smoke/non-Windows. Failures are contained and never touch playback.
+        if (discord.runtimeAvailable) {
+            discordObserver = backgroundScope.launch {
+                combine(player.ui, player.progress, connectUiFlow) { ui, progress, connectUi ->
+                    DiscordPlaybackSnapshot(ui = ui, progress = progress, remoteActive = connectUi.remoteActive)
+                }.collect { snapshot ->
+                    if (isShuttingDown()) return@collect
+                    runCatching { discord.onPlaybackState(snapshot) }
+                        .onFailure { xlog("desktop: discord playback update failed (${it::class.simpleName})") }
+                }
+            }
+        }
         // Keep CONNECT_SYNC and PERSONALIZATION_SYNC honest from live Connect + committed history status, also
         // in local-only mode so committing history/erase updates the capability without Connect.
         syncStatusObserver = backgroundScope.launch {
@@ -611,6 +633,8 @@ class DesktopGraph private constructor(
     private fun onPowerSuspend() {
         if (isShuttingDown()) return
         suspended.set(true)
+        runCatching { discord.onSuspend() }
+            .onFailure { xlog("desktop: discord suspend failed (${it::class.simpleName})") }
         runCatching { player.pauseLocal() }
             .onFailure { xlog("desktop: pause on suspend failed (${it::class.simpleName})") }
         if (sleepHeld.compareAndSet(true, false)) {
@@ -624,6 +648,8 @@ class DesktopGraph private constructor(
         if (isShuttingDown()) return
         suspended.set(false)
         powerResumeCounter.incrementAndGet()
+        runCatching { discord.onResume() }
+            .onFailure { xlog("desktop: discord resume failed (${it::class.simpleName})") }
         refreshNetworkAndConnect()
         audioSettings.refreshDevices()
     }
@@ -1101,6 +1127,8 @@ class DesktopGraph private constructor(
         // 1. Fence and join all observation jobs before touching shared resources.
         joinObserver("media_session_observer", mediaSessionObserver)
         mediaSessionObserver = null
+        joinObserver("discord_observer", discordObserver)
+        discordObserver = null
         joinObserver("sleep_observer", sleepObserver)
         sleepObserver = null
         joinObserver("downloads_observer", downloadsObserver)
@@ -1178,6 +1206,15 @@ class DesktopGraph private constructor(
             withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { hotkeyController.stopAndJoin() }
         } catch (t: Throwable) {
             recordFailure("hotkey controller stop", t)
+        }
+        try {
+            val discordClosed = withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { discord.close() }
+            if (discordClosed == null) {
+                ok = false
+                xlog("desktop: discord close timed out after $CONTROLLER_SHUTDOWN_TIMEOUT_MS ms")
+            }
+        } catch (t: Throwable) {
+            recordFailure("discord close", t)
         }
 
         // 4. Close OS integration outside locks and verify native SMTC teardown.
@@ -1445,6 +1482,10 @@ class DesktopGraph private constructor(
             folderSecretProtector: SecretProtector? = null,
             httpClientFactory: (() -> HttpClient)? = null,
             playerConfigurator: ((Player) -> Unit)? = null,
+            discordOs: DesktopOs = DesktopOs.current(),
+            discordServiceFactory: ((DesktopDiscordServiceEnv) -> DesktopDiscordController)? = null,
+            discordSecretProtector: SecretProtector? = null,
+            discordFolderPicker: ((String) -> Path?)? = null,
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -1508,10 +1549,40 @@ class DesktopGraph private constructor(
             var createdAccounts: DesktopAccountRuntime? = null
             var createdRamSecrets: DesktopSecretStore? = null
             var createdEnricher: DesktopTrackEnricher? = null
+            var createdDiscord: DesktopDiscordController? = null
             var graphForDecoderFailures: DesktopGraph? = null
             val graphJob = SupervisorJob()
             val graphScope = CoroutineScope(graphJob + Dispatchers.Default)
             try {
+                // Discord is constructed off-UI and strictly no-op in smoke / non-Windows: zero Discord fs, process,
+                // pipe or OS secret access at startup and shutdown. The production factory is only invoked on Windows.
+                val discord: DesktopDiscordController = if (smoke || discordOs != DesktopOs.WINDOWS) {
+                    NoopDesktopDiscordService(
+                        if (smoke) DesktopDiscordAvailability.SMOKE
+                        else DesktopDiscordAvailability.UNSUPPORTED_PLATFORM,
+                    )
+                } else {
+                    try {
+                        val picker: (String) -> Path? = discordFolderPicker
+                            ?: { title -> chooseMusicFolder(title) }
+                        val env = DesktopDiscordServiceEnv(
+                            profileDir = dir,
+                            prefs = prefs,
+                            picker = picker,
+                            protector = discordSecretProtector ?: DpapiSecretProtector,
+                        )
+                        discordServiceFactory?.invoke(env) ?: DesktopDiscordService.createWindows(
+                            profileDir = dir,
+                            prefs = prefs,
+                            picker = picker,
+                            protector = env.protector,
+                        )
+                    } catch (t: Throwable) {
+                        xlog("desktop: discord service unavailable (${t::class.simpleName}); disabled")
+                        NoopDesktopDiscordService(DesktopDiscordAvailability.UNAVAILABLE)
+                    }
+                }
+                createdDiscord = discord
                 // One optional solver and one isolated YouTube secret store. Smoke never probes Deno, OS secrets,
                 // network or auth; without a solver InnerTube gets null and the basic path keeps working.
                 var observedSolver: ObservedJsChallengeSolver? = null
@@ -1779,6 +1850,7 @@ class DesktopGraph private constructor(
                     metadataEnricher = enricher,
                     folderSettings = folderSettings,
                     ownsHttpClientLease = ownsHttpClientLease,
+                    discord = discord,
                 )
                 graphForDecoderFailures = graph
                 return graph
@@ -1801,6 +1873,12 @@ class DesktopGraph private constructor(
                             val audio = createdAudioSettings
                             if (audio != null) {
                                 runCatching { withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { audio.closeAndDrain() } }
+                            }
+                            val discord = createdDiscord
+                            if (discord != null) {
+                                runCatching {
+                                    withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { discord.close() }
+                                }
                             }
                             val integration = createdIntegration
                             if (integration != null) {
