@@ -307,8 +307,10 @@ class WindowsShellIntegrationTest {
                 port = port,
             )
             assertFalse(restoreFailed.ok)
-            assertEquals(mapOf<String, String>("DisplayName" to "Old", "InstallLocation" to root.toString()), port.registryStrings[key])
-            assertEquals(mapOf<String, Int>("NoModify" to 1, "OldDword" to 7), port.registryDwords[key])
+            val restoredStrings = assertNotNull(port.registryStrings[key])
+            assertEquals(mapOf("DisplayName" to "Old", "InstallLocation" to root.toString()), restoredStrings.toMap())
+            val restoredDwords = assertNotNull(port.registryDwords[key])
+            assertEquals(mapOf("NoModify" to 1, "OldDword" to 7), restoredDwords.toMap())
 
             // Lookup error is distinguished from missing key and aborts before any writes.
             port.failStringName = null
