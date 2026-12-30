@@ -61,7 +61,7 @@ class DiscordVencordManagerTest {
             )
             val b = bundle()
             val staged = mgr.stage(co, b)
-            assertTrue(staged.ok)
+            assertTrue(staged.ok, "stage failed: state=${staged.state} reason=${staged.reason} checkout=${mgr.validateCheckout(co)}")
             assertEquals(DiscordPluginState.SOURCE_STAGED, staged.state)
             val target = co.resolve("src/userplugins/xmusicOnlyPresence")
             assertTrue(Files.isRegularFile(target.resolve("index.ts")))

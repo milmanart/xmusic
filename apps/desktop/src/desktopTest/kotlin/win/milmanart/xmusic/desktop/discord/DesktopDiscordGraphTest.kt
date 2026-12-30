@@ -98,7 +98,7 @@ class DesktopDiscordGraphTest {
     private class FakePublisher : DiscordRpcPublisherPort {
         private val _state = MutableStateFlow(DiscordRpcPublisherState())
         override val state: StateFlow<DiscordRpcPublisherState> = _state
-        val calls = Collections.synchronizedList(ArrayList<String>())
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         @Volatile var lastSample: DiscordPlaybackSample? = null
         @Volatile var shutDown = false
         @Volatile var nextWake: Long? = null
