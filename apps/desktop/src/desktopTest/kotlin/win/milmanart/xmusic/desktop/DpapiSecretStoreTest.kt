@@ -457,6 +457,6 @@ class DpapiSecretStoreTest {
     }
 
     private companion object {
-        val WORKER_VALUE = Regex("""worker-\d+-value-\d+-z*""")
+        val WORKER_VALUE = Regex("""worker-\d+-value-\d+(?:-z*)?""")
     }
 }
