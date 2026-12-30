@@ -111,14 +111,25 @@ class DesktopYouTubeAuth(
 
     private fun saveClearPendingMarkerLocked(): Boolean {
         val p = prefs ?: return false
-        return runCatching {
-            p.put(PREF_YOUTUBE_CLEAR_PENDING, "1")
-            p.get(PREF_YOUTUBE_CLEAR_PENDING) == "1"
-        }.getOrDefault(false)
+        return runCatching { p.putDurable(PREF_YOUTUBE_CLEAR_PENDING, "1") }.getOrDefault(false)
     }
 
     private fun clearPendingMarkerLocked() {
-        runCatching { prefs?.put(PREF_YOUTUBE_CLEAR_PENDING, null) }
+        runCatching { prefs?.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }
+    }
+
+    /**
+     * Records a failed secret deletion. The pending-clear marker is persisted durably when possible and the stored
+     * secret is proactively tombstoned as well, so neither a failed prefs write nor a later prefs.json deletion or
+     * corruption can resurrect the signed-out session.
+     */
+    private fun markClearPendingOrTombstoneLocked(): Boolean {
+        val markerSaved = saveClearPendingMarkerLocked()
+        val tombstoned = runCatching { secrets.tombstone() }.getOrDefault(false)
+        if (!markerSaved && !tombstoned) {
+            xlog("desktop: YouTube logout could not persist marker or tombstone")
+        }
+        return markerSaved || tombstoned
     }
 
     private fun expiredMessage(): String =
@@ -137,12 +148,16 @@ class DesktopYouTubeAuth(
     suspend fun restore() {
         var launchOp: Long? = null
         synchronized(stateLock) {
+            // An in-flight QR/new-session apply owns the boundary; never race it with a restore.
+            if (activeApplyOp != null) return
             // A failed durable sign-out is retried before any restore: never resurrect a session marked for deletion.
             if (prefs?.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") {
                 val cleared = runCatching { secrets.clear() }
                 if (cleared.isSuccess) {
                     clearPendingMarkerLocked()
                 } else {
+                    // Keep failing closed even if the marker is later lost: invalidate any remaining blob.
+                    runCatching { secrets.tombstone() }
                     invalidateOpsLocked()
                     appliedCookie = null
                     yt.setCookie(null)
@@ -151,6 +166,15 @@ class DesktopYouTubeAuth(
                 }
             }
             val stored = runCatching { secrets.get() }.getOrNull()
+            if (stored == DESKTOP_SECRET_TOMBSTONE) {
+                // A tombstoned credential is never restored; try to finish deleting it.
+                runCatching { secrets.clear() }
+                invalidateOpsLocked()
+                appliedCookie = null
+                yt.setCookie(null)
+                _state.value = YouTubeAuthState()
+                return
+            }
             val sanitized = stored?.let(::sanitizeCookieHeader)
             if (sanitized == null || !hasSapisidCookie(sanitized)) {
                 if (stored != null) runCatching { secrets.clear() }
@@ -160,8 +184,6 @@ class DesktopYouTubeAuth(
                 _state.value = YouTubeAuthState()
                 return
             }
-            // An in-flight QR/new-session apply owns the boundary; never race it with a restore.
-            if (activeApplyOp != null) return
             val op = nextOpLocked()
             launchOp = op
             sessionEpoch += 1
@@ -299,6 +321,9 @@ class DesktopYouTubeAuth(
                     } else {
                         activeApplyOp = null
                         appliedCookie = sanitized
+                        // A previous failed clear may have left a durable pending marker; the new persisted session
+                        // owns the boundary now, so drop it or restoreOnStart would delete this login.
+                        clearPendingMarkerLocked()
                         sessionEpoch += 1
                         _state.value = YouTubeAuthState(
                             signedIn = true,
@@ -339,9 +364,11 @@ class DesktopYouTubeAuth(
     }
 
     /** Cookie header currently stored for YouTube Music (QR sender source), or null when signed out. */
-    fun currentCookieHeader(): String? {
+    fun currentCookieHeader(): String? = synchronized(stateLock) {
+        if (!_state.value.signedIn || appliedCookie == null) return null
+        if (prefs?.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") return null
         val sanitized = secrets.get()?.let(::sanitizeCookieHeader) ?: return null
-        return sanitized.takeIf(::hasSapisidCookie)
+        sanitized.takeIf(::hasSapisidCookie)
     }
 
     /** Applies cookies received through E2E QR sync (`yt.sync.res`); true when verified and persisted. */
@@ -358,7 +385,7 @@ class DesktopYouTubeAuth(
             val cleared = runCatching { secrets.clear() }
             if (cleared.isFailure) {
                 clearFailed = true
-                saveClearPendingMarkerLocked()
+                markClearPendingOrTombstoneLocked()
             } else {
                 clearPendingMarkerLocked()
             }
@@ -423,7 +450,7 @@ class DesktopYouTubeAuth(
             _state.value = YouTubeAuthState(sessionExpiredNotice = true)
             val cleared = runCatching { secrets.clear() }
             if (cleared.isFailure) {
-                saveClearPendingMarkerLocked()
+                markClearPendingOrTombstoneLocked()
             } else {
                 clearPendingMarkerLocked()
             }

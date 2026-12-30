@@ -38,6 +38,67 @@ class LoginHostTest {
         assertNull(idTokenNonce(""))
     }
 
+    @Test
+    fun validatesGoogleIdTokenClaimsLocally() {
+        val now = 1_700_000_000L
+        fun token(
+            header: String = """{"alg":"RS256","typ":"JWT"}""",
+            payload: String = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"user-1","exp":${now + 3600},"iat":$now}""",
+        ): String = "${b64(header)}.${b64(payload)}.sig"
+
+        assertEquals("user-1", validateGoogleIdTokenClaims(token(), "web-client", "nonce-1", now))
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(payload = """{"iss":"https://accounts.google.com","aud":"other","nonce":"nonce-1","sub":"user-1","exp":${now + 3600}}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+        )
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"wrong","sub":"user-1","exp":${now + 3600}}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+        )
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"user-1","exp":${now - 120}}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+        )
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(header = """{"alg":"none","typ":"JWT"}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+        )
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(header = """{"alg":"RS256","crit":["exp"]}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+        )
+        assertNull(
+            validateGoogleIdTokenClaims(
+                token(payload = """{"iss":"https://accounts.google.com","aud":"web-client","nonce":"nonce-1","sub":"","exp":${now + 3600}}"""),
+                "web-client",
+                "nonce-1",
+                now,
+            ),
+        )
+        assertTrue(constantTimeStringEquals("abc", "abc"))
+        assertFalse(constantTimeStringEquals("abc", "abd"))
+    }
+
     private fun b64(json: String): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray(Charsets.UTF_8))
 }

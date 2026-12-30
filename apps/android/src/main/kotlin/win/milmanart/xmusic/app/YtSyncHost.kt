@@ -1,6 +1,5 @@
 package win.milmanart.xmusic.app
 
-import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -10,24 +9,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.crashLogger
-import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.YtSyncOfferUi
 
 /**
  * This phone as the sender of its YouTube Music session (the PC's «Показать QR»): it offers a short-lived QR, seals the
- * cookies for the one device that scans it and reports the outcome.
+ * cookies for the one device that scans it and reports the outcome. Hardened to match the desktop host:
+ * one request per code, exact recipient/SID ACK verification, key wipe on cancel/expiry/ACK, live Connect session
+ * ticket + YouTube session epoch pinning, and allowlisted UI/ACK error categories.
  */
 class YtSyncHost(private val app: XMusicApp) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("ytSyncHost"))
     private val lock = Any()
-    private var offer: YtSyncOffer? = null
-    private var expiresAtMs = 0L
-    private var sent = false
-    private var done = false
-    private var failure: String? = null
+    private val state = YtSyncOfferState()
     private var ticker: Job? = null
+    private var offerTicket: ConnectClient.SyncSession? = null
+    private var offerEpoch = 0L
+    private var stopped = false
 
     private val _ui = MutableStateFlow(YtSyncOfferUi())
     val ui: StateFlow<YtSyncOfferUi> = _ui.asStateFlow()
@@ -35,137 +34,163 @@ class YtSyncHost(private val app: XMusicApp) {
     /** Wires the Connect handlers; safe to call more than once. */
     fun start() {
         app.connect.onYtSyncRequest = ::onRequest
-        app.connect.onYtSyncAck = { _, sid, ok, error -> onAck(sid, ok, error) }
+        app.connect.onYtSyncAck = { from, sid, ok, error -> onAck(from, sid, ok, error) }
     }
 
-    /** Starts a new offer; the sheet's «Обновить» does the same. */
+    /** Starts a new offer; the sheet's «Обновить» does the same. Errors are stable machine codes. */
     fun show() {
-        val state = app.connect.ui.value
-        val deviceId = state.deviceId?.takeIf { it.isNotBlank() }
+        if (stopped) return
+        val ui = app.connect.ui.value
+        val deviceId = ui.deviceId?.takeIf { it.isNotBlank() }
         when {
-            deviceId == null || !state.linked ->
-                return fail(tr("Устройство не привязано", "This device is not linked"))
-            !state.ready ->
-                return fail(tr("Нет связи с сервером — попробуйте ещё раз", "No connection to the server — try again"))
-            !hasSession(app.ytSecrets.get()) ->
-                return fail(tr("Сначала войдите в YouTube Music", "Sign in to YouTube Music first"))
+            deviceId == null || !ui.linked -> return fail("not_linked")
+            !ui.ready -> return fail("offline")
         }
+        val cookies = app.currentYouTubeCookie()
+        if (!hasYouTubeSessionCookie(cookies)) return fail("not_signed_in")
         val fresh = createYtSyncOffer(deviceId)
+        val ticket = app.connect.syncSession.value
+        val epoch = app.ytSessionEpoch
+        val oldTicker: Job?
+        val gen: Long
         synchronized(lock) {
-            offer?.key?.fill(0)
-            offer = fresh
-            expiresAtMs = Platform.nowMs() + TTL_MS
-            sent = false
-            done = false
-            failure = null
+            if (stopped) {
+                fresh.key.fill(0)
+                return
+            }
+            oldTicker = ticker
+            ticker = null
+            state.start(fresh)
+            offerTicket = ticket
+            offerEpoch = epoch
+            gen = state.generation
+            _ui.value = state.snapshotUi()
         }
-        publish()
-        ticker?.cancel()
-        ticker = scope.launch {
+        oldTicker?.cancel()
+        val newTicker = scope.launch {
             while (true) {
                 delay(1_000)
-                val finished = synchronized(lock) { offer == null || done || Platform.nowMs() >= expiresAtMs }
-                publish()
-                if (finished) break
+                var stop = false
+                synchronized(lock) {
+                    if (stopped || state.generation != gen || state.offer !== fresh) {
+                        stop = true
+                    } else if (state.done) {
+                        stop = true
+                    } else if (!liveReadyLocked()) {
+                        state.cancel()
+                        _ui.value = state.snapshotUi()
+                        stop = true
+                    } else if (state.expireIfDue()) {
+                        _ui.value = state.snapshotUi()
+                        stop = true
+                    } else {
+                        _ui.value = state.snapshotUi()
+                    }
+                }
+                if (stop) break
+            }
+        }
+        synchronized(lock) {
+            if (!stopped && state.generation == gen && state.offer === fresh) {
+                ticker?.cancel()
+                ticker = newTicker
+            } else {
+                newTicker.cancel()
             }
         }
     }
 
     /** Ends the offer; its key never outlives the code on screen. */
     fun cancel() {
-        ticker?.cancel()
-        ticker = null
+        val oldTicker: Job?
         synchronized(lock) {
-            offer?.key?.fill(0)
-            offer = null
-            sent = false
-            done = false
-            failure = null
+            oldTicker = ticker
+            ticker = null
+            state.cancel()
+            offerTicket = null
+            _ui.value = state.snapshotUi()
         }
-        publish()
+        oldTicker?.cancel()
     }
 
     private fun fail(message: String) {
-        ticker?.cancel()
-        ticker = null
+        val oldTicker: Job?
         synchronized(lock) {
-            offer?.key?.fill(0)
-            offer = null
-            sent = false
-            done = false
-            failure = message
+            oldTicker = ticker
+            ticker = null
+            state.fail(message)
+            offerTicket = null
+            _ui.value = state.snapshotUi()
         }
-        publish()
+        oldTicker?.cancel()
+    }
+
+    private fun liveReadyLocked(): Boolean {
+        if (stopped) return false
+        val held = state.offer ?: return false
+        val ui = app.connect.ui.value
+        val deviceId = ui.deviceId?.takeIf { it.isNotBlank() } ?: return false
+        if (!ui.linked || !ui.ready || deviceId != held.deviceId) return false
+        val ticket = offerTicket ?: return false
+        if (app.connect.syncSession.value !== ticket) return false
+        if (!app.connect.isCurrent(ticket)) return false
+        return app.ytSessionEpoch == offerEpoch
     }
 
     private fun onRequest(from: String, reqId: Int, sid: String, challenge: String) {
-        val deviceId: String
-        val key: ByteArray
+        val request: YtSyncOfferState.HeldRequest
         synchronized(lock) {
-            val held = offer
-            if (held == null || sent || done || Platform.nowMs() >= expiresAtMs || !sameSid(held.sid, sid)) {
+            val live = liveReadyLocked()
+            val begun = state.beginRequest(from, sid, live)
+            if (begun == null) {
                 scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
                 return
             }
-            // One request per code: the key is spent here even if sealing fails below. The request works on its own
-            // copy, so a cancel or refresh that wipes the offer's key cannot clear the material mid-seal.
-            deviceId = held.deviceId
-            key = held.key.copyOf()
-            sent = true
+            request = begun
+            _ui.value = state.snapshotUi()
         }
-        publish()
-        try {
-            val cookies = app.ytSecrets.get()
-            if (!hasSession(cookies)) {
-                scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
-                return
-            }
-            val sealed = runCatching {
-                sealYtSync(key, sid, deviceId, from, challenge, cookies!!)
-            }.getOrElse {
-                scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
-                return
-            }
-            scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, nonce = sealed.first, ct = sealed.second) }
-        } finally {
-            key.fill(0)
-        }
-    }
-
-    private fun onAck(sid: String, ok: Boolean, error: String) {
-        synchronized(lock) {
-            val held = offer ?: return
-            if (!sameSid(held.sid, sid)) return
-            if (ok) {
-                done = true
-                failure = null
-            } else {
-                failure = error.ifBlank { "save_failed" }
+        val sendJob = scope.launch(Dispatchers.IO) {
+            try {
+                val cookies = app.currentYouTubeCookie()
+                if (!hasYouTubeSessionCookie(cookies)) {
+                    scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
+                    return@launch
+                }
+                val sealed = runCatching {
+                    sealYtSync(request.key, sid, request.offer.deviceId, from, challenge, cookies!!)
+                }.getOrElse {
+                    scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+                    return@launch
+                }
+                val stillValid = synchronized(lock) {
+                    liveReadyLocked() && state.requestStillValid(request, true)
+                }
+                if (stillValid) {
+                    scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, nonce = sealed.first, ct = sealed.second) }
+                }
+            } finally {
+                request.key.fill(0)
             }
         }
-        publish()
+        sendJob.invokeOnCompletion { request.key.fill(0) }
     }
 
-    private fun publish() {
-        _ui.value = synchronized(lock) {
-            val held = offer
-            YtSyncOfferUi(
-                uri = held?.uri,
-                remainingSec = if (held == null) 0 else ((expiresAtMs - Platform.nowMs()) / 1_000).coerceAtLeast(0).toInt(),
-                sent = sent,
-                done = done,
-                error = failure,
-            )
+    private fun onAck(from: String, sid: String, ok: Boolean, error: String) {
+        var oldTicker: Job? = null
+        val applied = synchronized(lock) {
+            if (state.offer == null) return
+            val changed = state.onAck(from, sid, ok, error)
+            if (changed && ok) {
+                oldTicker = ticker
+                ticker = null
+            }
+            if (changed) _ui.value = state.snapshotUi()
+            changed
         }
+        if (applied) oldTicker?.cancel()
     }
 
-    private fun hasSession(cookies: String?): Boolean =
-        !cookies.isNullOrBlank() && ("__Secure-3PAPISID=" in cookies || "SAPISID=" in cookies)
+    internal fun activeOfferKeyForTest(): ByteArray? = synchronized(lock) { state.offer?.key }
 
-    private fun sameSid(a: String, b: String): Boolean =
-        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
-
-    private companion object {
-        const val TTL_MS = 180_000L  // as on the PC
-    }
+    internal fun offerStateForTest(): YtSyncOfferState = synchronized(lock) { state }
 }

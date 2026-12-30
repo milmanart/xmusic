@@ -25,6 +25,7 @@ import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.YouTubeAccountInfo
 import win.milmanart.xmusic.tr
 import java.io.ByteArrayOutputStream
+import java.math.BigInteger
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -33,6 +34,10 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -145,15 +150,40 @@ class DesktopAccountRuntimeTest {
 
     private fun b64url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 
+    private class TestJwksFetcher(private val body: String) : GoogleJwksFetcher {
+        override fun fetch(): GoogleJwksDocument = GoogleJwksDocument(body, "public, max-age=3600")
+    }
+
+    private fun testJwks(): String {
+        val rsa = RSA_KEY.public as RSAPublicKey
+        fun unsigned(value: BigInteger): ByteArray {
+            val bytes = value.toByteArray()
+            return if (bytes.size > 1 && bytes[0] == 0.toByte()) bytes.copyOfRange(1, bytes.size) else bytes
+        }
+        val n = b64url(unsigned(rsa.modulus))
+        val e = b64url(unsigned(rsa.publicExponent))
+        return """{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"test-key-1","n":"$n","e":"$e"}]}"""
+    }
+
     private fun jwt(aud: String, nonce: String): String {
-        val header = b64url("""{"alg":"none","typ":"JWT"}""".toByteArray(Charsets.UTF_8))
+        val header = buildJsonObject {
+            put("alg", "RS256")
+            put("typ", "JWT")
+            put("kid", "test-key-1")
+        }.toString()
         val payload = buildJsonObject {
+            put("iss", "https://accounts.google.com")
             put("aud", aud)
             put("sub", "user-1")
             put("exp", System.currentTimeMillis() / 1000L + 3600L)
             put("nonce", nonce)
-        }.toString().toByteArray(Charsets.UTF_8)
-        return "$header.${b64url(payload)}.sig"
+        }.toString()
+        val h = b64url(header.toByteArray(Charsets.UTF_8))
+        val p = b64url(payload.toByteArray(Charsets.UTF_8))
+        val signer = Signature.getInstance("SHA256withRSA")
+        signer.initSign(RSA_KEY.private)
+        signer.update("$h.$p".toByteArray(Charsets.US_ASCII))
+        return "$h.$p.${b64url(signer.sign())}"
     }
 
     private fun parseQuery(url: String): Map<String, String> {
@@ -257,6 +287,7 @@ class DesktopAccountRuntimeTest {
                 connect = null,
                 connectConfigured = true,
                 googleConfig = config,
+                googleAuthFactory = { cfg -> DesktopGoogleAuth(cfg, jwksFetcher = TestJwksFetcher(testJwks())) },
                 openBrowser = { url ->
                     openedUrls += url
                     val query = parseQuery(url)
@@ -655,6 +686,12 @@ class DesktopAccountRuntimeTest {
             yt.http.close()
             scope.cancel()
             delete(dir)
+        }
+    }
+
+    private companion object {
+        val RSA_KEY: KeyPair by lazy {
+            KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         }
     }
 }

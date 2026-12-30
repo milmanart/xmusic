@@ -41,8 +41,8 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.DeviceInfo
-import win.milmanart.xmusic.connect.KeystoreSecretStore
 import win.milmanart.xmusic.connect.connectHttpClient
+import win.milmanart.xmusic.connect.isSecretStoreTombstone
 import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
@@ -72,6 +72,9 @@ class SharedPrefs(c: Context) : Prefs {
     override fun put(key: String, value: String?) {
         sp.edit().apply { if (value == null) remove(key) else putString(key, value) }.apply()
     }
+
+    override fun putDurable(key: String, value: String?): Boolean =
+        sp.edit().apply { if (value == null) remove(key) else putString(key, value) }.commit()
 }
 
 class XMusicApp : Application() {
@@ -100,10 +103,33 @@ class XMusicApp : Application() {
     }
 
     val prefs: Prefs by lazy { SharedPrefs(this) }
-    val ytSecrets: KeystoreSecretStore by lazy { KeystoreSecretStore(this, "yt_cookie") }
+    val ytSecrets: DurableKeystoreSecretStore by lazy { DurableKeystoreSecretStore(this, "yt_cookie") }
     val jsSolver: WebViewJsSolver by lazy { WebViewJsSolver(this) }
+    @Volatile var ytSessionEpoch: Long = 0L
+        private set
     val yt: InnerTube by lazy {
-        InnerTube(Platform.httpClient(), prefs, jsSolver).also { it.setCookie(ytSecrets.get()) }
+        InnerTube(Platform.httpClient(), prefs, jsSolver).also { it.setCookie(loadYouTubeCookieOnStart()) }
+    }
+
+    /** Applies the durable pending-clear marker/tombstone boundary before restoring YouTube cookies. */
+    private fun loadYouTubeCookieOnStart(): String? {
+        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") {
+            val cleared = runCatching { ytSecrets.clear() }
+            if (cleared.isSuccess) {
+                runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }
+            } else {
+                runCatching { ytSecrets.tombstone() }
+                xlog("yt: logout pending; saved session remains invalidated")
+                return null
+            }
+        }
+        val stored = runCatching { ytSecrets.get() }.getOrNull() ?: return null
+        if (isSecretStoreTombstone(stored)) {
+            runCatching { ytSecrets.clear() }
+            return null
+        }
+        val sanitized = sanitizeYouTubeCookieHeader(stored) ?: return null
+        return sanitized.takeIf(::hasYouTubeSessionCookie)
     }
 
     /**
@@ -125,25 +151,51 @@ class XMusicApp : Application() {
                     val ms = Platform.monoMs() - t1
                     val (nMap, sigMap) = r.getOrNull() ?: (emptyMap<String, String>() to emptyMap())
                     xlog("solver_probe: round $round ${ms} ms ok=${r.isSuccess} n_match=${nMap[str("n")] == str("expected_n")} " +
-                        "sig_match=${sigMap[str("sig")] == str("expected_sig")} err=${r.exceptionOrNull()?.let { it::class.simpleName + ": " + it.message?.take(100) }}")
+                        "sig_match=${sigMap[str("sig")] == str("expected_sig")} err=${r.exceptionOrNull()?.let { it::class.simpleName } ?: "-"}")
                 }
             }.onFailure { xlog("solver_probe: bad input (${it::class.simpleName})") }
         }
     }
 
+    /** Cookie header currently valid for QR sender purposes, or null when signed out or logout is pending. */
+    fun currentYouTubeCookie(): String? {
+        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") return null
+        val stored = runCatching { ytSecrets.get() }.getOrNull() ?: return null
+        if (isSecretStoreTombstone(stored)) return null
+        return sanitizeYouTubeCookieHeader(stored)?.takeIf(::hasYouTubeSessionCookie)
+    }
+
     /** Saves or clears YouTube Music session cookies and updates InnerTube auth in RAM. */
     fun saveYouTubeCookie(cookie: String?): Boolean {
-        return if (cookie.isNullOrBlank()) {
-            runCatching { ytSecrets.clear() }
+        if (cookie.isNullOrBlank()) {
             yt.setCookie(null)
-            runCatching { CookieManager.getInstance().removeAllCookies(null) }
-            true
-        } else {
-            runCatching { ytSecrets.put(cookie) }
-                .onSuccess { yt.setCookie(cookie) }
-                .onFailure { xlog("yt: could not persist cookies (${it::class.simpleName})") }
-                .isSuccess
+            ytSessionEpoch += 1
+            val cleared = runCatching { ytSecrets.clear() }
+            if (cleared.isSuccess) {
+                runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }
+            } else {
+                xlog("yt: could not clear cookies (${cleared.exceptionOrNull()?.let { it::class.simpleName } ?: "error"})")
+                val marker = runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, "1") }.getOrDefault(false)
+                val tombstoned = runCatching { ytSecrets.tombstone() }.getOrDefault(false)
+                if (!marker && !tombstoned) xlog("yt: logout could not persist marker or tombstone")
+            }
+            runCatching {
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+            }
+            return cleared.isSuccess
         }
+        val sanitized = sanitizeYouTubeCookieHeader(cookie) ?: return false
+        if (!hasYouTubeSessionCookie(sanitized)) return false
+        val persisted = runCatching { ytSecrets.put(sanitized) }
+        if (persisted.isFailure) {
+            xlog("yt: could not persist cookies (${persisted.exceptionOrNull()?.let { it::class.simpleName } ?: "error"})")
+            return false
+        }
+        yt.setCookie(sanitized)
+        ytSessionEpoch += 1
+        runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }
+        return true
     }
 
     /** On-device neural vocal remover (M4 fallback when no PC GPU host is connected). */
@@ -638,7 +690,7 @@ class XMusicApp : Application() {
     val connect: ConnectClient by lazy {
         ConnectClient(
             http = connectHttpClient(),
-            secrets = KeystoreSecretStore(this),
+            secrets = DurableKeystoreSecretStore(this, "token"),
             prefs = prefs,
             device = { deviceInfo() },
             urlProvider = { prefs.get(PREF_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_URL },

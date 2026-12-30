@@ -359,6 +359,93 @@ class FilePrefsTest {
     }
 
     @Test
+    fun durablePutNeverReportsCachedSuccessOnDiskFailure() {
+        val dir = tempDir()
+        try {
+            val file = dir.resolve("prefs.json")
+            val prefs = FilePrefs(file)
+            assertTrue(prefs.putDurable("ui.theme", "dark"))
+            prefs.writeFailureForTest = { true }
+            assertFalse(prefs.putDurable("ui.theme", "light"))
+            assertEquals("dark", prefs.get("ui.theme"), "failed durable write must not mutate cached value")
+            assertEquals("dark", FilePrefs(file).get("ui.theme"))
+            assertFalse(prefs.putDurable("new.marker", "1"))
+            assertNull(prefs.get("new.marker"))
+            prefs.writeFailureForTest = { false }
+            assertTrue(prefs.putDurable("ui.theme", "light"))
+            assertEquals("light", FilePrefs(file).get("ui.theme"))
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun rejectsSymlinkedPrefsTargetAndParentDirectory() {
+        val dir = tempDir()
+        try {
+            val outsideDir = tempDir()
+            try {
+                val outside = outsideDir.resolve("real.json")
+                Files.writeString(outside, """{"ui.theme":"external"}""")
+                val link = dir.resolve("prefs-link.json")
+                val linked = runCatching { Files.createSymbolicLink(link, outside) }
+                if (linked.isSuccess) {
+                    val prefs = FilePrefs(link)
+                    assertNull(prefs.get("ui.theme"), "linked prefs target must not be read")
+                    prefs.put("ui.theme", "dark")
+                    assertFalse(prefs.flush(), "linked prefs target must not be written")
+                    assertEquals("""{"ui.theme":"external"}""", Files.readString(outside))
+                    assertTrue(Files.isSymbolicLink(link), "failed write must not replace the symlink")
+                }
+
+                val realParent = dir.resolve("real-parent")
+                Files.createDirectories(realParent)
+                val parentLink = dir.resolve("linked-parent")
+                val parentCreated = runCatching { Files.createSymbolicLink(parentLink, realParent) }
+                if (parentCreated.isSuccess) {
+                    val prefs = FilePrefs(parentLink.resolve("prefs.json"))
+                    prefs.put("ui.theme", "dark")
+                    assertFalse(prefs.flush(), "prefs under linked parent must refuse to write")
+                    assertFalse(Files.exists(realParent.resolve("prefs.json")), "must not write through parent link")
+                }
+            } finally {
+                deleteRecursively(outsideDir)
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun windowsJunctionPrefsPathIsRejected() {
+        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        val dir = tempDir()
+        val target = dir.resolve("real")
+        val link = dir.resolve("junc")
+        try {
+            Files.createDirectories(target)
+            val made = runCatching {
+                val p = ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), target.toString())
+                    .redirectErrorStream(true).start()
+                p.inputStream.readBytes()
+                p.waitFor() == 0
+            }.getOrDefault(false)
+            if (!made) return
+            assertTrue(DesktopPathSafety.isLinkOrReparsePoint(link))
+            val prefs = FilePrefs(link.resolve("prefs.json"))
+            prefs.put("ui.theme", "dark")
+            assertFalse(prefs.flush(), "prefs under a Windows junction must refuse to write")
+            assertFalse(Files.exists(target.resolve("prefs.json")))
+        } finally {
+            runCatching {
+                val p = ProcessBuilder("cmd", "/c", "rmdir", link.toString()).start()
+                p.waitFor()
+            }
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
     fun transactionalBatchRestoresPreviousInMemoryValuesAfterFailure() {
         val dir = tempDir()
         try {

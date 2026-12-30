@@ -174,7 +174,12 @@ class ConnectClient(
     private val playbackMetadata = MutableStateFlow(false)
     val supportsPlaybackMetadata: Boolean get() = playbackMetadata.value
     private val pendingAuth = MutableStateFlow<PendingAuth?>(null)
+    /** Auth picked up by runLoopLocked and currently blocked on the broker; cancellable by signOut/close. */
+    private var activeAuth: PendingAuth? = null
     private var authSeq = 0L
+    /** Incremented for every local sign-out; an in-flight auth session must never persist after a newer epoch. */
+    @Volatile
+    private var signOutEpoch = 0L
     private val pendingRpc = mutableMapOf<Int, PendingRpc>()
     private val usedSyncSids = ArrayDeque<String>()
     private val activeSyncSids = mutableSetOf<String>()
@@ -236,15 +241,10 @@ class ConnectClient(
         // Retry the deletion now; while it keeps failing the pending flag stays and auto-restore stays suppressed.
         if (prefs.get(signOutPendingKey) == "1") {
             signOutPending = true
-            val cleared = runCatching { secrets.clear() }
-                .onFailure {
-                    log("secret clear failed (${it::class.simpleName ?: "error"})")
-                    notifySecretStoreFailure("clear", it)
-                }
-                .isSuccess
+            val cleared = clearSecretsWithTombstoneFallback()
             if (cleared) {
                 signOutPending = false
-                prefs.put(signOutPendingKey, null)
+                clearSignOutPendingMarker()
             }
         } else {
             val saved = try {
@@ -254,19 +254,35 @@ class ConnectClient(
                 notifySecretStoreFailure("read", t)
                 null
             }
-            val obj = saved?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
-            if (obj != null) {
-                val token = obj.str("device_token")
-                if (token != null) {
-                    deviceToken = token
-                    accountId = obj.str("account_id")
-                    deviceId = obj.str("device_id")
-                    googleSub = obj.str("google_sub")
+            if (isSecretStoreTombstone(saved)) {
+                // A tombstoned credential is never restored; try to finish deleting it and stay fail-closed.
+                signOutPending = true
+                val cleared = clearSecretsWithTombstoneFallback()
+                if (cleared) {
+                    signOutPending = false
+                    clearSignOutPendingMarker()
+                } else {
+                    persistSignOutPendingMarker()
+                }
+            } else {
+                val obj = saved?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+                if (obj != null) {
+                    val token = obj.str("device_token")
+                    if (token != null) {
+                        deviceToken = token
+                        accountId = obj.str("account_id")
+                        deviceId = obj.str("device_id")
+                        googleSub = obj.str("google_sub")
+                    }
                 }
             }
         }
-        profileName = prefs.get(KEY_PROFILE_NAME)
-        profileEmail = prefs.get(KEY_PROFILE_EMAIL)
+        // Account display name/email are personal data: keep them in RAM only for the live session and purge any
+        // legacy plaintext copies from service prefs.
+        profileName = null
+        profileEmail = null
+        runCatching { prefs.put(KEY_PROFILE_NAME, null) }
+        runCatching { prefs.put(KEY_PROFILE_EMAIL, null) }
         _ui.value = snapshotUi()
     }
 
@@ -466,15 +482,21 @@ class ConnectClient(
         if (tok.isEmpty()) return Result.failure(ConnectException("bad_google_token", "Empty token"))
         if (ch.isEmpty()) return Result.failure(ConnectException("bad_challenge", "Missing challenge"))
         val sub = googleSubFromIdToken(tok)
+        val epoch = withLock { signOutEpoch }
         return authenticate(buildJsonObject {
             put("t", "auth.google")
             put("id_token", tok)
             put("challenge", ch)
         }).also { r ->
-            if (r.isSuccess && sub != null) {
-                mutate { googleSub = sub }
-                runCatching { persistGoogleSub(sub) }
-                prefs.put(KEY_MANUAL_UNLINK, null)
+            if (r.isSuccess) {
+                val stillCurrent = withLock { signOutEpoch == epoch && deviceToken != null }
+                if (stillCurrent) {
+                    if (sub != null) {
+                        mutate { googleSub = sub }
+                        runCatching { persistGoogleSub(sub) }
+                    }
+                    prefs.put(KEY_MANUAL_UNLINK, null)
+                }
             }
         }
     }
@@ -528,10 +550,12 @@ class ConnectClient(
 
     /** Unlinks this device (`device.revoke` on itself) and forgets the token. */
     suspend fun signOut() {
+        // An explicit sign-out cancels any in-flight pairing/Google authentication and invalidates its epoch.
+        cancelPendingAuth("signed_out", "Signed out")
         val me = selfId()
         if (me != null) runCatching { revoke(me) }
         // revoke(self) already cleared credentials when online; clear locally when offline or revoke failed.
-        if (withLock { deviceToken != null }) runCatching { clearCreds() }
+        runCatching { clearCreds() }
         // An explicit unlink must not auto-link again on the next launch: the Google button stays.
         prefs.put(KEY_MANUAL_UNLINK, "1")
     }
@@ -991,7 +1015,7 @@ class ConnectClient(
             throw e
         } catch (t: Throwable) {
             platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
-            return Result.failure(ConnectException("auth_failed", t.message ?: t::class.simpleName ?: "auth failed"))
+            return Result.failure(ConnectException("auth_failed", t::class.simpleName ?: "auth failed"))
         }
         if (res == null) {
             platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
@@ -1017,6 +1041,7 @@ class ConnectClient(
             val auth = platformLocked(closeLock) {
                 val a = pendingAuth.value
                 pendingAuth.value = null
+                activeAuth = a
                 a
             }
             val token = withLock { deviceToken }
@@ -1075,6 +1100,8 @@ class ConnectClient(
                 }
                 setError(e)
                 failAuth(auth, e)
+            } finally {
+                platformLocked(closeLock) { if (activeAuth === auth) activeAuth = null }
             }
 
             if (!started.value || loopGeneration != gen) break
@@ -1096,6 +1123,7 @@ class ConnectClient(
 
     private suspend fun runSession(url: String, auth: PendingAuth?, token: String?) {
         val gen = withLock { ++sessionGen }
+        val authEpoch = withLock { signOutEpoch }
         val s = http.webSocketSession {
             url(url)
             // Cloudflare rejects library user agents; the broker wants "xMusic/<version> (<platform>)" (§10).
@@ -1126,9 +1154,12 @@ class ConnectClient(
                         AUTH_TIMEOUT_MS,
                     )
                 }
+                if (withLock { signOutEpoch != authEpoch }) {
+                    throw ConnectException("signed_out", "Signed out during authentication")
+                }
                 val newToken = ok.str("device_token") ?: token
                     ?: throw ConnectException("bad_token", "no device token")
-                storeCreds(ok.str("account_id"), ok.str("device_id"), newToken)
+                storeCreds(ok.str("account_id"), ok.str("device_id"), newToken, authEpoch)
 
                 val welcome = rpc(
                     helloMessage(
@@ -1330,10 +1361,9 @@ class ConnectClient(
             if (devs != null) devices = devs
             host = hostInfo
             if (prof != null) {
+                // Profile display name/email stay session-only in RAM (never written to plaintext prefs).
                 profileName = prof.str("name") ?: profileName
                 profileEmail = prof.str("email") ?: profileEmail
-                prefs.put(KEY_PROFILE_NAME, profileName)
-                prefs.put(KEY_PROFILE_EMAIL, profileEmail)
             }
             ready = true
             error = null
@@ -1625,10 +1655,18 @@ class ConnectClient(
 
     // ---- credentials ---------------------------------------------------------------------------------------------
 
-    private suspend fun storeCreds(account: String?, device: String?, token: String) {
+    private suspend fun storeCreds(
+        account: String?,
+        device: String?,
+        token: String,
+        expectedSignOutEpoch: Long? = null,
+    ) {
         // Clear any ticket before credentials are replaced.
         invalidateSyncSession()
-        mutate {
+        lock.withLock {
+            if (expectedSignOutEpoch != null && signOutEpoch != expectedSignOutEpoch) {
+                throw ConnectException("signed_out", "Signed out during authentication")
+            }
             val newAccount = account ?: accountId
             val newDevice = device ?: deviceId
             val payload = buildJsonObject {
@@ -1646,10 +1684,11 @@ class ConnectClient(
             }
             // New credentials were stored: any earlier failed sign-out no longer applies.
             signOutPending = false
-            prefs.put(signOutPendingKey, null)
+            clearSignOutPendingMarker()
             accountId = newAccount
             deviceId = newDevice
             deviceToken = token
+            _ui.value = snapshotUi()
         }
     }
 
@@ -1667,23 +1706,63 @@ class ConnectClient(
             }
     }
 
-    private suspend fun clearCreds() {
-        // Clear any ticket before credentials are removed.
-        invalidateSyncSession()
-        // Durable sign-out: if the store cannot delete the persisted token, remember a pending sign-out so a restart
-        // never restores the old credential (init retries the deletion and suppresses auto-restore while pending).
-        val cleared = try {
+    private fun cancelPendingAuth(code: String, message: String) {
+        val pending = platformLocked(closeLock) {
+            val queued = pendingAuth.value
+            pendingAuth.value = null
+            val running = activeAuth
+            activeAuth = null
+            listOfNotNull(queued, running)
+        }
+        for (p in pending) {
+            if (!p.result.isCompleted) {
+                p.result.complete(Result.failure(ConnectException(code, message)))
+            }
+        }
+    }
+
+    private fun clearSecretsWithTombstoneFallback(): Boolean {
+        return try {
             secrets.clear()
             true
         } catch (t: Throwable) {
             log("secret clear failed (${t::class.simpleName ?: "error"})")
             notifySecretStoreFailure("clear", t)
+            val tombstoned = runCatching { secrets.writeTombstone() }.getOrDefault(false)
+            if (!tombstoned) log("secret tombstone failed")
             false
         }
-        if (cleared) prefs.put(signOutPendingKey, null) else prefs.put(signOutPendingKey, "1")
-        prefs.put(KEY_PROFILE_NAME, null)
-        prefs.put(KEY_PROFILE_EMAIL, null)
-        mutate {
+    }
+
+    private fun persistSignOutPendingMarker(): Boolean {
+        val ok = runCatching { prefs.putDurable(signOutPendingKey, "1") }.getOrDefault(false)
+        if (!ok) log("sign-out marker write failed")
+        return ok
+    }
+
+    private fun clearSignOutPendingMarker(): Boolean {
+        val ok = runCatching { prefs.putDurable(signOutPendingKey, null) }.getOrDefault(false)
+        if (!ok) log("sign-out marker clear failed")
+        return ok
+    }
+
+    private suspend fun clearCreds() {
+        cancelPendingAuth("signed_out", "Signed out")
+        // Clear any ticket before credentials are removed.
+        invalidateSyncSession()
+        var closedSession: DefaultClientWebSocketSession? = null
+        lock.withLock {
+            if (signOutEpoch == Long.MAX_VALUE) signOutEpoch = 0L else signOutEpoch += 1
+            // Durable sign-out: if the store cannot delete the persisted token, remember a pending sign-out and
+            // proactively tombstone the blob so a restart can never restore the old credential.
+            val cleared = clearSecretsWithTombstoneFallback()
+            if (cleared) {
+                clearSignOutPendingMarker()
+            } else {
+                persistSignOutPendingMarker()
+            }
+            runCatching { prefs.put(KEY_PROFILE_NAME, null) }
+            runCatching { prefs.put(KEY_PROFILE_EMAIL, null) }
             // Do not bump sessionGen mid-session: runSession/teardown own that generation for pending RPC cleanup.
             signOutPending = !cleared
             accountId = null
@@ -1698,9 +1777,11 @@ class ConnectClient(
             pairExpiresTs = null
             _state.value = RemoteState()
             _queue.value = RemoteQueue()
+            _ui.value = snapshotUi()
+            closedSession = session.value
         }
         takeoverPending.welcomeApplied()
-        runCatching { session.value?.close(CloseReason(CloseReason.Codes.NORMAL, "signed out")) }
+        runCatching { closedSession?.close(CloseReason(CloseReason.Codes.NORMAL, "signed out")) }
     }
 
     private suspend fun selfId(): String? = withLock { deviceId }

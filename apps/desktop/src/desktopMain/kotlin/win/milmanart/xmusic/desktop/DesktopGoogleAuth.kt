@@ -9,11 +9,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.longOrNull
 import win.milmanart.xmusic.tr
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -25,6 +23,8 @@ import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -33,6 +33,12 @@ import java.util.concurrent.Executors
 
 /** Raised for every sign-in failure; [message] is already localized and never contains tokens. */
 class SignInError(message: String) : Exception(message)
+
+private const val DEFAULT_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
+private const val DEFAULT_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+private const val MAX_BODY_BYTES = 64 * 1024
+private const val MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
+private const val DEFAULT_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 /** Public OAuth client configuration (`google_oauth.json`); no client secret is ever read or stored. */
 data class GoogleOAuthConfig(
@@ -80,6 +86,7 @@ data class GoogleOAuthConfig(
 
 /** Opens a URL in the default system browser (returns false when no browser could be started). */
 fun openSystemBrowser(url: String): Boolean = runCatching {
+    if (!isAllowedExternalUrl(url)) return false
     if (java.awt.Desktop.isDesktopSupported() &&
         java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)
     ) {
@@ -104,15 +111,26 @@ fun openSystemBrowser(url: String): Boolean = runCatching {
  * - Otherwise: implicit `response_type=id_token`; the loopback page extracts `#id_token`/`state` and posts them
  *   to `/done`.
  *
- * Both flows verify `state` in constant time, decode the JWT payload and require `aud == client_id` plus the
- * expected `nonce`. The `id_token` is never logged. The one-shot [HttpServer] is always stopped in `finally`.
+ * Both flows verify `state` in constant time and strictly verify the RS256-signed Google `id_token`
+ * ([GoogleIdTokenVerifier]): signature against Google's JWKS, issuer, audience/azp, nonce, required
+ * expiration and subject. The `id_token` is never logged. The one-shot [HttpServer] is always stopped in
+ * `finally`.
  */
-class DesktopGoogleAuth(
+class DesktopGoogleAuth internal constructor(
     private val config: GoogleOAuthConfig = GoogleOAuthConfig.load(),
-    private val authEndpoint: String = "https://accounts.google.com/o/oauth2/v2/auth",
-    private val tokenEndpoint: String = "https://oauth2.googleapis.com/token",
+    private val authEndpoint: String = DEFAULT_AUTH_ENDPOINT,
+    private val tokenEndpoint: String = DEFAULT_TOKEN_ENDPOINT,
+    jwksFetcher: GoogleJwksFetcher = HttpGoogleJwksFetcher(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val idTokenVerifier = GoogleIdTokenVerifier(jwksFetcher)
+
+    init {
+        // Endpoint injection is internal (tests only); production always uses Google's HTTPS endpoints. Loopback
+        // HTTP is allowed only for local test servers.
+        require(isAllowedOAuthEndpoint(authEndpoint)) { "auth endpoint must be HTTPS or loopback HTTP" }
+        require(isAllowedOAuthEndpoint(tokenEndpoint)) { "token endpoint must be HTTPS or loopback HTTP" }
+    }
 
     suspend fun signIn(
         nonce: String? = null,
@@ -163,7 +181,8 @@ class DesktopGoogleAuth(
                 port = boundPort,
                 result = result,
             )
-            val exec = Executors.newSingleThreadExecutor { runnable ->
+            // Bounded pool: a stalled local connection must not block every other loopback request for the timeout.
+            val exec = Executors.newFixedThreadPool(4) { runnable ->
                 Thread(runnable, "xmusic-google-auth").apply { isDaemon = true }
             }
             executor = exec
@@ -222,9 +241,28 @@ class DesktopGoogleAuth(
             try {
                 val method = exchange.requestMethod.uppercase()
                 val path = exchange.requestURI.path ?: "/"
+                val host = exchange.requestHeaders.getFirst("Host")
+                if (host != null && host != "127.0.0.1:$port") {
+                    respondHtml(exchange, errorPage(), 400)
+                    closeExchange(exchange)
+                    return
+                }
                 val query = parseQuery(exchange.requestURI.rawQuery)
+                if (query == null) {
+                    // Malformed percent-encoding is a bad request, never a reason to abort the active sign-in.
+                    respondHtml(exchange, errorPage(), 400)
+                    closeExchange(exchange)
+                    return
+                }
                 when {
-                    method == "POST" && path == "/done" -> handleDone(exchange)
+                    method == "POST" && path == "/done" -> {
+                        if (usePkce) {
+                            // Implicit fragment extraction / POST /done is not part of the PKCE code flow.
+                            respondHtml(exchange, errorPage(), 404)
+                        } else {
+                            handleDone(exchange)
+                        }
+                    }
                     method == "GET" && path == "/" && query.containsKey("code") -> handleCode(exchange, query)
                     method == "GET" && path == "/" && query.containsKey("error") -> {
                         // Only an error explicitly tied to this attempt's state fails the active sign-in.
@@ -233,13 +271,21 @@ class DesktopGoogleAuth(
                         closeExchange(exchange)
                         if (matches) fail()
                     }
-                    method == "GET" && path == "/" -> respondHtml(exchange, authPage())
+                    method == "GET" && path == "/" -> {
+                        if (usePkce) {
+                            // PKCE mode must never serve the implicit fragment-extractor page.
+                            respondHtml(exchange, errorPage(), 404)
+                        } else {
+                            val page = authPage()
+                            respondHtml(exchange, page.first, csp = page.second)
+                        }
+                    }
                     else -> respondHtml(exchange, errorPage(), 404)
                 }
             } catch (_: Throwable) {
+                // Unexpected request errors (before state verification) must not abort the legitimate callback.
                 runCatching { respondHtml(exchange, errorPage(), 500) }
                 runCatching { exchange.close() }
-                fail()
             } finally {
                 closeExchange(exchange)
             }
@@ -284,18 +330,32 @@ class DesktopGoogleAuth(
         }
 
         private fun handleDone(exchange: HttpExchange) {
-            val body = try {
-                readLimited(exchange.requestBody, MAX_BODY_BYTES)
-            } catch (_: IOException) {
-                null
-            }
-            if (body == null) {
-                respondText(exchange, signInFailedMessage())
+            val origin = exchange.requestHeaders.getFirst("Origin")
+            if (origin != null && origin != "http://127.0.0.1:$port") {
+                respondText(exchange, signInFailedMessage(), 403)
                 closeExchange(exchange)
-                fail()
+                return
+            }
+            val bodyBytes = try {
+                readLimitedBytes(exchange.requestBody, MAX_BODY_BYTES)
+            } catch (_: IOException) {
+                // Oversized/malformed request body: reject this request without aborting the active sign-in.
+                respondText(exchange, signInFailedMessage(), 413)
+                closeExchange(exchange)
+                return
+            }
+            val body = decodeUtf8Strict(bodyBytes)
+            if (body == null) {
+                respondText(exchange, signInFailedMessage(), 400)
+                closeExchange(exchange)
                 return
             }
             val form = parseQuery(body)
+            if (form == null) {
+                respondText(exchange, signInFailedMessage(), 400)
+                closeExchange(exchange)
+                return
+            }
             val gotState = form["state"].orEmpty()
             val idToken = form["id_token"]?.trim().orEmpty()
             if (!constantTimeEquals(gotState, state)) {
@@ -339,6 +399,7 @@ class DesktopGoogleAuth(
                 val connection = (URI(tokenEndpoint).toURL().openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
+                    instanceFollowRedirects = false
                     connectTimeout = 15_000
                     readTimeout = 15_000
                     setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
@@ -350,7 +411,8 @@ class DesktopGoogleAuth(
                     connection.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
                     status = connection.responseCode
                     val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-                    text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    val responseBytes = stream?.use { readLimitedBytes(it, MAX_TOKEN_RESPONSE_BYTES) } ?: ByteArray(0)
+                    text = decodeUtf8Strict(responseBytes) ?: throw IllegalStateException("token response is not UTF-8")
                 } finally {
                     connection.disconnect()
                 }
@@ -367,13 +429,11 @@ class DesktopGoogleAuth(
             )
         }
 
-        private fun authPage(): String = """
-            <!doctype html>
-            <html><head><meta charset="utf-8"><title>xMusic</title></head>
-            <body><p id="status">...</p>
-            <script>
+        private fun authPage(): Pair<String, String> {
+            val script = """
             (function () {
               var hash = location.hash ? location.hash.substring(1) : "";
+              if (location.hash) { try { history.replaceState(null, "", "/"); } catch (e) {} }
               var hp = new URLSearchParams(hash);
               var qp = new URLSearchParams(location.search);
               var idToken = hp.get("id_token");
@@ -389,44 +449,39 @@ class DesktopGoogleAuth(
                 if (el) el.textContent = t;
               });
             })();
-            </script></body></html>
-        """.trimIndent()
-    }
-
-    private fun validateIdToken(idToken: String, expectedAud: String, expectedNonce: String): Boolean {
-        val parts = idToken.split('.')
-        if (parts.size < 2 || parts[0].isEmpty() || parts[1].isEmpty()) return false
-        val payload = decodeBase64Url(parts[1]) ?: return false
-        val obj = runCatching { json.parseToJsonElement(payload.toString(Charsets.UTF_8)) as? JsonObject }
-            .getOrNull() ?: return false
-        val audOk = when (val aud = obj["aud"]) {
-            is JsonPrimitive -> aud.contentOrNull == expectedAud
-            is JsonArray -> aud.any { it is JsonPrimitive && it.contentOrNull == expectedAud }
-            else -> false
+            """.trimIndent()
+            val hash = Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(script.toByteArray(Charsets.UTF_8)),
+            )
+            val csp = "default-src 'none'; script-src 'sha256-$hash'; connect-src 'self'; " +
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            // Insert the script verbatim (no extra whitespace/newlines) so the CSP hash matches its exact content.
+            val html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>xMusic</title></head>" +
+                "<body><p id=\"status\">...</p><script>$script</script></body></html>"
+            return html to csp
         }
-        if (!audOk) return false
-        val tokenNonce = (obj["nonce"] as? JsonPrimitive)?.contentOrNull ?: return false
-        if (!constantTimeEquals(tokenNonce, expectedNonce)) return false
-        val exp = (obj["exp"] as? JsonPrimitive)?.longOrNull
-        if (exp != null && exp + 60L < System.currentTimeMillis() / 1000L) return false
-        return true
     }
 
-    private fun respondHtml(exchange: HttpExchange, html: String, status: Int = 200) {
-        respond(exchange, "text/html; charset=utf-8", html, status)
+    private fun validateIdToken(idToken: String, expectedAud: String, expectedNonce: String): Boolean =
+        idTokenVerifier.verify(idToken, expectedAud, expectedNonce)
+
+    private fun respondHtml(exchange: HttpExchange, html: String, status: Int = 200, csp: String = DEFAULT_CSP) {
+        respond(exchange, "text/html; charset=utf-8", html, status, csp)
     }
 
     private fun respondText(exchange: HttpExchange, text: String, status: Int = 200) {
-        respond(exchange, "text/plain; charset=utf-8", text, status)
+        respond(exchange, "text/plain; charset=utf-8", text, status, DEFAULT_CSP)
     }
 
-    private fun respond(exchange: HttpExchange, contentType: String, body: String, status: Int) {
+    private fun respond(exchange: HttpExchange, contentType: String, body: String, status: Int, csp: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
         exchange.responseHeaders.set("Content-Type", contentType)
         exchange.responseHeaders.set("Cache-Control", "no-store")
         exchange.responseHeaders.set("Pragma", "no-cache")
         exchange.responseHeaders.set("Referrer-Policy", "no-referrer")
         exchange.responseHeaders.set("X-Content-Type-Options", "nosniff")
+        exchange.responseHeaders.set("X-Frame-Options", "DENY")
+        exchange.responseHeaders.set("Content-Security-Policy", csp)
         exchange.sendResponseHeaders(status, bytes.size.toLong())
         exchange.responseBody.use { it.write(bytes) }
     }
@@ -444,20 +499,24 @@ class DesktopGoogleAuth(
     private fun signInFailedMessage(): String =
         tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
 
-    private fun parseQuery(raw: String?): Map<String, String> {
+    private fun parseQuery(raw: String?): Map<String, String>? {
         if (raw.isNullOrEmpty()) return emptyMap()
-        val out = LinkedHashMap<String, String>()
-        for (part in raw.split('&')) {
-            if (part.isEmpty()) continue
-            val eq = part.indexOf('=')
-            val k = URLDecoder.decode(if (eq < 0) part else part.substring(0, eq), "UTF-8")
-            val v = if (eq < 0) "" else URLDecoder.decode(part.substring(eq + 1), "UTF-8")
-            out[k] = v
+        return try {
+            val out = LinkedHashMap<String, String>()
+            for (part in raw.split('&')) {
+                if (part.isEmpty()) continue
+                val eq = part.indexOf('=')
+                val k = URLDecoder.decode(if (eq < 0) part else part.substring(0, eq), "UTF-8")
+                val v = if (eq < 0) "" else URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+                out[k] = v
+            }
+            out
+        } catch (_: Exception) {
+            null
         }
-        return out
     }
 
-    private fun readLimited(input: InputStream, max: Int): String {
+    private fun readLimitedBytes(input: InputStream, max: Int): ByteArray {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(4096)
         var total = 0
@@ -468,7 +527,24 @@ class DesktopGoogleAuth(
             if (total > max) throw IOException("request body too large")
             out.write(buffer, 0, n)
         }
-        return out.toString(Charsets.UTF_8.name())
+        return out.toByteArray()
+    }
+
+    private fun decodeUtf8Strict(bytes: ByteArray): String? = runCatching {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString()
+    }.getOrNull()
+
+    private fun isAllowedOAuthEndpoint(raw: String): Boolean {
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (uri.host.isNullOrBlank()) return false
+        if (scheme == "https") return true
+        if (scheme == "http") return uri.host == "127.0.0.1" || uri.host.equals("localhost", ignoreCase = true)
+        return false
     }
 
     private fun randomToken(bytes: Int): String {
@@ -480,11 +556,6 @@ class DesktopGoogleAuth(
         val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
         return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
     }
-
-    private fun decodeBase64Url(raw: String): ByteArray? = runCatching {
-        val padded = raw + "=".repeat(((4 - raw.length % 4) % 4))
-        Base64.getUrlDecoder().decode(padded)
-    }.getOrNull()
 
     private fun constantTimeEquals(a: String, b: String): Boolean = runCatching {
         MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
@@ -503,7 +574,4 @@ class DesktopGoogleAuth(
         }
     }
 
-    private companion object {
-        const val MAX_BODY_BYTES = 64 * 1024
-    }
 }

@@ -78,6 +78,23 @@ class DesktopYouTubeAuthTest {
         }
     }
 
+    private class FailingPrefs : Prefs {
+        private val delegate = MemoryPrefs()
+        override fun get(key: String): String? = delegate.get(key)
+        override fun put(key: String, value: String?) {
+            throw IllegalStateException("simulated prefs write failure")
+        }
+    }
+
+    /** Simulates a prefs backend that silently drops writes; marker persistence verification must catch it. */
+    private class DroppingPrefs : Prefs {
+        private val delegate = MemoryPrefs()
+        override fun get(key: String): String? = delegate.get(key)
+        override fun put(key: String, value: String?) {
+            // Intentionally ignored.
+        }
+    }
+
     /** Deterministic fake protector for a real [DpapiSecretStore] file without touching OS key material. */
     private class FakeProtector : SecretProtector {
         private val magic = "XMFAKE1".toByteArray(Charsets.US_ASCII)
@@ -427,6 +444,224 @@ class DesktopYouTubeAuthTest {
             assertTrue(auth.applyCookies("SAPISID=sid2; __Secure-3PAPISID=psid2").isSuccess)
             val single = auth.signOut()
             assertTrue(single.isFailure, "failed YouTube-only sign-out must surface as failure")
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun failedClearAndMarkerFallsBackToTombstoneAndStaysSignedOut() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val solver = DesktopJsSolver(denoPath = null)
+        val oldCookie = "SAPISID=old-sid; __Secure-3PAPISID=old-psid"
+        try {
+            for (prefs in listOf<Prefs>(FailingPrefs(), DroppingPrefs())) {
+                val store = FailingClearStore()
+                val yt = FakeInnerTube()
+                val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
+                assertTrue(auth.applyCookies(oldCookie).isSuccess)
+                assertEquals(oldCookie, store.stored)
+                val result = auth.signOutAll()
+                assertTrue(result.isFailure, "failed clear must be reported honestly")
+                assertTrue(result.exceptionOrNull() is IllegalStateException)
+                assertNull(prefs.get(PREF_YOUTUBE_CLEAR_PENDING), "marker could not be persisted")
+                assertEquals(DESKTOP_SECRET_TOMBSTONE, store.stored, "fallback must overwrite old credentials")
+                assertFalse(auth.state.value.signedIn)
+                assertNull(yt.cookieHeader)
+                assertNull(auth.currentCookieHeader())
+
+                // A fresh instance against the same store must never restore/apply the old credentials.
+                val yt2 = FakeInnerTube()
+                val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = MemoryPrefs())
+                auth2.restoreOnStart()
+                assertFalse(auth2.state.value.signedIn, "tombstoned session must stay signed out")
+                assertNull(auth2.state.value.account)
+                assertNull(yt2.cookieHeader, "old credentials must not be applied on restore")
+                assertNull(auth2.currentCookieHeader())
+
+                // Successful retry path: once deletion works again, the tombstone is cleaned up.
+                store.failClear = false
+                val yt3 = FakeInnerTube()
+                val auth3 = DesktopYouTubeAuth(yt3, store, solver, scope, prefs = MemoryPrefs())
+                auth3.restoreOnStart()
+                assertFalse(auth3.state.value.signedIn)
+                assertNull(store.stored, "successful retry must delete the tombstone")
+                assertNull(yt3.cookieHeader)
+            }
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun unauthorizedExpiryWithUnpersistedMarkerStillInvalidatesStoredSession() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val store = FailingClearStore()
+            val prefs = FailingPrefs()
+            val yt = FakeInnerTube()
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
+            val hook = assertNotNull(yt.onUnauthorized)
+            assertTrue(auth.applyCookies("SAPISID=expired-sid; __Secure-3PAPISID=expired-psid").isSuccess)
+            hook.invoke()
+            assertFalse(auth.state.value.signedIn)
+            assertTrue(auth.state.value.sessionExpiredNotice)
+            assertNull(prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+            assertEquals(DESKTOP_SECRET_TOMBSTONE, store.stored)
+            val yt2 = FakeInnerTube()
+            val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = MemoryPrefs())
+            auth2.restoreOnStart()
+            assertFalse(auth2.state.value.signedIn)
+            assertNull(yt2.cookieHeader)
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun realFilePrefsWriteFailureFallsBackToTombstoneAndStaysSignedOut() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val solver = DesktopJsSolver(denoPath = null)
+        val dir = Files.createTempDirectory("xmusic-ytauth-realprefs-")
+        try {
+            val prefsFile = dir.resolve("prefs.json")
+            val prefs = FilePrefs(prefsFile)
+            val store = FailingClearStore()
+            val yt = FakeInnerTube()
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
+            assertTrue(auth.applyCookies("SAPISID=real-sid; __Secure-3PAPISID=real-psid").isSuccess)
+
+            prefs.writeFailureForTest = { true }
+            val result = auth.signOutAll()
+            assertTrue(result.isFailure, "failed clear must be reported honestly")
+            assertEquals(DESKTOP_SECRET_TOMBSTONE, store.stored, "real FilePrefs disk failure must trigger tombstone")
+            assertNull(prefs.get(PREF_YOUTUBE_CLEAR_PENDING), "failed durable marker must not appear in RAM cache")
+            assertNull(auth.currentCookieHeader(), "signed-out auth must never expose cookies")
+            prefs.writeFailureForTest = null
+
+            // Fresh FilePrefs + fresh auth on the same store must remain signed out (no resurrection).
+            val yt2 = FakeInnerTube()
+            val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = FilePrefs(prefsFile))
+            auth2.restoreOnStart()
+            assertFalse(auth2.state.value.signedIn)
+            assertNull(yt2.cookieHeader)
+            assertNull(auth2.currentCookieHeader())
+        } finally {
+            solver.close()
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun persistedMarkerWithPrefsCorruptionStillCannotResurrectTombstonedSession() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val solver = DesktopJsSolver(denoPath = null)
+        val dir = Files.createTempDirectory("xmusic-ytauth-corruptprefs-")
+        try {
+            val prefsFile = dir.resolve("prefs.json")
+            val prefs = FilePrefs(prefsFile)
+            val store = FailingClearStore()
+            val yt = FakeInnerTube()
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
+            assertTrue(auth.applyCookies("SAPISID=corrupt-sid; __Secure-3PAPISID=corrupt-psid").isSuccess)
+            assertTrue(auth.signOutAll().isFailure)
+            assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+            assertEquals(DESKTOP_SECRET_TOMBSTONE, store.stored, "failed clear proactively tombstones the secret")
+            assertNull(auth.currentCookieHeader())
+
+            // Simulate prefs.json corruption/deletion before restart.
+            Files.writeString(prefsFile, "{ broken json")
+            val yt2 = FakeInnerTube()
+            val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = FilePrefs(prefsFile))
+            auth2.restoreOnStart()
+            assertFalse(auth2.state.value.signedIn, "tombstoned secret must prevent resurrection without marker")
+            assertNull(yt2.cookieHeader)
+            assertNull(auth2.currentCookieHeader())
+        } finally {
+            solver.close()
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun reLoginAfterFailedClearDropsPendingMarkerAndSurvivesRestart() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val store = FailingClearStore()
+            val prefs = MemoryPrefs()
+            val yt = FakeInnerTube()
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
+            assertTrue(auth.applyCookies("SAPISID=old-sid; __Secure-3PAPISID=old-psid").isSuccess)
+            assertTrue(auth.signOutAll().isFailure)
+            assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+            assertNull(auth.currentCookieHeader())
+
+            // Signed-out user logs into a new account in the same process.
+            val newCookie = "SAPISID=new-sid; __Secure-3PAPISID=new-psid"
+            assertTrue(auth.applyCookies(newCookie).isSuccess)
+            assertNull(prefs.get(PREF_YOUTUBE_CLEAR_PENDING), "successful login must clear the old pending marker")
+
+            val yt2 = FakeInnerTube()
+            val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = prefs)
+            auth2.restoreOnStart()
+            assertTrue(auth2.state.value.signedIn, "new session must survive restart after clearing marker")
+            assertEquals(newCookie, yt2.cookieHeader)
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun restoreDuringInFlightApplyDoesNotAbortApply() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = InMemorySecretStore()
+        val yt = FakeInnerTube()
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope)
+            val probeEntered = CompletableDeferred<Unit>()
+            val probeGate = CompletableDeferred<Unit>()
+            yt.probeEntered = probeEntered
+            yt.probeGate = probeGate
+            val cookie = "SAPISID=inflight-sid; __Secure-3PAPISID=inflight-psid"
+            val attempt = async(Dispatchers.Default) { auth.applyCookies(cookie) }
+            withTimeout(3_000) { probeEntered.await() }
+            // restore() during the probe must return without clearing the in-flight apply or InnerTube state.
+            auth.restore()
+            assertEquals(cookie, yt.cookieHeader, "restore must not abort an in-flight apply")
+            probeGate.complete(Unit)
+            val result = withTimeout(3_000) { attempt.await() }
+            assertTrue(result.isSuccess, "apply must still commit: ${result.exceptionOrNull()?.message}")
+            assertTrue(auth.state.value.signedIn)
+            assertEquals(cookie, store.get())
+        } finally {
+            solver.close()
+        }
+    }
+
+    @Test
+    fun persistedMarkerRetryClearsSessionWithoutResurrection() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val solver = DesktopJsSolver(denoPath = null)
+        try {
+            val store = FailingClearStore()
+            val prefs = MemoryPrefs()
+            val yt = FakeInnerTube()
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
+            assertTrue(auth.applyCookies("SAPISID=retry-sid; __Secure-3PAPISID=retry-psid").isSuccess)
+            assertTrue(auth.signOutAll().isFailure)
+            assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+            assertNotNull(store.stored)
+            store.failClear = false
+            val yt2 = FakeInnerTube()
+            val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = prefs)
+            auth2.restoreOnStart()
+            assertFalse(auth2.state.value.signedIn)
+            assertNull(store.stored)
+            assertNull(prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+            assertNull(yt2.cookieHeader)
         } finally {
             solver.close()
         }

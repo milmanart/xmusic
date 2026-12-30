@@ -243,4 +243,18 @@ class CatalogStaleException(
 interface Prefs {
     fun get(key: String): String?
     fun put(key: String, value: String?)
+
+    /**
+     * Sets [key] to [value] (or removes it when null) and reports whether the new state is durably persisted.
+     * The default implementation verifies by reading back; durable file/preference stores override it with a
+     * checked transactional write so in-memory caching can never produce a false positive.
+     */
+    fun putDurable(key: String, value: String?): Boolean {
+        return try {
+            put(key, value)
+            get(key) == value
+        } catch (_: Throwable) {
+            false
+        }
+    }
 }

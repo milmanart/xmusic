@@ -12,7 +12,10 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectException
 import win.milmanart.xmusic.tr
 
 data class YtSyncPayload(val deviceId: String, val sid: String, val key: ByteArray) {
@@ -104,10 +107,12 @@ fun decryptYtSync(
     cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
     cipher.updateAAD("$sid:$senderDeviceId:$myDeviceId:$challenge".toByteArray(Charsets.UTF_8))
     val plain = String(cipher.doFinal(ct), Charsets.UTF_8)
-    require("__Secure-3PAPISID=" in plain || "SAPISID=" in plain) {
+    val sanitized = sanitizeYouTubeCookieHeader(plain)
+        ?: throw IllegalArgumentException(tr("В ответе нет кук YouTube Music", "The response has no YouTube Music cookies"))
+    require(hasYouTubeSessionCookie(sanitized)) {
         tr("В ответе нет кук YouTube Music", "The response has no YouTube Music cookies")
     }
-    return plain
+    return sanitized
 }
 
 /** Opens Google Play Services' no-permission QR scanner UI and returns the raw scanned string. */
@@ -130,40 +135,86 @@ suspend fun scanQrCode(activity: ComponentActivity): Result<String> = suspendCan
                 cont.resume(Result.failure(IllegalStateException(tr("Сканирование отменено", "Scan cancelled"))))
             }
         }
-        .addOnFailureListener { e ->
+        .addOnFailureListener { _ ->
             if (cont.isActive) {
-                val msg = e.message?.takeIf { it.isNotBlank() }
-                    ?: tr("Не удалось открыть сканер QR", "Could not open the QR scanner")
-                cont.resume(Result.failure(IllegalStateException(msg)))
+                cont.resume(
+                    Result.failure(
+                        IllegalStateException(tr("Не удалось открыть сканер QR", "Could not open the QR scanner")),
+                    ),
+                )
             }
         }
+}
+
+private class YtSyncReceiveFailure(val code: String, message: String) : Exception(message)
+
+private fun receiveFailureMessage(): String =
+    tr("Не удалось получить сессию с другого устройства", "Could not get the session from the other device")
+
+private fun notXmusicMessage(): String = tr("Это не QR-код xMusic", "This is not an xMusic QR code")
+
+/** Fixed ACK/log categories only; raw exception text never leaves the process or reaches the peer. */
+internal fun stableYtSyncAckCategory(t: Throwable): String = when (t) {
+    is YtSyncReceiveFailure -> when (t.code) {
+        "expired", "not_signed_in", "cancelled", "not_ready", "self", "stale", "save_failed",
+        "invalid_qr", "invalid_uri", "bad_qr", "not_xmusic", "replay", "offline", "failed",
+        -> t.code
+        else -> "failed"
+    }
+    is ConnectException -> when (t.code) {
+        "expired", "not_signed_in", "replay", "offline" -> t.code
+        else -> "failed"
+    }
+    else -> "failed"
+}
+
+private fun verifyLive(app: XMusicApp, payload: YtSyncPayload, myDid: String, ticket: ConnectClient.SyncSession) {
+    val ui = app.connect.ui.value
+    if (!ui.linked || !ui.ready) throw YtSyncReceiveFailure("not_ready", receiveFailureMessage())
+    val currentDid = ui.deviceId?.takeIf { it.isNotBlank() }
+    if (currentDid == null || currentDid != myDid) throw YtSyncReceiveFailure("not_ready", receiveFailureMessage())
+    if (payload.deviceId == currentDid) throw YtSyncReceiveFailure("self", receiveFailureMessage())
+    if (app.connect.syncSession.value !== ticket || !app.connect.isCurrent(ticket)) {
+        throw YtSyncReceiveFailure("stale", receiveFailureMessage())
+    }
 }
 
 /** Scans a PC `xmusic://yt-sync` QR code, pulls E2E-encrypted YouTube Music cookies, and saves them locally. */
 suspend fun scanAndSyncYouTube(activity: ComponentActivity, app: XMusicApp): Result<Unit> {
     val raw = scanQrCode(activity).getOrElse { return Result.failure(it) }
     val payload = parseYtSyncUri(raw)
-        ?: return Result.failure(IllegalStateException(tr("Это не QR-код xMusic", "This is not an xMusic QR code")))
-    val challengeBytes = ByteArray(18).also { SecureRandom().nextBytes(it) }
-    val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(challengeBytes)
+        ?: return Result.failure(IllegalStateException(notXmusicMessage()))
     var gotRes = false
     return try {
-        val (nonce, ct) = app.connect.requestYtSync(payload.deviceId, payload.sid, challenge).getOrThrow()
+        val ui = app.connect.ui.value
+        val myDid = ui.deviceId?.takeIf { it.isNotBlank() }
+            ?: throw YtSyncReceiveFailure("not_ready", tr("Устройство не привязано", "This device is not linked"))
+        if (!ui.linked || !ui.ready) throw YtSyncReceiveFailure("not_ready", receiveFailureMessage())
+        if (payload.deviceId == myDid) throw YtSyncReceiveFailure("self", receiveFailureMessage())
+        val ticket = app.connect.syncSession.value
+            ?: throw YtSyncReceiveFailure("not_ready", receiveFailureMessage())
+        if (!app.connect.isCurrent(ticket)) throw YtSyncReceiveFailure("stale", receiveFailureMessage())
+        val challengeBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(challengeBytes)
+        val response = app.connect.requestYtSync(payload.deviceId, payload.sid, challenge)
         gotRes = true
-        val myDid = app.connect.ui.value.deviceId?.takeIf { it.isNotBlank() }
-            ?: return Result.failure(
-                IllegalStateException(tr("Устройство не привязано", "This device is not linked")),
-            )
+        val (nonce, ct) = response.getOrThrow()
+        verifyLive(app, payload, myDid, ticket)
         val cookie = decryptYtSync(payload.key, payload.sid, payload.deviceId, myDid, challenge, nonce, ct)
+        verifyLive(app, payload, myDid, ticket)
         if (!app.saveYouTubeCookie(cookie)) {
-            throw IllegalStateException(tr("Не удалось сохранить сессию в хранилище", "Could not save session to storage"))
+            throw YtSyncReceiveFailure("save_failed", tr("Не удалось сохранить сессию в хранилище", "Could not save session to storage"))
         }
         app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true)
         Result.success(Unit)
+    } catch (e: CancellationException) {
+        if (gotRes) runCatching { app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = "cancelled") }
+        throw e
     } catch (e: Throwable) {
-        val msg = e.message ?: tr("Не удалось получить сессию с другого устройства", "Could not get the session from the other device")
-        if (gotRes) app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = msg)
-        Result.failure(IllegalStateException(msg))
+        val category = stableYtSyncAckCategory(e)
+        if (gotRes) runCatching { app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = category) }
+        val message = (e as? YtSyncReceiveFailure)?.message ?: receiveFailureMessage()
+        Result.failure(IllegalStateException(message))
     } finally {
         payload.key.fill(0)
     }

@@ -17,14 +17,19 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
@@ -45,6 +50,17 @@ internal fun isAllowedLoginHost(url: String): Boolean {
         host.endsWith(".google.com") || host.endsWith(".youtube.com")
 }
 
+internal fun constantTimeStringEquals(a: String, b: String): Boolean = runCatching {
+    MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+}.getOrDefault(false)
+
+private fun idTokenSegmentJson(segment: String): JsonObject? {
+    if (segment.isEmpty() || segment.length > 16 * 1024) return null
+    val json = runCatching { String(java.util.Base64.getUrlDecoder().decode(segment), Charsets.UTF_8) }
+        .getOrNull() ?: return null
+    return runCatching { Json.parseToJsonElement(json) as? JsonObject }.getOrNull()
+}
+
 /** The `nonce` claim of an OpenID id_token, or null when the token is malformed or has none. */
 internal fun idTokenNonce(idToken: String): String? {
     val payload = idToken.split('.').getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
@@ -52,6 +68,60 @@ internal fun idTokenNonce(idToken: String): String? {
         .getOrNull() ?: return null
     return runCatching { Json.parseToJsonElement(json).jsonObject["nonce"]?.jsonPrimitive?.contentOrNull }
         .getOrNull()
+}
+
+/**
+ * Local structural/claim validation of a Google ID token before handing it to Connect:
+ * RS256 header without `crit`, Google issuer, expected audience (+azp), constant-time nonce, bounded exp/iat/nbf,
+ * and non-empty subject. Cryptographic signature verification remains authoritative on the Connect broker (Android
+ * has no shared desktop JWKS verifier); this closes local claim/nonce/audience confusion and malformed-token paths.
+ */
+internal fun validateGoogleIdTokenClaims(
+    idToken: String,
+    expectedAud: String,
+    expectedNonce: String,
+    nowSeconds: Long = System.currentTimeMillis() / 1000L,
+): String? {
+    if (idToken.isEmpty() || idToken.length > 16 * 1024 || expectedAud.isBlank() || expectedNonce.isEmpty()) return null
+    val parts = idToken.split('.')
+    if (parts.size != 3 || parts[2].isEmpty()) return null
+    val header = idTokenSegmentJson(parts[0]) ?: return null
+    if (header["alg"]?.jsonPrimitive?.contentOrNull != "RS256") return null
+    if (header.containsKey("crit")) return null
+    val payload = idTokenSegmentJson(parts[1]) ?: return null
+    val issuer = (payload["iss"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull ?: return null
+    if (issuer != "https://accounts.google.com" && issuer != "accounts.google.com") return null
+    when (val aud = payload["aud"]) {
+        is JsonPrimitive -> {
+            if (!aud.isString || aud.content != expectedAud) return null
+        }
+        is JsonArray -> {
+            if (aud.isEmpty()) return null
+            val audiences = aud.map { entry ->
+                (entry as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: return null
+            }
+            if (expectedAud !in audiences) return null
+            if (audiences.size > 1 && (payload["azp"] as? JsonPrimitive)?.contentOrNull == null) return null
+        }
+        else -> return null
+    }
+    (payload["azp"] as? JsonPrimitive)?.let { azp ->
+        if (!azp.isString || azp.contentOrNull != expectedAud) return null
+    }
+    val nonce = (payload["nonce"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull ?: return null
+    if (!constantTimeStringEquals(nonce, expectedNonce)) return null
+    val sub = (payload["sub"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+    if (sub.isNullOrBlank()) return null
+    val exp = (payload["exp"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: return null
+    if (exp < nowSeconds - 60L) return null
+    for (claim in listOf("iat", "nbf")) {
+        if (payload.containsKey(claim)) {
+            val value = (payload[claim] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: return null
+            if (value > nowSeconds + 60L) return null
+        }
+    }
+    return sub
 }
 
 /**
@@ -191,7 +261,12 @@ class YouTubeLoginActivity : ComponentActivity() {
             val header = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
             xlog("yt: captured web session cookies (${merged.size})")
             val app = application as XMusicApp
-            app.saveYouTubeCookie(header)
+            if (!app.saveYouTubeCookie(header)) {
+                done = true
+                xlog("yt: could not persist web session cookies")
+                finish()
+                return
+            }
             if (app.connect.ui.value.linked) {
                 done = true
                 finish()
@@ -233,23 +308,31 @@ class YouTubeLoginActivity : ComponentActivity() {
         val frag = url.substringAfter('#', "")
         val params = LinkedHashMap<String, String>()
         if (frag.isNotEmpty()) {
-            for (pair in frag.split('&')) {
-                val eq = pair.indexOf('=')
-                if (eq > 0) {
-                    val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
-                    val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
-                    params[k] = v
+            val parsed = runCatching {
+                for (pair in frag.split('&')) {
+                    val eq = pair.indexOf('=')
+                    if (eq > 0) {
+                        val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
+                        val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+                        params[k] = v
+                    }
                 }
+            }.isSuccess
+            if (!parsed) {
+                xlog("connect: unified oauth skipped (malformed_redirect)")
+                done = true
+                finish()
+                return
             }
         }
         val idTok = params["id_token"]
         val st = params["state"]
         val err = params["error"]
-        if (!idTok.isNullOrBlank() && st == oauthState) {
-            // The nonce binds this id_token to the request this activity made.
-            if (idTokenNonce(idTok) != oauthNonce) {
+        if (!idTok.isNullOrBlank() && constantTimeStringEquals(st.orEmpty(), oauthState)) {
+            // Claims (issuer/audience/nonce/expiry) are checked locally and the signature on the Connect broker.
+            if (validateGoogleIdTokenClaims(idTok, WEB_CLIENT_ID, oauthNonce) == null) {
                 done = true
-                xlog("connect: unified oauth skipped (nonce)")
+                xlog("connect: unified oauth skipped (claims)")
                 finish()
                 return
             }
@@ -257,7 +340,8 @@ class YouTubeLoginActivity : ComponentActivity() {
             val app = application as XMusicApp
             CoroutineScope(Dispatchers.IO + crashLogger("yt-login")).launch {
                 val r = runCatching { app.connect.signInGoogle(idTok, oauthNonce) }.getOrElse { Result.failure(it) }
-                xlog("connect: unified google sign-in ${if (r.isSuccess) "ok" else "failed (${r.exceptionOrNull()?.message})"}")
+                val resultClass = if (r.isSuccess) "ok" else r.exceptionOrNull()?.let { it::class.simpleName } ?: "error"
+                xlog("connect: unified google sign-in $resultClass")
                 runOnUiThread { finish() }
             }
             return
@@ -270,7 +354,11 @@ class YouTubeLoginActivity : ComponentActivity() {
             }
             return
         }
-        xlog("connect: unified oauth skipped (${err ?: "no_token"})")
+        val safeError = when (err) {
+            "access_denied", "interaction_required", "consent_required", "login_required", "invalid_request" -> err
+            else -> "error"
+        }
+        xlog("connect: unified oauth skipped ($safeError)")
         done = true
         finish()
     }

@@ -1,0 +1,65 @@
+package win.milmanart.xmusic.app
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class YtSyncOfferStateTest {
+    @Test
+    fun ackRequiresExpectedRecipientAndSidThenWipesKey() {
+        var now = 1_000L
+        val state = YtSyncOfferState(nowMs = { now }, ttlMs = 180_000L)
+        val offer = createYtSyncOffer("d_phone")
+        state.start(offer)
+        val request = assertNotNull(state.beginRequest(from = "d_pc", sid = offer.sid, liveReady = true))
+        assertTrue(state.requestStillValid(request, liveReady = true))
+        assertFalse(state.beginRequest(from = "d_other", sid = offer.sid, liveReady = true) != null, "one request per code")
+
+        // ACK from an unexpected sender / wrong SID is ignored and does not wipe or complete the offer.
+        assertFalse(state.onAck("d_evil", offer.sid, ok = true, error = ""))
+        assertFalse(state.onAck("d_pc", "wrong-sid", ok = true, error = ""))
+        assertNotNull(state.offer)
+        assertFalse(state.done)
+
+        // Raw peer error text is never stored in UI state; only allowlisted categories survive.
+        assertTrue(state.onAck("d_pc", offer.sid, ok = false, error = "SECRET-PEER-MARKER token=abc"))
+        assertEquals("save_failed", state.snapshotUi().error)
+        assertFalse(state.snapshotUi().error.orEmpty().contains("MARKER"))
+
+        assertTrue(state.onAck("d_pc", offer.sid, ok = true, error = ""))
+        assertNull(state.offer)
+        assertTrue(state.done)
+        assertTrue(offer.key.all { it == 0.toByte() }, "key must be wiped on ACK")
+        request.key.fill(0)
+    }
+
+    @Test
+    fun expiryWipesKeyAndClearsOffer() {
+        var now = 1_000L
+        val state = YtSyncOfferState(nowMs = { now }, ttlMs = 180_000L)
+        val offer = createYtSyncOffer("d_phone")
+        state.start(offer)
+        assertFalse(state.expireIfDue())
+        now += 180_001L
+        assertTrue(state.expireIfDue())
+        assertNull(state.offer)
+        assertNull(state.snapshotUi().uri)
+        assertTrue(offer.key.all { it == 0.toByte() }, "key must be wiped on expiry")
+        assertFalse(state.beginRequest(from = "d_pc", sid = offer.sid, liveReady = true) != null)
+    }
+
+    @Test
+    fun cancelAndFailWipeKeyAndAllowlistErrors() {
+        val state = YtSyncOfferState(nowMs = { 500L }, ttlMs = 180_000L)
+        val offer1 = createYtSyncOffer("d_phone")
+        state.start(offer1)
+        state.cancel()
+        assertNull(state.offer)
+        assertTrue(offer1.key.all { it == 0.toByte() })
+        assertEquals("expired", YtSyncOfferState.normalizeYtSyncAckError(" EXPIRED "))
+        assertEquals("save_failed", YtSyncOfferState.normalizeYtSyncAckError("raw broker text SECRET"))
+    }
+}
