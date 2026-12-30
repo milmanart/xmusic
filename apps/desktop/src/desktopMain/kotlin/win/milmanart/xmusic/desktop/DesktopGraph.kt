@@ -66,6 +66,10 @@ import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.StreamSupport
 import win.milmanart.xmusic.innertube.TrackArtist
+import win.milmanart.xmusic.ml.DesktopFocusModelCatalog
+import win.milmanart.xmusic.ml.UnwiredWindowsDirectMlBridge
+import win.milmanart.xmusic.ml.WindowsDirectMlBridge
+import win.milmanart.xmusic.offload.OffloadClient
 import win.milmanart.xmusic.personalization.ChoiceTracker
 import win.milmanart.xmusic.personalization.ContextSnapshot
 import win.milmanart.xmusic.personalization.localCalendarOf
@@ -204,6 +208,11 @@ class DesktopGraph private constructor(
     val updater: DesktopUpdater,
     /** Explicit restart/update launcher sharing the graph player/prefs and install root. */
     val relaunch: DesktopRelaunch,
+    /** Local desktop Focus controller (installed model catalog + W4a-W separator bridge). */
+    internal val focusLocal: DesktopLocalFocus? = null,
+    /** Desktop Focus host controller (W4b host core + receiver caps). */
+    internal val focusHost: DesktopFocusHostController? = null,
+    private val focusOffload: OffloadClient? = null,
 ) : AutoCloseable {
     /** True while Connect is explicitly configured (not disabled/invalid). */
     val connectEnabled: Boolean get() = connectConfig is DesktopConnectConfig.Configured
@@ -362,7 +371,7 @@ class DesktopGraph private constructor(
         prefs = prefs,
         integration = integration,
         scope = graphScope,
-        focusAvailable = { false },
+        focusAvailable = { focusHotkeyAvailable() },
         onToggle = { dispatchGlobalToggle(remoteBarrier = false) },
         onNext = { dispatchGlobalNext(remoteBarrier = false) },
         onPrev = { dispatchGlobalPrev(remoteBarrier = false) },
@@ -384,6 +393,9 @@ class DesktopGraph private constructor(
     private var accountsObserver: Job? = null
     private var sessionObserver: Job? = null
     private var solverFailureObserver: Job? = null
+    private var focusLocalObserver: Job? = null
+    private var focusHostObserver: Job? = null
+    @Volatile private var focusHotkeyAvailableLast: Boolean? = null
     private var reopenRecoveryObserver: Job? = null
     private var decoderReprobeJob: Job? = null
     private val decoderReprobeLock = Any()
@@ -575,6 +587,38 @@ class DesktopGraph private constructor(
                 .collect {
                     if (!isShuttingDown()) publishCapabilities()
                 }
+        }
+        // Local/host Focus readiness changes republish capabilities, refresh the broker caps and re-evaluate the
+        // Focus-gated Ctrl+Alt+V binding. Local Focus and host work without Connect; updateCaps is a no-op then.
+        focusLocal?.let { local ->
+            focusLocalObserver = backgroundScope.launch {
+                local.capabilityStates.collect {
+                    if (isShuttingDown()) return@collect
+                    val hot = focusHotkeyAvailable()
+                    val previous = focusHotkeyAvailableLast
+                    focusHotkeyAvailableLast = hot
+                    if (previous != null && previous != hot) {
+                        runCatching { hotkeyController.refreshBindings() }
+                    }
+                    runCatching { connect?.updateCaps(hostTakeover = false) }
+                    publishCapabilities()
+                }
+            }
+        }
+        focusHost?.let { host ->
+            focusHostObserver = backgroundScope.launch {
+                combine(host.capsState, host.capabilityState) { _, _ -> Unit }.collect {
+                    if (isShuttingDown()) return@collect
+                    val hot = focusHotkeyAvailable()
+                    val previous = focusHotkeyAvailableLast
+                    focusHotkeyAvailableLast = hot
+                    if (previous != null && previous != hot) {
+                        runCatching { hotkeyController.refreshBindings() }
+                    }
+                    runCatching { connect?.updateCaps(hostTakeover = false) }
+                    publishCapabilities()
+                }
+            }
         }
         // OS media session (SMTC / Now Playing / MPRIS): media buttons drive the player; the current track + timeline
         // are pushed to the OS and the session is cleared when nothing is loaded or Connect reports remote playback.
@@ -883,6 +927,8 @@ class DesktopGraph private constructor(
                     personalizationState,
                     eqState,
                     youtubeState,
+                    focusLocalStates = focusLocal?.capabilityStates?.value,
+                    focusHostState = focusHost?.capabilityState?.value,
                 ).toMutableMap()
                 states[FeatureKey.GLOBAL_HOTKEYS] = runCatching {
                     hotkeyController.adjustCapability(states[FeatureKey.GLOBAL_HOTKEYS] ?: FeatureState.Unknown)
@@ -912,6 +958,71 @@ class DesktopGraph private constructor(
     fun refreshPersonalizationCapability() {
         if (isShuttingDown() || isShutdownComplete()) return
         publishCapabilities()
+    }
+
+    /** True when Ctrl+Alt+V can toggle the local Focus mode (local or host path ready). */
+    internal fun focusHotkeyAvailable(): Boolean {
+        val local = focusLocal?.capabilityStates?.value?.get(FeatureKey.FOCUS_LOCAL)
+        if (local is FeatureState.Ready || local is FeatureState.Degraded) return true
+        val host = focusHost?.capabilityState?.value
+        return host is FeatureState.Ready || host is FeatureState.Degraded
+    }
+
+    /** Effective Focus configuration (persisted keys `focus.*`, legacy fallbacks accepted). */
+    val focusConfig: DesktopFocusConfig
+        get() = focusLocal?.config ?: DesktopFocusConfigStore.load(prefs)
+
+    /** Updates Focus preset/device/low-load/instrumental and persists them; the controller reloads lazily. */
+    fun updateFocusConfig(config: DesktopFocusConfig) {
+        if (isShuttingDown() || isShutdownComplete()) return
+        if (focusLocal != null) {
+            focusLocal.config = config
+        } else {
+            DesktopFocusConfigStore.save(prefs, config)
+        }
+        publishCapabilities()
+    }
+
+    /** Turns local Focus mode on/off (also persists the instrumental preference). */
+    fun setInstrumentalPreference(on: Boolean) {
+        if (isShuttingDown() || isShutdownComplete()) return
+        DesktopFocusConfigStore.saveInstrumental(prefs, on)
+        focusLocal?.let { local ->
+            if (local.config.instrumental != on) local.config = local.config.copy(instrumental = on)
+        }
+        val ui = player.ui.value
+        if (ui.vocalOff != on) player.toggleVocal()
+    }
+
+    /** Actionable model consent offer for the UI, or null when local Focus has no pending request. */
+    val focusModelOffer: StateFlow<win.milmanart.xmusic.offload.FocusModelOffer?>? = focusLocal?.let { local ->
+        local.state
+            .map { (it as? win.milmanart.xmusic.offload.LocalFocusState.NeedsConsent)?.offer }
+            .stateIn(
+                graphScope,
+                SharingStarted.Eagerly,
+                (local.state.value as? win.milmanart.xmusic.offload.LocalFocusState.NeedsConsent)?.offer,
+            )
+    }
+
+    /** Path-free combined Focus diagnostics for the developer settings view/clipboard copy. */
+    fun focusDiagnosticsLines(): List<String> = buildList {
+        focusLocal?.let { addAll(it.diagnostics.value.lines()) }
+        focusHost?.let { addAll(it.diagnostics.value.lines()) }
+    }
+
+    /** Single-line-friendly path-free Focus diagnostics report for the developer clipboard action. */
+    fun focusDiagnosticsReport(): String = focusDiagnosticsLines().joinToString("\n")
+
+    /** Host switch shown in Settings (supported/enabled/otherHostName). */
+    val focusHostUi: StateFlow<win.milmanart.xmusic.ui.FocusHostUi>?
+        get() = focusHost?.ui
+
+    /** Enables/disables the account's Focus host role (asks the broker for takeover when enabling). */
+    fun setFocusHostEnabled(on: Boolean) {
+        if (isShuttingDown() || isShutdownComplete()) return
+        val host = focusHost ?: return
+        if (on) host.enable(byUser = true) else host.disable(byUser = true)
     }
 
     // ---- Media actions: one ordered path for SMTC + global hotkeys with one 150 ms deduplicator ----------------
@@ -1210,6 +1321,10 @@ class DesktopGraph private constructor(
         joinObserver("decoder_reprobe", reprobe)
         joinObserver("solver_failure_observer", solverFailureObserver)
         solverFailureObserver = null
+        joinObserver("focus_local_observer", focusLocalObserver)
+        focusLocalObserver = null
+        joinObserver("focus_host_observer", focusHostObserver)
+        focusHostObserver = null
         joinObserver("reopen_recovery_observer", reopenRecoveryObserver)
         reopenRecoveryObserver = null
         joinObserver("resume_restore", resumeRestoreJob)
@@ -1228,6 +1343,7 @@ class DesktopGraph private constructor(
         }
         runCatching { connect?.onYtSyncRequest = null }
         runCatching { connect?.onYtSyncAck = null }
+        runCatching { focusHost?.detachConnect(connect) }
         runCatching { audioSettings.onNotice = null }
         runCatching { audioSettings.onAudioPathLost = null }
         runCatching { hotkeyController.onNotice = null }
@@ -1310,6 +1426,29 @@ class DesktopGraph private constructor(
             xlog("desktop: player shutdown timed out after $PLAYER_SHUTDOWN_TIMEOUT_MS ms")
         } else if (playerResult.isFailure) {
             recordFailure("player shutdown", playerResult.exceptionOrNull() ?: IllegalStateException("player shutdown"))
+        }
+        try {
+            val offloadClosed = withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { focusOffload?.close(); Unit }
+            if (offloadClosed == null) {
+                ok = false
+                xlog("desktop: Focus offload shutdown timed out after $CONTROLLER_SHUTDOWN_TIMEOUT_MS ms")
+            }
+        } catch (t: Throwable) {
+            recordFailure("Focus offload close", t)
+        }
+        try {
+            focusHost?.close()
+        } catch (t: Throwable) {
+            recordFailure("Focus host close", t)
+        }
+        try {
+            val focusClosed = withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { focusLocal?.close(); Unit }
+            if (focusClosed == null) {
+                ok = false
+                xlog("desktop: local Focus shutdown timed out after $CONTROLLER_SHUTDOWN_TIMEOUT_MS ms")
+            }
+        } catch (t: Throwable) {
+            recordFailure("local Focus close", t)
         }
         try {
             val enricherResult = withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) {
@@ -1428,6 +1567,7 @@ class DesktopGraph private constructor(
                     FeatureKey.AUDIO_ENGINE, FeatureKey.OFFLINE_DOWNLOADS, FeatureKey.CONNECT_SYNC,
                     FeatureKey.PERSONALIZATION_SYNC, FeatureKey.EQUALIZER, FeatureKey.YOUTUBE_SIGN_IN,
                     FeatureKey.SYSTEM_TRAY, FeatureKey.GLOBAL_HOTKEYS, FeatureKey.MEDIA_SESSION, FeatureKey.SLEEP_INHIBIT,
+                    FeatureKey.FOCUS_LOCAL, FeatureKey.FOCUS_GPU, FeatureKey.FOCUS_NPU, FeatureKey.FOCUS_HOST,
                 ).associateWith { FeatureState.Unknown },
             )
         } catch (t: Throwable) {
@@ -1552,6 +1692,9 @@ class DesktopGraph private constructor(
             afterUpdate: Boolean = false,
             installRoot: Path? = null,
             runningVersion: String? = null,
+            focusBridge: WindowsDirectMlBridge = UnwiredWindowsDirectMlBridge,
+            focusCatalog: DesktopFocusModelCatalog? = null,
+            focusLocalFactory: ((CoroutineScope, Prefs, DesktopFocusModelCatalog, WindowsDirectMlBridge) -> DesktopLocalFocus)? = null,
         ): DesktopGraph {
             // One language decision before any UI string or YouTube `hl` is produced.
             AppLanguage.refresh()
@@ -1617,6 +1760,9 @@ class DesktopGraph private constructor(
             var createdEnricher: DesktopTrackEnricher? = null
             var createdDiscord: DesktopDiscordController? = null
             var createdUpdater: DesktopUpdater? = null
+            var createdFocusLocal: DesktopLocalFocus? = null
+            var createdFocusHost: DesktopFocusHostController? = null
+            var createdFocusOffload: OffloadClient? = null
             var graphForDecoderFailures: DesktopGraph? = null
             val graphHolder = AtomicReference<DesktopGraph?>(null)
             val graphJob = SupervisorJob()
@@ -1791,6 +1937,31 @@ class DesktopGraph private constructor(
                     createdPlayer = p
                 }
                 playerConfigurator?.invoke(player)
+                // Local Focus first: the installed model catalog feeds W4a-W's separator provider; the shared
+                // OffloadClient routes host transport (WebM/Opus) and local PCM separation separately.
+                val focusCatalogResolved = focusCatalog ?: DesktopFocusModelCatalog(
+                    packs = emptyList(),
+                    storeRoot = dir.resolve("focus-models"),
+                )
+                val localFocus = focusLocalFactory?.invoke(graphScope, prefs, focusCatalogResolved, focusBridge)
+                    ?: DesktopLocalFocus(
+                        scope = graphScope,
+                        prefs = prefs,
+                        catalog = focusCatalogResolved,
+                        bridge = focusBridge,
+                        runLoop = !smoke,
+                    )
+                createdFocusLocal = localFocus
+                val offload = OffloadClient(connect = { createdSession?.client }, localFocus = localFocus)
+                createdFocusOffload = offload
+                player.attachOffload(offload)
+                player.onVocalModeChanged = { on ->
+                    DesktopFocusConfigStore.saveInstrumental(prefs, on)
+                }
+                runBlocking(Dispatchers.IO) {
+                    runCatching { localFocus.refreshCapability() }
+                        .onFailure { xlog("desktop: local Focus probe failed (${it::class.simpleName})") }
+                }
                 // One metadata enricher wired to the shared catalog/session; attached before the first open/restore.
                 val enricher = DesktopTrackEnricher(
                     scope = graphScope,
@@ -1856,6 +2027,17 @@ class DesktopGraph private constructor(
 
                 // Advertised playback capability follows the real engine (updated on device errors/recovery).
                 val capsPlayback = AtomicBoolean(engine !is UnavailableAudioEngine)
+                val hostController = DesktopFocusHostController(
+                    scope = graphScope,
+                    prefs = prefs,
+                    backend = localFocus,
+                    connectProvider = { createdSession?.client },
+                    playerProvider = { createdPlayer },
+                    clock = { Platform.monoMs() },
+                    log = { xlog("focusHost: $it") },
+                )
+                hostController.playbackAvailable = { capsPlayback.get() }
+                createdFocusHost = hostController
 
                 // Account runtime factory: called from the Connect attach callback for Configured, or once with a null
                 // client for Disabled/Invalid. Never captures the unfinished DesktopGraph.
@@ -1886,10 +2068,11 @@ class DesktopGraph private constructor(
                         profileDir = dir,
                         prefs = prefs,
                         version = APP_VERSION,
-                        capsProvider = { desktopDeviceCaps(capsPlayback.get()) },
+                        capsProvider = { hostController.capsJson() },
                         attach = { client ->
                             player.attachConnect(client)
                             personalization.attachSession(client)
+                            hostController.attachConnect(client)
                             if (!smoke) {
                                 val runtime = buildAccountRuntime(client)
                                 createdAccounts = runtime
@@ -1901,6 +2084,10 @@ class DesktopGraph private constructor(
                     )
                 }
                 val session = createdSession
+                hostController.start()
+                if (!smoke && DesktopFocusConfigStore.loadInstrumental(prefs)) {
+                    player.restoreVocalMode(true)
+                }
                 if (!smoke && createdAccounts == null) {
                     createdAccounts = buildAccountRuntime(null)
                 }
@@ -1956,6 +2143,9 @@ class DesktopGraph private constructor(
                     discord = discord,
                     updater = updater,
                     relaunch = relaunch,
+                    focusLocal = localFocus,
+                    focusHost = hostController,
+                    focusOffload = offload,
                 )
                 graphForDecoderFailures = graph
                 graphHolder.set(graph)
@@ -2010,6 +2200,13 @@ class DesktopGraph private constructor(
                                 runCatching {
                                     withTimeoutOrNull(PLAYER_SHUTDOWN_TIMEOUT_MS) { runCatching { player.shutdown() } }
                                 }
+                            }
+                            runCatching {
+                                withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { createdFocusOffload?.close(); Unit }
+                            }
+                            runCatching { createdFocusHost?.close() }
+                            runCatching {
+                                withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { createdFocusLocal?.close(); Unit }
                             }
                             val enricher = createdEnricher
                             if (enricher != null) {
@@ -2069,6 +2266,8 @@ class DesktopGraph private constructor(
                 ReasonCode.ADAPTER_NOT_WIRED,
                 if (Lang.isRu) "Вход в YouTube Music ещё не подключён" else "YouTube Music sign-in is not wired yet",
             ),
+            focusLocalStates: Map<FeatureKey, FeatureState>? = null,
+            focusHostState: FeatureState? = null,
         ): Map<FeatureKey, FeatureState> {
             val ru = Lang.isRu
             fun msg(ruText: String, enText: String) = if (ru) ruText else enText
@@ -2083,22 +2282,41 @@ class DesktopGraph private constructor(
                 "Audio feature analysis is not available on desktop yet",
             )
             states[FeatureKey.EQUALIZER] = eqState
-            states[FeatureKey.FOCUS_LOCAL] = unavailable(
-                ReasonCode.ADAPTER_NOT_WIRED,
-                "Режим Focus на компьютере пока недоступен",
-                "On-device Focus mode is not available on desktop yet",
-            )
-            states[FeatureKey.FOCUS_NPU] = unavailable(
-                ReasonCode.ADAPTER_NOT_WIRED,
-                "Ускорение NPU пока недоступно на компьютере",
-                "NPU acceleration is not available on desktop yet",
-            )
-            states[FeatureKey.FOCUS_GPU] = unavailable(
-                ReasonCode.ADAPTER_NOT_WIRED,
-                "Ускорение GPU пока недоступно на компьютере",
-                "GPU acceleration is not available on desktop yet",
-            )
-            states[FeatureKey.FOCUS_HOST] = unavailable(
+            if (focusLocalStates != null) {
+                val fallbackLocal = unavailable(
+                    ReasonCode.ADAPTER_NOT_WIRED,
+                    "Режим Focus на компьютере пока недоступен",
+                    "On-device Focus mode is not available on desktop yet",
+                )
+                states[FeatureKey.FOCUS_LOCAL] = focusLocalStates[FeatureKey.FOCUS_LOCAL] ?: fallbackLocal
+                states[FeatureKey.FOCUS_GPU] = focusLocalStates[FeatureKey.FOCUS_GPU] ?: unavailable(
+                    ReasonCode.ADAPTER_NOT_WIRED,
+                    "Ускорение GPU пока недоступно на компьютере",
+                    "GPU acceleration is not available on desktop yet",
+                )
+                states[FeatureKey.FOCUS_NPU] = focusLocalStates[FeatureKey.FOCUS_NPU] ?: unavailable(
+                    ReasonCode.ADAPTER_NOT_WIRED,
+                    "Ускорение NPU пока недоступно на компьютере",
+                    "NPU acceleration is not available on desktop yet",
+                )
+            } else {
+                states[FeatureKey.FOCUS_LOCAL] = unavailable(
+                    ReasonCode.ADAPTER_NOT_WIRED,
+                    "Режим Focus на компьютере пока недоступен",
+                    "On-device Focus mode is not available on desktop yet",
+                )
+                states[FeatureKey.FOCUS_NPU] = unavailable(
+                    ReasonCode.ADAPTER_NOT_WIRED,
+                    "Ускорение NPU пока недоступно на компьютере",
+                    "NPU acceleration is not available on desktop yet",
+                )
+                states[FeatureKey.FOCUS_GPU] = unavailable(
+                    ReasonCode.ADAPTER_NOT_WIRED,
+                    "Ускорение GPU пока недоступно на компьютере",
+                    "GPU acceleration is not available on desktop yet",
+                )
+            }
+            states[FeatureKey.FOCUS_HOST] = focusHostState ?: unavailable(
                 ReasonCode.NOT_IMPLEMENTED,
                 "Роль хоста Фокуса пока недоступна на компьютере",
                 "Focus host mode is not available on desktop yet",

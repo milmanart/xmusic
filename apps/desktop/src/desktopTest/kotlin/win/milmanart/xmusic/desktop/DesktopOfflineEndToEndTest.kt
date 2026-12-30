@@ -564,7 +564,7 @@ class DesktopOfflineEndToEndTest {
                     guard1.assertNoNetwork()
                     assertTrue(graph1.yt.playbackDiagnostics().isBlank(), "no resolver diagnostics: ${graph1.yt.playbackDiagnostics()}")
                 }
-                assertNull(fieldOf(graph1.player, "offload"), "no Focus/offload transport attached")
+                assertNotNull(fieldOf(graph1.player, "offload"), "desktop graph attaches local Focus offload even without Connect")
                 assertTrue(graph1.player.ui.value.queue.all { it.thumb == null })
                 assertEquals(0L, partCount(profile))
             } finally {

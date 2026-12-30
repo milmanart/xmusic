@@ -83,6 +83,41 @@ import win.milmanart.xmusic.xlog
 /** Which device hosts this player: PC local choices are recorded as [ChoiceOrigin.PC_LOCAL], phones keep the old origin. */
 enum class HostDeviceKind { PHONE, PC }
 
+/** One instrumental-readiness span on the track timeline (milliseconds from the track start). */
+data class InstrumentalRange(val startMs: Long, val endMs: Long)
+
+/**
+ * WebM/Opus-only remote offload transport policy: only real streamed WebM/Opus data can be sent to the Focus host.
+ * Folder copies never leave the device and decoded private formats (AAC/MP4, FLAC, ...) are not WebM/Opus.
+ */
+internal fun isOffloadTransportEligible(source: String, format: AudioFormat): Boolean =
+    source != "folder" && format.isWebmOpus()
+
+/** PCM formats the desktop xcore decoder can expose through `origRead` for local Focus separation. */
+internal fun isLocalPcmFocusFormat(format: AudioFormat): Boolean {
+    if (format.isWebmOpus()) return true
+    val codec = format.codec.trim().lowercase()
+    val container = format.container.trim().lowercase()
+    return when {
+        codec == "aac" && (container == "mp4" || container == "adts") -> true
+        codec == "pcm" && container == "wav" -> true
+        codec == "flac" && container == "flac" -> true
+        codec == "mp3" && container == "mp3" -> true
+        (codec == "opus" || codec == "vorbis") && container == "ogg" -> true
+        else -> false
+    }
+}
+
+/**
+ * Local Focus eligibility is separate from remote transport eligibility: on a desktop host with PCM decoders
+ * AAC and private cached formats can be separated locally while folder copies and unsupported media stay out.
+ * Without PCM decoders (Android and other platforms) it keeps the legacy WebM/Opus-only semantics.
+ */
+internal fun isLocalFocusEligible(source: String, format: AudioFormat, pcmDecoders: Boolean): Boolean {
+    if (source == "folder") return false
+    return if (pcmDecoders) isLocalPcmFocusFormat(format) else format.isWebmOpus()
+}
+
 /** What the stream is doing right now; the player bar shows it in place of the artist line (as on the PC). */
 sealed interface Load {
     data object Idle : Load
@@ -114,6 +149,8 @@ data class PlayerUi(
     val vocalPreparing: Boolean = false,
     /** Short source badge while Focus mode is active (`НПУ`, `CPU`, `Транс с компа`), else null. */
     val focusBadge: String? = null,
+    /** Ready instrumental spans on the track timeline for the seek bar visualization (empty when nothing is ready). */
+    val instRanges: List<InstrumentalRange> = emptyList(),
     val repeat: String = "off",
     val shuffle: Boolean = false,
     /** Shared volume of the active playback, 0..1 (this phone's or the remote active device's). */
@@ -275,9 +312,12 @@ class Player(
                 it.copy(
                     playing = false, wantPlay = false, load = Load.Idle, vocalReady = false,
                     focusBadge = null, vocalDownloadPct = null, vocalPreparing = false,
+                    instRanges = emptyList(),
                     audioDeviceError = null, badge = null, premium = false, details = null,
                 )
             }
+            instRangesCache = emptyList()
+            instRangesTrackId = -1L
             if (hadError) runCatching { onAudioDeviceError?.invoke(null) }
         }
     }
@@ -590,6 +630,8 @@ class Player(
         val offline: Boolean,
         val sessionEpoch: Long,
         var selectionToken: Long,
+        /** True on a desktop host whose xcore decoders expose decoded 48 kHz PCM through origRead. */
+        val pcmDecoders: Boolean = false,
     ) {
         private val terminalLock = Any()
         private var terminalHandled = false
@@ -606,7 +648,11 @@ class Player(
 
         /** Transport/Focus only carries real WebM/Opus data, never folder copies or decoded local formats. */
         fun transportEligible(): Boolean =
-            source != "folder" && format.isWebmOpus()
+            isOffloadTransportEligible(source, format)
+
+        /** Local PCM Focus is separate: desktop allows AAC/private cached formats; folder copies stay out. */
+        fun localFocusEligible(): Boolean =
+            isLocalFocusEligible(source, format, pcmDecoders)
 
         fun close() {
             track.release()  // the engine keeps its own reference while it still plays it
@@ -768,6 +814,9 @@ class Player(
     private var offload: OffloadClient? = null
     private var vocalOff = false
     private var vocalOnAt = 0L       // when the mode went on (for the «instrumental after N ms» log line)
+    private var instRangesAt = 0L
+    private var instRangesTrackId = -1L
+    private var instRangesCache: List<InstrumentalRange> = emptyList()
 
     // Personalization choice episode tracker (pure local analytics; optional).
     @Volatile private var choiceTracker: ChoiceTracker? = null
@@ -874,7 +923,9 @@ class Player(
     /** What the offload client needs to know about the current track, or null while nothing is open. */
     private fun offloadNow(): OffloadNow? {
         val slot = cur ?: return null
-        if (!slot.transportEligible()) return null
+        val transport = slot.transportEligible()
+        val local = slot.localFocusEligible()
+        if (!transport && !local) return null
         val st = engine.status()
         if (st.trackId != slot.track.id) return null
         val info = slot.track.info()
@@ -891,6 +942,8 @@ class Player(
             nextTrackId = pre?.song?.videoId.orEmpty(),
             nextItag = pre?.stream?.itag?.toString().orEmpty(),
             nextDurationSamples = pre?.track?.info()?.durationSamples ?: 0,
+            transportEligible = transport,
+            localFocusEligible = local,
         )
     }
 
@@ -926,7 +979,14 @@ class Player(
         vocalOnAt = if (on) Platform.monoMs() else 0L
         engine.setVocalOff(on)
         offload?.setEnabled(on)
-        _ui.update { it.copy(vocalOff = on, vocalReady = on && engine.status().vocalMix >= 1000, focusBadge = null) }
+        _ui.update {
+            it.copy(
+                vocalOff = on,
+                vocalReady = on && engine.status().vocalMix >= 1000,
+                focusBadge = null,
+                instRanges = if (on) it.instRanges else emptyList(),
+            )
+        }
         xlog("vocal off: ${if (on) "on" else "off"}")
         Telemetry.log(
             "focus_mode",
@@ -2165,8 +2225,12 @@ class Player(
         firstAudioPending = true
         stallsInTrack = 0
         xlog("open ${song.videoId} \"${song.title}\" at $posMs ms")
-        _ui.update { it.copy(index = index, load = Load.Resolving, wantPlay = autoplay, badge = null,
-            premium = false, details = null, focusBadge = null, vocalReady = false) }
+        _ui.update {
+            it.copy(
+                index = index, load = Load.Resolving, wantPlay = autoplay, badge = null,
+                premium = false, details = null, focusBadge = null, vocalReady = false, instRanges = emptyList(),
+            )
+        }
         _progress.value = Progress(posMs, song.durationMs, 0f)
         if (automatic && preloadDeniedSongId == song.videoId) {
             stopForYouTubeSignIn()
@@ -2571,6 +2635,7 @@ class Player(
                 offline = offline,
                 sessionEpoch = epochAtStart,
                 selectionToken = selectionToken,
+                pcmDecoders = isPc,
             )
         } catch (e: Throwable) {
             closeLocalOnce()
@@ -3805,6 +3870,18 @@ class Player(
         val dlPct = (offload?.localState?.value as? win.milmanart.xmusic.offload.LocalFocusState.Downloading)?.pct
         val preparing = offload?.localState?.value == win.milmanart.xmusic.offload.LocalFocusState.Compiling
         val fBadge = if (vocalOff) offload?.focusBadge() else null
+        val ranges = if (vocalOff) {
+            if (slot.track.id != instRangesTrackId || now - instRangesAt >= INST_RANGES_REFRESH_MS) {
+                instRangesCache = computeInstrumentalRanges(slot.track, info.durationSamples, st.cursor.coerceAtLeast(0L))
+                instRangesTrackId = slot.track.id
+                instRangesAt = now
+            }
+            instRangesCache
+        } else {
+            if (instRangesCache.isNotEmpty()) instRangesCache = emptyList()
+            instRangesTrackId = -1L
+            emptyList()
+        }
         _ui.update {
             it.copy(
                 playing = st.state == PlayState.PLAYING,
@@ -3813,6 +3890,7 @@ class Player(
                 vocalDownloadPct = if (vocalOff) dlPct else null,
                 vocalPreparing = vocalOff && preparing && !vocalReady,
                 focusBadge = fBadge,
+                instRanges = ranges,
             )
         }
         // Checkpoint every 30 s while playing (§6.4); nothing is published while another device is active.
@@ -3962,6 +4040,7 @@ class Player(
             vocalDownloadPct = null,
             vocalPreparing = false,
             focusBadge = focus?.label,
+            instRanges = emptyList(),
             repeat = st.repeat,
             shuffle = st.shuffle,
             volume = shownVolume,
@@ -3983,6 +4062,54 @@ class Player(
         remoteRevision = st.rev
         _progress.value = Progress(pos, dur, seekRevision = prev.seekRevision + if (jumped) 1 else 0)
     }
+}
+
+private const val INST_RANGES_REFRESH_MS = 500L
+
+/** 1 s (48 kHz) probe step used to enumerate instrumental ready spans for the seek bar (bounded by 64 spans). */
+private const val INST_RANGE_STEP_SAMPLES = 48_000L
+
+/**
+ * Enumerates instrumental readiness spans on the track timeline by probing [AudioTrack.instReadyUntil] on a
+ * bounded 1-second grid for both local and host stores, then merging overlapping/adjacent spans. Pure and
+ * bounded (<= 64 spans) so the player tick can refresh it twice a second without heavy work.
+ */
+internal fun computeInstrumentalRanges(
+    track: AudioTrack,
+    durationSamples: Long,
+    cursor: Long = 0L,
+): List<InstrumentalRange> {
+    if (durationSamples <= 0L) return emptyList()
+    val raw = ArrayList<InstrumentalRange>()
+    val cur = cursor.coerceIn(0L, durationSamples)
+    for (host in booleanArrayOf(false, true)) {
+        val currentEnd = track.instReadyUntil(cur, host).coerceAtMost(durationSamples)
+        if (currentEnd > cur) raw.add(InstrumentalRange(cur / 48L, currentEnd / 48L))
+        var pos = 0L
+        while (pos < durationSamples && raw.size < 128) {
+            val end = track.instReadyUntil(pos, host).coerceAtMost(durationSamples)
+            if (end > pos) {
+                raw.add(InstrumentalRange(pos / 48L, end / 48L))
+                pos = end
+            } else {
+                pos += INST_RANGE_STEP_SAMPLES
+            }
+        }
+    }
+    if (raw.isEmpty()) return emptyList()
+    raw.sortWith(compareBy({ it.startMs }, { it.endMs }))
+    val merged = ArrayList<InstrumentalRange>()
+    for (r in raw) {
+        if (r.endMs <= r.startMs) continue
+        val last = merged.lastOrNull()
+        if (last != null && r.startMs <= last.endMs + 1L) {
+            if (r.endMs > last.endMs) merged[merged.lastIndex] = InstrumentalRange(last.startMs, r.endMs)
+        } else {
+            merged.add(r)
+        }
+        if (merged.size >= 64) break
+    }
+    return merged
 }
 
 private fun JsonObject.optInt(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull

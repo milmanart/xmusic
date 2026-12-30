@@ -335,9 +335,9 @@ class DesktopGraphLifecycleTest {
 
                 val expectedReasons = mapOf(
                     FeatureKey.FOCUS_LOCAL to ReasonCode.ADAPTER_NOT_WIRED,
-                    FeatureKey.FOCUS_NPU to ReasonCode.ADAPTER_NOT_WIRED,
-                    FeatureKey.FOCUS_GPU to ReasonCode.ADAPTER_NOT_WIRED,
-                    FeatureKey.FOCUS_HOST to ReasonCode.NOT_IMPLEMENTED,
+                    FeatureKey.FOCUS_NPU to ReasonCode.PLATFORM_UNSUPPORTED,
+                    FeatureKey.FOCUS_GPU to ReasonCode.HARDWARE_MISSING,
+                    FeatureKey.FOCUS_HOST to ReasonCode.DISABLED_BY_USER,
                     FeatureKey.AUDIO_MOOD to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.AUDIO_FEATURES to ReasonCode.ADAPTER_NOT_WIRED,
                     FeatureKey.CONNECT_SYNC to ReasonCode.DISABLED_BY_USER,

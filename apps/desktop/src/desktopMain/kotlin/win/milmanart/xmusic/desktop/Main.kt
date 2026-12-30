@@ -54,6 +54,8 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.ml.UnwiredWindowsDirectMlBridge
+import win.milmanart.xmusic.ml.WindowsDirectMlBridgeFactory
 import win.milmanart.xmusic.player.PlayerUi
 import win.milmanart.xmusic.personalization.HomeRecommendationUi
 import win.milmanart.xmusic.personalization.HomeSessionCoordinator
@@ -64,8 +66,10 @@ import win.milmanart.xmusic.ui.BackupPasswordDialog
 import win.milmanart.xmusic.ui.DarkX
 import win.milmanart.xmusic.ui.DesktopAccountUi
 import win.milmanart.xmusic.ui.DesktopAudioUi
+import win.milmanart.xmusic.ui.DesktopFocusUi
 import win.milmanart.xmusic.ui.DesktopFolderActions
 import win.milmanart.xmusic.ui.DesktopUiBindings
+import win.milmanart.xmusic.ui.FocusHostUi
 import win.milmanart.xmusic.ui.IconBtn
 import win.milmanart.xmusic.ui.LightX
 import win.milmanart.xmusic.ui.LocalX
@@ -272,6 +276,8 @@ private fun runDesktopApp(
                         afterUpdate = afterUpdate,
                         installRoot = runProfile.installedLaunch?.root,
                         runningVersion = runProfile.installedLaunch?.runningVersion,
+                        // Production Focus uses the packaged/configured worker bridge; smoke stays unwired and quiet.
+                        focusBridge = if (smoke) UnwiredWindowsDirectMlBridge else WindowsDirectMlBridgeFactory.default(),
                     )
                 }
             } catch (t: Throwable) {
@@ -809,6 +815,22 @@ private fun DesktopApplicationContent(
                 cancelFolderPicker()
             }
         }
+        val focusLocalDiagnostics by remember(graph) {
+            graph.focusLocal?.diagnostics ?: MutableStateFlow(DesktopFocusDiagnostics())
+        }.collectAsState()
+        val focusHostDiagnostics by remember(graph) {
+            graph.focusHost?.diagnostics ?: MutableStateFlow(DesktopFocusHostDiagnostics())
+        }.collectAsState()
+        val focusHostUi by remember(graph) {
+            graph.focusHostUi ?: MutableStateFlow(FocusHostUi())
+        }.collectAsState()
+        val focusHostCaps by remember(graph) {
+            graph.focusHost?.capsState ?: MutableStateFlow(DesktopFocusHostCaps())
+        }.collectAsState()
+        val focusModelOffer by remember(graph) {
+            graph.focusModelOffer ?: MutableStateFlow<win.milmanart.xmusic.offload.FocusModelOffer?>(null)
+        }.collectAsState()
+        var focusConfig by remember(graph) { mutableStateOf(graph.focusConfig) }
         val ytSyncOfferFlow = remember(graph) { accounts?.ytSyncOffer ?: MutableStateFlow(YtSyncOfferUi()) }
         val ytSyncOffer by ytSyncOfferFlow.collectAsState()
         val audioControlsAvailable = graph.engine !is UnavailableAudioEngine && !smoke
@@ -911,6 +933,34 @@ private fun DesktopApplicationContent(
                 sessionOnly = folderSnapshot.sessionOnly,
                 notice = folderSnapshot.notice,
             ),
+            focus = DesktopFocusUi(
+                preset = focusConfig.preset.value,
+                device = focusConfig.device.value,
+                lowLoad = focusConfig.lowLoad,
+                instrumental = playerUi.vocalOff,
+                hostEnabled = focusHostUi.enabled,
+                hostSupported = focusHostUi.supported,
+                hostBusy = focusHostCaps.busy,
+                hostOtherName = focusHostUi.otherHostName,
+                diagnostics = focusLocalDiagnostics.lines() + focusHostDiagnostics.lines(),
+                onPreset = { value ->
+                    val next = focusConfig.copy(preset = DesktopFocusPreset.from(value))
+                    focusConfig = next
+                    graph.updateFocusConfig(next)
+                },
+                onDevice = { value ->
+                    val next = focusConfig.copy(device = DesktopFocusDevice.from(value))
+                    focusConfig = next
+                    graph.updateFocusConfig(next)
+                },
+                onLowLoad = { on ->
+                    val next = focusConfig.copy(lowLoad = on)
+                    focusConfig = next
+                    graph.updateFocusConfig(next)
+                },
+                onInstrumentalToggle = { graph.setInstrumentalPreference(!graph.player.ui.value.vocalOff) },
+                onHostToggle = if (!smoke) ({ on -> graph.setFocusHostEnabled(on) }) else null,
+            ),
         )
         val googleSignInCallback: (suspend (String?) -> Result<String>)? = if (
             accounts != null && graph.connect != null && accounts.googleConfigured
@@ -949,6 +999,24 @@ private fun DesktopApplicationContent(
                     // Smoke runs open Search (empty query) so no catalog request fires on boot.
                     initialPage = if (smoke) Page.SEARCH else Page.HOME,
                     desktopSettingsCard = { DesktopSettingsCard(graph) },
+                    focusHost = focusHostUi,
+                    onFocusHostToggle = if (!smoke) ({ on -> graph.setFocusHostEnabled(on) }) else null,
+                    focusModelOffer = focusModelOffer,
+                    onFocusModelAnswer = { accept ->
+                        graph.focusLocal?.answerModelOffer(accept)
+                        Unit
+                    },
+                    onCopyFocusDiagnostics = {
+                        copyToDesktopClipboard(
+                            buildString {
+                                append("xMusic ").append(DesktopGraph.APP_VERSION).append(" | focus\n")
+                                val lines = graph.focusDiagnosticsLines()
+                                append(lines.joinToString("\n").ifBlank {
+                                    if (Lang.isRu) "Пока нет данных" else "No focus data yet"
+                                })
+                            },
+                        )
+                    },
                     homeRec = homeRecForUi,
                     onRecImpression = { pid ->
                         if (moodSettled) {
