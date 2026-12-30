@@ -237,5 +237,6 @@ class GoogleSecretLeakRegressionTest {
         } finally {
             deleteRecursively(dir)
         }
+        Unit
     }
 }
