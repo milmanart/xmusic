@@ -399,8 +399,11 @@ public static class XMusicShortcutIdentity {
                     ${'$'}shortcut = ${'$'}shell.CreateShortcut(${'$'}lnk.FullName)
                     if (-not ${'$'}shortcut.TargetPath) { continue }
                     ${'$'}resolved = [System.IO.Path]::GetFullPath(${'$'}shortcut.TargetPath)
+                    ${'$'}lnkPath = ${'$'}lnk.FullName
+                    [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject(${'$'}shortcut)
+                    ${'$'}shortcut = ${'$'}null
                     if (-not [string]::Equals(${'$'}resolved, ${'$'}target, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-                    if (-not ([XMusicShortcutIdentity]::Set(${'$'}lnk.FullName, ${'$'}env:XMUSIC_AUMID))) {
+                    if (-not ([XMusicShortcutIdentity]::Set(${'$'}lnkPath, ${'$'}env:XMUSIC_AUMID))) {
                         Write-Output ("repair failed: " + ${'$'}lnk.FullName)
                         ${'$'}failed = ${'$'}true
                     }
