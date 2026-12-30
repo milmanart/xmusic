@@ -518,7 +518,7 @@ class DesktopGraph private constructor(
             }
             // Session-generation transitions (including signed-in replacement true->true) invalidate enrichment and
             // retire pending opens, warms, radio and repair work while keeping already open local PCM untouched.
-            sessionObserver = backgroundScope.launch {
+            sessionObserver = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 accountsRuntimeForObserver.accountUi
                     .map { it.sessionGeneration }
                     .distinctUntilChanged()
