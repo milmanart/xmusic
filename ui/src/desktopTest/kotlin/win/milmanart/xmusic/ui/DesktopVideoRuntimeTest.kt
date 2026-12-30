@@ -147,6 +147,7 @@ class DesktopVideoRuntimeTest {
     @Test
     fun resolvesOnlyVerifiedAbsoluteWorkerExecutable() {
         val dir = Files.createTempDirectory("xmusic-video-worker-test")
+        val emptyDir = Files.createTempDirectory("xmusic-video-worker-empty")
         try {
             val exe = dir.resolve("xmusic-video-worker.exe").toAbsolutePath().normalize()
             assertNull(resolveVideoWorkerExecutable(WorkerPathInputs(userDir = dir.toString()), isWindows = true))
@@ -154,17 +155,12 @@ class DesktopVideoRuntimeTest {
             Files.write(exe, byteArrayOf(1, 2, 3))
             assertEquals(exe, resolveVideoWorkerExecutable(WorkerPathInputs(userDir = dir.toString()), isWindows = true))
             // Explicit worker override must be absolute (it is skipped, not resolved against userDir).
-            val emptyDir = Files.createTempDirectory("xmusic-video-worker-empty")
-            try {
-                assertNull(
-                    resolveVideoWorkerExecutable(
-                        WorkerPathInputs(explicitWorker = "xmusic-video-worker.exe", userDir = emptyDir.toString()),
-                        isWindows = true,
-                    ),
-                )
-            } finally {
-                Files.deleteIfExists(emptyDir)
-            }
+            assertNull(
+                resolveVideoWorkerExecutable(
+                    WorkerPathInputs(explicitWorker = "xmusic-video-worker.exe", userDir = emptyDir.toString()),
+                    isWindows = true,
+                ),
+            )
             assertEquals(
                 exe,
                 resolveVideoWorkerExecutable(WorkerPathInputs(explicitWorker = exe.toString()), isWindows = true),
@@ -174,13 +170,13 @@ class DesktopVideoRuntimeTest {
             Files.write(other, byteArrayOf(1))
             assertNull(
                 resolveVideoWorkerExecutable(
-                    WorkerPathInputs(explicitDir = other.toString(), userDir = dir.toString()),
+                    WorkerPathInputs(explicitDir = other.toString(), userDir = emptyDir.toString()),
                     isWindows = true,
                 ),
             )
             assertNull(
                 resolveVideoWorkerExecutable(
-                    WorkerPathInputs(explicitWorker = other.toString(), userDir = dir.toString()),
+                    WorkerPathInputs(explicitWorker = other.toString(), userDir = emptyDir.toString()),
                     isWindows = true,
                 ),
             )
@@ -218,6 +214,7 @@ class DesktopVideoRuntimeTest {
             Files.delete(appExe)
         } finally {
             dir.toFile().deleteRecursively()
+            emptyDir.toFile().deleteRecursively()
         }
     }
 }
