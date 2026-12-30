@@ -42,6 +42,9 @@ internal sealed interface CachePinResult {
 
 internal enum class CacheFileState { OK, MISSING, INVALID, UNSAFE, INDETERMINATE }
 
+/** Typed NOFOLLOW path-presence probe: only confirmed absence is [MISSING]. */
+internal enum class CachePathState { PRESENT, MISSING, INDETERMINATE }
+
 private class PinFailure(val result: CachePinResult) : Exception()
 
 /**
@@ -241,6 +244,30 @@ internal class DesktopCacheAccess(
             CachePinResult.Indeterminate -> CacheFileState.INDETERMINATE
         }
 
+    /** Inspects [path]'s presence without following links; access/IO failures are [CachePathState.INDETERMINATE]. */
+    fun inspectPathState(path: Path): CachePathState {
+        if (useWinHandles) {
+            val backend = winBackend ?: return CachePathState.INDETERMINATE
+            return try {
+                when (backend.queryPathAttributes(path.toString())) {
+                    is PathAttributesQuery.Present -> CachePathState.PRESENT
+                    PathAttributesQuery.Missing -> CachePathState.MISSING
+                    is PathAttributesQuery.Indeterminate -> CachePathState.INDETERMINATE
+                }
+            } catch (_: Throwable) {
+                CachePathState.INDETERMINATE
+            }
+        }
+        return try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            CachePathState.PRESENT
+        } catch (_: java.nio.file.NoSuchFileException) {
+            CachePathState.MISSING
+        } catch (_: Throwable) {
+            CachePathState.INDETERMINATE
+        }
+    }
+
     /** Returns the verified identity without retaining any handle. */
     fun safeFileIdentity(path: Path, expectedBytes: Long? = null): CacheFileIdentity? =
         when (val result = pinVerifiedResult(path, expectedBytes)) {
@@ -269,12 +296,11 @@ internal class DesktopCacheAccess(
      * Unsafe links/directories are left untouched (fail closed). Missing entries report success.
      */
     fun safeDeleteFile(path: Path): Boolean {
-        val exists = try {
-            Files.exists(path, LinkOption.NOFOLLOW_LINKS)
-        } catch (_: Throwable) {
-            false
+        when (inspectPathState(path)) {
+            CachePathState.MISSING -> return true
+            CachePathState.INDETERMINATE -> return false
+            CachePathState.PRESENT -> Unit
         }
-        if (!exists) return true
         val identity = safeFileIdentity(path, null) ?: return false
         if (identity.linkCount != 1) return false
         return try {
@@ -285,27 +311,29 @@ internal class DesktopCacheAccess(
         }
     }
 
-    /** Lists child entries without following them. Returns an empty list if the bound root is not current. */
-    fun listChildPaths(): List<Path> {
-        if (!rootStillBound()) return emptyList()
+    /** Lists child entries without following them. Returns null if the bound root is not current or listing fails. */
+    fun listChildPathsOrNull(): List<Path>? {
+        if (!rootStillBound()) return null
         return try {
             Files.list(rootLexical).use { stream -> stream.toList() }
         } catch (_: Throwable) {
-            emptyList()
+            null
         }
     }
+
+    /** Lists child entries without following them. Returns an empty list if the bound root is not current. */
+    fun listChildPaths(): List<Path> = listChildPathsOrNull() ?: emptyList()
 
     /** Verifies both endpoints are safe private regular/absent entries, then atomically replaces [to]. */
     fun safeMoveReplacing(from: Path, to: Path): Boolean {
         if (!isOwnedLexicalPath(from) || !isOwnedLexicalPath(to)) return false
         val source = safeFileIdentity(from, null) ?: return false
         if (source.linkCount != 1) return false
-        val targetExists = try {
-            Files.exists(to, LinkOption.NOFOLLOW_LINKS)
-        } catch (_: Throwable) {
-            false
+        when (inspectPathState(to)) {
+            CachePathState.INDETERMINATE -> return false
+            CachePathState.PRESENT -> if (safeFileIdentity(to, null) == null) return false
+            CachePathState.MISSING -> Unit
         }
-        if (targetExists && safeFileIdentity(to, null) == null) return false
         if (!rootStillBound()) return false
         var lastError: IOException? = null
         for (attempt in 0 until 6) {
@@ -322,7 +350,7 @@ internal class DesktopCacheAccess(
                 return false
             }
         }
-        return lastError == null && runCatching { Files.exists(to) }.getOrDefault(false)
+        return lastError == null && inspectPathState(to) == CachePathState.PRESENT
     }
 
     /** True when [path] is a safe regular single-link file under the current bound root. */

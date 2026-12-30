@@ -199,6 +199,8 @@ class DesktopGraph private constructor(
     /** Deterministic test/diagnostic hook: true while a coalesced capability probe is queued or running. */
     internal val decoderReprobePending: Boolean
         get() = synchronized(decoderReprobeLock) { decoderReprobeRunning || decoderReprobeRerun }
+    /** Test seam: widen the debounce window so shutdown can be exercised deterministically during a queued probe. */
+    @Volatile internal var decoderReprobeDebounceMs: Long = DECODER_REPROBE_DEBOUNCE_MS
     private var shutdownStarted = false
     private var shutdownComplete = false
     private val shutdownCompletion = CompletableDeferred<Boolean>()
@@ -487,7 +489,7 @@ class DesktopGraph private constructor(
         val failedFormat = format
         if (isShuttingDown() || isShutdownComplete()) return
         if (!decoderAdapterAvailable || engine is UnavailableAudioEngine) return
-        scheduleDecoderProbe(DECODER_REPROBE_DEBOUNCE_MS, immediate = false)
+        scheduleDecoderProbe(decoderReprobeDebounceMs, immediate = false)
     }
 
     /**
@@ -916,7 +918,15 @@ class DesktopGraph private constructor(
         accountsObserver = null
         joinObserver("session_observer", sessionObserver)
         sessionObserver = null
-        val reprobe = synchronized(decoderReprobeLock) { decoderReprobeJob.also { decoderReprobeJob = null } }
+        val reprobe = synchronized(decoderReprobeLock) {
+            // Reset scheduler ownership and flags together before cancel/join: completion cleanup skips its
+            // identity-guarded flag reset once decoderReprobeJob is cleared, so a queued debounce must not stay pending.
+            decoderReprobeRunning = false
+            decoderReprobeSampling = false
+            decoderReprobeRerun = false
+            decoderReprobeRerunImmediate = false
+            decoderReprobeJob.also { decoderReprobeJob = null }
+        }
         joinObserver("decoder_reprobe", reprobe)
         joinObserver("solver_failure_observer", solverFailureObserver)
         solverFailureObserver = null

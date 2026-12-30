@@ -36,6 +36,7 @@ import win.milmanart.xmusic.player.DOWNLOAD_HEADROOM_BYTES
 import win.milmanart.xmusic.player.DownloadRepresentationLost
 import win.milmanart.xmusic.player.DownloadedStream
 import win.milmanart.xmusic.player.SMART_ADD_PLAYS
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.channels.FileChannel
@@ -162,6 +163,7 @@ class DesktopDownloadsFormatTest {
         private class Handle(val path: Path, val id: Long) : MusicHandle
 
         var failLeafOpen: (Path) -> Boolean = { false }
+        var queryPathAttributesOverride: ((Path) -> PathAttributesQuery?)? = null
         private val ids = HashMap<String, Int>()
         private var nextId = 0
 
@@ -179,6 +181,7 @@ class DesktopDownloadsFormatTest {
 
         override fun queryPathAttributes(path: String): PathAttributesQuery {
             val p = normalized(path) ?: return PathAttributesQuery.Indeterminate(-1)
+            queryPathAttributesOverride?.invoke(p)?.let { return it }
             return try {
                 if (!Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                     PathAttributesQuery.Missing
@@ -1575,6 +1578,7 @@ class DesktopDownloadsFormatTest {
                     store.beforeIndexPersist = null
                 }
                 assertTrue(store.state.value.saved.isEmpty())
+                assertEquals(1, script.calls.size, "failed resurrection must not fall back to a network transfer")
                 assertFalse(Files.exists(file), "failed resurrection must restore pending deletion eligibility")
             } finally {
                 store.closeAndJoin()
@@ -1859,6 +1863,440 @@ class DesktopDownloadsFormatTest {
             assertEquals("ADTS/AAC", desktopFormatLabel(ADTS_LC))
             assertEquals("MP4/AAC HE", desktopFormatLabel(MP4_HE))
             assertTrue(desktopFormatLabel(MP4_LC) != desktopFormatLabel(ADTS_LC))
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun indeterminateIndexOrRecoveryMarkerLookupFailsClosedWithoutDeletingMedia() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val bytes = webmOpus("h1", 80)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, bytes)
+                        DownloadedStream(bytes.size.toLong(), fmt, identity("h1-id", 251, fmt, bytes.size.toLong()))
+                    },
+                ),
+            )
+            val initial = detailedStore(dir, script, WEBM_OPUS, contentProbe())
+            try {
+                assertEquals(DownloadsInitState.READY, initial.awaitInitialized())
+                initial.save(listOf(Song("h1-id", "H1")))
+                initial.awaitIdle()
+            } finally {
+                initial.closeAndJoin()
+            }
+            val downloads = downloadsDir(dir)
+            val indexFile = downloads.resolve("index.json")
+            val marker = downloads.resolve(DesktopDownloads.RECOVERY_MARKER_NAME)
+            val media = audioFile(dir, "h1-id")
+            val indexText = Files.readString(indexFile)
+            val orphan = downloads.resolve("${"0".repeat(64)}.audio")
+            Files.write(orphan, bytes)
+
+            // Indeterminate index presence must abort initialization instead of opening an empty index and sweeping.
+            val indexBackend = ShellWinBackend().also { backend ->
+                backend.queryPathAttributesOverride = { p ->
+                    if (FolderPathPolicy.samePath(p, indexFile)) PathAttributesQuery.Indeterminate(5) else null
+                }
+            }
+            val indexCache = DesktopCacheAccess(downloads, backend = indexBackend)
+            val indexStore = detailedStore(
+                dir, ScriptedDetailed(mutableListOf()), WEBM_OPUS, contentProbe(), cacheAccess = indexCache,
+            )
+            try {
+                assertEquals(DownloadsInitState.FAILED, indexStore.awaitInitialized())
+                assertEquals(indexText, Files.readString(indexFile))
+                assertTrue(Files.readAllBytes(media).contentEquals(bytes))
+                assertTrue(Files.exists(orphan), "indeterminate index lookup must not sweep media")
+            } finally {
+                indexStore.closeAndJoin()
+            }
+            Files.deleteIfExists(orphan)
+
+            // Indeterminate recovery-marker presence must similarly abort before any destructive recovery/sweep.
+            Files.writeString(marker, "recovery")
+            Files.write(orphan, bytes)
+            val markerBackend = ShellWinBackend().also { backend ->
+                backend.queryPathAttributesOverride = { p ->
+                    if (FolderPathPolicy.samePath(p, marker)) PathAttributesQuery.Indeterminate(5) else null
+                }
+            }
+            val markerCache = DesktopCacheAccess(downloads, backend = markerBackend)
+            val markerStore = detailedStore(
+                dir, ScriptedDetailed(mutableListOf()), WEBM_OPUS, contentProbe(), cacheAccess = markerCache,
+            )
+            try {
+                assertEquals(DownloadsInitState.FAILED, markerStore.awaitInitialized())
+                assertEquals(indexText, Files.readString(indexFile))
+                assertTrue(Files.readAllBytes(media).contentEquals(bytes))
+                assertTrue(Files.exists(orphan), "indeterminate marker lookup must not sweep media")
+                assertTrue(Files.exists(marker))
+            } finally {
+                markerStore.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun inaccessibleSoleTransactionBackupPreservesRowAcrossTwoRestarts() = runBlocking<Unit> {
+        for (suffix in listOf(".remove", ".rollback")) {
+            val dir = tempDir()
+            try {
+                val fmt = webmFormat()
+                val bytes = webmOpus("h2$suffix", 80)
+                val script = ScriptedDetailed(
+                    mutableListOf(
+                        { _, write ->
+                            writeAll(write, bytes)
+                            DownloadedStream(bytes.size.toLong(), fmt, identity("h2-id", 251, fmt, bytes.size.toLong()))
+                        },
+                    ),
+                )
+                val initial = detailedStore(dir, script, WEBM_OPUS, contentProbe())
+                try {
+                    assertEquals(DownloadsInitState.READY, initial.awaitInitialized())
+                    initial.save(listOf(Song("h2-id", "H2")))
+                    initial.awaitIdle()
+                } finally {
+                    initial.closeAndJoin()
+                }
+                val downloads = downloadsDir(dir)
+                val file = audioFile(dir, "h2-id")
+                val backup = downloads.resolve("${fileKey("h2-id")}.123$suffix")
+                Files.move(file, backup)
+                assertTrue(Files.exists(backup))
+                assertFalse(Files.exists(file))
+
+                // Restart 1: the sole backup cannot be opened transiently; the row and backup must both survive.
+                val backend = ShellWinBackend().also { b ->
+                    b.failLeafOpen = { p -> FolderPathPolicy.samePath(p, backup) }
+                }
+                val cache = DesktopCacheAccess(downloads, backend = backend)
+                val store1 = detailedStore(
+                    dir, ScriptedDetailed(mutableListOf()), WEBM_OPUS, contentProbe(), cacheAccess = cache,
+                )
+                try {
+                    assertEquals(DownloadsInitState.READY, store1.awaitInitialized())
+                    assertEquals(listOf("h2-id"), store1.state.value.saved.map { it.song.videoId })
+                    assertTrue(Files.exists(backup), "inaccessible transaction backup must remain for recovery")
+                    assertFalse(Files.exists(file))
+                } finally {
+                    store1.closeAndJoin()
+                }
+
+                // Restart 2: healthy access restores the backup and keeps the indexed media.
+                val store2 = detailedStore(dir, ScriptedDetailed(mutableListOf()), WEBM_OPUS, contentProbe())
+                try {
+                    assertEquals(DownloadsInitState.READY, store2.awaitInitialized())
+                    assertEquals(listOf("h2-id"), store2.state.value.saved.map { it.song.videoId })
+                    assertTrue(Files.exists(file))
+                    assertTrue(Files.readAllBytes(file).contentEquals(bytes))
+                    assertFalse(Files.exists(backup))
+                } finally {
+                    store2.closeAndJoin()
+                }
+            } finally {
+                deleteRecursively(dir)
+            }
+        }
+    }
+
+    @Test
+    fun lastReaderCloseDuringRemovalPersistDeletesOnlyAfterCommitAndFailureRetainsFile() = runBlocking<Unit> {
+        // Success outcome: reservation blocks early delete; release after commit deletes the file.
+        val okDir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val bytes = webmOpus("h3-ok", 80)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, bytes)
+                        DownloadedStream(bytes.size.toLong(), fmt, identity("h3-ok", 251, fmt, bytes.size.toLong()))
+                    },
+                ),
+            )
+            val store = detailedStore(okDir, script, WEBM_OPUS, contentProbe())
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.save(listOf(Song("h3-ok", "H3 Ok")))
+                store.awaitIdle()
+                val file = audioFile(okDir, "h3-ok")
+                val reader = assertNotNull(store.open("h3-ok"))
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                store.beforeIndexPersist = {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                try {
+                    store.remove("h3-ok")
+                    assertTrue(entered.await(5, TimeUnit.SECONDS), "removal reached index persist")
+                    reader.close()
+                    release.countDown()
+                    store.awaitIdle()
+                } finally {
+                    release.countDown()
+                    store.beforeIndexPersist = null
+                }
+                assertTrue(store.state.value.saved.isEmpty())
+                assertFalse(Files.exists(file), "successful removal deletes media after persistence commits")
+                assertEquals(
+                    0L,
+                    Files.list(downloadsDir(okDir)).use { s ->
+                        s.filter {
+                            val name = it.fileName.toString()
+                            name.endsWith(".audio") || name.endsWith(".remove")
+                        }.count()
+                    },
+                )
+            } finally {
+                store.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(okDir)
+        }
+
+        // Failure outcome: rollback cancels pending deletion and keeps both row and file intact.
+        val failDir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val bytes = webmOpus("h3-fail", 88)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, bytes)
+                        DownloadedStream(bytes.size.toLong(), fmt, identity("h3-fail", 251, fmt, bytes.size.toLong()))
+                    },
+                ),
+            )
+            val store = detailedStore(failDir, script, WEBM_OPUS, contentProbe())
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.save(listOf(Song("h3-fail", "H3 Fail")))
+                store.awaitIdle()
+                val file = audioFile(failDir, "h3-fail")
+                val reader = assertNotNull(store.open("h3-fail"))
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                store.beforeIndexPersist = {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    throw java.io.IOException("persist failure")
+                }
+                try {
+                    store.remove("h3-fail")
+                    assertTrue(entered.await(5, TimeUnit.SECONDS), "removal reached index persist")
+                    reader.close()
+                    release.countDown()
+                    store.awaitIdle()
+                } finally {
+                    release.countDown()
+                    store.beforeIndexPersist = null
+                }
+                val row = assertNotNull(store.state.value.saved.singleOrNull())
+                assertEquals("h3-fail", row.song.videoId)
+                assertTrue(Files.exists(file), "failed removal rollback must retain the pending file")
+                assertTrue(Files.readAllBytes(file).contentEquals(bytes))
+            } finally {
+                store.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(failDir)
+        }
+    }
+
+    @Test
+    fun transientExistingPinFailurePreservesSmartRowAndAccountsBytesForBothPins() = runBlocking<Unit> {
+        val bigSize = 60L * 1024 * 1024
+        val smallSize = 50L * 1024 * 1024
+        val target = 100L * 1024 * 1024
+        for (failOnCall in listOf(1, 2)) {
+            val dir = tempDir()
+            try {
+                val downloads = Files.createDirectories(downloadsDir(dir))
+                val big = audioFile(dir, "m2-big")
+                val small = audioFile(dir, "m2-small")
+                RandomAccessFile(big.toFile(), "rw").use { it.setLength(bigSize) }
+                RandomAccessFile(small.toFile(), "rw").use { it.setLength(smallSize) }
+                val recent = now - 1_000L
+                val older = now - 2_000L
+                val raw = """
+                    {
+                      "version": 2,
+                      "smart": true,
+                      "maxBytes": $target,
+                      "budgetConfigured": true,
+                      "saved": {
+                        "m2-big": {
+                          "song": {"video_id": "m2-big", "title": "Big"},
+                          "bytes": $bigSize,
+                          "manual": false,
+                          "format": {"codec": "opus", "container": "webm", "itag": 0},
+                          "source": "network"
+                        },
+                        "m2-small": {
+                          "song": {"video_id": "m2-small", "title": "Small"},
+                          "bytes": $smallSize,
+                          "manual": false,
+                          "format": {"codec": "opus", "container": "webm", "itag": 0},
+                          "source": "network"
+                        }
+                      },
+                      "groups": {},
+                      "plays": {
+                        "m2-big": {"song": {"video_id": "m2-big", "title": "Big"}, "times": [$older, $recent]},
+                        "m2-small": {"song": {"video_id": "m2-small", "title": "Small"}, "times": [$recent]}
+                      }
+                    }
+                """.trimIndent()
+                Files.writeString(downloads.resolve("index.json"), raw)
+                val backend = ShellWinBackend()
+                val failActive = AtomicBoolean(false)
+                val pinCalls = AtomicInteger()
+                backend.failLeafOpen = { p ->
+                    failActive.get() && FolderPathPolicy.samePath(p, big) && pinCalls.incrementAndGet() == failOnCall
+                }
+                val cache = DesktopCacheAccess(downloads, backend = backend)
+                val script = ScriptedDetailed(mutableListOf())
+                val store = detailedStore(dir, script, WEBM_OPUS, contentProbe(), cacheAccess = cache)
+                try {
+                    assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                    assertEquals(listOf("m2-big", "m2-small"), store.state.value.saved.map { it.song.videoId })
+                    failActive.set(true)
+                    store.smart(true)
+                    store.awaitIdle()
+                    assertEquals(
+                        listOf("m2-big"),
+                        store.state.value.saved.map { it.song.videoId },
+                        "temporarily inaccessible eligible row stays in keep (pin call $failOnCall)",
+                    )
+                    assertEquals(failOnCall, pinCalls.get(), "one-shot failure hit the expected pin acquisition")
+                    assertTrue(Files.exists(big), "preserved smart row keeps its media")
+                    assertFalse(Files.exists(small), "remaining bytes account for the preserved inaccessible row")
+                    assertTrue(script.calls.isEmpty(), "transient pin failure must not download a replacement")
+                } finally {
+                    store.closeAndJoin()
+                }
+            } finally {
+                deleteRecursively(dir)
+            }
+        }
+    }
+
+    @Test
+    fun failedOpenPinClearsGenerationMatchedValidation() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val bytes = webmOpus("m3", 96)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, bytes)
+                        DownloadedStream(bytes.size.toLong(), fmt, identity("m3-id", 251, fmt, bytes.size.toLong()))
+                    },
+                ),
+            )
+            val probes = AtomicInteger()
+            val store = detailedStore(dir, script, WEBM_OPUS, contentProbe(probes))
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.save(listOf(Song("m3-id", "M3")))
+                store.awaitIdle()
+                val file = audioFile(dir, "m3-id")
+                val original = Files.readAllBytes(file)
+                val originalStamp = Files.getLastModifiedTime(file)
+                val first = assertNotNull(store.open("m3-id"))
+                first.close()
+
+                // Truncate -> failed open pin must clear cached validation for this generation.
+                Files.write(file, original.copyOf(original.size / 2))
+                assertNull(store.open("m3-id"), "wrong-size file must fail the open pin")
+
+                // Same-size corrupt rewrite with restored timestamp must not bypass probing via stale trust.
+                val corrupt = ByteArray(original.size) { 0x5a }
+                Files.write(file, corrupt)
+                Files.setLastModifiedTime(file, originalStamp)
+                val probesBefore = probes.get()
+                assertNull(store.open("m3-id"), "failed pin must have cleared cached validation")
+                assertTrue(probes.get() > probesBefore, "open must re-probe after the failed pin")
+
+                Files.write(file, original)
+                Files.setLastModifiedTime(file, originalStamp)
+                val handle = assertNotNull(store.open("m3-id"))
+                handle.close()
+            } finally {
+                store.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun lastReaderCloseAtDeferredReplacementBoundaryFinalizesImmediately() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val oldBytes = webmOpus("m4-old", 80)
+            val newBytes = webmOpus("m4-new", 96)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, oldBytes)
+                        DownloadedStream(oldBytes.size.toLong(), fmt, identity("m4-id", 251, fmt, oldBytes.size.toLong(), "old"))
+                    },
+                    { _, write ->
+                        writeAll(write, newBytes)
+                        DownloadedStream(newBytes.size.toLong(), fmt, identity("m4-id", 251, fmt, newBytes.size.toLong(), "new"))
+                    },
+                ),
+            )
+            val cache = DesktopCacheAccess(downloadsDir(dir))
+            val store = detailedStore(dir, script, WEBM_OPUS, contentProbe(), cacheAccess = cache)
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.save(listOf(Song("m4-id", "M4")))
+                store.awaitIdle()
+                val file = audioFile(dir, "m4-id")
+                val reader = assertNotNull(store.open("m4-id"))
+                val original = Files.readAllBytes(file)
+                val originalStamp = Files.getLastModifiedTime(file)
+                val corrupt = ByteArray(original.size) { 0x66 }
+                Files.write(file, corrupt)
+                Files.setLastModifiedTime(file, originalStamp)
+                val partOpens = AtomicInteger()
+                cache.openReadChannelForTest = { p ->
+                    if (p.fileName.toString().endsWith(".part") && partOpens.incrementAndGet() == 3) {
+                        reader.close()
+                    }
+                    FileChannel.open(p, StandardOpenOption.READ)
+                }
+                try {
+                    store.save(listOf(Song("m4-id", "M4")))
+                    store.awaitIdle()
+                } finally {
+                    cache.openReadChannelForTest = null
+                }
+                assertEquals(2, script.calls.size)
+                val row = assertNotNull(store.state.value.saved.singleOrNull())
+                assertEquals(newBytes.size.toLong(), row.bytes)
+                assertTrue(Files.readAllBytes(file).contentEquals(newBytes))
+                assertFalse(
+                    Files.list(downloadsDir(dir)).use { s -> s.anyMatch { it.fileName.toString().endsWith(".part") } },
+                    "already-drained replacement must finalize without leaving a staged part",
+                )
+            } finally {
+                store.closeAndJoin()
+            }
         } finally {
             deleteRecursively(dir)
         }

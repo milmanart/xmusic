@@ -929,4 +929,37 @@ class DesktopWave3GraphTest {
             deleteRecursively(dir)
         }
     }
+
+    @Test
+    fun shutdownDuringQueuedDebounceClearsReprobeSchedulerFlags() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val providerCalls = AtomicInteger()
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { FakeEngine() },
+                connectConfig = DesktopConnectConfig.Disabled,
+                solverFactory = { DesktopJsSolver(denoPath = null) },
+                youtubeSecretsFactory = { FakeSecretStore() },
+                innerTubeFactory = { http, prefs, solver -> FakeYt(http, prefs, solver) },
+                decoderMaskProvider = { providerCalls.incrementAndGet(); fullKinds },
+                decoderAdapterAvailable = { true },
+            )
+            try {
+                assertEquals(1, providerCalls.get())
+                graph.decoderReprobeDebounceMs = 5_000L
+                graph.player.onDecoderFailure!!.invoke(AudioFormat("aac", "mp4", 140, 128, 44_100, "lc"))
+                assertTrue(graph.decoderReprobePending, "decoder failure queues a debounced probe")
+                assertTrue(graph.shutdown())
+                assertFalse(graph.decoderReprobePending, "shutdown during queued debounce must clear scheduler flags")
+                delay(80)
+                assertEquals(1, providerCalls.get(), "cancelled debounce must not probe after shutdown")
+                assertFalse(graph.decoderReprobePending)
+            } finally {
+                runCatching { graph.shutdownBlocking() }
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
 }
