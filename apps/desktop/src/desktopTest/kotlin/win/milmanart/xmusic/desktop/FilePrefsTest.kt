@@ -371,7 +371,7 @@ class FilePrefsTest {
             assertEquals("dark", FilePrefs(file).get("ui.theme"))
             assertFalse(prefs.putDurable("new.marker", "1"))
             assertNull(prefs.get("new.marker"))
-            prefs.writeFailureForTest = false
+            prefs.writeFailureForTest = { false }
             assertTrue(prefs.putDurable("ui.theme", "light"))
             assertEquals("light", FilePrefs(file).get("ui.theme"))
         } finally {

@@ -265,8 +265,9 @@ class AdbTester:
             self.log("WARNING: soft keyboard is visible after tap (nav taps may be obscured)")
         self.assert_process_alive()
 
-    def dismiss_first_run_dialog(self) -> bool:
-        nodes = self.dump_ui("launch")
+    def dismiss_first_run_dialog(self, nodes: list[dict] | None = None) -> bool:
+        if nodes is None:
+            nodes = self.dump_ui("launch")
         all_text = " ".join((n["text"] + " " + n["content-desc"]) for n in nodes)
         if "noise cancelling" not in all_text.casefold() and "шумоподавление" not in all_text.casefold():
             return False
@@ -298,6 +299,10 @@ class AdbTester:
             nodes = self.dump_ui("ready")
             last_nodes = nodes
             if self.dismiss_system_anr_dialog(nodes):
+                continue
+            # A GMS-overlay recovery or a cold-start timing race can present the first-run dialog after the
+            # initial launch step; dismiss it here instead of failing the navigation wait.
+            if self.dismiss_first_run_dialog(nodes):
                 continue
             labels_found = sum(1 for labels in NAV_LABELS.values() if self._find_by_labels(nodes, labels))
             if labels_found >= 3:
