@@ -83,6 +83,7 @@ class DesktopUpdater internal constructor(
     private val smoke: Boolean = false,
     private val afterUpdate: Boolean = false,
     private val env: Map<String, String> = System.getenv(),
+    private val feedPublicKeyHex: String = UpdateFeedResolver.PUBLIC_KEY_HEX,
 ) : UpdateControl, AutoCloseable {
     private data class RuntimeState(
         val target: UpdateInstalledTarget?,
@@ -99,6 +100,7 @@ class DesktopUpdater internal constructor(
         autoDetectInstalled = autoDetectInstalled,
         feedConfig = feedConfig,
         env = env,
+        publicKeyHex = feedPublicKeyHex,
     )
 
     private val stateLock = Any()
@@ -553,6 +555,7 @@ class DesktopUpdater internal constructor(
             autoDetectInstalled: Boolean,
             feedConfig: ResolvedUpdateFeed?,
             env: Map<String, String>,
+            publicKeyHex: String,
         ): RuntimeState {
             if (smoke) {
                 return RuntimeState(target = null, feed = null, invalidOverride = false, usable = false, devBuild = true)
@@ -561,7 +564,7 @@ class DesktopUpdater internal constructor(
             val resolution = if (feedConfig != null) {
                 UpdateFeedResolution.Resolved(feedConfig)
             } else {
-                UpdateFeedResolver.resolve(profileDir, env)
+                UpdateFeedResolver.resolve(profileDir, env, publicKeyHex = publicKeyHex)
             }
             return when (resolution) {
                 is UpdateFeedResolution.InvalidOverride -> RuntimeState(

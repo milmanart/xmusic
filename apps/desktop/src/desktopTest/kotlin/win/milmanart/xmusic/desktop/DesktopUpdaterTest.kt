@@ -386,6 +386,7 @@ class DesktopUpdaterTest {
                 env = emptyMap(),
                 smoke = false,
                 clockMs = { 1_000_000L },
+                feedPublicKeyHex = feed.key.publicKeyHex,
             )
             updater.checkNow(true)
             assertTrue(awaitTrue { !updater.isChecking }, "check should finish")
@@ -410,6 +411,7 @@ class DesktopUpdaterTest {
                 transport = invalidTransport,
                 env = emptyMap(),
                 smoke = false,
+                feedPublicKeyHex = feed.key.publicKeyHex,
             )
             assertIs<FeatureState.Unavailable>(invalid.capabilityState())
             invalid.checkNow(true)
