@@ -200,6 +200,7 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
         spawn(dec_thread_, [this] { decoder_main(); });
         spawn(next_dec_thread_, [this] { decoder_main_worker(true); });
         spawn(eq_thread_, [this] { eq_main(); });
+        spawn(cleanup_thread_, [this] { cleanup_main(); });
     } catch (...) {
         // Roll back already-started joinable workers before rethrowing through xc_engine_create().
         sh_->cancel.store(true, std::memory_order_release);
@@ -232,12 +233,40 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
         }
         test_mixer_gate_cv_.notify_all();
 #endif
+        {
+            std::lock_guard<std::mutex> lk(cleanup_mu_);
+            cleanup_stop_ = true;
+        }
+        cleanup_cv_.notify_all();
         if (dec_thread_.joinable()) dec_thread_.join();
         if (next_dec_thread_.joinable()) next_dec_thread_.join();
         if (eq_thread_.joinable()) eq_thread_.join();
+        if (cleanup_thread_.joinable()) cleanup_thread_.join();
         sh_->set_wake(nullptr);
         throw;
     }
+}
+
+void Engine::cleanup_main() {
+    for (;;) {
+        std::vector<std::shared_ptr<Track>> drop;
+        {
+            std::unique_lock<std::mutex> lk(cleanup_mu_);
+            cleanup_cv_.wait(lk, [this] { return cleanup_stop_ || !cleanup_tracks_.empty(); });
+            drop.swap(cleanup_tracks_);
+            if (drop.empty() && cleanup_stop_) break;
+        }
+        drop.clear();  // potentially blocking Track/join work stays off decoder workers and control mutex
+    }
+}
+
+void Engine::defer_track_release(std::shared_ptr<Track> sp) {
+    if (!sp) return;
+    {
+        std::lock_guard<std::mutex> lk(cleanup_mu_);
+        cleanup_tracks_.push_back(std::move(sp));
+    }
+    cleanup_cv_.notify_one();
 }
 
 Engine::~Engine() {
@@ -276,21 +305,25 @@ Engine::~Engine() {
     if (next_dec_thread_.joinable()) next_dec_thread_.join();
     if (eq_thread_.joinable()) eq_thread_.join();
     std::vector<std::shared_ptr<Track>> drop_held;
-    std::vector<std::shared_ptr<Track>> drop_garbage;
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_locked();
         tap_active_.store(nullptr, std::memory_order_release);
         drop_held.swap(held_);
-        drop_garbage.swap(garbage_);
         sh_->retirer.set_callback_idle(true);
         sh_->callback_idle.store(true, std::memory_order_release);
+        // Retirer lambdas route any retired Track reference to the cleanup queue (never dropping the final
+        // reference on a decoder worker); drain that queue through the cleanup worker before joining it.
         sh_->retirer.collect(&sh_->gen);
     }
-    // Destroy tracks (which join their cancellable preparation workers) outside the control mutex. Two
-    // pre-sized vectors avoid any allocation inside the destructor.
+    {
+        std::lock_guard<std::mutex> lk(cleanup_mu_);
+        cleanup_stop_ = true;
+    }
+    cleanup_cv_.notify_all();
+    if (cleanup_thread_.joinable()) cleanup_thread_.join();
+    // Destroy tracks (which join their cancellable preparation workers) outside the control mutex.
     drop_held.clear();
-    drop_garbage.clear();
     if (ctx_inited_) {
         ma_context_uninit(&ctx_);
         ctx_inited_ = false;
@@ -559,13 +592,17 @@ int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
     if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
     const uint64_t seq = next_cmd_seq_locked();
     for (auto& h : held_) {
-        if (h.get() != t.get() && h->op_role() == kRoleCurrent) h->ctrl_bump_op_generation(seq);
+        // The old current slot is superseded at control publication time. Clearing its role under the new
+        // command identity means a later callback detachment cannot erase a newer assignment to the same
+        // track and any obsolete queued seek/assignment for it is skipped by command-sequence ownership.
+        if (h.get() != t.get() && h->op_role() == kRoleCurrent) h->ctrl_clear_role(kRoleCurrent, seq);
     }
+    uint64_t expected = 0;
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
-        t->ctrl_set_role_position_and_bump(kRoleCurrent, std::max<int64_t>(0, start_sample), seq);
+        expected = t->ctrl_set_role_position_and_bump(kRoleCurrent, std::max<int64_t>(0, start_sample), seq);
     }
-    Command c{Command::SetTrack, t.get(), start_sample, seq};
+    Command c{Command::SetTrack, t.get(), start_sample, seq, expected};
     const int r = send_locked(c);
     sh_->wake();
     return r;
@@ -576,17 +613,20 @@ int Engine::set_next(const std::shared_ptr<Track>& t) {
     if (t && !t->belongs_to(sh_)) return XC_ERR_ARG;  // reject foreign-engine tracks (M4)
     const uint64_t seq = next_cmd_seq_locked();
     for (auto& h : held_) {
-        if (h.get() != t.get() && h->op_role() == kRoleNext) h->ctrl_bump_op_generation(seq);
+        if (h.get() != t.get() && h->op_role() == kRoleNext) h->ctrl_clear_role(kRoleNext, seq);
     }
+    uint64_t expected = 0;
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
         if (t->op_role() != kRoleCurrent) {
-            t->ctrl_set_role_position_and_bump(kRoleNext, 0, seq);
+            expected = t->ctrl_set_role_position_and_bump(kRoleNext, 0, seq);
         } else {
-            t->ctrl_bump_op_generation(seq);
+            // Current/next alias: invalidate in-flight snapshots only. This is cancellation, not a newer
+            // semantic command, so a queued seek's target and ctrl_seq_ ownership stay intact.
+            t->ctrl_bump_op_generation();
         }
     }
-    Command c{Command::SetNext, t.get(), 0, seq};
+    Command c{Command::SetNext, t.get(), 0, seq, expected};
     const int r = send_locked(c);
     sh_->wake();
     return r;
@@ -621,18 +661,20 @@ int Engine::seek(int64_t sample) {
     // Let the decoder and the loader react before the callback picks the command up. Bump the
     // seek/assignment generation so an in-progress local seek/read aborts and stale results are discarded.
     const uint64_t seq = next_cmd_seq_locked();
+    uint64_t expected = 0;
     for (auto& t : held_) {
         const int r = t->op_role();
         if (r == kRoleCurrent) {
             // Coherently version the requested position with the new generation and mark a pending request so
             // an older in-flight render cannot overwrite it before the callback applies the ordered command.
-            t->ctrl_request_seek(std::max<int64_t>(0, sample), seq);
+            expected = t->ctrl_request_seek(std::max<int64_t>(0, sample), seq);
         } else if (r == kRoleNext) {
-            // Current seek invalidates in-flight next-slot work (its stale snapshot can no longer publish/evict).
-            t->ctrl_bump_op_generation(seq);
+            // Current seek invalidates in-flight next-slot work (its stale snapshot can no longer publish/evict)
+            // without superseding that next-slot assignment's command ownership.
+            t->ctrl_bump_op_generation();
         }
     }
-    Command c{Command::Seek, nullptr, sample, seq};
+    Command c{Command::Seek, nullptr, sample, seq, expected};
     const int r = send_locked(c);
     sh_->wake();
     return r;
@@ -644,7 +686,7 @@ void Engine::set_vocal_off(bool on) {
     send_locked(c);
 }
 
-bool Engine::apply(const Command& c) {
+bool Engine::apply(const Command& c, bool callback_context) {
     auto step = [this](float ms) { return ms <= 0.f ? 1.f : 1.f / (ms * static_cast<float>(sample_rate_) / 1000.f); };
     const int64_t xf_frames = static_cast<int64_t>(kSeekFadeMs) * sample_rate_ / 1000;
     const int64_t start_ahead = kStartAheadMs * sample_rate_ / 1000;
@@ -666,17 +708,23 @@ bool Engine::apply(const Command& c) {
     };
     switch (c.kind) {
         case Command::SetTrack: {
-            // Apply ordered track-token transitions first; a bounded-CAS Retry leaves CbState untouched so the
-            // command stays at the ring front and is retried by the next callback.
-            if (cb_.cur && cb_.cur != c.track) {
-                const TrackOpResult r = (cb_.cur != cb_.next) ? cb_.cur->cb_clear_role(kRoleNone, c.seq)
-                                                              : cb_.cur->cb_bump_generation(c.seq);
-                if (r == TrackOpResult::Retry) return false;
-            }
+            // The control side already cleared the old slot's role under this command's identity; the
+            // callback only validates/commits the target assignment. A bounded-CAS Retry leaves CbState
+            // untouched so the command stays at the ring front and is retried by the next callback.
             int64_t assigned = std::max<int64_t>(0, c.value);
             if (c.track) {
-                const TrackOpResult r = c.track->cb_assign_current(c.seq, assigned, &assigned);
+                const TrackOpResult r =
+                    c.track->cb_assign_current(c.seq, c.expected_token, assigned, &assigned);
                 if (r == TrackOpResult::Retry) return false;
+                if (r == TrackOpResult::Skipped && c.track->op_role() != kRoleCurrent) {
+                    // A newer control assignment/clear superseded this track before its command ran. Leave
+                    // the current callback state to the newer command in the ring.
+                    if (cb_.next == c.track) cb_.next = nullptr;
+                    return true;
+                }
+                // If Skipped while the track still owns kRoleCurrent, a newer seek superseded only the
+                // assigned position; cb_assign_current returned the packed token's authoritative position
+                // and we still establish the current slot/role for the final assignment.
             }
             eq_reset_req_.fetch_add(1, std::memory_order_release);
             tail_out(cb_.cur);
@@ -707,15 +755,25 @@ bool Engine::apply(const Command& c) {
             return true;
         }
         case Command::SetNext: {
-            if (cb_.next && cb_.next != cb_.cur && cb_.next != c.track) {
-                if (cb_.next->cb_clear_role(kRoleNone, c.seq) == TrackOpResult::Retry) return false;
-            } else if (cb_.next && cb_.next != c.track) {
-                if (cb_.next->cb_bump_generation(c.seq) == TrackOpResult::Retry) return false;
+            // Old next-slot roles were cleared at control publication time with this command's identity.
+            if (!c.track) {
+                cb_.next = nullptr;
+                return true;
             }
-            if (c.track && c.track != cb_.cur) {
-                if (c.track->cb_set_role_position(kRoleNext, 0, c.seq) == TrackOpResult::Retry) return false;
+            if (c.track == cb_.cur) {
+                // Explicit current/next aliasing: never let the current track also occupy the next slot
+                // (gapless promotion would promote and then detach the same object).
+                cb_.next = nullptr;
+                return true;
             }
-            cb_.next = c.track;
+            const TrackOpResult r =
+                c.track->cb_set_role_position(kRoleNext, 0, c.seq, c.expected_token);
+            if (r == TrackOpResult::Retry) return false;
+            if (c.track->op_role() == kRoleNext) {
+                cb_.next = c.track;
+            } else {
+                if (cb_.next && cb_.next->op_role() != kRoleNext) cb_.next = nullptr;
+            }
             return true;
         }
         case Command::Play:
@@ -736,8 +794,8 @@ bool Engine::apply(const Command& c) {
         case Command::Seek: {
             if (!cb_.cur) return true;
             int64_t target = 0;
-            const TrackOpResult sr =
-                cb_.cur->cb_apply_seek(c.seq, std::max<int64_t>(0, c.value), &target);
+            const TrackOpResult sr = cb_.cur->cb_apply_seek(c.seq, c.expected_token,
+                                                            std::max<int64_t>(0, c.value), &target);
             if (sr == TrackOpResult::Retry) return false;
             if (sr == TrackOpResult::Skipped) return true;  // a newer control request owns the token
             eq_reset_req_.fetch_add(1, std::memory_order_release);
@@ -752,7 +810,10 @@ bool Engine::apply(const Command& c) {
             cb_.host_on = false;
             cb_.host_mix = 0.f;
             const int64_t need = std::min(start_ahead, std::max<int64_t>(0, end - target));
-            if (audible && cb_.cur->orig.ready_run(target, need) >= need) {
+            const bool ready_ahead =
+                callback_context ? (cb_.cur->orig.ready_run(target, need) >= need)
+                                 : (cb_.cur->orig.ready_run_locked(target, need) >= need);
+            if (audible && ready_ahead) {
                 // Into decoded audio: instant, a 15 ms crossfade from the old position.
                 cb_.waiting = false;
             } else {
@@ -774,7 +835,7 @@ bool Engine::apply(const Command& c) {
 }
 
 void Engine::apply_blocking(const Command& c) {
-    while (!apply(c)) {
+    while (!apply(c, false)) {
         std::this_thread::yield();
     }
 }
@@ -1345,7 +1406,7 @@ void Engine::render_mixer(float* out, uint32_t frames) {
     Command c;
     uint64_t napplied = 0;
     while (cmds_.peek(&c)) {
-        if (!apply(c)) break;  // bounded-CAS contention: retry the same command next callback
+        if (!apply(c, true)) break;  // bounded-CAS contention: retry the same command next callback
         Command consumed;
         cmds_.pop(&consumed);
         ++napplied;
@@ -1436,13 +1497,18 @@ void Engine::render_mixer(float* out, uint32_t frames) {
         const int64_t end = t->end_samples.load(std::memory_order_acquire);
         if (cb_.cursor >= end) {
             Track* nx = cb_.next;
+            if (nx == t) {
+                // Defensive current/next aliasing: a track can never promote into itself.
+                cb_.next = nullptr;
+                nx = nullptr;
+            }
             if (nx && cb_.state == XC_PLAYING) {
                 // Acquire readiness first, then read the positive declared end: Track publishes metadata/end
                 // before ready with release ordering, so an unready track must never compute a zero head and
                 // be promoted without any decodable PCM.
                 int64_t nx_end = 0;
                 bool promotable = false;
-                if (nx->ready.load(std::memory_order_acquire)) {
+                if (nx->op_role() == kRoleNext && nx->ready.load(std::memory_order_acquire)) {
                     nx_end = nx->end_samples.load(std::memory_order_acquire);
                     if (nx_end > 0) {
                         const int64_t head = std::min(ms(kStartAheadMs), nx_end);
@@ -1450,15 +1516,28 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                     }
                 }
                 if (promotable) {
-                    // Gapless promotion is callback-owned and lock-free: transition the next token first,
-                    // then detach the finished current token, both with bounded atomic CAS (no blocking lock).
-                    int64_t promoted_cursor = 0;
-                    const TrackOpResult pr = nx->cb_promote_current(&promoted_cursor);
-                    if (pr == TrackOpResult::Retry) {
+                    // Gapless promotion is callback-owned and lock-free: detach the finished current token
+                    // (only if it still owns the exact assignment generation captured here), then promote
+                    // the next token. A pending control seek on the outgoing current follows the promoted
+                    // current token so its queued Seek command still owns/applies to the new current slot.
+                    const uint64_t current_gen = t->op_generation();
+                    const uint64_t inherit_seq = t->ctrl_owner_seq();
+                    // Only carry a pending control request forward if it is newer than the next slot's
+                    // current command ownership (never regress ctrl_seq_ backwards across promotion).
+                    const bool inherit_pending = t->op_pending() && inherit_seq >= nx->ctrl_owner_seq();
+                    const int64_t inherit_pos = t->op_position();
+                    const TrackOpResult dr = t->cb_detach_promoted(current_gen);
+                    if (dr != TrackOpResult::Applied) {
                         set_buffering(true, nx);
                         break;
                     }
-                    t->cb_detach_promoted();
+                    int64_t promoted_cursor = 0;
+                    const TrackOpResult pr =
+                        nx->cb_promote_current(inherit_pending, inherit_pos, inherit_seq, &promoted_cursor);
+                    if (pr != TrackOpResult::Applied) {
+                        set_buffering(true, nx);
+                        break;
+                    }
                     cb_.cur = nx;
                     cb_.next = nullptr;
                     cb_.cursor = promoted_cursor;
@@ -1923,8 +2002,11 @@ void Engine::housekeeping_locked_at(int64_t now) {
         }
         std::shared_ptr<Track> sp = *it;
         sp->set_role_and_bump(kRoleNone);
-        sh_->retirer.retire([sp] {}, gen);  // the callback may still hold the raw pointer for a moment
-        garbage_.push_back(std::move(sp));  // destroy/join its preparation worker outside mu_
+        // Keep the track alive through the callback grace period, then route the release to the cleanup
+        // worker instead of dropping a possibly final reference on a decoder worker (which would join a
+        // blocked preparation thread there and starve current playback).
+        sh_->retirer.retire([this, sp]() mutable { defer_track_release(std::move(sp)); }, gen);
+        defer_track_release(std::move(sp));
         it = held_.erase(it);
     }
 }
@@ -1947,7 +2029,6 @@ void Engine::decoder_main_worker(bool next_worker) {
         try {
             const uint64_t wake_seen = dec_wake_seq_.load(std::memory_order_acquire);
             std::vector<std::shared_ptr<Track>> tracks;
-            std::vector<std::shared_ptr<Track>> garbage;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!next_worker) {
@@ -1962,10 +2043,7 @@ void Engine::decoder_main_worker(bool next_worker) {
                     // decoded by independent workers so slow next-slot I/O cannot stall current playback.
                     if (t->op_role() == want_role) tracks.push_back(t);
                 }
-                garbage.swap(garbage_);
             }
-            // Retire/join preparation workers outside the control mutex.
-            garbage.clear();
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
             if (test_worker_mta_failed_.load(std::memory_order_acquire)) worker_failed = true;
 #endif
@@ -2071,7 +2149,17 @@ void Engine::decoder_main_worker(bool next_worker) {
                 }
             }
             sh_->retirer.collect(&sh_->gen);
-            tracks.clear();
+            if (!tracks.empty()) {
+                // Any local reference to a track already retired from held_ is handed to the cleanup worker
+                // so this decoder worker can never drop the final reference and join its prep thread here.
+                std::lock_guard<std::mutex> lk(mu_);
+                for (auto& t : tracks) {
+                    if (std::find(held_.begin(), held_.end(), t) == held_.end()) {
+                        defer_track_release(std::move(t));
+                    }
+                }
+                tracks.clear();  // remaining refs are still owned by held_
+            }
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
             {
                 std::lock_guard<std::mutex> pass_lk(test_worker_gate_mu_);
@@ -2156,13 +2244,8 @@ void Engine::test_set_pub_playing(bool silent) {
 }
 
 void Engine::test_run_housekeeping_at(int64_t fake_now_ms) {
-    std::vector<std::shared_ptr<Track>> garbage;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        housekeeping_locked_at(fake_now_ms);
-        garbage.swap(garbage_);
-    }
-    garbage.clear();
+    std::lock_guard<std::mutex> lk(mu_);
+    housekeeping_locked_at(fake_now_ms);
 }
 
 void Engine::test_set_fake_latency_base_ms(int32_t ms) {

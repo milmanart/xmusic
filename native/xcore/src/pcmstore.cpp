@@ -22,6 +22,9 @@ std::atomic<bool> g_retirer_collect_gate_release{true};
 std::atomic<bool> g_read_ready_gate_armed{false};
 std::atomic<bool> g_read_ready_gate_entered{false};
 std::atomic<bool> g_read_ready_gate_release{true};
+std::atomic<bool> g_ready_run_gate_armed{false};
+std::atomic<bool> g_ready_run_gate_entered{false};
+std::atomic<bool> g_ready_run_gate_release{true};
 }  // namespace
 void retirer_test_collect_gate_arm(bool on) {
     g_retirer_collect_gate_entered.store(false, std::memory_order_relaxed);
@@ -49,6 +52,25 @@ void retirer_test_collect_gate_reach() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     g_retirer_collect_gate_entered.store(false, std::memory_order_release);
+}
+void pcmstore_test_ready_run_gate_arm(bool on) {
+    g_ready_run_gate_entered.store(false, std::memory_order_relaxed);
+    g_ready_run_gate_release.store(!on, std::memory_order_release);
+    g_ready_run_gate_armed.store(on, std::memory_order_release);
+}
+bool pcmstore_test_ready_run_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_ready_run_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void pcmstore_test_ready_run_gate_release() {
+    g_ready_run_gate_release.store(true, std::memory_order_release);
+}
+bool pcmstore_test_ready_run_gate_entered() {
+    return g_ready_run_gate_entered.load(std::memory_order_acquire);
 }
 void pcmstore_test_read_ready_gate_arm(bool on) {
     g_read_ready_gate_entered.store(false, std::memory_order_relaxed);
@@ -78,10 +100,19 @@ void pcmstore_test_read_ready_gate_reach() {
     }
     g_read_ready_gate_entered.store(false, std::memory_order_release);
 }
+void pcmstore_test_ready_run_gate_reach() {
+    if (!g_ready_run_gate_armed.exchange(false, std::memory_order_acq_rel)) return;
+    g_ready_run_gate_entered.store(true, std::memory_order_release);
+    while (!g_ready_run_gate_release.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_ready_run_gate_entered.store(false, std::memory_order_release);
+}
 }  // namespace
 #else
 namespace {
 inline void pcmstore_test_read_ready_gate_reach() {}
+inline void pcmstore_test_ready_run_gate_reach() {}
 }  // namespace
 #endif
 
@@ -251,7 +282,7 @@ bool PcmStore::read_if_ready(int64_t pos, int64_t frames, int16_t* dst) {
     return true;
 }
 
-int64_t PcmStore::ready_run(int64_t pos, int64_t max) const {
+int64_t PcmStore::ready_run_impl(int64_t pos, int64_t max, bool gate) const {
     if (pos < 0 || max <= 0 || !inited_.load(std::memory_order_acquire)) return 0;
     int64_t n = 0;
     while (n < max) {
@@ -261,10 +292,18 @@ int64_t PcmStore::ready_run(int64_t pos, int64_t max) const {
         const size_t bit = static_cast<size_t>(blk % kBlocksPerPage);
         Page* page = pages_[page_idx].load(std::memory_order_acquire);
         if (!page) break;
+        if (gate) pcmstore_test_ready_run_gate_reach();
         if ((page->ready_mask.load(std::memory_order_acquire) & (1ull << bit)) == 0) break;
         n = std::min<int64_t>(max, (blk + 1) * kBlock - pos);
     }
     return n;
+}
+
+int64_t PcmStore::ready_run(int64_t pos, int64_t max) const { return ready_run_impl(pos, max, true); }
+
+int64_t PcmStore::ready_run_locked(int64_t pos, int64_t max) const {
+    std::lock_guard<std::mutex> lk(wmu_);
+    return ready_run_impl(pos, max, false);
 }
 
 int64_t PcmStore::read_ready_impl(int64_t pos, int64_t max, int16_t* dst, bool gate) const {

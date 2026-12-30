@@ -57,6 +57,7 @@ std::atomic<int64_t> g_test_vorbis_reads{0};
 std::atomic<int64_t> g_test_ogg_pages_loaded{0};
 std::atomic<int64_t> g_test_stale_discards{0};
 std::atomic<int64_t> g_test_miniaudio_hidden_failures{0};
+std::atomic<int64_t> g_test_tracks_destroy_started{0};
 std::atomic<int64_t> g_test_tracks_destroyed{0};
 std::atomic<bool> g_test_prepare_gate_armed{false};
 std::atomic<bool> g_test_prepare_gate_entered{false};
@@ -201,6 +202,7 @@ void reset_stats() {
     g_test_ogg_pages_loaded.store(0, std::memory_order_relaxed);
     g_test_stale_discards.store(0, std::memory_order_relaxed);
     g_test_miniaudio_hidden_failures.store(0, std::memory_order_relaxed);
+    g_test_tracks_destroy_started.store(0, std::memory_order_relaxed);
     g_test_tracks_destroyed.store(0, std::memory_order_relaxed);
     g_test_prepare_gate_armed.store(false, std::memory_order_relaxed);
     g_test_prepare_gate_entered.store(false, std::memory_order_relaxed);
@@ -255,6 +257,10 @@ int64_t vorbis_reads() { return g_test_vorbis_reads.load(std::memory_order_relax
 int64_t ogg_pages_loaded() { return g_test_ogg_pages_loaded.load(std::memory_order_relaxed); }
 int64_t stale_discards() { return g_test_stale_discards.load(std::memory_order_relaxed); }
 int64_t miniaudio_hidden_failures() { return g_test_miniaudio_hidden_failures.load(std::memory_order_relaxed); }
+void count_track_destroy_started() {
+    g_test_tracks_destroy_started.fetch_add(1, std::memory_order_relaxed);
+}
+int64_t tracks_destroy_started() { return g_test_tracks_destroy_started.load(std::memory_order_relaxed); }
 void count_track_destroyed() { g_test_tracks_destroyed.fetch_add(1, std::memory_order_relaxed); }
 int64_t tracks_destroyed() { return g_test_tracks_destroyed.load(std::memory_order_relaxed); }
 void prepare_gate_arm(bool on) {
@@ -519,6 +525,10 @@ struct OverlappedOp {
 // Resources (OVERLAPPED, destination buffer, event, pinned reader handle) are retained until the kernel
 // operation actually completes; engine destruction never waits for a delayed completion. The object and
 // thread are intentionally process-lifetime (never destroyed/joined from a static destructor or DLL teardown).
+// The containing module is pinned with GET_MODULE_HANDLE_EX_FLAG_PIN before the thread starts, so the host's
+// DLL unload cannot tear the module down while the permanent reaper thread is still executing its code.
+const wchar_t kReaperModuleAnchor = 0;
+
 class OverlappedReaper {
 public:
     OverlappedReaper() = default;
@@ -533,6 +543,14 @@ public:
         try {
             std::lock_guard<std::mutex> lk(start_mu_);
             if (started_.load(std::memory_order_acquire)) return true;
+            if (!module_pinned_) {
+                HMODULE pinned = nullptr;
+                if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                        &kReaperModuleAnchor, &pinned)) {
+                    return false;
+                }
+                module_pinned_ = true;
+            }
             thread_ = std::thread(&OverlappedReaper::run, this);
             started_.store(true, std::memory_order_release);
             return true;
@@ -552,7 +570,9 @@ public:
 
 private:
     void run() noexcept {
+        int idle_rounds = 0;
         for (;;) {
+            const bool had_incoming = incoming_.load(std::memory_order_acquire) != nullptr;
             OverlappedOp* in = incoming_.exchange(nullptr, std::memory_order_acq_rel);
             while (in != nullptr) {
                 OverlappedOp* nx = in->next;
@@ -573,14 +593,25 @@ private:
                     pp = &op->next;
                 }
             }
+            const bool completed = done != nullptr;
             while (done != nullptr) {
                 OverlappedOp* op = done;
                 done = op->next;
                 finish(*op);
                 delete op;
             }
+            if (completed || had_incoming) {
+                idle_rounds = 0;
+            }
             if (active_ == nullptr && incoming_.load(std::memory_order_acquire) == nullptr) {
+                idle_rounds = 0;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            } else if (!completed) {
+                // Bounded polling backoff when a scan makes no progress (active operations are still
+                // pending): prevents a delayed/stuck kernel completion from burning a full CPU core.
+                const int wait_ms = 1 << std::min(idle_rounds, 3);
+                if (idle_rounds < 4) ++idle_rounds;
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
             }
         }
     }
@@ -620,6 +651,7 @@ private:
     }
 
     std::atomic<bool> started_{false};
+    bool module_pinned_ = false;
     std::mutex start_mu_;
     std::thread thread_;  // intentionally never joined: leaked process-lifetime reaper
     std::atomic<OverlappedOp*> incoming_{nullptr};
