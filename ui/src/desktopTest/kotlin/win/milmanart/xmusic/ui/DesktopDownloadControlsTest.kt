@@ -543,6 +543,56 @@ class DesktopDownloadControlsTest {
     }
 
     @Test
+    fun delayedOnGrantStillAcceptsOffClickWhileEffectiveConsentIsFalse() {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            runDesktopComposeUiTest(width = 900, height = 1800) {
+                val fallbackCalls = mutableListOf<Boolean>()
+                var folder by mutableStateOf(
+                    DesktopFolderActions(
+                        choose = {},
+                        clear = {},
+                        rescan = {},
+                        setNetworkFallback = { fallbackCalls.add(it) },
+                        name = "Музыка",
+                        status = FolderStatus.READY,
+                        networkFallback = false,
+                        networkFallbackRequested = false,
+                    ),
+                )
+                val fake = newFake()
+                setContent {
+                    DownloadTestTheme {
+                        Box(Modifier.fillMaxSize()) {
+                            DesktopDownloadSettings(fake, folder = folder)
+                        }
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Вкл").performClick()
+                waitForIdle()
+                assertEquals(listOf(true), fallbackCalls)
+
+                // Pending grant: requested is On, durable/effective consent is still Off.
+                runOnUiThread {
+                    folder = folder.copy(networkFallbackRequested = true, networkFallback = false)
+                }
+                waitForIdle()
+                onNodeWithText("Выкл").performClick()
+                waitForIdle()
+                assertEquals(
+                    listOf(true, false),
+                    fallbackCalls,
+                    "Off must be accepted against the requested pending grant, not compared to effective consent",
+                )
+            }
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
     fun nullDesktopKeepsLegacyWholeGbSettings() {
         val previous = Lang.current
         Lang.set("ru")

@@ -16,6 +16,9 @@ enum class SaveIssue { NO_MATCH, AMBIGUOUS, UNSUPPORTED, RUNTIME, INVALID, SPACE
 data class FolderState(
     val name: String? = null,
     val status: FolderStatus = FolderStatus.NONE,
+    /** Effective hybrid consent (network routing may use the fallback only while this is true). */
     val networkFallback: Boolean = false,
     val issue: SaveIssue? = null,
+    /** Last requested hybrid consent, including a grant still awaiting durable persistence. */
+    val networkFallbackRequested: Boolean = networkFallback,
 )

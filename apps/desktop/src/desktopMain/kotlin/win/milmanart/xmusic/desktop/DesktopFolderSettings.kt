@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.desktop
 
 import win.milmanart.xmusic.tr
+import win.milmanart.xmusic.xlog
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -11,7 +12,10 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.prefs.Preferences
 
 internal enum class FolderSettingsError {
     SAVED_BLOB_UNREADABLE,
@@ -19,6 +23,49 @@ internal enum class FolderSettingsError {
     PROTECT_FAILED,
     WRITE_FAILED,
     CLEAR_FAILED,
+}
+
+/**
+ * Independent persistence seam for consent revocation (outside the profile directory). The default uses the
+ * JVM user-preferences store (Windows registry / user home), so a read-only or full profile directory cannot
+ * make both the prefs write and the profile-local tombstone vanish without a durable revocation.
+ */
+internal interface FolderRevocationPersistence {
+    fun isRevoked(profileKey: String): Boolean
+    fun markRevoked(profileKey: String): Boolean
+    fun clearRevoked(profileKey: String): Boolean
+}
+
+internal object PreferencesFolderRevocationPersistence : FolderRevocationPersistence {
+    private const val NODE = "xmusic-folder-consent-revoked"
+
+    private fun node(): Preferences = Preferences.userRoot().node(NODE)
+
+    override fun isRevoked(profileKey: String): Boolean = runCatching {
+        node().get(profileKey, "0") == "1"
+    }.getOrDefault(true)
+
+    override fun markRevoked(profileKey: String): Boolean = runCatching {
+        val n = node()
+        n.put(profileKey, "1")
+        runCatching { n.flush() }
+        n.get(profileKey, "0") == "1"
+    }.getOrDefault(false)
+
+    override fun clearRevoked(profileKey: String): Boolean = runCatching {
+        val n = node()
+        n.remove(profileKey)
+        runCatching { n.flush() }
+        n.get(profileKey, "0") != "1"
+    }.getOrDefault(false)
+}
+
+/** Session-lifetime durable invalidation: survives recreating settings/prefs objects in this process even if all disk writes fail. */
+internal object FolderConsentSessionRevocations {
+    private val revoked = ConcurrentHashMap.newKeySet<String>()
+    fun mark(profileKey: String) { revoked.add(profileKey) }
+    fun clear(profileKey: String) { revoked.remove(profileKey) }
+    fun isRevoked(profileKey: String): Boolean = profileKey in revoked
 }
 
 /**
@@ -33,9 +80,16 @@ internal enum class FolderSettingsError {
 internal class DesktopFolderSettings(
     private val prefs: FilePrefs,
     private val protector: SecretProtector,
+    private val independentRevocation: FolderRevocationPersistence = PreferencesFolderRevocationPersistence,
+    private val access: MusicFileSystem = WindowsMusicFileAccess(),
 ) {
     private val lock = Any()
-    private val access = WindowsMusicFileAccess()
+    private val profileKey: String = prefs.file.toAbsolutePath().normalize().toString()
+    private val preferenceKey: String = MessageDigest.getInstance("SHA-256")
+        .digest(profileKey.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    /** Test seam: force the profile-local tombstone write to fail (for simultaneous-failure regression tests). */
+    @Volatile internal var revocationMarkerFailureForTest: (() -> Boolean)? = null
     /**
      * Durable fail-closed revocation tombstone kept beside prefs.json. A failed withdrawal writes this marker
      * independently of [FilePrefs] so a restart cannot restore an old hybrid grant even while prefs writes keep
@@ -188,19 +242,20 @@ internal class DesktopFolderSettings(
                 message = saveFailedMessage(),
             )
         }
-        if (networkValue == "1" && !clearDurableRevocationLocked()) {
-            // The prefs write alone cannot authorize consent while the durable tombstone remains: restore "0"
-            // best-effort, keep the marker fail-closed, and report failure instead of a phantom success.
+        if (networkValue == "1" && !clearDurableRevocationsLocked()) {
+            // The prefs write alone cannot authorize consent while a durable revocation remains: restore "0"
+            // best-effort, keep revocation fail-closed, and report failure instead of a phantom success.
             runCatching { prefs.putBatch(mapOf(KEY_NETWORK to "0")) }
             prefs.stageFailClosed(KEY_NETWORK, "0")
             fallbackRevokedInMemory = true
+            writeDurableRevocationLocked()
             lastErrorValue = FolderSettingsError.WRITE_FAILED
             noticeValue = saveFailedMessage()
             return false
         }
         if (networkValue == "0") {
-            // A durable "0" wins regardless of any stale tombstone; clear it best-effort for later grants.
-            clearDurableRevocationLocked()
+            // A durable "0" wins regardless of any stale revocation; clear all layers best-effort for later grants.
+            clearDurableRevocationsLocked()
         }
         sessionOnlyFlag = false
         sessionConfig = null
@@ -232,6 +287,7 @@ internal class DesktopFolderSettings(
             // fail closed so a later load cannot resurrect the in-memory grant.
             failClosedSession()
             fallbackRevokedInMemory = true
+            FolderConsentSessionRevocations.mark(profileKey)
             lastErrorValue = null
             noticeValue = null
             return true
@@ -253,14 +309,14 @@ internal class DesktopFolderSettings(
         if (wrote) {
             failClosedSession()
             fallbackRevokedInMemory = false
-            // "0" is already durable; clearing any older tombstone is best-effort and cannot re-enable consent.
-            clearDurableRevocationLocked()
+            // "0" is already durable; clearing older revocation layers is best-effort and cannot re-enable consent.
+            clearDurableRevocationsLocked()
             lastErrorValue = null
             noticeValue = null
             return true
         }
         // Keep the durable prefs value untouched in memory, queue a fail-closed revocation for the next flush AND
-        // write a separate durable tombstone so a restart before any successful flush stays revoked.
+        // persist revocation independently: profile-local tombstone, independent user store and session invalidation.
         prefs.stageFailClosed(KEY_NETWORK, "0")
         failClosedSession()
         fallbackRevokedInMemory = true
@@ -271,6 +327,9 @@ internal class DesktopFolderSettings(
     }
 
     private fun hasDurableRevocationLocked(): Boolean {
+        if (FolderConsentSessionRevocations.isRevoked(profileKey)) return true
+        val independent = runCatching { independentRevocation.isRevoked(preferenceKey) }.getOrDefault(true)
+        if (independent) return true
         return try {
             val exists = Files.exists(revocationMarker)
             if (exists) true else !Files.notExists(revocationMarker)
@@ -280,6 +339,18 @@ internal class DesktopFolderSettings(
     }
 
     private fun writeDurableRevocationLocked(): Boolean {
+        // Session invalidation is always recorded first so same-process restart stays revoked even if both disk writes fail.
+        FolderConsentSessionRevocations.mark(profileKey)
+        val markerOk = writeRevocationMarkerFileLocked()
+        val independentOk = runCatching { independentRevocation.markRevoked(preferenceKey) }.getOrDefault(false)
+        if (!markerOk && !independentOk) {
+            xlog("folders: revocation marker and independent store both failed; session invalidation active")
+        }
+        return markerOk || independentOk
+    }
+
+    private fun writeRevocationMarkerFileLocked(): Boolean {
+        if (runCatching { revocationMarkerFailureForTest?.invoke() == true }.getOrDefault(false)) return false
         var tmp: Path? = null
         return try {
             val target = revocationMarker
@@ -307,8 +378,8 @@ internal class DesktopFolderSettings(
         }
     }
 
-    private fun clearDurableRevocationLocked(): Boolean {
-        return try {
+    private fun clearDurableRevocationsLocked(): Boolean {
+        val markerOk = try {
             if (!Files.exists(revocationMarker, LinkOption.NOFOLLOW_LINKS) && !Files.exists(revocationMarker)) {
                 true
             } else {
@@ -318,6 +389,12 @@ internal class DesktopFolderSettings(
         } catch (_: Throwable) {
             false
         }
+        val independentOk = runCatching { independentRevocation.clearRevoked(preferenceKey) }.getOrDefault(false)
+        if (markerOk && independentOk) {
+            FolderConsentSessionRevocations.clear(profileKey)
+            return true
+        }
+        return false
     }
 
     /** Failure to persist a change for an already durable root: keep it usable, surface the error, fail closed. */
@@ -351,7 +428,7 @@ internal class DesktopFolderSettings(
             blockedInMemory = false
             clearFailedBlocked = false
             fallbackRevokedInMemory = false
-            clearDurableRevocationLocked()
+            clearDurableRevocationsLocked()
             lastErrorValue = null
             noticeValue = null
             return true
@@ -487,5 +564,10 @@ internal class DesktopFolderSettings(
         const val MAX_BLOB_BYTES = 64 * 1024
         val ENTROPY: ByteArray = ENTROPY_TEXT.toByteArray(Charsets.UTF_8)
         private val REVOCATION_MARKER_BYTES: ByteArray = "revoked\n".toByteArray(Charsets.UTF_8)
+
+        /** Test hook: clears in-process session invalidation to simulate an actual new process for independent-store tests. */
+        internal fun clearSessionRevocationsForTest(prefsFile: Path) {
+            FolderConsentSessionRevocations.clear(prefsFile.toAbsolutePath().normalize().toString())
+        }
     }
 }

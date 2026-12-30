@@ -167,6 +167,18 @@ class DesktopDownloads internal constructor(
         createCachedAudioTrack(engine, file, bytes, kind)
     },
     cacheAccess: DesktopCacheAccess? = null,
+    /**
+     * Production detailed-download adapter with an authorization callback checked immediately before every
+     * resolution, refresh and HTTP range request. Test doubles keep using [downloadDetailed] unchanged.
+     */
+    private val downloadDetailedAuthorized: (suspend (
+        videoId: String,
+        quality: Quality,
+        maxBytes: Long,
+        exclude: Set<FileIdentity>,
+        authorize: () -> Boolean,
+        write: (ByteArray, Int) -> Unit,
+    ) -> DownloadedStream?)? = null,
 ) : Downloads, AutoCloseable {
     val directory: Path = profileDir.toAbsolutePath().normalize().resolve(DOWNLOADS_DIR_NAME)
     private val cache: DesktopCacheAccess = cacheAccess ?: DesktopCacheAccess(directory)
@@ -247,7 +259,9 @@ class DesktopDownloads internal constructor(
     private val initialized = CompletableDeferred<Boolean>()
 
     @Volatile private var activeMask: Int = runCatching { maskProvider() }.getOrDefault(WEBM_OPUS)
-    private val useLegacyWebmValidation: Boolean = legacyWebmOnly || (downloadDetailed == null && cachedProbe == null)
+    private val useLegacyWebmValidation: Boolean =
+        legacyWebmOnly ||
+            (downloadDetailed == null && downloadDetailedAuthorized == null && cachedProbe == null)
     @Volatile private var closed = false
     private var db = DesktopDownloadIndex()
 
@@ -406,6 +420,7 @@ class DesktopDownloads internal constructor(
         val rootGen: Long,
         val root: Path?,
         val fallbackRevision: Long,
+        val indexGeneration: Long?,
     )
 
     private class FolderSettingsTicket(
@@ -600,8 +615,10 @@ class DesktopDownloads internal constructor(
             folderScanRootGeneration = -1L
             folderActiveScanGeneration = -1L
             folderRoot = null
-            folderBlockedNoNetwork = false
+            // Keep network routing blocked while clear persistence is pending; unlock only after commit succeeds.
+            folderBlockedNoNetwork = folderSettings != null
             folderNetworkFallback = false
+            folderFallbackRequested = false
             folderDisplayName = null
             folderStatus = FolderStatus.NONE
             folderIssue = null
@@ -630,13 +647,18 @@ class DesktopDownloads internal constructor(
                 // An obsolete clear job must never erase a subsequently selected folder's persisted configuration.
                 if (!stillClear) return@withFolderSettingsTurn
                 val ok = try { settings.clear() } catch (_: Throwable) { false }
-                if (!ok || settings.blocked) {
-                    synchronized(handleLock) {
-                        if (rootGeneration == gen && !closed && folderRoot == null) {
+                synchronized(handleLock) {
+                    if (rootGeneration == gen && !closed && folderRoot == null) {
+                        if (ok && !settings.blocked) {
+                            folderBlockedNoNetwork = false
+                            folderStatus = FolderStatus.NONE
+                            folderIssue = null
+                        } else {
+                            folderBlockedNoNetwork = true
                             folderStatus = FolderStatus.BLOCKED
                             folderIssue = null
-                            publishFolderStateLocked()
                         }
+                        publishFolderStateLocked()
                     }
                 }
             }
@@ -678,6 +700,7 @@ class DesktopDownloads internal constructor(
             if (expectedGeneration != null && rootGeneration != expectedGeneration) return null
             val current = folderRoot ?: return null
             if (folderBlockedNoNetwork || folderStatus == FolderStatus.BLOCKED) return null
+            if (enabled && folderStatus == FolderStatus.UNAVAILABLE) return null
             root = current
             gen = rootGeneration
             rev = ++folderFallbackRevision
@@ -954,25 +977,27 @@ class DesktopDownloads internal constructor(
                 return@withFolderSettingsTurn
             }
             val cfgRoot = loaded.root
+            val cfgMatchesRequested = cfgRoot != null && FolderPathPolicy.samePath(cfgRoot, requested)
             if (saved) {
-                if (cfgRoot == null) {
+                if (!cfgMatchesRequested) {
                     failFolderSetup(gen, scanGen, blocked = false, issue = SaveIssue.INVALID, rootOverride = requested)
                     return@withFolderSettingsTurn
                 }
                 effectiveRoot = cfgRoot
                 effectiveFallback = desiredFallback && loaded.allowNetwork
                 setupOk = true
-            } else if (settings.sessionOnly && cfgRoot != null) {
+            } else if (settings.sessionOnly && cfgMatchesRequested) {
                 // Protect/write failure permits session-only use; the chosen folder stays active for this process.
                 // Hybrid consent is never enabled from an uncommitted (session-only) write.
                 effectiveRoot = cfgRoot
                 effectiveFallback = false
                 setupOk = true
-            } else if (cfgRoot != null && FolderPathPolicy.samePath(cfgRoot, requested)) {
+            } else if (cfgMatchesRequested) {
                 effectiveRoot = cfgRoot
                 effectiveFallback = false
                 setupOk = true
             } else {
+                // A failed replacement must never reactivate a previous session-only folder under the new generation.
                 failFolderSetup(gen, scanGen, blocked = false, issue = SaveIssue.INVALID, rootOverride = requested)
                 return@withFolderSettingsTurn
             }
@@ -1014,6 +1039,7 @@ class DesktopDownloads internal constructor(
             }
             folderNetworkFallback = false
             folderFallbackRequested = false
+            folderFallbackRevision++
             folderIndex = null
             folderIndexAtMono = 0L
             folderIndexRootGeneration = -1L
@@ -1074,6 +1100,7 @@ class DesktopDownloads internal constructor(
         status = folderStatus,
         networkFallback = folderNetworkFallback,
         issue = folderIssue,
+        networkFallbackRequested = folderFallbackRequested,
     )
 
     private fun publishFolderStateLocked() {
@@ -1181,12 +1208,29 @@ class DesktopDownloads internal constructor(
         if (auth.root == null) {
             currentRoot == null
         } else {
+            val expectedIndexGeneration = auth.indexGeneration ?: return false
+            val idx = folderIndex
             currentRoot != null &&
                 FolderPathPolicy.samePath(currentRoot, auth.root) &&
                 folderNetworkFallback &&
                 folderFallbackRequested &&
-                folderFallbackRevision == auth.fallbackRevision
+                folderFallbackRevision == auth.fallbackRevision &&
+                folderStatus == FolderStatus.READY &&
+                folderIndexRootGeneration == auth.rootGen &&
+                idx != null &&
+                idx.complete &&
+                idx.generation == expectedIndexGeneration &&
+                FolderPathPolicy.samePath(idx.root, auth.root)
         }
+    }
+
+    /** Revalidates root access and current consent/index state before a representation retry. */
+    private suspend fun revalidateNetworkAuthorization(auth: FolderNetworkAuthorization): Boolean {
+        if (!networkAuthorized(auth)) return false
+        val root = auth.root ?: return true
+        val indexGeneration = auth.indexGeneration ?: return false
+        if (!revalidateFolderForFallback(auth.rootGen, root, indexGeneration)) return false
+        return networkAuthorized(auth)
     }
 
     // ---- initialization / recovery --------------------------------------------------------------------------
@@ -2888,7 +2932,7 @@ class DesktopDownloads internal constructor(
                     smartGen = smartGen,
                     rootGen = policy.rootGen,
                     reportFolderIssue = false,
-                    authorization = FolderNetworkAuthorization(policy.rootGen, null, policy.fallbackRevision),
+                    authorization = FolderNetworkAuthorization(policy.rootGen, null, policy.fallbackRevision, null),
                 )
             }
             val configuredRoot = policy.root
@@ -2911,7 +2955,7 @@ class DesktopDownloads internal constructor(
                         smartGen = smartGen,
                         rootGen = policy.rootGen,
                         reportFolderIssue = false,
-                        authorization = FolderNetworkAuthorization(policy.rootGen, null, policy.fallbackRevision),
+                        authorization = FolderNetworkAuthorization(policy.rootGen, null, policy.fallbackRevision, null),
                     )
                 }
                 is FolderIndexLookup.Unavailable -> {
@@ -2957,7 +3001,7 @@ class DesktopDownloads internal constructor(
                                         return@withLock TrackOutcome.Failed
                                     }
                                     val auth = FolderNetworkAuthorization(
-                                        nowPolicy.rootGen, root, nowPolicy.fallbackRevision,
+                                        nowPolicy.rootGen, root, nowPolicy.fallbackRevision, index.generation,
                                     )
                                     if (!revalidateFolderForFallback(policy.rootGen, root, index.generation)) {
                                         return@withLock TrackOutcome.Failed
@@ -2988,7 +3032,7 @@ class DesktopDownloads internal constructor(
                                     return@withLock TrackOutcome.Failed
                                 }
                                 val auth = FolderNetworkAuthorization(
-                                    nowPolicy.rootGen, root, nowPolicy.fallbackRevision,
+                                    nowPolicy.rootGen, root, nowPolicy.fallbackRevision, index.generation,
                                 )
                                 if (!revalidateFolderForFallback(policy.rootGen, root, index.generation)) {
                                     return@withLock TrackOutcome.Failed
@@ -3018,7 +3062,7 @@ class DesktopDownloads internal constructor(
                                     return@withLock TrackOutcome.Failed
                                 }
                                 val auth = FolderNetworkAuthorization(
-                                    nowPolicy.rootGen, root, nowPolicy.fallbackRevision,
+                                    nowPolicy.rootGen, root, nowPolicy.fallbackRevision, index.generation,
                                 )
                                 if (!revalidateFolderForFallback(policy.rootGen, root, index.generation)) {
                                     return@withLock TrackOutcome.Failed
@@ -3218,8 +3262,13 @@ class DesktopDownloads internal constructor(
                 true
             }
         }
+        val revalidateAttempt: suspend () -> Boolean = {
+            val ok = revalidateNetworkAuthorization(authorization)
+            if (!ok && reportFolderIssue) setFolderIssue(rootGen, SaveIssue.INVALID)
+            ok
+        }
         if (!authorize()) return TrackOutcome.Failed
-        val staged = stageAttempt(id, limit, qualityProvider(), authorize) ?: run {
+        val staged = stageAttempt(id, limit, qualityProvider(), authorize, revalidateAttempt) ?: run {
             if (!networkAuthorized(authorization)) {
                 if (reportFolderIssue) setFolderIssue(rootGen, SaveIssue.INVALID)
                 return TrackOutcome.Failed
@@ -3590,22 +3639,34 @@ class DesktopDownloads internal constructor(
         limit: Long,
         quality: Quality,
         authorize: () -> Boolean,
+        revalidateAttempt: suspend () -> Boolean,
     ): Staged? =
-        if (downloadDetailed != null) stageDetailed(id, limit, quality, authorize) else stageLegacy(id, limit, authorize)
+        if (downloadDetailedAuthorized != null || downloadDetailed != null) {
+            stageDetailed(id, limit, quality, authorize, revalidateAttempt)
+        } else {
+            stageLegacy(id, limit, authorize)
+        }
 
     private suspend fun stageDetailed(
         id: String,
         limit: Long,
         quality: Quality,
         authorize: () -> Boolean,
+        revalidateAttempt: suspend () -> Boolean,
     ): Staged? {
-        val fn = downloadDetailed ?: return null
+        val guarded = downloadDetailedAuthorized
+        val legacy = downloadDetailed
+        if (guarded == null && legacy == null) return null
         val exclude = HashSet<FileIdentity>()
         var firstExcluded: FileIdentity? = null
         var attempt = 1
         while (attempt <= 2) {
-            // Recheck current consent revision immediately before every network attempt/representation retry.
-            if (!authorize()) return null
+            // Before a representation retry, revalidate current consent, root access and validated index generation.
+            if (attempt > 1) {
+                if (!revalidateAttempt()) return null
+            } else if (!authorize()) {
+                return null
+            }
             val tmp = try {
                 if (!cache.rootStillBound()) return null
                 Files.createTempFile(directory, "${keyFor(id)}.", PART_SUFFIX)
@@ -3621,13 +3682,18 @@ class DesktopDownloads internal constructor(
                 try {
                     FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { ch ->
                         if (!authorize()) return null
-                        result = fn(id, quality, limit, exclude.toSet()) { buf, count ->
+                        val writeChunk: (ByteArray, Int) -> Unit = { buf, count ->
                             if (count < 0 || count > buf.size || total + count > limit) {
                                 throw IOException("download exceeded its byte limit")
                             }
                             val bb = ByteBuffer.wrap(buf, 0, count)
                             while (bb.hasRemaining()) ch.write(bb)
                             total += count
+                        }
+                        result = if (guarded != null) {
+                            guarded(id, quality, limit, exclude.toSet(), authorize, writeChunk)
+                        } else {
+                            legacy!!.invoke(id, quality, limit, exclude.toSet(), writeChunk)
                         }
                         ch.force(true)
                     }
@@ -4214,13 +4280,19 @@ class DesktopDownloads internal constructor(
         ): DesktopDownloads = DesktopDownloads(
             profileDir = profileDir,
             downloadAudio = { videoId, quality, maxBytes, write ->
-                downloadTrackAudio(yt, http, videoId, quality, maxBytes, write)
+                downloadTrackAudio(yt, http, videoId, quality, maxBytes, writeChunk = write)
             },
             qualityProvider = qualityProvider,
             toast = toast,
             // Production create always uses the detailed adapter so identity/format/refusal restart is available.
             downloadDetailed = { videoId, quality, maxBytes, exclude, write ->
-                downloadTrackAudioDetailed(yt, http, videoId, quality, maxBytes, exclude, write)
+                downloadTrackAudioDetailed(yt, http, videoId, quality, maxBytes, exclude, writeChunk = write)
+            },
+            downloadDetailedAuthorized = { videoId, quality, maxBytes, exclude, authorize, write ->
+                downloadTrackAudioDetailed(
+                    yt, http, videoId, quality, maxBytes, exclude,
+                    authorize = authorize, writeChunk = write,
+                )
             },
             maskProvider = maskProvider,
             cachedProbe = probe,

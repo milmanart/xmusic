@@ -466,6 +466,57 @@ class DesktopMusicFolderGraphTest {
     }
 
     @Test
+    fun transitionalSnapshotPublishesImmediatelyWhileReplacementSettingsWriteIsHeld() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-snapshot-write-profile-")
+        val rootA = tempDir("xmusic-folder-snapshot-write-a-")
+        val rootB = tempDir("xmusic-folder-snapshot-write-b-")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blockFirst = AtomicBoolean(true)
+        try {
+            Files.write(rootA.resolve("a.webm"), webmBytes("a"))
+            Files.write(rootB.resolve("b.webm"), webmBytes("b"))
+            val nameB = rootB.toRealPath().fileName.toString()
+            val graph = createGraph(profile)
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(rootA)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                val prefs = filePrefsOf(graph)
+                prefs.beforeWriteSnapshotForTest = {
+                    if (blockFirst.compareAndSet(true, false)) {
+                        entered.countDown()
+                        release.await(10, TimeUnit.SECONDS)
+                    }
+                }
+                val selecting = launch { graph.selectMusicFolder(rootB) }
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "replacement settings write should be in progress")
+                val transitionalPublished = awaitTrue(1_500L) {
+                    val f = graph.folderSnapshot.value.folder
+                    f.status == FolderStatus.SCANNING && f.name == nameB
+                }
+                release.countDown()
+                selecting.join()
+                assertTrue(
+                    transitionalPublished,
+                    "transitional snapshot must publish without waiting for the blocked settings write",
+                )
+                assertTrue(awaitTrue {
+                    val f = graph.folderSnapshot.value.folder
+                    f.status == FolderStatus.READY && f.name == nameB
+                })
+            } finally {
+                release.countDown()
+                runCatching { graph.shutdown() }
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(rootA)
+            deleteRecursively(rootB)
+        }
+    }
+
+    @Test
     fun staleOrClosedFolderSelectionNeverCommits() = runBlocking<Unit> {
         val profile = tempDir("xmusic-folder-selection-token-")
         val root = tempDir("xmusic-folder-selection-root-")
@@ -917,6 +968,96 @@ class DesktopMusicFolderGraphTest {
         assertFalse(gate.isRegistered(live))
         assertFalse(gate.isCurrent(liveAttempt))
         assertEquals(1, liveCancels)
+    }
+
+    @Test
+    fun orderedSubmitAcceptsWithdrawalAgainstPendingGrant() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-submit-order-profile-")
+        val root = tempDir("xmusic-folder-submit-order-root-")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blockFirst = AtomicBoolean(true)
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            val graph = createGraph(profile)
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                val gen = graph.folderSnapshot.value.generation
+                val prefs = filePrefsOf(graph)
+                prefs.beforeWriteSnapshotForTest = {
+                    if (blockFirst.compareAndSet(true, false)) {
+                        entered.countDown()
+                        release.await(10, TimeUnit.SECONDS)
+                    }
+                }
+                graph.submitSetFolderNetworkFallback(true, expectedGeneration = gen)
+                assertTrue(entered.await(10, TimeUnit.SECONDS))
+                assertTrue(graph.folderSnapshot.value.folder.networkFallbackRequested)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+
+                // Withdrawal is submitted synchronously in order while the grant persistence is still pending.
+                graph.submitSetFolderNetworkFallback(false, expectedGeneration = gen)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallbackRequested)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+
+                release.countDown()
+                assertTrue(awaitTrue {
+                    FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK) == "0" &&
+                        !graph.folderSnapshot.value.folder.networkFallbackRequested
+                })
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+            } finally {
+                release.countDown()
+                runCatching { graph.shutdown() }
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun failedReplacementDoesNotReactivatePreviousSessionOnlyFolder() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-session-replace-profile-")
+        val rootA = tempDir("xmusic-folder-session-replace-a-")
+        try {
+            Files.write(rootA.resolve("a.webm"), webmBytes("a"))
+            val protector = FakeProtector()
+            protector.failProtect.set(true)
+            val graph = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(rootA)
+                assertTrue(awaitTrue {
+                    val f = graph.folderSnapshot.value.folder
+                    f.status == FolderStatus.READY && f.name == rootA.toRealPath().fileName.toString()
+                })
+                assertTrue(graph.folderSessionOnly)
+                val nameA = graph.folderSnapshot.value.folder.name
+
+                val missingB = profile.resolve("missing-replacement-root")
+                graph.selectMusicFolder(missingB)
+                val failed = graph.folderSnapshot.value.folder
+                assertEquals(FolderStatus.UNAVAILABLE, failed.status)
+                assertEquals(missingB.fileName.toString(), failed.name)
+                assertEquals(SaveIssue.INVALID, failed.issue)
+                assertTrue(failed.name != nameA, "session-only A must not be reactivated under B's generation")
+                assertFalse(failed.networkFallback)
+                assertFalse(failed.networkFallbackRequested)
+
+                // Pending/subsequent grants for the failed replacement are rejected.
+                graph.setFolderNetworkFallback(true)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallbackRequested)
+            } finally {
+                assertTrue(graph.shutdown())
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(rootA)
+        }
     }
 
     @Test

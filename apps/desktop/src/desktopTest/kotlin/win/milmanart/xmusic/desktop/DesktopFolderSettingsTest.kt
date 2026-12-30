@@ -76,14 +76,36 @@ class DesktopFolderSettingsTest {
 
     private fun tempDir(prefix: String): Path = Files.createTempDirectory(prefix)
 
+    private object LocalAccess : MusicFileSystem {
+        override fun validateRoot(root: Path, forbiddenRoots: List<Path>): ValidatedRoot {
+            val canonical = root.toRealPath()
+            return ValidatedRoot(canonical, emptyList(), 7L)
+        }
+        override fun attributes(path: Path): PathAttributes? = null
+        override fun listDirectory(directory: Path): List<String>? = null
+        override fun stamp(path: Path): FileStamp? = null
+        override fun copyVerified(
+            validatedRoot: ValidatedRoot,
+            directoryStamps: Map<String, FileStamp>,
+            sourcePath: Path,
+            expectedFileStamp: FileStamp,
+            part: Path,
+            limit: Long,
+            freeSpace: (Path) -> Long,
+            stillCurrent: () -> Boolean,
+            checkCancelled: () -> Unit,
+        ): Long = 0L
+    }
+
     private fun newSettings(
         base: Path,
         protector: SecretProtector,
         prefsFile: Path = base.resolve("profile").resolve("prefs.json"),
+        access: MusicFileSystem = WindowsMusicFileAccess(),
     ): Pair<DesktopFolderSettings, FilePrefs> {
         Files.createDirectories(prefsFile.parent)
         val prefs = FilePrefs(prefsFile)
-        return DesktopFolderSettings(prefs, protector) to prefs
+        return DesktopFolderSettings(prefs, protector, access = access) to prefs
     }
 
     @Test
@@ -499,7 +521,7 @@ class DesktopFolderSettingsTest {
         try {
             val prefsFile = base.resolve("profile").resolve("prefs.json")
             val protector = FakeProtector()
-            val (settings, prefs) = newSettings(base, protector, prefsFile)
+            val (settings, prefs) = newSettings(base, protector, prefsFile, access = LocalAccess)
             val canonical = folder.toRealPath()
             assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
             assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
@@ -514,7 +536,7 @@ class DesktopFolderSettingsTest {
             // Restart while writes remain unavailable: automatic restoration must stay revoked/fail closed.
             val restartedPrefs = FilePrefs(prefsFile)
             restartedPrefs.writeFailureForTest = { true }
-            val restarted = DesktopFolderSettings(restartedPrefs, protector)
+            val restarted = DesktopFolderSettings(restartedPrefs, protector, access = LocalAccess)
             val loaded = restarted.load()
             assertEquals(canonical, loaded.root)
             assertFalse(loaded.allowNetwork)
@@ -527,11 +549,116 @@ class DesktopFolderSettingsTest {
             assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
             assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
             assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
-            val afterGrant = newSettings(base, protector, prefsFile).first.load()
+            val afterGrant = newSettings(base, protector, prefsFile, access = LocalAccess).first.load()
             assertEquals(canonical, afterGrant.root)
             assertTrue(afterGrant.allowNetwork)
             assertFalse(afterGrant.blocked)
         } finally {
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    private class FakeIndependentRevocation : FolderRevocationPersistence {
+        private val lock = Any()
+        private val revoked = HashSet<String>()
+        override fun isRevoked(profileKey: String): Boolean = synchronized(lock) { profileKey in revoked }
+        override fun markRevoked(profileKey: String): Boolean = synchronized(lock) {
+            revoked.add(profileKey)
+            true
+        }
+        override fun clearRevoked(profileKey: String): Boolean = synchronized(lock) {
+            revoked.remove(profileKey)
+            true
+        }
+        fun keys(): List<String> = synchronized(lock) { revoked.toList() }
+    }
+
+    @Test
+    fun simultaneousPrefsAndMarkerFailureStillRevokesAcrossObjectRestart() {
+        val base = tempDir("xmusic-folder-bothfail-")
+        val folder = tempDir("xmusic-folder-bothfail-music-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            var independentFailing = false
+            val failingIndependent = object : FolderRevocationPersistence {
+                override fun isRevoked(profileKey: String): Boolean = false
+                override fun markRevoked(profileKey: String): Boolean = !independentFailing
+                override fun clearRevoked(profileKey: String): Boolean = !independentFailing
+            }
+            val prefs = FilePrefs(prefsFile)
+            val settings = DesktopFolderSettings(prefs, protector, failingIndependent, LocalAccess)
+            val canonical = folder.toRealPath()
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            independentFailing = true
+            prefs.writeFailureForTest = { true }
+            settings.revocationMarkerFailureForTest = { true }
+            assertFalse(settings.withdrawNetworkConsent(canonical))
+            // Both disk writes failed; disk still says "1" and no tombstone exists.
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertFalse(Files.exists(prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)))
+
+            // New settings/FilePrefs objects in the same process (restart without flush) stay revoked.
+            val restartedPrefs = FilePrefs(prefsFile)
+            restartedPrefs.writeFailureForTest = { true }
+            val restarted = DesktopFolderSettings(restartedPrefs, protector, failingIndependent, LocalAccess)
+            val loaded = restarted.load()
+            assertEquals(canonical, loaded.root)
+            assertFalse(loaded.allowNetwork)
+            assertFalse(loaded.blocked)
+        } finally {
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    @Test
+    fun independentRevocationSurvivesProcessRestartWhenPrefsAndMarkerFail() {
+        val base = tempDir("xmusic-folder-independent-")
+        val folder = tempDir("xmusic-folder-independent-music-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            val independent = FakeIndependentRevocation()
+            val prefs = FilePrefs(prefsFile)
+            val settings = DesktopFolderSettings(prefs, protector, independent, LocalAccess)
+            val canonical = folder.toRealPath()
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
+
+            prefs.writeFailureForTest = { true }
+            settings.revocationMarkerFailureForTest = { true }
+            assertFalse(settings.withdrawNetworkConsent(canonical))
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertFalse(Files.exists(prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)))
+            assertEquals(1, independent.keys().size, "independent store must durably record revocation")
+
+            // Simulate a fresh process: drop in-memory session invalidation, keep the independent store.
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
+            val restartedPrefs = FilePrefs(prefsFile)
+            restartedPrefs.writeFailureForTest = { true }
+            val restarted = DesktopFolderSettings(restartedPrefs, protector, independent, LocalAccess)
+            val loaded = restarted.load()
+            assertEquals(canonical, loaded.root)
+            assertFalse(loaded.allowNetwork)
+            assertFalse(loaded.blocked)
+
+            // A later successful grant clears the independent revocation and restores consent durably.
+            prefs.writeFailureForTest = null
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
+            assertTrue(independent.keys().isEmpty())
+            val afterGrant = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess).load()
+            assertEquals(canonical, afterGrant.root)
+            assertTrue(afterGrant.allowNetwork)
+        } finally {
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
             deleteRecursively(base)
             deleteRecursively(folder)
         }
@@ -544,7 +671,7 @@ class DesktopFolderSettingsTest {
         try {
             val prefsFile = base.resolve("profile").resolve("prefs.json")
             val protector = FakeProtector()
-            val (settings, _) = newSettings(base, protector, prefsFile)
+            val (settings, _) = newSettings(base, protector, prefsFile, access = LocalAccess)
             val canonical = folder.toRealPath()
             protector.failProtect.set(true)
             assertFalse(settings.save(FolderConfig(canonical, allowNetwork = false)))
@@ -554,7 +681,7 @@ class DesktopFolderSettingsTest {
             assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
             assertFalse(settings.sessionOnly)
             assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
-            val loaded = newSettings(base, protector, prefsFile).first.load()
+            val loaded = newSettings(base, protector, prefsFile, access = LocalAccess).first.load()
             assertEquals(canonical, loaded.root)
             assertTrue(loaded.allowNetwork)
             assertFalse(loaded.blocked)

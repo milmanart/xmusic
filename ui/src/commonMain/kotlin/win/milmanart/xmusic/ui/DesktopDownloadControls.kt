@@ -375,11 +375,13 @@ private fun DesktopMusicFolderCard(folder: DesktopFolderActions) {
                     "Only with your explicit consent; unavailable drives and access errors never use the network.",
                 ),
             ) {
+                val requestedFallback = folder.networkFallbackRequested || folder.networkFallback
                 Segment(
                     listOf(false to tr("Выкл", "Off"), true to tr("Вкл", "On")),
-                    folder.networkFallback,
+                    requestedFallback,
                 ) { on ->
-                    if (on != folder.networkFallback) folder.setNetworkFallback(on)
+                    // Compare against requested (not effective) so Off is accepted while an On grant is pending.
+                    if (on != requestedFallback) folder.setNetworkFallback(on)
                 }
             }
         }
