@@ -475,38 +475,165 @@ internal interface RtcWorkerLauncher {
     fun launch(role: RtcRole, config: RtcWorkerConfig, listener: RtcWorkerListener): RtcWorkerProcess?
 }
 
-internal object RtcWorkerLocator {
-    fun find(): File? {
-        val explicit = System.getProperty("xmusic.rtc.worker")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: System.getenv("XMUSIC_RTC_WORKER")?.trim()?.takeIf { it.isNotEmpty() }
-        if (explicit != null) return explicitFile(File(explicit))
-        val exeName = if (isWindowsHost()) "xmusic-rtc-worker.exe" else "xmusic-rtc-worker"
-        val candidates = LinkedHashSet<File>()
-        System.getProperty("compose.application.resources.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let {
-            candidates += File(it, exeName)
+internal data class RtcWorkerPathInputs(
+    val explicitWorker: String? = null,
+    val explicitDir: String? = null,
+    val envWorker: String? = null,
+    val envDir: String? = null,
+    val userDir: String? = null,
+    val codeSourceDir: String? = null,
+    val resourcesDir: String? = null,
+    val jpackageAppPath: String? = null,
+) {
+    companion object {
+        fun fromSystem(): RtcWorkerPathInputs {
+            fun prop(name: String): String? = try {
+                System.getProperty(name)
+            } catch (_: Exception) {
+                null
+            }
+            fun env(name: String): String? = try {
+                System.getenv(name)
+            } catch (_: Exception) {
+                null
+            }
+            val codeSourceDir: String? = try {
+                val location = RtcWorkerLocator::class.java.protectionDomain?.codeSource?.location
+                if (location == null) {
+                    null
+                } else {
+                    val file = File(location.toURI())
+                    (if (file.isFile) file.parentFile else file)?.absolutePath
+                }
+            } catch (_: Exception) {
+                null
+            }
+            return RtcWorkerPathInputs(
+                explicitWorker = prop("xmusic.rtc.worker"),
+                explicitDir = prop("xmusic.rtc.worker.dir"),
+                envWorker = env("XMUSIC_RTC_WORKER"),
+                envDir = env("XMUSIC_RTC_WORKER_DIR"),
+                userDir = prop("user.dir"),
+                codeSourceDir = codeSourceDir,
+                resourcesDir = prop("compose.application.resources.dir"),
+                jpackageAppPath = prop("jpackage.app-path"),
+            )
         }
-        val codeDir = runCatching {
-            val location = RtcWorkerLocator::class.java.protectionDomain?.codeSource?.location ?: return@runCatching null
-            val file = File(location.toURI())
-            if (file.isFile) file.parentFile else file
-        }.getOrNull()
-        if (codeDir != null) {
-            candidates += File(codeDir, exeName)
-            candidates += File(codeDir, "resources/$exeName")
-            codeDir.parentFile?.let { candidates += File(it, "resources/$exeName") }
+    }
+}
+
+private fun plainRtcWorkerFile(candidate: File, workerName: String): File? {
+    if (!candidate.isAbsolute) return null
+    val normalized = try {
+        candidate.toPath().toAbsolutePath().normalize()
+    } catch (_: Exception) {
+        return null
+    }
+    if (normalized.fileName?.toString() != workerName) return null
+    if (try { Files.isSymbolicLink(normalized) } catch (_: Exception) { true }) return null
+    val plain = try {
+        val attrs = Files.readAttributes(
+            normalized,
+            java.nio.file.attribute.BasicFileAttributes::class.java,
+            java.nio.file.LinkOption.NOFOLLOW_LINKS,
+        )
+        attrs.isRegularFile && !attrs.isSymbolicLink && !attrs.isOther
+    } catch (_: Exception) {
+        false
+    }
+    if (!plain) return null
+    return normalized.toFile()
+}
+
+/**
+ * Resolves only an existing, absolute, normalized, regular non-symlink worker executable with the expected
+ * filename. Explicit overrides (`xmusic.rtc.worker` / `xmusic.rtc.worker.dir`, then env equivalents) are
+ * validated fail-closed and take precedence; packaged candidates live next to the app (cwd, jar/codeSource
+ * dir and its parent app dir, Compose resources dir, jpackage.app-path parent). Legacy relative repository
+ * layout candidates are resolved against `userDir`, so an isolated temp cwd never picks a developer build.
+ */
+internal fun resolveRtcWorkerExecutable(
+    inputs: RtcWorkerPathInputs,
+    isWindows: Boolean = isWindowsHost(),
+): File? {
+    val workerName = if (isWindows) "xmusic-rtc-worker.exe" else "xmusic-rtc-worker"
+    fun parseDir(raw: String?, base: File?): File? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return try {
+            val parsed = File(trimmed).toPath()
+            val resolved = if (parsed.isAbsolute) parsed else base?.toPath()?.resolve(parsed)
+            resolved?.toAbsolutePath()?.normalize()?.toFile()
+        } catch (_: Exception) {
+            null
         }
-        candidates += File("native/win_rtc/build/windows-x64/$exeName")
-        candidates += File("../native/win_rtc/build/windows-x64/$exeName")
-        candidates += File("native/win_rtc/build/linux-x64/$exeName")
-        candidates += File("../native/win_rtc/build/linux-x64/$exeName")
-        return candidates.firstOrNull { it.isFile }?.let { explicitFile(it.absoluteFile) }
     }
 
-    private fun explicitFile(file: File): File? {
-        if (!file.isAbsolute || !file.isFile) return null
-        if (runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(true)) return null
-        return file
+    val userBase: File? = parseDir(inputs.userDir, null)
+    fun explicitFile(raw: String?): File? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return try {
+            val parsed = File(trimmed)
+            if (!parsed.isAbsolute) return null
+            plainRtcWorkerFile(parsed, workerName)
+        } catch (_: Exception) {
+            null
+        }
     }
+    fun explicitDirFile(raw: String?): File? {
+        val dir = parseDir(raw, userBase) ?: return null
+        return plainRtcWorkerFile(File(dir, workerName), workerName)
+    }
+
+    val explicitWorkerRaw = inputs.explicitWorker?.trim()?.takeIf { it.isNotEmpty() }
+    if (explicitWorkerRaw != null) return explicitFile(explicitWorkerRaw)
+    val explicitDirRaw = inputs.explicitDir?.trim()?.takeIf { it.isNotEmpty() }
+    if (explicitDirRaw != null) return explicitDirFile(explicitDirRaw)
+    val envWorkerRaw = inputs.envWorker?.trim()?.takeIf { it.isNotEmpty() }
+    if (envWorkerRaw != null) return explicitFile(envWorkerRaw)
+    val envDirRaw = inputs.envDir?.trim()?.takeIf { it.isNotEmpty() }
+    if (envDirRaw != null) return explicitDirFile(envDirRaw)
+
+    val candidates = LinkedHashSet<File>()
+    fun addInDir(dir: File?) {
+        if (dir == null) return
+        val candidate = try {
+            dir.toPath().resolve(workerName).toAbsolutePath().normalize().toFile()
+        } catch (_: Exception) {
+            null
+        }
+        if (candidate != null && candidate.isAbsolute) candidates.add(candidate)
+    }
+
+    addInDir(userBase)
+    parseDir(inputs.resourcesDir, userBase)?.let { resourcesDir -> addInDir(resourcesDir) }
+    parseDir(inputs.codeSourceDir, userBase)?.let { codeDir ->
+        addInDir(codeDir)
+        addInDir(File(codeDir, "resources"))
+        codeDir.parentFile?.let { parent ->
+            addInDir(parent)
+            addInDir(File(parent, "resources"))
+        }
+    }
+    parseDir(inputs.jpackageAppPath, userBase)?.let { appPath ->
+        appPath.parentFile?.let(::addInDir)
+        if (Files.isDirectory(appPath.toPath())) addInDir(appPath)
+    }
+    userBase?.let { base ->
+        addInDir(File(base, "native/win_rtc/build/windows-x64"))
+        base.parentFile?.let { addInDir(File(it, "native/win_rtc/build/windows-x64")) }
+        addInDir(File(base, "native/win_rtc/build/linux-x64"))
+        base.parentFile?.let { addInDir(File(it, "native/win_rtc/build/linux-x64")) }
+    }
+    return candidates.firstOrNull { candidate -> plainRtcWorkerFile(candidate, workerName) != null }
+}
+
+internal object RtcWorkerLocator {
+    fun find(): File? = resolveRtcWorkerExecutable(RtcWorkerPathInputs.fromSystem())
+
+    internal fun resolve(
+        inputs: RtcWorkerPathInputs,
+        isWindows: Boolean = isWindowsHost(),
+    ): File? = resolveRtcWorkerExecutable(inputs, isWindows)
 }
 
 internal object DefaultRtcWorkerLauncher : RtcWorkerLauncher {

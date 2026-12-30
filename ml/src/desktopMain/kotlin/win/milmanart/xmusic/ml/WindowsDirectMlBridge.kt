@@ -1682,6 +1682,136 @@ class WiredWindowsDirectMlBridge(
     }
 }
 
+internal const val FOCUS_WORKER_EXE_NAME: String = "xmusic-focus-worker.exe"
+
+internal data class FocusWorkerPathInputs(
+    val explicitWorker: String? = null,
+    val explicitDir: String? = null,
+    val envWorker: String? = null,
+    val envDir: String? = null,
+    val userDir: String? = null,
+    val codeSourceDir: String? = null,
+    val resourcesDir: String? = null,
+    val jpackageAppPath: String? = null,
+) {
+    companion object {
+        fun fromSystem(): FocusWorkerPathInputs {
+            fun prop(name: String): String? = try {
+                System.getProperty(name)
+            } catch (_: Exception) {
+                null
+            }
+            fun env(name: String): String? = try {
+                System.getenv(name)
+            } catch (_: Exception) {
+                null
+            }
+            val codeSourceDir: String? = try {
+                val location = WindowsDirectMlBridgeFactory::class.java.protectionDomain?.codeSource?.location
+                if (location == null) {
+                    null
+                } else {
+                    val file = java.io.File(location.toURI())
+                    (if (file.isFile) file.parentFile else file)?.absolutePath
+                }
+            } catch (_: Exception) {
+                null
+            }
+            return FocusWorkerPathInputs(
+                explicitWorker = prop("xmusic.focus.worker.exe"),
+                explicitDir = prop("xmusic.focus.worker.dir"),
+                envWorker = env("XMUSIC_FOCUS_WORKER_EXE"),
+                envDir = env("XMUSIC_FOCUS_WORKER_DIR"),
+                userDir = prop("user.dir"),
+                codeSourceDir = codeSourceDir,
+                resourcesDir = prop("compose.application.resources.dir"),
+                jpackageAppPath = prop("jpackage.app-path"),
+            )
+        }
+    }
+}
+
+private fun isPlainFocusWorkerFile(path: Path): Boolean = try {
+    if (Files.isSymbolicLink(path)) {
+        false
+    } else {
+        val attrs = Files.readAttributes(
+            path,
+            java.nio.file.attribute.BasicFileAttributes::class.java,
+            java.nio.file.LinkOption.NOFOLLOW_LINKS,
+        )
+        attrs.isRegularFile && !attrs.isSymbolicLink && !attrs.isOther
+    }
+} catch (_: Exception) {
+    false
+}
+
+/**
+ * Resolves only an existing, absolute, normalized, regular non-symlink worker executable with the exact
+ * [workerName]. Explicit properties/env values take precedence but invalid/relative/symlink values are skipped
+ * so packaged discovery can still succeed honestly. Packaged candidates are next to the app (cwd, jar/codeSource
+ * dir and its parent app dir, Compose resources dir, jpackage.app-path parent); repository build dirs are never
+ * searched implicitly.
+ */
+internal fun resolveFocusWorkerExecutable(
+    inputs: FocusWorkerPathInputs = FocusWorkerPathInputs.fromSystem(),
+    workerName: String = FOCUS_WORKER_EXE_NAME,
+): Path? {
+    fun parseDir(raw: String?, base: Path?): Path? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return try {
+            val parsed = Paths.get(trimmed)
+            val resolved = if (parsed.isAbsolute) parsed else base?.resolve(parsed)
+            resolved?.toAbsolutePath()?.normalize()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun explicitFile(raw: String?): Path? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return try {
+            val parsed = Paths.get(trimmed)
+            if (!parsed.isAbsolute) return null
+            parsed.normalize()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    val userBase: Path? = parseDir(inputs.userDir, null)
+    val candidates = LinkedHashSet<Path>()
+    fun addInDir(dir: Path?) {
+        if (dir == null) return
+        val candidate = dir.resolve(workerName).normalize()
+        if (candidate.isAbsolute) candidates.add(candidate)
+    }
+    fun addFile(file: Path?) {
+        if (file != null && file.isAbsolute) candidates.add(file.normalize())
+    }
+
+    addFile(explicitFile(inputs.explicitWorker))
+    addInDir(parseDir(inputs.explicitDir, userBase))
+    addFile(explicitFile(inputs.envWorker))
+    addInDir(parseDir(inputs.envDir, userBase))
+    addInDir(userBase)
+    parseDir(inputs.codeSourceDir, userBase)?.let { codeDir ->
+        addInDir(codeDir)
+        codeDir.parent?.let(::addInDir)
+    }
+    addInDir(parseDir(inputs.resourcesDir, userBase))
+    parseDir(inputs.jpackageAppPath, userBase)?.let { appPath ->
+        appPath.parent?.let(::addInDir)
+        if (Files.isDirectory(appPath)) addInDir(appPath)
+    }
+    return candidates.firstOrNull { candidate ->
+        candidate.isAbsolute &&
+            candidate == candidate.normalize() &&
+            candidate.fileName?.toString() == workerName &&
+            isPlainFocusWorkerFile(candidate)
+    }
+}
+
 /** Factory for the wired Windows DirectML Focus bridge; defaults stay honest when assets are absent. */
 object WindowsDirectMlBridgeFactory {
     fun create(config: WindowsDirectMlBridgeConfig = WindowsDirectMlBridgeConfig()): WindowsDirectMlBridge =
@@ -1691,12 +1821,11 @@ object WindowsDirectMlBridgeFactory {
 
     /**
      * Default desktop bridge: discovers an installed worker exe / ORT dir / managed model root from
-     * system properties or managed profile conventions only. Never downloads or probes network; if
-     * anything is absent the bridge reports Unavailable/NeedsConsent through its honest probe.
+     * explicit properties/env, packaged app layout, or managed profile conventions only. Never downloads
+     * or probes the network; if anything is absent the bridge reports Unavailable/NeedsConsent honestly.
      */
     fun default(): WindowsDirectMlBridge {
-        val exe = systemPath("xmusic.focus.worker.exe")
-            ?: systemDir("xmusic.focus.worker.dir")?.resolve("xmusic-focus-worker.exe")
+        val exe = resolveFocusWorkerExecutable(FocusWorkerPathInputs.fromSystem())
         val runtimeDir = systemDir("xmusic.ort.dir")
         val modelRoot = systemDir("xmusic.focus.model.root")?.resolve("installed")
         return WiredWindowsDirectMlBridge(
@@ -1708,16 +1837,19 @@ object WindowsDirectMlBridgeFactory {
         )
     }
 
-    private fun systemPath(key: String): Path? {
-        val raw = System.getProperty(key)?.trim().orEmpty()
-        if (raw.isEmpty()) return null
-        return runCatching { Paths.get(raw).toAbsolutePath().normalize() }.getOrNull()
-    }
-
     private fun systemDir(key: String): Path? {
-        val raw = System.getProperty(key)?.trim().orEmpty()
-        if (raw.isEmpty()) return null
-        return runCatching { Paths.get(raw).toAbsolutePath().normalize() }.getOrNull()
+        val raw = try {
+            System.getProperty(key)
+        } catch (_: Exception) {
+            null
+        }
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return try {
+            Paths.get(trimmed).toAbsolutePath().normalize()
+        } catch (_: Exception) {
+            null
+        }
     }
 }
 

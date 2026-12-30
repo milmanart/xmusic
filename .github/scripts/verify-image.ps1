@@ -8,7 +8,7 @@ param(
 #   - xMusic.exe, runtime/bin/javaw.exe, versions/<ver>/app/jvmArgs.txt, current.json, manifest.json;
 #   - no symlink/reparse point anywhere and no duplicate case-insensitive paths;
 #   - current.json schema/safe version/atomic rules and no stale staging directories;
-#   - jvmArgs.txt size, relative classpath/native paths, jars exist (no absolute/repo/build paths);
+#   - jvmArgs.txt size, relative classpath/native paths, jars/native artifacts exist (no absolute/repo/build paths);
 #   - manifest schema, file inventory, SHA-256 hashes/sizes and runtime tree hash.
 # Exits 0 when valid, 1 with a list of problems otherwise.
 
@@ -347,7 +347,7 @@ if ($null -ne $appRelative) {
                     $index += 2
                     continue
                 }
-                foreach ($property in @("-Dxmusic.xcore.dir=", "-Dxmusic.smtc.dir=", "-Djava.library.path=", "-Dcompose.application.resources.dir=")) {
+                foreach ($property in @("-Dxmusic.xcore.dir=", "-Dxmusic.smtc.dir=", "-Dxmusic.focus.worker.dir=", "-Dxmusic.rtc.worker.dir=", "-Djava.library.path=", "-Dcompose.application.resources.dir=")) {
                     if ($unquoted.StartsWith($property)) {
                         $value = $unquoted.Substring($property.Length)
                         if (-not (Test-SafeRelativePath $value)) {
@@ -377,12 +377,12 @@ if ($null -ne $appRelative) {
             if ($normArgText -match '(?i)(^|[\s"=;])[A-Za-z]:[\\/]') {
                 Add-Problem "jvmArgs.txt contains an absolute drive path"
             }
-            if ($normArgText -match 'native/xcore|native/win_smtc') {
+            if ($normArgText -match 'native/xcore|native/win_smtc|native/win_focus_worker|native/win_rtc') {
                 Add-Problem "jvmArgs.txt leaks repository native paths"
             }
         }
     }
-    foreach ($dll in @("xcore.dll", "win_smtc.dll")) {
+    foreach ($dll in @("xcore.dll", "win_smtc.dll", "xmusic-focus-worker.exe", "xmusic-rtc-worker.exe")) {
         $dllPath = Join-Path $appDir $dll
         if (Test-Path -LiteralPath $dllPath) {
             if (-not (Test-PlainFile $dllPath "$appRelative/$dll")) { }
@@ -393,6 +393,12 @@ if ($null -ne $appRelative) {
     }
     if ($null -ne $argText -and $argText -match '-Dxmusic\.smtc\.dir=' -and -not [System.IO.File]::Exists((Join-Path $appDir "win_smtc.dll"))) {
         Add-Problem "jvmArgs.txt references smtc dir but win_smtc.dll is missing"
+    }
+    if ($null -ne $argText -and $argText -match '-Dxmusic\.focus\.worker\.dir=' -and -not [System.IO.File]::Exists((Join-Path $appDir "xmusic-focus-worker.exe"))) {
+        Add-Problem "jvmArgs.txt references focus worker dir but xmusic-focus-worker.exe is missing"
+    }
+    if ($null -ne $argText -and $argText -match '-Dxmusic\.rtc\.worker\.dir=' -and -not [System.IO.File]::Exists((Join-Path $appDir "xmusic-rtc-worker.exe"))) {
+        Add-Problem "jvmArgs.txt references rtc worker dir but xmusic-rtc-worker.exe is missing"
     }
 }
 

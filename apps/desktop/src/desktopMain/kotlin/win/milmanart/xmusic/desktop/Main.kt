@@ -54,6 +54,8 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.ml.UnwiredWindowsDirectMlBridge
+import win.milmanart.xmusic.ml.WindowsDirectMlBridgeFactory
 import win.milmanart.xmusic.player.PlayerUi
 import win.milmanart.xmusic.personalization.HomeRecommendationUi
 import win.milmanart.xmusic.personalization.HomeSessionCoordinator
@@ -269,6 +271,8 @@ private fun runDesktopApp(
                         integrationFactory = { if (smoke) DesktopIntegration.noop() else DesktopIntegration.forCurrentOs() },
                         restoreResume = !smoke,
                         smoke = smoke,
+                        // Production Focus uses the packaged/configured worker bridge; smoke stays unwired and quiet.
+                        focusBridge = if (smoke) UnwiredWindowsDirectMlBridge else WindowsDirectMlBridgeFactory.default(),
                     )
                 }
             } catch (t: Throwable) {
