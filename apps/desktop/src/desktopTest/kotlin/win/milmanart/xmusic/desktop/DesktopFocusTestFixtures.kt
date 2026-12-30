@@ -353,14 +353,18 @@ internal class FakeFocusTrack(
             if (epoch != instEpoch) return false
             writes.add(Triple(firstSample, frames, host))
             val range = firstSample until (firstSample + frames)
-            val merged = (ranges + range).sortedBy { it.first }.fold(ArrayList<LongRange>()) { acc, r ->
-                val last = acc.lastOrNull()
-                if (last != null && r.first <= last.last + 1) {
-                    acc[acc.lastIndex] = last.first..maxOf(last.last, r.last)
+            val all = ArrayList<LongRange>(ranges.size + 1)
+            all.addAll(ranges)
+            all.add(range)
+            all.sortBy { it.start }
+            val merged = ArrayList<LongRange>()
+            for (r in all) {
+                val last = merged.lastOrNull()
+                if (last != null && r.start <= last.endInclusive + 1) {
+                    merged[merged.lastIndex] = last.start..maxOf(last.endInclusive, r.endInclusive)
                 } else {
-                    acc.add(r)
+                    merged.add(r)
                 }
-                acc
             }
             ranges.clear()
             ranges.addAll(merged)
@@ -376,8 +380,8 @@ internal class FakeFocusTrack(
 
     override fun instReadyUntil(from: Long, host: Boolean): Long = synchronized(lock) {
         if (host) return from
-        val r = ranges.firstOrNull { from >= it.first && from <= it.last } ?: return from
-        r.last + 1
+        val r = ranges.firstOrNull { from >= it.start && from <= it.endInclusive } ?: return from
+        r.endInclusive + 1
     }
 
     override fun hostInstSelected(): Boolean = false

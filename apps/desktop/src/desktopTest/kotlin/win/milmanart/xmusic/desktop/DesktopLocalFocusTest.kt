@@ -358,7 +358,7 @@ class DesktopLocalFocusTest {
             assertTrue(local.state.value is LocalFocusState.Unavailable)
             val cap = local.capabilityStates.value[FeatureKey.FOCUS_LOCAL]
             assertFalse(cap is FeatureState.Ready)
-            assertFalse(cap.isUsable)
+            assertFalse(cap?.isUsable == true)
             local.close()
         } finally {
             sc.cancel()
