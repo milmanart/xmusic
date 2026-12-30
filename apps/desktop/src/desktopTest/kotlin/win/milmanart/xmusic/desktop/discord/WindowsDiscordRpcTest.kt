@@ -326,10 +326,10 @@ private class FakeConnection(
         if (maxBytes <= 0 || timeoutMs <= 0) return ByteArray(0)
         return lock.withLock {
             if (closed) throw DiscordRpcIoException("closed")
-            if (cancelRead) {
-                cancelRead = false
-                return@withLock ByteArray(0)
-            }
+            // cancelPendingIo() only cancels a genuinely pending read. A cancel that arrived while no read
+            // was in flight (e.g. idle monitor stop after it already finished a chunk) must not poison the
+            // next read with a spurious empty/timeout result.
+            cancelRead = false
             val deadline = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
             while (inbox.isEmpty() && !closed && !cancelRead) {
                 if (emptyRead == EmptyRead.IO || ackMode == AckMode.IO) throw DiscordRpcIoException("read")
