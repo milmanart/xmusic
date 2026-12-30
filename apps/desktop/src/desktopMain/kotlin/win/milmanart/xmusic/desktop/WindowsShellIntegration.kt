@@ -103,28 +103,31 @@ public static class XMusicShortcutIdentity {
         if (hr != 0) return null;
         return store;
     }
+    public static string LastFailure = "";
     public static bool Set(string path, string appId) {
+        LastFailure = "";
         try {
             IPropertyStore store = Open(path, 2);
-            if (store == null) return false;
+            if (store == null) { LastFailure = "open-rw-failed"; return false; }
             PROPERTYKEY key = Key();
             PROPVARIANT pv = new PROPVARIANT();
             pv.vt = 31;
             pv.p = Marshal.StringToCoTaskMemUni(appId);
             try {
                 int hr = store.SetValue(ref key, ref pv);
-                if (hr != 0) return false;
+                if (hr != 0) { LastFailure = "setvalue-0x" + hr.ToString("x8"); return false; }
                 hr = store.Commit();
-                if (hr != 0) return false;
+                if (hr != 0) { LastFailure = "commit-0x" + hr.ToString("x8"); return false; }
             } finally {
                 PropVariantClear(ref pv);
             }
             string actual;
-            if (!Get(path, out actual)) return false;
-            if (!string.Equals(actual, appId, StringComparison.Ordinal)) return false;
+            if (!Get(path, out actual)) { LastFailure = "get-failed"; return false; }
+            if (!string.Equals(actual, appId, StringComparison.Ordinal)) { LastFailure = "value-mismatch"; return false; }
             SHChangeNotify(0x00002000, 0x0005, path, IntPtr.Zero);
             return true;
-        } catch {
+        } catch (Exception ex) {
+            LastFailure = "exception:" + ex.GetType().Name;
             return false;
         }
     }
@@ -293,8 +296,13 @@ public static class XMusicShortcutIdentity {
             ${'$'}shortcut.Description = ${'$'}env:XMUSIC_DESC
             if (${'$'}env:XMUSIC_ICON) { ${'$'}shortcut.IconLocation = ${'$'}env:XMUSIC_ICON }
             ${'$'}shortcut.Save()
+            # Release the WScript.Shell COM objects so the .lnk file is not held open when the property store writes.
+            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject(${'$'}shortcut)
+            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject(${'$'}shell)
+            ${'$'}shortcut = ${'$'}null
+            ${'$'}shell = ${'$'}null
             if (-not ('XMusicShortcutIdentity' -as [type])) { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${'$'}env:XMUSIC_IDENTITY_CS_B64))) }
-            if (-not ([XMusicShortcutIdentity]::Set(${'$'}env:XMUSIC_LNK, ${'$'}env:XMUSIC_AUMID))) { exit 3 }
+            if (-not ([XMusicShortcutIdentity]::Set(${'$'}env:XMUSIC_LNK, ${'$'}env:XMUSIC_AUMID))) { Write-Output ('shortcut-identity: ' + [XMusicShortcutIdentity]::LastFailure); exit 3 }
         """.trimIndent()
         val (code, createOutput) = runCatching {
             powershell(
