@@ -1667,13 +1667,13 @@ object WindowsDiscordPeerSource : DiscordPeerSource {
             val before = queryProcessBinding(api, process) ?: return null
             if (!before.active) return null
             val fileHandle = try {
-                WindowsDiscordImageVerifier.openHandleForVerification(before.path)
+                WindowsDiscordImageVerifier.openHandleForVerification(before.executablePath)
             } catch (_: Throwable) {
                 null
             }
             val verified = if (fileHandle != null) {
                 try {
-                    WindowsDiscordImageVerifier.verifyOpenFileHandle(before.path, fileHandle)
+                    WindowsDiscordImageVerifier.verifyOpenFileHandle(before.executablePath, fileHandle)
                 } catch (_: Throwable) {
                     null
                 } finally {
