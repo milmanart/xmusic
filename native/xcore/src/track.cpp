@@ -1655,24 +1655,11 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
     if (need >= to) return false;
 
     // H3b: a laced BlockGroup with DiscardPadding may end with fully trimmed packets. When max_packets
-    // splits that block across decode_some calls, keep the sequential cursor so the trailing trimmed
-    // packets are skipped instead of resetting back before the trim forever.
-    bool trim_tail_continuation = false;
-    if (dec_valid_ && webm_trim_pending_ && dec_next_ > need && need >= webm_presented_end_) {
-        if (dec_cluster_ >= h_.clusters.size()) {
-            trim_tail_continuation = true;
-        } else {
-            const Cluster& tc = h_.clusters[dec_cluster_];
-            if (tc.parsed) {
-                if (dec_packet_ >= tc.packets.size()) {
-                    trim_tail_continuation = true;
-                } else {
-                    const OpusPacket& next = tc.packets[dec_packet_];
-                    trim_tail_continuation = next.block_cont && next.trim_end >= next.frames;
-                }
-            }
-        }
-    }
+    // splits that block across decode_some calls, keep the sequential cursor at the trim frontier so the
+    // trailing trimmed packets drain instead of resetting back before the trim forever; backward seeks
+    // (need < webm_presented_end_) still reset normally.
+    const bool trim_tail_continuation =
+        dec_valid_ && webm_trim_pending_ && dec_next_ > need && need >= webm_presented_end_;
     const bool sequential =
         dec_valid_ &&
         ((dec_next_ <= need && need - dec_next_ <= 2 * kSampleRate) || trim_tail_continuation);
@@ -1686,27 +1673,13 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
         if (target > 0) {
             ci = cluster_for_sample_locked(target);
             if (!ensure_parsed_locked(ci)) return false;
-            auto cluster_packet_end = [&](size_t idx) -> int64_t {
-                const auto& cps = h_.clusters[idx].packets;
-                return cps.empty() ? cluster_start_locked(idx) : cps.back().start + cps.back().frames;
-            };
-            if (ci + 1 < h_.clusters.size() && target >= cluster_packet_end(ci) &&
-                cluster_start_locked(ci + 1) > target) {
-                // Target falls in a timeline gap before the next cluster: start at the first available packet
-                // instead of the previous cluster's tail, so the gap is not published as a corrupt discontinuity.
-                do {
-                    ++ci;
-                    if (!ensure_parsed_locked(ci)) return false;
-                } while (ci + 1 < h_.clusters.size() && target >= cluster_packet_end(ci) &&
-                         cluster_start_locked(ci + 1) > target);
-            } else {
-                // Cue times are only a hint: if this cluster's first packet starts after the target, the pre-roll
-                // begins in the previous cluster (step back until a packet covers the target).
-                while (ci > 0 &&
-                       (h_.clusters[ci].packets.empty() || h_.clusters[ci].packets.front().start > target)) {
-                    --ci;
-                    if (!ensure_parsed_locked(ci)) return false;
-                }
+            // Cue times are only a hint: if this cluster is empty (e.g. video-only) or its first packet starts
+            // after the target, the pre-roll begins in the previous cluster (step back until a packet covers
+            // the target).
+            while (ci > 0 &&
+                   (h_.clusters[ci].packets.empty() || h_.clusters[ci].packets.front().start > target)) {
+                --ci;
+                if (!ensure_parsed_locked(ci)) return false;
             }
             const auto& pk = h_.clusters[ci].packets;
             if (!pk.empty()) {
@@ -1782,11 +1755,6 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
             }
         }
         int64_t s = pk.start;
-        const int64_t keep = std::max<int64_t>(0, n - pk.trim_end);
-        // A presenting packet at or beyond the requested window end is not a gap inside this window: stop this
-        // call and leave the cursor before it (the caller may seek across it later, e.g. sparse WebM prefetch).
-        // Fully trimmed trailing packets advance the laced BlockGroup continuation without presenting audio.
-        if (s >= to && keep > 0) break;
         if (!dec_has_output_) {
             // H3: an unfillable leading/gap interval must terminate instead of re-decoding the same
             // packets forever; tiny <= 48-sample offsets snap onto the requested continuation.
@@ -1801,11 +1769,16 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
             mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
             return false;
         }
+        const int64_t keep = std::max<int64_t>(0, n - pk.trim_end);
         // H3b: once DiscardPadding trims presented audio, any later packet that presents audio after the
-        // trimmed hole is an unfillable timeline gap; trailing fully trimmed packets present no audio.
-        if (webm_trim_pending_ && keep > 0 && s > webm_presented_end_ + 48) {
-            mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
-            return false;
+        // trimmed hole is an unfillable timeline gap; trailing fully trimmed packets present no audio, and
+        // tiny <= 48-sample post-trim holes snap onto the trim frontier instead of leaving an unfillable gap.
+        if (webm_trim_pending_ && keep > 0 && s > webm_presented_end_) {
+            if (s > webm_presented_end_ + 48) {
+                mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
+                return false;
+            }
+            s = webm_presented_end_;
         }
         int64_t ws = std::max<int64_t>(s, std::max<int64_t>(discard_until_, 0));
         if (ws < s + keep) orig.write(ws, pcm_.data() + (ws - s) * 2, s + keep - ws);
@@ -1837,7 +1810,7 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
             }
             if (at_physical_end) publish_webm_exact_end_locked();
         }
-        if (dec_next_ >= to) break;
+        if (dec_next_ >= to && !webm_trim_pending_) break;
     }
     return done > 0;
 }

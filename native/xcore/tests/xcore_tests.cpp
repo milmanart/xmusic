@@ -5268,6 +5268,8 @@ static void test_w3a_fix4_webm_probe() {
                            mk_seg_file(cat({crc(4), crc(4), info, tracks, plain_cluster})));
                 expect_bad(L"fix9-seg-crc-3byte.webm",
                            mk_seg_file(cat({crc(3), info, tracks, plain_cluster})));
+                expect_bad(L"fix9-seg-crc-postcluster.webm",
+                           mk_seg_file(cat({info, tracks, plain_cluster, crc(4)})));
                 auto tracks_late_crc = el(0x1654AE6Bu, cat({track, crc(4)}));
                 expect_bad(L"fix9-tracks-late-crc.webm",
                            mk_seg_file(cat({info, tracks_late_crc, plain_cluster})));
@@ -11543,6 +11545,387 @@ static void test_w3a_fix8_review() {
         }
     }
 
+    // High 1 / High 3: gaps inside [from, to) must still terminate with XC_ERR_FORMAT even when the next
+    // packet starts at or after `to`, including leading gaps and mid-stream DiscardPadding holes.
+    {
+        const std::vector<uint8_t> pkt = {0xF8, 0, 0};
+        auto info = info_el(1000000, 60.0f);
+        auto tracks = tracks_el();
+        auto ca = el(eb::kCluster, cat({uint_el(eb::kTimecode, 0, 2), block_el(0, pkt)}));
+        auto cb = el(eb::kCluster, cat({uint_el(eb::kTimecode, 40, 2), block_el(0, pkt)}));
+        // Exact H3 gap fixture under to=960: cb at 1608 >= to is still an unfillable gap in [0, 960).
+        {
+            auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, ca, cb}))});
+            auto sh = std::make_shared<Shared>();
+            Track t(9700, sh, static_cast<int64_t>(bytes.size()), 0, false);
+            CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+            xc_track_info ti{};
+            t.info(&ti);
+            CHECK(ti.header_ready && ti.error == 0);
+            const bool worked = t.decode_some(0, 960, 64, nullptr);
+            t.info(&ti);
+            if (worked || ti.error != XC_ERR_FORMAT || t.orig.first_missing(0, 960) != 648) {
+                std::printf("  fix11 H3 to=960 worked=%d err=%d miss=%lld\n", worked ? 1 : 0, (int)ti.error,
+                            (long long)t.orig.first_missing(0, 960));
+            }
+            CHECK(!worked);
+            CHECK(ti.error == XC_ERR_FORMAT && t.has_error());
+            CHECK(t.orig.first_missing(0, 960) == 648);
+            CHECK(t.orig.ready_run(0, 960) == 0);
+            auto sh2 = std::make_shared<Shared>();
+            Track h(9701, sh2, static_cast<int64_t>(bytes.size()), 0, false);
+            CHECK(h.feed(0, bytes.data(), bytes.size()) == XC_OK);
+            const int64_t miss = h.host_decode(0, 960, 64);
+            h.info(&ti);
+            CHECK(miss == 648);
+            CHECK(ti.error == XC_ERR_FORMAT && h.has_error());
+        }
+        // Leading gap at/after to: first cluster at 40 ms under to=960 errors instead of stalling with err=0.
+        {
+            auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, cb}))});
+            auto sh = std::make_shared<Shared>();
+            Track t(9702, sh, static_cast<int64_t>(bytes.size()), 0, false);
+            CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+            xc_track_info ti{};
+            int calls = 0;
+            for (; calls < 8; ++calls) {
+                const bool worked = t.decode_some(0, 960, 64, nullptr);
+                t.info(&ti);
+                if (ti.error != 0 || !worked) break;
+            }
+            CHECK(calls < 8);
+            CHECK(ti.error == XC_ERR_FORMAT && t.has_error());
+            CHECK(t.orig.first_missing(0, 960) == 0);
+        }
+        // Mid-stream DiscardPadding hole followed by a packet at/after to still raises XC_ERR_FORMAT.
+        {
+            std::vector<uint8_t> blk = {0x81, 0, 0, 0x80};
+            blk.insert(blk.end(), pkt.begin(), pkt.end());
+            auto bg = el(eb::kBlockGroup,
+                         cat({el(eb::kBlock, blk), uint_el(eb::kDiscardPadding, 10000000ull, 8)}));
+            auto cl = el(eb::kCluster, cat({uint_el(eb::kTimecode, 0, 2), bg, block_el(20, pkt)}));
+            auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, cl}))});
+            auto sh = std::make_shared<Shared>();
+            Track t(9703, sh, static_cast<int64_t>(bytes.size()), 0, false);
+            CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+            xc_track_info ti{};
+            int calls = 0;
+            for (; calls < 8; ++calls) {
+                const bool worked = t.decode_some(0, 500, 64, nullptr);
+                t.info(&ti);
+                if (ti.error != 0 || !worked) break;
+            }
+            if (calls >= 8 || ti.error != XC_ERR_FORMAT || t.orig.first_missing(0, 500) != 168) {
+                std::printf("  fix11 mid-stream trim gap calls=%d err=%d miss=%lld\n", calls, (int)ti.error,
+                            (long long)t.orig.first_missing(0, 500));
+            }
+            CHECK(calls < 8);
+            CHECK(ti.error == XC_ERR_FORMAT && t.has_error());
+            CHECK(t.orig.first_missing(0, 500) == 168);
+        }
+    }
+
+    // High 2 / Medium 1: seeking across an empty (video-only) intermediate cluster must step back to the
+    // previous audio cluster instead of skipping forward into a later cluster.
+    {
+        auto info = info_el(1000000, 6000.0f);
+        auto audio_track = el(eb::kTrackEntry,
+                              cat({uint_el(eb::kTrackNumber, 1, 1), uint_el(eb::kTrackType, 2, 1),
+                                   el(eb::kCodecID, {'A', '_', 'O', 'P', 'U', 'S'}), el(eb::kCodecPrivate, head),
+                                   uint_el(eb::kCodecDelay, 6500000, 4)}));
+        auto video_track = el(eb::kTrackEntry,
+                              cat({uint_el(eb::kTrackNumber, 2, 1), uint_el(eb::kTrackType, 1, 1),
+                                   el(eb::kCodecID, {'V', '_', 'V', 'P', '9'})}));
+        auto tracks = el(eb::kTracks, cat({audio_track, video_track}));
+        auto video_block_el = [&](int16_t rel, const std::vector<uint8_t>& p) {
+            std::vector<uint8_t> b = {0x82, static_cast<uint8_t>(rel >> 8),
+                                      static_cast<uint8_t>(rel & 0xFF), 0x80};
+            b.insert(b.end(), p.begin(), p.end());
+            return el(eb::kSimpleBlock, b);
+        };
+        const std::vector<uint8_t> dtx = {0xF8, 0, 0};
+        std::vector<uint8_t> c0_body = uint_el(eb::kTimecode, 0, 2);
+        for (int i = 0; i < 250; ++i) {
+            auto bl = block_el(static_cast<int16_t>(i * 20), dtx);
+            c0_body.insert(c0_body.end(), bl.begin(), bl.end());
+        }
+        auto c0 = el(eb::kCluster, c0_body);
+        auto c1 = el(eb::kCluster, cat({uint_el(eb::kTimecode, 4000, 2), video_block_el(0, {0x00})}));
+        std::vector<uint8_t> c2_body = uint_el(eb::kTimecode, 5000, 2);
+        for (int i = 0; i < 10; ++i) {
+            auto bl = block_el(static_cast<int16_t>(i * 20), dtx);
+            c2_body.insert(c2_body.end(), bl.begin(), bl.end());
+        }
+        auto c2 = el(eb::kCluster, c2_body);
+        auto mk_cues = [&](uint64_t pa, uint64_t pb, uint64_t pc) {
+            return el(eb::kCues, cat({cue_point(0, pa), cue_point(4000, pb), cue_point(5000, pc)}));
+        };
+        auto cues0 = mk_cues(0, 0, 0);
+        const uint64_t base = cues0.size() + info.size() + tracks.size();
+        auto cues = mk_cues(base, base + c0.size(), base + c0.size() + c1.size());
+        CHECK(cues.size() == cues0.size());
+        auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({cues, info, tracks, c0, c1, c2}))});
+        ByteStore st(static_cast<int64_t>(bytes.size()));
+        st.write(0, bytes.data(), bytes.size());
+        WebmHeader wh;
+        int64_t nf = 0, nt = 0;
+        std::string err;
+        CHECK(parse_header(st, &wh, &nf, &nt, &err) == ParseResult::Done);
+        CHECK(wh.clusters.size() == 3);
+        auto sh = std::make_shared<Shared>();
+        Track t(9704, sh, static_cast<int64_t>(bytes.size()), 0, false);
+        CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(ti.header_ready && ti.error == 0);
+        const int64_t miss = t.host_decode(216000, 216960, 64);
+        t.info(&ti);
+        if (ti.error != 0 || miss != 216960 || t.orig.ready_run(216000, 960) != 960) {
+            std::printf("  fix11 video-only seek miss=%lld err=%d run=%lld\n", (long long)miss, (int)ti.error,
+                        (long long)t.orig.ready_run(216000, 960));
+        }
+        CHECK(miss == 216960);
+        CHECK(ti.error == 0 && !t.has_error());
+        CHECK(t.orig.ready_run(216000, 960) == 960);
+        CHECK(t.orig.first_missing(216000, 216960) == 216960);
+    }
+
+    // High 2 regression: a cold seek into a sparse WebM gap follows the contiguous-timeline contract and
+    // raises XC_ERR_FORMAT consistently instead of silently skipping the hole.
+    {
+        auto info = info_el(1000000, 2000.0f);
+        auto tracks = tracks_el();
+        const std::vector<uint8_t> pkt = {0xF8, 0, 0};
+        auto ca = el(eb::kCluster, cat({uint_el(eb::kTimecode, 0, 2), block_el(0, pkt)}));
+        auto cb = el(eb::kCluster, cat({uint_el(eb::kTimecode, 1000, 2), block_el(0, pkt)}));
+        auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, ca, cb}))});
+        auto sh = std::make_shared<Shared>();
+        Track t(9705, sh, static_cast<int64_t>(bytes.size()), 0, false);
+        CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+        xc_track_info ti{};
+        int calls = 0;
+        for (; calls < 8; ++calls) {
+            const bool worked = t.decode_some(40000, 48000, 64, nullptr);
+            t.info(&ti);
+            if (ti.error != 0 || !worked) break;
+        }
+        CHECK(calls < 8);
+        CHECK(ti.error == XC_ERR_FORMAT && t.has_error());
+    }
+
+    // Medium 1: valid <=48-sample jitter across `to` snaps onto the continuation and must not re-decode the
+    // boundary packet (mutating opus decoder state) on the following call.
+    {
+        int e = 0;
+        OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &e);
+        CHECK(enc && e == OPUS_OK);
+        std::vector<std::vector<uint8_t>> pks;
+        if (enc) {
+            for (int i = 0; i < 2; ++i) {
+                std::vector<int16_t> pcm(960 * 2);
+                for (int sm = 0; sm < 960; ++sm) {
+                    const double tt = (i * 960 + sm) / 48000.0;
+                    const int16_t v = static_cast<int16_t>(
+                        5000 * std::sin(2 * 3.14159265 * (300.0 + 400.0 * i) * tt));
+                    pcm[2 * sm] = pcm[2 * sm + 1] = v;
+                }
+                uint8_t buf[600];
+                const int n = opus_encode(enc, pcm.data(), 960, buf, sizeof(buf));
+                CHECK(n > 0);
+                if (n > 0) pks.emplace_back(buf, buf + n);
+            }
+            opus_encoder_destroy(enc);
+        }
+        CHECK(pks.size() == 2);
+        if (pks.size() == 2) {
+            std::vector<uint8_t> head936 = head;
+            head936[10] = static_cast<uint8_t>(936 & 0xFF);
+            head936[11] = static_cast<uint8_t>((936 >> 8) & 0xFF);
+            auto info = info_el(1000000, 60.0f);
+            auto tracks = el(eb::kTracks,
+                             el(eb::kTrackEntry,
+                                cat({uint_el(eb::kTrackNumber, 1, 1), uint_el(eb::kTrackType, 2, 1),
+                                     el(eb::kCodecID, {'A', '_', 'O', 'P', 'U', 'S'}),
+                                     el(eb::kCodecPrivate, head936), uint_el(eb::kCodecDelay, 19500000, 4)})));
+            auto ca = el(eb::kCluster, cat({uint_el(eb::kTimecode, 7, 2), block_el(0, pks[0])}));
+            auto cb = el(eb::kCluster, cat({uint_el(eb::kTimecode, 27, 2), block_el(0, pks[1])}));
+            auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, ca, cb}))});
+            auto sh = std::make_shared<Shared>();
+            Track t(9706, sh, static_cast<int64_t>(bytes.size()), 0, false);
+            CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+            xc_track_info ti{};
+            const bool worked = t.decode_some(0, 984, 64, nullptr);
+            t.info(&ti);
+            if (!worked || ti.error != 0 || t.orig.first_missing(0, 984) != 984) {
+                std::printf("  fix11 jitter to=984 worked=%d err=%d miss=%lld\n", worked ? 1 : 0, (int)ti.error,
+                            (long long)t.orig.first_missing(0, 984));
+            }
+            CHECK(worked);
+            CHECK(ti.error == 0 && !t.has_error());
+            CHECK(t.orig.ready_run(0, 984) == 984);
+            CHECK(t.orig.first_missing(0, 984) == 984);
+            // Second call over the snapped continuation must be a no-op, not a duplicate opus_decode(pk1).
+            t.decode_some(984, 1920, 64, nullptr);
+            t.info(&ti);
+            CHECK(ti.error == 0);
+            std::vector<int16_t> got(1920 * 2, 0);
+            t.orig.read(0, 1920, got.data());
+            auto sh2 = std::make_shared<Shared>();
+            Track clean(9707, sh2, static_cast<int64_t>(bytes.size()), 0, false);
+            CHECK(clean.feed(0, bytes.data(), bytes.size()) == XC_OK);
+            CHECK(clean.decode_some(0, 1920, 64, nullptr));
+            clean.info(&ti);
+            CHECK(ti.error == 0 && ti.duration_samples == 1920);
+            std::vector<int16_t> want(1920 * 2, 0);
+            clean.orig.read(0, 1920, want.data());
+            CHECK(got == want);
+        }
+    }
+
+    // High 3b: mid-stream DiscardPadding must terminate on max_packets and cluster boundaries, including
+    // cross-cluster and 1..48-sample trim cases; trailing full trims must drain within the packet budget.
+    {
+        const std::vector<uint8_t> pkt = {0xF8, 0, 0};
+        auto info = info_el(1000000, 60.0f);
+        auto tracks = tracks_el();
+        auto padded_single = [&](uint64_t pad_ns) {
+            std::vector<uint8_t> blk = {0x81, 0, 0, 0x80};
+            blk.insert(blk.end(), pkt.begin(), pkt.end());
+            return el(eb::kBlockGroup,
+                      cat({el(eb::kBlock, blk), uint_el(eb::kDiscardPadding, pad_ns, 8)}));
+        };
+        auto expect_format_error = [&](const std::vector<uint8_t>& bytes, int max_packets,
+                                       const char* label) -> bool {
+            auto sh = std::make_shared<Shared>();
+            Track t(9708, sh, static_cast<int64_t>(bytes.size()), 0, false);
+            if (t.feed(0, bytes.data(), bytes.size()) != XC_OK) return false;
+            xc_track_info ti{};
+            int calls = 0;
+            for (; calls < 64;) {
+                ++calls;
+                const bool worked = t.decode_some(0, 48000ll * 60, max_packets, nullptr);
+                t.info(&ti);
+                if (ti.error != 0 || !worked) break;
+            }
+            const bool ok = calls < 64 && ti.error == XC_ERR_FORMAT && t.has_error();
+            if (!ok) {
+                std::printf("  fix11 %s max_packets=%d calls=%d err=%d\n", label, max_packets, calls,
+                            (int)ti.error);
+            }
+            return ok;
+        };
+        // Mid-stream 10 ms pad at max_packets=1 and 3.
+        {
+            auto cl = el(eb::kCluster,
+                         cat({uint_el(eb::kTimecode, 0, 2), padded_single(10000000ull), block_el(20, pkt)}));
+            auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, cl}))});
+            CHECK(expect_format_error(bytes, 1, "midstream pad"));
+            CHECK(expect_format_error(bytes, 3, "midstream pad"));
+        }
+        // 3 x 20 ms laced BlockGroup (30 ms pad) + following SimpleBlock(60 ms) at max_packets=3.
+        {
+            std::vector<uint8_t> blk = {0x81, 0, 0, static_cast<uint8_t>(0x80 | (2 << 1))};
+            blk.push_back(2);  // 3 frames
+            for (int i = 0; i < 3; ++i) blk.insert(blk.end(), pkt.begin(), pkt.end());
+            auto bg = el(eb::kBlockGroup,
+                         cat({el(eb::kBlock, blk), uint_el(eb::kDiscardPadding, 30000000ull, 8)}));
+            auto cl = el(eb::kCluster, cat({uint_el(eb::kTimecode, 0, 2), bg, block_el(60, pkt)}));
+            auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, cl}))});
+            CHECK(expect_format_error(bytes, 3, "laced midstream pad"));
+            CHECK(expect_format_error(bytes, 2, "laced midstream pad"));
+        }
+        // Cross-cluster mid-stream DiscardPadding with the following cluster both parsed (Cues) and unparsed.
+        for (int with_cues = 0; with_cues < 2; ++with_cues) {
+            auto c0 = el(eb::kCluster, cat({uint_el(eb::kTimecode, 0, 2), padded_single(10000000ull)}));
+            auto c1 = el(eb::kCluster, cat({uint_el(eb::kTimecode, 20, 2), block_el(0, pkt)}));
+            std::vector<uint8_t> bytes;
+            if (with_cues) {
+                auto mk_cues = [&](uint64_t pa, uint64_t pb) {
+                    return el(eb::kCues, cat({cue_point(0, pa), cue_point(20, pb)}));
+                };
+                auto cues0 = mk_cues(0, 0);
+                const uint64_t base = cues0.size() + info.size() + tracks.size();
+                auto cues = mk_cues(base, base + c0.size());
+                CHECK(cues.size() == cues0.size());
+                bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({cues, info, tracks, c0, c1}))});
+            } else {
+                bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, c0, c1}))});
+            }
+            CHECK(expect_format_error(bytes, 1, with_cues ? "cross-cluster pad cues" : "cross-cluster pad"));
+        }
+        // 500,000 ns = 24 samples mid-stream DiscardPadding snaps onto the trim frontier (no unfillable hole).
+        {
+            auto cl = el(eb::kCluster,
+                         cat({uint_el(eb::kTimecode, 0, 2), padded_single(500000ull), block_el(20, pkt)}));
+            auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, cl}))});
+            auto sh = std::make_shared<Shared>();
+            Track t(9709, sh, static_cast<int64_t>(bytes.size()), 0, false);
+            CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+            xc_track_info ti{};
+            bool done = false;
+            int calls = 0;
+            for (; calls < 64;) {
+                ++calls;
+                const bool worked = t.decode_some(0, 48000ll * 60, 64, nullptr);
+                t.info(&ti);
+                if (ti.error != 0) break;
+                if (ti.duration_samples == 1584 && t.orig.ready_run(0, 1584) == 1584 &&
+                    t.orig.first_missing(0, 1584) == 1584) {
+                    done = true;
+                    break;
+                }
+                if (!worked) break;
+            }
+            if (!done || ti.error != 0 || ti.duration_samples != 1584) {
+                std::printf("  fix11 24-sample pad calls=%d done=%d err=%d dur=%lld miss=%lld\n", calls,
+                            done ? 1 : 0, (int)ti.error, (long long)ti.duration_samples,
+                            (long long)t.orig.first_missing(0, 1584));
+            }
+            CHECK(done && calls < 64);
+            CHECK(ti.error == 0 && !t.has_error());
+            CHECK(ti.duration_samples == 1584);
+            CHECK(t.orig.ready_run(0, 1584) == 1584);
+            CHECK(t.orig.first_missing(0, 1584) == 1584);
+        }
+        // Medium 1: trailing fully-trimmed packets drain within max_packets=25 even with tight Info.Duration.
+        {
+            std::vector<uint8_t> blk = {0x81, 0, 0, static_cast<uint8_t>(0x80 | (2 << 1))};
+            blk.push_back(29);  // 30 frames
+            for (int i = 0; i < 30; ++i) blk.insert(blk.end(), pkt.begin(), pkt.end());
+            auto bg = el(eb::kBlockGroup,
+                         cat({el(eb::kBlock, blk), uint_el(eb::kDiscardPadding, 550000000ull, 8)}));
+            auto cl = el(eb::kCluster, cat({uint_el(eb::kTimecode, 0, 2), bg}));
+            auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tracks, cl}))});
+            auto sh = std::make_shared<Shared>();
+            Track t(9710, sh, static_cast<int64_t>(bytes.size()), 0, false);
+            CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+            xc_track_info ti{};
+            bool done = false;
+            int calls = 0;
+            for (; calls < 64;) {
+                ++calls;
+                const bool worked = t.decode_some(0, 48000ll * 60, 25, nullptr);
+                t.info(&ti);
+                if (ti.error != 0) break;
+                if (ti.duration_samples == 2088 && t.orig.ready_run(0, 2088) == 2088 &&
+                    t.orig.first_missing(0, 2088) == 2088) {
+                    done = true;
+                    break;
+                }
+                if (!worked) break;
+            }
+            if (!done || ti.error != 0 || calls > 4 || ti.duration_samples != 2088) {
+                std::printf("  fix11 tight-duration drain calls=%d done=%d err=%d dur=%lld\n", calls,
+                            done ? 1 : 0, (int)ti.error, (long long)ti.duration_samples);
+            }
+            CHECK(done && calls <= 4);
+            CHECK(ti.error == 0 && !t.has_error());
+            CHECK(ti.duration_samples == 2088);
+            CHECK(t.orig.ready_run(0, 2088) == 2088);
+            CHECK(t.orig.first_missing(0, 2088) == 2088);
+        }
+    }
+
     // Finding H1: with 1,000 indexed 40 ms clusters and a 20 ms preload limit, fetching until idle must
     // stay within the in-window audio and never chase deferred cue validation across the file.
     {
@@ -12177,6 +12560,51 @@ static void test_w3a_fix8_review() {
         CHECK(!parse_ok(mk_file(cat({info, tracks_entry_late, cl}))));
         auto tracks_crc_first = el(eb::kTracks, cat({crc(4), track_entry}));
         CHECK(parse_ok(mk_file(cat({info, tracks_crc_first, cl}))));
+        // Low 1: post-cluster Segment CRC-32 must be rejected by playback cue validation and no-Cues
+        // cluster discovery (matching probe_webm_file; 0xBF can only be the first child of Segment).
+        {
+            auto mk_cued = [&](bool with_crc) {
+                auto c0 = el(eb::kCues, cue_point(0, 0));
+                const uint64_t base = c0.size() + info.size() + tracks.size();
+                auto cued = el(eb::kCues, cue_point(0, base));
+                CHECK(c0.size() == cued.size());
+                std::vector<uint8_t> body = cat({cued, info, tracks, cl});
+                if (with_crc) {
+                    auto trailing = crc(4);
+                    body.insert(body.end(), trailing.begin(), trailing.end());
+                }
+                return mk_file(body);
+            };
+            CHECK(parse_ok(mk_cued(false)));
+            CHECK(!parse_ok(mk_cued(true)));
+            auto post_crc = mk_file(cat({info, tracks, cl, crc(4)}));
+            ByteStore st(static_cast<int64_t>(post_crc.size()));
+            st.write(0, post_crc.data(), post_crc.size());
+            WebmHeader hh;
+            int64_t nf = 0, nt = 0;
+            std::string er;
+            CHECK(parse_header(st, &hh, &nf, &nt, &er) == ParseResult::Done);
+            WebmClusterGeometry geo;
+            int64_t gnf = 0, gnt = 0;
+            CHECK(webm_store_cluster_geometry(st, hh.first_cluster, hh.segment_end, &geo, &gnf, &gnt) ==
+                  WebmScanResult::Ok);
+            int64_t found = -1;
+            CHECK(webm_store_find_next_cluster(st, geo.end, hh.segment_end, &found, &nf, &nt) ==
+                  WebmScanResult::Invalid);
+            auto sh = std::make_shared<Shared>();
+            Track t(9712, sh, static_cast<int64_t>(post_crc.size()), 0, false);
+            CHECK(t.feed(0, post_crc.data(), post_crc.size()) == XC_OK);
+            xc_track_info ti{};
+            int calls = 0;
+            for (; calls < 8;) {
+                ++calls;
+                const bool worked = t.decode_some(0, 48000ll * 60, 64, nullptr);
+                t.info(&ti);
+                if (ti.error != 0 || !worked) break;
+            }
+            CHECK(calls < 8);
+            CHECK(ti.error == XC_ERR_FORMAT && t.has_error());
+        }
     }
 
     // Finding M2: playback and probe share one direct Cues child limit; a mixed body of Void siblings plus
