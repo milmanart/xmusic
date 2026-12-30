@@ -23,8 +23,10 @@ cmake -S native/win_rtc -B native/win_rtc/build/windows-x64 -G Ninja \
 ```
 
 Without `XMUSIC_WIN_RTC_USE_LIBDATACHANNEL=ON` the worker still builds and speaks the protocol, but rejects the
-handshake with `BACKEND_UNAVAILABLE`; the desktop proxy reports `LinkState.FAILED` honestly. libdatachannel is
-MPL-2.0; its TLS/ICE transitive notices still require owner/dependency approval before distribution.
+handshake with `BACKEND_UNAVAILABLE`; the desktop proxy reports `LinkState.FAILED` honestly. The Windows CI build
+now links an owner-approved vcpkg `libdatachannel:x64-windows-static-md` package (see `THIRD_PARTY_NOTICES.md` for
+MPL-2.0 and transitive notices). No library source or binary is vendored in the repository; the build script never
+downloads it automatically outside the explicit CI dependency-install step.
 
 ## Protocol
 

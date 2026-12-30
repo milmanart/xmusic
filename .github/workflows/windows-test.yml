@@ -80,6 +80,50 @@ jobs:
           $dirs = @((Split-Path $cmake), (Split-Path $ninja)) | Select-Object -Unique
           foreach ($dir in $dirs) { $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8 }
 
+      - name: Cache vcpkg binary cache for approved libdatachannel
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+          key: vcpkg-libdatachannel-x64-windows-static-md-v1
+
+      - name: Install approved libdatachannel (WebRTC)
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
+        run: |
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root -or -not (Test-Path (Join-Path $root "vcpkg.exe"))) {
+            $root = $null
+            foreach ($candidate in @(
+              "C:\vcpkg",
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\vcpkg",
+              "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\vcpkg",
+              "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\vcpkg"
+            )) {
+              if (Test-Path (Join-Path $candidate "vcpkg.exe")) { $root = $candidate; break }
+            }
+          }
+          if (-not $root) {
+            $root = Join-Path $env:RUNNER_TEMP "vcpkg"
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git $root
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg clone failed" }
+            cmd.exe /d /s /c "call `"$root\bootstrap-vcpkg.bat`" -disableMetrics"
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
+          }
+          New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP "vcpkg-binary-cache") | Out-Null
+          $installed = Join-Path $env:RUNNER_TEMP "vcpkg-installed"
+          & (Join-Path $root "vcpkg.exe") install "libdatachannel:x64-windows-static-md" --x-install-root "$installed"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install libdatachannel failed (exit $LASTEXITCODE)" }
+          $prefix = Join-Path $installed "x64-windows-static-md"
+          if (-not (Test-Path (Join-Path $prefix "include\rtc\rtc.hpp"))) {
+            throw "libdatachannel headers missing at $prefix"
+          }
+          "XMUSIC_WIN_RTC_USE_LIBDATACHANNEL=ON" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "XMUSIC_LIBDATACHANNEL_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CMAKE_PREFIX_PATH=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Restore pinned legacy mobile reference
         shell: pwsh
         run: |

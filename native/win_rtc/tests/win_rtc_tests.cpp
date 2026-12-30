@@ -956,6 +956,17 @@ void test_stream_loop_termination_and_redaction() {
     }
 }
 
+#if defined(XMUSIC_HAVE_LIBDATACHANNEL)
+void test_libdatachannel_backend_available() {
+    auto backend = make_libdatachannel_backend();
+    REQUIRE(backend != nullptr);
+    REQUIRE(backend->available());
+    RtcBackendCallbacks callbacks{};
+    REQUIRE(backend->start(RtcRole::Offerer, callbacks));
+    backend->close();
+}
+#endif
+
 void run_test(const char* name, void (*fn)()) {
     try {
         fn();
@@ -982,6 +993,9 @@ int main() {
     run_test("malformed_traffic_and_backend_failures", test_malformed_traffic_and_backend_failures);
     run_test("close_reset_and_reconnect", test_close_reset_and_reconnect);
     run_test("stream_loop_termination_and_redaction", test_stream_loop_termination_and_redaction);
+#if defined(XMUSIC_HAVE_LIBDATACHANNEL)
+    run_test("libdatachannel_backend_available", test_libdatachannel_backend_available);
+#endif
     std::cout << (g_checks) << " checks, " << g_failures << " failed tests" << std::endl;
     return g_failures == 0 ? 0 : 1;
 }
