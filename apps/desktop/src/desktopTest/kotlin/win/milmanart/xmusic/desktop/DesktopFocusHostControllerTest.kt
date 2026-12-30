@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.desktop
 
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -77,8 +78,8 @@ class DesktopFocusHostControllerTest {
         override val xcIn: Flow<String> = xcFlow
         private val stateFlow = MutableStateFlow(LinkState.OPEN)
         override val state: StateFlow<LinkState> get() = stateFlow
-        val frames = ArrayList<XaFrame>()
-        val ctrl = ArrayList<JsonObject>()
+        val frames = CopyOnWriteArrayList<XaFrame>()
+        val ctrl = CopyOnWriteArrayList<JsonObject>()
         @Volatile var buffered: Long = 0L
         @Volatile var closed = false
 
