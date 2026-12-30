@@ -35,6 +35,7 @@
 
 static bool full_rig_required();
 static void report_skip_or_fail_suite(const char* name);
+static bool verify_required_capabilities(const char* context);
 
 namespace localtest {
 
@@ -142,6 +143,35 @@ struct TempDir {
     }
     ~TempDir() { cleanup(); }
 };
+// A named-pipe client handle opened FILE_FLAG_OVERLAPPED with no server data: ReadFile returns
+// ERROR_IO_PENDING genuinely and stays kernel-pending until CancelIoEx/completion.
+struct PendingPipe {
+    HANDLE server = INVALID_HANDLE_VALUE;
+    HANDLE client = INVALID_HANDLE_VALUE;
+    bool ok = false;
+    PendingPipe() {
+        static std::atomic<int> counter{0};
+        const std::wstring name = L"\\\\.\\pipe\\xmusic-w3g-pending-" +
+                                  std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                  std::to_wstring(++counter);
+        server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
+                                  PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+        if (server == INVALID_HANDLE_VALUE) return;
+        client = CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (client == INVALID_HANDLE_VALUE) {
+            CloseHandle(server);
+            server = INVALID_HANDLE_VALUE;
+            return;
+        }
+        ok = true;
+    }
+    void* read_handle() const { return ok ? static_cast<void*>(client) : nullptr; }
+    ~PendingPipe() {
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        if (server != INVALID_HANDLE_VALUE) CloseHandle(server);
+    }
+};
+
 inline bool write_bytes(const std::wstring& path, const localmedia::Bytes& b) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -506,6 +536,7 @@ static void test_local_wav_flac_mp3() {
     using namespace xc;
     using namespace localmedia;
     using namespace localtest;
+    CHECK(verify_required_capabilities("local WAV/FLAC/MP3 gate"));
     const uint32_t mask = xc_decoder_mask();
     CHECK((mask & static_cast<uint32_t>(kDecoderWav)) != 0);
     CHECK((mask & static_cast<uint32_t>(kDecoderFlac)) != 0);
@@ -711,6 +742,77 @@ static void test_local_wav_flac_mp3() {
             }
         }
         CHECK(probe_path(path, static_cast<int64_t>(wav.size()), &pb) == kProbeOk);
+        // G5: MP3 init ignores seek-table generation failures in miniaudio; recorded allocation/read failures
+        // must be inspected even when ma_decoder_init returns success, unwinding the successful init.
+        {
+            Mp3Fixture m = build_mp3(1, 48000, 48000, false, false, false, 0, 0, 0);
+            CHECK(m.bytes.size() > 8192);
+            const std::wstring mpath = tmp.file(L"seektable_fail.mp3");
+            CHECK(write_bytes(mpath, m.bytes));
+            {
+                LocalReader r;
+                CHECK(r.open_private(mpath.c_str(), static_cast<int64_t>(m.bytes.size())) == LocalStatus::Ok);
+                LocalDecoder d;
+                CHECK(d.open(r, kDecoderMp3) == LocalStatus::Ok);
+            }
+            local_test::reset_stats();
+            int64_t hidden_before = local_test::miniaudio_hidden_failures();
+            int alloc_hidden_call = 0;
+            int saw_runtime = 0;
+            for (int call = 1; call <= 10; ++call) {
+                LocalReader r;
+                CHECK(r.open_private(mpath.c_str(), static_cast<int64_t>(m.bytes.size())) == LocalStatus::Ok);
+                local_test::fail_miniaudio_alloc_on_call(call);
+                LocalDecoder d;
+                const LocalStatus st = d.open(r, kDecoderMp3);
+                local_test::fail_miniaudio_alloc_on_call(0);
+                if (st == LocalStatus::Runtime) ++saw_runtime;
+                else CHECK(st == LocalStatus::Ok);
+                const int64_t now = local_test::miniaudio_hidden_failures();
+                if (now > hidden_before) {
+                    if (alloc_hidden_call == 0) alloc_hidden_call = call;
+                    hidden_before = now;
+                }
+            }
+            CHECK(saw_runtime >= 2);  // first-object allocation + ignored seek-table allocation
+            CHECK(alloc_hidden_call > 0);
+            if (alloc_hidden_call > 0) {
+                local_test::fail_miniaudio_alloc_on_call(alloc_hidden_call);
+                xc_media_probe pbmp3{};
+                CHECK(probe_path(mpath, static_cast<int64_t>(m.bytes.size()), &pbmp3) == kProbeRuntimeMissing);
+                CHECK(pbmp3.kind == 0);
+                local_test::fail_miniaudio_alloc_on_call(0);
+            }
+            local_test::reset_stats();
+            hidden_before = local_test::miniaudio_hidden_failures();
+            int read_hidden_call = 0;
+            int saw_io = 0;
+            for (int call = 1; call <= 24; ++call) {
+                LocalReader r;
+                CHECK(r.open_private(mpath.c_str(), static_cast<int64_t>(m.bytes.size())) == LocalStatus::Ok);
+                local_test::fail_miniaudio_read_on_call(call);
+                LocalDecoder d;
+                const LocalStatus st = d.open(r, kDecoderMp3);
+                local_test::fail_miniaudio_read_on_call(0);
+                if (st == LocalStatus::Io) ++saw_io;
+                else CHECK(st == LocalStatus::Ok);
+                const int64_t now = local_test::miniaudio_hidden_failures();
+                if (now > hidden_before) {
+                    if (read_hidden_call == 0) read_hidden_call = call;
+                    hidden_before = now;
+                }
+            }
+            CHECK(saw_io >= 1);
+            CHECK(read_hidden_call > 0);
+            if (read_hidden_call > 0) {
+                local_test::fail_miniaudio_read_on_call(read_hidden_call);
+                xc_media_probe pbmp3{};
+                CHECK(probe_path(mpath, static_cast<int64_t>(m.bytes.size()), &pbmp3) == kProbeIo);
+                CHECK(pbmp3.kind == 0);
+                local_test::fail_miniaudio_read_on_call(0);
+            }
+            CHECK(local_test::active_readers() == 0);
+        }
     }
 
     // ---- FLAC 24-bit mono 44.1 kHz (5 s + partial) and 16-bit stereo 48 kHz ----
@@ -1203,6 +1305,7 @@ static void test_local_adts_index() {
     using namespace xc;
     using namespace localmedia;
     using namespace localtest;
+    CHECK(verify_required_capabilities("local ADTS index/MF gate"));
     TempDir tmp;
     CHECK(tmp.ok);
     if (!tmp.ok) return;
@@ -1556,14 +1659,18 @@ static void test_local_adts_index() {
             MtaThreadScope scope;
             CHECK(scope.ok());
             DecoderContext c1, c2;
-            CHECK(tr->decode_some(0, 9600, 1, &c1));
-            CHECK(tr->orig.first_missing(0, 9600) > 0);
             {
-                // Finish the first window with c1, then switch to c2: the binding change invalidates the
-                // cached cursor and re-seeks/reconfigures without losing already written PCM.
-                for (int i = 0; i < 20 && tr->orig.first_missing(0, 9600) < 9600; ++i) {
-                    (void)tr->decode_some(0, 9600, 1, &c1);
+                // G16: the first decode pass may exhaust its wall budget configuring Media Foundation and
+                // return success without PCM. Wait for actual PCM coverage across bounded passes.
+                bool saw_pcm = false;
+                for (int i = 0; i < 500 && tr->orig.first_missing(0, 9600) < 9600; ++i) {
+                    const bool did = tr->decode_some(0, 9600, 1, &c1);
+                    if (tr->orig.first_missing(0, 9600) > 0) saw_pcm = true;
+                    if (!did && tr->orig.first_missing(0, 9600) < 9600) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
                 }
+                CHECK(saw_pcm);
                 CHECK(tr->orig.first_missing(0, 9600) == 9600);
             }
             const int64_t expect_end = static_cast<int64_t>(aus.size()) * 1024 * 48000 / rate;
@@ -1635,6 +1742,66 @@ static void test_local_adts_index() {
             CHECK(wav_ok);
             e.stop();
         }
+        // (e) Healthy ADTS lifecycle: decode through decoder_main, retire and acknowledge context destruction,
+        // then reattach and require uncached decoding through a freshly created DecoderContext.
+        {
+            Engine e(48000, 0);
+            auto healthy = std::make_shared<Track>(e.next_track_id(), e.shared(), path,
+                                                   static_cast<int64_t>(bytes.size()), kDecoderAdtsLc);
+            xc_track_info ti{};
+            for (int i = 0; i < 15000; ++i) {
+                healthy->info(&ti);
+                if (ti.header_ready || ti.error != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ti.header_ready == 1 && ti.error == 0);
+            const int contexts_before_attach = aac_test_context_creations();
+            e.set_track(healthy, 0);
+            bool decoded = false;
+            for (int i = 0; i < 5000; ++i) {
+                if (healthy->orig.first_missing(0, 9600) == 9600) {
+                    decoded = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(decoded);
+            healthy->info(&ti);
+            CHECK(ti.error == 0);
+            CHECK(aac_test_context_creations() > contexts_before_attach);
+            CHECK(aac_test_lease_count() > 0);
+            // Retire and wait for the decoder worker to actually destroy the per-track context.
+            e.set_track(nullptr, 0);
+            bool ctx_destroyed = false;
+            for (int i = 0; i < 5000; ++i) {
+                if (aac_test_lease_count() == 0 && aac_test_active_transforms() == 0 &&
+                    aac_test_active_samples() == 0 && aac_test_active_buffers() == 0) {
+                    ctx_destroyed = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ctx_destroyed);
+            // Remove every cached PCM page so the reattach must decode fresh PCM (no cached shortcut).
+            healthy->evict_range(0, 0);
+            CHECK(healthy->orig.first_missing(0, 9600) == 0);
+            const int contexts_before_reattach = aac_test_context_creations();
+            e.set_track(healthy, 0);
+            bool fresh = false;
+            for (int i = 0; i < 5000; ++i) {
+                if (healthy->orig.first_missing(0, 9600) == 9600) {
+                    fresh = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(fresh);
+            CHECK(aac_test_context_creations() > contexts_before_reattach);
+            healthy->info(&ti);
+            CHECK(ti.error == 0);
+            e.stop();
+            e.set_track(nullptr, 0);
+        }
         // Ownership past engine destruction: the held ADTS track owns no MF/COM context and stays queryable;
         // releasing it closes its reader.
         {
@@ -1699,6 +1866,7 @@ static void test_ogg_opus_timeline() {
     using namespace xc;
     using namespace localmedia;
     using namespace localtest;
+    CHECK(verify_required_capabilities("Ogg Opus timeline gate"));
     TempDir tmp;
     CHECK(tmp.ok);
     if (!tmp.ok) return;
@@ -2098,6 +2266,8 @@ static void test_ogg_opus_timeline() {
             expect_open(build_ogg_opus_custom(raw, dur, 0, 0x4Cu, huge_trim).bytes, LocalStatus::Invalid);
             // G13 extreme granules: a first audio granule near INT64_MAX gives a huge positive origin; a
             // following non-EOS page must be rejected via normalized comparison without signed overflow.
+            // Subsequent granules stay monotonic and CRCs are refreshed so ogg_parse_stream succeeds and the
+            // rejection is proven to come from ogg_validate_opus (not the page monotonicity parser check).
             const int64_t kMaxI64 = 0x7fffffffffffffffLL;
             auto set_granule = [&](Bytes& b, size_t page_off, uint64_t g) {
                 for (int i = 0; i < 8; ++i) {
@@ -2105,26 +2275,52 @@ static void test_ogg_opus_timeline() {
                 }
                 ogg_refresh_crc(b, page_off);
             };
+            auto expect_parse_ok_validate_invalid = [&](const Bytes& b) {
+                CHECK(!b.empty());
+                CHECK(write_bytes(cpath, b));
+                LocalReader r;
+                CHECK(r.open_private(cpath.c_str(), static_cast<int64_t>(b.size())) == LocalStatus::Ok);
+                OggStream vs;
+                CHECK(ogg_parse_stream(r, 2, &vs) == LocalStatus::Ok);
+                OggOpusInfo oi;
+                CHECK(ogg_validate_opus(r, vs, &oi) == LocalStatus::Invalid);
+                LocalDecoder d;
+                CHECK(d.open(r, 0) == LocalStatus::Invalid);
+                xc_media_probe pb{};
+                CHECK(probe_path(cpath, static_cast<int64_t>(b.size()), &pb) != kProbeOk);
+            };
             {
                 const std::vector<size_t> offs = ogg_page_offsets(f0.bytes);
                 CHECK(offs.size() == 7);
                 Bytes b = f0.bytes;
                 set_granule(b, offs[2], static_cast<uint64_t>(kMaxI64 - 10));
-                expect_open(b, LocalStatus::Invalid);
+                for (size_t i = 3; i < offs.size(); ++i) {
+                    set_granule(b, offs[i], static_cast<uint64_t>(kMaxI64 - 10));
+                }
+                expect_parse_ok_validate_invalid(b);
             }
             {
                 const std::vector<size_t> offs = ogg_page_offsets(f0.bytes);
                 CHECK(offs.size() == 7);
                 Bytes b = f0.bytes;
                 set_granule(b, offs[2], static_cast<uint64_t>(kMaxI64 - 10));
-                set_granule(b, offs[3], static_cast<uint64_t>(kMaxI64));
-                expect_open(b, LocalStatus::Invalid);
+                for (size_t i = 3; i < offs.size(); ++i) {
+                    set_granule(b, offs[i], static_cast<uint64_t>(kMaxI64));
+                }
+                expect_parse_ok_validate_invalid(b);
             }
             {
                 // Ogg granule with the unsigned high bit set (> INT64_MAX) is rejected at page read.
                 const std::vector<size_t> offs = ogg_page_offsets(f0.bytes);
                 Bytes b = f0.bytes;
                 set_granule(b, offs[2], 0x8000000000000000ull);
+                CHECK(write_bytes(cpath, b));
+                {
+                    LocalReader r;
+                    CHECK(r.open_private(cpath.c_str(), static_cast<int64_t>(b.size())) == LocalStatus::Ok);
+                    OggStream vs;
+                    CHECK(ogg_parse_stream(r, 2, &vs) == LocalStatus::Invalid);
+                }
                 expect_open(b, LocalStatus::Invalid);
             }
         }
@@ -2240,6 +2436,66 @@ static void test_ogg_opus_timeline() {
             }
             CHECK(local_test::active_readers() == 0);
         }
+        // G14 empty-page runs: accepted zero-segment granule -1 pages are bounded by admission + per-next
+        // page/byte ceilings; an overlong run is rejected before scanning the whole file.
+        {
+            local_test::reset_stats();
+            const int accepted_run = 48;
+            OpusFixture er = build_ogg_opus_empty_pages(1, 312, 20, accepted_run, 0x62u);
+            CHECK(!er.bytes.empty());
+            const std::wstring ep = tmp.file(L"empty_run.opus");
+            CHECK(write_bytes(ep, er.bytes));
+            {
+                LocalReader r;
+                CHECK(r.open_private(ep.c_str(), static_cast<int64_t>(er.bytes.size())) == LocalStatus::Ok);
+                const int64_t parse_before = local_test::ogg_pages_loaded();
+                OggStream vs;
+                CHECK(ogg_parse_stream(r, 2, &vs) == LocalStatus::Ok);
+                const int64_t parsed_pages = local_test::ogg_pages_loaded() - parse_before;
+                CHECK(parsed_pages >= accepted_run + 20 && parsed_pages <= accepted_run + 30);
+                const int64_t validate_before = local_test::ogg_pages_loaded();
+                OggOpusInfo oi;
+                CHECK(ogg_validate_opus(r, vs, &oi) == LocalStatus::Ok);
+                const int64_t validated_pages = local_test::ogg_pages_loaded() - validate_before;
+                CHECK(validated_pages >= accepted_run + 20 && validated_pages <= accepted_run + 30);
+                CHECK(!vs.anchors.empty() && vs.anchors.front().sample == 0);
+                OggPacketReader pr(r, static_cast<int64_t>(er.bytes.size()));
+                CHECK(pr.reset_anchor(vs.anchors.front()));
+                std::vector<uint8_t> pkt;
+                bool io = false;
+                for (int i = 0; i < 19; ++i) {
+                    CHECK(pr.next(&pkt, 1u << 20, &io));
+                    CHECK(!io && !pkt.empty());
+                }
+                const int64_t read_before = local_test::ogg_pages_loaded();
+                CHECK(pr.next(&pkt, 1u << 20, &io));
+                CHECK(!io && !pkt.empty());
+                const int64_t traversed = local_test::ogg_pages_loaded() - read_before;
+                CHECK(traversed >= accepted_run + 1 && traversed <= accepted_run + 3);
+            }
+            CHECK(local_test::active_readers() == 0);
+            const int oversized_run = 5000;
+            OpusFixture bad = build_ogg_opus_empty_pages(1, 312, 20, oversized_run, 0x63u);
+            CHECK(!bad.bytes.empty());
+            const std::wstring ebad = tmp.file(L"empty_run_bad.opus");
+            CHECK(write_bytes(ebad, bad.bytes));
+            {
+                LocalReader r;
+                CHECK(r.open_private(ebad.c_str(), static_cast<int64_t>(bad.bytes.size())) == LocalStatus::Ok);
+                const int64_t before = local_test::ogg_pages_loaded();
+                OggStream vs;
+                CHECK(ogg_parse_stream(r, 2, &vs) == LocalStatus::Invalid);
+                const int64_t visited = local_test::ogg_pages_loaded() - before;
+                CHECK(visited >= 65 && visited < 140);  // stops at the run admission ceiling, not over 5000 pages
+                LocalDecoder d;
+                const int64_t open_before = local_test::ogg_pages_loaded();
+                CHECK(d.open(r, kDecoderOggOpus) == LocalStatus::Invalid);
+                const int64_t open_visited = local_test::ogg_pages_loaded() - open_before;
+                CHECK(open_visited < 140);
+            }
+            CHECK(local_test::active_readers() == 0);
+            local_test::reset_stats();
+        }
     }
 #else
     report_skip_or_fail_suite("Ogg Opus timeline gate (Windows only)");
@@ -2252,6 +2508,7 @@ static void test_ogg_vorbis_gate() {
     using namespace xc;
     using namespace localmedia;
     using namespace localtest;
+    CHECK(verify_required_capabilities("local Ogg Vorbis gate"));
     TempDir tmp;
     CHECK(tmp.ok);
     if (!tmp.ok) return;
@@ -2582,6 +2839,83 @@ static void test_ogg_vorbis_gate() {
         local_test::reset_stats();
     }
 
+    // ---- G6/fix5: next-slot mapped Vorbis read blocked -> current uncached Vorbis seek/PCM still progresses.
+    // The blocked mapped access is genuinely inside the next worker's read leaf and ignores cancellation until
+    // released; the current slot shares no global Vorbis operation lock and only takes a shared CRC read lock.
+    {
+        const int long_packets = 3900;
+        const int64_t long_granule = static_cast<int64_t>(long_packets - 1) * 128;
+        Bytes vlong = build_ogg_vorbis(1, 48000, long_packets, static_cast<int>(long_granule), 0x61u);
+        const std::wstring vpath = tmp.file(L"isolate.ogg");
+        CHECK(!vlong.empty());
+        CHECK(write_bytes(vpath, vlong));
+        local_test::reset_stats();
+        {
+            Engine e(48000, 0);
+            auto cur = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+                                               static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
+            auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), vpath,
+                                               static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
+            xc_track_info ci{}, ni{};
+            bool ready = false;
+            for (int i = 0; i < 15000; ++i) {
+                cur->info(&ci);
+                nxt->info(&ni);
+                if ((ci.header_ready || ci.error != 0) && (ni.header_ready || ni.error != 0)) {
+                    ready = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ready && ci.header_ready == 1 && ci.error == 0);
+            CHECK(ni.header_ready == 1 && ni.error == 0);
+            const int64_t target = 480000;
+            CHECK(cur->orig.first_missing(target, target + 200) == target);  // uncached tail
+            // Pause the current worker at its dispatch snapshot so the next worker reaches the mapped-read gate first.
+            local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
+            e.set_track(cur, target);
+            CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
+            local_test::vorbis_mapped_gate_arm(true);
+            e.set_next(nxt);
+            const bool blocked = local_test::vorbis_mapped_gate_wait_entered(5000);
+            CHECK(blocked);
+            const int64_t reads_before = local_test::vorbis_reads();
+            local_test::decode_dispatch_gate_release();
+            local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
+            bool fresh = false;
+            for (int i = 0; i < 5000 && blocked; ++i) {
+                if (cur->orig.first_missing(target, target + 200) == target + 200) {
+                    fresh = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(fresh);  // old global g_vorbis_mu starved this behind the blocked next-slot mapped read
+            CHECK(local_test::vorbis_mapped_gate_entered());  // next-slot mapped read still blocked
+            CHECK(local_test::vorbis_reads() > reads_before);
+            cur->info(&ci);
+            nxt->info(&ni);
+            CHECK(ci.error == 0 && ni.error == 0);
+            local_test::vorbis_mapped_gate_release();
+            local_test::vorbis_mapped_gate_arm(false);
+            for (int i = 0; i < 3000 && local_test::vorbis_mapped_gate_entered(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            e.stop();
+            e.set_track(nullptr, 0);
+            e.set_next(nullptr);
+        }
+        // Always clear gates even if a CHECK above failed before the normal release path.
+        local_test::vorbis_mapped_gate_release();
+        local_test::vorbis_mapped_gate_arm(false);
+        local_test::decode_dispatch_gate_release();
+        local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
+        CHECK(local_test::active_mappings() == 0);
+        CHECK(local_test::active_vorbis_decoders() == 0);
+        CHECK(local_test::active_readers() == 0);
+        local_test::reset_stats();
+    }
+
     // ---- G4: transient self-test failure withdraws Vorbis from mask/probe with a typed runtime cause and
     // recovers fresh on the next probe/mask refresh (nothing is cached permanently) ----
     {
@@ -2650,6 +2984,7 @@ static void test_local_handoff_and_delete() {
     using namespace xc;
     using namespace localmedia;
     using namespace localtest;
+    CHECK(verify_required_capabilities("local handoff/delete gate"));
     TempDir tmp;
     CHECK(tmp.ok);
     if (!tmp.ok) return;
@@ -3162,6 +3497,10 @@ static void test_local_handoff_and_delete() {
                 (void)t->decode_some(0, 72000, 50, nullptr);
             }
             CHECK(t->orig.first_missing(0, 72000) == 72000);
+            // WAV reads can overproduce past 72,000 frames (e.g. 4,096-frame chunks); remember the exact
+            // prefill end so post-seek assertions require genuinely new PCM rather than prefill residue.
+            const int64_t prefill_end = t->orig.first_missing(72000, aLen);
+            CHECK(prefill_end < aLen);
             local_test::read_gate_arm(true);
             e.set_track(t, 0);
             CHECK(e.play(0) == XC_OK);
@@ -3211,7 +3550,7 @@ static void test_local_handoff_and_delete() {
             local_test::read_gate_arm(false);
             bool progressed = false;
             for (int i = 0; i < 5000; ++i) {
-                if (t->orig.first_missing(72000, 80000) > 72000) {
+                if (t->orig.first_missing(72000, aLen) > prefill_end) {
                     progressed = true;
                     break;
                 }
@@ -3354,42 +3693,262 @@ static void test_local_handoff_and_delete() {
             CHECK(retired);
             CHECK(local_test::active_readers() == 0);
         }
-        // Shutdown during an in-progress long local decode read: shared cancel aborts the actual blocked read
-        // and the engine joins its decoder/retire paths promptly.
+        {
+            // G6: next-slot isolation + current seek invalidation across deterministic dispatch barrier.
+            // Next worker remains blocked in a sticky (uncancellable until released) read while the current
+            // worker is paused after its dispatch snapshot. A current seek invalidates that stale current
+            // snapshot and the next-slot work, but fresh uncached current PCM must appear at the new offset
+            // before the next read is released or the next track replaced.
+            const int64_t long_frames = 48000 * 6;
+            auto long_pcm = gen_pcm(2, 48000, static_cast<int>(long_frames));
+            Bytes long_wav = build_wav(long_pcm.data(), 2, 48000, static_cast<int>(long_frames), 16, 1);
+            const std::wstring long_path = tmp.file(L"seek_fresh.wav");
+            CHECK(write_bytes(long_path, long_wav));
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), long_path,
+                                               static_cast<int64_t>(long_wav.size()), kDecoderWav);
+            auto nxt = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
+            xc_track_info ci{}, ni{};
+            bool ready = false;
+            for (int i = 0; i < 15000; ++i) {
+                cur->info(&ci);
+                nxt->info(&ni);
+                if ((ci.header_ready || ci.error != 0) && (ni.header_ready || ni.error != 0)) {
+                    ready = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ready && ci.header_ready == 1 && ci.error == 0);
+            CHECK(ni.header_ready == 1 && ni.error == 0);
+            const int64_t target = 4 * 48000;
+            CHECK(cur->orig.first_missing(target, target + 4800) == target);
+            local_test::sticky_read_gate_arm(true);
+            e->set_next(nxt);
+            CHECK(local_test::sticky_read_gate_wait_entered(5000));
+            const uint64_t next_gen_before = nxt->op_generation();
+            local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
+            e->set_track(cur, 0);
+            CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
+            CHECK(cur->orig.first_missing(0, 960) == 0);
+            CHECK(cur->orig.first_missing(target, target + 4800) == target);
+            CHECK(e->seek(target) == XC_OK);
+            CHECK(nxt->op_generation() != next_gen_before);
+            CHECK(local_test::sticky_read_gate_entered());  // next I/O still outstanding, not released/replaced
+            local_test::decode_dispatch_gate_release();
+            local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
+            bool fresh = false;
+            for (int i = 0; i < 5000; ++i) {
+                if (cur->orig.first_missing(target, target + 4800) == target + 4800) {
+                    fresh = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(fresh);
+            CHECK(local_test::sticky_read_gate_entered());  // proven without releasing/replacing next
+            CHECK(cur->orig.first_missing(0, 960) == 0);    // stale dispatch snapshot published nothing
+            cur->info(&ci);
+            CHECK(ci.error == 0);
+            const int64_t stale_before = local_test::stale_discards();
+            local_test::sticky_read_gate_release();
+            local_test::sticky_read_gate_arm(false);
+            bool next_done = false;
+            for (int i = 0; i < 3000; ++i) {
+                if (!local_test::sticky_read_gate_entered()) {
+                    next_done = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(next_done);
+            bool stale_discarded = false;
+            for (int i = 0; i < 3000; ++i) {
+                if (local_test::stale_discards() > stale_before) {
+                    stale_discarded = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(stale_discarded);
+            xc_track_info nf{};
+            for (int i = 0; i < 500; ++i) {
+                nxt->info(&nf);
+                if (nf.error != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(nf.error == 0);
+            e->stop();
+            e->set_track(nullptr, 0);
+            e->set_next(nullptr);
+        }
+        CHECK(local_test::active_readers() == 0);
+        {
+            // G6: deterministic eviction barrier. The next worker pauses at its eviction commit; a current
+            // seek invalidates that snapshot, so the stale eviction must not remove a page wanted by the new
+            // window (captured via an already-present PCM block at 16 s).
+            const int long_rate = 8000;
+            const int long_sec = 20;
+            auto lpcm = gen_pcm(1, long_rate, long_rate * long_sec);
+            Bytes lwav = build_wav(lpcm.data(), 1, long_rate, long_rate * long_sec, 16, 1);
+            const std::wstring lpath = tmp.file(L"evict_next.wav");
+            CHECK(write_bytes(lpath, lwav));
+            auto e = std::make_unique<Engine>(48000, 0);
+            auto cur = std::make_shared<Track>(e->next_track_id(), e->shared(), aPath, aSize, kDecoderWav);
+            auto nxt = std::make_shared<Track>(e->next_track_id(), e->shared(), lpath,
+                                               static_cast<int64_t>(lwav.size()), kDecoderWav);
+            xc_track_info ci{}, ni{};
+            bool ready = false;
+            for (int i = 0; i < 15000; ++i) {
+                cur->info(&ci);
+                nxt->info(&ni);
+                if ((ci.header_ready || ci.error != 0) && (ni.header_ready || ni.error != 0)) {
+                    ready = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ready && ci.header_ready == 1 && ci.error == 0);
+            CHECK(ni.header_ready == 1 && ni.error == 0 && ni.duration_samples == 48000ll * long_sec);
+            const int64_t marker_off = 16 * 48000;
+            std::vector<int16_t> marker(960 * 2, 1234);
+            CHECK(nxt->orig.write(marker_off, marker.data(), 960));
+            CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
+            e->set_track(cur, 0);
+            local_test::decode_evict_gate_arm(true, kRoleNext);
+            e->set_next(nxt);
+            CHECK(local_test::decode_evict_gate_wait_entered(5000));
+            // Seek alone (next still attached) invalidates the paused next-slot snapshot.
+            CHECK(e->seek(0) == XC_OK);
+            CHECK(nxt->op_role() == kRoleNext);
+            // Hold the worker at completion of this specific gated eviction so the next worker pass cannot
+            // legitimately re-evict the marker before we observe the stale-eviction decision.
+            local_test::decode_evict_done_arm(true);
+            local_test::decode_evict_gate_release();
+            local_test::decode_evict_gate_arm(false, kRoleNext);
+            CHECK(local_test::decode_evict_done_wait_entered(3000));
+            CHECK(nxt->op_role() == kRoleNext);
+            CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);  // stale eviction skipped
+            // Detach only after the specific stale eviction has completed; verify the completed pass too.
+            const uint64_t next_passes_before = e->test_next_passes();
+            e->set_next(nullptr);
+            CHECK(nxt->op_role() == kRoleNone);
+            local_test::decode_evict_done_release();
+            local_test::decode_evict_done_arm(false);
+            CHECK(e->test_wait_next_passes(next_passes_before + 1, 3000));
+            CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
+            nxt->info(&ni);
+            CHECK(ni.error == 0);
+            local_test::decode_evict_done_release();
+            local_test::decode_evict_done_arm(false);
+            e->stop();
+            e->set_track(nullptr, 0);
+            e->set_next(nullptr);
+        }
+        CHECK(local_test::active_readers() == 0);
+        // Shutdown during a genuinely kernel-pending overlapped read (borrowed overlapped pipe handle):
+        // production wait/cancellation abandons without waiting for completion, and resources are retained
+        // safely until the delayed completion is reaped.
         const int64_t big_frames = 48000ll * 20;
         auto bigpcm = gen_pcm(1, 48000, static_cast<int>(big_frames));
         Bytes bigwav = build_wav(bigpcm.data(), 1, 48000, static_cast<int>(big_frames), 16, 1);
         const std::wstring bp = tmp.file(L"big.wav");
         CHECK(write_bytes(bp, bigwav));
         local_test::reset_stats();
-        const auto s0 = std::chrono::steady_clock::now();
         {
-            xc_engine* xe = xc_engine_create(48000, 0);
-            CHECK(xe != nullptr);
-            if (xe) {
-                xc_track* bt = xc_track_create_cached(xe, bp.c_str(), static_cast<int64_t>(bigwav.size()),
-                                                      kDecoderWav);
+            PendingPipe pipe;
+            CHECK(pipe.ok);
+            if (pipe.ok) {
+                xc_engine* xe = xc_engine_create(48000, 0);
+                CHECK(xe != nullptr);
+                xc_track* bt = xe ? xc_track_create_cached(xe, bp.c_str(), static_cast<int64_t>(bigwav.size()),
+                                                           kDecoderWav)
+                                  : nullptr;
                 CHECK(bt != nullptr);
-                if (bt) {
+                if (xe && bt) {
                     xc_track_info bi{};
                     CHECK(wait_ready(bt, &bi));
                     CHECK(bi.header_ready == 1 && bi.error == 0);
-                    local_test::read_gate_arm(true);
+                    local_test::pending_io_pipe_arm(pipe.read_handle());
+                    local_test::pending_io_gate_arm(true);
+                    local_test::pending_io_reap_gate_arm(true);
                     CHECK(xc_engine_set_track(xe, bt, 0) == XC_OK);
-                    CHECK(local_test::read_gate_wait_entered(5000));
+                    CHECK(local_test::pending_io_gate_wait_entered(5000));  // genuinely pending in current worker
                     xc_track_release(bt);
+                    const auto s0 = std::chrono::steady_clock::now();
+                    xc_engine_destroy(xe);
+                    const auto teardown_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::steady_clock::now() - s0)
+                                                   .count();
+                    CHECK(!local_test::pending_io_gate_entered());
+                    CHECK(teardown_ms < 1500);
+                    // Reaper is held before finalizing the cancelled op: teardown already returned and the
+                    // outstanding reader/handle resources are safely retained until completion/reap.
+                    CHECK(local_test::pending_io_reap_gate_wait_entered(3000));
+                    CHECK(local_test::active_readers() >= 1);
+                    local_test::pending_io_reap_gate_release();
+                    bool drained = false;
+                    for (int i = 0; i < 3000; ++i) {
+                        if (local_test::active_readers() == 0) {
+                            drained = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    CHECK(drained);
+                } else if (xe) {
+                    xc_engine_destroy(xe);
                 }
-                xc_engine_destroy(xe);
-                CHECK(!local_test::read_gate_entered());
-                local_test::read_gate_release();
-                local_test::read_gate_arm(false);
+                local_test::pending_io_pipe_arm(nullptr);
+                local_test::pending_io_gate_arm(false);
+                local_test::pending_io_reap_gate_arm(false);
+                local_test::pending_io_reap_gate_release();
             }
         }
-        const auto shutdown_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s0).count();
-        CHECK(shutdown_ms < 3000);
         CHECK(local_test::active_readers() == 0);
         CHECK(local_test::active_opus_decoders() == 0);
+        // Same production pending cancellation path on the isolated next-slot worker, measuring teardown
+        // separately from engine/track setup.
+        {
+            PendingPipe pipe;
+            CHECK(pipe.ok);
+            if (pipe.ok) {
+                auto e = std::make_unique<Engine>(48000, 0);
+                auto nt = std::make_shared<Track>(e->next_track_id(), e->shared(), bp,
+                                                  static_cast<int64_t>(bigwav.size()), kDecoderWav);
+                xc_track_info ti{};
+                for (int i = 0; i < 15000; ++i) {
+                    nt->info(&ti);
+                    if (ti.header_ready || ti.error != 0) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(ti.header_ready == 1 && ti.error == 0);
+                local_test::pending_io_pipe_arm(pipe.read_handle());
+                local_test::pending_io_gate_arm(true);
+                e->set_next(nt);
+                CHECK(local_test::pending_io_gate_wait_entered(5000));
+                const auto s1 = std::chrono::steady_clock::now();
+                e.reset();  // Engine destructor cancels the pending next-slot read and joins both decoder workers.
+                const auto teardown_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - s1)
+                                                 .count();
+                CHECK(!local_test::pending_io_gate_entered());
+                CHECK(teardown_ms < 1500);
+                nt.reset();  // Track/reader close defers CloseHandle until the pending op is reaped.
+                bool drained = false;
+                for (int i = 0; i < 3000; ++i) {
+                    if (local_test::active_readers() == 0) {
+                        drained = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(drained);
+                local_test::pending_io_pipe_arm(nullptr);
+                local_test::pending_io_gate_arm(false);
+            }
+        }
+        CHECK(local_test::active_readers() == 0);
         local_test::reset_stats();
     }
 
@@ -3461,19 +4020,17 @@ static void test_local_handoff_and_delete() {
             e.set_next(second);
             xc_track_info ia{}, ib{};
             bool ok = false;
+            // Establish full PCM coverage for both tracks before the accelerated render loop so promotion
+            // never depends on decoder-worker scheduling.
             for (int i = 0; i < 20000; ++i) {
                 local->info(&ia);
                 sparse->info(&ib);
-                bool local_ok = ia.header_ready && ia.error == 0 &&
-                                local->orig.first_missing(0, aLen) == aLen;
-                bool sparse_need = true;
-                if (ib.header_ready && ib.error == 0) {
-                    const int64_t check_len = std::min<int64_t>(ib.duration_samples, 48000ll * 2);
-                    sparse_need = check_len > 0 && sparse->orig.first_missing(0, check_len) == check_len;
-                } else {
-                    sparse_need = false;
-                }
-                ok = local_ok && sparse_need;
+                const bool local_ok = ia.header_ready && ia.error == 0 &&
+                                      local->orig.first_missing(0, aLen) == aLen;
+                const int64_t sparse_len = ib.duration_samples;
+                const bool sparse_ok = ib.header_ready && ib.error == 0 && sparse_len > 0 &&
+                                       sparse->orig.first_missing(0, sparse_len) == sparse_len;
+                ok = local_ok && sparse_ok;
                 if (ok) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -3697,20 +4254,21 @@ static void test_local_handoff_and_delete() {
                 CHECK(local_test::active_mappings() == 1);
                 e.set_track(cur, 0);
                 e.set_next(nxt);
-                CHECK(e.play(0) == XC_OK);
-                // Next head (10 s) is decoded; the >10 s tail stays uncached before deletion.
-                bool head = false;
+                // Confirm current WAV full readiness and the next head (10 s) before the accelerated render loop;
+                // the >10 s tail stays uncached before deletion.
+                bool cur_ready = false, head = false;
                 for (int i = 0; i < 20000; ++i) {
-                    if (nxt->orig.first_missing(0, 480000) == 480000) {
-                        head = true;
-                        break;
-                    }
+                    cur_ready = cur->orig.first_missing(0, aLen) == aLen;
+                    head = nxt->orig.first_missing(0, 480000) == 480000;
+                    if (cur_ready && head) break;
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
+                CHECK(cur_ready);
                 CHECK(head);
                 CHECK(nxt->orig.first_missing(480000, 480200) == 480000);
                 const int64_t reads_before_delete = local_test::vorbis_reads();
                 CHECK(DeleteFileW(vpath.c_str()) != 0);
+                CHECK(e.play(0) == XC_OK);
                 // Drive the short current WAV to its end so the next track is promoted; the promoted current
                 // then decodes the uncached tail from the next slot's mapping after deletion.
                 xc_event ev{};

@@ -35,6 +35,13 @@ private const val PROBE_SYMBOL_MISSING: Int = -1
 /** Local cached-file decoder bits; cleared from masks/probes if a stale DLL lacks trackCreateCached. */
 internal const val LOCAL_DECODER_BITS: Int = ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
 
+/** Complete capability mask required by full-rig acceptance (HE remains explicitly excluded). */
+internal const val REQUIRED_FULL_RIG_MASK: Int =
+    WEBM_OPUS or MP4_LC or ADTS_LC or WAV or FLAC or MP3 or OGG_OPUS or OGG_VORBIS
+
+/** Missing bits from [mask] under the full-rig acceptance contract. */
+internal fun missingRequiredCapabilities(mask: Int): Int = REQUIRED_FULL_RIG_MASK and mask.inv()
+
 /** Desktop-only typed error causes mirrored from native TrackInfo.error (XC_ERR_* values). */
 const val LOCAL_ERROR_INVALID: Int = -4
 const val LOCAL_ERROR_IO: Int = -5

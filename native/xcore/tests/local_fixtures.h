@@ -1912,4 +1912,47 @@ inline OpusFixture build_ogg_opus_custom(const std::vector<Bytes>& packets, cons
     return f;
 }
 
+// Ogg Opus fixture with a run of zero-segment granule -1 pages inserted before the last audio packet.
+// Used to prove admission limits and bounded page/byte traversal for accepted empty-page runs.
+inline OpusFixture build_ogg_opus_empty_pages(int channels, int pre_skip, int packet_count,
+                                              int empty_run_before_last, uint32_t serial) {
+    OpusFixture f;
+    f.channels = channels;
+    f.pre_skip = pre_skip;
+    if (packet_count < 1 || empty_run_before_last < 0) return f;
+    std::vector<Bytes> raw = opus_encode_packets(channels, 960, packet_count);
+    if (static_cast<int>(raw.size()) != packet_count) return f;
+    int64_t total_dec = 0;
+    for (const auto& p : raw) {
+        const int n = opus_packet_get_nb_samples(p.data(), static_cast<opus_int32>(p.size()), 48000);
+        if (n != 960) return OpusFixture{};
+        total_dec += n;
+    }
+    f.packets = packet_count;
+    f.total_decoded = total_dec;
+    f.final_granule = total_dec;
+    f.frames48 = f.final_granule - pre_skip;
+    if (f.frames48 <= 0) return OpusFixture{};
+    Bytes head = opus_head_packet(channels, pre_skip, 0);
+    Bytes tags = opus_tags_packet();
+    Bytes out;
+    uint32_t seq = 0;
+    auto add = [&](const Bytes& p) { out.insert(out.end(), p.begin(), p.end()); };
+    add(make_ogg_page_packet(0x02, 0, serial, seq++, head));
+    add(make_ogg_page_packet(0x00, 0, serial, seq++, tags));
+    int64_t cum = 0;
+    for (int i = 0; i < packet_count; ++i) {
+        if (i == packet_count - 1) {
+            for (int e = 0; e < empty_run_before_last; ++e) {
+                add(make_ogg_page(0x00, -1, serial, seq++, Bytes{}, Bytes{}));
+            }
+        }
+        cum += 960;
+        const bool last = (i == packet_count - 1);
+        add(make_ogg_page_packet(last ? 0x04 : 0x00, last ? f.final_granule : cum, serial, seq++, raw[i]));
+    }
+    f.bytes = std::move(out);
+    return f;
+}
+
 }  // namespace localmedia

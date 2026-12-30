@@ -46,9 +46,10 @@ public:
     // Cancellation: while either flag is set, bounded reads fail quickly so a preparation worker can be joined
     // without waiting for a long index/CRC scan, and engine shutdown/seek cancellation interrupts decoder reads.
     void set_cancel_flags(const std::atomic<bool>* prepare, const std::atomic<bool>* shared);
-    // Per-operation cancellation: abort blocking seeks/reads as soon as the track's seek/assignment
-    // generation changes, so obsolete decoder work cannot stall a new seek or publish stale results.
-    void set_work_generation(const std::atomic<uint64_t>* generation, uint64_t expected);
+    // Per-operation cancellation: abort blocking seeks/reads as soon as the authoritative packed
+    // operation state no longer matches the snapshot token ((state & mask) != expected). This derives
+    // directly from the track's operation state with no separately published generation/role mirrors.
+    void set_work_snapshot(const std::atomic<uint64_t>* state, uint64_t mask, uint64_t expected);
     bool cancelled() const;
     void close();
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
@@ -66,7 +67,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 // Single local decoder implementation for verification (probe) and rendering (Track).
@@ -132,6 +133,7 @@ void local_test_vorbis_opened();
 void local_test_vorbis_closed();
 void local_test_vorbis_read();
 void local_test_ogg_page_loaded();
+void local_test_stale_discard();
 // Bounded allocation/index diagnostics (separate from mappings and PCM stores).
 void local_test_index_add(int64_t bytes);
 void local_test_index_sub(int64_t bytes);
@@ -153,11 +155,17 @@ void set_miniaudio_backend_failure(int kind, bool on);  // independently disable
 void fail_next_track_store_init(bool on);     // inject one store-initialization allocation failure
 void fail_next_local_playback(bool on);       // inject one playback allocation failure
 void fail_next_miniaudio_alloc(bool on);      // inject one miniaudio decoder allocation failure
+// Inject MP3 init-phase failures at a specific allocation callback (1-based within the next open) or
+// read_cb invocation (1-based within the next open).
+void fail_miniaudio_alloc_on_call(int call);
+void fail_miniaudio_read_on_call(int call);
 // Deterministic worker acknowledgements (replace fixed sleeps in lifecycle/G6/G16 tests).
 void fail_next_read_after_open(bool on);      // make the first LocalReader read after a successful open fail (Io)
 void fail_next_miniaudio_alloc(bool on);      // make the next miniaudio decoder allocation fail (Runtime)
 int64_t vorbis_reads();
 int64_t ogg_pages_loaded();
+int64_t stale_discards();
+int64_t miniaudio_hidden_failures();
 void count_track_destroyed();
 int64_t tracks_destroyed();
 void prepare_gate_arm(bool on);
@@ -170,6 +178,51 @@ void read_gate_arm(bool on);
 bool read_gate_wait_entered(int timeout_ms);
 void read_gate_release();
 bool read_gate_entered();
+// Uninterruptible pending-read simulation (ignores cancellation until explicitly released) used to prove
+// next-slot isolation while an I/O operation remains outstanding.
+void sticky_read_gate_arm(bool on);
+bool sticky_read_gate_wait_entered(int timeout_ms);
+void sticky_read_gate_release();
+bool sticky_read_gate_entered();
+// Pending overlapped-I/O notification: entered only when ReadFile genuinely returns
+// ERROR_IO_PENDING (never after immediate completion); production wait/cancellation loop handles it.
+void pending_io_gate_arm(bool on);
+bool pending_io_gate_wait_entered(int timeout_ms);
+bool pending_io_gate_entered();
+// Test-only: route the next overlapped ReadFile through a borrowed overlapped pipe handle so the
+// pending operation is genuinely kernel-pending and cancellable through production CancelIoEx/GetOverlappedResult.
+void pending_io_pipe_arm(void* os_handle);
+// Test-only: hold the reaper before it finalizes a cancelled operation so teardown/resource retention can
+// be measured while completion/reaping is still outstanding.
+void pending_io_reap_gate_arm(bool on);
+bool pending_io_reap_gate_wait_entered(int timeout_ms);
+void pending_io_reap_gate_release();
+bool pending_io_reap_gate_entered();
+// Test-only: Vorbis mapped-read gate (does not observe cancellation until released, modelling a stalled
+// mapped page fault) used to prove current-slot Vorbis decoding is isolated from a blocked next slot.
+void vorbis_mapped_gate_arm(bool on);
+bool vorbis_mapped_gate_wait_entered(int timeout_ms);
+void vorbis_mapped_gate_release();
+bool vorbis_mapped_gate_entered();
+// Deterministic barriers around decode dispatch and local eviction commit (generation snapshot coherence).
+void decode_dispatch_gate_arm(bool on, int role);
+bool decode_dispatch_gate_wait_entered(int timeout_ms);
+void decode_dispatch_gate_release();
+bool decode_dispatch_gate_entered();
+bool decode_dispatch_gate_reach(const std::atomic<bool>& quit, const std::atomic<bool>& cancel, int role);
+void decode_evict_gate_arm(bool on, int role);
+bool decode_evict_gate_wait_entered(int timeout_ms);
+void decode_evict_gate_release();
+bool decode_evict_gate_entered();
+bool decode_evict_gate_reach(const std::atomic<bool>& cancel, int role);
+// Specific gated-eviction completion acknowledgement: after the eviction attempt for a gate-armed call
+// finishes (e.g. stale snapshot rejected), signal completion and optionally hold that worker before its
+// next pass until released.
+void decode_evict_done_arm(bool on);
+bool decode_evict_done_wait_entered(int timeout_ms);
+void decode_evict_done_release();
+bool decode_evict_done_entered();
+void decode_evict_gate_done_reach(const std::atomic<bool>& cancel);
 }  // namespace local_test
 #endif
 

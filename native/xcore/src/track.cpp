@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+#include <atomic>
 
 #include "opus.h"
 #include "aac_mf_decoder.h"
@@ -95,17 +96,212 @@ bool track_src_to_ticks(int64_t src_frames, uint32_t timescale, int64_t rate, in
     *out = qv + add;
     return true;
 }
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-std::atomic<int64_t> g_track_test_peak_resident{0};
-#endif
+struct SnapValidateCtx {
+    const Track* track = nullptr;
+    const DecodeSnapshot* snap = nullptr;
+};
+
+bool snap_validate_cb(void* p) {
+    auto* c = static_cast<SnapValidateCtx*>(p);
+    return c && c->track && c->snap && c->track->op_reserve_snapshot(*c->snap);
+}
 }  // namespace
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
+namespace {
+std::atomic<int64_t> g_track_test_peak_resident{0};
+std::atomic<bool> g_track_op_commit_gate_armed{false};
+std::atomic<bool> g_track_op_commit_gate_entered{false};
+std::atomic<bool> g_track_op_commit_gate_release{true};
+}  // namespace
 void track_test_reset_peak() {
     g_track_test_peak_resident.store(0, std::memory_order_relaxed);
 }
 int64_t track_test_peak_resident() {
     return g_track_test_peak_resident.load(std::memory_order_relaxed);
+}
+void track_op_commit_test_arm(bool on) {
+    g_track_op_commit_gate_entered.store(false, std::memory_order_relaxed);
+    g_track_op_commit_gate_release.store(!on, std::memory_order_release);
+    g_track_op_commit_gate_armed.store(on, std::memory_order_release);
+}
+bool track_op_commit_test_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_track_op_commit_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void track_op_commit_test_release() {
+    g_track_op_commit_gate_release.store(true, std::memory_order_release);
+}
+void track_op_commit_test_reach() {
+    if (!g_track_op_commit_gate_armed.exchange(false, std::memory_order_acq_rel)) return;
+    g_track_op_commit_gate_entered.store(true, std::memory_order_release);
+    while (!g_track_op_commit_gate_release.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_track_op_commit_gate_entered.store(false, std::memory_order_release);
+}
+#endif
+
+uint64_t Track::op_generation() const { return op_state_.load(std::memory_order_acquire) >> kOpGenShift; }
+
+int Track::op_role() const {
+    return static_cast<int>(op_state_.load(std::memory_order_acquire) & kOpRoleMask);
+}
+
+DecodeSnapshot Track::op_snapshot() const {
+    std::lock_guard<std::mutex> lk(pos_mu_);
+    const uint64_t v = op_state_.load(std::memory_order_acquire);
+    DecodeSnapshot s;
+    s.gen = v >> kOpGenShift;
+    s.role = static_cast<int>(v & kOpRoleMask);
+    s.playhead = playhead.load(std::memory_order_acquire);
+    return s;
+}
+
+bool Track::op_matches(const DecodeSnapshot& snap) const {
+    const uint64_t v = op_state_.load(std::memory_order_acquire);
+    return static_cast<int>(v & kOpRoleMask) == snap.role && (v >> kOpGenShift) == snap.gen;
+}
+
+// Caller holds pos_mu_. Updates the generation and toggle while preserving/adjusting role bits and returns
+// the new generation.
+static uint64_t track_bump_op_locked(std::atomic<uint64_t>& state, int new_role, bool set_role) {
+    constexpr uint64_t kRoleMask = 0xFFull;
+    constexpr uint64_t kToggleBit = 1ull << 8;
+    constexpr int kShift = 16;
+    for (;;) {
+        uint64_t cur = state.load(std::memory_order_acquire);
+        const uint64_t gen = (cur >> kShift) + 1;
+        const uint64_t low = cur & ((1ull << kShift) - 1);
+        const uint64_t next_low = (low ^ kToggleBit) & ~(set_role ? kRoleMask : 0ull);
+        const uint64_t next = (gen << kShift) | next_low |
+                              (set_role ? (static_cast<uint64_t>(new_role) & kRoleMask) : (low & kRoleMask));
+        if (state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return gen;
+        }
+    }
+}
+
+void Track::bump_op_generation() {
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        track_bump_op_locked(op_state_, kRoleNone, false);
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+void Track::set_role_and_bump(int new_role) {
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        if (new_role == kRoleNone) pending_seek_ = false;
+        track_bump_op_locked(op_state_, new_role, true);
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+void Track::set_role_position_and_bump(int new_role, int64_t position) {
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        pending_seek_ = false;
+        if (position < 0) position = 0;
+        track_bump_op_locked(op_state_, new_role, true);
+        playhead.store(position, std::memory_order_release);
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+void Track::request_seek(int64_t position) {
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        if (position < 0) position = 0;
+        track_bump_op_locked(op_state_, kRoleNone, false);
+        playhead.store(position, std::memory_order_release);
+        pending_seek_ = true;
+        pending_seek_pos_ = position;
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+bool Track::apply_pending_seek(int64_t* cursor_out) {
+    bool applied = false;
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        if (pending_seek_) {
+            int64_t target = pending_seek_pos_;
+            pending_seek_ = false;
+            const int64_t end = end_samples.load(std::memory_order_acquire);
+            if (target < 0) target = 0;
+            if (end > 0 && target > end) target = end;
+            // Invalidate any decode work started under the control-side request generation: it may have
+            // captured an obsolete position before this command reached the callback.
+            track_bump_op_locked(op_state_, kRoleNone, false);
+            playhead.store(target, std::memory_order_release);
+            if (cursor_out) *cursor_out = target;
+            applied = true;
+        }
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (applied) track_op_commit_test_reach();
+#endif
+    return applied;
+}
+
+int64_t Track::apply_current_assignment(int64_t fallback) {
+    int64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        target = pending_seek_ ? pending_seek_pos_ : fallback;
+        pending_seek_ = false;
+        if (target < 0) target = 0;
+        const int64_t end = end_samples.load(std::memory_order_acquire);
+        if (end > 0 && target > end) target = end;
+        track_bump_op_locked(op_state_, kRoleCurrent, true);
+        playhead.store(target, std::memory_order_release);
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+    return target;
+}
+
+bool Track::update_render_progress(uint64_t expected_gen, int64_t cursor) {
+    std::unique_lock<std::mutex> lk(pos_mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    if (pending_seek_) return false;
+    const uint64_t cur = op_state_.load(std::memory_order_acquire);
+    if ((cur >> kOpGenShift) != expected_gen) return false;
+    if (cursor < 0) cursor = 0;
+    playhead.store(cursor, std::memory_order_release);
+    return true;
+}
+
+bool Track::op_reserve_snapshot(const DecodeSnapshot& snap) const {
+    for (;;) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        if (static_cast<int>(cur & kOpRoleMask) != snap.role || (cur >> kOpGenShift) != snap.gen) return false;
+        const uint64_t next = cur ^ kOpToggleBit;
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void Track::test_bind_reader_work(LocalReader& reader, const DecodeSnapshot& snap) const {
+    reader.set_work_snapshot(&op_state_, ~kOpToggleBit,
+                             (snap.gen << kOpGenShift) | (static_cast<uint64_t>(snap.role) & kOpRoleMask));
 }
 #endif
 
@@ -485,6 +681,8 @@ int Track::feed(int64_t offset, const uint8_t* data, size_t len) {
                     if (!header_done_.load(std::memory_order_acquire)) try_header_locked();
                     if (kind_.load(std::memory_order_acquire) == kKindMp4) {
                         apply_feed_retention_locked(cur - n, cur);
+                    } else if (kind_.load(std::memory_order_acquire) == kKindWebm) {
+                        maybe_validate_webm_cues_locked(cur - n, cur);
                     }
                     continue;
                 }
@@ -499,6 +697,8 @@ int Track::feed(int64_t offset, const uint8_t* data, size_t len) {
                 if (kind_.load(std::memory_order_acquire) == kKindMp4) {
                     // Always re-trim on MP4 even if header parsing just failed, so peak residency is bounded.
                     apply_feed_retention_locked(cur - n, cur);
+                } else if (kind_.load(std::memory_order_acquire) == kKindWebm) {
+                    maybe_validate_webm_cues_locked(cur - n, cur);
                 }
             }
         }
@@ -576,6 +776,13 @@ void Track::try_header_locked() {
         return;
     }
     h_ = std::move(h);
+    webm_no_more_clusters_ = false;
+    webm_last_packet_end_ = 0;
+    webm_cue_val_state_ = WebmCueValidationState{};
+    webm_cue_val_need_from_ = webm_cue_val_need_to_ = 0;
+    webm_scan_need_from_ = webm_scan_need_to_ = 0;
+    webm_endpoint_pending_ = false;
+    if (h_.have_cues && !h_.cues_physical_validated) validate_webm_cues_locked();
     int64_t dur_ms = h_.duration_ms();
     if (dur_ms <= 0 && h_.have_cues && !h_.clusters.empty()) {
         int64_t t = h_.clusters.back().time_ms;
@@ -719,10 +926,35 @@ bool Track::ensure_parsed_locked(size_t i) {
     Cluster& c = h_.clusters[i];
     if (c.parsed) return true;
     if (c.end == 0) {
-        if (!cluster_end_from_store(bytes_, h_, &c)) {
-            // Unknown size (or header bytes missing): bounded by the next cluster or the segment.
-            if (!bytes_.has(c.offset, c.offset + 12)) return false;
-            c.end = (i + 1 < h_.clusters.size()) ? h_.clusters[i + 1].offset : h_.segment_end;
+        WebmClusterGeometry geo;
+        int64_t nf = 0, nt = 0;
+        WebmScanResult sr = webm_store_cluster_geometry(bytes_, c.offset, h_.segment_end, &geo, &nf, &nt);
+        if (sr == WebmScanResult::NeedBytes) {
+            webm_scan_need_from_ = nf;
+            webm_scan_need_to_ = nt;
+            return false;
+        }
+        webm_scan_need_from_ = webm_scan_need_to_ = 0;
+        if (sr != WebmScanResult::Ok || geo.end <= c.offset || geo.end > h_.segment_end) {
+            mark_error_locked(XC_ERR_FORMAT, "WebM cluster structure");
+            return false;
+        }
+        c.end = geo.end;
+        {
+            int64_t ms = 0;
+            if (!webm_units_to_ms(geo.have_time ? static_cast<uint64_t>(geo.time_units) : 0, h_.timecode_scale,
+                                  &ms)) {
+                mark_error_locked(XC_ERR_FORMAT, "WebM cluster timecode");
+                return false;
+            }
+            if (h_.have_cues) {
+                if (ms != c.time_ms) {
+                    mark_error_locked(XC_ERR_FORMAT, "WebM cue timestamp mismatch");
+                    return false;
+                }
+            } else {
+                c.time_ms = ms;
+            }
         }
     }
     if (c.end <= c.offset) {
@@ -732,17 +964,102 @@ bool Track::ensure_parsed_locked(size_t i) {
     if (!bytes_.has(c.offset, c.end)) return false;
     std::vector<uint8_t> buf(static_cast<size_t>(c.end - c.offset));
     if (!bytes_.read(c.offset, buf.data(), buf.size())) return false;
-    parse_cluster(buf.data(), buf.size(), h_, &c);
-    // No Cues: the next cluster starts where this one ends.
-    if (!h_.have_cues && i + 1 == h_.clusters.size() && c.end < h_.segment_end) {
-        Cluster n;
-        n.offset = c.end;
-        // Inverse of sample_start: a sample position maps back to the block timecode with +pre_skip. This is
-        // not a double-add — sample_start adds pre_skip once when it goes forward again.
-        n.time_ms = c.packets.empty() ? c.time_ms : (c.packets.back().start + c.packets.back().frames + h_.pre_skip) / 48;
-        h_.clusters.push_back(n);
+    if (!parse_cluster(buf.data(), buf.size(), h_, &c)) {
+        mark_error_locked(XC_ERR_FORMAT, "WebM corrupt cluster");
+        return false;
     }
     return true;
+}
+
+bool Track::discover_next_webm_cluster_locked() {
+    if (h_.have_cues || h_.clusters.empty() || webm_no_more_clusters_) return true;
+    const Cluster& last = h_.clusters.back();
+    if (!last.parsed) return false;
+    if (last.end >= h_.segment_end) {
+        webm_scan_need_from_ = webm_scan_need_to_ = 0;
+        webm_no_more_clusters_ = true;
+        return true;
+    }
+    int64_t found = -1, nf = 0, nt = 0;
+    WebmScanResult sr = webm_store_find_next_cluster(bytes_, last.end, h_.segment_end, &found, &nf, &nt);
+    if (sr == WebmScanResult::NeedBytes) {
+        webm_scan_need_from_ = nf;
+        webm_scan_need_to_ = nt;
+        return false;
+    }
+    webm_scan_need_from_ = webm_scan_need_to_ = 0;
+    if (sr != WebmScanResult::Ok) {
+        mark_error_locked(XC_ERR_FORMAT, "WebM cluster structure");
+        return false;
+    }
+    if (found < 0) {
+        webm_no_more_clusters_ = true;
+        return true;
+    }
+    WebmClusterGeometry geo;
+    sr = webm_store_cluster_geometry(bytes_, found, h_.segment_end, &geo, &nf, &nt);
+    if (sr == WebmScanResult::NeedBytes) {
+        webm_scan_need_from_ = nf;
+        webm_scan_need_to_ = nt;
+        return false;
+    }
+    webm_scan_need_from_ = webm_scan_need_to_ = 0;
+    if (sr != WebmScanResult::Ok || geo.end <= found || geo.end > h_.segment_end) {
+        mark_error_locked(XC_ERR_FORMAT, "WebM cluster structure");
+        return false;
+    }
+    int64_t ms = 0;
+    if (!webm_units_to_ms(geo.have_time ? static_cast<uint64_t>(geo.time_units) : 0, h_.timecode_scale, &ms)) {
+        mark_error_locked(XC_ERR_FORMAT, "WebM cluster timecode");
+        return false;
+    }
+    Cluster n;
+    n.offset = found;
+    n.end = geo.end;
+    n.time_ms = ms;
+    h_.clusters.push_back(n);
+    return true;
+}
+
+void Track::publish_webm_exact_end_locked() {
+    webm_endpoint_pending_ = false;
+    if (exact_end_) return;
+    exact_end_ = true;
+    const int64_t exact = std::max<int64_t>(1, webm_last_packet_end_);
+    end_samples.store(exact, std::memory_order_release);
+    orig.set_end(exact);
+    inst.set_end(exact);
+    host_inst.set_end(exact);
+}
+
+void Track::validate_webm_cues_locked() {
+    if (error_ || h_.cues_physical_validated) return;
+    int64_t nf = 0, nt = 0;
+    const WebmCueValidation v = webm_store_validate_cues(bytes_, &h_, &webm_cue_val_state_, &nf, &nt);
+    if (v == WebmCueValidation::Invalid) {
+        mark_error_locked(XC_ERR_FORMAT, "WebM cues disagree with physical Clusters");
+        return;
+    }
+    if (v == WebmCueValidation::Incomplete) {
+        webm_cue_val_need_from_ = nf;
+        webm_cue_val_need_to_ = nt;
+        return;
+    }
+    webm_cue_val_need_from_ = webm_cue_val_need_to_ = 0;
+}
+
+void Track::maybe_validate_webm_cues_locked(int64_t fed_a, int64_t fed_b) {
+    if (error_ || !header_done_.load(std::memory_order_relaxed) ||
+        kind_.load(std::memory_order_relaxed) != kKindWebm || !h_.have_cues || h_.cues_physical_validated) {
+        return;
+    }
+    if (fed_b <= fed_a) return;
+    if (webm_cue_val_state_.started) {
+        const int64_t nfa = webm_cue_val_need_from_;
+        const int64_t ntb = webm_cue_val_need_to_;
+        if (ntb > nfa && !(fed_a < ntb && fed_b > nfa)) return;
+    }
+    validate_webm_cues_locked();
 }
 
 bool Track::next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to) {
@@ -940,9 +1257,38 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
         }
     }
     if (kind_.load(std::memory_order_acquire) == kKindMp4) return next_fetch_mp4_locked(max_len, from, to);
+    // H10/M8: structural cluster/cue discovery may need a bounded header read beyond the audio preload
+    // boundary (e.g. the next cluster header that terminates an unknown-size cluster, or trailing metadata).
+    auto emit_webm_need = [&](int64_t& nf, int64_t& nt) -> bool {
+        if (nt <= nf) return false;
+        const int64_t Lseg = h_.segment_end > 0 ? std::min<int64_t>(L, h_.segment_end) : L;
+        const int64_t a = std::max<int64_t>(0, nf);
+        const int64_t b = std::min<int64_t>(Lseg, nt);
+        if (b <= a) {
+            nf = nt = 0;
+            return false;
+        }
+        auto g = bytes_.first_gap(a, b);
+        if (g.first < g.second) {
+            *from = g.first;
+            int64_t cap = std::min<int64_t>(L, std::min<int64_t>(g.second, g.first + max_len));
+            if (cap <= *from) cap = std::min<int64_t>(L, *from + 1);
+            *to = cap;
+            return *to > *from;
+        }
+        nf = nt = 0;
+        return false;
+    };
+    if (emit_webm_need(webm_scan_need_from_, webm_scan_need_to_)) return true;
+    if (h_.have_cues && !h_.cues_physical_validated &&
+        emit_webm_need(webm_cue_val_need_from_, webm_cue_val_need_to_)) {
+        return true;
+    }
     if (h_.clusters.empty()) return false;
     const int64_t P = playhead.load(std::memory_order_relaxed);
-    size_t ci = cluster_for_sample_locked(std::max<int64_t>(0, P - kFetchBack));
+    // H10/M8: initial playback must fetch the physical first cluster even when short Opus clusters share
+    // the same provisional start time around pre-skip.
+    size_t ci = P <= kFetchBack ? 0 : cluster_for_sample_locked(P - kFetchBack);
     int64_t start = h_.clusters[ci].offset;
     int64_t limit_end = h_.segment_end > 0 ? std::min(L, h_.segment_end) : L;
     const int64_t lim_ms = fetch_limit_ms_.load(std::memory_order_relaxed);
@@ -978,7 +1324,8 @@ void Track::publish_aac_end_locked(int64_t exact) {
     end_samples.store(exact, std::memory_order_release);
 }
 
-bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done) {
+bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done,
+                                  const DecodeSnapshot* snap) {
     // Fills leading empty-edit silence from the containing mixer block boundary so the block across the
     // lead/media join is complete after a cold non-grid seek (H12).
     if (done) *done = false;
@@ -999,15 +1346,25 @@ bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* 
     std::vector<int16_t> zeros(48000 * 2, 0);
     while (s < e) {
         const int64_t n = std::min<int64_t>(e - s, 48000);
-        if (!orig.write(s, zeros.data(), n)) break;
+        bool wrote = false;
+        if (snap) {
+            SnapValidateCtx ctx{this, snap};
+            wrote = orig.write_if(s, zeros.data(), n, &snap_validate_cb, &ctx);
+            if (!wrote && !op_matches(*snap)) return false;
+        } else {
+            wrote = orig.write(s, zeros.data(), n);
+        }
+        if (!wrote) break;
         s += n;
     }
     if (done) *done = (orig.first_missing(from, to) >= to);
     return true;
 }
 
-bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
+bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx,
+                                   const DecodeSnapshot* snap) {
     bool hit_need = false;
+    bool stale_write = false;
     auto finish_pass = [&](bool result) -> bool {
         if (!hit_need) {
             // Decoder owns and clears only its own pin; never touch the fetch/parser read-ahead pin (H12).
@@ -1046,7 +1403,10 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
         if (need >= to) return finish_pass(false);
         if (lead > 0 && need < lead) {
             bool done = false;
-            ensure_silence_locked(from, to, lead, &done);
+            if (!ensure_silence_locked(from, to, lead, &done, snap)) {
+                if (snap && !op_matches(*snap)) return finish_pass(false);
+                return finish_pass(false);
+            }
             if (done) return finish_pass(true);
             need = orig.first_missing(from, to);
             if (need >= to) return finish_pass(true);
@@ -1060,7 +1420,15 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             std::vector<int16_t> zeros(static_cast<size_t>(std::min<int64_t>(lead - s, 48000)) * 2, 0);
             while (s < lead) {
                 const int64_t n = std::min<int64_t>(lead - s, 48000);
-                if (!orig.write(s, zeros.data(), n)) break;
+                bool wrote = false;
+                if (snap) {
+                    SnapValidateCtx ctx{this, snap};
+                    wrote = orig.write_if(s, zeros.data(), n, &snap_validate_cb, &ctx);
+                    if (!wrote && !op_matches(*snap)) return finish_pass(false);
+                } else {
+                    wrote = orig.write(s, zeros.data(), n);
+                }
+                if (!wrote) break;
                 s += n;
             }
         }
@@ -1233,8 +1601,18 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             if (ws < 0) ws = 0;
             bool w = false;
             if (we > ws) {
-                if (!orig.write(ws, chunk.data() + (ws - track_start) * 2, we - ws)) write_failed = true;
-                else w = true;
+                if (snap) {
+                    SnapValidateCtx ctx{this, snap};
+                    w = orig.write_if(ws, chunk.data() + (ws - track_start) * 2, we - ws, &snap_validate_cb,
+                                      &ctx);
+                    if (!w && !op_matches(*snap)) {
+                        stale_write = true;
+                        return false;
+                    }
+                } else {
+                    w = orig.write(ws, chunk.data() + (ws - track_start) * 2, we - ws);
+                }
+                if (!w) write_failed = true;
             }
             int64_t next_end = track_start + frames;
             if (deferred_tail_limit >= 0 && next_end > deferred_tail_limit) next_end = deferred_tail_limit;
@@ -1254,6 +1632,7 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                 }
                 aac_stream_done_ = true;
                 if (got) wrote = write_chunk(aac_pcm_chunk_, start) || wrote;
+                if (stale_write) return false;
                 if (leading_gap_unfillable) {
                     mark_error_locked(XC_ERR_FORMAT, "unfillable presentation gap");
                     return false;
@@ -1421,6 +1800,7 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             if (got && !aac_pcm_chunk_.empty()) {
                 wrote = write_chunk(aac_pcm_chunk_, start) || wrote;
             }
+            if (stale_write) return finish_pass(false);
             if (leading_gap_unfillable) {
                 mark_error_locked(XC_ERR_FORMAT, "unfillable presentation gap");
                 return finish_pass(false);
@@ -1455,7 +1835,7 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
         return finish_pass(false);
     }
 }
-bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
+bool Track::decode_some_snapshot(const DecodeSnapshot& snap, int max_packets, DecoderContext* ctx) {
     if (!ready.load(std::memory_order_acquire)) return false;
     if (kind_.load(std::memory_order_acquire) == kKindLocal) {
         // Local decoding uses worker-owned state (LocalTrackState::decode_mu); only a short snapshot check is
@@ -1464,19 +1844,57 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
             std::lock_guard<std::mutex> short_lk(mu_);
             if (error_) return false;
         }
-        return decode_some_local_locked(from, to, max_packets, ctx);
+        return decode_some_local_locked(snap, max_packets, ctx);
     }
     std::lock_guard<std::mutex> lk(mu_);
     if (error_) return false;
+    // Validate again under the sparse-track mutation lock: a worker can pass an earlier check, pause, and
+    // resume after promotion/seek changed the role or generation.
+    if (!op_matches(snap)) return false;
+    return decode_some_locked_impl(snap.from, snap.to, max_packets, ctx, &snap);
+}
+
+bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
+    if (!ready.load(std::memory_order_acquire)) return false;
+    if (kind_.load(std::memory_order_acquire) == kKindLocal) {
+        DecodeSnapshot snap = op_snapshot();
+        snap.from = from;
+        snap.to = to;
+        return decode_some_snapshot(snap, max_packets, ctx);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (error_) return false;
+    return decode_some_locked_impl(from, to, max_packets, ctx, nullptr);
+}
+
+bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, DecoderContext* ctx,
+                                    const DecodeSnapshot* snap) {
     const int kind = kind_.load(std::memory_order_acquire);
     if (kind == kKindMp4) {
-        return decode_some_mp4_locked(from, to, max_packets, ctx);
+        return decode_some_mp4_locked(from, to, max_packets, ctx, snap);
     }
     if (!dec_ || h_.clusters.empty()) return false;
     const int64_t end = end_samples.load(std::memory_order_relaxed);
     to = std::min(to, end);
     from = std::max<int64_t>(0, from);
     if (from >= to) return false;
+    // H10 endpoint: the final packet may have positive DiscardPadding (dec_next_ advances untrimmed while
+    // PCM ends earlier). If trailing metadata is still missing, keep decode stopped and retry only the
+    // pending endpoint discovery when bytes arrive instead of resetting/re-decoding the trimmed packet.
+    if (webm_endpoint_pending_) {
+        if (!h_.have_cues) {
+            if (!discover_next_webm_cluster_locked()) return false;
+            webm_endpoint_pending_ = false;
+            if (dec_cluster_ + 1 >= h_.clusters.size() && webm_no_more_clusters_) {
+                if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
+                const int64_t exact = end_samples.load(std::memory_order_acquire);
+                to = std::min(to, exact);
+                if (from >= to) return false;
+            }
+        } else {
+            webm_endpoint_pending_ = false;
+        }
+    }
     int64_t need = orig.first_missing(from, to);
     if (need >= to) return false;
 
@@ -1519,10 +1937,34 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
     int done = 0;
     const int ch = h_.channels;
     while (done < max_packets) {
-        if (dec_cluster_ >= h_.clusters.size()) break;
+        if (dec_cluster_ >= h_.clusters.size()) {
+            if (!h_.have_cues && !h_.clusters.empty() && !webm_no_more_clusters_) {
+                if (!discover_next_webm_cluster_locked()) {
+                    webm_endpoint_pending_ = true;
+                    break;
+                }
+                if (dec_cluster_ < h_.clusters.size()) continue;
+                if (webm_no_more_clusters_) {
+                    if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
+                }
+            }
+            break;
+        }
         if (!ensure_parsed_locked(dec_cluster_)) break;  // bytes not here yet
         Cluster& cl = h_.clusters[dec_cluster_];
         if (dec_packet_ >= cl.packets.size()) {
+            if (!h_.have_cues && dec_cluster_ + 1 == h_.clusters.size() && !webm_no_more_clusters_) {
+                if (!discover_next_webm_cluster_locked()) {
+                    webm_endpoint_pending_ = true;
+                    break;
+                }
+                if (dec_cluster_ + 1 == h_.clusters.size() && webm_no_more_clusters_) {
+                    if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
+                    ++dec_cluster_;
+                    dec_packet_ = 0;
+                    continue;
+                }
+            }
             ++dec_cluster_;
             dec_packet_ = 0;
             continue;
@@ -1547,19 +1989,40 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
         if (std::llabs(s - dec_next_) <= 48) s = dec_next_;
         int64_t keep = std::max<int64_t>(0, n - pk.trim_end);
         int64_t ws = std::max<int64_t>(s, std::max<int64_t>(discard_until_, 0));
-        if (ws < s + keep) orig.write(ws, pcm_.data() + (ws - s) * 2, s + keep - ws);
+        if (ws < s + keep) {
+            if (snap) {
+                SnapValidateCtx ctx{this, snap};
+                const bool wrote = orig.write_if(ws, pcm_.data() + (ws - s) * 2, s + keep - ws,
+                                                 &snap_validate_cb, &ctx);
+                if (!wrote && !op_matches(*snap)) {
+                    dec_valid_ = false;
+                    return false;
+                }
+            } else {
+                orig.write(ws, pcm_.data() + (ws - s) * 2, s + keep - ws);
+            }
+        }
         dec_next_ = s + n;
+        webm_last_packet_end_ = s + keep;
         ++dec_packet_;
         ++done;
 
-        const bool last_cluster = dec_cluster_ + 1 == h_.clusters.size() && (h_.have_cues || cl.end >= h_.segment_end);
-        if (last_cluster && dec_packet_ == cl.packets.size() && !exact_end_) {
-            exact_end_ = true;
-            int64_t exact = std::max<int64_t>(1, s + keep);
-            end_samples.store(exact, std::memory_order_release);
-            orig.set_end(exact);
-            inst.set_end(exact);
-            host_inst.set_end(exact);
+        const size_t packet_count = cl.packets.size();
+        const bool last_known_cluster = dec_cluster_ + 1 == h_.clusters.size();
+        if (packet_count > 0 && dec_packet_ == packet_count && !exact_end_) {
+            bool at_physical_end = false;
+            if (h_.have_cues) {
+                at_physical_end = last_known_cluster;
+            } else if (last_known_cluster) {
+                if (webm_no_more_clusters_) {
+                    at_physical_end = true;
+                } else if (discover_next_webm_cluster_locked()) {
+                    if (dec_cluster_ + 1 == h_.clusters.size() && webm_no_more_clusters_) at_physical_end = true;
+                } else {
+                    webm_endpoint_pending_ = true;
+                }
+            }
+            if (at_physical_end) publish_webm_exact_end_locked();
         }
         if (dec_next_ >= to) break;
     }
@@ -1599,16 +2062,91 @@ void Track::evict_range(int64_t keep_from, int64_t keep_to) {
 }
 
 bool Track::evict_if_generation(int64_t cursor, uint64_t expected_gen) {
-    if (op_generation_.load(std::memory_order_acquire) != expected_gen) return false;
+    if (op_generation() != expected_gen) return false;
     evict(cursor);
     return true;
+}
+
+bool Track::publish_local_pcm(int64_t start, const int16_t* pcm, int64_t frames, const DecodeSnapshot& snap,
+                              bool* stale) {
+    if (stale) *stale = false;
+    SnapValidateCtx ctx{this, &snap};
+    const bool ok = orig.write_if(start, pcm, frames, &snap_validate_cb, &ctx);
+    if (ok) return true;
+    if (!op_matches(snap)) {
+        if (stale) *stale = true;
+        return false;
+    }
+    return false;
+}
+
+bool Track::evict_pcm_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
+    SnapValidateCtx ctx{this, &snap};
+    if (snap.role == kRoleNext) {
+        return orig.evict_outside_if(0, 15 * kSampleRate, &sh_->retirer, &sh_->gen, &snap_validate_cb, &ctx);
+    }
+    if (!orig.evict_outside_if(cursor - kKeepBehind, cursor + kKeepAhead, &sh_->retirer, &sh_->gen,
+                               &snap_validate_cb, &ctx)) {
+        return false;
+    }
+    if (!inst.evict_outside_if(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, &sh_->gen,
+                               &snap_validate_cb, &ctx)) {
+        return false;
+    }
+    return host_inst.evict_outside_if(cursor - kInstBehind, cursor + kInstAhead, &sh_->retirer, &sh_->gen,
+                                      &snap_validate_cb, &ctx);
+}
+
+bool Track::evict_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
+    if (!ready.load(std::memory_order_acquire)) return false;
+    if (!op_matches(snap)) return false;
+    auto finish = [&](bool result) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        local_test::decode_evict_gate_done_reach(sh_->cancel);
+#endif
+        return result;
+    };
+    if (kind_.load(std::memory_order_acquire) == kKindLocal) {
+        if (!local_) return false;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        if (!local_test::decode_evict_gate_reach(sh_->cancel, snap.role)) return false;
+#endif
+        if (cursor < 0) cursor = 0;
+        if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
+        return finish(evict_pcm_if_snapshot(cursor, snap));
+    }
+    // Sparse WebM/MP4: the worker may have validated its snapshot before pausing; validate again at the
+    // store writer locks during PCM eviction and under the track mutation lock before compressed-byte eviction.
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (!local_test::decode_evict_gate_reach(sh_->cancel, snap.role)) return false;
+#endif
+    if (cursor < 0) cursor = 0;
+    if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
+    if (!evict_pcm_if_snapshot(cursor, snap)) return finish(false);
+    if (snap.role == kRoleNext) return finish(true);
+    if (bytes_.length() > kMaxResidentBytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!op_matches(snap)) return finish(false);
+        if (kind_.load(std::memory_order_acquire) == kKindMp4) {
+            // R4: one page-aware retention policy; active parse/AU pins take priority over the playhead
+            // window and backfill so worker eviction after NeedBytes never drops an in-progress box.
+            apply_mp4_eviction_locked(cursor);
+            return finish(true);
+        }
+        if (h_.clusters.empty()) return finish(true);
+        int64_t a = h_.clusters[cluster_for_sample_locked(std::max<int64_t>(0, cursor - kLongWindowBehind))].offset;
+        size_t cj = cluster_for_sample_locked(cursor + kLongWindowAhead);
+        int64_t b = cj + 1 < h_.clusters.size() ? h_.clusters[cj + 1].offset : bytes_.length();
+        bytes_.evict_outside(a, b);  // never drops page 0 (header)
+    }
+    return finish(true);
 }
 
 void Track::evict(int64_t cursor) {
     if (!ready.load(std::memory_order_acquire)) return;
     if (cursor < 0) cursor = 0;
     if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
-    if (role.load(std::memory_order_relaxed) == kRoleNext) {
+    if (op_role() == kRoleNext) {
         orig.evict_outside(0, 15 * kSampleRate, &sh_->retirer, &sh_->gen);
         return;
     }
@@ -1985,29 +2523,37 @@ void Track::local_prepare_main() {
     }
 }
 
-bool Track::decode_some_local_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
+bool Track::decode_some_local_locked(const DecodeSnapshot& snap, int max_packets, DecoderContext* ctx) {
     if (!local_) return false;
     LocalTrackState& ls = *local_;
     try {
         std::lock_guard<std::mutex> dlk(ls.decode_mu);
-        // Snapshot the seek/assignment generation before any blocking work (seek included) so a new
-        // seek/track assignment or engine shutdown invalidates the operation as soon as it is observed.
-        const uint64_t gen = op_generation();
-        const int role_snapshot = role.load(std::memory_order_relaxed);
+        // Carry the single dispatch snapshot (generation + role + requested window) through seek, decode,
+        // publication and eviction. No independent generation/role/window reload is performed here.
+        const uint64_t gen = snap.gen;
+        const int role_snapshot = snap.role;
+        int64_t from = snap.from;
+        int64_t to = snap.to;
         const auto t0 = std::chrono::steady_clock::now();
         const auto stop_requested = [&]() -> bool {
             if (sh_->cancel.load(std::memory_order_acquire) || cancel_prepare_.load(std::memory_order_acquire)) {
                 return true;
             }
-            if (op_generation() != gen) return true;
-            if (role.load(std::memory_order_relaxed) != role_snapshot) return true;
-            return false;
+            return !op_matches(snap);
         };
         const auto obsolete = [&]() -> bool {
             ls.dec_valid = false;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (!op_matches(snap)) local_test_stale_discard();
+#endif
             return false;
         };
-        if (ls.reader) ls.reader->set_work_generation(&op_generation_, gen);
+        if (ls.reader) {
+            // Cancellation derives directly from the authoritative packed operation state (role + generation),
+            // ignoring only the reservation toggle bit.
+            ls.reader->set_work_snapshot(&op_state_, ~kOpToggleBit,
+                                         (gen << kOpGenShift) | (static_cast<uint64_t>(role_snapshot) & kOpRoleMask));
+        }
         if (stop_requested()) return obsolete();
         if (ls.local_kind == kDecoderAdtsLc) {
             if (!ctx) {
@@ -2061,8 +2607,7 @@ bool Track::decode_some_local_locked(int64_t from, int64_t to, int max_packets, 
             ls.next_out48 = block_start;
         }
         if (max_packets <= 0) max_packets = 1;
-        // Next-slot work is bounded more tightly (shorter chunks, fewer chunks and a smaller wall budget) so
-        // the single decoder worker stays responsive to current playback and new assignments/seeks.
+        // Next-slot work is also isolated on its own decoder worker; keep tighter chunks as a second guard.
         const int64_t chunk_frames = next_slot ? 960 : 4800;
         const int max_chunks = next_slot ? std::min<int>(max_packets, 4) : max_packets;
         const int64_t budget_ms = next_slot ? 4 : 8;
@@ -2092,7 +2637,10 @@ bool Track::decode_some_local_locked(int64_t from, int64_t to, int max_packets, 
                     mark_worker_error(XC_ERR_STATE, "local decoder overproduced");
                     return false;
                 }
-                if (!orig.write(ls.next_out48, ls.pcm_chunk.data(), static_cast<int64_t>(produced))) {
+                bool stale = false;
+                if (!publish_local_pcm(ls.next_out48, ls.pcm_chunk.data(), static_cast<int64_t>(produced), snap,
+                                       &stale)) {
+                    if (stale) return obsolete();
                     mark_worker_error(XC_ERR_STATE, "PCM store write failed");
                     return false;
                 }
@@ -2121,5 +2669,4 @@ bool Track::decode_some_local_locked(int64_t from, int64_t to, int max_packets, 
         return false;
     }
 }
-
 }  // namespace xc

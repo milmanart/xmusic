@@ -15,6 +15,16 @@
 
 namespace xc {
 
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+// Deterministic pause point at the start of synchronized retirement collection (before any callback
+// generation/idle state is sampled), used by the concurrent start/eviction/collection regression.
+void retirer_test_collect_gate_arm(bool on);
+bool retirer_test_collect_gate_wait_entered(int timeout_ms);
+void retirer_test_collect_gate_release();
+bool retirer_test_collect_gate_entered();
+void retirer_test_collect_gate_reach();
+#endif
+
 // Defers frees until the audio callback can no longer hold a pointer to the memory.
 class Retirer {
 public:
@@ -22,14 +32,50 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         q_.push_back({gen, std::move(fn)});
     }
-    // Frees entries retired at least two callback generations ago (or all of them if no callback runs).
-    void collect(uint64_t gen, bool callback_idle) {
+    // Callback inactivity state is coordinated under the same mutex used for retirement/collection, so a
+    // collector can never apply a stale idle observation taken before playback started.
+    void set_callback_idle(bool idle) {
+        std::lock_guard<std::mutex> lk(mu_);
+        callback_idle_ = idle;
+    }
+    bool callback_idle() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return callback_idle_;
+    }
+    // Sample the authoritative callback generation and the synchronized idle state while selecting the
+    // retirement batch under mu_. Frees entries retired at least two callback generations ago, or all of
+    // them when no audio callback can be running.
+    void collect(const std::atomic<uint64_t>* gen_src) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        retirer_test_collect_gate_reach();
+#endif
         std::vector<std::function<void()>> run;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            const uint64_t gen = gen_src ? gen_src->load(std::memory_order_acquire) : 0;
+            const bool idle = callback_idle_;
             auto it = q_.begin();
             while (it != q_.end()) {
-                if (callback_idle || gen >= it->first + 2) {
+                if (idle || gen >= it->first + 2) {
+                    run.push_back(std::move(it->second));
+                    it = q_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& f : run) f();
+    }
+    // Explicit foreground/host collection: an external idle hint can never override an actively running
+    // callback; the synchronized internal state still requires the two-generation grace period.
+    void collect(uint64_t gen, bool callback_idle_hint) {
+        std::vector<std::function<void()>> run;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool idle = callback_idle_hint && callback_idle_;
+            auto it = q_.begin();
+            while (it != q_.end()) {
+                if (idle || gen >= it->first + 2) {
                     run.push_back(std::move(it->second));
                     it = q_.erase(it);
                 } else {
@@ -42,7 +88,8 @@ public:
     ~Retirer() { collect(~0ull, true); }
 
 private:
-    std::mutex mu_;
+    mutable std::mutex mu_;
+    bool callback_idle_ = true;
     std::vector<std::pair<uint64_t, std::function<void()>>> q_;
 };
 
@@ -67,10 +114,18 @@ public:
     // Writes interleaved stereo frames into previously unwritten gaps in [start, start + frames);
     // already-published frames remain immutable until eviction.
     bool write(int64_t start, const int16_t* pcm, int64_t frames);
+    // Validation-gated write: validate(ctx) runs under the store writer lock immediately before mutation;
+    // a false result leaves the store untouched and linearizes nothing.
+    bool write_if(int64_t start, const int16_t* pcm, int64_t frames, bool (*validate)(void*), void* ctx);
     // Exact end of the track once known: the last partial block becomes ready when written up to `end`.
     void set_end(int64_t end);
     void evict_outside(int64_t keep_from, int64_t keep_to, Retirer* r, uint64_t gen);
     void evict_outside(int64_t keep_from, int64_t keep_to, Retirer* r, const std::atomic<uint64_t>* gen_src);
+    // Validation-gated eviction: when the store is initialized, validate(ctx) runs under the store writer lock
+    // immediately before any page mutation; false aborts without touching the store. Returns the validate result
+    // (true when the store is not initialized and no mutation is needed).
+    bool evict_outside_if(int64_t keep_from, int64_t keep_to, Retirer* r, const std::atomic<uint64_t>* gen_src,
+                          bool (*validate)(void*), void* ctx);
     void clear(Retirer* r, uint64_t gen);
     void clear(Retirer* r, const std::atomic<uint64_t>* gen_src);
     // First frame in [from, to) that is not written (to if all are).
@@ -87,6 +142,7 @@ public:
     int64_t bytes() const { return bytes_.load(std::memory_order_relaxed); }
 
 private:
+    bool write_locked(int64_t start, const int16_t* pcm, int64_t frames);
     void update_blocks(int64_t a, int64_t b);  // writer lock held
 
     std::atomic<bool> inited_{false};

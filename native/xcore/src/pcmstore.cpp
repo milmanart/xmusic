@@ -1,10 +1,47 @@
 #include "pcmstore.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstring>
+#include <thread>
 
 namespace xc {
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+namespace {
+std::atomic<bool> g_retirer_collect_gate_armed{false};
+std::atomic<bool> g_retirer_collect_gate_entered{false};
+std::atomic<bool> g_retirer_collect_gate_release{true};
+}  // namespace
+void retirer_test_collect_gate_arm(bool on) {
+    g_retirer_collect_gate_entered.store(false, std::memory_order_relaxed);
+    g_retirer_collect_gate_release.store(!on, std::memory_order_release);
+    g_retirer_collect_gate_armed.store(on, std::memory_order_release);
+}
+bool retirer_test_collect_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_retirer_collect_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void retirer_test_collect_gate_release() {
+    g_retirer_collect_gate_release.store(true, std::memory_order_release);
+}
+bool retirer_test_collect_gate_entered() {
+    return g_retirer_collect_gate_entered.load(std::memory_order_acquire);
+}
+void retirer_test_collect_gate_reach() {
+    if (!g_retirer_collect_gate_armed.exchange(false, std::memory_order_acq_rel)) return;
+    g_retirer_collect_gate_entered.store(true, std::memory_order_release);
+    while (!g_retirer_collect_gate_release.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_retirer_collect_gate_entered.store(false, std::memory_order_release);
+}
+#endif
 
 PcmStore::~PcmStore() {
     if (!pages_) return;
@@ -27,6 +64,17 @@ void PcmStore::init(int64_t capacity) {
 
 bool PcmStore::write(int64_t start, const int16_t* pcm, int64_t frames) {
     std::lock_guard<std::mutex> lk(wmu_);
+    return write_locked(start, pcm, frames);
+}
+
+bool PcmStore::write_if(int64_t start, const int16_t* pcm, int64_t frames, bool (*validate)(void*), void* ctx) {
+    std::lock_guard<std::mutex> lk(wmu_);
+    if (!inited_.load(std::memory_order_relaxed)) return false;
+    if (validate && !validate(ctx)) return false;
+    return write_locked(start, pcm, frames);
+}
+
+bool PcmStore::write_locked(int64_t start, const int16_t* pcm, int64_t frames) {
     if (!inited_.load(std::memory_order_relaxed) || !pcm || frames <= 0 || start < 0) return false;
     if (start > INT64_MAX - frames) return false;
     int64_t a = start;
@@ -112,6 +160,16 @@ void PcmStore::evict_outside(int64_t keep_from, int64_t keep_to, Retirer* r, con
     if (!inited_.load(std::memory_order_relaxed)) return;
     evict_outside_impl(keep_from, keep_to, capacity_, pages_n_, blocks_n_, pages_.get(), ready_.get(), &written_,
                        &bytes_, r, gen_src, 0);
+}
+
+bool PcmStore::evict_outside_if(int64_t keep_from, int64_t keep_to, Retirer* r,
+                                const std::atomic<uint64_t>* gen_src, bool (*validate)(void*), void* ctx) {
+    std::lock_guard<std::mutex> lk(wmu_);
+    if (!inited_.load(std::memory_order_relaxed)) return true;
+    if (validate && !validate(ctx)) return false;
+    evict_outside_impl(keep_from, keep_to, capacity_, pages_n_, blocks_n_, pages_.get(), ready_.get(), &written_,
+                       &bytes_, r, gen_src, 0);
+    return true;
 }
 
 void PcmStore::clear(Retirer* r, uint64_t gen) { evict_outside(LLONG_MAX, LLONG_MAX, r, gen); }
