@@ -389,19 +389,32 @@ static std::vector<uint8_t> sparse_long_webm() {
         }
         return el(kCluster, body);
     };
-    auto c0 = cluster(0);
-    auto c80 = cluster(80000);
-    auto make_cues = [&](uint64_t p0, uint64_t p80) {
-        auto cp = [&](uint64_t t, uint64_t p) {
-            return el(kCuePoint, cat({uint_el(kCueTime, t, 4),
-                el(kCueTrackPositions, cat({uint_el(0xF7, 1, 1), uint_el(kCueClusterPosition, p, 4)}))}));
-        };
-        return el(kCues, cat({cp(0, p0), cp(80000, p80)}));
+    // Contiguous 0..82 s timeline (2 s clusters, 20 ms packets) with Cues at 0 and 80 s. A sparse fixture
+    // with an unfilled 2..80 s hole is rejected by the production unfillable-gap contract; distant seek is
+    // still exercised by evicting the target page and seeking 80 s while the stale next worker is paused.
+    std::vector<std::vector<uint8_t>> clusters;
+    for (uint32_t idx = 0; idx <= 40; ++idx) clusters.push_back(cluster(idx * 2000u));
+    auto make_cues = [&](const std::vector<uint64_t>& positions) {
+        std::vector<uint8_t> cue_body;
+        for (size_t i = 0; i < positions.size(); ++i) {
+            auto cp = el(kCuePoint, cat({uint_el(kCueTime, static_cast<uint64_t>(i) * 2000u, 4),
+                el(kCueTrackPositions, cat({uint_el(0xF7, 1, 1), uint_el(kCueClusterPosition, positions[i], 4)}))}));
+            cue_body.insert(cue_body.end(), cp.begin(), cp.end());
+        }
+        return el(kCues, cue_body);
     };
-    auto cues = make_cues(0, 0);
+    std::vector<uint64_t> cue_positions(clusters.size(), 0);
+    auto cues = make_cues(cue_positions);
     uint64_t base = info.size() + tracks.size() + cues.size();
-    cues = make_cues(base, base + c0.size());
-    return cat({el(kEBML, {}), el(kSegment, cat({info, tracks, cues, c0, c80}))});
+    uint64_t cur_offset = base;
+    for (size_t i = 0; i < clusters.size(); ++i) {
+        cue_positions[i] = cur_offset;
+        cur_offset += clusters[i].size();
+    }
+    cues = make_cues(cue_positions);
+    std::vector<uint8_t> seg_body = cat({info, tracks, cues});
+    for (const auto& cl : clusters) seg_body.insert(seg_body.end(), cl.begin(), cl.end());
+    return cat({el(kEBML, {}), el(kSegment, seg_body)});
 }
 
 // Small 60 ms Opus/WebM probe fixture: optional video track and independently damaged first/last packets.
