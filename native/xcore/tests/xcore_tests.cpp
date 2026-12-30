@@ -13350,6 +13350,530 @@ static void test_w3a_fix8_review() {
             CHECK(ti.error == XC_ERR_FORMAT && t.has_error());
         }
     }
+
+    // Astra fix12 re-review shared WebM helpers.
+    {
+        const std::vector<uint8_t> pkt = {0xF8, 0, 0};
+        auto padded_block = [&](int rel, uint64_t ns) {
+            std::vector<uint8_t> b = {0x81, static_cast<uint8_t>(rel >> 8), static_cast<uint8_t>(rel & 0xFF), 0x80};
+            b.insert(b.end(), pkt.begin(), pkt.end());
+            return el(eb::kBlockGroup, cat({el(eb::kBlock, b), uint_el(eb::kDiscardPadding, ns, 8)}));
+        };
+        auto make_cl = [&](int tc, const std::vector<uint8_t>& body) {
+            return el(eb::kCluster, cat({uint_el(eb::kTimecode, static_cast<uint64_t>(tc), 2), body}));
+        };
+        auto audio_n = [&](int count, uint64_t trim_ns = 0) {
+            std::vector<uint8_t> body;
+            for (int i = 0; i < count; ++i) {
+                auto bl = (i == 0 && trim_ns) ? padded_block(0, trim_ns)
+                                              : block_el(static_cast<int16_t>(i * 20), pkt);
+                body.insert(body.end(), bl.begin(), bl.end());
+            }
+            return body;
+        };
+        auto webm_file = [&](const std::vector<uint8_t>& rest) {
+            return cat({el(eb::kEBML, {}), el(eb::kSegment, rest)});
+        };
+        auto simple_file = [&](const std::vector<uint8_t>& clusters, int dur_ms) {
+            return webm_file(cat({info_el(1000000, static_cast<float>(dur_ms)), tracks_el(), clusters}));
+        };
+        auto cue_file = [&](const std::vector<std::vector<uint8_t>>& clusters, const std::vector<int>& times,
+                            int dur_ms) {
+            auto info = info_el(1000000, static_cast<float>(dur_ms));
+            auto tr = tracks_el();
+            auto cues = [&](uint64_t base) {
+                std::vector<uint8_t> body;
+                for (size_t i = 0; i < clusters.size(); ++i) {
+                    auto cp = cue_point(static_cast<uint64_t>(times[i]), base);
+                    body.insert(body.end(), cp.begin(), cp.end());
+                    base += clusters[i].size();
+                }
+                return el(eb::kCues, body);
+            };
+            auto body = cat({info, tr, cues(cues(0).size() + info.size() + tr.size())});
+            for (const auto& c : clusters) body.insert(body.end(), c.begin(), c.end());
+            return webm_file(body);
+        };
+        auto play_n = [&](Track& t, int from, int budget, int calls) {
+            int worked = 0;
+            for (int i = 0; i < calls; ++i) {
+                worked += t.decode_some(from, 10000000, budget, nullptr) ? 1 : 0;
+            }
+            return worked;
+        };
+
+        // Astra2033 H1: anchored continuation must not suppress a fresh replay after PCM eviction.
+        for (uint64_t trim_ns : {0ull, 500000ull}) {
+            auto b = simple_file(make_cl(0, audio_n(8, trim_ns)), 160);
+            auto sh = std::make_shared<Shared>();
+            Track t(9730, sh, static_cast<int64_t>(b.size()), 0, false);
+            CHECK(t.feed(0, b.data(), b.size()) == XC_OK);
+            const int64_t expected = trim_ns ? 7344 : 7368;
+            CHECK(t.host_decode(0, 7680, 64) == expected);
+            t.evict_range(0, 0);
+            CHECK(t.host_decode(0, 7680, 64) == expected);
+            CHECK(play_n(t, 0, 50, 10) == 0);
+            xc_track_info ti{};
+            t.info(&ti);
+            if (ti.error != 0 || ti.duration_samples != expected ||
+                t.orig.first_missing(0, expected) != expected ||
+                t.orig.ready_run(0, expected) != expected) {
+                std::printf("  astra2033 H1 trim=%llu err=%d dur=%lld miss=%lld ready=%lld\n",
+                            (unsigned long long)trim_ns, (int)ti.error, (long long)ti.duration_samples,
+                            (long long)t.orig.first_missing(0, expected),
+                            (long long)t.orig.ready_run(0, expected));
+            }
+            CHECK(ti.error == 0 && !t.has_error());
+            CHECK(ti.duration_samples == expected);
+            CHECK(t.orig.first_missing(0, expected) == expected);
+            CHECK(t.orig.ready_run(0, expected) == expected);
+        }
+
+        // Astra2033 H2: sparse cold seek must wait for unavailable prefix trim metadata instead of
+        // committing C at the wrong offset/duration; after backfill replay is identical to dense decode.
+        {
+            auto a = make_cl(0, audio_n(8, 500000));
+            auto c = make_cl(160, audio_n(8));
+            auto b = cue_file({a, c}, {0, 160}, 320);
+            const int start = static_cast<int>(b.size() - a.size() - c.size());
+            // Direct sparse seek with C resident and A's trim metadata missing.
+            {
+                auto sh = std::make_shared<Shared>();
+                Track t(9731, sh, static_cast<int64_t>(b.size()), 0, false);
+                CHECK(t.feed(0, b.data(), static_cast<size_t>(start + 23)) == XC_OK);
+                CHECK(t.feed(start + static_cast<int>(a.size()),
+                             b.data() + start + static_cast<int>(a.size()), c.size()) == XC_OK);
+                CHECK(play_n(t, 11520, 50, 10) == 0);
+                xc_track_info ti{};
+                t.info(&ti);
+                CHECK(ti.error == 0 && !t.has_error());
+                CHECK(ti.duration_samples != 15048);  // never latch the wrong sparse timeline
+                CHECK(t.orig.first_missing(0, 15048) == 0);  // no PCM committed at the wrong offset
+                int64_t lo = 0, hi = 0;
+                const bool got = t.next_fetch(1024, &lo, &hi);
+                CHECK(got);
+                if (got) {
+                    CHECK(lo >= start + 23 && lo < start + static_cast<int64_t>(a.size()));
+                    CHECK(hi > lo && hi <= start + static_cast<int64_t>(a.size()));
+                }
+            }
+            // Normal seek path: the fetcher selects C before backfilling A.
+            {
+                auto sh = std::make_shared<Shared>();
+                Track t(9732, sh, static_cast<int64_t>(b.size()), 0, true);
+                CHECK(t.feed(0, b.data(), static_cast<size_t>(start + 23)) == XC_OK);
+                t.set_role_position_and_bump(kRoleCurrent, 12480);
+                int64_t lo = 0, hi = 0;
+                const int c_off = start + static_cast<int>(a.size());
+                CHECK(t.next_fetch(1024, &lo, &hi));
+                CHECK(lo >= c_off && lo < c_off + static_cast<int64_t>(c.size()));
+                CHECK(t.feed(lo, b.data() + lo, static_cast<size_t>(hi - lo)) == XC_OK);
+                CHECK(play_n(t, 12480, 50, 10) == 0);
+                CHECK(t.orig.first_missing(0, 15048) == 0);
+                const bool back = t.next_fetch(1024, &lo, &hi);
+                CHECK(back);
+                if (back) {
+                    CHECK(lo < start + static_cast<int64_t>(a.size()) &&
+                          hi > start + 23);
+                }
+                CHECK(t.feed(start, b.data() + start, a.size()) == XC_OK);
+                t.evict_range(0, 0);
+                CHECK(play_n(t, 0, 50, 10) > 0);
+                xc_track_info ti{};
+                t.info(&ti);
+                CHECK(ti.error == 0 && ti.duration_samples == 15024);
+                CHECK(t.orig.first_missing(0, 15024) == 15024);
+                CHECK(t.orig.ready_run(0, 15024) == 15024);
+            }
+            {
+                auto sh = std::make_shared<Shared>();
+                Track dense(9733, sh, static_cast<int64_t>(b.size()), 0, false);
+                CHECK(dense.feed(0, b.data(), b.size()) == XC_OK);
+                CHECK(play_n(dense, 0, 50, 10) > 0);
+                xc_track_info ti{};
+                dense.info(&ti);
+                CHECK(ti.error == 0 && ti.duration_samples == 15024);
+                CHECK(dense.orig.first_missing(0, 15024) == 15024);
+                CHECK(dense.orig.ready_run(0, 15024) == 15024);
+            }
+        }
+
+        // Astra2033 H3/M2/L1: sparse discarded-tail endpoint must not fall back to an unrelated
+        // decoder high-water mark; missing metadata is scheduled; complete all-discarded reports format error.
+        {
+            auto a = make_cl(0, audio_n(8));
+            auto c = make_cl(160, audio_n(145));
+            auto d = make_cl(3060, padded_block(0, 160000000ull));
+            auto b = cue_file({a, c, d}, {0, 160, 3060}, 3220);
+            const int start = static_cast<int>(b.size() - c.size() - d.size());
+            auto sh = std::make_shared<Shared>();
+            Track t(9734, sh, static_cast<int64_t>(b.size()), 0, false);
+            CHECK(t.feed(0, b.data(), static_cast<size_t>(start)) == XC_OK);
+            t.decode_some(0, 960, 2, nullptr);
+            CHECK(t.feed(start + static_cast<int>(c.size()),
+                         b.data() + start + static_cast<int>(c.size()), d.size()) == XC_OK);
+            CHECK(play_n(t, 151680, 25, 10) == 0);
+            xc_track_info ti{};
+            t.info(&ti);
+            CHECK(ti.error == 0 && !t.has_error());
+            CHECK(ti.duration_samples != 1608);
+            // Backward discovery of the missing middle cluster must be scheduled when playhead is in the tail.
+            t.set_role_position_and_bump(kRoleCurrent, 151680);
+            int64_t lo = 0, hi = 0;
+            const bool scheduled = t.next_fetch(1024, &lo, &hi);
+            CHECK(scheduled);
+            if (scheduled) {
+                CHECK(lo < start + static_cast<int64_t>(c.size()) &&
+                      hi > start);
+            }
+            CHECK(t.feed(start, b.data() + start, c.size()) == XC_OK);
+            t.evict_range(0, 0);
+            CHECK(play_n(t, 0, 50, 10) > 0);
+            t.info(&ti);
+            if (ti.error != 0 || ti.duration_samples != 146568 ||
+                t.orig.first_missing(0, 146568) != 146568 ||
+                t.orig.ready_run(0, 146568) != 146568) {
+                std::printf("  astra2033 H3 replay err=%d dur=%lld miss=%lld ready=%lld\n", (int)ti.error,
+                            (long long)ti.duration_samples, (long long)t.orig.first_missing(0, 146568),
+                            (long long)t.orig.ready_run(0, 146568));
+            }
+            CHECK(ti.error == 0 && !t.has_error());
+            CHECK(ti.duration_samples == 146568);
+            CHECK(t.orig.first_missing(0, 146568) == 146568);
+            CHECK(t.orig.ready_run(0, 146568) == 146568);
+            {
+                auto sh2 = std::make_shared<Shared>();
+                Track dense(9735, sh2, static_cast<int64_t>(b.size()), 0, false);
+                CHECK(dense.feed(0, b.data(), b.size()) == XC_OK);
+                CHECK(play_n(dense, 0, 50, 10) > 0);
+                dense.info(&ti);
+                CHECK(ti.error == 0 && ti.duration_samples == 146568);
+                CHECK(dense.orig.first_missing(0, 146568) == 146568);
+                CHECK(dense.orig.ready_run(0, 146568) == 146568);
+            }
+        }
+        {
+            auto b = simple_file(make_cl(0, padded_block(0, 20000000ull)), 20);
+            auto sh = std::make_shared<Shared>();
+            Track t(9736, sh, static_cast<int64_t>(b.size()), 0, false);
+            CHECK(t.feed(0, b.data(), b.size()) == XC_OK);
+            play_n(t, 0, 50, 10);
+            xc_track_info ti{};
+            t.info(&ti);
+            CHECK(ti.error == XC_ERR_FORMAT && t.has_error());
+        }
+
+        // Astra2033 H4: leading presentation normalization clips pre-skip and normalizes the first
+        // audible packet to canonical origin independent of requested `need`, including endpoint calc.
+        {
+            std::vector<uint8_t> head936 = head;
+            head936[10] = static_cast<uint8_t>(936 & 0xFF);
+            head936[11] = static_cast<uint8_t>((936 >> 8) & 0xFF);
+            auto tr = el(eb::kTracks,
+                         el(eb::kTrackEntry,
+                            cat({uint_el(eb::kTrackNumber, 1, 1), uint_el(eb::kTrackType, 2, 1),
+                                 el(eb::kCodecID, {'A', '_', 'O', 'P', 'U', 'S'}), el(eb::kCodecPrivate, head936),
+                                 uint_el(eb::kCodecDelay, 19500000, 4)})));
+            auto mk_lead = [&](bool two_presenting) {
+                std::vector<uint8_t> body = padded_block(0, 20000000ull);
+                auto b1 = block_el(1, pkt);
+                body.insert(body.end(), b1.begin(), b1.end());
+                if (two_presenting) {
+                    auto b2 = block_el(21, pkt);
+                    body.insert(body.end(), b2.begin(), b2.end());
+                }
+                return webm_file(cat({info_el(1000000, 60.0f), tr,
+                                      make_cl(7, body)}));
+            };
+            {
+                auto b = mk_lead(false);
+                auto sh = std::make_shared<Shared>();
+                Track t(9737, sh, static_cast<int64_t>(b.size()), 0, false);
+                CHECK(t.feed(0, b.data(), b.size()) == XC_OK);
+                CHECK(play_n(t, 0, 50, 10) > 0);
+                xc_track_info ti{};
+                t.info(&ti);
+                CHECK(ti.error == 0 && ti.duration_samples == 960);
+                CHECK(t.orig.first_missing(0, 960) == 960);
+                CHECK(t.orig.ready_run(0, 960) == 960);
+            }
+            {
+                auto b = mk_lead(true);
+                auto sh = std::make_shared<Shared>();
+                Track t(9738, sh, static_cast<int64_t>(b.size()), 0, false);
+                CHECK(t.feed(0, b.data(), b.size()) == XC_OK);
+                CHECK(t.host_decode(480, 1920, 64) == 1920);
+                xc_track_info ti{};
+                t.info(&ti);
+                CHECK(ti.error == 0 && ti.duration_samples == 1920);
+                CHECK(t.orig.first_missing(0, 1920) == 1920);
+                CHECK(t.orig.ready_run(0, 1920) == 1920);
+                CHECK(t.orig.ready_run(480, 1440) == 1440);
+            }
+            for (uint64_t ns : {500000ull, 10000000ull, 20000000ull}) {
+                std::vector<uint8_t> body = padded_block(0, ns);
+                auto b8 = block_el(8, pkt);
+                auto b28 = block_el(28, pkt);
+                body.insert(body.end(), b8.begin(), b8.end());
+                body.insert(body.end(), b28.begin(), b28.end());
+                auto b = webm_file(cat({info_el(1000000, 60.0f), tr, make_cl(0, body)}));
+                auto sh = std::make_shared<Shared>();
+                Track t(9739, sh, static_cast<int64_t>(b.size()), 0, false);
+                CHECK(t.feed(0, b.data(), b.size()) == XC_OK);
+                CHECK(play_n(t, 0, 50, 10) > 0);
+                xc_track_info ti{};
+                t.info(&ti);
+                if (ti.error != 0 || ti.duration_samples != 1920 ||
+                    t.orig.first_missing(0, 1920) != 1920 ||
+                    t.orig.ready_run(0, 1920) != 1920) {
+                    std::printf("  astra2033 H4 ns=%llu err=%d dur=%lld miss=%lld ready=%lld\n",
+                                (unsigned long long)ns, (int)ti.error, (long long)ti.duration_samples,
+                                (long long)t.orig.first_missing(0, 1920),
+                                (long long)t.orig.ready_run(0, 1920));
+                }
+                CHECK(ti.error == 0 && !t.has_error());
+                CHECK(ti.duration_samples == 1920);
+                CHECK(t.orig.first_missing(0, 1920) == 1920);
+                CHECK(t.orig.ready_run(0, 1920) == 1920);
+            }
+        }
+
+        // Astra2033 H5: uncued preload with incomplete first-cluster geometry may issue only bounded
+        // structural requests until the cluster boundary is proven (never the rest of the file).
+        {
+            std::vector<uint8_t> cs;
+            for (int i = 0; i < 1000; ++i) {
+                auto one = make_cl(40 * i, audio_n(2));
+                cs.insert(cs.end(), one.begin(), one.end());
+            }
+            auto base_file = simple_file(cs, 40000);
+            const int start = static_cast<int>(base_file.size() - cs.size());
+            auto fill = el(eb::kVoid, std::vector<uint8_t>(static_cast<size_t>(65536 - 12 - start - 9), 0));
+            auto bytes = simple_file(cat({fill, cs}), 40000);
+            CHECK(bytes.size() > 100000);
+            for (int limit_ms : {20, 30000}) {
+                auto sh = std::make_shared<Shared>();
+                Track t(9740, sh, static_cast<int64_t>(bytes.size()), 0, true);
+                t.set_fetch_limit_ms(limit_ms);
+                int64_t lo = 0, hi = 0;
+                CHECK(t.next_fetch(256 * 1024, &lo, &hi));
+                CHECK(lo == 0 && hi == 65536);
+                CHECK(t.feed(lo, bytes.data() + lo, static_cast<size_t>(hi - lo)) == XC_OK);
+                const bool second = t.next_fetch(1024 * 1024, &lo, &hi);
+                if (second) {
+                    if (lo < 65536 || hi > 65579 || hi - lo > 1024) {
+                        std::printf("  astra2033 H5 limit=%d second=[%lld,%lld)\n", limit_ms, (long long)lo,
+                                    (long long)hi);
+                    }
+                    CHECK(lo >= 65536);
+                    CHECK(hi <= 65579);
+                    CHECK(hi - lo <= 1024);
+                    CHECK(hi < static_cast<int64_t>(bytes.size()));
+                    CHECK(t.feed(lo, bytes.data() + lo, static_cast<size_t>(hi - lo)) == XC_OK);
+                    if (t.next_fetch(1024 * 1024, &lo, &hi)) {
+                        CHECK(hi <= 65579);
+                        CHECK(hi < static_cast<int64_t>(bytes.size()));
+                    }
+                } else {
+                    CHECK(false);
+                }
+            }
+        }
+
+        // Astra2033 H6: incremental uncued discovery traverses intervening Void metadata with originating
+        // ownership, and pending decoder discovery survives a loader running ahead.
+        {
+            auto a = make_cl(0, audio_n(2));
+            auto c = make_cl(40, audio_n(2));
+            auto v = el(eb::kVoid, std::vector<uint8_t>(25, 0));
+            auto b = simple_file(cat({a, v, c}), 80);
+            const int start = static_cast<int>(b.size() - c.size());
+            auto sh = std::make_shared<Shared>();
+            Track t(9741, sh, static_cast<int64_t>(b.size()), 0, true);
+            t.set_fetch_limit_ms(100);
+            CHECK(t.feed(0, b.data(), static_cast<size_t>(start - static_cast<int>(v.size()))) == XC_OK);
+            int64_t lo = 0, hi = 0;
+            int requests = 0;
+            for (int i = 0; i < 80; ++i) {
+                t.decode_some(0, 10000, 25, nullptr);
+                if (!t.next_fetch(100000, &lo, &hi)) break;
+                CHECK(t.feed(lo, b.data() + lo, static_cast<size_t>(hi - lo)) == XC_OK);
+                ++requests;
+            }
+            CHECK(requests > 0);
+            play_n(t, 0, 50, 10);
+            xc_track_info ti{};
+            t.info(&ti);
+            if (ti.error != 0 || ti.duration_samples != 3528 ||
+                t.orig.first_missing(0, 3528) != 3528 ||
+                t.orig.ready_run(0, 3528) != 3528) {
+                std::printf("  astra2033 H6 void req=%d err=%d dur=%lld miss=%lld ready=%lld\n", requests,
+                            (int)ti.error, (long long)ti.duration_samples,
+                            (long long)t.orig.first_missing(0, 3528), (long long)t.orig.ready_run(0, 3528));
+            }
+            CHECK(ti.error == 0 && !t.has_error());
+            CHECK(ti.duration_samples == 3528);
+            CHECK(t.orig.first_missing(0, 3528) == 3528);
+            CHECK(t.orig.ready_run(0, 3528) == 3528);
+        }
+        for (int mode : {0, 1, 2}) {
+            auto a = make_cl(0, audio_n(2));
+            auto b = simple_file(cat({a, make_cl(40, audio_n(2)), make_cl(80, audio_n(2)),
+                                      make_cl(120, audio_n(2)), make_cl(160, audio_n(2))}), 200);
+            auto sh = std::make_shared<Shared>();
+            Track t(9742, sh, static_cast<int64_t>(b.size()), 0, true);
+            t.set_fetch_limit_ms(100);
+            const int first = static_cast<int>(b.size() - a.size() * 4);
+            CHECK(t.feed(0, b.data(), static_cast<size_t>(first)) == XC_OK);
+            if (mode != 0) t.decode_some(0, 4800, 25, nullptr);
+            int64_t lo = 0, hi = 0;
+            int requests = 0;
+            for (int i = 0; i < 80; ++i) {
+                if (mode == 2) t.decode_some(0, 4800, 25, nullptr);
+                if (!t.next_fetch(1024, &lo, &hi)) break;
+                CHECK(t.feed(lo, b.data() + lo, static_cast<size_t>(hi - lo)) == XC_OK);
+                ++requests;
+            }
+            CHECK(requests > 0);
+            int work = 0;
+            for (int i = 0; i < 10; ++i) work += t.decode_some(0, 4800, 25, nullptr) ? 1 : 0;
+            xc_track_info ti{};
+            t.info(&ti);
+            if (ti.error != 0 || t.orig.first_missing(0, 4800) != 4800 ||
+                t.orig.ready_run(0, 4800) != 4800) {
+                std::printf("  astra2033 H6 loader mode=%d req=%d work=%d err=%d miss=%lld ready=%lld\n",
+                            mode, requests, work, (int)ti.error,
+                            (long long)t.orig.first_missing(0, 4800),
+                            (long long)t.orig.ready_run(0, 4800));
+            }
+            CHECK(ti.error == 0 && !t.has_error());
+            CHECK(t.orig.first_missing(0, 4800) == 4800);
+            CHECK(t.orig.ready_run(0, 4800) == 4800);
+        }
+
+        // Astra2033 H7: stale worker snapshot invalidation between Opus consumption and PCM publication.
+        {
+            auto b = simple_file(make_cl(0, audio_n(8)), 160);
+            auto sh = std::make_shared<Shared>();
+            Track t(9743, sh, static_cast<int64_t>(b.size()), 0, true);
+            CHECK(t.feed(0, b.data(), b.size()) == XC_OK);
+            t.set_role_position_and_bump(kRoleNext, 0);
+            DecodeSnapshot snap = t.op_snapshot();
+            snap.from = 0;
+            snap.to = 7680;
+            track_test_reset_aac_observability();
+            track_test_invalidate_after_decoded_aus(1);
+            const bool worked = t.decode_some_snapshot(snap, 25, nullptr);
+            track_test_invalidate_after_decoded_aus(0);
+            xc_track_info ti{};
+            t.info(&ti);
+            CHECK(!t.op_matches(snap));
+            CHECK(!worked);
+            CHECK(ti.error == 0);
+            CHECK(t.orig.first_missing(0, 7368) == 0);  // stale worker published nothing
+            CHECK(track_test_stale_pcm_rejects() >= 1);  // deterministic stale rejection path ran
+            // The invalidated cursor must replay cleanly from a fresh snapshot.
+            t.set_role_position_and_bump(kRoleCurrent, 0);
+            DecodeSnapshot fresh = t.op_snapshot();
+            fresh.from = 0;
+            fresh.to = 7680;
+            bool done = false;
+            for (int i = 0; i < 20; ++i) {
+                if (t.orig.first_missing(0, 7368) == 7368) {
+                    done = true;
+                    break;
+                }
+                t.decode_some_snapshot(fresh, 25, nullptr);
+            }
+            t.info(&ti);
+            CHECK(done);
+            CHECK(ti.error == 0);
+            CHECK(t.orig.first_missing(0, 7368) == 7368);
+        }
+
+        // Astra2033 M1: shared WebM retention must behave identically for evict() and snapshot-validated
+        // worker eviction (tied provisional starts and page-aligned final 41-byte cluster retained).
+        {
+            auto cp4 = [&](int time, int pos) {
+                return el(eb::kCuePoint,
+                          cat({uint_el(eb::kCueTime, static_cast<uint64_t>(time), 4),
+                               el(eb::kCueTrackPositions,
+                                  cat({uint_el(0xF7, 1, 1), uint_el(eb::kCueClusterPosition, pos, 4)}))}));
+            };
+            auto info = info_el(1000000, 300020.0f);
+            auto tr = tracks_el();
+            const std::vector<uint8_t> pkt10 = {0xF0, 0, 0};
+            std::vector<std::vector<uint8_t>> clusters;
+            std::vector<int> times;
+            for (int i = 0; i < 15; ++i) {
+                std::vector<uint8_t> body = uint_el(eb::kTimecode, static_cast<uint64_t>(20000 * i), 4);
+                for (int j = 0; j < 20; ++j) {
+                    std::vector<uint8_t> blk = {0x81, static_cast<uint8_t>((j * 1000) >> 8),
+                                                static_cast<uint8_t>((j * 1000) & 0xFF),
+                                                static_cast<uint8_t>(0x80 | (2 << 1)), 49};
+                    for (int k = 0; k < 50; ++k) blk.insert(blk.end(), {0xF8, 0, 0});
+                    auto bg = el(eb::kBlockGroup,
+                                 cat({el(eb::kBlock, blk), uint_el(eb::kDiscardPadding, 0, 8)}));
+                    body.insert(body.end(), bg.begin(), bg.end());
+                }
+                clusters.push_back(el(eb::kCluster, body));
+                times.push_back(20000 * i);
+            }
+            for (int tm : {300000, 300010}) {
+                clusters.push_back(el(eb::kCluster,
+                                      cat({uint_el(eb::kTimecode, static_cast<uint64_t>(tm), 4), block_el(0, pkt10)})));
+                times.push_back(tm);
+            }
+            auto cues = [&](int base) {
+                std::vector<uint8_t> body;
+                for (size_t i = 0; i < clusters.size(); ++i) {
+                    auto cp = cp4(times[i], base);
+                    body.insert(body.end(), cp.begin(), cp.end());
+                    base += static_cast<int>(clusters[i].size());
+                }
+                return el(eb::kCues, body);
+            };
+            auto make = [&](int n) {
+                std::vector<uint8_t> pad = el(eb::kVoid, std::vector<uint8_t>(static_cast<size_t>(n), 0));
+                std::vector<uint8_t> body =
+                    cat({info, tr, cues(static_cast<int>(info.size() + tr.size() + cues(0).size() + pad.size())),
+                         pad});
+                for (const auto& c : clusters) body.insert(body.end(), c.begin(), c.end());
+                return webm_file(body);
+            };
+            const int off = 2 * ByteStore::kPage;
+            auto bytes = make(off - static_cast<int>(make(0).size()) + static_cast<int>(clusters.back().size()));
+            for (int snapmode : {0, 1}) {
+                auto sh = std::make_shared<Shared>();
+                Track t(9744, sh, 49ll * 1024 * 1024, 0, false);
+                CHECK(t.feed(0, bytes.data(), static_cast<size_t>(off)) == XC_OK);
+                t.set_role_position_and_bump(kRoleCurrent, 0);
+                DecodeSnapshot snap = t.op_snapshot();
+                snap.from = 0;
+                snap.to = 60 * 48000;
+                int fetched = 0;
+                int64_t lo = 0, hi = 0;
+                for (int i = 0; i < 64; ++i) {
+                    t.decode_some_snapshot(snap, 50, nullptr);
+                    if (!t.next_fetch(64, &lo, &hi)) break;
+                    CHECK(lo >= 0 && hi > lo && hi <= static_cast<int64_t>(bytes.size()));
+                    CHECK(t.feed(lo, bytes.data() + lo, static_cast<size_t>(hi - lo)) == XC_OK);
+                    ++fetched;
+                    if (snapmode) t.evict_if_snapshot(0, snap);
+                    else t.evict(0);
+                }
+                std::vector<uint8_t> cp(clusters.back().size());
+                const size_t retained = t.read_bytes(off, cp.data(), cp.size());
+                if (fetched != 1 || retained != cp.size() || t.has_error()) {
+                    std::printf("  astra2033 M1 snap=%d fetched=%d retained=%zu/%zu err=%d\n", snapmode,
+                                fetched, retained, cp.size(), t.has_error() ? 1 : 0);
+                }
+                CHECK(!t.has_error());
+                CHECK(fetched == 1);
+                CHECK(retained == cp.size());
+            }
+        }
+    }
 }
 
 static void test_w3a_fix6_parser() {

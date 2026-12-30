@@ -241,14 +241,21 @@ private:
     void note_fetch_need_locked(const Need& n);
     void note_dec_need_locked(const Need& n);
     bool current_pins_locked(int64_t* a, int64_t* b) const;
+    static constexpr size_t kNoCluster = static_cast<size_t>(-1);
+    enum class WebmDiscoverResult { Resolved, NeedBytes, Error };
+    enum class WebmEndResult { Proven, Missing, Invalid };
     size_t cluster_for_sample_locked(int64_t s) const;
     int64_t cluster_start_locked(size_t i) const;
     bool ensure_parsed_locked(size_t i);
     bool webm_try_parse_cluster_locked(size_t i);
-    void webm_prefix_offset_locked(size_t ci, size_t pi, int64_t* offset);
-    bool webm_compute_exact_end_locked(int64_t* exact);
-    bool discover_next_webm_cluster_locked();
+    void webm_clear_scan_need_locked();
+    void webm_schedule_cluster_fetch_locked(size_t index);
+    bool webm_prefix_offset_locked(size_t ci, size_t pi, bool include_target_lead, int64_t* offset,
+                                   bool* audible_started, size_t* missing_cluster);
+    WebmEndResult webm_compute_exact_end_locked(int64_t* exact, size_t* missing_cluster);
+    WebmDiscoverResult webm_discover_successor_locked(size_t origin);
     void publish_webm_exact_end_locked();
+    void apply_webm_eviction_locked(int64_t cursor);
     void validate_webm_cues_locked();
     void maybe_validate_webm_cues_locked(int64_t fed_a, int64_t fed_b);
 
@@ -260,14 +267,13 @@ private:
     std::atomic<int> kind_{kKindUnknown};
     WebmHeader h_;
     bool webm_no_more_clusters_ = false;
-    int64_t webm_last_packet_end_ = 0;
     WebmCueValidationState webm_cue_val_state_;
     int64_t webm_cue_val_need_from_ = 0;
     int64_t webm_cue_val_need_to_ = 0;
     int64_t webm_scan_need_from_ = 0;
     int64_t webm_scan_need_to_ = 0;
     int64_t webm_scan_need_owner_ = -1;  // owning cluster start offset (< limit_end = in-window)
-    bool webm_endpoint_pending_ = false;
+    size_t webm_pending_discovery_origin_ = kNoCluster;  // uncued successor discovery anchor
     Mp4Index mp4_;
     std::atomic<bool> header_done_{false};
     bool error_ = false;
@@ -321,8 +327,8 @@ private:
     int64_t dec_next_ = 0;
     int64_t discard_until_ = 0;
     bool webm_trim_pending_ = false;  // a DiscardPadding trim left an unpresented gap
-    int64_t webm_presented_end_ = 0;  // last presented sample end of the current sequential run
     int64_t webm_trim_offset_ = 0;    // physical->presentation displacement for the current run
+    bool webm_audible_started_ = false;  // first audible packet normalization applied
     bool webm_seq_active_ = false;    // decoder cursor belongs to the anchored sequential request
     int64_t webm_seq_need_ = 0;       // missing sample position that anchored the current run
     std::vector<uint8_t> pkt_;

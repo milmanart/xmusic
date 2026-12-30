@@ -97,8 +97,25 @@ struct Cluster {
     // Raw CueTime units retained until the final Info.TimecodeScale is known (H10/M8).
     uint64_t cue_time_units = 0;
     bool cue_has_time = false;
+    // Authoritative per-cluster presentation metadata (computed by parse_cluster): audible packets are
+    // those whose retained interval extends past sample zero after pre-skip clipping.
+    bool pres_has_audible = false;
+    int64_t pres_first_audible_start = 0;
+    int64_t pres_trim_shift = 0;
     std::vector<OpusPacket> packets;
 };
+
+inline int64_t webm_packet_keep_frames(const OpusPacket& pk) {
+    return pk.frames > pk.trim_end ? static_cast<int64_t>(pk.frames) - pk.trim_end : 0;
+}
+inline bool webm_packet_audible(const OpusPacket& pk) {
+    const int64_t keep = webm_packet_keep_frames(pk);
+    return keep > 0 && pk.start + keep > 0;
+}
+inline int64_t webm_packet_presentation_trim_shift(const OpusPacket& pk) {
+    if (!webm_packet_audible(pk)) return 0;
+    return (pk.trim_end > 0 && pk.trim_end <= 48) ? pk.trim_end : 0;
+}
 
 struct WebmHeader {
     int64_t segment_data = 0;     // absolute offset of Segment payload (base for Cues/SeekHead positions)
