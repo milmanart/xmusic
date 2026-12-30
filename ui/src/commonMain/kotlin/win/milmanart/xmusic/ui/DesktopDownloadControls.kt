@@ -95,7 +95,7 @@ internal fun folderIssueLabel(issue: SaveIssue): String = when (issue) {
 }
 
 /** Longer-lived pending budget request so leaving/reopening Settings keeps reversal/supersession semantics. */
-internal class DesktopDownloadBudgetState {
+class DesktopDownloadBudgetState {
     var pendingRequestMib by mutableStateOf<Int?>(null)
 }
 
