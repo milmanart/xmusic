@@ -179,6 +179,12 @@ int32_t wasapi_base_latency_ms(bool have_stream_latency, int64_t stream_latency_
 #define XCORE_ENGINE_ABI_VERSION 3u
 uint64_t engine_abi_signature();
 
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+// Inject a one-shot failure before creating the Nth Engine worker thread (1-based), to exercise constructor
+// rollback of already-started joinable workers.
+void engine_test_fail_thread_create(int ordinal);
+#endif
+
 class Engine {
 public:
     Engine(int32_t sample_rate, int32_t period_ms);
@@ -253,6 +259,16 @@ public:
     bool test_wait_decoder_passes(uint64_t min_passes, int timeout_ms);
     uint64_t test_current_passes() const { return test_current_passes_.load(std::memory_order_acquire); }
     bool test_wait_current_passes(uint64_t min_passes, int timeout_ms);
+    uint64_t test_next_passes() const { return test_next_passes_.load(std::memory_order_acquire); }
+    bool test_wait_next_passes(uint64_t min_passes, int timeout_ms);
+    uint64_t test_current_snapshot_seq() const {
+        return test_current_snap_seq_.load(std::memory_order_acquire);
+    }
+    uint64_t test_current_snapshot_gen() const { return test_current_snap_gen_.load(std::memory_order_acquire); }
+    int64_t test_current_snapshot_from() const { return test_current_snap_from_.load(std::memory_order_acquire); }
+    void test_mixer_after_commands_arm(bool on);
+    bool test_wait_mixer_after_commands_entered(int timeout_ms);
+    void test_mixer_after_commands_release();
     // Device-change rollback hooks.
     void test_fake_set_available(const char* id, bool available);
     void test_fake_fail_start(int count);
@@ -313,6 +329,7 @@ private:
     void render_pipeline(float* out, uint32_t frames);
     void housekeeping_locked();
     void housekeeping_locked_at(int64_t now);
+    void test_mixer_after_commands_reach();
 
     std::shared_ptr<Shared> sh_;
     const int32_t sample_rate_;
@@ -464,6 +481,16 @@ private:
     std::atomic<uint64_t> test_eq_cfg_acks_{0};
     std::atomic<uint64_t> test_decoder_passes_{0};
     std::atomic<uint64_t> test_current_passes_{0};
+    std::atomic<uint64_t> test_next_passes_{0};
+    std::atomic<uint64_t> test_current_snap_seq_{0};
+    std::atomic<uint64_t> test_current_snap_gen_{0};
+    std::atomic<int64_t> test_current_snap_from_{0};
+    // Controlled barrier inside the mixer after queued commands are drained (running-device seek regression).
+    std::mutex test_mixer_gate_mu_;
+    std::condition_variable test_mixer_gate_cv_;
+    bool test_mixer_gate_armed_ = false;
+    bool test_mixer_gate_entered_ = false;
+    bool test_mixer_gate_open_ = true;
 #endif
 };
 

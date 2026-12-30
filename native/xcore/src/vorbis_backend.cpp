@@ -18,9 +18,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
+#include <thread>
 #include <vector>
 
 #define STB_VORBIS_NO_STDIO
@@ -37,6 +40,7 @@ namespace xc {
 
 struct VorbisHandle {
     stb_vorbis* stb = nullptr;
+    std::mutex mu;  // serializes calls on this handle only; never serializes across slots
     int rate = 0;
     int channels = 0;
     int64_t total_samples = 0;
@@ -47,14 +51,27 @@ struct VorbisHandle {
 };
 
 namespace {
-// stb_vorbis.c keeps a file-scope CRC table that crc32_init() rewrites on every open (and some seeks). The
-// vendored file must stay byte-exact upstream, so all leaf calls across opens/probes/mask self-tests/seeks are
-// serialized by this mutex; no unsynchronized writer can race any reader.
-std::mutex g_vorbis_mu;
+// stb_vorbis.c keeps a file-scope CRC table that crc32_init() rewrites on every open, while seek page
+// validation reads it through crc32_update(). Only that shared CRC initializer/reader race needs global
+// protection: opens take the unique lock, seeks take a shared lock (concurrent seeks/readers do not block one
+// another), and decode reads take no global lock at all. Potentially blocking mapped-memory decode accesses are
+// therefore isolated per slot/handle and cannot starve the other decoder worker.
+std::shared_mutex g_vorbis_crc_mu;
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 std::atomic<int> g_fault_countdown{0};
 std::atomic<bool> g_selftest_fail{false};
+std::atomic<bool> g_vorbis_mapped_gate_armed{false};
+std::atomic<bool> g_vorbis_mapped_gate_entered{false};
+std::atomic<bool> g_vorbis_mapped_gate_release{true};
+void vorbis_mapped_gate_wait() {
+    if (!g_vorbis_mapped_gate_armed.exchange(false, std::memory_order_acq_rel)) return;
+    g_vorbis_mapped_gate_entered.store(true, std::memory_order_release);
+    while (!g_vorbis_mapped_gate_release.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_vorbis_mapped_gate_entered.store(false, std::memory_order_release);
+}
 bool fault_injected() {
     int v = g_fault_countdown.load(std::memory_order_relaxed);
     if (v <= 0) return false;
@@ -151,7 +168,9 @@ VorbisHandle* vorbis_open_memory(const uint8_t* data, size_t len, int* out_rate,
                                  int64_t* out_len, VorbisResult* status) {
     if (status) *status = VorbisResult::Invalid;
     if (!data || len == 0 || len > static_cast<size_t>(INT32_MAX)) return nullptr;
-    std::lock_guard<std::mutex> lk(g_vorbis_mu);
+    // crc32_init() writes stb's file-scope CRC table during open: serialize against other opens and against
+    // seek readers (shared locks), but not against mapped decode reads (those never touch the CRC table).
+    std::unique_lock<std::shared_mutex> crc_lk(g_vorbis_crc_mu);
     auto* h = new (std::nothrow) VorbisHandle();
     if (!h) {
         if (status) *status = VorbisResult::Runtime;
@@ -219,20 +238,25 @@ VorbisHandle* vorbis_open_memory(const uint8_t* data, size_t len, int* out_rate,
 
 void vorbis_close(VorbisHandle* h) {
     if (!h) return;
-    std::lock_guard<std::mutex> lk(g_vorbis_mu);
-    if (h->stb) {
-        close_leaf(h->stb);
-        h->stb = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(h->mu);
+        if (h->stb) {
+            close_leaf(h->stb);
+            h->stb = nullptr;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
-        local_test_vorbis_closed();
+            local_test_vorbis_closed();
 #endif
+        }
     }
     delete h;
 }
 
 VorbisResult vorbis_seek(VorbisHandle* h, int64_t sample) {
     if (!h || !h->stb || sample < 0 || sample > INT32_MAX) return VorbisResult::Invalid;
-    std::lock_guard<std::mutex> lk(g_vorbis_mu);
+    std::lock_guard<std::mutex> lk(h->mu);
+    // Seeking validates Ogg page CRCs (reads stb's shared CRC table): shared lock allows concurrent seeks
+    // and does not block on an unrelated slot's mapped decode.
+    std::shared_lock<std::shared_mutex> crc_lk(g_vorbis_crc_mu);
     bool fault = false;
     const int ok = seek_leaf(h->stb, static_cast<unsigned int>(sample), &fault);
     if (fault) return VorbisResult::Io;
@@ -243,8 +267,11 @@ int vorbis_read_s16(VorbisHandle* h, int16_t* interleaved, int frames, int chann
     if (status) *status = VorbisResult::Invalid;
     if (!h || !h->stb || !interleaved || frames <= 0 || channels <= 0) return -1;
     if (frames > (1 << 20) / channels) return -1;
-    std::lock_guard<std::mutex> lk(g_vorbis_mu);
+    // Pull-packet decoding never validates Ogg page CRCs (open already cached total_samples), so only this
+    // handle's mutex is needed here: a stalled mapped read in one slot cannot block another slot's seek/read.
+    std::lock_guard<std::mutex> lk(h->mu);
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    vorbis_mapped_gate_wait();
     local_test_vorbis_read();
 #endif
     bool fault = false;
@@ -267,6 +294,23 @@ void set_vorbis_fault_after(int calls) {
     g_fault_countdown.store(calls > 0 ? calls : 0, std::memory_order_relaxed);
 }
 void set_vorbis_selftest_failure(bool on) { g_selftest_fail.store(on, std::memory_order_release); }
+void vorbis_mapped_gate_arm(bool on) {
+    g_vorbis_mapped_gate_entered.store(false, std::memory_order_relaxed);
+    g_vorbis_mapped_gate_release.store(!on, std::memory_order_release);
+    g_vorbis_mapped_gate_armed.store(on, std::memory_order_release);
+}
+bool vorbis_mapped_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_vorbis_mapped_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void vorbis_mapped_gate_release() { g_vorbis_mapped_gate_release.store(true, std::memory_order_release); }
+bool vorbis_mapped_gate_entered() {
+    return g_vorbis_mapped_gate_entered.load(std::memory_order_acquire);
+}
 }  // namespace local_test
 #endif
 
@@ -348,6 +392,10 @@ bool vorbis_self_test() { return false; }
 namespace local_test {
 void set_vorbis_fault_after(int) {}
 void set_vorbis_selftest_failure(bool) {}
+void vorbis_mapped_gate_arm(bool) {}
+bool vorbis_mapped_gate_wait_entered(int) { return false; }
+void vorbis_mapped_gate_release() {}
+bool vorbis_mapped_gate_entered() { return false; }
 }  // namespace local_test
 #endif
 

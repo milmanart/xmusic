@@ -4,8 +4,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <thread>
@@ -66,7 +69,10 @@ std::atomic<bool> g_test_sticky_read_gate_entered{false};
 std::atomic<bool> g_test_sticky_read_gate_release{false};
 std::atomic<bool> g_test_pending_io_gate_armed{false};
 std::atomic<bool> g_test_pending_io_gate_entered{false};
-std::atomic<bool> g_test_pending_io_gate_release{false};
+std::atomic<void*> g_test_pending_io_pipe{nullptr};
+std::atomic<bool> g_test_pending_io_reap_gate_armed{false};
+std::atomic<bool> g_test_pending_io_reap_gate_entered{false};
+std::atomic<bool> g_test_pending_io_reap_gate_release{true};
 std::atomic<bool> g_test_dispatch_gate_armed{false};
 std::atomic<bool> g_test_dispatch_gate_entered{false};
 std::atomic<bool> g_test_dispatch_gate_release{false};
@@ -75,6 +81,10 @@ std::atomic<bool> g_test_evict_gate_armed{false};
 std::atomic<bool> g_test_evict_gate_entered{false};
 std::atomic<bool> g_test_evict_gate_release{false};
 std::atomic<int> g_test_evict_gate_role{0};
+thread_local bool t_evict_gate_was_paused{false};
+std::atomic<bool> g_test_evict_done_armed{false};
+std::atomic<bool> g_test_evict_done_entered{false};
+std::atomic<bool> g_test_evict_done_release{true};
 #else
 inline void local_test_unused_() {}
 #endif
@@ -200,7 +210,10 @@ void reset_stats() {
     g_test_sticky_read_gate_release.store(false, std::memory_order_relaxed);
     g_test_pending_io_gate_armed.store(false, std::memory_order_relaxed);
     g_test_pending_io_gate_entered.store(false, std::memory_order_relaxed);
-    g_test_pending_io_gate_release.store(false, std::memory_order_relaxed);
+    g_test_pending_io_pipe.store(nullptr, std::memory_order_relaxed);
+    g_test_pending_io_reap_gate_armed.store(false, std::memory_order_relaxed);
+    g_test_pending_io_reap_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_pending_io_reap_gate_release.store(true, std::memory_order_relaxed);
     g_test_dispatch_gate_armed.store(false, std::memory_order_relaxed);
     g_test_dispatch_gate_entered.store(false, std::memory_order_relaxed);
     g_test_dispatch_gate_release.store(false, std::memory_order_relaxed);
@@ -209,6 +222,9 @@ void reset_stats() {
     g_test_evict_gate_entered.store(false, std::memory_order_relaxed);
     g_test_evict_gate_release.store(false, std::memory_order_relaxed);
     g_test_evict_gate_role.store(0, std::memory_order_relaxed);
+    g_test_evict_done_armed.store(false, std::memory_order_relaxed);
+    g_test_evict_done_entered.store(false, std::memory_order_relaxed);
+    g_test_evict_done_release.store(true, std::memory_order_relaxed);
     set_vorbis_selftest_failure(false);
 }
 int active_readers() { return g_test_active_readers.load(std::memory_order_relaxed); }
@@ -292,7 +308,6 @@ void sticky_read_gate_release() { g_test_sticky_read_gate_release.store(true, st
 bool sticky_read_gate_entered() { return g_test_sticky_read_gate_entered.load(std::memory_order_acquire); }
 void pending_io_gate_arm(bool on) {
     g_test_pending_io_gate_entered.store(false, std::memory_order_relaxed);
-    g_test_pending_io_gate_release.store(!on, std::memory_order_relaxed);
     g_test_pending_io_gate_armed.store(on, std::memory_order_release);
 }
 bool pending_io_gate_wait_entered(int timeout_ms) {
@@ -303,8 +318,27 @@ bool pending_io_gate_wait_entered(int timeout_ms) {
     }
     return true;
 }
-void pending_io_gate_release() { g_test_pending_io_gate_release.store(true, std::memory_order_release); }
 bool pending_io_gate_entered() { return g_test_pending_io_gate_entered.load(std::memory_order_acquire); }
+void pending_io_pipe_arm(void* os_handle) {
+    g_test_pending_io_pipe.store(os_handle, std::memory_order_release);
+}
+void pending_io_reap_gate_arm(bool on) {
+    g_test_pending_io_reap_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_pending_io_reap_gate_release.store(!on, std::memory_order_release);
+    g_test_pending_io_reap_gate_armed.store(on, std::memory_order_release);
+}
+bool pending_io_reap_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_pending_io_reap_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void pending_io_reap_gate_release() { g_test_pending_io_reap_gate_release.store(true, std::memory_order_release); }
+bool pending_io_reap_gate_entered() {
+    return g_test_pending_io_reap_gate_entered.load(std::memory_order_acquire);
+}
 void decode_dispatch_gate_arm(bool on, int role) {
     g_test_dispatch_gate_entered.store(false, std::memory_order_relaxed);
     g_test_dispatch_gate_release.store(!on, std::memory_order_relaxed);
@@ -351,6 +385,7 @@ bool decode_evict_gate_wait_entered(int timeout_ms) {
 void decode_evict_gate_release() { g_test_evict_gate_release.store(true, std::memory_order_release); }
 bool decode_evict_gate_entered() { return g_test_evict_gate_entered.load(std::memory_order_acquire); }
 bool decode_evict_gate_reach(const std::atomic<bool>& cancel, int role) {
+    t_evict_gate_was_paused = false;
     if (!g_test_evict_gate_armed.load(std::memory_order_acquire)) return true;
     const int want_role = g_test_evict_gate_role.load(std::memory_order_relaxed);
     if (want_role != 0 && want_role != role) return true;
@@ -361,7 +396,37 @@ bool decode_evict_gate_reach(const std::atomic<bool>& cancel, int role) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     g_test_evict_gate_entered.store(false, std::memory_order_release);
-    return !cancel.load(std::memory_order_acquire);
+    if (cancel.load(std::memory_order_acquire)) return false;
+    t_evict_gate_was_paused = true;
+    return true;
+}
+void decode_evict_done_arm(bool on) {
+    g_test_evict_done_entered.store(false, std::memory_order_relaxed);
+    g_test_evict_done_release.store(!on, std::memory_order_release);
+    g_test_evict_done_armed.store(on, std::memory_order_release);
+}
+bool decode_evict_done_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_evict_done_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void decode_evict_done_release() { g_test_evict_done_release.store(true, std::memory_order_release); }
+bool decode_evict_done_entered() {
+    return g_test_evict_done_entered.load(std::memory_order_acquire);
+}
+void decode_evict_gate_done_reach(const std::atomic<bool>& cancel) {
+    if (!t_evict_gate_was_paused) return;
+    t_evict_gate_was_paused = false;
+    if (!g_test_evict_done_armed.exchange(false, std::memory_order_acq_rel)) return;
+    g_test_evict_done_entered.store(true, std::memory_order_release);
+    while (!g_test_evict_done_release.load(std::memory_order_acquire) &&
+           !cancel.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_test_evict_done_entered.store(false, std::memory_order_release);
 }
 }  // namespace local_test
 #endif
@@ -372,13 +437,16 @@ struct LocalReader::Impl {
     HANDLE handle = INVALID_HANDLE_VALUE;
     bool owns = false;
     bool counted = false;
+    bool close_requested = false;
+    int pending_ops = 0;
     int64_t size = 0;
     void* mapping = nullptr;
     int64_t map_bytes = 0;
     const std::atomic<bool>* cancel_prepare = nullptr;
     const std::atomic<bool>* cancel_shared = nullptr;
-    const std::atomic<uint64_t>* work_gen = nullptr;
-    uint64_t work_gen_expected = 0;
+    const std::atomic<uint64_t>* work_state = nullptr;
+    uint64_t work_mask = 0;
+    uint64_t work_expected = 0;
     bool test_fail_next_read = false;
     std::mutex io_mu;
     std::vector<uint8_t> cache;
@@ -386,13 +454,161 @@ struct LocalReader::Impl {
     size_t cache_len = 0;
     bool cache_valid = false;
     bool overlapped = false;
-    HANDLE io_event = nullptr;
 
     Impl() : cache(64 * 1024) {}
+
+    // Caller holds io_mu. Finish a deferred close once every abandoned overlapped operation has completed
+    // and released its kernel-visible OVERLAPPED/buffer/event.
+    void maybe_close_locked() {
+        if (!close_requested || pending_ops > 0) return;
+        if (handle != INVALID_HANDLE_VALUE) {
+            if (owns) CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+        owns = false;
+        overlapped = false;
+        cache_valid = false;
+        cache_len = 0;
+        if (counted) {
+            counted = false;
+            stat_reader_close();
+        }
+    }
+
     ~Impl() {
-        if (io_event) CloseHandle(io_event);
+        if (handle != INVALID_HANDLE_VALUE) {
+            if (owns) CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+        if (counted) {
+            counted = false;
+            stat_reader_close();
+        }
     }
 };
+
+namespace {
+struct OverlappedOp {
+    HANDLE io_handle = INVALID_HANDLE_VALUE;
+    HANDLE event = nullptr;
+    OVERLAPPED ov{};
+    std::unique_ptr<uint8_t[]> buffer;
+    size_t want = 0;
+    std::function<void()> finalize;
+};
+
+// Process-lifetime reaper for cancelled overlapped reads that returned to their worker before completion.
+// Resources (OVERLAPPED, destination buffer, event, pinned reader handle) are retained until the kernel
+// operation actually completes; engine destruction never waits for a delayed completion.
+class OverlappedReaper {
+public:
+    OverlappedReaper() {
+        try {
+            thread_ = std::thread(&OverlappedReaper::run, this);
+            started_ = true;
+        } catch (...) {
+            started_ = false;
+        }
+    }
+    ~OverlappedReaper() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            pending_.clear();
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            try {
+                thread_.join();
+            } catch (...) {
+            }
+        }
+    }
+    void add(std::shared_ptr<OverlappedOp> op) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!started_) {
+            try {
+                thread_ = std::thread(&OverlappedReaper::run, this);
+                started_ = true;
+            } catch (...) {
+                started_ = false;
+            }
+        }
+        pending_.push_back(std::move(op));
+        cv_.notify_all();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::vector<std::shared_ptr<OverlappedOp>> work;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (stop_) break;
+                if (pending_.empty()) {
+                    cv_.wait_for(lk, std::chrono::milliseconds(5));
+                    continue;
+                }
+                for (auto it = pending_.begin(); it != pending_.end();) {
+                    if (WaitForSingleObject((*it)->event, 0) == WAIT_OBJECT_0) {
+                        work.push_back(std::move(*it));
+                        it = pending_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (work.empty()) {
+                    cv_.wait_for(lk, std::chrono::milliseconds(5));
+                    continue;
+                }
+            }
+            for (auto& op : work) finish(op);
+        }
+        // Process exit: release any still-pending test-kernel resources without waiting.
+        std::vector<std::shared_ptr<OverlappedOp>> leftovers;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            leftovers.swap(pending_);
+        }
+        leftovers.clear();
+    }
+    void finish(std::shared_ptr<OverlappedOp>& op) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        // Gate before observing/finalizing completion so teardown/resource-retention tests can hold a
+        // cancelled operation outstanding while engine destruction returns.
+        if (g_test_pending_io_reap_gate_armed.exchange(false, std::memory_order_acq_rel)) {
+            g_test_pending_io_reap_gate_entered.store(true, std::memory_order_release);
+            while (!g_test_pending_io_reap_gate_release.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            g_test_pending_io_reap_gate_entered.store(false, std::memory_order_release);
+        }
+#endif
+        DWORD transferred = 0;
+        if (op->io_handle != INVALID_HANDLE_VALUE) {
+            GetOverlappedResult(op->io_handle, &op->ov, &transferred, FALSE);
+        }
+        if (op->event) {
+            CloseHandle(op->event);
+            op->event = nullptr;
+        }
+        op->buffer.reset();
+        auto fin = std::move(op->finalize);
+        if (fin) fin();
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    bool started_ = false;
+    bool stop_ = false;
+    std::vector<std::shared_ptr<OverlappedOp>> pending_;
+};
+
+OverlappedReaper& overlapped_reaper() {
+    static OverlappedReaper reaper;
+    return reaper;
+}
+}  // namespace
 
 extern "C" int xc_ma_has_wav(void);
 extern "C" int xc_ma_has_flac(void);
@@ -2058,6 +2274,10 @@ LocalReader::~LocalReader() { close(); }
 
 LocalStatus LocalReader::open_private(const wchar_t* path, int64_t expected_bytes) {
     close();
+    {
+        std::lock_guard<std::mutex> lk(impl_->io_mu);
+        if (impl_->pending_ops > 0) impl_ = std::make_shared<Impl>();
+    }
     void* handle = nullptr;
     const int rc = probe_open_private_readonly(path, expected_bytes, &handle);
     if (rc != kProbeOk || !handle) {
@@ -2068,13 +2288,15 @@ LocalStatus LocalReader::open_private(const wchar_t* path, int64_t expected_byte
     impl_->handle = static_cast<HANDLE>(handle);
     impl_->owns = true;
     impl_->overlapped = true;  // probe_open_private_readonly opens private readers FILE_FLAG_OVERLAPPED
-    if (!impl_->io_event) impl_->io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    impl_->close_requested = false;
     impl_->size = expected_bytes;
     impl_->cache_valid = false;
     LARGE_INTEGER sz{};
     if (!GetFileSizeEx(impl_->handle, &sz) || sz.QuadPart != expected_bytes) {
         CloseHandle(impl_->handle);
         impl_->handle = INVALID_HANDLE_VALUE;
+        impl_->owns = false;
+        impl_->overlapped = false;
         return LocalStatus::Invalid;
     }
     stat_reader_open();
@@ -2084,10 +2306,15 @@ LocalStatus LocalReader::open_private(const wchar_t* path, int64_t expected_byte
 
 void LocalReader::adopt_borrowed(void* os_handle, int64_t size) {
     close();
+    {
+        std::lock_guard<std::mutex> lk(impl_->io_mu);
+        if (impl_->pending_ops > 0) impl_ = std::make_shared<Impl>();
+    }
     if (!os_handle || os_handle == INVALID_HANDLE_VALUE || size <= 0) return;
     impl_->handle = static_cast<HANDLE>(os_handle);
     impl_->owns = false;
     impl_->overlapped = false;
+    impl_->close_requested = false;
     impl_->size = size;
     impl_->cache_valid = false;
     stat_reader_open();
@@ -2100,17 +2327,21 @@ void LocalReader::set_cancel_flags(const std::atomic<bool>* prepare, const std::
     impl_->cancel_shared = shared;
 }
 
-void LocalReader::set_work_generation(const std::atomic<uint64_t>* generation, uint64_t expected) {
+void LocalReader::set_work_snapshot(const std::atomic<uint64_t>* state, uint64_t mask, uint64_t expected) {
     if (!impl_) return;
-    impl_->work_gen = generation;
-    impl_->work_gen_expected = expected;
+    impl_->work_state = state;
+    impl_->work_mask = mask;
+    impl_->work_expected = expected;
 }
 
 bool LocalReader::cancelled() const {
     if (!impl_) return true;
     if (impl_->cancel_prepare && impl_->cancel_prepare->load(std::memory_order_acquire)) return true;
     if (impl_->cancel_shared && impl_->cancel_shared->load(std::memory_order_acquire)) return true;
-    if (impl_->work_gen && impl_->work_gen->load(std::memory_order_acquire) != impl_->work_gen_expected) return true;
+    if (impl_->work_state &&
+        (impl_->work_state->load(std::memory_order_acquire) & impl_->work_mask) != impl_->work_expected) {
+        return true;
+    }
     return false;
 }
 
@@ -2123,22 +2354,19 @@ void LocalReader::arm_test_fail_next_read() {
 void LocalReader::close() {
     if (!impl_) return;
     unmap();
-    if (impl_->handle != INVALID_HANDLE_VALUE) {
-        if (impl_->owns) CloseHandle(impl_->handle);
-        impl_->handle = INVALID_HANDLE_VALUE;
-    }
-    impl_->owns = false;
-    impl_->overlapped = false;
+    std::lock_guard<std::mutex> lk(impl_->io_mu);
+    impl_->close_requested = true;
     impl_->size = 0;
     impl_->cache_valid = false;
     impl_->cache_len = 0;
-    if (impl_->counted) {
-        impl_->counted = false;
-        stat_reader_close();
-    }
+    // If abandoned overlapped operations still pin this reader, the actual CloseHandle/stat decrement is
+    // deferred until the last kernel operation completes in the reaper.
+    impl_->maybe_close_locked();
 }
 
-bool LocalReader::is_open() const { return impl_ && impl_->handle != INVALID_HANDLE_VALUE && impl_->size > 0; }
+bool LocalReader::is_open() const {
+    return impl_ && !impl_->close_requested && impl_->handle != INVALID_HANDLE_VALUE && impl_->size > 0;
+}
 int64_t LocalReader::size() const { return impl_ ? impl_->size : 0; }
 
 bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
@@ -2147,6 +2375,7 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
     if (!dst || !is_open()) return false;
     if (offset < 0 || offset > impl_->size || static_cast<int64_t>(len) > impl_->size - offset) return false;
     std::lock_guard<std::mutex> lk(impl_->io_mu);
+    if (impl_->close_requested || impl_->handle == INVALID_HANDLE_VALUE) return false;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     if (impl_->test_fail_next_read) {
         impl_->test_fail_next_read = false;
@@ -2188,56 +2417,81 @@ bool LocalReader::read_at(int64_t offset, void* dst, size_t len) {
             }
             return true;
         }
-        if (!impl_->io_event) return false;
-        ResetEvent(impl_->io_event);
-        OVERLAPPED ov{};
-        ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(file_off) & 0xFFFFFFFFull);
-        ov.OffsetHigh = static_cast<DWORD>((static_cast<uint64_t>(file_off) >> 32) & 0xFFFFFFFFull);
-        ov.hEvent = impl_->io_event;
+        if (want == 0 || want > 0xFFFFFFFFull) return false;
+        auto op = std::make_shared<OverlappedOp>();
+        op->want = want;
+        op->buffer.reset(new (std::nothrow) uint8_t[want]);
+        if (!op->buffer) return false;
+        op->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!op->event) return false;
+        op->ov.hEvent = op->event;
+        HANDLE io_handle = impl_->handle;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        void* test_pipe = g_test_pending_io_pipe.exchange(nullptr, std::memory_order_acq_rel);
+        if (test_pipe) io_handle = static_cast<HANDLE>(test_pipe);
+#endif
+        if (io_handle == impl_->handle) {
+            op->ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(file_off) & 0xFFFFFFFFull);
+            op->ov.OffsetHigh = static_cast<DWORD>((static_cast<uint64_t>(file_off) >> 32) & 0xFFFFFFFFull);
+        }
+        op->io_handle = io_handle;
         DWORD got = 0;
-        const BOOL immediate = ReadFile(impl_->handle, dst_out, static_cast<DWORD>(want), &got, &ov);
+        const BOOL immediate = ReadFile(io_handle, op->buffer.get(), static_cast<DWORD>(want), &got, &op->ov);
         DWORD err = immediate ? ERROR_SUCCESS : GetLastError();
-        if (!immediate && err != ERROR_IO_PENDING) return false;
+        if (!immediate && err != ERROR_IO_PENDING) {
+            CloseHandle(op->event);
+            op->event = nullptr;
+            return false;
+        }
+        if (immediate) {
+            CloseHandle(op->event);
+            op->event = nullptr;
+            if (got != want) return false;
+            if (!cancelled()) std::memcpy(dst_out, op->buffer.get(), want);
+            return !cancelled();
+        }
+        // Genuinely pending operation. Production wait/cancellation path only (no test-specific cancel path).
+        bool gate_entered = false;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
         if (g_test_pending_io_gate_armed.exchange(false, std::memory_order_acq_rel)) {
             g_test_pending_io_gate_entered.store(true, std::memory_order_release);
-            while (!g_test_pending_io_gate_release.load(std::memory_order_acquire) && !cancelled()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            g_test_pending_io_gate_entered.store(false, std::memory_order_release);
-            if (cancelled()) {
-                if (!immediate) {
-                    CancelIoEx(impl_->handle, &ov);
-                    DWORD tmp = 0;
-                    GetOverlappedResult(impl_->handle, &ov, &tmp, TRUE);
-                }
-                return false;
-            }
+            gate_entered = true;
         }
 #endif
-        if (!immediate) {
-            for (;;) {
-                const DWORD w = WaitForSingleObject(impl_->io_event, 2);
-                if (w == WAIT_OBJECT_0) break;
-                if (w == WAIT_TIMEOUT) {
-                    if (cancelled()) {
-                        CancelIoEx(impl_->handle, &ov);
-                        DWORD tmp = 0;
-                        GetOverlappedResult(impl_->handle, &ov, &tmp, TRUE);
-                        return false;
-                    }
-                    continue;
-                }
-                CancelIoEx(impl_->handle, &ov);
-                DWORD tmp = 0;
-                GetOverlappedResult(impl_->handle, &ov, &tmp, TRUE);
-                return false;
-            }
-            DWORD transferred = 0;
-            if (!GetOverlappedResult(impl_->handle, &ov, &transferred, FALSE) || transferred != want) return false;
-        } else if (got != want) {
+        auto abandon = [&]() {
+            CancelIoEx(op->io_handle, &op->ov);
+            // Retain the reader, handle, OVERLAPPED, event and buffer until the kernel operation completes.
+            impl_->pending_ops++;
+            std::shared_ptr<Impl> keep = impl_;
+            op->finalize = [keep]() {
+                std::lock_guard<std::mutex> lk(keep->io_mu);
+                if (keep->pending_ops > 0) --keep->pending_ops;
+                keep->maybe_close_locked();
+            };
+            overlapped_reaper().add(op);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (gate_entered) g_test_pending_io_gate_entered.store(false, std::memory_order_release);
+#endif
             return false;
+        };
+        for (;;) {
+            const DWORD w = WaitForSingleObject(op->event, 2);
+            if (w == WAIT_OBJECT_0) break;
+            if (w == WAIT_TIMEOUT) {
+                if (cancelled()) return abandon();
+                continue;
+            }
+            return abandon();
         }
+        DWORD transferred = 0;
+        const BOOL ok = GetOverlappedResult(op->io_handle, &op->ov, &transferred, FALSE);
+        CloseHandle(op->event);
+        op->event = nullptr;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        if (gate_entered) g_test_pending_io_gate_entered.store(false, std::memory_order_release);
+#endif
+        if (!ok || transferred != want) return false;
+        if (!cancelled()) std::memcpy(dst_out, op->buffer.get(), want);
         return !cancelled();
     };
     if (len >= impl_->cache.size() / 2) {
@@ -2688,7 +2942,11 @@ LocalStatus local_validate_decoder(LocalDecoder& dec) {
 
 #else  // !_WIN32 portable stubs
 
-struct LocalReader::Impl {};
+struct LocalReader::Impl {
+    const std::atomic<uint64_t>* work_state = nullptr;
+    uint64_t work_mask = 0;
+    uint64_t work_expected = 0;
+};
 struct LocalDecoder::Impl {};
 
 LocalReader::LocalReader() : impl_(new Impl()) {}
@@ -2696,8 +2954,16 @@ LocalReader::~LocalReader() {}
 LocalStatus LocalReader::open_private(const wchar_t*, int64_t) { return LocalStatus::Unsupported; }
 void LocalReader::adopt_borrowed(void*, int64_t) {}
 void LocalReader::set_cancel_flags(const std::atomic<bool>*, const std::atomic<bool>*) {}
-void LocalReader::set_work_generation(const std::atomic<uint64_t>*, uint64_t) {}
-bool LocalReader::cancelled() const { return true; }
+void LocalReader::set_work_snapshot(const std::atomic<uint64_t>* state, uint64_t mask, uint64_t expected) {
+    if (!impl_) return;
+    impl_->work_state = state;
+    impl_->work_mask = mask;
+    impl_->work_expected = expected;
+}
+bool LocalReader::cancelled() const {
+    if (!impl_ || !impl_->work_state) return true;
+    return (impl_->work_state->load(std::memory_order_acquire) & impl_->work_mask) != impl_->work_expected;
+}
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 void LocalReader::arm_test_fail_next_read() {}
 #endif

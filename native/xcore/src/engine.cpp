@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <stdexcept>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -140,7 +141,16 @@ void data_cb(ma_device* d, void* out, const void*, ma_uint32 n) {
 void notif_cb(const ma_device_notification* n) {
     static_cast<Engine*>(n->pDevice->pUserData)->on_notification(n);
 }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+std::atomic<int> g_test_fail_worker_thread{0};
+#endif
 }  // namespace
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void engine_test_fail_thread_create(int ordinal) {
+    g_test_fail_worker_thread.store(ordinal, std::memory_order_release);
+}
+#endif
 
 uint64_t engine_abi_signature() {
     return (static_cast<uint64_t>(XCORE_ENGINE_ABI_VERSION) << 56) ^
@@ -169,19 +179,75 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
     eq_out_ring_ = std::make_unique<EqFrameRing>();
     static_assert(sizeof(render_tmp_) >= static_cast<size_t>(kChunk) * 2 * sizeof(float), "render scratch too small");
     sh_->set_wake([this] {
-        dec_wake_seq_.fetch_add(1, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(dec_mu_);
+            dec_wake_seq_.fetch_add(1, std::memory_order_release);
+        }
         dec_cv_.notify_all();
     });
-    dec_thread_ = std::thread(&Engine::decoder_main, this);
-    next_dec_thread_ = std::thread(&Engine::decoder_main_worker, this, true);
-    eq_thread_ = std::thread(&Engine::eq_main, this);
+    int thread_ordinal = 0;
+    auto spawn = [&](std::thread& th, std::function<void()> fn) {
+        ++thread_ordinal;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        if (g_test_fail_worker_thread.load(std::memory_order_acquire) == thread_ordinal) {
+            g_test_fail_worker_thread.store(0, std::memory_order_release);
+            throw std::runtime_error("injected worker thread creation failure");
+        }
+#endif
+        th = std::thread(std::move(fn));
+    };
+    try {
+        spawn(dec_thread_, [this] { decoder_main(); });
+        spawn(next_dec_thread_, [this] { decoder_main_worker(true); });
+        spawn(eq_thread_, [this] { eq_main(); });
+    } catch (...) {
+        // Roll back already-started joinable workers before rethrowing through xc_engine_create().
+        sh_->cancel.store(true, std::memory_order_release);
+        quit_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(dec_mu_);
+            dec_wake_seq_.fetch_add(1, std::memory_order_release);
+        }
+        dec_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(eq_wait_mu_);
+        }
+        eq_cv_.notify_all();
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        {
+            std::lock_guard<std::mutex> gl(test_eq_block_mu_);
+            test_eq_block_mode_.store(0, std::memory_order_release);
+        }
+        test_eq_block_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> gl(test_gate_mu_);
+            test_gate_armed_ = false;
+            test_gate_open_ = true;
+        }
+        test_gate_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> gl(test_mixer_gate_mu_);
+            test_mixer_gate_armed_ = false;
+            test_mixer_gate_open_ = true;
+        }
+        test_mixer_gate_cv_.notify_all();
+#endif
+        if (dec_thread_.joinable()) dec_thread_.join();
+        if (next_dec_thread_.joinable()) next_dec_thread_.join();
+        if (eq_thread_.joinable()) eq_thread_.join();
+        sh_->set_wake(nullptr);
+        throw;
+    }
 }
 
 Engine::~Engine() {
     sh_->cancel.store(true, std::memory_order_release);  // abort local seeks/reads at the next bounded read
     sh_->set_wake(nullptr);
     quit_.store(true, std::memory_order_release);
-    dec_wake_seq_.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(dec_mu_);
+        dec_wake_seq_.fetch_add(1, std::memory_order_release);
+    }
     dec_cv_.notify_all();
     {
         std::lock_guard<std::mutex> lk(eq_wait_mu_);
@@ -199,6 +265,12 @@ Engine::~Engine() {
         test_gate_open_ = true;
     }
     test_gate_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> gl(test_mixer_gate_mu_);
+        test_mixer_gate_armed_ = false;
+        test_mixer_gate_open_ = true;
+    }
+    test_mixer_gate_cv_.notify_all();
 #endif
     if (dec_thread_.joinable()) dec_thread_.join();
     if (next_dec_thread_.joinable()) next_dec_thread_.join();
@@ -211,8 +283,9 @@ Engine::~Engine() {
         tap_active_.store(nullptr, std::memory_order_release);
         drop_held.swap(held_);
         drop_garbage.swap(garbage_);
-        sh_->callback_idle.store(true);
-        sh_->retirer.collect(~0ull, true);
+        sh_->retirer.set_callback_idle(true);
+        sh_->callback_idle.store(true, std::memory_order_release);
+        sh_->retirer.collect(&sh_->gen);
     }
     // Destroy tracks (which join their cancellable preparation workers) outside the control mutex. Two
     // pre-sized vectors avoid any allocation inside the destructor.
@@ -307,7 +380,8 @@ int Engine::start_locked() {
         }
         running_.store(true, std::memory_order_release);
         dev_inited_ = true;
-        sh_->callback_idle.store(false);
+        sh_->retirer.set_callback_idle(false);
+        sh_->callback_idle.store(false, std::memory_order_release);
         idle_since_ms_ = 0;
         latency_base_ms_.store(test_fake_latency_base_ms_, std::memory_order_release);
         ++test_start_calls_;
@@ -371,12 +445,14 @@ int Engine::start_locked() {
              dev_.playback.internalPeriodSizeInFrames);
         compute_latency_base_locked();
     }
-    sh_->callback_idle.store(false);
+    sh_->retirer.set_callback_idle(false);
+    sh_->callback_idle.store(false, std::memory_order_release);
     running_.store(true);
     ma_result r = ma_device_start(&dev_);
     if (r != MA_SUCCESS) {
         running_.store(false);
-        sh_->callback_idle.store(true);
+        sh_->retirer.set_callback_idle(true);
+        sh_->callback_idle.store(true, std::memory_order_release);
         latency_base_ms_.store(-1, std::memory_order_release);
         XLOG("ma_device_start failed: %d", r);
         // A failed start leaves the device unusable: drop it so the next attempt opens a fresh one.
@@ -417,7 +493,8 @@ void Engine::stop_locked() {
         running_.store(false, std::memory_order_release);
         dev_inited_ = false;
         stopping_.store(false, std::memory_order_release);
-        sh_->callback_idle.store(true);
+        sh_->retirer.set_callback_idle(true);
+        sh_->callback_idle.store(true, std::memory_order_release);
         effective_device_id_.clear();
         device_fallback_ = false;
         return;
@@ -433,7 +510,8 @@ void Engine::stop_locked() {
     device_fallback_ = false;
     cb_.xf_left = 0;
     cb_.xf_track = nullptr;
-    sh_->callback_idle.store(true);
+    sh_->retirer.set_callback_idle(true);
+    sh_->callback_idle.store(true, std::memory_order_release);
     // The callback is gone: commands still queued are applied here.
     Command c;
     uint64_t n = 0;
@@ -484,8 +562,7 @@ int Engine::set_track(const std::shared_ptr<Track>& t, int64_t start_sample) {
     }
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
-        t->playhead.store(std::max<int64_t>(0, start_sample), std::memory_order_release);
-        t->set_role_and_bump(kRoleCurrent);
+        t->set_role_position_and_bump(kRoleCurrent, std::max<int64_t>(0, start_sample));
     }
     Command c{Command::SetTrack, t.get(), start_sample};
     const int r = send_locked(c);
@@ -502,8 +579,7 @@ int Engine::set_next(const std::shared_ptr<Track>& t) {
     if (t) {
         if (std::find(held_.begin(), held_.end(), t) == held_.end()) held_.push_back(t);
         if (t->op_role() != kRoleCurrent) {
-            t->playhead.store(0, std::memory_order_release);
-            t->set_role_and_bump(kRoleNext);
+            t->set_role_position_and_bump(kRoleNext, 0);
         } else {
             t->bump_op_generation();
         }
@@ -545,8 +621,9 @@ int Engine::seek(int64_t sample) {
     for (auto& t : held_) {
         const int r = t->op_role();
         if (r == kRoleCurrent) {
-            t->playhead.store(std::max<int64_t>(0, sample), std::memory_order_release);
-            t->bump_op_generation();
+            // Coherently version the requested position with the new generation and mark a pending seek so
+            // an older in-flight render cannot overwrite it before the callback applies the queued command.
+            t->request_seek(std::max<int64_t>(0, sample));
         } else if (r == kRoleNext) {
             // Current seek invalidates in-flight next-slot work (its stale snapshot can no longer publish/evict).
             t->bump_op_generation();
@@ -595,7 +672,6 @@ void Engine::apply(const Command& c) {
             }
             if (cb_.next == c.track) cb_.next = nullptr;
             cb_.cur = c.track;
-            cb_.cursor = std::max<int64_t>(0, c.value);
             cb_.g = 0.f;
             cb_.g_on = false;
             cb_.inst_dropped = false;
@@ -604,14 +680,13 @@ void Engine::apply(const Command& c) {
             cb_.primed = false;
             cb_.starving = false;
             if (!c.track) {
+                cb_.cursor = std::max<int64_t>(0, c.value);
                 cb_.state = XC_STOPPED;
                 cb_.fade = cb_.fade_target = 0.f;
                 cb_.waiting = false;
                 break;
             }
-            c.track->playhead.store(cb_.cursor, std::memory_order_release);
-            if (c.track->op_role() != kRoleCurrent) c.track->set_role_and_bump(kRoleCurrent);
-            else c.track->bump_op_generation();
+            cb_.cursor = c.track->apply_current_assignment(std::max<int64_t>(0, c.value));
             if (cb_.state == XC_STOPPED || cb_.state == XC_ENDED) cb_.state = XC_PAUSED;
             // Start rule: sound begins only with >= 1.5 s decoded ahead, then a 15 ms fade-in.
             cb_.waiting = true;
@@ -629,7 +704,7 @@ void Engine::apply(const Command& c) {
             }
             cb_.next = c.track;
             if (c.track && c.track != cb_.cur) {
-                if (c.track->op_role() != kRoleNext) c.track->set_role_and_bump(kRoleNext);
+                if (c.track->op_role() != kRoleNext) c.track->set_role_position_and_bump(kRoleNext, 0);
                 else c.track->bump_op_generation();
             }
             break;
@@ -650,14 +725,14 @@ void Engine::apply(const Command& c) {
             break;
         case Command::Seek: {
             if (!cb_.cur) break;
+            int64_t target = 0;
+            // Apply consumes the latest pending request and bumps the generation again, invalidating any
+            // decode work started under an obsolete window/generation; superseded duplicate commands no-op.
+            if (!cb_.cur->apply_pending_seek(&target)) break;
             eq_reset_req_.fetch_add(1, std::memory_order_release);
             const int64_t end = cb_.cur->end_samples.load(std::memory_order_acquire);
-            int64_t target = std::max<int64_t>(0, c.value);
-            if (end > 0 && target > end) target = end;
             const bool audible = tail_out(cb_.cur);
             cb_.cursor = target;
-            // Control-side Engine::seek already bumped the current/next generations before queueing this command.
-            cb_.cur->playhead.store(target, std::memory_order_release);
             if (cb_.state == XC_ENDED) cb_.state = XC_PAUSED;
             cb_.primed = false;
             cb_.starving = false;
@@ -1244,12 +1319,20 @@ void Engine::render_pipeline(float* out, uint32_t frames) {
 }
 
 void Engine::render_mixer(float* out, uint32_t frames) {
+    // Capture the current track generation before draining commands: if control issues a seek/assignment or
+    // a command changes role/position during this callback, the final progress publication is skipped rather
+    // than overwriting a newer requested position.
+    Track* const progress_track = cb_.cur;
+    const uint64_t progress_gen = progress_track ? progress_track->op_generation() : 0;
     Command c;
     uint64_t napplied = 0;
     while (cmds_.pop(&c)) {
         apply(c);
         ++napplied;
     }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    test_mixer_after_commands_reach();
+#endif
     // One acquire load per callback; the capture stays alive for the engine lifetime, so no lock or wait.
     TapCapture* tap = tap_active_.load(std::memory_order_acquire);
 
@@ -1357,8 +1440,7 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                     cb_.host_on = false;
                     cb_.host_mix = 0.f;
                     cb_.primed = false;
-                    nx->playhead.store(0, std::memory_order_release);
-                    nx->set_role_and_bump(kRoleCurrent);
+                    nx->set_role_position_and_bump(kRoleCurrent, 0);
                     // Gapless tracks form one continuous playback stream: keep the EQ pipeline generation
                     // running so buffered tail samples are not discarded and no latency gap is inserted at
                     // the boundary. The FIR history flows continuously; explicit seeks/track switches still
@@ -1512,7 +1594,9 @@ void Engine::render_mixer(float* out, uint32_t frames) {
     if (pos < frames) std::memset(out + static_cast<size_t>(pos) * 2, 0, static_cast<size_t>(frames - pos) * 2 * sizeof(float));
     if (underrun) underruns_.fetch_add(1, std::memory_order_relaxed);
     if (pos > 0) frames_played_.fetch_add(pos, std::memory_order_relaxed);
-    if (cb_.cur) cb_.cur->playhead.store(cb_.cursor, std::memory_order_relaxed);
+    if (cb_.cur && cb_.cur == progress_track) {
+        cb_.cur->update_render_progress(progress_gen, cb_.cursor);
+    }
     publish(napplied);
     sh_->gen.fetch_add(1, std::memory_order_release);
 }
@@ -1899,7 +1983,9 @@ void Engine::decoder_main_worker(bool next_worker) {
                 try {
                     constexpr int64_t kMaxTimelineFrames = 24ll * 3600 * 48000;
                     if (want_role == kRoleCurrent) {
-                        int64_t p = t->playhead.load(std::memory_order_acquire);
+                        // The position is versioned coherently with the generation in the same snapshot; never
+                        // reload a separately racing playhead for the decode window.
+                        int64_t p = snap.playhead;
                         if (p < 0) p = 0;
                         if (p > kMaxTimelineFrames) p = kMaxTimelineFrames;
                         snap.from = p;
@@ -1909,16 +1995,18 @@ void Engine::decoder_main_worker(bool next_worker) {
                         snap.to = kNextHead;
                     }
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                    if (!next_worker) {
+                        test_current_snap_gen_.store(snap.gen, std::memory_order_relaxed);
+                        test_current_snap_from_.store(snap.from, std::memory_order_relaxed);
+                        test_current_snap_seq_.fetch_add(1, std::memory_order_release);
+                    }
                     if (!local_test::decode_dispatch_gate_reach(quit_, sh_->cancel, snap.role)) continue;
 #endif
                     worked |= t->decode_some_snapshot(snap, next_worker ? 25 : 50, ctx);
-                    // Evict around the current cursor using the *same* coherent snapshot; a seek/assignment that
-                    // superseded it makes the validation-gated eviction a no-op instead of evicting the new window.
+                    // Evict around the *same* coherent snapshot cursor; a seek/assignment that superseded it
+                    // makes the validation-gated eviction a no-op instead of evicting the new window.
                     if (want_role == kRoleCurrent) {
-                        int64_t q = t->playhead.load(std::memory_order_acquire);
-                        if (q < 0) q = 0;
-                        if (q > kMaxTimelineFrames) q = kMaxTimelineFrames;
-                        t->evict_if_snapshot(q, snap);
+                        t->evict_if_snapshot(snap.from, snap);
                     } else {
                         t->evict_if_snapshot(0, snap);
                     }
@@ -1943,13 +2031,14 @@ void Engine::decoder_main_worker(bool next_worker) {
                     }
                 }
             }
-            sh_->retirer.collect(sh_->gen.load(std::memory_order_acquire), sh_->callback_idle.load());
+            sh_->retirer.collect(&sh_->gen);
             tracks.clear();
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
             {
                 std::lock_guard<std::mutex> pass_lk(test_worker_gate_mu_);
                 test_decoder_passes_.fetch_add(1, std::memory_order_release);
                 if (!next_worker) test_current_passes_.fetch_add(1, std::memory_order_release);
+                else test_next_passes_.fetch_add(1, std::memory_order_release);
                 test_worker_passes_.fetch_add(1, std::memory_order_acq_rel);
                 test_worker_gate_cv_.notify_all();
             }
@@ -2010,10 +2099,14 @@ void Engine::test_set_fake_device(bool on) {
     if (on) {
         running_.store(true, std::memory_order_release);
         dev_inited_ = true;
+        sh_->retirer.set_callback_idle(false);
+        sh_->callback_idle.store(false, std::memory_order_release);
         latency_base_ms_.store(test_fake_latency_base_ms_, std::memory_order_release);
     } else {
         running_.store(false, std::memory_order_release);
         dev_inited_ = false;
+        sh_->retirer.set_callback_idle(true);
+        sh_->callback_idle.store(true, std::memory_order_release);
         latency_base_ms_.store(-1, std::memory_order_release);
     }
 }
@@ -2114,6 +2207,43 @@ bool Engine::test_wait_current_passes(uint64_t min_passes, int timeout_ms) {
                quit_.load(std::memory_order_acquire);
     });
     return test_current_passes_.load(std::memory_order_acquire) >= min_passes;
+}
+bool Engine::test_wait_next_passes(uint64_t min_passes, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (test_next_passes_.load(std::memory_order_acquire) < min_passes) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void Engine::test_mixer_after_commands_arm(bool on) {
+    std::lock_guard<std::mutex> lk(test_mixer_gate_mu_);
+    test_mixer_gate_armed_ = on;
+    test_mixer_gate_entered_ = false;
+    test_mixer_gate_open_ = !on;
+    test_mixer_gate_cv_.notify_all();
+}
+bool Engine::test_wait_mixer_after_commands_entered(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(test_mixer_gate_mu_);
+    return test_mixer_gate_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                        [this] { return test_mixer_gate_entered_ || quit_.load(); });
+}
+void Engine::test_mixer_after_commands_release() {
+    std::lock_guard<std::mutex> lk(test_mixer_gate_mu_);
+    test_mixer_gate_open_ = true;
+    test_mixer_gate_entered_ = false;
+    test_mixer_gate_cv_.notify_all();
+}
+void Engine::test_mixer_after_commands_reach() {
+    std::unique_lock<std::mutex> lk(test_mixer_gate_mu_);
+    if (!test_mixer_gate_armed_) return;
+    test_mixer_gate_entered_ = true;
+    test_mixer_gate_cv_.notify_all();
+    test_mixer_gate_cv_.wait(lk, [this] {
+        return test_mixer_gate_open_ || quit_.load(std::memory_order_acquire);
+    });
+    test_mixer_gate_entered_ = false;
+    test_mixer_gate_armed_ = false;
 }
 
 void Engine::test_fake_set_available(const char* id, bool available) {

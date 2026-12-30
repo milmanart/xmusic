@@ -344,6 +344,66 @@ static std::vector<uint8_t> tone_webm() {
     return file;
 }
 
+// Long sparse WebM fixture (100 s duration) with two decoded regions (0..2 s and 80..82 s) and Cues for
+// distant-seek/retention tests; packets are valid Opus frames reused across clusters.
+static std::vector<uint8_t> sparse_long_webm() {
+    using namespace xc::ebml;
+    int err = 0;
+    OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &err);
+    std::vector<std::vector<uint8_t>> pk;
+    std::vector<int16_t> pcm(960 * 2);
+    for (int i = 0; i < 100; ++i) {
+        for (int s = 0; s < 960; ++s) {
+            const double tt = (i * 960 + s) / 48000.0;
+            const int16_t v = static_cast<int16_t>(6000 * std::sin(2 * 3.14159265 * (200 * tt + 40 * tt * tt)));
+            pcm[2 * s] = pcm[2 * s + 1] = v;
+        }
+        uint8_t buf[1200];
+        int n = opus_encode(enc, pcm.data(), 960, buf, sizeof(buf));
+        if (n <= 0) n = 2;
+        pk.emplace_back(buf, buf + n);
+    }
+    opus_encoder_destroy(enc);
+    std::vector<uint8_t> head = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 0x01, 0x80, 0xBB,
+                                 0,   0,   0,   0,   0};
+    const float dur_f = 100000.0f;  // 100000 ms
+    uint32_t dur_bits = 0;
+    std::memcpy(&dur_bits, &dur_f, sizeof(dur_bits));
+    auto info = el(kInfo, cat({uint_el(kTimecodeScale, 1000000, 3),
+                               el(kDuration, {static_cast<uint8_t>(dur_bits >> 24),
+                                              static_cast<uint8_t>((dur_bits >> 16) & 0xFF),
+                                              static_cast<uint8_t>((dur_bits >> 8) & 0xFF),
+                                              static_cast<uint8_t>(dur_bits & 0xFF)})}));
+    auto tracks = el(kTracks, el(kTrackEntry, cat({uint_el(kTrackNumber, 1, 1), uint_el(kTrackType, 2, 1),
+        el(kCodecID, {'A', '_', 'O', 'P', 'U', 'S'}), el(kCodecPrivate, head)})));
+    auto block = [&](int16_t rel, const std::vector<uint8_t>& p) {
+        std::vector<uint8_t> b = {0x81, static_cast<uint8_t>(rel >> 8), static_cast<uint8_t>(rel & 0xFF), 0x80};
+        b.insert(b.end(), p.begin(), p.end());
+        return el(kSimpleBlock, b);
+    };
+    auto cluster = [&](uint32_t tc_ms) {
+        std::vector<uint8_t> body = uint_el(kTimecode, static_cast<uint64_t>(tc_ms), 4);
+        for (int i = 0; i < 100; ++i) {
+            auto e = block(static_cast<int16_t>(i * 20), pk[static_cast<size_t>(i)]);
+            body.insert(body.end(), e.begin(), e.end());
+        }
+        return el(kCluster, body);
+    };
+    auto c0 = cluster(0);
+    auto c80 = cluster(80000);
+    auto make_cues = [&](uint64_t p0, uint64_t p80) {
+        auto cp = [&](uint64_t t, uint64_t p) {
+            return el(kCuePoint, cat({uint_el(kCueTime, t, 4),
+                el(kCueTrackPositions, cat({uint_el(0xF7, 1, 1), uint_el(kCueClusterPosition, p, 4)}))}));
+        };
+        return el(kCues, cat({cp(0, p0), cp(80000, p80)}));
+    };
+    auto cues = make_cues(0, 0);
+    uint64_t base = info.size() + tracks.size() + cues.size();
+    cues = make_cues(base, base + c0.size());
+    return cat({el(kEBML, {}), el(kSegment, cat({info, tracks, cues, c0, c80}))});
+}
+
 // Small 60 ms Opus/WebM probe fixture: optional video track and independently damaged first/last packets.
 static std::vector<uint8_t> probe_webm(bool with_video, bool corrupt_first, bool corrupt_last,
                                        bool no_cues_trailing = false, bool split_clusters = false) {
@@ -520,7 +580,7 @@ static void test_track_seek() {
     xc::Track t(1, sh, static_cast<int64_t>(file.size()), 0);
     CHECK(t.feed(0, file.data(), file.size()) == XC_OK);
     CHECK(t.ready.load());
-    t.role.store(xc::kRoleCurrent);
+    t.set_role_and_bump(xc::kRoleCurrent);
     // Every residue of the block grid, in both clusters, after a sequential start elsewhere.
     for (int64_t need : {int64_t(48000 * 2 + 700), int64_t(48000 * 2 + 100), int64_t(48000 * 7 + 959), int64_t(48000 * 7 + 650), int64_t(312), int64_t(5000)}) {
         t.orig.clear(&sh->retirer, uint64_t(0));
@@ -752,7 +812,7 @@ static void test_mid_cluster_lag() {
     auto sh = std::make_shared<xc::Shared>();
     xc::Track t(1, sh, static_cast<int64_t>(file.size()), 0);
     t.feed(0, file.data(), file.size());
-    t.role.store(xc::kRoleCurrent);
+    t.set_role_and_bump(xc::kRoleCurrent);
     const int64_t A = 48000 * 6 + 123, N = 48000 / 2;  // inside the second cluster (it starts at 5 s)
     for (int i = 0; i < 200 && t.decode_some(0, A + N + 960, 50); ++i) {
     }
@@ -792,7 +852,7 @@ static void test_evicted_bytes_refetch() {
     auto sh = std::make_shared<xc::Shared>();
     xc::Track t(1, sh, static_cast<int64_t>(file.size()), 0);
     t.feed(0, file.data(), file.size());
-    t.role.store(xc::kRoleCurrent);
+    t.set_role_and_bump(xc::kRoleCurrent);
     for (int i = 0; i < 200 && t.decode_some(0, 48000 * 10, 50); ++i) {
     }
     // forget the bytes of the 7..8 s region and its decoded audio
@@ -832,7 +892,7 @@ static void test_host_track() {
     auto sh = std::make_shared<xc::Shared>();
     xc::Track ref(1, sh, L, 0);
     CHECK(ref.feed(0, file.data(), file.size()) == XC_OK);
-    ref.role.store(xc::kRoleCurrent);
+    ref.set_role_and_bump(xc::kRoleCurrent);
     for (int i = 0; i < 200 && ref.decode_some(A, A + N + 960, 64); ++i) {
     }
     CHECK(ref.orig.ready_run(A, N) == N);
@@ -11728,6 +11788,298 @@ static void test_mf_lifecycle_50() {
 #endif
 }
 
+// W3-G fix5: synchronized callback-idle validation in Retirer (concurrent start/eviction/collection).
+static void test_pcm_reclaim_callback_sync() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    auto sh = std::make_shared<Shared>();
+    std::atomic<int> freed{0};
+    PcmStore p;
+    p.init(48000 * 4);
+    std::vector<int16_t> pcm(48000 * 2 * 2, 7);
+    CHECK(p.write(0, pcm.data(), 48000));
+    CHECK(p.write(48000 * 2, pcm.data(), 48000));
+    sh->retirer.retire([&] { freed.fetch_add(1, std::memory_order_relaxed); }, 0);
+
+    retirer_test_collect_gate_arm(true);
+    std::thread collector([&] { sh->retirer.collect(&sh->gen); });
+    CHECK(retirer_test_collect_gate_wait_entered(3000));
+    // Playback starts (callback becomes active) while the collector has not sampled idle yet.
+    sh->retirer.set_callback_idle(false);
+    sh->callback_idle.store(false, std::memory_order_release);
+    // Concurrent eviction retires more pages while the collector is paused and playback is active.
+    sh->retirer.retire([&] { freed.fetch_add(1, std::memory_order_relaxed); }, 0);
+    p.evict_outside(48000 * 2, 48000 * 3, &sh->retirer, &sh->gen);
+    retirer_test_collect_gate_release();
+    collector.join();
+    retirer_test_collect_gate_arm(false);
+    CHECK(freed.load() == 0);
+    // One callback generation is not enough: two-generation grace still applies.
+    sh->gen.fetch_add(1, std::memory_order_release);
+    sh->retirer.collect(&sh->gen);
+    CHECK(freed.load() == 0);
+    sh->gen.fetch_add(1, std::memory_order_release);
+    sh->retirer.collect(&sh->gen);
+    CHECK(freed.load() == 2);
+    // An explicit idle hint cannot override an actively running callback.
+    sh->retirer.retire([&] { freed.fetch_add(1, std::memory_order_relaxed); }, sh->gen.load());
+    sh->retirer.collect(sh->gen.load(), true);
+    CHECK(freed.load() == 2);
+    sh->retirer.set_callback_idle(true);
+    sh->retirer.collect(&sh->gen);
+    CHECK(freed.load() == 3);
+    sh->retirer.collect(~0ull, true);
+#endif
+}
+
+// W3-G fix5: cancellation derives from the packed op state; deliberately reordered writers cannot regress it.
+static void test_track_cancel_generation_reorder() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    auto sh = std::make_shared<Shared>();
+    Track t(601, sh, 4096, 0);
+    t.set_role_and_bump(kRoleCurrent);
+    DecodeSnapshot first = t.op_snapshot();
+    LocalReader reader;
+    t.test_bind_reader_work(reader, first);
+    CHECK(!reader.cancelled());
+
+    track_op_commit_test_arm(true);
+    std::thread slow_writer([&] { t.set_role_and_bump(kRoleCurrent); });
+    CHECK(track_op_commit_test_wait_entered(3000));
+    // Second writer commits while the first writer is paused after its CAS commit.
+    t.bump_op_generation();
+    track_op_commit_test_release();
+    slow_writer.join();
+    track_op_commit_test_arm(false);
+
+    const uint64_t final_gen = t.op_generation();
+    CHECK(final_gen == first.gen + 2);
+    DecodeSnapshot final_snap = t.op_snapshot();
+    CHECK(final_snap.gen == final_gen && final_snap.role == kRoleCurrent);
+    t.test_bind_reader_work(reader, final_snap);
+    CHECK(!reader.cancelled());  // old separate mirror could have regressed to final_gen-1 here
+    t.test_bind_reader_work(reader, first);
+    CHECK(reader.cancelled());
+    CHECK(t.op_reserve_snapshot(final_snap));
+    CHECK(!t.op_reserve_snapshot(first));
+    sh->retirer.collect(~0ull, true);
+#endif
+}
+
+// W3-G fix5: running-device seek command queue with a controlled render barrier after command processing.
+static void test_running_seek_render_barrier() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    const int64_t frames = 48000 * 8;
+    std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2, 0);
+    fill_tone_pcm(pcm, frames, 440.0, 8000.0, 48000);
+    Engine e(48000, 0);
+    e.test_set_auto_housekeeping(false);
+    e.test_set_fake_device(true);
+    auto t = make_pcm_track(e, pcm, frames);
+    // Pause the current decoder worker at its pass gate so no stale/index snapshot is taken during the setup.
+    e.test_worker_gate_arm(true);
+    CHECK(e.set_track(t, 0) == XC_OK);
+    CHECK(e.test_wait_worker_gate_entered(3000));
+    CHECK(e.play(0) == XC_OK);
+    std::vector<float> out(2 * 960, 0.f);
+    e.render(out.data(), 960);
+    const uint64_t gen_play = t->op_generation();
+    CHECK(gen_play != 0);
+
+    e.test_mixer_after_commands_arm(true);
+    std::thread renderer([&] { e.render(out.data(), 960); });
+    CHECK(e.test_wait_mixer_after_commands_entered(3000));
+    // The render thread is past command processing with cb_.cursor at the old position. Control queues a seek.
+    const int64_t target = 4 * 48000;
+    CHECK(e.seek(target) == XC_OK);
+    const uint64_t gen_after_seek = t->op_generation();
+    CHECK(gen_after_seek > gen_play);
+    CHECK(t->op_snapshot().playhead == target);
+    e.test_mixer_after_commands_release();
+    renderer.join();
+    e.test_mixer_after_commands_arm(false);
+    // The older render must not overwrite the pending seek position or publish progress under the old state.
+    CHECK(t->op_snapshot().playhead == target);
+    CHECK(t->op_generation() == gen_after_seek);
+
+    // Let the decoder worker take its snapshot before the queued seek is applied to the callback state.
+    const uint64_t seq_before = e.test_current_snapshot_seq();
+    e.test_worker_gate_arm(false);
+    e.test_worker_gate_release();
+    bool snapshot_ok = false;
+    for (int i = 0; i < 3000; ++i) {
+        if (e.test_current_snapshot_seq() != seq_before) {
+            snapshot_ok = e.test_current_snapshot_gen() == gen_after_seek &&
+                          e.test_current_snapshot_from() == target;
+            if (snapshot_ok) break;
+            // A later snapshot may arrive; keep checking until timeout for the matching one.
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(snapshot_ok);
+
+    // Applying the queued seek bumps the generation again, invalidating obsolete decode work, and sets cursor.
+    const uint64_t gen_before_apply = t->op_generation();
+    e.render(out.data(), 960);
+    CHECK(t->op_generation() > gen_before_apply);
+    CHECK(t->op_snapshot().playhead == target);
+    // Progress publication resumes on the next clean render.
+    e.render(out.data(), 960);
+    CHECK(t->op_snapshot().playhead > target);
+    e.stop();
+    e.set_track(nullptr, 0);
+    e.test_set_fake_device(false);
+#endif
+}
+
+// W3-G fix5 follow-up: seek invalidation of a paused next-slot eviction is acknowledged through the specific
+// eviction-completion gate before detaching next or allowing the next worker pass to run.
+static void test_next_eviction_completion_gate() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    Engine e(48000, 0);
+    e.test_set_auto_housekeeping(false);
+    std::vector<int16_t> cur_pcm(4800 * 2, 0);
+    fill_tone_pcm(cur_pcm, 4800, 300.0, 8000.0, 48000);
+    auto cur = make_pcm_track(e, cur_pcm, 4800);
+    auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), std::wstring(L"nonexistent-evict.wav"), 100, 0);
+    for (int i = 0; i < 5000 && !nxt->has_error() && !nxt->ready.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const int64_t cap = 20 * 48000;
+    const int64_t marker_off = 16 * 48000;
+    nxt->orig.init(cap);
+    nxt->orig.set_end(cap);
+    nxt->end_samples.store(cap, std::memory_order_release);
+    std::vector<int16_t> marker(960 * 2, 1234);
+    CHECK(nxt->orig.write(marker_off, marker.data(), 960));
+    nxt->ready.store(true, std::memory_order_release);
+
+    CHECK(e.set_track(cur, 0) == XC_OK);
+    local_test::decode_evict_gate_arm(true, kRoleNext);
+    CHECK(e.set_next(nxt) == XC_OK);
+    CHECK(local_test::decode_evict_gate_wait_entered(5000));
+    const uint64_t gen_before = nxt->op_generation();
+    CHECK(e.seek(0) == XC_OK);
+    CHECK(nxt->op_role() == kRoleNext);
+    CHECK(nxt->op_generation() != gen_before);
+    local_test::decode_evict_done_arm(true);
+    local_test::decode_evict_gate_release();
+    local_test::decode_evict_gate_arm(false, kRoleNext);
+    CHECK(local_test::decode_evict_done_wait_entered(3000));
+    CHECK(nxt->op_role() == kRoleNext);
+    CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
+    const uint64_t passes_before = e.test_next_passes();
+    CHECK(e.set_next(nullptr) == XC_OK);
+    CHECK(nxt->op_role() == kRoleNone);
+    local_test::decode_evict_done_release();
+    local_test::decode_evict_done_arm(false);
+    CHECK(e.test_wait_next_passes(passes_before + 1, 3000));
+    CHECK(nxt->orig.first_missing(marker_off, marker_off + 960) == marker_off + 960);
+    local_test::decode_evict_gate_release();
+    local_test::decode_evict_gate_arm(false, kRoleNext);
+    local_test::decode_evict_done_release();
+    local_test::decode_evict_done_arm(false);
+    e.stop();
+    e.set_track(nullptr, 0);
+    e.set_next(nullptr);
+#endif
+}
+
+// W3-G fix5: sparse WebM worker snapshot validation across promotion, distant seek and delayed eviction.
+static void test_sparse_next_eviction_snapshot() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    std::vector<uint8_t> webm = sparse_long_webm();
+    CHECK(!webm.empty());
+    Engine e(48000, 0);
+    e.test_set_auto_housekeeping(false);
+    const int64_t cur_frames = 4800;
+    std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
+    fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
+    auto cur = make_pcm_track(e, cur_pcm, cur_frames);
+    auto nxt = std::make_shared<Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(webm.size()), 0);
+    CHECK(nxt->feed(0, webm.data(), webm.size()) == XC_OK);
+    CHECK(nxt->ready.load());
+
+    CHECK(e.set_next(nxt) == XC_OK);
+    bool head_ready = false;
+    for (int i = 0; i < 10000; ++i) {
+        const int64_t end = nxt->end_samples.load(std::memory_order_acquire);
+        const int64_t head = std::min<int64_t>(72000, end > 0 ? end : 72000);
+        if (head > 0 && nxt->orig.first_missing(0, head) == head) {
+            head_ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(head_ready);
+    // Pause the next worker at its eviction commit after the head is decoded.
+    local_test::decode_evict_gate_arm(true, kRoleNext);
+    e.shared()->wake();
+    CHECK(local_test::decode_evict_gate_wait_entered(5000));
+    const int64_t target = 80 * 48000;
+    // Drop any prefetched tail page outside the next-slot head window so the distant seek must refill it.
+    nxt->orig.evict_outside(0, 2 * 48000, &e.shared()->retirer, &e.shared()->gen);
+    CHECK(nxt->orig.first_missing(target, target + 4800) == target);
+    // Play the short current track to completion -> gapless promotion of the long sparse track.
+    CHECK(e.set_track(cur, 0) == XC_OK);
+    CHECK(e.play(0) == XC_OK);
+    std::vector<float> out(2 * 960, 0.f);
+    xc_event ev{};
+    bool promoted = false;
+    for (int b = 0; b < 200 && !promoted; ++b) {
+        e.render(out.data(), 960);
+        while (e.poll_event(&ev)) {
+            if (ev.type == XC_EV_TRACK_CHANGED && ev.track_id == nxt->id) promoted = true;
+        }
+    }
+    CHECK(promoted);
+    // Distant seek: the current worker refills PCM around 80 s while the stale next worker is still paused.
+    CHECK(e.seek(target) == XC_OK);
+    bool fresh = false;
+    for (int i = 0; i < 5000; ++i) {
+        if (nxt->orig.first_missing(target, target + 4800) == target + 4800) {
+            fresh = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(fresh);
+    CHECK(local_test::decode_evict_gate_entered());
+    const uint64_t next_passes_before = e.test_next_passes();
+    local_test::decode_evict_gate_release();
+    local_test::decode_evict_gate_arm(false, kRoleNext);
+    CHECK(e.test_wait_next_passes(next_passes_before + 1, 3000));
+    // The delayed next-slot eviction snapshot is stale and must not discard the fresh current window.
+    CHECK(nxt->orig.first_missing(target, target + 4800) == target + 4800);
+    xc_track_info ti{};
+    nxt->info(&ti);
+    CHECK(ti.error == 0);
+    e.stop();
+    e.set_track(nullptr, 0);
+#endif
+}
+
+// W3-G fix5: partial worker startup rolls back joinable workers instead of std::terminate.
+static void test_engine_partial_start_rollback() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    for (int fail_ordinal : {2, 3}) {
+        engine_test_fail_thread_create(fail_ordinal);
+        xc_engine* bad = xc_engine_create(48000, 0);
+        CHECK(bad == nullptr);
+        if (bad) xc_engine_destroy(bad);
+        engine_test_fail_thread_create(0);
+        xc_engine* good = xc_engine_create(48000, 0);
+        CHECK(good != nullptr);
+        if (good) xc_engine_destroy(good);
+    }
+#endif
+}
+
 #if defined(_WIN32)
 static bool wide_env(const wchar_t* name, std::wstring* out) {
     DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
@@ -11931,6 +12283,12 @@ int main() {
     std::printf("RUN test_eq_rapid_toggle_race\n"); std::fflush(stdout); test_eq_rapid_toggle_race();
     std::printf("RUN test_output_device_change_rollback\n"); std::fflush(stdout); test_output_device_change_rollback();
     std::printf("RUN test_engine_create_destroy_repeated\n"); std::fflush(stdout); test_engine_create_destroy_repeated();
+    std::printf("RUN test_engine_partial_start_rollback\n"); std::fflush(stdout); test_engine_partial_start_rollback();
+    std::printf("RUN test_pcm_reclaim_callback_sync\n"); std::fflush(stdout); test_pcm_reclaim_callback_sync();
+    std::printf("RUN test_track_cancel_generation_reorder\n"); std::fflush(stdout); test_track_cancel_generation_reorder();
+    std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();
+    std::printf("RUN test_next_eviction_completion_gate\n"); std::fflush(stdout); test_next_eviction_completion_gate();
+    std::printf("RUN test_sparse_next_eviction_snapshot\n"); std::fflush(stdout); test_sparse_next_eviction_snapshot();
     std::printf("RUN test_resampler_evidence\n"); std::fflush(stdout); test_resampler_evidence();
     std::printf("RUN test_mp4_progressive_ranges\n"); std::fflush(stdout); test_mp4_progressive_ranges();
     std::printf("RUN test_mp4_fragment_ranges\n"); std::fflush(stdout); test_mp4_fragment_ranges();
