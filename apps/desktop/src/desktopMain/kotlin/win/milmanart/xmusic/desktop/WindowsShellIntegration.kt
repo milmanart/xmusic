@@ -380,7 +380,6 @@ public static class XMusicShortcutIdentity {
         if (!isSupported) return false
         val command = """
             ${'$'}ErrorActionPreference = 'Stop'
-            if (-not ('XMusicShortcutIdentity' -as [type])) { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${'$'}env:XMUSIC_IDENTITY_CS_B64))) }
             ${'$'}target = [System.IO.Path]::GetFullPath(${'$'}env:XMUSIC_TARGET)
             ${'$'}dirs = @()
             if (${'$'}env:USERPROFILE) {
@@ -392,27 +391,36 @@ public static class XMusicShortcutIdentity {
                 ${'$'}dirs += (Join-Path ${'$'}env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\StartMenu')
             }
             ${'$'}shell = New-Object -ComObject WScript.Shell
-            ${'$'}failed = ${'$'}false
+            ${'$'}matches = @()
             foreach (${'$'}dir in ${'$'}dirs) {
                 if (-not (Test-Path -LiteralPath ${'$'}dir -PathType Container)) { continue }
                 foreach (${'$'}lnk in @(Get-ChildItem -LiteralPath ${'$'}dir -Recurse -Filter '*.lnk' -Force -ErrorAction SilentlyContinue)) {
                     ${'$'}shortcut = ${'$'}shell.CreateShortcut(${'$'}lnk.FullName)
-                    if (-not ${'$'}shortcut.TargetPath) { continue }
-                    ${'$'}resolved = [System.IO.Path]::GetFullPath(${'$'}shortcut.TargetPath)
+                    ${'$'}targetPath = ${'$'}shortcut.TargetPath
                     ${'$'}lnkPath = ${'$'}lnk.FullName
                     [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject(${'$'}shortcut)
                     ${'$'}shortcut = ${'$'}null
-                    if (-not [string]::Equals(${'$'}resolved, ${'$'}target, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-                    if (-not ([XMusicShortcutIdentity]::Set(${'$'}lnkPath, ${'$'}env:XMUSIC_AUMID))) {
-                        Write-Output ("repair failed: " + ${'$'}lnk.FullName)
-                        ${'$'}failed = ${'$'}true
+                    if (-not ${'$'}targetPath) { continue }
+                    ${'$'}resolved = [System.IO.Path]::GetFullPath(${'$'}targetPath)
+                    if ([string]::Equals(${'$'}resolved, ${'$'}target, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        ${'$'}matches += ${'$'}lnkPath
                     }
+                }
+            }
+            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject(${'$'}shell)
+            ${'$'}shell = ${'$'}null
+            if (-not ('XMusicShortcutIdentity' -as [type])) { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${'$'}env:XMUSIC_IDENTITY_CS_B64))) }
+            ${'$'}failed = ${'$'}false
+            foreach (${'$'}lnkPath in ${'$'}matches) {
+                if (-not ([XMusicShortcutIdentity]::Set(${'$'}lnkPath, ${'$'}env:XMUSIC_AUMID))) {
+                    Write-Output ("repair failed: " + ${'$'}lnkPath + " (" + [XMusicShortcutIdentity]::LastFailure + ")")
+                    ${'$'}failed = ${'$'}true
                 }
             }
             if (${'$'}failed) { exit 5 }
             [XMusicShortcutIdentity]::NotifyAll()
         """.trimIndent()
-        val (code, _) = runCatching {
+        val (code, output) = runCatching {
             powershell(
                 command,
                 mapOf(
@@ -422,6 +430,9 @@ public static class XMusicShortcutIdentity {
                 ),
             )
         }.getOrElse { return false }
+        if (code != 0) {
+            System.err.println("shell: repair helper failed code=$code: ${output.take(400)}")
+        }
         return code == 0
     }
 
