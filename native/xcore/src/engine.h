@@ -40,6 +40,13 @@ public:
         tail_.store(t + 1, std::memory_order_release);
         return true;
     }
+    bool peek(T* v) const {
+        const size_t t = tail_.load(std::memory_order_relaxed);
+        const size_t h = head_.load(std::memory_order_acquire);
+        if (t == h) return false;
+        *v = buf_[t & (N - 1)];
+        return true;
+    }
 
 private:
     T buf_[N];
@@ -165,6 +172,7 @@ struct Command {
     enum Kind { SetTrack, SetNext, Play, Pause, Seek, Vocal } kind;
     Track* track = nullptr;
     int64_t value = 0;
+    uint64_t seq = 0;  // ordered control-command identity (Engine mu_ serialized, strictly increasing)
 };
 
 // Base WASAPI latency from the device's own measurements (before EQ pipeline + group delay):
@@ -319,7 +327,9 @@ private:
     void watchdog_reset_locked();
     void terminal_pause_locked(int err);  // device must already be stopped (exclusive cb_/event ownership)
     int send_locked(const Command& c);
-    void apply(const Command& c);      // callback thread, or control thread while the device is stopped
+    bool apply(const Command& c);      // callback thread (lock-free bounded), or control thread while stopped
+    void apply_blocking(const Command& c);
+    uint64_t next_cmd_seq_locked() { return ++cmd_seq_; }
     void publish(uint64_t applied_delta = 0);  // same threads as apply()
     void push_event(int type, int64_t arg, int64_t track_id);
     void decoder_main();
@@ -335,6 +345,7 @@ private:
     const int32_t sample_rate_;
     const int32_t period_ms_;
     std::atomic<int64_t> track_ids_{0};
+    uint64_t cmd_seq_ = 0;             // protected by mu_
 
     std::mutex mu_;                    // control-side state
     ma_context ctx_{};

@@ -113,12 +113,16 @@ std::atomic<int64_t> g_track_test_peak_resident{0};
 std::atomic<bool> g_track_op_commit_gate_armed{false};
 std::atomic<bool> g_track_op_commit_gate_entered{false};
 std::atomic<bool> g_track_op_commit_gate_release{true};
+std::atomic<int> g_track_test_invalidate_au{0};
 }  // namespace
 void track_test_reset_peak() {
     g_track_test_peak_resident.store(0, std::memory_order_relaxed);
 }
 int64_t track_test_peak_resident() {
     return g_track_test_peak_resident.load(std::memory_order_relaxed);
+}
+void track_test_invalidate_after_decoded_aus(int count) {
+    g_track_test_invalidate_au.store(count > 0 ? count : 0, std::memory_order_release);
 }
 void track_op_commit_test_arm(bool on) {
     g_track_op_commit_gate_entered.store(false, std::memory_order_relaxed);
@@ -146,50 +150,52 @@ void track_op_commit_test_reach() {
 }
 #endif
 
-uint64_t Track::op_generation() const { return op_state_.load(std::memory_order_acquire) >> kOpGenShift; }
+uint64_t Track::op_generation() const {
+    return (op_state_.load(std::memory_order_acquire) >> kOpGenShift) & kOpGenMask;
+}
 
 int Track::op_role() const {
-    return static_cast<int>(op_state_.load(std::memory_order_acquire) & kOpRoleMask);
+    return static_cast<int>((op_state_.load(std::memory_order_acquire) & kOpRoleMask) >> 32);
+}
+
+int64_t Track::op_clamp_position(int64_t position) {
+    if (position < 0) return 0;
+    if (position > static_cast<int64_t>(kOpPosMask)) return static_cast<int64_t>(kOpPosMask);
+    return position;
+}
+
+uint64_t Track::op_make_next(uint64_t cur, int role, int64_t position, bool pending) {
+    const uint64_t gen = (((cur >> kOpGenShift) & kOpGenMask) + 1) & kOpGenMask;
+    const uint64_t toggle = (cur ^ kOpToggleBit) & kOpToggleBit;
+    const uint64_t pos = static_cast<uint64_t>(op_clamp_position(position)) & kOpPosMask;
+    return (gen << kOpGenShift) | toggle | (pending ? kOpPendingBit : 0ull) |
+           ((static_cast<uint64_t>(role) & 3ull) << 32) | pos;
 }
 
 DecodeSnapshot Track::op_snapshot() const {
-    std::lock_guard<std::mutex> lk(pos_mu_);
-    const uint64_t v = op_state_.load(std::memory_order_acquire);
+    const uint64_t st = op_state_.load(std::memory_order_acquire);
     DecodeSnapshot s;
-    s.gen = v >> kOpGenShift;
-    s.role = static_cast<int>(v & kOpRoleMask);
-    s.playhead = playhead.load(std::memory_order_acquire);
+    s.gen = (st >> kOpGenShift) & kOpGenMask;
+    s.role = static_cast<int>((st & kOpRoleMask) >> 32);
+    s.playhead = static_cast<int64_t>(st & kOpPosMask);
     return s;
 }
 
 bool Track::op_matches(const DecodeSnapshot& snap) const {
-    const uint64_t v = op_state_.load(std::memory_order_acquire);
-    return static_cast<int>(v & kOpRoleMask) == snap.role && (v >> kOpGenShift) == snap.gen;
+    const uint64_t st = op_state_.load(std::memory_order_acquire);
+    return static_cast<int>((st & kOpRoleMask) >> 32) == snap.role &&
+           ((st >> kOpGenShift) & kOpGenMask) == snap.gen;
 }
 
-// Caller holds pos_mu_. Updates the generation and toggle while preserving/adjusting role bits and returns
-// the new generation.
-static uint64_t track_bump_op_locked(std::atomic<uint64_t>& state, int new_role, bool set_role) {
-    constexpr uint64_t kRoleMask = 0xFFull;
-    constexpr uint64_t kToggleBit = 1ull << 8;
-    constexpr int kShift = 16;
-    for (;;) {
-        uint64_t cur = state.load(std::memory_order_acquire);
-        const uint64_t gen = (cur >> kShift) + 1;
-        const uint64_t low = cur & ((1ull << kShift) - 1);
-        const uint64_t next_low = (low ^ kToggleBit) & ~(set_role ? kRoleMask : 0ull);
-        const uint64_t next = (gen << kShift) | next_low |
-                              (set_role ? (static_cast<uint64_t>(new_role) & kRoleMask) : (low & kRoleMask));
-        if (state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            return gen;
-        }
-    }
-}
-
+// Direct lock-free mutators (host/test side, no ordered command identity).
 void Track::bump_op_generation() {
-    {
-        std::lock_guard<std::mutex> lk(pos_mu_);
-        track_bump_op_locked(op_state_, kRoleNone, false);
+    for (;;) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        const int64_t pos = static_cast<int64_t>(cur & kOpPosMask);
+        const bool pending = (cur & kOpPendingBit) != 0;
+        const uint64_t next = op_make_next(cur, role, pos, pending);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
     }
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     track_op_commit_test_reach();
@@ -197,10 +203,13 @@ void Track::bump_op_generation() {
 }
 
 void Track::set_role_and_bump(int new_role) {
-    {
-        std::lock_guard<std::mutex> lk(pos_mu_);
-        if (new_role == kRoleNone) pending_seek_ = false;
-        track_bump_op_locked(op_state_, new_role, true);
+    for (;;) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int64_t pos = static_cast<int64_t>(cur & kOpPosMask);
+        bool pending = (cur & kOpPendingBit) != 0;
+        if (new_role == kRoleNone) pending = false;
+        const uint64_t next = op_make_next(cur, new_role, pos, pending);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
     }
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     track_op_commit_test_reach();
@@ -208,89 +217,265 @@ void Track::set_role_and_bump(int new_role) {
 }
 
 void Track::set_role_position_and_bump(int new_role, int64_t position) {
-    {
-        std::lock_guard<std::mutex> lk(pos_mu_);
-        pending_seek_ = false;
-        if (position < 0) position = 0;
-        track_bump_op_locked(op_state_, new_role, true);
-        playhead.store(position, std::memory_order_release);
+    position = op_clamp_position(position);
+    for (;;) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const uint64_t next = op_make_next(cur, new_role, position, false);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
+    }
+    playhead.store(position, std::memory_order_release);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+void Track::ctrl_set_role_position_and_bump(int new_role, int64_t position, uint64_t seq) {
+    ctrl_seq_.store(seq, std::memory_order_release);
+    position = op_clamp_position(position);
+    // A current-track assignment is a pending control request until the callback applies its command; this
+    // blocks an older in-flight render from overwriting the requested position before command ordering
+    // catches up. Next-slot assignments do not publish progress.
+    const bool pending = (new_role == kRoleCurrent);
+    for (;;) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const uint64_t next = op_make_next(cur, new_role, position, pending);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
+    }
+    playhead.store(position, std::memory_order_release);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+void Track::ctrl_bump_op_generation(uint64_t seq) {
+    ctrl_seq_.store(seq, std::memory_order_release);
+    for (;;) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        const int64_t pos = static_cast<int64_t>(cur & kOpPosMask);
+        const bool pending = (cur & kOpPendingBit) != 0;
+        const uint64_t next = op_make_next(cur, role, pos, pending);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
     }
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     track_op_commit_test_reach();
 #endif
 }
 
-void Track::request_seek(int64_t position) {
-    {
-        std::lock_guard<std::mutex> lk(pos_mu_);
-        if (position < 0) position = 0;
-        track_bump_op_locked(op_state_, kRoleNone, false);
-        playhead.store(position, std::memory_order_release);
-        pending_seek_ = true;
-        pending_seek_pos_ = position;
+void Track::ctrl_request_seek(int64_t position, uint64_t seq) {
+    ctrl_seq_.store(seq, std::memory_order_release);
+    position = op_clamp_position(position);
+    for (;;) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        const uint64_t next = op_make_next(cur, role, position, true);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
     }
+    playhead.store(position, std::memory_order_release);
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     track_op_commit_test_reach();
 #endif
 }
 
-bool Track::apply_pending_seek(int64_t* cursor_out) {
-    bool applied = false;
-    {
-        std::lock_guard<std::mutex> lk(pos_mu_);
-        if (pending_seek_) {
-            int64_t target = pending_seek_pos_;
-            pending_seek_ = false;
-            const int64_t end = end_samples.load(std::memory_order_acquire);
-            if (target < 0) target = 0;
-            if (end > 0 && target > end) target = end;
-            // Invalidate any decode work started under the control-side request generation: it may have
-            // captured an obsolete position before this command reached the callback.
-            track_bump_op_locked(op_state_, kRoleNone, false);
-            playhead.store(target, std::memory_order_release);
-            if (cursor_out) *cursor_out = target;
-            applied = true;
+// Callback-side CAS commit helper semantics: returns Skipped when a newer control command identity already
+// owns this track; on a concurrent control publication race it restores the prior token and retries bounded.
+
+TrackOpResult Track::cb_clear_role(int new_role, uint64_t cmd_seq) noexcept {
+    (void)cmd_seq;
+    // Detaching a slot is a callback ownership transition: always clear the old track even if a newer
+    // control seek/assignment already bumped its identity. Any newer control command queued after this
+    // assignment will re-establish its own role/position when applied.
+    for (int attempt = 0; attempt < kCbCasAttempts; ++attempt) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int old_role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        const int64_t pos = static_cast<int64_t>(cur & kOpPosMask);
+        if (old_role == new_role && new_role == kRoleNone) return TrackOpResult::Applied;
+        const uint64_t next = op_make_next(cur, new_role, pos, false);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return TrackOpResult::Applied;
         }
     }
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-    if (applied) track_op_commit_test_reach();
-#endif
-    return applied;
+    return TrackOpResult::Retry;
 }
 
-int64_t Track::apply_current_assignment(int64_t fallback) {
-    int64_t target = 0;
-    {
-        std::lock_guard<std::mutex> lk(pos_mu_);
-        target = pending_seek_ ? pending_seek_pos_ : fallback;
-        pending_seek_ = false;
-        if (target < 0) target = 0;
-        const int64_t end = end_samples.load(std::memory_order_acquire);
-        if (end > 0 && target > end) target = end;
-        track_bump_op_locked(op_state_, kRoleCurrent, true);
-        playhead.store(target, std::memory_order_release);
+TrackOpResult Track::cb_bump_generation(uint64_t cmd_seq) noexcept {
+    (void)cmd_seq;
+    for (int attempt = 0; attempt < kCbCasAttempts; ++attempt) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        const int64_t pos = static_cast<int64_t>(cur & kOpPosMask);
+        const bool pending = (cur & kOpPendingBit) != 0;
+        const uint64_t next = op_make_next(cur, role, pos, pending);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return TrackOpResult::Applied;
+        }
     }
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-    track_op_commit_test_reach();
-#endif
-    return target;
+    return TrackOpResult::Retry;
 }
 
-bool Track::update_render_progress(uint64_t expected_gen, int64_t cursor) {
-    std::unique_lock<std::mutex> lk(pos_mu_, std::try_to_lock);
-    if (!lk.owns_lock()) return false;
-    if (pending_seek_) return false;
-    const uint64_t cur = op_state_.load(std::memory_order_acquire);
-    if ((cur >> kOpGenShift) != expected_gen) return false;
-    if (cursor < 0) cursor = 0;
-    playhead.store(cursor, std::memory_order_release);
-    return true;
+TrackOpResult Track::cb_set_role_position(int new_role, int64_t position, uint64_t cmd_seq) noexcept {
+    position = op_clamp_position(position);
+    for (int attempt = 0; attempt < kCbCasAttempts; ++attempt) {
+        const uint64_t seq_before = ctrl_seq_.load(std::memory_order_acquire);
+        if (seq_before > cmd_seq) return TrackOpResult::Skipped;
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const uint64_t next = op_make_next(cur, new_role, position, false);
+        if (!op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            continue;
+        }
+        const uint64_t seq_after = ctrl_seq_.load(std::memory_order_acquire);
+        if (seq_after != seq_before) {
+            uint64_t expect = next;
+            op_state_.compare_exchange_strong(expect, cur, std::memory_order_acq_rel, std::memory_order_acquire);
+            if (seq_after > cmd_seq) return TrackOpResult::Skipped;
+            continue;
+        }
+        playhead.store(position, std::memory_order_release);
+        return TrackOpResult::Applied;
+    }
+    return TrackOpResult::Retry;
+}
+
+TrackOpResult Track::cb_assign_current(uint64_t cmd_seq, int64_t fallback, int64_t* cursor_out) noexcept {
+    const int64_t end = end_samples.load(std::memory_order_acquire);
+    auto clamp_end = [end](int64_t p) {
+        p = op_clamp_position(p);
+        if (end > 0 && p > end) p = end;
+        return p;
+    };
+    int64_t target = clamp_end(fallback);
+    for (int attempt = 0; attempt < kCbCasAttempts; ++attempt) {
+        const uint64_t seq_before = ctrl_seq_.load(std::memory_order_acquire);
+        if (seq_before > cmd_seq) {
+            // A newer control request (seek/assignment) is already reflected in the token: do not consume or
+            // overwrite it; publish its requested position to the callback state instead.
+            const uint64_t st = op_state_.load(std::memory_order_acquire);
+            const int64_t p = clamp_end(static_cast<int64_t>(st & kOpPosMask));
+            if (cursor_out) *cursor_out = p;
+            return TrackOpResult::Skipped;
+        }
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const uint64_t next = op_make_next(cur, kRoleCurrent, target, false);
+        if (!op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            continue;
+        }
+        const uint64_t seq_after = ctrl_seq_.load(std::memory_order_acquire);
+        if (seq_after != seq_before) {
+            uint64_t expect = next;
+            op_state_.compare_exchange_strong(expect, cur, std::memory_order_acq_rel, std::memory_order_acquire);
+            if (seq_after > cmd_seq) {
+                const uint64_t st = op_state_.load(std::memory_order_acquire);
+                const int64_t p = clamp_end(static_cast<int64_t>(st & kOpPosMask));
+                if (cursor_out) *cursor_out = p;
+                return TrackOpResult::Skipped;
+            }
+            continue;
+        }
+        playhead.store(target, std::memory_order_release);
+        if (cursor_out) *cursor_out = target;
+        return TrackOpResult::Applied;
+    }
+    return TrackOpResult::Retry;
+}
+
+TrackOpResult Track::cb_apply_seek(uint64_t cmd_seq, int64_t target, int64_t* cursor_out) noexcept {
+    const int64_t end = end_samples.load(std::memory_order_acquire);
+    target = op_clamp_position(target);
+    if (end > 0 && target > end) target = end;
+    for (int attempt = 0; attempt < kCbCasAttempts; ++attempt) {
+        const uint64_t seq_before = ctrl_seq_.load(std::memory_order_acquire);
+        if (seq_before > cmd_seq) return TrackOpResult::Skipped;
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        const uint64_t next = op_make_next(cur, role, target, false);
+        if (!op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            continue;
+        }
+        const uint64_t seq_after = ctrl_seq_.load(std::memory_order_acquire);
+        if (seq_after != seq_before) {
+            uint64_t expect = next;
+            op_state_.compare_exchange_strong(expect, cur, std::memory_order_acq_rel, std::memory_order_acquire);
+            if (seq_after > cmd_seq) return TrackOpResult::Skipped;
+            continue;
+        }
+        playhead.store(target, std::memory_order_release);
+        if (cursor_out) *cursor_out = target;
+        return TrackOpResult::Applied;
+    }
+    return TrackOpResult::Retry;
+}
+
+TrackOpResult Track::cb_promote_current(int64_t* cursor_out) noexcept {
+    for (int attempt = 0; attempt < kCbCasAttempts; ++attempt) {
+        const uint64_t seq_before = ctrl_seq_.load(std::memory_order_acquire);
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        if (role == kRoleCurrent) {
+            const uint64_t seq_after = ctrl_seq_.load(std::memory_order_acquire);
+            if (seq_after != seq_before) continue;
+            const int64_t pos = static_cast<int64_t>(cur & kOpPosMask);
+            playhead.store(pos, std::memory_order_release);
+            if (cursor_out) *cursor_out = pos;
+            return TrackOpResult::Applied;
+        }
+        const uint64_t next = op_make_next(cur, kRoleCurrent, 0, false);
+        if (!op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            continue;
+        }
+        const uint64_t seq_after = ctrl_seq_.load(std::memory_order_acquire);
+        if (seq_after != seq_before) {
+            uint64_t expect = next;
+            op_state_.compare_exchange_strong(expect, cur, std::memory_order_acq_rel, std::memory_order_acquire);
+            continue;
+        }
+        playhead.store(0, std::memory_order_release);
+        if (cursor_out) *cursor_out = 0;
+        return TrackOpResult::Applied;
+    }
+    return TrackOpResult::Retry;
+}
+
+TrackOpResult Track::cb_detach_promoted() noexcept {
+    for (int attempt = 0; attempt < kCbCasAttempts; ++attempt) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        if (role == kRoleNone) return TrackOpResult::Applied;
+        const int64_t pos = static_cast<int64_t>(cur & kOpPosMask);
+        const uint64_t next = op_make_next(cur, kRoleNone, pos, false);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return TrackOpResult::Applied;
+        }
+    }
+    return TrackOpResult::Retry;
+}
+
+bool Track::update_render_progress(uint64_t expected_gen, int64_t cursor) noexcept {
+    cursor = op_clamp_position(cursor);
+    for (int attempt = 0; attempt < kCbCasAttempts; ++attempt) {
+        uint64_t cur = op_state_.load(std::memory_order_acquire);
+        if (((cur >> kOpGenShift) & kOpGenMask) != expected_gen) return false;
+        if (cur & kOpPendingBit) return false;
+        const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+        const bool pending = false;
+        // Progress keeps generation and toggle; only the position field moves.
+        const uint64_t next = (cur & ~kOpPosMask) | (static_cast<uint64_t>(cursor) & kOpPosMask);
+        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            (void)role;
+            (void)pending;
+            playhead.store(cursor, std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Track::op_reserve_snapshot(const DecodeSnapshot& snap) const {
     for (;;) {
         uint64_t cur = op_state_.load(std::memory_order_acquire);
-        if (static_cast<int>(cur & kOpRoleMask) != snap.role || (cur >> kOpGenShift) != snap.gen) return false;
+        if (static_cast<int>((cur & kOpRoleMask) >> 32) != snap.role ||
+            ((cur >> kOpGenShift) & kOpGenMask) != snap.gen) {
+            return false;
+        }
         const uint64_t next = cur ^ kOpToggleBit;
         if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
             return true;
@@ -300,8 +485,9 @@ bool Track::op_reserve_snapshot(const DecodeSnapshot& snap) const {
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 void Track::test_bind_reader_work(LocalReader& reader, const DecodeSnapshot& snap) const {
-    reader.set_work_snapshot(&op_state_, ~kOpToggleBit,
-                             (snap.gen << kOpGenShift) | (static_cast<uint64_t>(snap.role) & kOpRoleMask));
+    reader.set_work_snapshot(&op_state_, kOpWorkMask,
+                             (snap.gen << kOpGenShift) |
+                                 ((static_cast<uint64_t>(snap.role) & 3ull) << 32));
 }
 #endif
 
@@ -1347,6 +1533,16 @@ void Track::publish_aac_end_locked(int64_t exact) {
     end_samples.store(exact, std::memory_order_release);
 }
 
+// A consumed AAC access unit whose PCM publication was rejected as stale must invalidate decoder
+// continuation state; otherwise the next pass submits the same AU twice to the MF decoder. Clearing
+// aac_dec_valid_ forces the next pass through ctx->reset() and relocation from media preroll.
+void Track::invalidate_aac_continuation_locked() {
+    aac_pending_au_ = false;
+    aac_dec_valid_ = false;
+    aac_stream_done_ = false;
+    aac_next_out48_ = -1;
+}
+
 bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done,
                                   const DecodeSnapshot* snap) {
     // Fills leading empty-edit silence from the containing mixer block boundary so the block across the
@@ -1630,6 +1826,7 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                                       &ctx);
                     if (!w && !op_matches(*snap)) {
                         stale_write = true;
+                        invalidate_aac_continuation_locked();
                         return false;
                     }
                 } else {
@@ -1820,6 +2017,28 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                                   ctx->error().empty() ? "AAC decode failed" : ctx->error().c_str());
                 return finish_pass(false);
             }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            {
+                int left = g_track_test_invalidate_au.load(std::memory_order_acquire);
+                if (left > 0 && g_track_test_invalidate_au.compare_exchange_strong(left, left - 1,
+                                                                                    std::memory_order_acq_rel)) {
+                    if (left == 1) {
+                        // Invalidate this snapshot between AU consumption and PCM publication.
+                        for (;;) {
+                            uint64_t cur = op_state_.load(std::memory_order_acquire);
+                            const int role = static_cast<int>((cur & kOpRoleMask) >> 32);
+                            const int64_t pos = static_cast<int64_t>(cur & kOpPosMask);
+                            const bool pending = (cur & kOpPendingBit) != 0;
+                            const uint64_t next = op_make_next(cur, role, pos, pending);
+                            if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                                std::memory_order_acquire)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
             if (got && !aac_pcm_chunk_.empty()) {
                 wrote = write_chunk(aac_pcm_chunk_, start) || wrote;
             }
@@ -2177,12 +2396,6 @@ void Track::evict_range(int64_t keep_from, int64_t keep_to) {
     host_inst.evict_outside(keep_from, keep_to, &sh_->retirer, &sh_->gen);
     // A host track has no audio callback that could still hold a page pointer: free them right away.
     sh_->retirer.collect(sh_->gen.load(std::memory_order_acquire), true);
-}
-
-bool Track::evict_if_generation(int64_t cursor, uint64_t expected_gen) {
-    if (op_generation() != expected_gen) return false;
-    evict(cursor);
-    return true;
 }
 
 bool Track::publish_local_pcm(int64_t start, const int16_t* pcm, int64_t frames, const DecodeSnapshot& snap,
@@ -2709,8 +2922,9 @@ bool Track::decode_some_local_locked(const DecodeSnapshot& snap, int max_packets
         if (ls.reader) {
             // Cancellation derives directly from the authoritative packed operation state (role + generation),
             // ignoring only the reservation toggle bit.
-            ls.reader->set_work_snapshot(&op_state_, ~kOpToggleBit,
-                                         (gen << kOpGenShift) | (static_cast<uint64_t>(role_snapshot) & kOpRoleMask));
+            ls.reader->set_work_snapshot(&op_state_, kOpWorkMask,
+                                         (gen << kOpGenShift) |
+                                             ((static_cast<uint64_t>(role_snapshot) & 3ull) << 32));
         }
         if (stop_requested()) return obsolete();
         if (ls.local_kind == kDecoderAdtsLc) {
