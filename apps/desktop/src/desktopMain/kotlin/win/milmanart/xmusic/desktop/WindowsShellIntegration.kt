@@ -122,13 +122,30 @@ public static class XMusicShortcutIdentity {
                 PropVariantClear(ref pv);
             }
             string actual;
-            if (!Get(path, out actual)) return false;
+            // Verify through the same open store: reopening a .lnk property store while the first store is
+            // still alive can fail (get-open-failed), even though the committed value is present.
+            if (!ReadStore(store, out actual)) return false;
             if (!string.Equals(actual, appId, StringComparison.Ordinal)) { LastFailure = "value-mismatch"; return false; }
             SHChangeNotify(0x00002000, 0x0005, path, IntPtr.Zero);
             return true;
         } catch (Exception ex) {
             LastFailure = "exception:" + ex.GetType().Name;
             return false;
+        }
+    }
+    static bool ReadStore(IPropertyStore store, out string value) {
+        value = null;
+        PROPERTYKEY key = Key();
+        PROPVARIANT pv;
+        int hr = store.GetValue(ref key, out pv);
+        if (hr != 0) { LastFailure = "getvalue-0x" + hr.ToString("x8"); return false; }
+        try {
+            if (pv.vt != 31 || pv.p == IntPtr.Zero) { LastFailure = "get-vt-" + pv.vt; return false; }
+            value = Marshal.PtrToStringUni(pv.p);
+            if (value == null) { LastFailure = "get-null-string"; return false; }
+            return true;
+        } finally {
+            PropVariantClear(ref pv);
         }
     }
     public static bool Get(string path, out string value) {
@@ -138,18 +155,7 @@ public static class XMusicShortcutIdentity {
             // while GPS_READWRITE always exposes the AppUserModel property after Commit.
             IPropertyStore store = Open(path, 2);
             if (store == null) { LastFailure = "get-open-failed"; return false; }
-            PROPERTYKEY key = Key();
-            PROPVARIANT pv;
-            int hr = store.GetValue(ref key, out pv);
-            if (hr != 0) { LastFailure = "getvalue-0x" + hr.ToString("x8"); return false; }
-            try {
-                if (pv.vt != 31 || pv.p == IntPtr.Zero) { LastFailure = "get-vt-" + pv.vt; return false; }
-                value = Marshal.PtrToStringUni(pv.p);
-                if (value == null) { LastFailure = "get-null-string"; return false; }
-                return true;
-            } finally {
-                PropVariantClear(ref pv);
-            }
+            return ReadStore(store, out value);
         } catch (Exception ex) {
             LastFailure = "get-exception:" + ex.GetType().Name;
             return false;
