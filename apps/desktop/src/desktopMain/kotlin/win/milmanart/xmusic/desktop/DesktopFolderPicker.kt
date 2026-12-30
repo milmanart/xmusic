@@ -271,6 +271,85 @@ internal class SwingDesktopFolderPicker(
     }
 }
 
+
+/**
+ * Serializes picker request registration with generation invalidation and shutdown. Rejected handles are always
+ * cancelled, and every generation/shutdown/isActive check is repeated after registration so a close that races the
+ * check-then-set window can never leave an uncancelled dialog registered.
+ */
+internal class DesktopFolderPickerRegistration {
+    private val lock = Any()
+    private var generation = 0L
+    private var active: DesktopFolderPickerRequest? = null
+
+    /** Starts a new request attempt, invalidating older completion callbacks; returns its generation token. */
+    fun beginAttempt(): Long = synchronized(lock) {
+        generation += 1
+        generation
+    }
+
+    fun isCurrent(attemptGeneration: Long): Boolean = synchronized(lock) {
+        generation == attemptGeneration
+    }
+
+    fun hasActive(): Boolean = synchronized(lock) {
+        val current = active
+        if (current != null && !current.isActive) {
+            active = null
+            false
+        } else {
+            current != null
+        }
+    }
+
+    fun isRegistered(request: DesktopFolderPickerRequest): Boolean = synchronized(lock) {
+        active === request
+    }
+
+    /** Invalidates every pending callback and cancels the registered handle atomically with registration. */
+    fun invalidate() {
+        val victim: DesktopFolderPickerRequest?
+        synchronized(lock) {
+            generation += 1
+            victim = active
+            active = null
+        }
+        victim?.let { runCatching { it.cancel() } }
+    }
+
+    fun release(request: DesktopFolderPickerRequest) {
+        synchronized(lock) {
+            if (active === request) active = null
+        }
+    }
+
+    fun register(
+        request: DesktopFolderPickerRequest,
+        attemptGeneration: Long,
+        shutdown: () -> Boolean,
+    ): Boolean {
+        var accepted = false
+        var rejected = false
+        synchronized(lock) {
+            if (generation != attemptGeneration || active != null || shutdown() || !request.isActive) {
+                rejected = true
+            } else {
+                active = request
+                // Repeat every validation after registration: close-between-check-and-registration rejects and
+                // clears the handle, then cancels it outside the lock.
+                if (generation != attemptGeneration || shutdown() || !request.isActive) {
+                    if (active === request) active = null
+                    rejected = true
+                } else {
+                    accepted = true
+                }
+            }
+        }
+        if (rejected) runCatching { request.cancel() }
+        return accepted
+    }
+}
+
 internal val sharedDesktopFolderPicker = SwingDesktopFolderPicker()
 
 /** Production directory picker request entry point; returns null for headless or duplicate requests. */

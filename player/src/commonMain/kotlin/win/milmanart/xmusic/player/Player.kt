@@ -175,6 +175,30 @@ internal fun normalizeQueueContext(raw: String?): String? {
     return if (QUEUE_CONTEXT_PATTERN.matches(raw)) raw else null
 }
 
+/** Remote Downloads-context queue mutation plan: initialize via context-aware set_queue, append only into a Downloads queue, or reject. */
+internal sealed interface RemoteDownloadsQueueAction {
+    data class SetQueue(val context: String, val items: List<Song>, val play: Boolean) : RemoteDownloadsQueueAction
+    data class Append(val action: String, val song: Song, val context: String = "downloads") : RemoteDownloadsQueueAction
+    data object Rejected : RemoteDownloadsQueueAction
+}
+
+internal fun planRemoteDownloadsQueueAction(
+    action: String,
+    song: Song,
+    remoteQueueEmpty: Boolean,
+    remoteQueueContext: String?,
+): RemoteDownloadsQueueAction {
+    val sanitized = song.copy(thumb = null)
+    if (remoteQueueEmpty) {
+        return RemoteDownloadsQueueAction.SetQueue(context = "downloads", items = listOf(sanitized), play = true)
+    }
+    return if (normalizeQueueContext(remoteQueueContext) == "downloads") {
+        RemoteDownloadsQueueAction.Append(action, sanitized)
+    } else {
+        RemoteDownloadsQueueAction.Rejected
+    }
+}
+
 /** Local Connect summary: only the existing codec display name, kbps and stream premium flag. */
 internal fun connectPlaybackStream(details: PlaybackDetails?): PlaybackStream? {
     val actual = details?.takeIf { !it.remote }?.actual ?: return null
@@ -1516,12 +1540,32 @@ class Player(
         val requestedContext = normalizeQueueContext(context)
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
-            val outgoing = if (requestedContext == "downloads" || _ui.value.queueContext == "downloads") {
-                song.copy(thumb = null)
-            } else song
-            c.sendCmd("enqueue", buildJsonObject {
-                put("item", connectJson.encodeToJsonElement(Song.serializer(), outgoing))
-            })
+            val inDownloads = requestedContext == "downloads" || _ui.value.queueContext == "downloads"
+            if (inDownloads) {
+                val remoteQueue = c.queue.value
+                when (val plan = planRemoteDownloadsQueueAction(
+                    action = "enqueue",
+                    song = song,
+                    remoteQueueEmpty = remoteQueue.items.isEmpty(),
+                    remoteQueueContext = remoteQueue.context,
+                )) {
+                    is RemoteDownloadsQueueAction.SetQueue -> sendSetQueue(
+                        c, plan.items, 0, 0, play = plan.play, context = plan.context, onUnavailable = {},
+                    )
+                    is RemoteDownloadsQueueAction.Append -> c.sendCmd(
+                        plan.action,
+                        buildJsonObject {
+                            put("item", connectJson.encodeToJsonElement(Song.serializer(), plan.song))
+                            put("context", plan.context)
+                        },
+                    )
+                    RemoteDownloadsQueueAction.Rejected -> Unit
+                }
+            } else {
+                c.sendCmd("enqueue", buildJsonObject {
+                    put("item", connectJson.encodeToJsonElement(Song.serializer(), song))
+                })
+            }
             return
         }
         noteOfflineAction()
@@ -1563,12 +1607,32 @@ class Player(
         val requestedContext = normalizeQueueContext(context)
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
-            val outgoing = if (requestedContext == "downloads" || _ui.value.queueContext == "downloads") {
-                song.copy(thumb = null)
-            } else song
-            c.sendCmd("play_next", buildJsonObject {
-                put("item", connectJson.encodeToJsonElement(Song.serializer(), outgoing))
-            })
+            val inDownloads = requestedContext == "downloads" || _ui.value.queueContext == "downloads"
+            if (inDownloads) {
+                val remoteQueue = c.queue.value
+                when (val plan = planRemoteDownloadsQueueAction(
+                    action = "play_next",
+                    song = song,
+                    remoteQueueEmpty = remoteQueue.items.isEmpty(),
+                    remoteQueueContext = remoteQueue.context,
+                )) {
+                    is RemoteDownloadsQueueAction.SetQueue -> sendSetQueue(
+                        c, plan.items, 0, 0, play = plan.play, context = plan.context, onUnavailable = {},
+                    )
+                    is RemoteDownloadsQueueAction.Append -> c.sendCmd(
+                        plan.action,
+                        buildJsonObject {
+                            put("item", connectJson.encodeToJsonElement(Song.serializer(), plan.song))
+                            put("context", plan.context)
+                        },
+                    )
+                    RemoteDownloadsQueueAction.Rejected -> Unit
+                }
+            } else {
+                c.sendCmd("play_next", buildJsonObject {
+                    put("item", connectJson.encodeToJsonElement(Song.serializer(), song))
+                })
+            }
             return
         }
         noteOfflineAction()
@@ -3468,8 +3532,12 @@ class Player(
                 )
                 true
             }
-            "enqueue" -> insertConnectItem(args["item"], asNext = false)
-            "play_next" -> insertConnectItem(args["item"], asNext = true)
+            "enqueue" -> insertConnectItem(
+                args["item"], asNext = false, requestedContext = normalizeQueueContext(args.optString("context")),
+            )
+            "play_next" -> insertConnectItem(
+                args["item"], asNext = true, requestedContext = normalizeQueueContext(args.optString("context")),
+            )
             "remove" -> {
                 val qv = args.optInt("queue_ver")
                 if (qv != null && connect != null && qv != connect!!.queue.value.ver) return@withContext false
@@ -3543,17 +3611,18 @@ class Player(
         }
     }
 
-    private fun insertConnectItem(el: JsonElement?, asNext: Boolean): Boolean {
+    private fun insertConnectItem(el: JsonElement?, asNext: Boolean, requestedContext: String? = null): Boolean {
         if (closed) return false
         val song = parseSong(el) ?: return false
         if (asNext) {
-            insertPlayNextLocal(song)
+            insertPlayNextLocal(song, requestedContext)
             return true
         }
         val u = _ui.value
-        val item = if (u.queueContext == "downloads") song.copy(thumb = null) else song
+        val context = requestedContext ?: u.queueContext
+        val item = if (context == "downloads") song.copy(thumb = null) else song
         if (u.queue.isEmpty()) {
-            setQueue(listOf(item), 0, context = u.queueContext)
+            setQueue(listOf(item), 0, context = context)
             return true
         }
         val q = u.queue.toMutableList()

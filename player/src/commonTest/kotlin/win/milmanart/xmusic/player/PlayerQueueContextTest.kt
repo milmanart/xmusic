@@ -320,6 +320,45 @@ class PlayerQueueContextTest {
     }
 
     @Test
+    fun remoteDownloadsQueueActionsInitializeWithContextOrRejectForeignQueue() {
+        val withThumb = Song("aaaaaaaaaaa", "A", durationMs = 180_000L, thumb = "https://offline.invalid/a.jpg")
+        for (action in listOf("enqueue", "play_next")) {
+            val init = planRemoteDownloadsQueueAction(
+                action = action,
+                song = withThumb,
+                remoteQueueEmpty = true,
+                remoteQueueContext = null,
+            )
+            val initSet = assertNotNull(
+                init as? RemoteDownloadsQueueAction.SetQueue,
+                "empty remote queue must use context-aware set_queue",
+            )
+            assertEquals("downloads", initSet.context)
+            assertTrue(initSet.play)
+            assertEquals(listOf(withThumb.videoId), initSet.items.map { it.videoId })
+            assertNull(initSet.items.single().thumb, "remote downloads initialization must sanitize artwork")
+        }
+        val append = planRemoteDownloadsQueueAction(
+            action = "play_next",
+            song = withThumb,
+            remoteQueueEmpty = false,
+            remoteQueueContext = "downloads",
+        )
+        val appendAction = assertNotNull(append as? RemoteDownloadsQueueAction.Append)
+        assertEquals("play_next", appendAction.action)
+        assertEquals("downloads", appendAction.context)
+        assertNull(appendAction.song.thumb)
+        assertEquals(
+            RemoteDownloadsQueueAction.Rejected,
+            planRemoteDownloadsQueueAction("enqueue", withThumb, remoteQueueEmpty = false, remoteQueueContext = "radio"),
+        )
+        assertEquals(
+            RemoteDownloadsQueueAction.Rejected,
+            planRemoteDownloadsQueueAction("play_next", withThumb, remoteQueueEmpty = false, remoteQueueContext = null),
+        )
+    }
+
+    @Test
     fun yieldTakeFallbackAndSyntheticMarkerPreserveContext() = runBlocking {
         val http = HttpClient()
         val prefs = MemoryPrefs()

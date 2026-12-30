@@ -316,6 +316,82 @@ class DesktopDownloadControlsTest {
     }
 
     @Test
+    fun pendingBudgetReversalSurvivesLeavingAndReopeningDownloadsTab() {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            runDesktopComposeUiTest(width = 900, height = 1800) {
+                val fake = newFake()
+                fake.autoApplyMaxBytes = false
+                var tab by mutableStateOf(SettingsTab.DOWNLOADS)
+                setContent {
+                    DownloadTestTheme {
+                        CompositionLocalProvider(
+                            LocalChrome provides ChromeState(),
+                            LocalWindowLayout provides WindowLayout.EXPANDED,
+                            LocalUriHandler provides object : UriHandler {
+                                override fun openUri(uri: String) = Unit
+                            },
+                        ) {
+                            SettingsPage(
+                                theme = "dark",
+                                onTheme = {},
+                                quality = Quality.AUTO,
+                                onQuality = {},
+                                version = "test",
+                                developerMode = false,
+                                onDeveloperMode = {},
+                                tab = tab,
+                                onTab = { tab = it },
+                                downloads = fake,
+                                capabilities = null,
+                                desktop = DesktopUiBindings(
+                                    audio = DesktopAudioUi(),
+                                    account = DesktopAccountUi(),
+                                    hotkeys = null,
+                                    quality = Quality.AUTO,
+                                    onQualityChange = {},
+                                    onOpenExternalLink = {},
+                                    onThemeChanged = {},
+                                    folder = null,
+                                ),
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                onNodeWithTag("smart-preset-1024").performClick()
+                waitForIdle()
+                assertEquals(listOf(1_073_741_824L), fake.maxBytesCalls)
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("500 МиБ")
+
+                // Leave and reopen the Downloads tab while the 1024 MiB write is still delayed.
+                runOnUiThread { tab = SettingsTab.GENERAL }
+                waitForIdle()
+                runOnUiThread { tab = SettingsTab.DOWNLOADS }
+                waitForIdle()
+
+                // Clicking the still-committed 500 MiB must be a reversal that supersedes the retained 1024 write.
+                onNodeWithTag("smart-preset-500").performClick()
+                waitForIdle()
+                assertEquals(
+                    listOf(1_073_741_824L, 524_288_000L),
+                    fake.maxBytesCalls,
+                    "reopening the tab must retain the pending 1024 request so the 500 reversal is not suppressed",
+                )
+                fake.mutable.value = fake.mutable.value.copy(maxBytes = 1_073_741_824L)
+                waitForIdle()
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("1 ГиБ")
+                fake.mutable.value = fake.mutable.value.copy(maxBytes = 524_288_000L)
+                waitForIdle()
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("500 МиБ")
+            }
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
     fun smartToggleWiresDownloadsAndManualCopyIsExplicit() {
         val previous = Lang.current
         Lang.set("ru")

@@ -493,6 +493,78 @@ class DesktopFolderSettingsTest {
     }
 
     @Test
+    fun failedWithdrawalStaysRevokedAcrossRestartBeforeAnyFlushWhileWritesRemainUnavailable() {
+        val base = tempDir("xmusic-folder-revoke-")
+        val folder = tempDir("xmusic-folder-revoke-music-")
+        try {
+            val prefsFile = base.resolve("profile").resolve("prefs.json")
+            val protector = FakeProtector()
+            val (settings, prefs) = newSettings(base, protector, prefsFile)
+            val canonical = folder.toRealPath()
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            prefs.writeFailureForTest = { true }
+            assertFalse(settings.withdrawNetworkConsent(canonical))
+            // No intervening successful flush: durable prefs still says "1", but the separate tombstone exists.
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertTrue(Files.exists(prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)))
+
+            // Restart while writes remain unavailable: automatic restoration must stay revoked/fail closed.
+            val restartedPrefs = FilePrefs(prefsFile)
+            restartedPrefs.writeFailureForTest = { true }
+            val restarted = DesktopFolderSettings(restartedPrefs, protector)
+            val loaded = restarted.load()
+            assertEquals(canonical, loaded.root)
+            assertFalse(loaded.allowNetwork)
+            assertFalse(loaded.blocked)
+            assertEquals("1", restartedPrefs.get(DesktopFolderSettings.KEY_NETWORK))
+
+            // A later successful withdrawal flush and a fresh committed grant clear/survive the tombstone correctly.
+            prefs.writeFailureForTest = null
+            assertTrue(prefs.flush())
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            val afterGrant = newSettings(base, protector, prefsFile).first.load()
+            assertEquals(canonical, afterGrant.root)
+            assertTrue(afterGrant.allowNetwork)
+            assertFalse(afterGrant.blocked)
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    @Test
+    fun savingPreviouslySessionOnlyRootWithConsentPersistsOneInsteadOfReportingSuccessWithZero() {
+        val base = tempDir("xmusic-folder-session-save-")
+        val folder = tempDir("xmusic-folder-session-save-music-")
+        try {
+            val prefsFile = base.resolve("profile").resolve("prefs.json")
+            val protector = FakeProtector()
+            val (settings, _) = newSettings(base, protector, prefsFile)
+            val canonical = folder.toRealPath()
+            protector.failProtect.set(true)
+            assertFalse(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            assertTrue(settings.sessionOnly)
+            protector.failProtect.set(false)
+
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
+            assertFalse(settings.sessionOnly)
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            val loaded = newSettings(base, protector, prefsFile).first.load()
+            assertEquals(canonical, loaded.root)
+            assertTrue(loaded.allowNetwork)
+            assertFalse(loaded.blocked)
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    @Test
     fun realDpapiRoundTripPersistsProtectedCanonicalPath() {
         if (DesktopOs.current() != DesktopOs.WINDOWS) return
         val base = tempDir("xmusic-folder-settings-")

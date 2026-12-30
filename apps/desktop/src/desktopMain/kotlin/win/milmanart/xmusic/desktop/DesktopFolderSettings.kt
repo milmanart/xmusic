@@ -1,10 +1,16 @@
 package win.milmanart.xmusic.desktop
 
 import win.milmanart.xmusic.tr
+import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.Base64
 
 internal enum class FolderSettingsError {
@@ -30,11 +36,20 @@ internal class DesktopFolderSettings(
 ) {
     private val lock = Any()
     private val access = WindowsMusicFileAccess()
+    /**
+     * Durable fail-closed revocation tombstone kept beside prefs.json. A failed withdrawal writes this marker
+     * independently of [FilePrefs] so a restart cannot restore an old hybrid grant even while prefs writes keep
+     * failing; only a later committed grant clears it.
+     */
+    private val revocationMarker: Path = prefs.file.toAbsolutePath().normalize().parent
+        ?.resolve(REVOCATION_MARKER_FILE)
+        ?: java.nio.file.Paths.get(REVOCATION_MARKER_FILE)
 
     private var sessionConfig: FolderConfig? = null
     private var sessionOnlyFlag = false
     private var blockedInMemory = false
     private var clearFailedBlocked = false
+    private var fallbackRevokedInMemory = false
     private var lastErrorValue: FolderSettingsError? = null
     private var noticeValue: String? = null
 
@@ -70,7 +85,9 @@ internal class DesktopFolderSettings(
         }
         when (val decoded = decodePersistedRoot(raw)) {
             is DecodeResult.Ok -> {
-                val allowNetwork = prefs.get(KEY_NETWORK) == "1"
+                val allowNetwork = prefs.get(KEY_NETWORK) == "1" &&
+                    !fallbackRevokedInMemory &&
+                    !hasDurableRevocationLocked()
                 lastErrorValue = null
                 noticeValue = null
                 FolderConfig(root = decoded.canonical, allowNetwork = allowNetwork, blocked = false)
@@ -108,6 +125,9 @@ internal class DesktopFolderSettings(
             noticeValue = saveFailedMessage()
             return false
         }
+        val canvas = canonical
+        val sameSessionRoot = sessionOnlyFlag &&
+            sessionConfig?.root?.let { FolderPathPolicy.samePath(it, canvas) } == true
         val canonicalText = canonical.toString()
         val plain = canonicalText.toByteArray(Charsets.UTF_8)
         if (canonicalText.length > FolderPathPolicy.MAX_PATH_TEXT_CHARS ||
@@ -127,8 +147,8 @@ internal class DesktopFolderSettings(
             plain.fill(0)
         }
         if (blob == null || blob.isEmpty() || blob.size > MAX_BLOB_BYTES) {
-            if (persistedRootMatches(canonical)) {
-                return persistedWriteFailureLocked(config.allowNetwork, FolderSettingsError.PROTECT_FAILED)
+            if (persistedRootMatches(canonical) || sameSessionRoot) {
+                return persistedWriteFailureLocked(canonical, config.allowNetwork, FolderSettingsError.PROTECT_FAILED)
             }
             return sessionOnlyFailure(
                 canonical = canonical,
@@ -139,8 +159,8 @@ internal class DesktopFolderSettings(
         }
         val encoded = Base64.getEncoder().encodeToString(blob)
         if (encoded.length > MAX_ENCODED_CHARS) {
-            if (persistedRootMatches(canonical)) {
-                return persistedWriteFailureLocked(config.allowNetwork, FolderSettingsError.PROTECT_FAILED)
+            if (persistedRootMatches(canonical) || sameSessionRoot) {
+                return persistedWriteFailureLocked(canonical, config.allowNetwork, FolderSettingsError.PROTECT_FAILED)
             }
             return sessionOnlyFailure(
                 canonical = canonical,
@@ -151,14 +171,15 @@ internal class DesktopFolderSettings(
         }
 
         // A newly selected folder starts with network hybrid fallback off ("0"). Toggling the fallback on an
-        // unchanged persisted root writes "1". Both keys are updated in one transactional putBatch call: the
-        // in-memory map is untouched until the durable write succeeds.
-        val alreadyPersisted = persistedRootMatches(canonical)
+        // unchanged persisted root writes "1". A previously session-only root that is still the active session
+        // root is not "new": saving it with explicit consent true must persist "1" (never report success while
+        // silently persisting "0"). Both keys are updated in one transactional putBatch call.
+        val alreadyPersisted = persistedRootMatches(canonical) || sameSessionRoot
         val networkValue = if (config.allowNetwork && alreadyPersisted) "1" else "0"
         val persisted = prefs.putBatch(mapOf(KEY_FOLDER to encoded, KEY_NETWORK to networkValue))
         if (!persisted) {
             if (alreadyPersisted) {
-                return persistedWriteFailureLocked(config.allowNetwork, FolderSettingsError.WRITE_FAILED)
+                return persistedWriteFailureLocked(canonical, config.allowNetwork, FolderSettingsError.WRITE_FAILED)
             }
             return sessionOnlyFailure(
                 canonical = canonical,
@@ -167,10 +188,25 @@ internal class DesktopFolderSettings(
                 message = saveFailedMessage(),
             )
         }
+        if (networkValue == "1" && !clearDurableRevocationLocked()) {
+            // The prefs write alone cannot authorize consent while the durable tombstone remains: restore "0"
+            // best-effort, keep the marker fail-closed, and report failure instead of a phantom success.
+            runCatching { prefs.putBatch(mapOf(KEY_NETWORK to "0")) }
+            prefs.stageFailClosed(KEY_NETWORK, "0")
+            fallbackRevokedInMemory = true
+            lastErrorValue = FolderSettingsError.WRITE_FAILED
+            noticeValue = saveFailedMessage()
+            return false
+        }
+        if (networkValue == "0") {
+            // A durable "0" wins regardless of any stale tombstone; clear it best-effort for later grants.
+            clearDurableRevocationLocked()
+        }
         sessionOnlyFlag = false
         sessionConfig = null
         blockedInMemory = false
         clearFailedBlocked = false
+        fallbackRevokedInMemory = false
         lastErrorValue = null
         noticeValue = null
         true
@@ -182,8 +218,20 @@ internal class DesktopFolderSettings(
      * fail-closed: the effective caller state stays disabled and the next successful flush writes "0".
      */
     internal fun withdrawNetworkConsent(root: Path): Boolean = synchronized(lock) {
+        fun failClosedSession() {
+            val cfg = sessionConfig
+            if (sessionOnlyFlag && cfg != null) {
+                val cfgRoot = cfg.root
+                if (cfgRoot != null && FolderPathPolicy.samePath(cfgRoot, root)) {
+                    sessionConfig = cfg.copy(allowNetwork = false)
+                }
+            }
+        }
         val raw = prefs.get(KEY_FOLDER) ?: run {
-            // A session-only folder has no durable hybrid consent bound to it.
+            // A session-only folder has no durable hybrid consent bound to it, but the session copy must still
+            // fail closed so a later load cannot resurrect the in-memory grant.
+            failClosedSession()
+            fallbackRevokedInMemory = true
             lastErrorValue = null
             noticeValue = null
             return true
@@ -203,27 +251,91 @@ internal class DesktopFolderSettings(
         // A matching or unreadable persisted blob both fail closed by revoking hybrid consent.
         val wrote = prefs.putBatch(mapOf(KEY_NETWORK to "0"))
         if (wrote) {
-            val cfg = sessionConfig
-            if (sessionOnlyFlag && cfg != null) {
-                val cfgRoot = cfg.root
-                if (cfgRoot != null && FolderPathPolicy.samePath(cfgRoot, root)) {
-                    sessionConfig = cfg.copy(allowNetwork = false)
-                }
-            }
+            failClosedSession()
+            fallbackRevokedInMemory = false
+            // "0" is already durable; clearing any older tombstone is best-effort and cannot re-enable consent.
+            clearDurableRevocationLocked()
             lastErrorValue = null
             noticeValue = null
             return true
         }
-        // Keep the durable value untouched in memory but queue a fail-closed revocation for the next flush.
+        // Keep the durable prefs value untouched in memory, queue a fail-closed revocation for the next flush AND
+        // write a separate durable tombstone so a restart before any successful flush stays revoked.
         prefs.stageFailClosed(KEY_NETWORK, "0")
+        failClosedSession()
+        fallbackRevokedInMemory = true
+        writeDurableRevocationLocked()
         lastErrorValue = FolderSettingsError.WRITE_FAILED
         noticeValue = saveFailedMessage()
         false
     }
 
+    private fun hasDurableRevocationLocked(): Boolean {
+        return try {
+            val exists = Files.exists(revocationMarker)
+            if (exists) true else !Files.notExists(revocationMarker)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun writeDurableRevocationLocked(): Boolean {
+        var tmp: Path? = null
+        return try {
+            val target = revocationMarker
+            val dir = target.parent ?: return false
+            Files.createDirectories(dir)
+            val created = Files.createTempFile(dir, "${target.fileName}.", ".tmp")
+            tmp = created
+            FileChannel.open(created, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { channel ->
+                val buffer = ByteBuffer.wrap(REVOCATION_MARKER_BYTES)
+                while (buffer.hasRemaining()) channel.write(buffer)
+                channel.force(true)
+            }
+            try {
+                Files.move(created, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: IOException) {
+                if (!Files.exists(created)) throw e
+                Files.move(created, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+            tmp = null
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            tmp?.let { runCatching { Files.deleteIfExists(it) } }
+        }
+    }
+
+    private fun clearDurableRevocationLocked(): Boolean {
+        return try {
+            if (!Files.exists(revocationMarker, LinkOption.NOFOLLOW_LINKS) && !Files.exists(revocationMarker)) {
+                true
+            } else {
+                Files.deleteIfExists(revocationMarker)
+                !Files.exists(revocationMarker, LinkOption.NOFOLLOW_LINKS)
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /** Failure to persist a change for an already durable root: keep it usable, surface the error, fail closed. */
-    private fun persistedWriteFailureLocked(allowNetwork: Boolean, error: FolderSettingsError): Boolean {
-        if (!allowNetwork) prefs.stageFailClosed(KEY_NETWORK, "0")
+    private fun persistedWriteFailureLocked(
+        canonical: Path,
+        allowNetwork: Boolean,
+        error: FolderSettingsError,
+    ): Boolean {
+        if (!allowNetwork) {
+            prefs.stageFailClosed(KEY_NETWORK, "0")
+            val cfg = sessionConfig
+            if (sessionOnlyFlag && cfg != null) {
+                val cfgRoot = cfg.root
+                if (cfgRoot != null && FolderPathPolicy.samePath(cfgRoot, canonical)) {
+                    sessionConfig = cfg.copy(allowNetwork = false)
+                }
+            }
+        }
         lastErrorValue = error
         noticeValue = saveFailedMessage()
         return false
@@ -238,6 +350,8 @@ internal class DesktopFolderSettings(
             sessionConfig = null
             blockedInMemory = false
             clearFailedBlocked = false
+            fallbackRevokedInMemory = false
+            clearDurableRevocationLocked()
             lastErrorValue = null
             noticeValue = null
             return true
@@ -368,8 +482,10 @@ internal class DesktopFolderSettings(
         const val KEY_NETWORK = "downloads.folder.network"
         const val ENTROPY_TEXT = "xmusic.downloads.folder.v1"
         const val DESCRIPTION = "xMusic Music Folder"
+        const val REVOCATION_MARKER_FILE = "downloads.folder.revoked"
         const val MAX_ENCODED_CHARS = 96 * 1024
         const val MAX_BLOB_BYTES = 64 * 1024
         val ENTROPY: ByteArray = ENTROPY_TEXT.toByteArray(Charsets.UTF_8)
+        private val REVOCATION_MARKER_BYTES: ByteArray = "revoked\n".toByteArray(Charsets.UTF_8)
     }
 }
