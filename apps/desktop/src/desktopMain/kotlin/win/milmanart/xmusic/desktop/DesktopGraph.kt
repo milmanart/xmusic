@@ -1778,19 +1778,22 @@ class DesktopGraph private constructor(
                     )
                 } else {
                     try {
-                        val picker: (String) -> Path? = discordFolderPicker
-                            ?: { title -> chooseMusicFolder(title) }
+                        val picker: (String) -> Path? = discordFolderPicker ?: { _ -> null }
+                        val pickerAsync: DesktopFolderPicker? =
+                            if (discordFolderPicker != null) null else sharedDesktopFolderPicker
                         val env = DesktopDiscordServiceEnv(
                             profileDir = dir,
                             prefs = prefs,
                             picker = picker,
                             protector = discordSecretProtector ?: DpapiSecretProtector,
+                            folderPicker = pickerAsync,
                         )
                         discordServiceFactory?.invoke(env) ?: DesktopDiscordService.createWindows(
                             profileDir = dir,
                             prefs = prefs,
                             picker = picker,
                             protector = env.protector,
+                            folderPicker = pickerAsync,
                         )
                     } catch (t: Throwable) {
                         xlog("desktop: discord service unavailable (${t::class.simpleName}); disabled")

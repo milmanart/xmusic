@@ -18,7 +18,9 @@ import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.desktop.FilePrefs
 import win.milmanart.xmusic.desktop.FolderPathPolicy
 import win.milmanart.xmusic.desktop.SecretProtector
-import win.milmanart.xmusic.desktop.chooseMusicFolder
+import win.milmanart.xmusic.desktop.DesktopFolderPicker
+import win.milmanart.xmusic.desktop.DesktopFolderPickerRequest
+import win.milmanart.xmusic.desktop.sharedDesktopFolderPicker
 import win.milmanart.xmusic.player.Load
 import win.milmanart.xmusic.player.PlayerUi
 import win.milmanart.xmusic.player.Progress
@@ -149,6 +151,7 @@ data class DesktopDiscordServiceEnv(
     val prefs: FilePrefs,
     val picker: (String) -> Path?,
     val protector: SecretProtector,
+    val folderPicker: DesktopFolderPicker? = null,
 )
 
 /** Publisher construction request; the production factory touches Windows pipe/probe defaults only when called. */
@@ -217,6 +220,7 @@ class DesktopDiscordService(
     override val runtimeAvailable: Boolean = true,
     private val externalScope: CoroutineScope? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val folderPicker: DesktopFolderPicker? = null,
 ) : DesktopDiscordController {
     companion object {
         const val KEY_ENABLED = "discord.enabled"
@@ -242,7 +246,7 @@ class DesktopDiscordService(
         internal fun createWindows(
             profileDir: Path,
             prefs: FilePrefs,
-            picker: (String) -> Path? = { title -> chooseMusicFolder(title) },
+            picker: (String) -> Path? = { null },
             protector: SecretProtector,
             clock: DiscordClock = SystemDiscordClock,
             fs: DiscordFileSystem = RealDiscordFileSystem(),
@@ -251,6 +255,7 @@ class DesktopDiscordService(
             publisherFactory: ((DiscordPublisherConfig) -> DiscordRpcPublisherPort)? = null,
             externalScope: CoroutineScope? = null,
             ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+            folderPicker: DesktopFolderPicker? = sharedDesktopFolderPicker,
         ): DesktopDiscordService {
             val roots = WindowsDiscordRoots.resolve(profileDir)
             val mutex = if (WindowsDiscordProbes.isWindows) WindowsDiscordMutex() else InMemoryDiscordMutex()
@@ -289,6 +294,7 @@ class DesktopDiscordService(
                 runtimeAvailable = true,
                 externalScope = externalScope,
                 ioDispatcher = ioDispatcher,
+                folderPicker = folderPicker,
             )
         }
     }
@@ -308,6 +314,7 @@ class DesktopDiscordService(
 
     private var revision = 0L
     private var checkoutPath: Path? = null
+    private var activePickerRequest: DesktopFolderPickerRequest? = null
     private var publisher: DiscordRpcPublisherPort? = null
     private var publisherObserver: Job? = null
     private var pumpJob: Job? = null
@@ -617,11 +624,36 @@ class DesktopDiscordService(
 
     override fun chooseVencordCheckout() {
         if (!runtimeAvailable || closed.get()) return
+        val title = tr("Выбрать исходники Vencord", "Choose Vencord source checkout")
+        val asyncPicker = folderPicker
+        if (asyncPicker != null) {
+            var requestRef: DesktopFolderPickerRequest? = null
+            requestRef = asyncPicker.open(title) { picked ->
+                synchronized(checkoutLock) {
+                    if (requestRef != null && activePickerRequest === requestRef) activePickerRequest = null
+                }
+                if (picked != null && !closed.get()) {
+                    serviceScope.launch { applyChosenVencordCheckout(picked) }
+                }
+            }
+            val request = requestRef
+            if (request != null) {
+                synchronized(checkoutLock) {
+                    if (!closed.get() && request.isActive) activePickerRequest = request
+                }
+            }
+            return
+        }
         val picked = try {
-            picker(tr("Выбрать исходники Vencord", "Choose Vencord source checkout"))
+            picker(title)
         } catch (_: Throwable) {
             null
         } ?: return
+        applyChosenVencordCheckout(picked)
+    }
+
+    private fun applyChosenVencordCheckout(picked: Path) {
+        if (closed.get()) return
         synchronized(checkoutLock) {
             if (closed.get()) return
             val check = try {
@@ -759,6 +791,12 @@ class DesktopDiscordService(
 
     override suspend fun close() {
         if (!closed.compareAndSet(false, true)) return
+        val pendingPicker = synchronized(checkoutLock) {
+            val pending = activePickerRequest
+            activePickerRequest = null
+            pending
+        }
+        runCatching { pendingPicker?.cancel() }
         synchronized(lock) {
             pumpJob?.cancel()
             pumpJob = null

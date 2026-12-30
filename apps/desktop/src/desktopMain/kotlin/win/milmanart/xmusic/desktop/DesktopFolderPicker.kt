@@ -229,7 +229,7 @@ internal class SwingDesktopFolderPicker(
     }
 }
 
-private val sharedDesktopFolderPicker = SwingDesktopFolderPicker()
+internal val sharedDesktopFolderPicker = SwingDesktopFolderPicker()
 
 /** Production directory picker request entry point; returns null for headless or duplicate requests. */
 internal fun openMusicFolderPicker(title: String, onResult: (Path?) -> Unit): DesktopFolderPickerRequest? =
