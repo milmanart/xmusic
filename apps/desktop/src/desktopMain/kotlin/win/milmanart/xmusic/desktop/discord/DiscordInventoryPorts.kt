@@ -95,7 +95,7 @@ class RealDiscordFileSystem internal constructor(
                         truncated = true
                         break
                     }
-                    entries += entry
+                    entries.add(entry)
                 }
             }
         } catch (_: Throwable) {

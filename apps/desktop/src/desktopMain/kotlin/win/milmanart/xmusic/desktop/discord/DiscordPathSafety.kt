@@ -239,13 +239,13 @@ internal object DiscordBoundedTraversal {
             if (depth > MAX_DEPTH) return false
             val listing = fs.listBounded(dir, MAX_ENTRIES) { clock.monoMs > deadlineMonoMs }
             if (listing.expired || listing.truncated) return false
-            ordered += dir
+            ordered.add(dir)
             for (child in listing.entries) {
                 if (fs.hasReparsePoint(child) || DiscordPathSafety.isDisallowedPathForm(child)) return false
                 if (fs.isDirectory(child)) {
                     dirs.addLast(child to (depth + 1))
                 } else {
-                    ordered += child
+                    ordered.add(child)
                 }
                 if (ordered.size > MAX_ENTRIES) return false
             }
