@@ -4,10 +4,12 @@ import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.Memory
+import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.util.Locale
 
 /** Windows-only read-only probes. They never open Discord IPC pipes. */
 object WindowsDiscordProbes {
@@ -31,6 +33,13 @@ private interface DiscordKernel32Snapshot : StdCallLibrary {
     fun Process32FirstW(hSnapshot: Pointer, lppe: Pointer): Int
     fun Process32NextW(hSnapshot: Pointer, lppe: Pointer): Int
     fun CloseHandle(hObject: Pointer): Int
+    fun OpenProcess(dwDesiredAccess: Int, bInheritHandle: Int, dwProcessId: Int): Pointer?
+    fun QueryFullProcessImageNameW(
+        hProcess: Pointer,
+        dwFlags: Int,
+        lpExeName: Pointer,
+        lpdwSize: IntByReference,
+    ): Int
 
     companion object {
         val INSTANCE: DiscordKernel32Snapshot by lazy {
@@ -39,8 +48,24 @@ private interface DiscordKernel32Snapshot : StdCallLibrary {
     }
 }
 
+private const val PROBE_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+private const val PROBE_MAX_TOOLHELP_RECORDS = 4096
+private val PROBE_DISCORD_CLIENT_IMAGES = setOf("discord.exe", "discordptb.exe", "discordcanary.exe")
+
+internal fun isKnownSystemPseudoProcess(pid: Long, rawName: String): Boolean {
+    if (pid <= 0L) return true
+    val name = rawName.trim()
+    if (name.equals("System Idle Process", ignoreCase = true)) return true
+    return pid == 4L && name.equals("System", ignoreCase = true)
+}
+
+private data class ToolhelpNameSnapshot(
+    val names: LinkedHashMap<Long, String>,
+    val complete: Boolean,
+)
+
 /** Toolhelp basenames are available for protected processes without opening them or reading command lines. */
-private fun toolhelpProcessNames(): Map<Long, String>? {
+private fun toolhelpProcessNames(): ToolhelpNameSnapshot? {
     if (!WindowsDiscordProbes.isWindows) return null
     try {
         val api = DiscordKernel32Snapshot.INSTANCE
@@ -54,6 +79,7 @@ private fun toolhelpProcessNames(): Map<Long, String>? {
             val nameOffset = if (Native.POINTER_SIZE == 8) 44L else 36L
             data.setInt(0L, structureSize)
             val out = LinkedHashMap<Long, String>()
+            var complete = true
             if (api.Process32FirstW(snapshot, data) == 0) return null
             while (true) {
                 val pid = data.getInt(8L).toLong() and 0xFFFFFFFFL
@@ -61,17 +87,20 @@ private fun toolhelpProcessNames(): Map<Long, String>? {
                 var end = 0
                 while (end + 1 < bytes.size && !(bytes[end] == 0.toByte() && bytes[end + 1] == 0.toByte())) end += 2
                 val name = if (end > 0) String(bytes, 0, end, StandardCharsets.UTF_16LE) else ""
-                if (pid > 0L) {
-                    if (out.size >= 4096) return null
+                if (!isKnownSystemPseudoProcess(pid, name)) {
+                    if (out.size >= PROBE_MAX_TOOLHELP_RECORDS) {
+                        complete = false
+                        break
+                    }
                     out[pid] = name
                 }
                 if (api.Process32NextW(snapshot, data) == 0) {
                     val error = Native.getLastError()
-                    if (error != 0 && error != 18) return null // ERROR_NO_MORE_FILES is normal completion
+                    if (error != 0 && error != 18) complete = false // ERROR_NO_MORE_FILES is normal completion
                     break
                 }
             }
-            return out
+            return ToolhelpNameSnapshot(out, complete)
         } finally {
             runCatching { api.CloseHandle(snapshot) }
         }
@@ -80,74 +109,105 @@ private fun toolhelpProcessNames(): Map<Long, String>? {
     }
 }
 
-/** Read-only process snapshot using ProcessHandle plus Toolhelp basenames (never command-line arguments). */
+private fun queryCandidateImagePath(pid: Long): String? {
+    if (!WindowsDiscordProbes.isWindows) return null
+    if (pid <= 0L || pid > Int.MAX_VALUE.toLong()) return null
+    try {
+        val api = DiscordKernel32Snapshot.INSTANCE
+        val process = api.OpenProcess(PROBE_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.toInt())
+        val raw = process?.let { Pointer.nativeValue(it) } ?: 0L
+        if (process == null || raw == 0L || raw == -1L) return null
+        try {
+            val buffer = Memory(32_768L * 2L)
+            val sizeRef = IntByReference(32_768)
+            if (api.QueryFullProcessImageNameW(process, 0, buffer, sizeRef) == 0) return null
+            if (sizeRef.value <= 0) return null
+            return buffer.getWideString(0L)
+        } finally {
+            runCatching { api.CloseHandle(process) }
+        }
+    } catch (_: Throwable) {
+        return null
+    }
+}
+
+/**
+ * Builds the process evidence from a single Toolhelp enumeration. Only Discord-named candidates are opened
+ * (PROCESS_QUERY_LIMITED_INFORMATION) to read their image pathname. Unrelated inaccessible processes stay
+ * complete because their basename is known; unresolved or contradictory Discord candidates are preserved and
+ * make the snapshot incomplete so automatic routing cannot silently skip them.
+ */
+internal fun buildDiscordProcessSnapshot(
+    toolhelp: Map<Long, String>,
+    maxRecords: Int,
+    toolhelpComplete: Boolean,
+    queryImagePath: (Long, String) -> String?,
+    sessionIdForPid: (Long) -> Int?,
+): DiscordProcessSnapshot {
+    val out = ArrayList<DiscordProcess>()
+    var complete = toolhelpComplete
+    for ((pid, rawName) in toolhelp) {
+        val name = rawName.trim()
+        if (isKnownSystemPseudoProcess(pid, name)) continue
+        if (out.size >= maxRecords) {
+            complete = false
+            break
+        }
+        val session = try {
+            sessionIdForPid(pid)
+        } catch (_: Throwable) {
+            null
+        }
+        if (name.isEmpty()) {
+            complete = false
+            out += DiscordProcess(pid = pid, name = "", imagePath = null, sessionId = session)
+            continue
+        }
+        val lowerName = name.lowercase(Locale.ROOT)
+        if (lowerName in PROBE_DISCORD_CLIENT_IMAGES) {
+            val image = try {
+                queryImagePath(pid, name)?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (_: Throwable) {
+                null
+            }
+            if (image == null) {
+                complete = false
+                out += DiscordProcess(pid = pid, name = name, imagePath = null, sessionId = session)
+            } else {
+                val imageBase = image.substringAfterLast('\\').substringAfterLast('/').trim().lowercase(Locale.ROOT)
+                if (imageBase.isNotEmpty() && imageBase != lowerName) {
+                    // Contradictory basenames are rejected rather than trusting either source blindly.
+                    complete = false
+                }
+                out += DiscordProcess(pid = pid, name = name, imagePath = image, sessionId = session)
+            }
+        } else {
+            out += DiscordProcess(pid = pid, name = name, imagePath = null, sessionId = session)
+        }
+    }
+    return DiscordProcessSnapshot(out, complete)
+}
+
+/**
+ * Read-only process snapshot using one Toolhelp enumeration plus direct limited-right image queries for Discord
+ * candidates only. It never reads command lines, account names or OpenJDK ProcessHandle.info().
+ */
 class ProcessHandleDiscordProcessSource(private val maxRecords: Int = 4096) : DiscordProcessSource {
     override fun snapshot(): List<DiscordProcess> = snapshotComplete().processes
 
     override fun snapshotComplete(): DiscordProcessSnapshot {
-        val out = ArrayList<DiscordProcess>()
-        var complete = true
-        val toolhelp = if (WindowsDiscordProbes.isWindows) toolhelpProcessNames() else null
-        if (WindowsDiscordProbes.isWindows && toolhelp == null) complete = false
-        val seen = HashSet<Long>()
-        try {
-            val handles = ProcessHandle.allProcesses().limit((maxRecords + 1).toLong()).toList()
-            if (handles.size > maxRecords) complete = false
-            for (h in handles.take(maxRecords)) {
-                val pid = h.pid()
-                if (pid <= 0L) {
-                    complete = false
-                    continue
-                }
-                seen += pid
-                val info = try { h.info() } catch (_: Throwable) {
-                    complete = false
-                    null
-                }
-                val cmd = if (info != null) {
-                    try { info.command().orElse(null) } catch (_: Throwable) {
-                        complete = false
-                        null
-                    }
-                } else {
-                    null
-                }
-                val toolhelpName = toolhelp?.get(pid)?.trim().orEmpty()
-                val pathName = if (cmd != null) {
-                    try { Path.of(cmd).fileName?.toString().orEmpty() } catch (_: Throwable) {
-                        complete = false
-                        ""
-                    }
-                } else {
-                    ""
-                }
-                val name = toolhelpName.ifEmpty { pathName }
-                if (name.isEmpty()) complete = false
-                val session = if (pid in 1..Int.MAX_VALUE.toLong()) discordSessionIdForPid(pid.toInt()) else null
-                out += DiscordProcess(pid = pid, name = name, imagePath = cmd, sessionId = session)
-            }
-            if (toolhelp != null) {
-                for ((pid, toolhelpName) in toolhelp) {
-                    if (pid in seen) continue
-                    val alive = try {
-                        ProcessHandle.of(pid).orElse(null)?.isAlive == true
-                    } catch (_: Throwable) {
-                        false
-                    }
-                    if (!alive) continue
-                    if (out.size >= maxRecords) {
-                        complete = false
-                        break
-                    }
-                    val session = if (pid in 1..Int.MAX_VALUE.toLong()) discordSessionIdForPid(pid.toInt()) else null
-                    out += DiscordProcess(pid = pid, name = toolhelpName.trim(), imagePath = null, sessionId = session)
-                    complete = false
-                }
-            }
-        } catch (_: Throwable) {
-            return DiscordProcessSnapshot(out, complete = false)
-        }
-        return DiscordProcessSnapshot(out, complete)
+        if (!WindowsDiscordProbes.isWindows) return DiscordProcessSnapshot(emptyList(), complete = true)
+        val toolhelp = toolhelpProcessNames()
+            ?: return DiscordProcessSnapshot(emptyList(), complete = false)
+        return buildDiscordProcessSnapshot(
+            toolhelp = toolhelp.names,
+            maxRecords = maxRecords,
+            toolhelpComplete = toolhelp.complete,
+            queryImagePath = { pid, _ -> queryCandidateImagePath(pid) },
+            sessionIdForPid = { pid ->
+                if (pid in 1..Int.MAX_VALUE.toLong()) discordSessionIdForPid(pid.toInt()) else null
+            },
+        )
     }
 }
 
