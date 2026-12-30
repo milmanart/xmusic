@@ -318,7 +318,7 @@ class DesktopOfflineEndToEndTest {
         }
     }
 
-    private class NetworkGuard {
+    private inner class NetworkGuard {
         val httpRequests = AtomicInteger()
         val resolverCalls = AtomicInteger()
         val radioCalls = AtomicInteger()
