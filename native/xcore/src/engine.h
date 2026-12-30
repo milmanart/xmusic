@@ -285,6 +285,10 @@ public:
     std::string test_effective_device_id();
     // Disable the decoder thread's real-clock housekeeping in deterministic fake-clock tests.
     void test_set_auto_housekeeping(bool on) { test_auto_housekeeping_.store(on, std::memory_order_release); }
+    bool test_wait_cleanup_idle(int timeout_ms);
+    void test_housekeeping_gate_arm(bool on);
+    bool test_housekeeping_gate_wait_entered(int timeout_ms);
+    void test_housekeeping_gate_release();
     void test_worker_gate_arm(bool on);
     bool test_wait_worker_gate_entered(int timeout_ms);
     void test_worker_gate_release();
@@ -329,8 +333,17 @@ private:
     void terminal_pause_locked(int err);  // device must already be stopped (exclusive cb_/event ownership)
     int send_locked(const Command& c);
     bool apply(const Command& c, bool callback_context);  // callback (lock-free bounded) or stopped control path
+    struct CleanupNode {
+        std::shared_ptr<Track> track;
+        CleanupNode* next = nullptr;
+    };
     void cleanup_main();
-    void defer_track_release(std::shared_ptr<Track> sp);
+    void enqueue_cleanup_node(CleanupNode* node) noexcept;
+    bool defer_track_release(std::shared_ptr<Track>&& sp) noexcept;
+    void lock_slot_transition_locked();
+    void unlock_slot_transition_locked();
+    bool acquire_slot_transition_callback();
+    void release_slot_transition_callback();
     void apply_blocking(const Command& c);
     uint64_t next_cmd_seq_locked() { return ++cmd_seq_; }
     void publish(uint64_t applied_delta = 0);  // same threads as apply()
@@ -366,6 +379,7 @@ private:
     std::atomic<bool> stopping_{false};  // deliberate stop_locked: suppress "stopped" device notifications
     bool user_stopped_ = false;
     std::vector<std::shared_ptr<Track>> held_;
+    std::atomic<bool> slot_transition_{false};  // serializes slot role mutations; callback only try/spin-bounded
     int64_t idle_since_ms_ = 0;
 
     // Silent-callback watchdog (R2): remembers the last callback progress generation and reopens a frozen
@@ -460,7 +474,9 @@ private:
     std::thread cleanup_thread_;
     std::mutex cleanup_mu_;
     std::condition_variable cleanup_cv_;
-    std::vector<std::shared_ptr<Track>> cleanup_tracks_;
+    CleanupNode* cleanup_head_ = nullptr;
+    CleanupNode* cleanup_tail_ = nullptr;
+    bool cleanup_busy_ = false;
     bool cleanup_stop_ = false;
     std::mutex dec_mu_;
     std::condition_variable dec_cv_;

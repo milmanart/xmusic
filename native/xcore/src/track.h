@@ -77,6 +77,15 @@ void track_ctrl_publish_test_arm(bool on);
 bool track_ctrl_publish_test_wait_entered(int timeout_ms);
 void track_ctrl_publish_test_release();
 void track_ctrl_publish_test_reach();
+// Deterministic pause in a callback command after its ownership check and before loading the candidate token.
+void track_cb_precommit_test_arm(bool on);
+bool track_cb_precommit_test_wait_entered(int timeout_ms);
+void track_cb_precommit_test_release();
+void track_cb_precommit_test_reach();
+// Test-only decoder-worker marker/counter proving final Track destruction never runs on a decoder worker.
+void track_test_set_decoder_thread(bool on);
+void track_test_reset_decoder_destroy_count();
+int track_test_decoder_destroy_count();
 #endif
 
 // Result of a callback-side operation-state mutation. Retry means the bounded atomic sequence could not
@@ -124,6 +133,8 @@ public:
     int64_t op_position() const;
     bool op_pending() const;
     uint64_t ctrl_owner_seq() const { return ctrl_seq_.load(std::memory_order_acquire); }
+    uint64_t assignment_epoch() const { return assign_epoch_.load(std::memory_order_acquire); }
+    uint64_t pending_seek_seq() const { return seek_seq_.load(std::memory_order_acquire); }
     DecodeSnapshot op_snapshot() const;
     // Direct lock-free mutators retained for host/tests (no command ordering identity).
     void bump_op_generation();
@@ -137,6 +148,7 @@ public:
     // callback commands can validate ownership against their expected token.
     uint64_t ctrl_clear_role(int expected_role, uint64_t seq);
     uint64_t ctrl_set_role_position_and_bump(int new_role, int64_t position, uint64_t seq);
+    uint64_t ctrl_request_seek_current(int64_t position, uint64_t seq, bool* published);
     uint64_t ctrl_request_seek(int64_t position, uint64_t seq);
     // ---- callback-side command application (lock-free, bounded CAS; never blocks) ----
     TrackOpResult cb_clear_role(int expected_role, int new_role, uint64_t cmd_seq) noexcept;
@@ -146,9 +158,12 @@ public:
                                     int64_t* cursor_out) noexcept;
     TrackOpResult cb_apply_seek(uint64_t cmd_seq, uint64_t expected_token, int64_t target,
                                 int64_t* cursor_out) noexcept;
-    TrackOpResult cb_promote_current(bool inherit_pending, int64_t inherit_pos, uint64_t inherit_seq,
+    TrackOpResult cb_promote_current(bool inherit_seek, int64_t inherit_pos, uint64_t inherit_seq,
                                      int64_t* cursor_out) noexcept;
-    TrackOpResult cb_detach_promoted(uint64_t expected_gen) noexcept;
+    TrackOpResult cb_detach_promoted(uint64_t expected_assign_epoch, int64_t* pending_pos_out,
+                                     uint64_t* pending_seek_out) noexcept;
+    TrackOpResult cb_restore_promoted(uint64_t detached_assign_epoch, int64_t old_pos, bool old_pending,
+                                      uint64_t old_seek_seq) noexcept;
     // Callback progress publication: lock-free CAS succeeds only when no pending request exists and the
     // track's generation still matches the generation captured when this render began.
     bool update_render_progress(uint64_t expected_gen, int64_t cursor) noexcept;
@@ -358,7 +373,12 @@ private:
     static int64_t op_clamp_position(int64_t position);
     static uint64_t op_make_next(uint64_t cur, int role, int64_t position, bool pending);
     mutable std::atomic<uint64_t> op_state_{0};  // role None, pos 0, no pending, toggle 0, gen 0
-    mutable std::atomic<uint64_t> ctrl_seq_{0};  // latest control command identity applied to this track
+    mutable std::atomic<uint64_t> ctrl_seq_{0};  // latest semantic control command identity on this track
+    // Assignment/role transition identity (changes only on role/assignment commits, not seeks/cancellation/
+    // progress/reservation) used to bind gapless promotion to the outgoing assignment captured before render.
+    std::atomic<uint64_t> assign_epoch_{0};
+    // Owner command sequence of a pending current-slot seek (0 = no pending seek; pending then is an assignment).
+    std::atomic<uint64_t> seek_seq_{0};
 };
 
 }  // namespace xc
