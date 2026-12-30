@@ -115,6 +115,27 @@ void inheritStdHandles(STARTUPINFOW& startup, std::vector<HANDLE>& duplicated) {
     }
 }
 
+bool launchProcessDetached(const std::wstring& executable, const std::vector<std::wstring>& args,
+                           const std::wstring& workingDirectory) {
+    std::wstring commandLine = quoteWindowsArg(executable);
+    for (const std::wstring& arg : args) {
+        commandLine.push_back(L' ');
+        commandLine += quoteWindowsArg(arg);
+    }
+    std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+    mutableCommand.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    BOOL ok = CreateProcessW(executable.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
+                             CREATE_UNICODE_ENVIRONMENT, nullptr,
+                             workingDirectory.empty() ? nullptr : workingDirectory.c_str(), &startup, &process);
+    if (!ok) return false;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
 bool runProcess(const std::wstring& executable, const std::vector<std::wstring>& args,
                 const std::wstring& workingDirectory, DWORD& exitCode) {
     std::wstring commandLine = quoteWindowsArg(executable);
@@ -470,13 +491,13 @@ int wmain(int argc, wchar_t** argv) {
                 helperArgs.push_back(L"--user-data");
                 helperArgs.push_back(dir.wstring());
             }
-            DWORD helperExit = 0;
-            if (!runProcess(helperExe.wstring(), helperArgs, helperDir.wstring(), helperExit)) {
+            if (!launchProcessDetached(helperExe.wstring(), helperArgs, helperDir.wstring())) {
                 fs::remove_all(helperDir, ec);
                 printLineUtf8("uninstall: cannot launch self-removal helper");
                 return 1;
             }
-            // Parent exits promptly so the helper can delete the install root including this executable.
+            // Parent exits promptly so the helper (which waits for this PID) can delete the install root
+            // including this executable; never wait for the helper here or it deadlocks on --parent-pid.
             return 0;
         }
         if (uninstallWorker && parentPid != 0) {
