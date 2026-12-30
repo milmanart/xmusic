@@ -88,7 +88,9 @@ object DiscordPathSafety {
                     null
                 }
                 if (attrs == null) {
-                    if (!mustExist && index == chain.lastIndex) break
+                    // Non-existent targets (e.g. a new userplugins directory) may have several missing
+                    // trailing components; all must be absent from this component to the leaf.
+                    if (!mustExist) break
                     return Check(false, reason = "PATH_UNREADABLE")
                 }
                 val raw = attrs.rawAttributes
