@@ -46,10 +46,23 @@ private:
 
 enum TrackRole : int { kRoleNone = 0, kRoleCurrent = 1, kRoleNext = 2 };
 
-// Coherent dispatch snapshot: generation + role from one atomic token, plus the requested decode window.
+class LocalReader;
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+// Deterministic test hook invoked after an operation-state CAS commit and before the writer returns, so the
+// concurrent-writer/cancellation regression can deliberately reorder two writers.
+void track_op_commit_test_arm(bool on);
+bool track_op_commit_test_wait_entered(int timeout_ms);
+void track_op_commit_test_release();
+void track_op_commit_test_reach();
+#endif
+
+// Coherent dispatch snapshot: generation + role from one atomic token, the requested position versioned
+// under the same lock, plus the requested decode window.
 struct DecodeSnapshot {
     uint64_t gen = 0;
     int role = kRoleNone;
+    int64_t playhead = 0;
     int64_t from = 0;
     int64_t to = 0;
 };
@@ -83,8 +96,24 @@ public:
     DecodeSnapshot op_snapshot() const;
     void bump_op_generation();
     void set_role_and_bump(int new_role);
+    void set_role_position_and_bump(int new_role, int64_t position);
+    // Control-side seek request: updates the requested position and bumps the generation coherently, and
+    // marks a pending seek so older renders cannot overwrite it before the callback applies the command.
+    void request_seek(int64_t position);
+    // Callback-side apply: consumes the latest pending request and bumps the generation again, invalidating
+    // any obsolete decode work started under the control-side generation.
+    bool apply_pending_seek(int64_t* cursor_out);
+    // Callback-side current-track assignment: uses the latest pending seek target if one exists, otherwise
+    // the supplied fallback, and publishes role/position/generation coherently.
+    int64_t apply_current_assignment(int64_t fallback);
+    // Callback progress publication: succeeds only when no pending seek/assignment exists and the track's
+    // generation still matches the generation captured when this render began.
+    bool update_render_progress(uint64_t expected_gen, int64_t cursor);
     bool op_matches(const DecodeSnapshot& snap) const;
     bool op_reserve_snapshot(const DecodeSnapshot& snap) const;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    void test_bind_reader_work(LocalReader& reader, const DecodeSnapshot& snap) const;
+#endif
 
     // ---- network / control side (any thread) ----
     int feed(int64_t offset, const uint8_t* data, size_t len);
@@ -129,8 +158,7 @@ public:
     // ---- shared with the audio callback ----
     std::atomic<bool> ready{false};        // header parsed, stores initialized
     std::atomic<int64_t> end_samples{0};   // estimate until the last packet is decoded, then exact
-    std::atomic<int64_t> playhead{0};
-    std::atomic<int> role{kRoleNone};
+    std::atomic<int64_t> playhead{0};      // coherently versioned with op_state_ under pos_mu_
     PcmStore orig;
     PcmStore inst;
     PcmStore host_inst;
@@ -145,15 +173,18 @@ private:
     void try_header_locked();
     bool try_header_mp4_locked();
     bool next_fetch_mp4_locked(int32_t max_len, int64_t* from, int64_t* to);
-    bool decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx);
+    bool decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx,
+                                const DecodeSnapshot* snap);
+    bool decode_some_locked_impl(int64_t from, int64_t to, int max_packets, DecoderContext* ctx,
+                                 const DecodeSnapshot* snap);
     void local_prepare_main();
     bool decode_some_local_locked(const DecodeSnapshot& snap, int max_packets, DecoderContext* ctx);
-    bool evict_local_if_snapshot(int64_t cursor, const DecodeSnapshot& snap);
+    bool evict_pcm_if_snapshot(int64_t cursor, const DecodeSnapshot& snap);
     bool publish_local_pcm(int64_t start, const int16_t* pcm, int64_t frames, const DecodeSnapshot& snap,
                            bool* stale);
     void publish_aac_end_locked(int64_t exact);
     void mark_error_locked(int code, const char* msg);
-    bool ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done);
+    bool ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done, const DecodeSnapshot* snap);
     // Page-aware retention policy shared by feed, fetch, worker eviction and probe (R4/R5).
     bool fits_pages_locked(int64_t a, int64_t b) const;
     bool mp4_playhead_window_span_locked(int64_t cursor, int64_t* a, int64_t* b);
@@ -222,12 +253,15 @@ private:
     std::atomic<bool> cancel_prepare_{false};
     // Token layout: role in bits 0..7, toggle bit 8, generation in bits 16..63. Every token update toggles the
     // toggle bit so CAS validation observes every concurrent mutation; reservation does not change gen/role.
+    // This packed token is the single authoritative operation state: LocalReader cancellation, snapshots and
+    // publication validation all derive directly from it (no independent role/generation mirrors).
     static constexpr uint64_t kOpRoleMask = 0xFFull;
     static constexpr uint64_t kOpToggleBit = 1ull << 8;
     static constexpr int kOpGenShift = 16;
+    mutable std::mutex pos_mu_;  // guards coherent (op_state_, playhead, pending seek) updates/snapshots
     mutable std::atomic<uint64_t> op_state_{kRoleNone};
-    // Monotonic cancellation mirror for LocalReader blocking reads (role/gen changes bump it).
-    std::atomic<uint64_t> op_cancel_gen_{0};
+    bool pending_seek_ = false;
+    int64_t pending_seek_pos_ = 0;
 };
 
 }  // namespace xc

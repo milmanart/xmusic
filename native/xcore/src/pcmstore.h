@@ -15,6 +15,16 @@
 
 namespace xc {
 
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+// Deterministic pause point at the start of synchronized retirement collection (before any callback
+// generation/idle state is sampled), used by the concurrent start/eviction/collection regression.
+void retirer_test_collect_gate_arm(bool on);
+bool retirer_test_collect_gate_wait_entered(int timeout_ms);
+void retirer_test_collect_gate_release();
+bool retirer_test_collect_gate_entered();
+void retirer_test_collect_gate_reach();
+#endif
+
 // Defers frees until the audio callback can no longer hold a pointer to the memory.
 class Retirer {
 public:
@@ -22,14 +32,50 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         q_.push_back({gen, std::move(fn)});
     }
-    // Frees entries retired at least two callback generations ago (or all of them if no callback runs).
-    void collect(uint64_t gen, bool callback_idle) {
+    // Callback inactivity state is coordinated under the same mutex used for retirement/collection, so a
+    // collector can never apply a stale idle observation taken before playback started.
+    void set_callback_idle(bool idle) {
+        std::lock_guard<std::mutex> lk(mu_);
+        callback_idle_ = idle;
+    }
+    bool callback_idle() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return callback_idle_;
+    }
+    // Sample the authoritative callback generation and the synchronized idle state while selecting the
+    // retirement batch under mu_. Frees entries retired at least two callback generations ago, or all of
+    // them when no audio callback can be running.
+    void collect(const std::atomic<uint64_t>* gen_src) {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        retirer_test_collect_gate_reach();
+#endif
         std::vector<std::function<void()>> run;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            const uint64_t gen = gen_src ? gen_src->load(std::memory_order_acquire) : 0;
+            const bool idle = callback_idle_;
             auto it = q_.begin();
             while (it != q_.end()) {
-                if (callback_idle || gen >= it->first + 2) {
+                if (idle || gen >= it->first + 2) {
+                    run.push_back(std::move(it->second));
+                    it = q_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& f : run) f();
+    }
+    // Explicit foreground/host collection: an external idle hint can never override an actively running
+    // callback; the synchronized internal state still requires the two-generation grace period.
+    void collect(uint64_t gen, bool callback_idle_hint) {
+        std::vector<std::function<void()>> run;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool idle = callback_idle_hint && callback_idle_;
+            auto it = q_.begin();
+            while (it != q_.end()) {
+                if (idle || gen >= it->first + 2) {
                     run.push_back(std::move(it->second));
                     it = q_.erase(it);
                 } else {
@@ -42,7 +88,8 @@ public:
     ~Retirer() { collect(~0ull, true); }
 
 private:
-    std::mutex mu_;
+    mutable std::mutex mu_;
+    bool callback_idle_ = true;
     std::vector<std::pair<uint64_t, std::function<void()>>> q_;
 };
 

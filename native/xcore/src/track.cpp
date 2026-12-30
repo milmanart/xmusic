@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+#include <atomic>
 
 #include "opus.h"
 #include "aac_mf_decoder.h"
@@ -95,7 +96,48 @@ bool track_src_to_ticks(int64_t src_frames, uint32_t timescale, int64_t rate, in
     *out = qv + add;
     return true;
 }
+struct SnapValidateCtx {
+    const Track* track = nullptr;
+    const DecodeSnapshot* snap = nullptr;
+};
+
+bool snap_validate_cb(void* p) {
+    auto* c = static_cast<SnapValidateCtx*>(p);
+    return c && c->track && c->snap && c->track->op_reserve_snapshot(*c->snap);
+}
 }  // namespace
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+namespace {
+std::atomic<bool> g_track_op_commit_gate_armed{false};
+std::atomic<bool> g_track_op_commit_gate_entered{false};
+std::atomic<bool> g_track_op_commit_gate_release{true};
+}  // namespace
+void track_op_commit_test_arm(bool on) {
+    g_track_op_commit_gate_entered.store(false, std::memory_order_relaxed);
+    g_track_op_commit_gate_release.store(!on, std::memory_order_release);
+    g_track_op_commit_gate_armed.store(on, std::memory_order_release);
+}
+bool track_op_commit_test_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_track_op_commit_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+void track_op_commit_test_release() {
+    g_track_op_commit_gate_release.store(true, std::memory_order_release);
+}
+void track_op_commit_test_reach() {
+    if (!g_track_op_commit_gate_armed.exchange(false, std::memory_order_acq_rel)) return;
+    g_track_op_commit_gate_entered.store(true, std::memory_order_release);
+    while (!g_track_op_commit_gate_release.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_track_op_commit_gate_entered.store(false, std::memory_order_release);
+}
+#endif
 
 uint64_t Track::op_generation() const { return op_state_.load(std::memory_order_acquire) >> kOpGenShift; }
 
@@ -104,10 +146,12 @@ int Track::op_role() const {
 }
 
 DecodeSnapshot Track::op_snapshot() const {
+    std::lock_guard<std::mutex> lk(pos_mu_);
     const uint64_t v = op_state_.load(std::memory_order_acquire);
     DecodeSnapshot s;
     s.gen = v >> kOpGenShift;
     s.role = static_cast<int>(v & kOpRoleMask);
+    s.playhead = playhead.load(std::memory_order_acquire);
     return s;
 }
 
@@ -116,32 +160,124 @@ bool Track::op_matches(const DecodeSnapshot& snap) const {
     return static_cast<int>(v & kOpRoleMask) == snap.role && (v >> kOpGenShift) == snap.gen;
 }
 
-void Track::bump_op_generation() {
+// Caller holds pos_mu_. Updates the generation and toggle while preserving/adjusting role bits and returns
+// the new generation.
+static uint64_t track_bump_op_locked(std::atomic<uint64_t>& state, int new_role, bool set_role) {
+    constexpr uint64_t kRoleMask = 0xFFull;
+    constexpr uint64_t kToggleBit = 1ull << 8;
+    constexpr int kShift = 16;
     for (;;) {
-        uint64_t cur = op_state_.load(std::memory_order_acquire);
-        const uint64_t gen = (cur >> kOpGenShift) + 1;
-        const uint64_t low = (cur & ((1ull << kOpGenShift) - 1)) ^ kOpToggleBit;
-        const uint64_t next = (gen << kOpGenShift) | low;
-        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            op_cancel_gen_.store(gen, std::memory_order_release);
-            return;
+        uint64_t cur = state.load(std::memory_order_acquire);
+        const uint64_t gen = (cur >> kShift) + 1;
+        const uint64_t low = cur & ((1ull << kShift) - 1);
+        const uint64_t next_low = (low ^ kToggleBit) & ~(set_role ? kRoleMask : 0ull);
+        const uint64_t next = (gen << kShift) | next_low |
+                              (set_role ? (static_cast<uint64_t>(new_role) & kRoleMask) : (low & kRoleMask));
+        if (state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return gen;
         }
     }
 }
 
+void Track::bump_op_generation() {
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        track_bump_op_locked(op_state_, kRoleNone, false);
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
 void Track::set_role_and_bump(int new_role) {
-    const uint64_t role_bits = static_cast<uint64_t>(new_role) & kOpRoleMask;
-    for (;;) {
-        uint64_t cur = op_state_.load(std::memory_order_acquire);
-        const uint64_t gen = (cur >> kOpGenShift) + 1;
-        const uint64_t low = (cur & ((1ull << kOpGenShift) - 1));
-        const uint64_t next = (gen << kOpGenShift) | ((low ^ kOpToggleBit) & ~kOpRoleMask) | role_bits;
-        if (op_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            role.store(new_role, std::memory_order_release);
-            op_cancel_gen_.store(gen, std::memory_order_release);
-            return;
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        if (new_role == kRoleNone) pending_seek_ = false;
+        track_bump_op_locked(op_state_, new_role, true);
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+void Track::set_role_position_and_bump(int new_role, int64_t position) {
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        pending_seek_ = false;
+        if (position < 0) position = 0;
+        track_bump_op_locked(op_state_, new_role, true);
+        playhead.store(position, std::memory_order_release);
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+void Track::request_seek(int64_t position) {
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        if (position < 0) position = 0;
+        track_bump_op_locked(op_state_, kRoleNone, false);
+        playhead.store(position, std::memory_order_release);
+        pending_seek_ = true;
+        pending_seek_pos_ = position;
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+}
+
+bool Track::apply_pending_seek(int64_t* cursor_out) {
+    bool applied = false;
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        if (pending_seek_) {
+            int64_t target = pending_seek_pos_;
+            pending_seek_ = false;
+            const int64_t end = end_samples.load(std::memory_order_acquire);
+            if (target < 0) target = 0;
+            if (end > 0 && target > end) target = end;
+            // Invalidate any decode work started under the control-side request generation: it may have
+            // captured an obsolete position before this command reached the callback.
+            track_bump_op_locked(op_state_, kRoleNone, false);
+            playhead.store(target, std::memory_order_release);
+            if (cursor_out) *cursor_out = target;
+            applied = true;
         }
     }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (applied) track_op_commit_test_reach();
+#endif
+    return applied;
+}
+
+int64_t Track::apply_current_assignment(int64_t fallback) {
+    int64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lk(pos_mu_);
+        target = pending_seek_ ? pending_seek_pos_ : fallback;
+        pending_seek_ = false;
+        if (target < 0) target = 0;
+        const int64_t end = end_samples.load(std::memory_order_acquire);
+        if (end > 0 && target > end) target = end;
+        track_bump_op_locked(op_state_, kRoleCurrent, true);
+        playhead.store(target, std::memory_order_release);
+    }
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    track_op_commit_test_reach();
+#endif
+    return target;
+}
+
+bool Track::update_render_progress(uint64_t expected_gen, int64_t cursor) {
+    std::unique_lock<std::mutex> lk(pos_mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    if (pending_seek_) return false;
+    const uint64_t cur = op_state_.load(std::memory_order_acquire);
+    if ((cur >> kOpGenShift) != expected_gen) return false;
+    if (cursor < 0) cursor = 0;
+    playhead.store(cursor, std::memory_order_release);
+    return true;
 }
 
 bool Track::op_reserve_snapshot(const DecodeSnapshot& snap) const {
@@ -154,6 +290,13 @@ bool Track::op_reserve_snapshot(const DecodeSnapshot& snap) const {
         }
     }
 }
+
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+void Track::test_bind_reader_work(LocalReader& reader, const DecodeSnapshot& snap) const {
+    reader.set_work_snapshot(&op_state_, ~kOpToggleBit,
+                             (snap.gen << kOpGenShift) | (static_cast<uint64_t>(snap.role) & kOpRoleMask));
+}
+#endif
 
 Track::Track(int64_t id_, std::shared_ptr<Shared> sh, int64_t content_length, int64_t index_end, bool allow_mp4)
     : id(id_),
@@ -878,7 +1021,8 @@ void Track::publish_aac_end_locked(int64_t exact) {
     end_samples.store(exact, std::memory_order_release);
 }
 
-bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done) {
+bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* done,
+                                  const DecodeSnapshot* snap) {
     // Fills leading empty-edit silence from the containing mixer block boundary so the block across the
     // lead/media join is complete after a cold non-grid seek (H12).
     if (done) *done = false;
@@ -899,15 +1043,25 @@ bool Track::ensure_silence_locked(int64_t from, int64_t to, int64_t lead, bool* 
     std::vector<int16_t> zeros(48000 * 2, 0);
     while (s < e) {
         const int64_t n = std::min<int64_t>(e - s, 48000);
-        if (!orig.write(s, zeros.data(), n)) break;
+        bool wrote = false;
+        if (snap) {
+            SnapValidateCtx ctx{this, snap};
+            wrote = orig.write_if(s, zeros.data(), n, &snap_validate_cb, &ctx);
+            if (!wrote && !op_matches(*snap)) return false;
+        } else {
+            wrote = orig.write(s, zeros.data(), n);
+        }
+        if (!wrote) break;
         s += n;
     }
     if (done) *done = (orig.first_missing(from, to) >= to);
     return true;
 }
 
-bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
+bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, DecoderContext* ctx,
+                                   const DecodeSnapshot* snap) {
     bool hit_need = false;
+    bool stale_write = false;
     auto finish_pass = [&](bool result) -> bool {
         if (!hit_need) clear_mp4_pin_locked();
         return result;
@@ -940,7 +1094,10 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
         if (need >= to) return finish_pass(false);
         if (lead > 0 && need < lead) {
             bool done = false;
-            ensure_silence_locked(from, to, lead, &done);
+            if (!ensure_silence_locked(from, to, lead, &done, snap)) {
+                if (snap && !op_matches(*snap)) return finish_pass(false);
+                return finish_pass(false);
+            }
             if (done) return finish_pass(true);
             need = orig.first_missing(from, to);
             if (need >= to) return finish_pass(true);
@@ -954,7 +1111,15 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             std::vector<int16_t> zeros(static_cast<size_t>(std::min<int64_t>(lead - s, 48000)) * 2, 0);
             while (s < lead) {
                 const int64_t n = std::min<int64_t>(lead - s, 48000);
-                if (!orig.write(s, zeros.data(), n)) break;
+                bool wrote = false;
+                if (snap) {
+                    SnapValidateCtx ctx{this, snap};
+                    wrote = orig.write_if(s, zeros.data(), n, &snap_validate_cb, &ctx);
+                    if (!wrote && !op_matches(*snap)) return finish_pass(false);
+                } else {
+                    wrote = orig.write(s, zeros.data(), n);
+                }
+                if (!wrote) break;
                 s += n;
             }
         }
@@ -1070,8 +1235,18 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             if (ws < 0) ws = 0;
             bool w = false;
             if (we > ws) {
-                if (!orig.write(ws, chunk.data() + (ws - track_start) * 2, we - ws)) write_failed = true;
-                else w = true;
+                if (snap) {
+                    SnapValidateCtx ctx{this, snap};
+                    w = orig.write_if(ws, chunk.data() + (ws - track_start) * 2, we - ws, &snap_validate_cb,
+                                      &ctx);
+                    if (!w && !op_matches(*snap)) {
+                        stale_write = true;
+                        return false;
+                    }
+                } else {
+                    w = orig.write(ws, chunk.data() + (ws - track_start) * 2, we - ws);
+                }
+                if (!w) write_failed = true;
             }
             if (track_start + frames > aac_next_out48_) aac_next_out48_ = track_start + frames;
             return w;
@@ -1089,6 +1264,7 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
                 }
                 aac_stream_done_ = true;
                 if (got) wrote = write_chunk(aac_pcm_chunk_, start) || wrote;
+                if (stale_write) return false;
                 if (write_failed) {
                     mark_error_locked(XC_ERR_STATE, "decoded presentation exceeds PCM capacity");
                     return false;
@@ -1211,6 +1387,7 @@ bool Track::decode_some_mp4_locked(int64_t from, int64_t to, int max_packets, De
             if (got && !aac_pcm_chunk_.empty()) {
                 wrote = write_chunk(aac_pcm_chunk_, start) || wrote;
             }
+            if (stale_write) return finish_pass(false);
             if (write_failed) {
                 mark_error_locked(XC_ERR_STATE, "decoded presentation exceeds PCM capacity");
                 return finish_pass(false);
@@ -1252,8 +1429,12 @@ bool Track::decode_some_snapshot(const DecodeSnapshot& snap, int max_packets, De
         }
         return decode_some_local_locked(snap, max_packets, ctx);
     }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (error_) return false;
+    // Validate again under the sparse-track mutation lock: a worker can pass an earlier check, pause, and
+    // resume after promotion/seek changed the role or generation.
     if (!op_matches(snap)) return false;
-    return decode_some(snap.from, snap.to, max_packets, ctx);
+    return decode_some_locked_impl(snap.from, snap.to, max_packets, ctx, &snap);
 }
 
 bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContext* ctx) {
@@ -1266,9 +1447,14 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
     }
     std::lock_guard<std::mutex> lk(mu_);
     if (error_) return false;
+    return decode_some_locked_impl(from, to, max_packets, ctx, nullptr);
+}
+
+bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, DecoderContext* ctx,
+                                    const DecodeSnapshot* snap) {
     const int kind = kind_.load(std::memory_order_acquire);
     if (kind == kKindMp4) {
-        return decode_some_mp4_locked(from, to, max_packets, ctx);
+        return decode_some_mp4_locked(from, to, max_packets, ctx, snap);
     }
     if (!dec_ || h_.clusters.empty()) return false;
     const int64_t end = end_samples.load(std::memory_order_relaxed);
@@ -1345,7 +1531,19 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
         if (std::llabs(s - dec_next_) <= 48) s = dec_next_;
         int64_t keep = std::max<int64_t>(0, n - pk.trim_end);
         int64_t ws = std::max<int64_t>(s, std::max<int64_t>(discard_until_, 0));
-        if (ws < s + keep) orig.write(ws, pcm_.data() + (ws - s) * 2, s + keep - ws);
+        if (ws < s + keep) {
+            if (snap) {
+                SnapValidateCtx ctx{this, snap};
+                const bool wrote = orig.write_if(ws, pcm_.data() + (ws - s) * 2, s + keep - ws,
+                                                 &snap_validate_cb, &ctx);
+                if (!wrote && !op_matches(*snap)) {
+                    dec_valid_ = false;
+                    return false;
+                }
+            } else {
+                orig.write(ws, pcm_.data() + (ws - s) * 2, s + keep - ws);
+            }
+        }
         dec_next_ = s + n;
         ++dec_packet_;
         ++done;
@@ -1402,15 +1600,6 @@ bool Track::evict_if_generation(int64_t cursor, uint64_t expected_gen) {
     return true;
 }
 
-struct SnapValidateCtx {
-    const Track* track = nullptr;
-    const DecodeSnapshot* snap = nullptr;
-};
-static bool snap_validate_cb(void* p) {
-    auto* c = static_cast<SnapValidateCtx*>(p);
-    return c && c->track && c->snap && c->track->op_reserve_snapshot(*c->snap);
-}
-
 bool Track::publish_local_pcm(int64_t start, const int16_t* pcm, int64_t frames, const DecodeSnapshot& snap,
                               bool* stale) {
     if (stale) *stale = false;
@@ -1424,13 +1613,7 @@ bool Track::publish_local_pcm(int64_t start, const int16_t* pcm, int64_t frames,
     return false;
 }
 
-bool Track::evict_local_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
-    if (!ready.load(std::memory_order_acquire) || !local_) return false;
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-    if (!local_test::decode_evict_gate_reach(sh_->cancel, snap.role)) return false;
-#endif
-    if (cursor < 0) cursor = 0;
-    if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
+bool Track::evict_pcm_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
     SnapValidateCtx ctx{this, &snap};
     if (snap.role == kRoleNext) {
         return orig.evict_outside_if(0, 15 * kSampleRate, &sh_->retirer, &sh_->gen, &snap_validate_cb, &ctx);
@@ -1449,9 +1632,40 @@ bool Track::evict_local_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) 
 
 bool Track::evict_if_snapshot(int64_t cursor, const DecodeSnapshot& snap) {
     if (!ready.load(std::memory_order_acquire)) return false;
-    if (kind_.load(std::memory_order_acquire) == kKindLocal) return evict_local_if_snapshot(cursor, snap);
     if (!op_matches(snap)) return false;
-    evict(cursor);
+    if (kind_.load(std::memory_order_acquire) == kKindLocal) {
+        if (!local_) return false;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+        if (!local_test::decode_evict_gate_reach(sh_->cancel, snap.role)) return false;
+#endif
+        if (cursor < 0) cursor = 0;
+        if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
+        return evict_pcm_if_snapshot(cursor, snap);
+    }
+    // Sparse WebM/MP4: the worker may have validated its snapshot before pausing; validate again at the
+    // store writer locks during PCM eviction and under the track mutation lock before compressed-byte eviction.
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    if (!local_test::decode_evict_gate_reach(sh_->cancel, snap.role)) return false;
+#endif
+    if (cursor < 0) cursor = 0;
+    if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
+    if (!evict_pcm_if_snapshot(cursor, snap)) return false;
+    if (snap.role == kRoleNext) return true;
+    if (bytes_.length() > kMaxResidentBytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!op_matches(snap)) return false;
+        if (kind_.load(std::memory_order_acquire) == kKindMp4) {
+            // R4: one page-aware retention policy; active parse/AU pins take priority over the playhead
+            // window and backfill so worker eviction after NeedBytes never drops an in-progress box.
+            apply_mp4_eviction_locked(cursor);
+            return true;
+        }
+        if (h_.clusters.empty()) return true;
+        int64_t a = h_.clusters[cluster_for_sample_locked(std::max<int64_t>(0, cursor - kLongWindowBehind))].offset;
+        size_t cj = cluster_for_sample_locked(cursor + kLongWindowAhead);
+        int64_t b = cj + 1 < h_.clusters.size() ? h_.clusters[cj + 1].offset : bytes_.length();
+        bytes_.evict_outside(a, b);  // never drops page 0 (header)
+    }
     return true;
 }
 
@@ -1459,7 +1673,7 @@ void Track::evict(int64_t cursor) {
     if (!ready.load(std::memory_order_acquire)) return;
     if (cursor < 0) cursor = 0;
     if (cursor > kMaxFrames24h) cursor = kMaxFrames24h;
-    if (role.load(std::memory_order_relaxed) == kRoleNext) {
+    if (op_role() == kRoleNext) {
         orig.evict_outside(0, 15 * kSampleRate, &sh_->retirer, &sh_->gen);
         return;
     }
@@ -1860,7 +2074,12 @@ bool Track::decode_some_local_locked(const DecodeSnapshot& snap, int max_packets
 #endif
             return false;
         };
-        if (ls.reader) ls.reader->set_work_generation(&op_cancel_gen_, gen);
+        if (ls.reader) {
+            // Cancellation derives directly from the authoritative packed operation state (role + generation),
+            // ignoring only the reservation toggle bit.
+            ls.reader->set_work_snapshot(&op_state_, ~kOpToggleBit,
+                                         (gen << kOpGenShift) | (static_cast<uint64_t>(role_snapshot) & kOpRoleMask));
+        }
         if (stop_requested()) return obsolete();
         if (ls.local_kind == kDecoderAdtsLc) {
             if (!ctx) {

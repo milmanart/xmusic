@@ -366,8 +366,8 @@ class XCoreCachedTrackTest {
         val work = Files.createTempDirectory("xmusic-w3g-race-")
         val media = Files.createDirectories(work.resolve("音频-测试"))
         val engine = createAudioEngine()
-        requireAcceptanceCapabilities(probeDesktopDecoders(engine), "local cached-track race test")
         try {
+            requireAcceptanceCapabilities(probeDesktopDecoders(engine), "local cached-track race test")
             generateFixtures(media, work)
             val wav = media.resolve("tone_44_mono.wav")
             val wavSize = Files.size(wav)
@@ -590,9 +590,9 @@ class XCoreCachedTrackTest {
             val exact = ByteArray(exactSize.toInt())
             System.arraycopy(webm, 0, exact, 0, minOf(webm.size, exact.size))
             val engine = XCoreNative.engineCreate(48_000, 0)
-            assertTrue(engine != 0L, "engineCreate failed")
-            requireAcceptanceCapabilities(XCoreNative.decoderMask(), "chunked trackFeed JNI test")
             try {
+                assertTrue(engine != 0L, "engineCreate failed")
+                requireAcceptanceCapabilities(XCoreNative.decoderMask(), "chunked trackFeed JNI test")
                 // Exact-fit request spanning two 256 KiB chunks is accepted (preflight must not reject it).
                 val exactTrack = XCoreNative.trackCreate(engine, exactSize, 0L)
                 assertTrue(exactTrack != 0L)
@@ -632,7 +632,7 @@ class XCoreCachedTrackTest {
                 assertInvalidLeavesState(300_000L, Long.MAX_VALUE, 0, 1, "Long.MAX_VALUE offset")
                 assertInvalidLeavesState(300_000L, Long.MAX_VALUE - 10, 0, 64, "near-MAX offset overflow")
             } finally {
-                XCoreNative.engineDestroy(engine)
+                if (engine != 0L) XCoreNative.engineDestroy(engine)
             }
         } finally {
             deleteTree(work)
