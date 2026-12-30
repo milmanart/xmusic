@@ -210,7 +210,14 @@ class DesktopOfflineEndToEndTest {
         val engine: AudioEngine = Proxy.newProxyInstance(
             handleInterface.classLoader ?: javaClass.classLoader,
             arrayOf(AudioEngine::class.java, handleInterface),
-            InvocationHandler { proxy, method, args -> invoke(proxy, method, args ?: emptyArray()) },
+            InvocationHandler { proxy, method, rawArgs ->
+                val args: Array<Any?> = if (rawArgs == null) {
+                    emptyArray()
+                } else {
+                    Array(rawArgs.size) { index -> rawArgs[index] }
+                }
+                invoke(proxy, method, args)
+            },
         ) as AudioEngine
 
         private fun invokeNative(name: String, vararg args: Any?): Any? {

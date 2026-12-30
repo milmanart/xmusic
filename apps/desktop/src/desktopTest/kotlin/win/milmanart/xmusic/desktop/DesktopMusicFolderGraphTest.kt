@@ -21,12 +21,14 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.FolderState
 import win.milmanart.xmusic.player.FolderStatus
+import java.awt.Component
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.swing.JDialog
 import javax.swing.JFileChooser
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -152,8 +154,13 @@ class DesktopMusicFolderGraphTest {
 
     @Test
     fun pickerConfiguresDirectoriesOnlyAndHandlesHeadlessAndDuplicateRequests() {
-        val chooser = JFileChooser()
+        val chooser = MusicFolderChooser()
         configureMusicFolderChooser(chooser, "Choose music folder")
+        assertEquals(
+            JDialog::class.java,
+            MusicFolderChooser::class.java.getMethod("createDialog", Component::class.java).returnType,
+            "createDialog must be publicly callable without protected API access",
+        )
         assertEquals(JFileChooser.DIRECTORIES_ONLY, chooser.fileSelectionMode)
         assertFalse(chooser.isMultiSelectionEnabled)
         assertFalse(chooser.isAcceptAllFileFilterUsed)

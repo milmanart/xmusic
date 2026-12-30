@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.desktop
 
+import java.awt.Component
 import java.awt.GraphicsEnvironment
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
@@ -36,6 +37,11 @@ internal interface FolderPickerDialogHandle {
     fun dismiss()
 }
 
+/** Exposes the protected JFileChooser dialog factory so the picker owns and disposes the exact modal dialog. */
+internal class MusicFolderChooser : JFileChooser() {
+    public override fun createDialog(parent: Component?): JDialog = super.createDialog(parent)
+}
+
 /** Configures the single-select directory-only JFileChooser used by production. */
 internal fun configureMusicFolderChooser(chooser: JFileChooser, title: String) {
     chooser.dialogTitle = title
@@ -47,7 +53,7 @@ internal fun configureMusicFolderChooser(chooser: JFileChooser, title: String) {
 /** Production Swing dialog wrapper; owns its JDialog so cancellation can dispose it safely on the EDT. */
 internal class SwingFolderPickerDialog(
     private val title: String,
-    private val chooserFactory: () -> JFileChooser = { JFileChooser() },
+    private val chooserFactory: () -> MusicFolderChooser = { MusicFolderChooser() },
 ) : FolderPickerDialogHandle {
     private val lock = Any()
     private var chooser: JFileChooser? = null
@@ -71,7 +77,7 @@ internal class SwingFolderPickerDialog(
             if (finished) return
             this.onResult = onResult
         }
-        val chooser: JFileChooser
+        val chooser: MusicFolderChooser
         val dialog: JDialog
         try {
             chooser = chooserFactory()
@@ -111,12 +117,18 @@ internal class SwingFolderPickerDialog(
         try {
             dialog.isModal = true
             dialog.setLocationRelativeTo(null)
+            chooser.rescanCurrentDirectory()
             dialog.isVisible = true
         } catch (_: Throwable) {
             runCatching { dialog.dispose() }
             finish(null)
             return
+        } finally {
+            // Release the chooser UI/dialog listeners and content as showOpenDialog does; the dialog is disposed on
+            // cancel/approve and the picker request keeps no reference after completion.
+            runCatching { dialog.contentPane.removeAll() }
         }
+        runCatching { dialog.dispose() }
         finish(null)
     }
 
