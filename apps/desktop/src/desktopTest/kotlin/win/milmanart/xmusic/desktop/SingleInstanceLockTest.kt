@@ -243,6 +243,87 @@ class SingleInstanceLockTest {
     }
 
     @Test
+    fun afterUpdateWaitsForOldProcessLockReleaseThenAcquiresAndActivates() {
+        val dir = tempDir()
+        val owner = SingleInstanceLock(dir)
+        val sleeps = AtomicInteger()
+        val waiter = SingleInstanceLock(
+            dir,
+            afterUpdate = true,
+            waitTimeoutMs = 5_000L,
+            pollIntervalMs = 10L,
+            sleeper = { ms ->
+                Thread.sleep(ms)
+                if (sleeps.incrementAndGet() == 2) owner.close()
+            },
+        )
+        val contender = SingleInstanceLock(dir)
+        try {
+            assertEquals(60_000L, SingleInstanceLock.AFTER_UPDATE_WAIT_MS)
+            assertEquals(500L, SingleInstanceLock.AFTER_UPDATE_POLL_MS)
+            assertTrue(owner.tryAcquire())
+            assertTrue(
+                waiter.tryAcquire(),
+                "--after-update mode must wait for the previous process lock release instead of exiting",
+            )
+            assertEquals(2, sleeps.get())
+            assertTrue(Files.isRegularFile(portFile(dir)), "new owner publishes its activation port")
+
+            // Second-instance activation still works against the after-update owner.
+            val latch = CountDownLatch(1)
+            val activated = AtomicInteger()
+            waiter.setActivateHandler {
+                activated.incrementAndGet()
+                latch.countDown()
+            }
+            assertFalse(contender.tryAcquire(), "normal second instance still loses immediately")
+            assertTrue(latch.await(3, TimeUnit.SECONDS), "second instance must activate the new owner")
+            assertEquals(1, activated.get())
+        } finally {
+            contender.close()
+            waiter.close()
+            owner.close()
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun afterUpdateTimesOutBySignallingExistingOwnerAndReturningFalse() {
+        val dir = tempDir()
+        val owner = SingleInstanceLock(dir)
+        val sleeps = AtomicInteger()
+        val waiter = SingleInstanceLock(
+            dir,
+            afterUpdate = true,
+            waitTimeoutMs = 100L,
+            pollIntervalMs = 50L,
+            sleeper = {
+                sleeps.incrementAndGet()
+                Unit
+            },
+        )
+        try {
+            assertTrue(owner.tryAcquire())
+            val portBytes = Files.readAllBytes(portFile(dir))
+            val latch = CountDownLatch(1)
+            val activated = AtomicInteger()
+            owner.setActivateHandler {
+                activated.incrementAndGet()
+                latch.countDown()
+            }
+            assertFalse(waiter.tryAcquire(), "timed-out after-update wait must not acquire the owner's lock")
+            assertEquals(2, sleeps.get(), "100 ms / 50 ms poll interval = two bounded wait steps")
+            assertTrue(latch.await(3, TimeUnit.SECONDS), "timeout signals the running instance (second-instance activation)")
+            assertEquals(1, activated.get())
+            assertContentEquals(portBytes, Files.readAllBytes(portFile(dir)), "loser must leave owner port untouched")
+        } finally {
+            waiter.close()
+            owner.close()
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
     fun lockOpenFailureNeverBecomesPrimary() {
         val base = tempDir()
         val profilePath = base.resolve("profile-is-a-file")

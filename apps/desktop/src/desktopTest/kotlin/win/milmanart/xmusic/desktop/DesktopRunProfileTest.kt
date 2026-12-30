@@ -9,6 +9,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DesktopRunProfileTest {
@@ -215,6 +217,252 @@ class DesktopRunProfileTest {
         } finally {
             liveSmoke?.let { deleteTree(it) }
             deleteTree(movedRoot)
+            deleteTree(base)
+        }
+    }
+
+    private fun writeFile(path: Path, text: String) {
+        path.parent?.let { Files.createDirectories(it) }
+        Files.writeString(path, text, Charsets.UTF_8)
+    }
+
+    private fun makeInstalledLayout(root: Path, version: String, extra: (Path) -> Unit = {}) {
+        Files.createDirectories(root.resolve("runtime").resolve("bin"))
+        writeFile(root.resolve("runtime").resolve("bin").resolve("javaw.exe"), "MZ")
+        writeFile(root.resolve("versions").resolve(version).resolve("app").resolve("jvmArgs.txt"), "-cp\nlib\nMainKt\n")
+        extra(root)
+    }
+
+    @Test
+    fun installedLaunchDetectionConfirmAndSafePrune() {
+        val base = tempDir()
+        try {
+            val root = base.resolve("install root")
+            val version = "1.0.0"
+            makeInstalledLayout(root, version) { r ->
+                writeFile(r.resolve("versions").resolve("0.9.0").resolve("app").resolve("jvmArgs.txt"), "-cp\nlib\nMainKt\n")
+                Files.createDirectories(r.resolve("versions").resolve(".1.0.1.tmp"))
+                writeFile(r.resolve("versions").resolve(".1.0.1.tmp").resolve("partial"), "x")
+                Files.createDirectories(r.resolve("versions").resolve("unrelated-dir"))
+                writeFile(r.resolve("versions").resolve("notes.txt"), "keep")
+                writeFile(
+                    r.resolve("current.json"),
+                    "{\"version\":\"1.0.0\",\"previous\":\"\",\"pending\":true,\"tries\":2," +
+                        "\"started_at\":123,\"rolledBackFrom\":\"\"}\n",
+                )
+            }
+            val cwd = root.resolve("versions").resolve(version).resolve("app")
+            val installed = assertNotNull(
+                DesktopLauncherProtocol.detectInstalledLaunch(
+                    cwd = cwd,
+                    javaHome = null,
+                    overrideRoot = null,
+                    os = DesktopOs.OTHER,
+                ),
+            )
+            assertEquals(root, installed.root)
+            assertEquals(version, installed.runningVersion)
+            assertNull(installed.stateError)
+            assertEquals(true, installed.state?.pending)
+            assertEquals(2, installed.state?.tries)
+
+            val outcome = DesktopLauncherProtocol.confirmStarted(installed)
+            assertTrue(outcome.ok, "confirm should succeed: ${outcome.error}")
+            assertTrue(outcome.stateChanged)
+            assertTrue(outcome.removedVersions.contains("0.9.0"))
+            assertTrue(outcome.removedStaging.contains(".1.0.1.tmp"))
+            assertTrue(outcome.keptVersions.contains("1.0.0"))
+            val (newState, parseError) = DesktopLauncherProtocol.parseCurrentJson(
+                Files.readString(root.resolve("current.json"), Charsets.UTF_8),
+            )
+            assertNull(parseError)
+            assertEquals(version, newState?.version)
+            assertEquals(false, newState?.pending)
+            assertEquals(0, newState?.tries)
+            assertEquals(123L, newState?.startedAt)
+            assertFalse(Files.exists(root.resolve("versions").resolve("0.9.0")))
+            assertFalse(Files.exists(root.resolve("versions").resolve(".1.0.1.tmp")))
+            assertTrue(Files.exists(root.resolve("versions").resolve("1.0.0")))
+            assertTrue(Files.exists(root.resolve("versions").resolve("unrelated-dir")))
+            assertTrue(Files.exists(root.resolve("versions").resolve("notes.txt")))
+            assertFalse(Files.exists(root.resolve("current.json.tmp")))
+
+            // Second confirmation is idempotent and does not rewrite current.json.
+            val before = Files.readAllBytes(root.resolve("current.json")).toList()
+            val again = DesktopLauncherProtocol.confirmStarted(installed)
+            assertTrue(again.ok)
+            assertFalse(again.stateChanged)
+            assertEquals(before, Files.readAllBytes(root.resolve("current.json")).toList())
+
+            // Java-home runtime detection also finds the root (version comes from current.json).
+            val viaJava = assertNotNull(
+                DesktopLauncherProtocol.detectInstalledLaunch(
+                    cwd = base.resolve("elsewhere"),
+                    javaHome = root.resolve("runtime"),
+                    overrideRoot = null,
+                    os = DesktopOs.OTHER,
+                ),
+            )
+            assertEquals(root, viaJava.root)
+            assertEquals(version, viaJava.runningVersion)
+        } finally {
+            deleteTree(base)
+        }
+    }
+
+    @Test
+    fun previousVersionKeptAndLinksNeverFollowed() {
+        val base = tempDir()
+        try {
+            val root = base.resolve("install")
+            makeInstalledLayout(root, "2.0.0") { r ->
+                writeFile(r.resolve("versions").resolve("1.0.0").resolve("app").resolve("jvmArgs.txt"), "-cp\nlib\nMainKt\n")
+                writeFile(r.resolve("versions").resolve("0.5.0").resolve("app").resolve("jvmArgs.txt"), "-cp\nlib\nMainKt\n")
+                writeFile(
+                    r.resolve("current.json"),
+                    "{\"version\":\"2.0.0\",\"previous\":\"1.0.0\",\"pending\":true,\"tries\":1," +
+                        "\"started_at\":0,\"rolledBackFrom\":\"\"}\n",
+                )
+            }
+            val outside = base.resolve("outside.txt")
+            writeFile(outside, "precious")
+            val link = root.resolve("versions").resolve("0.5.0").resolve("outside-link")
+            val linked = runCatching { Files.createSymbolicLink(link, outside) }.isSuccess
+            val installed = assertNotNull(
+                DesktopLauncherProtocol.detectInstalledLaunch(
+                    cwd = root.resolve("versions").resolve("2.0.0").resolve("app"),
+                    javaHome = null,
+                    overrideRoot = null,
+                    os = DesktopOs.OTHER,
+                ),
+            )
+            val outcome = DesktopLauncherProtocol.confirmStarted(installed)
+            assertTrue(outcome.ok)
+            // previous 1.0.0 is kept; old 0.5.0 is pruned unless it contains a link (then whole tree is preserved).
+            assertTrue(Files.exists(root.resolve("versions").resolve("1.0.0")))
+            if (linked) {
+                assertTrue(Files.exists(link))
+                assertTrue(Files.exists(outside))
+                assertFalse(outcome.removedVersions.contains("0.5.0"))
+                assertEquals("precious", Files.readString(outside, Charsets.UTF_8))
+            } else {
+                assertFalse(Files.exists(root.resolve("versions").resolve("0.5.0")))
+            }
+        } finally {
+            deleteTree(base)
+        }
+    }
+
+    @Test
+    fun missingCorruptOrMismatchedCurrentJsonIsHonestAndPassive() {
+        val base = tempDir()
+        try {
+            val root = base.resolve("install")
+            makeInstalledLayout(root, "1.0.0")
+            val cwd = root.resolve("versions").resolve("1.0.0").resolve("app")
+
+            // Missing current.json: detector reports the layout but state is unavailable; confirm changes nothing.
+            val missing = assertNotNull(DesktopLauncherProtocol.detectInstalledLaunch(cwd, null, null, DesktopOs.OTHER))
+            assertEquals("current.json is missing", missing.stateError)
+            val missingOutcome = DesktopLauncherProtocol.confirmStarted(missing)
+            assertFalse(missingOutcome.ok)
+            assertNotNull(missingOutcome.error)
+            assertFalse(Files.exists(root.resolve("current.json")))
+
+            // Corrupt current.json: byte-identical after a refused confirm.
+            writeFile(root.resolve("current.json"), "{corrupt")
+            val corrupt = assertNotNull(DesktopLauncherProtocol.detectInstalledLaunch(cwd, null, null, DesktopOs.OTHER))
+            assertNull(corrupt.state)
+            assertNotNull(corrupt.stateError)
+            val corruptOutcome = DesktopLauncherProtocol.confirmStarted(corrupt)
+            assertFalse(corruptOutcome.ok)
+            assertEquals("{corrupt", Files.readString(root.resolve("current.json")))
+
+            // Mismatched version: current.json selects another complete version; confirm refuses without rewrite.
+            makeInstalledLayout(root, "2.0.0")
+            val mismatchText =
+                "{\"version\":\"2.0.0\",\"previous\":\"\",\"pending\":true,\"tries\":1," +
+                    "\"started_at\":5,\"rolledBackFrom\":\"\"}\n"
+            writeFile(root.resolve("current.json"), mismatchText)
+            val mismatch = assertNotNull(DesktopLauncherProtocol.detectInstalledLaunch(cwd, null, null, DesktopOs.OTHER))
+            assertEquals("1.0.0", mismatch.runningVersion)
+            val mismatchOutcome = DesktopLauncherProtocol.confirmStarted(mismatch)
+            assertFalse(mismatchOutcome.ok)
+            assertTrue(mismatchOutcome.error.orEmpty().contains("different version"))
+            assertEquals(mismatchText, Files.readString(root.resolve("current.json")))
+
+            // Portable/dev checkout without launcher layout is tolerated (null, nothing created).
+            val dev = DesktopLauncherProtocol.detectInstalledLaunch(
+                cwd = base.resolve("apps").resolve("desktop"),
+                javaHome = base.resolve("jdk-21"),
+                overrideRoot = null,
+                os = DesktopOs.OTHER,
+            )
+            assertNull(dev)
+        } finally {
+            deleteTree(base)
+        }
+    }
+
+    @Test
+    fun currentJsonParserMatchesLauncherSchema() {
+        val (valid, validError) = DesktopLauncherProtocol.parseCurrentJson(
+            "\uFEFF { \"unknown\": [1,2], \"rolledBackFrom\": null, \"started_at\": 12.9, " +
+                "\"tries\": 0, \"pending\": true, \"previous\": null, \"version\": \"1.0.0\" } ",
+        )
+        assertNull(validError)
+        assertEquals("1.0.0", valid?.version)
+        assertEquals("", valid?.previous)
+        assertEquals(true, valid?.pending)
+        assertEquals(0, valid?.tries)
+        assertEquals(12L, valid?.startedAt)
+        assertEquals("", valid?.rolledBackFrom)
+        val serialized = DesktopLauncherProtocol.serializeCurrentJson(valid!!)
+        val (roundTrip, roundTripError) = DesktopLauncherProtocol.parseCurrentJson(serialized)
+        assertNull(roundTripError)
+        assertEquals(valid, roundTrip)
+
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"../evil\"}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"CON\"}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"1.0.0.tmp\"}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"1.0.0\",\"tries\":-1}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"1.0.0\",\"tries\":1001}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"1.0.0\",\"tries\":1.5}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"1.0.0\",\"pending\":\"yes\"}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":1}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"1.0.0\",\"started_at\":-1}").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{\"version\":\"1.0.0\"} trailing").second)
+        assertNotNull(DesktopLauncherProtocol.parseCurrentJson("{" + " ".repeat(70 * 1024) + "}").second)
+        assertFalse(DesktopLauncherProtocol.isSafeVersionName("..\u0000"))
+        assertFalse(DesktopLauncherProtocol.isSafeVersionName("1.0.0."))
+        assertFalse(DesktopLauncherProtocol.isSafeVersionName("LPT1"))
+        assertTrue(DesktopLauncherProtocol.isSafeVersionName("0.5.0-unified"))
+    }
+
+    @Test
+    fun smokeProfileIgnoresInstalledLauncherState() {
+        val base = tempDir()
+        val fixture = base.resolve("normal-profile")
+        val root = base.resolve("install")
+        try {
+            Files.createDirectories(fixture)
+            makeInstalledLayout(root, "1.0.0") { r ->
+                writeFile(
+                    r.resolve("current.json"),
+                    "{\"version\":\"1.0.0\",\"previous\":\"\",\"pending\":true,\"tries\":1," +
+                        "\"started_at\":1,\"rolledBackFrom\":\"\"}\n",
+                )
+            }
+            withProfileProperty(fixture.toString()) {
+                val profile = DesktopRunProfile.open(smoke = true)
+                assertTrue(profile.disposable)
+                assertNull(profile.installedLaunch)
+                val before = Files.readString(root.resolve("current.json"))
+                assertTrue(profile.finish(shutdownComplete = true))
+                assertEquals(before, Files.readString(root.resolve("current.json")))
+            }
+        } finally {
             deleteTree(base)
         }
     }
