@@ -544,6 +544,9 @@ class WorkerSupervisorTest {
             val config = WorkerSupervisorConfig(
                 heartbeatIntervalMs = 1_000_000L,
                 idleUnloadMs = 300_000L,
+                // Long enough that the host-controlled absolute job deadline does not expire while
+                // this test exercises the 300s idle-unload policy with an active job.
+                maxJobDurationMs = 1_000_000L,
             )
             val rig = rig(temp, config = config)
             val offer = startReady(rig)

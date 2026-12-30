@@ -914,9 +914,8 @@ class PackInstaller(
                     cleanupVersions = versions,
                     updatedEpochMs = nowProvider(),
                 )
-                if (commitActivation(scheduled, activation.generation) == null) {
-                    return@withExclusive PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist scheduled cleanup receipt")
-                }
+                val scheduledWritten = commitActivation(scheduled, activation.generation)
+                    ?: return@withExclusive PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist scheduled cleanup receipt")
                 val removed = ArrayList<String>()
                 val remaining = ArrayList<String>()
                 for (version in versions) {
@@ -933,7 +932,7 @@ class PackInstaller(
                     cleanupVersions = remaining,
                     updatedEpochMs = nowProvider(),
                 )
-                if (commitActivation(finalActivation, scheduled.generation) == null) {
+                if (commitActivation(finalActivation, scheduledWritten.generation) == null) {
                     return@withExclusive PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist cleanup completion receipt")
                 }
                 if (remaining.isEmpty()) {
@@ -1280,7 +1279,9 @@ class PackInstaller(
                 }
                 var fellBackTo: String? = null
                 val previousVersion = activation.previousVersion
-                if ((health == PackHealth.CORRUPT || health == PackHealth.MISSING) && previousVersion != null) {
+                // Never rewrite/fall back from an activation receipt whose recorded digest is corrupt:
+                // tampering must remain observable instead of being masked by a fallback commit.
+                if (integrityIssue == null && (health == PackHealth.CORRUPT || health == PackHealth.MISSING) && previousVersion != null) {
                     val previous = previousVersion
                     val prevVerify = verifyVersionLocked(packId, previous, env)
                     val prevReceipt = prevVerify.receipt
