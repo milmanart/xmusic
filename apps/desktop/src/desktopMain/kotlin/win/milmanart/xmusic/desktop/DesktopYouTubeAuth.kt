@@ -88,10 +88,18 @@ class DesktopYouTubeAuth(
     /** Last cookie header this owner applied to [yt] (guarded by [stateLock]); used to roll back to the prior session. */
     private var appliedCookie: String? = null
 
+    private val _sessionEpoch = MutableStateFlow(0L)
+    /** Emits on every started/cleared/replaced YouTube session, including true->true replacements. */
+    val sessionEpochFlow: StateFlow<Long> = _sessionEpoch.asStateFlow()
+
     /** Monotonic session boundary: increases on every started/cleared YouTube session. */
-    @Volatile
-    var sessionEpoch: Long = 0L
-        private set
+    val sessionEpoch: Long get() = _sessionEpoch.value
+
+    private fun bumpSessionEpochLocked(): Long {
+        val next = _sessionEpoch.value + 1L
+        _sessionEpoch.value = next
+        return next
+    }
 
     init {
         yt.onUnauthorized = { onSessionUnauthorized() }
@@ -186,7 +194,7 @@ class DesktopYouTubeAuth(
             }
             val op = nextOpLocked()
             launchOp = op
-            sessionEpoch += 1
+            bumpSessionEpochLocked()
             appliedCookie = sanitized
             yt.setCookie(sanitized)
             // Resetting to a fresh state drops any stale account/premium from a previous session.
@@ -324,7 +332,7 @@ class DesktopYouTubeAuth(
                         // A previous failed clear may have left a durable pending marker; the new persisted session
                         // owns the boundary now, so drop it or restoreOnStart would delete this login.
                         clearPendingMarkerLocked()
-                        sessionEpoch += 1
+                        bumpSessionEpochLocked()
                         _state.value = YouTubeAuthState(
                             signedIn = true,
                             account = info,
@@ -380,7 +388,7 @@ class DesktopYouTubeAuth(
             invalidateOpsLocked()
             appliedCookie = null
             yt.setCookie(null)
-            sessionEpoch += 1
+            bumpSessionEpochLocked()
             _state.value = YouTubeAuthState(sessionExpiredNotice = notice)
             val cleared = runCatching { secrets.clear() }
             if (cleared.isFailure) {
@@ -446,7 +454,7 @@ class DesktopYouTubeAuth(
             invalidateOpsLocked()
             appliedCookie = null
             yt.setCookie(null)
-            sessionEpoch += 1
+            bumpSessionEpochLocked()
             _state.value = YouTubeAuthState(sessionExpiredNotice = true)
             val cleared = runCatching { secrets.clear() }
             if (cleared.isFailure) {

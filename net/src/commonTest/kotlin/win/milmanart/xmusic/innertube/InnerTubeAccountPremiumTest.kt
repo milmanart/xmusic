@@ -8,6 +8,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -129,9 +130,17 @@ class InnerTubeAccountPremiumTest {
 
     @Test
     fun remixHttp401TriggersOnUnauthorizedOnceWithDebounce() = runBlocking {
-        var requests = 0
+        // MockEngine/callback invocations can run concurrently on different threads; Channel events are
+        // thread-safe and are drained only on the test thread (no lost non-atomic increments).
+        val requestEvents = Channel<Unit>(Channel.UNLIMITED)
+        val callbackEvents = Channel<Unit>(Channel.UNLIMITED)
+        fun drain(channel: Channel<Unit>): Int {
+            var count = 0
+            while (channel.tryReceive().isSuccess) ++count
+            return count
+        }
         val engine = MockEngine {
-            requests++
+            requestEvents.trySend(Unit)
             respond(content = "", status = HttpStatusCode.Unauthorized)
         }
         val http = HttpClient(engine)
@@ -139,27 +148,38 @@ class InnerTubeAccountPremiumTest {
             val yt = InnerTube(http)
             var mono = 1_000L
             yt.monoMs = { mono }
-            var callbacks = 0
-            yt.onUnauthorized = { callbacks++ }
+            yt.onUnauthorized = { callbackEvents.trySend(Unit) }
 
+            var requests = 0
+            var callbacks = 0
             // Signed-out 401 never fires the signed-in session expiry hook.
             assertTrue(runCatching { yt.collection("VLPLtest") }.isFailure)
+            requests += drain(requestEvents)
+            callbacks += drain(callbackEvents)
             assertEquals(0, callbacks)
 
             yt.setCookie("SAPISID=sapisid-value; __Secure-3PAPISID=papisid-value")
             val results = (1..5).map { async { runCatching { yt.accountInfo() } } }.awaitAll()
             assertTrue(results.all { it.isFailure })
+            requests += drain(requestEvents)
+            callbacks += drain(callbackEvents)
             assertEquals(6, requests)
             assertEquals(1, callbacks, "parallel 401s must be debounced to one callback")
 
             mono += 9_999L
             assertTrue(runCatching { yt.accountInfo() }.isFailure)
+            requests += drain(requestEvents)
+            callbacks += drain(callbackEvents)
             assertEquals(1, callbacks)
 
             mono += 1L
             assertTrue(runCatching { yt.accountInfo() }.isFailure)
+            requests += drain(requestEvents)
+            callbacks += drain(callbackEvents)
             assertEquals(2, callbacks)
         } finally {
+            requestEvents.close()
+            callbackEvents.close()
             http.close()
         }
     }

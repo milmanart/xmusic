@@ -162,7 +162,8 @@ internal class DesktopAccountRuntime(
                 yt.signedIn,
                 yt.premiumState,
                 connectUiFlow,
-            ) { _, _, _, _ -> Unit }.collect { refreshSnapshot() }
+                auth.sessionEpochFlow,
+            ) { _, _, _, _, _ -> Unit }.collect { refreshSnapshot() }
         }
         // Any QR sender operation runs on IO in FIFO order; stale tokens never publish after cancel/close.
         runtimeScope.launch {
