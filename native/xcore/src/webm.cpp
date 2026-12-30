@@ -105,12 +105,18 @@ bool timeline_ms_from_units(uint64_t units, uint64_t scale, int64_t* out) {
 template <typename Fn>
 bool for_children(const uint8_t* buf, size_t n, Fn fn, size_t* guard = nullptr, size_t max_guard = SIZE_MAX) {
     size_t p = 0;
+    bool seen_crc = false;
     while (p < n) {
         if (guard && ++(*guard) > max_guard) return false;
         ebml::Header eh;
         bool invalid = false;
         if (!ebml::read_header(buf + p, n - p, &eh, &invalid)) return !invalid && p == n;
         if (eh.size == ebml::kUnknownSize || p + eh.len + eh.size > n) return false;
+        // RFC 8794 section 11.3.1: CRC-32 must be the first child of its parent and appear only once.
+        if (eh.id == ebml::kCRC32) {
+            if (eh.size != 4 || p != 0 || seen_crc) return false;
+            seen_crc = true;
+        }
         if (!fn(eh.id, buf + p + eh.len, static_cast<size_t>(eh.size), eh.len)) return true;
         p += eh.len + static_cast<size_t>(eh.size);
     }
@@ -251,8 +257,12 @@ bool parse_cues(const uint8_t* b, size_t n, WebmHeader* h) {
         budget_bytes += bytes;
         return true;
     };
-    size_t top_guard = 0;
+    size_t direct_children = 0;
     if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s, int hl) {
+            if (!webm_cue_direct_child_charge(&direct_children)) {
+                ok = false;
+                return false;
+            }
             if (id != ebml::kCuePoint) return true;
             int64_t cb = 0;
             if (!webm_cue_element_bytes(hl, s, &cb) || !charge(cb)) {
@@ -331,7 +341,7 @@ bool parse_cues(const uint8_t* b, size_t n, WebmHeader* h) {
             c.cue_has_time = true;
             cl.push_back(c);
             return true;
-        }, &top_guard, kWebmMaxCueEntries) ||
+        }) ||
         !ok) {
         return false;
     }
@@ -357,16 +367,21 @@ namespace {
 
 class StoreScanIo : public WebmScanIo {
 public:
-    StoreScanIo(const ByteStore& store, int64_t* need_from, int64_t* need_to)
-        : store_(store), need_from_(need_from), need_to_(need_to) {}
-    int64_t size() const override { return store_.length(); }
+    StoreScanIo(const ByteStore& store, int64_t limit, int64_t* need_from, int64_t* need_to)
+        : store_(store),
+          limit_(limit < 0 || limit > store.length() ? store.length() : limit),
+          need_from_(need_from),
+          need_to_(need_to) {}
+    int64_t size() const override { return limit_; }
     int header(int64_t pos, ebml::Header* eh, int64_t* end_off) override {
-        const int64_t L = store_.length();
+        // M1/H1: header lookahead is bounded by the containing Segment and requests only the exact
+        // header bytes, never a 64 KiB expansion or bytes outside the scan limit.
+        const int64_t L = limit_;
         if (pos < 0 || pos >= L || !eh) return -1;
         uint8_t hb[12];
         const size_t n = static_cast<size_t>(std::min<int64_t>(12, L - pos));
         if (!store_.has(pos, pos + static_cast<int64_t>(n))) {
-            set_need(pos, pos + 12);
+            set_need(pos, pos + static_cast<int64_t>(n));
             return 0;
         }
         if (!store_.read(pos, hb, n)) return -1;
@@ -385,7 +400,7 @@ public:
         return 1;
     }
     int read(int64_t pos, uint8_t* dst, size_t n) override {
-        const int64_t L = store_.length();
+        const int64_t L = limit_;
         if (n == 0) return 1;
         if (pos < 0 || pos > L || static_cast<int64_t>(n) > L - pos) return -1;
         if (!store_.has(pos, pos + static_cast<int64_t>(n))) {
@@ -398,14 +413,21 @@ public:
 private:
     void set_need(int64_t pos, int64_t want_end) {
         if (!need_from_ || !need_to_) return;
-        const int64_t L = store_.length();
+        const int64_t L = limit_;
+        if (pos < 0) pos = 0;
+        if (pos >= L) {
+            *need_from_ = *need_to_ = 0;
+            return;
+        }
+        const int64_t end = std::min<int64_t>(L, std::max<int64_t>(pos + 1, want_end));
         int64_t a = pos;
-        auto g = store_.first_gap(pos, std::min<int64_t>(L, std::max<int64_t>(pos + 1, want_end)));
+        auto g = store_.first_gap(pos, end);
         if (g.first < g.second) a = g.first;
         *need_from_ = a;
-        *need_to_ = std::min<int64_t>(L, std::max<int64_t>(want_end, pos + kNeedChunk));
+        *need_to_ = end;
     }
     const ByteStore& store_;
+    const int64_t limit_;
     int64_t* need_from_;
     int64_t* need_to_;
 };
@@ -530,7 +552,7 @@ WebmScanResult webm_cluster_geometry(WebmScanIo& io, int64_t cluster_off, int64_
 WebmScanResult webm_store_find_next_cluster(const ByteStore& store, int64_t from, int64_t limit, int64_t* found,
                                             int64_t* need_from, int64_t* need_to) {
     int64_t nf = 0, nt = 0;
-    StoreScanIo io(store, &nf, &nt);
+    StoreScanIo io(store, limit, &nf, &nt);
     int guard = 0;
     WebmScanResult r = webm_find_next_cluster(io, from, limit, &guard, 200000, found);
     if (r == WebmScanResult::NeedBytes) {
@@ -543,7 +565,7 @@ WebmScanResult webm_store_find_next_cluster(const ByteStore& store, int64_t from
 WebmScanResult webm_store_cluster_geometry(const ByteStore& store, int64_t cluster_off, int64_t limit,
                                            WebmClusterGeometry* out, int64_t* need_from, int64_t* need_to) {
     int64_t nf = 0, nt = 0;
-    StoreScanIo io(store, &nf, &nt);
+    StoreScanIo io(store, limit, &nf, &nt);
     int guard = 0;
     WebmScanResult r = webm_cluster_geometry(io, cluster_off, limit, &guard, 200000, out);
     if (r == WebmScanResult::NeedBytes) {
@@ -616,42 +638,42 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
     uint8_t hb[12];
     std::vector<uint8_t> body;
 
-    // Reads an element header at pos: 1 = ok, 0 = bytes missing, -1 = invalid.
-    auto header_at = [&](int64_t pos, ebml::Header* eh) -> int {
-        if (pos >= L) return -1;
-        size_t n = static_cast<size_t>(std::min<int64_t>(sizeof(hb), L - pos));
+    // Reads an element header at pos within [0, limit): 1 = ok, 0 = bytes missing, -1 = invalid.
+    auto header_at = [&](int64_t pos, ebml::Header* eh, int64_t limit) -> int {
+        if (pos < 0 || pos >= limit) return -1;
+        size_t n = static_cast<size_t>(std::min<int64_t>(sizeof(hb), limit - pos));
         if (!store.read(pos, hb, n)) {
             *need_from = pos;
-            *need_to = std::min(L, pos + kNeedChunk);
+            *need_to = std::min(limit, pos + kNeedChunk);
             return 0;
         }
         bool invalid = false;
         if (!ebml::read_header(hb, n, eh, &invalid)) return -1;
         return 1;
     };
-    // Loads the payload of the element at pos into `body`.
-    auto load_body = [&](int64_t pos, const ebml::Header& eh) -> int {
+    // Loads the payload of the element at pos into `body` within [0, limit).
+    auto load_body = [&](int64_t pos, const ebml::Header& eh, int64_t limit) -> int {
         int64_t a = pos + eh.len;
         int64_t b = a + static_cast<int64_t>(eh.size);
-        if (eh.size == ebml::kUnknownSize || b > L) return -1;
+        if (eh.size == ebml::kUnknownSize || b > limit) return -1;
         body.resize(static_cast<size_t>(b - a));
         if (!store.read(a, body.data(), body.size())) {
             *need_from = pos;
-            *need_to = std::min(L, std::max(b, pos + kNeedChunk));
+            *need_to = std::min(limit, std::max(b, pos + kNeedChunk));
             return 0;
         }
         return 1;
     };
 
     ebml::Header eh;
-    int r = header_at(0, &eh);
+    int r = header_at(0, &eh, L);
     if (r <= 0) return r == 0 ? ParseResult::NeedBytes : (*error = "not EBML", ParseResult::Error);
     if (eh.id != ebml::kEBML || eh.size == ebml::kUnknownSize) {
         *error = "not EBML";
         return ParseResult::Error;
     }
     int64_t pos = eh.len + static_cast<int64_t>(eh.size);
-    r = header_at(pos, &eh);
+    r = header_at(pos, &eh, L);
     if (r <= 0) return r == 0 ? ParseResult::NeedBytes : (*error = "no Segment", ParseResult::Error);
     if (eh.id != ebml::kSegment) {
         *error = "no Segment";
@@ -663,7 +685,7 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
     int cues_elements = 0;
 
     while (pos < h.segment_end) {
-        r = header_at(pos, &eh);
+        r = header_at(pos, &eh, h.segment_end);
         if (r == 0) return ParseResult::NeedBytes;
         if (r < 0) {
             *error = "bad element";
@@ -682,7 +704,7 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
             return ParseResult::Error;
         }
         if (eh.id == ebml::kSeekHead || eh.id == ebml::kInfo || eh.id == ebml::kTracks || eh.id == ebml::kCues) {
-            r = load_body(pos, eh);
+            r = load_body(pos, eh, h.segment_end);
             if (r == 0) return ParseResult::NeedBytes;
             if (r < 0) {
                 *error = "truncated header element";
@@ -732,14 +754,14 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
             *error = "SeekHead Cues target is not a post-cluster Cues element";
             return ParseResult::Error;
         }
-        r = header_at(h.cues_pos, &eh);
+        r = header_at(h.cues_pos, &eh, h.segment_end);
         if (r == 0) return ParseResult::NeedBytes;
         if (r < 0 || eh.id != ebml::kCues || eh.size == ebml::kUnknownSize ||
             static_cast<int64_t>(eh.size) > kWebmMaxCuesBytes) {
             *error = "SeekHead Cues target is not Cues";
             return ParseResult::Error;
         }
-        r = load_body(h.cues_pos, eh);
+        r = load_body(h.cues_pos, eh, h.segment_end);
         if (r == 0) return ParseResult::NeedBytes;
         if (r < 0) {
             *error = "truncated Cues";
@@ -1025,12 +1047,7 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
             rel_off += fsz[i];
         }
         if (discard_ns > 0) {
-            const long double tf = static_cast<long double>(discard_ns) * 48000.0L / 1.0e9L;
-            if (!std::isfinite(static_cast<double>(tf)) || tf < 0.0L || tf > 5760.0L) return reject();
-            const int64_t trim = static_cast<int64_t>(std::llround(tf));
-            if (trim > 5760) return reject();
-            tmp[frame_count - 1].trim_end =
-                static_cast<int32_t>(std::min<int64_t>(trim, tmp[frame_count - 1].frames));
+            if (!webm_distribute_discard_padding(tmp, frame_count, discard_ns)) return reject();
         }
         for (size_t i = 0; i < frame_count; ++i) packets.push_back(tmp[i]);
         packet_meta_bytes += add_meta;

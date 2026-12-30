@@ -706,6 +706,10 @@ size_t Track::cluster_for_sample_locked(int64_t s) const {
         if (cluster_start_locked(mid) <= s) lo = mid;
         else hi = mid;
     }
+    // H2: provisional starts of short Opus clusters can tie around pre-skip. Always choose the first
+    // physical cluster among equal starts so initial fetch, retention and offload lookup agree.
+    const int64_t sel_start = cluster_start_locked(lo);
+    while (lo > 0 && cluster_start_locked(lo - 1) == sel_start) --lo;
     return lo;
 }
 
@@ -1045,8 +1049,10 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
         }
     }
     if (kind_.load(std::memory_order_acquire) == kKindMp4) return next_fetch_mp4_locked(max_len, from, to);
-    // H10/M8: structural cluster/cue discovery may need a bounded header read beyond the audio preload
-    // boundary (e.g. the next cluster header that terminates an unknown-size cluster, or trailing metadata).
+    // H10/M8/H1: only the bounded structural bytes required by the active decoder boundary (e.g. the
+    // next cluster header that terminates an unknown-size cluster, or trailing metadata) may be requested
+    // outside the audio preload window. Cue validation is opportunistic on fed bytes and never pulls
+    // unrelated future clusters ahead of audio.
     auto emit_webm_need = [&](int64_t& nf, int64_t& nt) -> bool {
         if (nt <= nf) return false;
         const int64_t Lseg = h_.segment_end > 0 ? std::min<int64_t>(L, h_.segment_end) : L;
@@ -1067,11 +1073,6 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
         nf = nt = 0;
         return false;
     };
-    if (emit_webm_need(webm_scan_need_from_, webm_scan_need_to_)) return true;
-    if (h_.have_cues && !h_.cues_physical_validated &&
-        emit_webm_need(webm_cue_val_need_from_, webm_cue_val_need_to_)) {
-        return true;
-    }
     if (h_.clusters.empty()) return false;
     const int64_t P = playhead.load(std::memory_order_relaxed);
     // H10/M8: initial playback must fetch the physical first cluster even when short Opus clusters share
@@ -1089,10 +1090,15 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
             until = kMaxFrames24h;
         }
         size_t cj = cluster_for_sample_locked(until);
+        // The limit endpoint still covers every following cluster whose (possibly provisional) start is
+        // inside the window, including tied short clusters around pre-skip.
+        while (cj + 1 < h_.clusters.size() && cluster_start_locked(cj + 1) <= until) ++cj;
         if (cj + 1 < h_.clusters.size()) limit_end = std::min(limit_end, h_.clusters[cj + 1].offset);
     }
     auto g = bytes_.first_gap(start, limit_end);
     if (g.first < g.second) return emit(g);
+    // The in-window audio is resident: now service a bounded active-boundary structural header request.
+    if (emit_webm_need(webm_scan_need_from_, webm_scan_need_to_)) return true;
     if (lim_ms > 0) return false;
     // Everything from the playhead on is here: fill in the beginning (whole song in RAM, a few MB).
     int64_t back_from = long_stream ? h_.clusters[cluster_for_sample_locked(std::max<int64_t>(0, P - kLongWindowBehind))].offset : 0;
@@ -1660,6 +1666,7 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
         }
         opus_decoder_ctl(dec_, OPUS_RESET_STATE);
         dec_valid_ = true;
+        dec_has_output_ = false;
         dec_cluster_ = ci;
         dec_packet_ = pi;
         const auto& pk0 = h_.clusters[ci].packets;
@@ -1719,12 +1726,26 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
             }
         }
         int64_t s = pk.start;
-        if (std::llabs(s - dec_next_) <= 48) s = dec_next_;
+        if (!dec_has_output_) {
+            // H3: an unfillable leading/gap interval must terminate instead of re-decoding the same
+            // packets forever; tiny <= 48-sample offsets snap onto the requested continuation.
+            if (s > need + 48) {
+                mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
+                return false;
+            }
+            if (s > need) s = need;
+        } else if (std::llabs(s - dec_next_) <= 48) {
+            s = dec_next_;
+        } else if (s > dec_next_ + 48) {
+            mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
+            return false;
+        }
         int64_t keep = std::max<int64_t>(0, n - pk.trim_end);
         int64_t ws = std::max<int64_t>(s, std::max<int64_t>(discard_until_, 0));
         if (ws < s + keep) orig.write(ws, pcm_.data() + (ws - s) * 2, s + keep - ws);
         dec_next_ = s + n;
-        webm_last_packet_end_ = s + keep;
+        dec_has_output_ = true;
+        if (keep > 0) webm_last_packet_end_ = std::max(webm_last_packet_end_, s + keep);
         ++dec_packet_;
         ++done;
 
@@ -1765,7 +1786,15 @@ int64_t Track::host_decode(int64_t from, int64_t to, int max_packets) {
     int64_t end = end_samples.load(std::memory_order_acquire);
     if (from >= end) return to;
     // decode_some stops by itself when the needed bytes are missing (it never writes silence over a hole).
-    while (decode_some(from, to, max_packets)) {
+    // H3: also require forward progress of the first missing sample so a pathological stream can never make
+    // this host loop spin forever (terminal gap errors are published by decode_some).
+    int64_t prev_miss = orig.first_missing(from, std::min(to, end));
+    for (;;) {
+        const bool worked = decode_some(from, to, max_packets);
+        end = end_samples.load(std::memory_order_acquire);
+        const int64_t miss = orig.first_missing(from, std::min(to, end));
+        if (from >= end || !worked || miss <= prev_miss) break;
+        prev_miss = miss;
     }
     end = end_samples.load(std::memory_order_acquire);  // may have become exact while decoding
     if (from >= end) return to;
@@ -1802,9 +1831,44 @@ void Track::evict(int64_t cursor) {
             return;
         }
         if (h_.clusters.empty()) return;
+        const int64_t L = bytes_.length();
         int64_t a = h_.clusters[cluster_for_sample_locked(std::max<int64_t>(0, cursor - kLongWindowBehind))].offset;
         size_t cj = cluster_for_sample_locked(cursor + kLongWindowAhead);
-        int64_t b = cj + 1 < h_.clusters.size() ? h_.clusters[cj + 1].offset : bytes_.length();
+        int64_t b = cj + 1 < h_.clusters.size() ? h_.clusters[cj + 1].offset : L;
+        auto cluster_span_end = [&](size_t i) -> int64_t {
+            const Cluster& c = h_.clusters[i];
+            if (c.end > c.offset) return std::min(L, c.end);
+            if (i + 1 < h_.clusters.size()) return std::min(L, h_.clusters[i + 1].offset);
+            return h_.segment_end > 0 ? std::min(L, h_.segment_end) : L;
+        };
+        auto include = [&](int64_t x, int64_t y) {
+            if (x < 0) x = 0;
+            if (y > L) y = L;
+            if (y <= x || (x >= a && y <= b)) return;
+            const int64_t na = std::min(a, x);
+            const int64_t nb = std::max(b, y);
+            if (fits_pages_locked(na, nb)) {
+                a = na;
+                b = nb;
+                return;
+            }
+            // Preserve a partially fetched active cluster even when the broad look-ahead span does not fit.
+            if (x < a) {
+                a = x;
+                if (b > a && b - a > kMaxResidentBytes) b = a + kMaxResidentBytes;
+            } else if (y - a <= kMaxResidentBytes) {
+                b = y;
+            }
+        };
+        if (dec_valid_ && dec_cluster_ < h_.clusters.size()) {
+            include(h_.clusters[dec_cluster_].offset, cluster_span_end(dec_cluster_));
+        }
+        int64_t P = playhead.load(std::memory_order_relaxed);
+        if (P < 0) P = 0;
+        if (P > kMaxFrames24h) P = kMaxFrames24h;
+        const size_t fetch_ci = P <= kFetchBack ? 0 : cluster_for_sample_locked(P - kFetchBack);
+        if (fetch_ci < h_.clusters.size()) include(h_.clusters[fetch_ci].offset, cluster_span_end(fetch_ci));
+        if (webm_scan_need_to_ > webm_scan_need_from_) include(webm_scan_need_from_, webm_scan_need_to_);
         bytes_.evict_outside(a, b);  // never drops page 0 (header)
     }
 }

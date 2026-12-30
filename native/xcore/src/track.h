@@ -212,6 +212,7 @@ private:
     // decoder state (decoder thread, under mu_)
     OpusDecoder* dec_ = nullptr;
     bool dec_valid_ = false;
+    bool dec_has_output_ = false;
     size_t dec_cluster_ = 0;
     size_t dec_packet_ = 0;
     int64_t dec_next_ = 0;

@@ -18,6 +18,7 @@ struct Mp4Options {
     bool with_sidx = false;
     bool sidx_v1 = false;
     bool sidx_leading_free = false;
+    bool sidx_skip_empty_fragments = false;
     bool sidx_grouped = false;
     bool sidx_partial = false;
     bool sidx_understated = false;
@@ -885,8 +886,16 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
         if (opt.sidx_leading_free) sidx_free = box("free", std::vector<uint8_t>(32, 0));
         const int64_t ept = opt.tfdt_bias;
         const int64_t frag_pad_box = opt.leading_fragment_padding > 0 ? opt.leading_fragment_padding + 8 : 0;
+        int64_t skipped_empty_bytes = 0;
+        if (opt.sidx_skip_empty_fragments) {
+            for (const auto& fd : frags) {
+                if (fd.duration != 0) break;
+                skipped_empty_bytes += fd.total_size;
+            }
+        }
         const int64_t first_off = static_cast<int64_t>(sidx_free.size()) +
-                                  static_cast<int64_t>(opt.leading_free_boxes) * 8 + frag_pad_box;
+                                  static_cast<int64_t>(opt.leading_free_boxes) * 8 + frag_pad_box +
+                                  skipped_empty_bytes;
         struct Ref { uint32_t size; int64_t dur; };
         std::vector<Ref> refs;
         if (opt.sidx_grouped) {
@@ -898,6 +907,7 @@ inline std::vector<uint8_t> build_mp4(const AacFixture& f, const Mp4Options& opt
             if (!frags.empty()) refs.push_back({static_cast<uint32_t>(frags[0].total_size), frags[0].duration});
         } else {
             for (const auto& fd : frags) {
+                if (opt.sidx_skip_empty_fragments && fd.duration == 0) continue;
                 int64_t dur = opt.sidx_understated ? 1 : fd.duration;
                 refs.push_back({static_cast<uint32_t>(fd.total_size), dur});
             }

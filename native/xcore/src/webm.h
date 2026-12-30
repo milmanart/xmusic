@@ -138,6 +138,7 @@ enum class ParseResult { Done, NeedBytes, Error };
 
 // H10/H11 shared bounded cue limits (probe and playback use the same aggregate budgets).
 constexpr size_t kWebmMaxCueEntries = 32768;
+constexpr size_t kWebmMaxCueDirectChildren = kWebmMaxCueEntries;
 constexpr int64_t kWebmMaxCueMetadataBytes = 1ll << 20;
 constexpr int64_t kWebmMaxCuesBytes = 4ll << 20;
 
@@ -145,6 +146,34 @@ constexpr int64_t kWebmMaxCuesBytes = 4ll << 20;
 inline bool webm_cue_element_bytes(int header_len, uint64_t payload_size, int64_t* out) {
     if (!out || header_len <= 0 || payload_size > static_cast<uint64_t>(INT64_MAX - header_len)) return false;
     *out = static_cast<int64_t>(header_len) + static_cast<int64_t>(payload_size);
+    return true;
+}
+
+// H10/H11/M2: playback and probe share one limit over all direct Cues children (CuePoint plus skipped
+// siblings such as Void/CRC) so mixed Cues bodies have identical acceptance.
+inline bool webm_cue_direct_child_charge(size_t* count) {
+    if (!count || *count >= kWebmMaxCueDirectChildren) return false;
+    ++*count;
+    return true;
+}
+
+// RFC 9559 section 5.1.3.5.7: positive DiscardPadding trims the complete Block. Distribute the rounded
+// duration backwards from the final laced packet so every packet carries its own trim_end and a fully
+// trimmed trailing packet does not advance the presented endpoint.
+inline bool webm_distribute_discard_padding(OpusPacket* packets, size_t count, int64_t discard_ns) {
+    if (!packets || count == 0) return false;
+    if (discard_ns <= 0) return true;
+    const long double tf = static_cast<long double>(discard_ns) * 48000.0L / 1.0e9L;
+    if (!std::isfinite(static_cast<double>(tf)) || tf < 0.0L || tf > 1.0e12L) return false;
+    int64_t trim = static_cast<int64_t>(std::llround(tf));
+    if (trim < 0) return false;
+    for (size_t i = count; i > 0 && trim > 0; --i) {
+        OpusPacket& pk = packets[i - 1];
+        const int64_t avail = pk.frames > 0 ? static_cast<int64_t>(pk.frames) : 0;
+        const int64_t take = trim < avail ? trim : avail;
+        pk.trim_end = static_cast<int32_t>(take);
+        trim -= take;
+    }
     return true;
 }
 

@@ -189,6 +189,13 @@ bool probe_finite_in_timeline_ms(long double ms) {
     return std::isfinite(static_cast<double>(ms)) && ms >= 0.0L &&
            ms <= static_cast<long double>(kProbeTimelineMsMax);
 }
+// RFC 8794 section 11.3.1: CRC-32 must be the first child of its parent and appear only once.
+bool probe_crc_child_ok(uint32_t id, uint64_t payload_size, size_t child_index, bool* seen_crc) {
+    if (id != 0xBFu) return true;
+    if (!seen_crc || payload_size != 4 || child_index != 0 || *seen_crc) return false;
+    *seen_crc = true;
+    return true;
+}
 
 bool add_i64(int64_t a, int64_t b, int64_t* out) {
     if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
@@ -533,6 +540,8 @@ bool probe_read_body(ProbeIo& io, int64_t off, int64_t len, int64_t max_len, std
 
 bool probe_parse_info(const std::vector<uint8_t>& body, WebmHeader* wh) {
     size_t p = 0;
+    size_t child_index = 0;
+    bool seen_crc = false;
     bool have_duration = false;
     double duration_units = 0.0;
     uint64_t scale = 1000000;
@@ -545,6 +554,7 @@ bool probe_parse_info(const std::vector<uint8_t>& body, WebmHeader* wh) {
             eh.size > body.size() - p - eh.len) {
             return false;
         }
+        if (!probe_crc_child_ok(eh.id, eh.size, child_index, &seen_crc)) return false;
         const size_t end = p + eh.len + static_cast<size_t>(eh.size);
         if (eh.id == ebml::kTimecodeScale) {
             if (eh.size == 0 || eh.size > 8) return false;
@@ -559,6 +569,7 @@ bool probe_parse_info(const std::vector<uint8_t>& body, WebmHeader* wh) {
             have_duration = true;
         }
         p = end;
+        ++child_index;
     }
     wh->timecode_scale = scale;
     if (have_duration) {
@@ -575,6 +586,8 @@ bool probe_parse_info(const std::vector<uint8_t>& body, WebmHeader* wh) {
 
 bool probe_parse_tracks(const std::vector<uint8_t>& body, WebmHeader* wh, int* rc) {
     size_t p = 0;
+    size_t outer_index = 0;
+    bool outer_seen_crc = false;
     int track_count = 0;
     const size_t entries_pos = p;
     while (p < body.size()) {
@@ -586,6 +599,10 @@ bool probe_parse_tracks(const std::vector<uint8_t>& body, WebmHeader* wh, int* r
             *rc = kProbeInvalid;
             return false;
         }
+        if (!probe_crc_child_ok(th.id, th.size, outer_index, &outer_seen_crc)) {
+            *rc = kProbeInvalid;
+            return false;
+        }
         const size_t tend = p + th.len + static_cast<size_t>(th.size);
         if (th.id == ebml::kTrackEntry) {
             ++track_count;
@@ -594,12 +611,18 @@ bool probe_parse_tracks(const std::vector<uint8_t>& body, WebmHeader* wh, int* r
             const uint8_t* priv = nullptr;
             size_t priv_n = 0;
             size_t q = p + th.len;
+            size_t child_index = 0;
+            bool seen_crc = false;
             while (q < tend) {
                 ebml::Header ch{};
                 bool cinv = false;
                 if (!ebml::read_header(body.data() + q, tend - q, &ch, &cinv) || cinv ||
                     ch.size == ebml::kUnknownSize || ch.len > tend - q ||
                     ch.size > tend - q - ch.len) {
+                    *rc = kProbeInvalid;
+                    return false;
+                }
+                if (!probe_crc_child_ok(ch.id, ch.size, child_index, &seen_crc)) {
                     *rc = kProbeInvalid;
                     return false;
                 }
@@ -618,6 +641,7 @@ bool probe_parse_tracks(const std::vector<uint8_t>& body, WebmHeader* wh, int* r
                     delay = ebml::read_uint(body.data() + q + ch.len, static_cast<size_t>(ch.size));
                 }
                 q = cend;
+                ++child_index;
             }
             while (!codec.empty() && codec.back() == '\0') codec.pop_back();
             if (type != 2 || codec != "A_OPUS") {
@@ -649,6 +673,7 @@ bool probe_parse_tracks(const std::vector<uint8_t>& body, WebmHeader* wh, int* r
             wh->codec_delay_ns = static_cast<int64_t>(delay);
         }
         p = tend;
+        ++outer_index;
     }
     (void)entries_pos;
     if (track_count != 1) {
@@ -847,6 +872,7 @@ bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, siz
     int64_t start = sample_start(units, samples_per_unit, wh.pre_skip, first_nb);
     if (start < -kProbeFrames24h || start > kProbeFrames24h * 2) return false;
     size_t rel_off = static_cast<size_t>(first_ptr - buf_base);
+    const size_t packet_start = packets->size();
     for (size_t i = 0; i < frame_count; ++i) {
         if (fsz[i] == 0 || fsz[i] > (1u << 20)) return false;
         const uint8_t* fp = body + bp;
@@ -870,11 +896,7 @@ bool probe_parse_cluster_block(const uint8_t* buf_base, const uint8_t* body, siz
     }
     if (discard_ns > 0) {
         if (discard_ns > kProbeTimelineMsMax * 1000000LL) return false;
-        const long double tf = static_cast<long double>(discard_ns) * 48000.0L / 1.0e9L;
-        if (!std::isfinite(static_cast<double>(tf)) || tf < 0.0L || tf > 5760.0L) return false;
-        int64_t trim = static_cast<int64_t>(std::llround(tf));
-        if (trim > 5760) return false;
-        packets->back().trim_end = static_cast<int32_t>(std::min<int64_t>(trim, packets->back().frames));
+        if (!webm_distribute_discard_padding(packets->data() + packet_start, frame_count, discard_ns)) return false;
     }
     *packet_meta_bytes += add_meta;
     return true;
@@ -894,6 +916,7 @@ bool probe_cue_charge(size_t* entries, int64_t* meta_bytes, int64_t bytes) {
     *meta_bytes += bytes;
     return true;
 }
+
 
 bool probe_read_ebml_strict(const uint8_t* body, size_t pos, size_t limit, ebml::Header* h) {
     if (!body || !h || pos >= limit) return false;
@@ -929,11 +952,20 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
     ProbeCueScratchNote cue_note{base_scratch_bytes, points};
     const uint64_t seg_len = static_cast<uint64_t>(segment_end - segment_data);
     size_t p = 0;
-    size_t skipped = 0;
+    size_t direct_children = 0;
+    bool direct_seen_crc = false;
     while (p < n) {
         probe_metric_op();
         ebml::Header ph{};
         if (!probe_read_ebml_strict(body, p, n, &ph)) {
+            *rc = kProbeInvalid;
+            return false;
+        }
+        if (!probe_crc_child_ok(ph.id, ph.size, static_cast<size_t>(p), &direct_seen_crc)) {
+            *rc = kProbeInvalid;
+            return false;
+        }
+        if (!webm_cue_direct_child_charge(&direct_children)) {
             *rc = kProbeInvalid;
             return false;
         }
@@ -953,6 +985,7 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
             uint64_t raw_time = 0;
             bool have_time = false;
             size_t q_guard = 0;
+            bool q_seen_crc = false;
             while (q < pend) {
                 if (++q_guard > kProbeMaxCueEntries) {
                     *rc = kProbeInvalid;
@@ -965,6 +998,11 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
                     return false;
                 }
                 const size_t cend = q + static_cast<size_t>(ch.len) + static_cast<size_t>(ch.size);
+                if (!probe_crc_child_ok(ch.id, ch.size, static_cast<size_t>(q - (p + static_cast<size_t>(ph.len))),
+                                        &q_seen_crc)) {
+                    *rc = kProbeInvalid;
+                    return false;
+                }
                 if (ch.id == 0xB3) {  // CueTime
                     if (++cue_times > 1 || ch.size < 1 || ch.size > 8) {
                         *rc = kProbeInvalid;
@@ -997,6 +1035,7 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
                     size_t r = q + static_cast<size_t>(ch.len);
                     const size_t rend = cend;
                     size_t r_guard = 0;
+                    bool r_seen_crc = false;
                     while (r < rend) {
                         if (++r_guard > kProbeMaxCueEntries) {
                             *rc = kProbeInvalid;
@@ -1009,6 +1048,11 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
                             return false;
                         }
                         const size_t send = r + static_cast<size_t>(sh.len) + static_cast<size_t>(sh.size);
+                        if (!probe_crc_child_ok(sh.id, sh.size, static_cast<size_t>(r - (q + static_cast<size_t>(ch.len))),
+                                                &r_seen_crc)) {
+                            *rc = kProbeInvalid;
+                            return false;
+                        }
                         if (sh.id == 0xF1) {  // CueClusterPosition
                             if (++pos_count > 1 || sh.size < 1 || sh.size > 8) {
                                 *rc = kProbeInvalid;
@@ -1040,11 +1084,6 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
             points->push_back(ProbeCuePoint{cluster_pos, raw_time, have_time});
             probe_metric_bytes(base_scratch_bytes +
                                static_cast<int64_t>(points->capacity() * sizeof(ProbeCuePoint)));
-        } else {
-            if (++skipped > kProbeMaxCueEntries) {
-                *rc = kProbeInvalid;
-                return false;
-            }
         }
         p = pend;
     }
@@ -1059,6 +1098,7 @@ bool probe_parse_seekhead_body(const uint8_t* body, size_t n, bool* have_cues_po
     }
     size_t p = 0;
     size_t guard = 0;
+    bool outer_seen_crc = false;
     while (p < n) {
         probe_metric_op();
         if (++guard > kProbeMaxCueEntries) {
@@ -1071,10 +1111,15 @@ bool probe_parse_seekhead_body(const uint8_t* body, size_t n, bool* have_cues_po
             return false;
         }
         const size_t eend = p + static_cast<size_t>(eh.len) + static_cast<size_t>(eh.size);
+        if (!probe_crc_child_ok(eh.id, eh.size, static_cast<size_t>(p), &outer_seen_crc)) {
+            *rc = kProbeInvalid;
+            return false;
+        }
         if (eh.id == 0x4DBB) {  // Seek
             size_t q = p + static_cast<size_t>(eh.len);
             uint64_t sid = 0, spos = 0;
             bool have_id = false, have_pos = false;
+            bool inner_seen_crc = false;
             while (q < eend) {
                 probe_metric_op();
                 ebml::Header sh{};
@@ -1083,6 +1128,11 @@ bool probe_parse_seekhead_body(const uint8_t* body, size_t n, bool* have_cues_po
                     return false;
                 }
                 const size_t send = q + static_cast<size_t>(sh.len) + static_cast<size_t>(sh.size);
+                if (!probe_crc_child_ok(sh.id, sh.size, static_cast<size_t>(q - (p + static_cast<size_t>(eh.len))),
+                                        &inner_seen_crc)) {
+                    *rc = kProbeInvalid;
+                    return false;
+                }
                 if (sh.id == 0x53AB) {  // SeekID
                     if (have_id || sh.size < 1 || sh.size > 4) {
                         *rc = kProbeInvalid;
@@ -1155,6 +1205,8 @@ bool probe_parse_cluster_strict(const uint8_t* buf, size_t n, int64_t file_off, 
     bool have_tc = false;
     int child_guard = 0;
     size_t q = static_cast<size_t>(ch.len);
+    const size_t pay_start = q;
+    bool seen_crc = false;
     std::vector<OpusPacket> packets;
     auto note_packet_scratch = [&]() {
         packet_capacity_slots = packets.capacity();
@@ -1187,6 +1239,10 @@ bool probe_parse_cluster_strict(const uint8_t* buf, size_t n, int64_t file_off, 
         const size_t body = q + static_cast<size_t>(eh.len);
         const size_t blen = static_cast<size_t>(eh.size);
         const size_t eend = body + blen;
+        if (!probe_crc_child_ok(eh.id, eh.size, q - pay_start, &seen_crc)) {
+            *rc = kProbeInvalid;
+            return false;
+        }
         if (eh.id == ebml::kTimecode) {
             if (have_tc || blen < 1 || blen > 8) {
                 *rc = kProbeInvalid;
@@ -1216,6 +1272,7 @@ bool probe_parse_cluster_strict(const uint8_t* buf, size_t n, int64_t file_off, 
             int64_t discard_ns = 0;
             size_t r = body;
             int gc = 0;
+            bool group_seen_crc = false;
             while (r < eend) {
                 if (++gc > 1024) {
                     *rc = kProbeInvalid;
@@ -1226,6 +1283,10 @@ bool probe_parse_cluster_strict(const uint8_t* buf, size_t n, int64_t file_off, 
                 if (!ebml::read_header(buf + r, eend - r, &sub, &sinv) || sinv || sub.id == 0 || sub.len <= 0 ||
                     sub.size == ebml::kUnknownSize || static_cast<size_t>(sub.len) > eend - r ||
                     sub.size > eend - r - static_cast<size_t>(sub.len)) {
+                    *rc = kProbeInvalid;
+                    return false;
+                }
+                if (!probe_crc_child_ok(sub.id, sub.size, r - body, &group_seen_crc)) {
                     *rc = kProbeInvalid;
                     return false;
                 }
