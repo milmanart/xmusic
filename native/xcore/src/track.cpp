@@ -971,6 +971,9 @@ void Track::try_header_locked() {
     webm_endpoint_pending_ = false;
     webm_trim_pending_ = false;
     webm_presented_end_ = 0;
+    webm_trim_offset_ = 0;
+    webm_seq_active_ = false;
+    webm_seq_need_ = 0;
     if (h_.have_cues && !h_.cues_physical_validated) validate_webm_cues_locked();
     int64_t dur_ms = h_.duration_ms();
     if (dur_ms <= 0 && h_.have_cues && !h_.clusters.empty()) {
@@ -1221,11 +1224,86 @@ bool Track::discover_next_webm_cluster_locked() {
     return true;
 }
 
+bool Track::webm_try_parse_cluster_locked(size_t i) {
+    if (i >= h_.clusters.size()) return false;
+    Cluster& c = h_.clusters[i];
+    if (c.parsed) return true;
+    if (c.end <= c.offset || c.end > h_.segment_end) return false;
+    if (!bytes_.has(c.offset, c.end)) return false;
+    return ensure_parsed_locked(i);
+}
+
+namespace {
+int64_t webm_packet_keep(const OpusPacket& pk) {
+    return std::max<int64_t>(0, static_cast<int64_t>(pk.frames) - pk.trim_end);
+}
+int64_t webm_packet_trim_shift(const OpusPacket& pk) {
+    if (webm_packet_keep(pk) <= 0) return 0;
+    return (pk.trim_end > 0 && pk.trim_end <= 48) ? pk.trim_end : 0;
+}
+}  // namespace
+
+void Track::webm_prefix_offset_locked(size_t ci, size_t pi, int64_t* offset) {
+    int64_t sum = 0;
+    bool lead_seen = false;
+    auto account = [&](const OpusPacket& pk) {
+        if (webm_packet_keep(pk) <= 0) return;
+        if (!lead_seen) {
+            lead_seen = true;
+            // A small positive leading timestamp snaps onto sample 0, shifting the presentation
+            // timeline earlier by that amount; negative pre-skip starts are clipped instead.
+            if (pk.start > 0 && pk.start <= 48) sum += pk.start;
+        }
+        sum += webm_packet_trim_shift(pk);
+    };
+    const size_t upto = std::min(ci, h_.clusters.size());
+    for (size_t j = 0; j < upto; ++j) {
+        if (!webm_try_parse_cluster_locked(j)) continue;
+        for (const auto& pk : h_.clusters[j].packets) account(pk);
+    }
+    if (ci < h_.clusters.size() && webm_try_parse_cluster_locked(ci)) {
+        const auto& pk = h_.clusters[ci].packets;
+        const size_t lim = std::min(pi, pk.size());
+        for (size_t k = 0; k < lim; ++k) account(pk[k]);
+    }
+    if (offset) *offset = sum;
+}
+
+bool Track::webm_compute_exact_end_locked(int64_t* exact) {
+    if (!exact || h_.clusters.empty()) return false;
+    for (size_t rev = 0; rev < h_.clusters.size(); ++rev) {
+        const size_t ci = h_.clusters.size() - 1 - rev;
+        if (!webm_try_parse_cluster_locked(ci)) return false;
+        const auto& pk = h_.clusters[ci].packets;
+        for (size_t k = pk.size(); k > 0; --k) {
+            const OpusPacket& p = pk[k - 1];
+            const int64_t keep = webm_packet_keep(p);
+            if (keep <= 0) continue;  // trailing discarded packet / empty (video-only) cluster
+            int64_t off = 0;
+            webm_prefix_offset_locked(ci, k - 1, &off);
+            const int64_t end = p.start - off + keep;
+            if (end <= 0) return false;
+            *exact = end;
+            return true;
+        }
+    }
+    return false;
+}
+
 void Track::publish_webm_exact_end_locked() {
     webm_endpoint_pending_ = false;
     if (exact_end_) return;
+    int64_t computed = 0;
+    int64_t exact = 0;
+    if (webm_compute_exact_end_locked(&computed)) {
+        exact = computed;
+    } else if (webm_last_packet_end_ > 0) {
+        exact = webm_last_packet_end_;
+    } else {
+        return;  // no presented packet discovered yet; never publish a bogus 1-sample endpoint
+    }
     exact_end_ = true;
-    const int64_t exact = std::max<int64_t>(1, webm_last_packet_end_);
+    exact = std::max<int64_t>(1, exact);
     end_samples.store(exact, std::memory_order_release);
     orig.set_end(exact);
     inst.set_end(exact);
@@ -1499,18 +1577,49 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
         if (!track_checked_add(lim_ms > 0 ? lim_frames : P, lim_ms > 0 ? 0 : kLongWindowAhead, &until)) {
             until = kMaxFrames24h;
         }
+        // H4: without Cues the cluster list is discovered incrementally. Parse/discover only resident
+        // clusters up to (and one past) the preload limit, then bound fetch requests to the discovered
+        // frontier so an uncued stream never downloads past its preload window.
+        if (!h_.have_cues) {
+            for (int guard = 0; guard < 8192; ++guard) {
+                if (h_.clusters.empty()) break;
+                const size_t last = h_.clusters.size() - 1;
+                if (cluster_start_locked(last) > until) break;
+                if (!h_.clusters[last].parsed && !ensure_parsed_locked(last)) break;
+                if (webm_no_more_clusters_) break;
+                if (h_.clusters[last].end >= h_.segment_end) {
+                    webm_no_more_clusters_ = true;
+                    break;
+                }
+                const size_t before = h_.clusters.size();
+                if (!discover_next_webm_cluster_locked()) break;
+                if (h_.clusters.size() == before) break;
+            }
+        }
         size_t cj = cluster_for_sample_locked(until);
         // The limit endpoint still covers every following cluster whose (possibly provisional) start is
         // inside the window, including tied short clusters around pre-skip.
         while (cj + 1 < h_.clusters.size() && cluster_start_locked(cj + 1) <= until) ++cj;
-        if (cj + 1 < h_.clusters.size()) limit_end = std::min(limit_end, h_.clusters[cj + 1].offset);
+        if (cj + 1 < h_.clusters.size()) {
+            limit_end = std::min(limit_end, h_.clusters[cj + 1].offset);
+        } else if (!h_.have_cues) {
+            const Cluster& last = h_.clusters.back();
+            int64_t frontier = last.end > last.offset ? std::min(L, last.end) : 0;
+            if (frontier <= last.offset) {
+                const int64_t extra = std::min<int64_t>(L, max_len > 0 ? max_len : 256 * 1024);
+                frontier = std::min<int64_t>(L, last.offset + extra);
+            }
+            limit_end = std::min(limit_end, frontier);
+        }
     }
     auto g = bytes_.first_gap(start, limit_end);
     if (g.first < g.second) return emit(g);
     // The in-window audio is resident: now service a bounded active-boundary structural header request
     // only when its owning cluster is inside the preload window. A boundary header just past limit_end
     // (terminating an in-window unknown-size cluster) is still owned by that in-window cluster.
-    if (webm_scan_need_owner_ >= 0 && webm_scan_need_owner_ < limit_end &&
+    if (webm_scan_need_owner_ >= 0 &&
+        (webm_scan_need_owner_ < limit_end ||
+         (!h_.have_cues && webm_scan_need_owner_ <= limit_end)) &&
         emit_webm_need(webm_scan_need_from_, webm_scan_need_to_)) {
         return true;
     }
@@ -2120,19 +2229,12 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
     to = std::min(to, end);
     from = std::max<int64_t>(0, from);
     if (from >= to) return false;
-    // H10 endpoint: the final packet may have positive DiscardPadding (dec_next_ advances untrimmed while
-    // PCM ends earlier). If trailing metadata is still missing, keep decode stopped and retry only the
-    // pending endpoint discovery when bytes arrive instead of resetting/re-decoding the trimmed packet.
+    // H10 endpoint: the final packet may have positive DiscardPadding. If trailing metadata is still
+    // missing, keep decode stopped and retry only the pending endpoint discovery when bytes arrive.
     if (webm_endpoint_pending_) {
         if (!h_.have_cues) {
             if (!discover_next_webm_cluster_locked()) return false;
             webm_endpoint_pending_ = false;
-            if (dec_cluster_ + 1 >= h_.clusters.size() && webm_no_more_clusters_) {
-                if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
-                const int64_t exact = end_samples.load(std::memory_order_acquire);
-                to = std::min(to, exact);
-                if (from >= to) return false;
-            }
         } else {
             webm_endpoint_pending_ = false;
         }
@@ -2140,18 +2242,17 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
     int64_t need = orig.first_missing(from, to);
     if (need >= to) return false;
 
-    // H3b: a laced BlockGroup with DiscardPadding may end with fully trimmed packets. When max_packets
-    // splits that block across decode_some calls, keep the sequential cursor at the trim frontier so the
-    // trailing trimmed packets drain instead of resetting back before the trim forever; backward seeks
-    // (need < webm_presented_end_) still reset normally.
-    const bool trim_tail_continuation =
-        dec_valid_ && webm_trim_pending_ && dec_next_ > need && need >= webm_presented_end_;
-    const bool sequential =
-        dec_valid_ &&
-        ((dec_next_ <= need && need - dec_next_ <= 2 * kSampleRate) || trim_tail_continuation);
+    // H2/H3b/M2: keep the decoder cursor anchored to the same missing sample across packet-budget
+    // boundaries (including fully discarded packets and pre-roll before a large gap), and continue
+    // sequentially while the presentation frontier is within catch-up distance of `need`.
+    const bool same_need_continuation = dec_valid_ && webm_seq_active_ && need == webm_seq_need_;
+    const bool normal_sequential = dec_valid_ && dec_next_ <= need && need - dec_next_ <= 2 * kSampleRate;
+    const bool sequential = dec_valid_ && (same_need_continuation || normal_sequential);
     if (!sequential) {
         // The mixer reads whole 20 ms blocks, so output must start at (or before) the start of the block that
         // holds `need`; the pre-roll is counted back from there.
+        dec_valid_ = false;
+        webm_seq_active_ = false;
         const int64_t block_start = need / PcmStore::kBlock * PcmStore::kBlock;
         int64_t target = block_start - kPreroll;
         size_t ci = 0, pi = 0;
@@ -2182,12 +2283,17 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
         dec_has_output_ = false;
         dec_cluster_ = ci;
         dec_packet_ = pi;
+        int64_t offset = 0;
+        webm_prefix_offset_locked(ci, pi, &offset);
+        webm_trim_offset_ = offset;
         const auto& pk0 = h_.clusters[ci].packets;
-        dec_next_ = pk0.empty() ? cluster_start_locked(ci) : pk0[pi].start;
+        dec_next_ = (pk0.empty() ? cluster_start_locked(ci) : pk0[pi].start) - offset;
         discard_until_ = discard;
         webm_trim_pending_ = false;
         webm_presented_end_ = dec_next_;
+        webm_seq_active_ = true;
     }
+    webm_seq_need_ = need;
 
     int done = 0;
     const int ch = h_.channels;
@@ -2199,9 +2305,9 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
                     break;
                 }
                 if (dec_cluster_ < h_.clusters.size()) continue;
-                if (webm_no_more_clusters_) {
-                    if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
-                }
+            }
+            if (!exact_end_ && (h_.have_cues || webm_no_more_clusters_ || h_.clusters.empty())) {
+                publish_webm_exact_end_locked();
             }
             break;
         }
@@ -2213,8 +2319,7 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
                     webm_endpoint_pending_ = true;
                     break;
                 }
-                if (dec_cluster_ + 1 == h_.clusters.size() && webm_no_more_clusters_) {
-                    if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
+                if (dec_cluster_ + 1 < h_.clusters.size()) {
                     ++dec_cluster_;
                     dec_packet_ = 0;
                     continue;
@@ -2240,54 +2345,45 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
                 pcm_[2 * i] = pcm_[i];
             }
         }
-        int64_t s = pk.start;
         const int64_t keep = std::max<int64_t>(0, n - pk.trim_end);
-        if (!dec_has_output_) {
-            // H3: an unfillable leading/gap interval must terminate instead of re-decoding the same
-            // packets forever; tiny <= 48-sample offsets snap onto the requested continuation.
-            if (s > need + 48) {
-                mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
-                return false;
-            }
-            if (s > need) s = need;
-        } else if (std::llabs(s - dec_next_) <= 48) {
-            s = dec_next_;
-        } else if (s > dec_next_ + 48) {
-            mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
-            return false;
-        }
-        // H3b: once DiscardPadding trims presented audio, any later packet that presents audio after the
-        // trimmed hole is an unfillable timeline gap; trailing fully trimmed packets present no audio, and
-        // tiny <= 48-sample post-trim holes snap onto the trim frontier instead of leaving an unfillable gap.
-        if (webm_trim_pending_ && keep > 0 && s > webm_presented_end_) {
-            if (s > webm_presented_end_ + 48) {
-                mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
-                return false;
-            }
-            s = webm_presented_end_;
-        }
-        int64_t ws = std::max<int64_t>(s, std::max<int64_t>(discard_until_, 0));
-        if (ws < s + keep) {
-            if (snap) {
-                SnapValidateCtx ctx{this, snap};
-                const bool wrote = orig.write_if(ws, pcm_.data() + (ws - s) * 2, s + keep - ws,
-                                                 &snap_validate_cb, &ctx);
-                if (!wrote && !op_matches(*snap)) {
-                    dec_valid_ = false;
+        if (keep > 0) {
+            // H1/H2: separate physical packet positions from the presentation timeline. `webm_trim_offset_`
+            // carries the deterministic prefix displacement (leading snap + small DiscardPadding trims) so a
+            // seek reset, eviction replay and sequential decode all land on the same sample positions.
+            int64_t s = pk.start - webm_trim_offset_;
+            if (!dec_has_output_) {
+                // H3: an unfillable leading/gap interval must terminate instead of re-decoding the same
+                // packets forever; tiny <= 48-sample offsets snap onto the requested continuation.
+                if (s > need + 48) {
+                    mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
                     return false;
                 }
+                if (s > need) {
+                    webm_trim_offset_ = pk.start - need;
+                    s = need;
+                }
             } else {
-                orig.write(ws, pcm_.data() + (ws - s) * 2, s + keep - ws);
+                if (s > dec_next_ + 48) {
+                    mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
+                    return false;
+                }
+                if (std::llabs(s - dec_next_) <= 48) {
+                    webm_trim_offset_ = pk.start - dec_next_;
+                    s = dec_next_;
+                }
             }
+            int64_t ws = std::max<int64_t>(s, std::max<int64_t>(discard_until_, 0));
+            if (ws < s + keep) orig.write(ws, pcm_.data() + (ws - s) * 2, s + keep - ws);
+            dec_next_ = s + keep;
+            dec_has_output_ = true;
+            webm_presented_end_ = dec_next_;
+            webm_last_packet_end_ = std::max(webm_last_packet_end_, dec_next_);
+            if (pk.trim_end > 0 && pk.trim_end <= 48) webm_trim_offset_ += pk.trim_end;
+            webm_trim_pending_ = (pk.trim_end > 0);
+        } else {
+            // Fully discarded packet: advance the decoder state only, never the presentation frontier.
+            if (pk.trim_end > 0 && dec_has_output_) webm_trim_pending_ = true;
         }
-        dec_next_ = s + n;
-        dec_has_output_ = true;
-        if (keep > 0) {
-            webm_last_packet_end_ = std::max(webm_last_packet_end_, s + keep);
-            webm_presented_end_ = std::max(webm_presented_end_, s + keep);
-        }
-        if (pk.trim_end > 0) webm_trim_pending_ = true;
-        else if (keep > 0) webm_trim_pending_ = false;
         ++dec_packet_;
         ++done;
 
@@ -2308,7 +2404,11 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
             }
             if (at_physical_end) publish_webm_exact_end_locked();
         }
-        if (dec_next_ >= to && !webm_trim_pending_) break;
+        if (keep > 0 && dec_next_ >= to && !webm_trim_pending_) break;
+    }
+    if (!exact_end_ && dec_cluster_ >= h_.clusters.size() &&
+        (h_.have_cues || webm_no_more_clusters_)) {
+        publish_webm_exact_end_locked();
     }
     return done > 0;
 }

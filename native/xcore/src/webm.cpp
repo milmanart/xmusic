@@ -86,7 +86,6 @@ double read_float(const uint8_t* p, size_t n) {
 
 namespace {
 
-constexpr int64_t kNeedChunk = 64 * 1024;
 constexpr int64_t kMaxTimelineMs = 24ll * 3600 * 1000;
 constexpr uint64_t kMaxTimelineNs = static_cast<uint64_t>(kMaxTimelineMs) * 1000000ULL;
 
@@ -162,11 +161,13 @@ bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
     bool found = false;
     bool ok = true;
     const bool outer_ok = for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s, int) {
-        if (id != ebml::kTrackEntry || found) return true;
+        if (id != ebml::kTrackEntry) return true;
         uint64_t number = 0, type = 0, delay = 0;
         std::string codec;
         const uint8_t* priv = nullptr;
         size_t priv_n = 0;
+        // L1: validate every TrackEntry structurally (including late/invalid CRC-32 placement in
+        // subsequent entries), while retaining the first selected Opus audio track.
         const bool entry_ok = for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs, int) {
             if (cid == ebml::kTrackNumber) number = ebml::read_uint(q, qs);
             else if (cid == ebml::kTrackType) type = ebml::read_uint(q, qs);
@@ -180,6 +181,7 @@ bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
             *err = "invalid TrackEntry";
             return false;
         }
+        if (found) return true;
         while (!codec.empty() && codec.back() == '\0') codec.pop_back();
         if (type != 2) return true;
         if (codec != "A_OPUS") {
@@ -697,7 +699,9 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
         body.resize(static_cast<size_t>(b - a));
         if (!store.read(a, body.data(), body.size())) {
             *need_from = pos;
-            *need_to = std::min(limit, std::max(b, pos + kNeedChunk));
+            // M1: never expand a header-body request past the declared element end (a 64 KiB chunk
+            // heuristic could cross into clusters beyond a small preload window).
+            *need_to = std::min(limit, b);
             return 0;
         }
         return 1;
@@ -1089,7 +1093,6 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
             pk.start = start;
             pk.frames = frame_nb[i];
             pk.trim_end = 0;
-            pk.block_cont = i > 0;
             if (start > INT64_MAX - pk.frames || start < INT64_MIN + pk.frames) return reject();
             start += pk.frames;
             if (start > static_cast<int64_t>(frames_limit) * 3) return reject();

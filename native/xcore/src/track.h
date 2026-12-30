@@ -216,6 +216,9 @@ private:
     size_t cluster_for_sample_locked(int64_t s) const;
     int64_t cluster_start_locked(size_t i) const;
     bool ensure_parsed_locked(size_t i);
+    bool webm_try_parse_cluster_locked(size_t i);
+    void webm_prefix_offset_locked(size_t ci, size_t pi, int64_t* offset);
+    bool webm_compute_exact_end_locked(int64_t* exact);
     bool discover_next_webm_cluster_locked();
     void publish_webm_exact_end_locked();
     void validate_webm_cues_locked();
@@ -290,6 +293,9 @@ private:
     int64_t discard_until_ = 0;
     bool webm_trim_pending_ = false;  // a DiscardPadding trim left an unpresented gap
     int64_t webm_presented_end_ = 0;  // last presented sample end of the current sequential run
+    int64_t webm_trim_offset_ = 0;    // physical->presentation displacement for the current run
+    bool webm_seq_active_ = false;    // decoder cursor belongs to the anchored sequential request
+    int64_t webm_seq_need_ = 0;       // missing sample position that anchored the current run
     std::vector<uint8_t> pkt_;
     std::vector<int16_t> pcm_;
 
