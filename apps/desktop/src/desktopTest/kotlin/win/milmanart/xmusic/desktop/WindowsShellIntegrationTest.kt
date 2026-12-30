@@ -512,7 +512,7 @@ class WindowsShellIntegrationTest {
             assertFalse(refusedRemove.ok)
             assertTrue(removePort.shortcutExists(startMenuLnk))
             // Remove the owned desktop shortcut only when targeting just desktop policy.
-            val desktopOnly = WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true), installRoot = root.toString(), os = DesktopOs.WINDOWS, port = removePort)
+            val desktopOnly = WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true, startMenu = false), installRoot = root.toString(), os = DesktopOs.WINDOWS, port = removePort)
             assertTrue(desktopOnly.ok, "desktop-only removal failed: ${desktopOnly.error}")
             assertFalse(removePort.shortcutExists(desktopPath))
             assertFalse(WindowsShellIntegration.removeShortcuts(ShortcutPolicy(desktop = true), installRoot = null, os = DesktopOs.WINDOWS, port = removePort).ok)
