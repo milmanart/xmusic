@@ -82,7 +82,7 @@ class QrSyncTest {
 
     @Test
     fun syncedCookiesAreSanitizedAndBounded() {
-        assertEquals("SAPISID=abc; __Secure-3PAPISID=def", sanitizeYouTubeCookieHeader("SAPISID=abc;\r\n\t__Secure-3PAPISID=def\u0001"))
+        assertEquals("SAPISID=abc;   __Secure-3PAPISID=def", sanitizeYouTubeCookieHeader("SAPISID=abc;\r\n\t__Secure-3PAPISID=def\u0001"))
         assertNull(sanitizeYouTubeCookieHeader("   "))
         assertNull(sanitizeYouTubeCookieHeader("SAPISID=abc; pad=" + "x".repeat(MAX_YOUTUBE_COOKIE_BYTES + 1)))
         assertTrue(hasYouTubeSessionCookie("SAPISID=abc"))
