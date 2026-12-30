@@ -194,9 +194,10 @@ class DeviceDownloads(
         val tmp = File(dir, "incoming.part")
         try {
             val written = tmp.outputStream().use { out ->
-                downloadTrackAudio(yt, http, id, qualityProvider(), limit) { buf, count ->
-                    out.write(buf, 0, count)
-                }
+                downloadTrackAudio(
+                    yt, http, id, qualityProvider(), limit,
+                    writeChunk = { buf, count -> out.write(buf, 0, count) },
+                )
             }
             if (written <= 0L || tmp.length() != written) return 0L
             val header = tmp.inputStream().use { it.readBytesLimited() }
