@@ -31,6 +31,19 @@ internal data class CacheFileIdentity(
             linkCount == 1 && other.linkCount == 1
 }
 
+/** Typed result of pinning/verifying one private cache path. */
+internal sealed interface CachePinResult {
+    data class Pinned(val lease: CacheFileLease) : CachePinResult
+    data object Missing : CachePinResult
+    data object Invalid : CachePinResult
+    data object Unsafe : CachePinResult
+    data object Indeterminate : CachePinResult
+}
+
+internal enum class CacheFileState { OK, MISSING, INVALID, UNSAFE, INDETERMINATE }
+
+private class PinFailure(val result: CachePinResult) : Exception()
+
 /**
  * Open pin/lease over one verified private cache file. On Windows the verified ancestor chain is opened while
  * the leaf handle and reader channel are acquired, then the leaf handle (read-only sharing, deny write/delete)
@@ -133,6 +146,12 @@ internal class DesktopCacheAccess(
     private val winBackend: WinFileBackend? = if (useWinHandles) backend ?: JnaWinFileBackend() else null
     private val lock = Any()
 
+    /** Test seam for simulating a transient reader-channel acquisition failure. */
+    @Volatile internal var openReadChannelForTest: ((Path) -> FileChannel)? = null
+
+    private fun openReadChannel(path: Path): FileChannel =
+        openReadChannelForTest?.invoke(path) ?: FileChannel.open(path, StandardOpenOption.READ)
+
     private data class WinRootEntry(val lexical: Path, val canonical: Path, val stamp: FileStamp)
     private data class BoundWinRoot(val canonical: Path, val chain: List<WinRootEntry>, val volume: Long, val rootDepth: Int)
     private data class NioRootEntry(val lexical: Path, val key: String)
@@ -180,40 +199,58 @@ internal class DesktopCacheAccess(
     }
 
     /** Pins [path] under the trusted root and opens its reader channel while the pin is held. */
-    fun pinVerified(path: Path, expectedBytes: Long? = null): CacheFileLease? {
-        if (expectedBytes != null && expectedBytes <= 0L) return null
+    fun pinVerified(path: Path, expectedBytes: Long? = null): CacheFileLease? =
+        (pinVerifiedResult(path, expectedBytes) as? CachePinResult.Pinned)?.lease
+
+    /** Typed pin result: distinguishes confirmed missing/invalid/unsafe from indeterminate access failures. */
+    internal fun pinVerifiedResult(path: Path, expectedBytes: Long? = null): CachePinResult {
+        if (expectedBytes != null && expectedBytes <= 0L) return CachePinResult.Invalid
         val normalized = try {
-            if (!path.isAbsolute) return null
+            if (!path.isAbsolute) return CachePinResult.Unsafe
             path.toAbsolutePath().normalize()
         } catch (_: Throwable) {
-            return null
+            return CachePinResult.Unsafe
         }
-        if (normalized != path) return null
-        if (normalized == rootLexical || !normalized.startsWith(rootLexical)) return null
+        if (normalized != path) return CachePinResult.Unsafe
+        if (normalized == rootLexical || !normalized.startsWith(rootLexical)) return CachePinResult.Unsafe
         val relative = try {
             rootLexical.relativize(normalized)
         } catch (_: Throwable) {
-            return null
+            return CachePinResult.Unsafe
         }
-        if (relative.nameCount <= 0) return null
+        if (relative.nameCount <= 0) return CachePinResult.Unsafe
         for (name in relative) {
             val s = name.toString()
-            if (s.isEmpty() || s == "." || s == "..") return null
+            if (s.isEmpty() || s == "." || s == "..") return CachePinResult.Unsafe
         }
-        if (FolderPathPolicy.isDisallowedPathForm(normalized.toString())) return null
-        if (useWinHandles) return pinWindows(normalized, relative, expectedBytes)
-        return pinNio(normalized, relative, expectedBytes)
+        if (FolderPathPolicy.isDisallowedPathForm(normalized.toString())) return CachePinResult.Unsafe
+        return if (useWinHandles) pinWindows(normalized, relative, expectedBytes)
+        else pinNio(normalized, relative, expectedBytes)
     }
 
-    /** Returns the verified identity without retaining any handle. */
-    fun safeFileIdentity(path: Path, expectedBytes: Long? = null): CacheFileIdentity? {
-        val lease = pinVerified(path, expectedBytes) ?: return null
-        return try {
-            lease.identity
-        } finally {
-            lease.close()
+    /** Inspects [path] without retaining handles; transient failures are reported as INDETERMINATE. */
+    internal fun inspectRegularFile(path: Path, expectedBytes: Long? = null): CacheFileState =
+        when (val result = pinVerifiedResult(path, expectedBytes)) {
+            is CachePinResult.Pinned -> {
+                runCatching { result.lease.close() }
+                CacheFileState.OK
+            }
+            CachePinResult.Missing -> CacheFileState.MISSING
+            CachePinResult.Invalid -> CacheFileState.INVALID
+            CachePinResult.Unsafe -> CacheFileState.UNSAFE
+            CachePinResult.Indeterminate -> CacheFileState.INDETERMINATE
         }
-    }
+
+    /** Returns the verified identity without retaining any handle. */
+    fun safeFileIdentity(path: Path, expectedBytes: Long? = null): CacheFileIdentity? =
+        when (val result = pinVerifiedResult(path, expectedBytes)) {
+            is CachePinResult.Pinned -> try {
+                result.lease.identity
+            } finally {
+                result.lease.close()
+            }
+            else -> null
+        }
 
     /** Reads a small owned regular file through its verified lease. Returns null when missing or unsafe. */
     fun readOwnedFile(path: Path, maxBytes: Long): ByteArray? {
@@ -290,7 +327,7 @@ internal class DesktopCacheAccess(
 
     /** True when [path] is a safe regular single-link file under the current bound root. */
     fun isSafeRegularFile(path: Path, expectedBytes: Long? = null): Boolean =
-        safeFileIdentity(path, expectedBytes) != null
+        inspectRegularFile(path, expectedBytes) == CacheFileState.OK
 
     fun isWithinRoot(path: Path): Boolean = isOwnedLexicalPath(path)
 
@@ -415,20 +452,37 @@ internal class DesktopCacheAccess(
         }
     }
 
-    private fun pinWindows(path: Path, relative: Path, expectedBytes: Long?): CacheFileLease? {
-        val backend = winBackend ?: return null
+    private fun openFailureResult(backend: WinFileBackend, openPath: String, directory: Boolean): CachePinResult {
+        val query = try {
+            backend.queryPathAttributes(openPath)
+        } catch (_: Throwable) {
+            return CachePinResult.Indeterminate
+        }
+        return when (query) {
+            PathAttributesQuery.Missing -> CachePinResult.Missing
+            is PathAttributesQuery.Present -> {
+                val raw = query.attributes.rawAttributes
+                val safe = if (directory) safeDirAttributes(raw) else safeFileAttributes(raw)
+                if (safe) CachePinResult.Indeterminate else CachePinResult.Unsafe
+            }
+            is PathAttributesQuery.Indeterminate -> CachePinResult.Indeterminate
+        }
+    }
+
+    private fun pinWindows(path: Path, relative: Path, expectedBytes: Long?): CachePinResult {
+        val backend = winBackend ?: return CachePinResult.Indeterminate
         val bound = winEvidence ?: run {
-            if (!bindRoot()) return null
+            if (!bindRoot()) return CachePinResult.Unsafe
             winEvidence
-        } ?: return null
+        } ?: return CachePinResult.Unsafe
         val canonicalTarget = try {
             bound.canonical.resolve(relative).normalize()
         } catch (_: Throwable) {
-            return null
+            return CachePinResult.Unsafe
         }
         val lexicalChain = FolderPathPolicy.parentChain(path)
         val canonicalChain = FolderPathPolicy.parentChain(canonicalTarget)
-        if (lexicalChain.size != canonicalChain.size || lexicalChain.isEmpty()) return null
+        if (lexicalChain.size != canonicalChain.size || lexicalChain.isEmpty()) return CachePinResult.Unsafe
         val dirHandles = ArrayList<MusicHandle>(lexicalChain.size)
         var leafHandle: MusicHandle? = null
         var openedChannel: FileChannel? = null
@@ -446,72 +500,57 @@ internal class DesktopCacheAccess(
             closeDirs()
         }
 
-        fun verifyChainLocked(): Boolean {
+        fun verifyChainLocked(): CachePinResult? {
             for (i in dirHandles.indices) {
                 val h = dirHandles[i]
-                val info = backend.handleInfo(h) ?: return false
-                if (!safeDirAttributes(info.attributes)) return false
-                if (info.volumeSerial != bound.volume) return false
+                val info = backend.handleInfo(h) ?: return CachePinResult.Indeterminate
+                if (!safeDirAttributes(info.attributes)) return CachePinResult.Unsafe
+                if (info.volumeSerial != bound.volume) return CachePinResult.Unsafe
                 val expectedEntry = bound.chain.getOrNull(i)
                 if (expectedEntry != null &&
                     (info.volumeSerial != expectedEntry.stamp.volumeSerial ||
                         info.fileId != expectedEntry.stamp.fileId)
                 ) {
-                    return false
+                    return CachePinResult.Unsafe
                 }
-                val fp = parseFinalHandlePath(backend.finalPath(h) ?: return false) ?: return false
-                if (!FolderPathPolicy.samePath(fp, canonicalChain[i])) return false
+                val rawFinal = backend.finalPath(h) ?: return CachePinResult.Indeterminate
+                val fp = parseFinalHandlePath(rawFinal) ?: return CachePinResult.Unsafe
+                if (!FolderPathPolicy.samePath(fp, canonicalChain[i])) return CachePinResult.Unsafe
             }
-            return true
+            return null
         }
 
         try {
             // Directory chain: drive root through the immediate parent of the leaf. Share write so our own store
             // can create/replace sibling files while pinning, still deny delete so the chain itself cannot be swapped.
             for (i in 0 until lexicalChain.lastIndex) {
+                val openPath = lexicalChain[i].toString()
                 val handle = backend.open(
-                    lexicalChain[i].toString(),
+                    openPath,
                     WinFileFlags.FILE_LIST_DIRECTORY or WinFileFlags.FILE_READ_ATTRIBUTES,
                     WinFileFlags.FILE_SHARE_READ or WinFileFlags.FILE_SHARE_WRITE,
                     WinFileFlags.OPEN_EXISTING,
                     WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT,
-                ) ?: run {
-                    closeAll()
-                    return null
-                }
+                ) ?: throw PinFailure(openFailureResult(backend, openPath, directory = true))
                 dirHandles.add(handle)
-                val info = backend.handleInfo(handle) ?: run {
-                    closeAll()
-                    return null
-                }
-                if (!safeDirAttributes(info.attributes)) {
-                    closeAll()
-                    return null
-                }
+                val info = backend.handleInfo(handle) ?: throw PinFailure(CachePinResult.Indeterminate)
+                if (!safeDirAttributes(info.attributes)) throw PinFailure(CachePinResult.Unsafe)
                 if (i == bound.rootDepth &&
                     (WinAttributes.isHidden(info.attributes) || WinAttributes.isSystem(info.attributes))
                 ) {
-                    closeAll()
-                    return null
+                    throw PinFailure(CachePinResult.Unsafe)
                 }
-                if (info.volumeSerial != bound.volume) {
-                    closeAll()
-                    return null
-                }
+                if (info.volumeSerial != bound.volume) throw PinFailure(CachePinResult.Unsafe)
                 val expected = bound.chain.getOrNull(i)
                 if (expected != null &&
                     (info.volumeSerial != expected.stamp.volumeSerial || info.fileId != expected.stamp.fileId)
                 ) {
-                    closeAll()
-                    return null
+                    throw PinFailure(CachePinResult.Unsafe)
                 }
-                val finalPath = parseFinalHandlePath(backend.finalPath(handle) ?: "") ?: run {
-                    closeAll()
-                    return null
-                }
+                val rawFinal = backend.finalPath(handle) ?: throw PinFailure(CachePinResult.Indeterminate)
+                val finalPath = parseFinalHandlePath(rawFinal) ?: throw PinFailure(CachePinResult.Unsafe)
                 if (!FolderPathPolicy.samePath(finalPath, canonicalChain[i])) {
-                    closeAll()
-                    return null
+                    throw PinFailure(CachePinResult.Unsafe)
                 }
             }
             val leaf = backend.open(
@@ -521,37 +560,23 @@ internal class DesktopCacheAccess(
                 WinFileFlags.OPEN_EXISTING,
                 WinFileFlags.FILE_ATTRIBUTE_NORMAL or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT or
                     WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS,
-            ) ?: run {
-                closeAll()
-                return null
-            }
+            ) ?: throw PinFailure(openFailureResult(backend, path.toString(), directory = false))
             leafHandle = leaf
-            val leafInfo = backend.handleInfo(leaf) ?: run {
-                closeAll()
-                return null
+            val leafInfo = backend.handleInfo(leaf) ?: throw PinFailure(CachePinResult.Indeterminate)
+            if (!safeFileAttributes(leafInfo.attributes) || leafInfo.volumeSerial != bound.volume) {
+                throw PinFailure(CachePinResult.Unsafe)
             }
-            if (!safeFileAttributes(leafInfo.attributes) || leafInfo.linkCount != 1 ||
-                leafInfo.volumeSerial != bound.volume
-            ) {
-                closeAll()
-                return null
+            if (leafInfo.linkCount != 1) throw PinFailure(CachePinResult.Unsafe)
+            if (leafInfo.size < 0L) throw PinFailure(CachePinResult.Invalid)
+            if (expectedBytes != null && (leafInfo.size <= 0L || leafInfo.size != expectedBytes)) {
+                throw PinFailure(CachePinResult.Invalid)
             }
-            if (leafInfo.size < 0L || (expectedBytes != null && (leafInfo.size <= 0L || leafInfo.size != expectedBytes))) {
-                closeAll()
-                return null
-            }
-            val leafFinal = parseFinalHandlePath(backend.finalPath(leaf) ?: "") ?: run {
-                closeAll()
-                return null
-            }
+            val rawLeafFinal = backend.finalPath(leaf) ?: throw PinFailure(CachePinResult.Indeterminate)
+            val leafFinal = parseFinalHandlePath(rawLeafFinal) ?: throw PinFailure(CachePinResult.Unsafe)
             if (!FolderPathPolicy.samePath(leafFinal, canonicalTarget)) {
-                closeAll()
-                return null
+                throw PinFailure(CachePinResult.Unsafe)
             }
-            if (!verifyChainLocked()) {
-                closeAll()
-                return null
-            }
+            verifyChainLocked()?.let { throw PinFailure(it) }
             val identity = CacheFileIdentity(
                 volumeSerial = leafInfo.volumeSerial,
                 fileId = leafInfo.fileId,
@@ -562,10 +587,9 @@ internal class DesktopCacheAccess(
                 linkCount = leafInfo.linkCount,
             )
             val channel = try {
-                FileChannel.open(path, StandardOpenOption.READ)
+                openReadChannel(path)
             } catch (_: Throwable) {
-                closeAll()
-                return null
+                throw PinFailure(CachePinResult.Indeterminate)
             }
             openedChannel = channel
             // The verified chain was stable while the leaf and reader channel were acquired. Keep only the leaf
@@ -582,13 +606,17 @@ internal class DesktopCacheAccess(
                     FolderPathPolicy.samePath(finalNow, canonicalTarget) &&
                     rootStillBound()
             }
-            return CacheFileLease(path, identity, channel, validator) {
+            return CachePinResult.Pinned(CacheFileLease(path, identity, channel, validator) {
                 runCatching { backend.close(leaf) }
-            }
+            })
+        } catch (f: PinFailure) {
+            runCatching { openedChannel?.close() }
+            closeAll()
+            return f.result
         } catch (_: Throwable) {
             runCatching { openedChannel?.close() }
             closeAll()
-            return null
+            return CachePinResult.Indeterminate
         }
     }
 
@@ -641,6 +669,155 @@ internal class DesktopCacheAccess(
         if (useWinHandles) verifyWindowsAncestorsForCreate() else verifyNioAncestorsForCreate()
     }
 
+    /**
+     * Verifies existing ancestors, creates any confirmed-missing suffix component-by-component, and binds the
+     * root. On Windows the verified ancestor handles stay open through creation and binding so no ancestor can be
+     * swapped during creation; indeterminate attribute/open errors reject instead of creating.
+     */
+    fun ensureRootDirectory(): Boolean = synchronized(lock) {
+        if (useWinHandles) ensureWindowsRootDirectory() else ensureNioRootDirectory()
+    }
+
+    private fun ensureWindowsRootDirectory(): Boolean {
+        val backend = winBackend ?: return false
+        val parsed = FolderPathPolicy.parseSafeAbsolutePath(rootLexical.toString()) ?: return false
+        if (parsed != rootLexical) return false
+        val lexicalChain = FolderPathPolicy.parentChain(rootLexical)
+        if (lexicalChain.isEmpty()) return false
+        val driveRootText = driveRootTextFor(rootLexical) ?: return false
+        val drive = backend.driveType(driveRootText)
+        if (drive != WinFileFlags.DRIVE_FIXED && drive != WinFileFlags.DRIVE_REMOVABLE) return false
+        val handles = ArrayList<MusicHandle>(lexicalChain.size)
+        try {
+            var volume: Long? = null
+            var canonicalParent: Path? = null
+            var firstMissing = -1
+            for ((index, component) in lexicalChain.withIndex()) {
+                val name: String? = if (index == 0) null else (component.fileName?.toString() ?: return false)
+                val openPath = if (index == 0) component.toString() else canonicalParent!!.resolve(name!!).toString()
+                val handle = backend.open(
+                    openPath,
+                    WinFileFlags.FILE_LIST_DIRECTORY or WinFileFlags.FILE_READ_ATTRIBUTES,
+                    WinFileFlags.FILE_SHARE_READ or WinFileFlags.FILE_SHARE_WRITE,
+                    WinFileFlags.OPEN_EXISTING,
+                    WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT,
+                )
+                if (handle == null) {
+                    val query = try {
+                        backend.queryPathAttributes(openPath)
+                    } catch (_: Throwable) {
+                        return false
+                    }
+                    if (query !is PathAttributesQuery.Missing) return false
+                    firstMissing = index
+                    break
+                }
+                handles.add(handle)
+                val info = backend.handleInfo(handle) ?: return false
+                if (!safeDirAttributes(info.attributes)) return false
+                if (index == lexicalChain.lastIndex &&
+                    (WinAttributes.isHidden(info.attributes) || WinAttributes.isSystem(info.attributes))
+                ) {
+                    return false
+                }
+                val currentVolume = volume
+                if (currentVolume == null) volume = info.volumeSerial
+                else if (currentVolume != info.volumeSerial) return false
+                val finalPath = parseFinalHandlePath(backend.finalPath(handle) ?: return false) ?: return false
+                if (index == 0) {
+                    if (!FolderPathPolicy.samePath(finalPath, component)) return false
+                } else {
+                    val parent = canonicalParent ?: return false
+                    if (!childContinuity(parent, finalPath)) return false
+                }
+                canonicalParent = finalPath
+            }
+            if (firstMissing >= 0) {
+                for (index in firstMissing until lexicalChain.size) {
+                    val component = lexicalChain[index]
+                    val name = component.fileName?.toString() ?: return false
+                    val parent = canonicalParent ?: return false
+                    val childPath = parent.resolve(name).normalize()
+                    try {
+                        Files.createDirectory(childPath)
+                    } catch (_: Throwable) {
+                        return false
+                    }
+                    val handle = backend.open(
+                        childPath.toString(),
+                        WinFileFlags.FILE_LIST_DIRECTORY or WinFileFlags.FILE_READ_ATTRIBUTES,
+                        WinFileFlags.FILE_SHARE_READ or WinFileFlags.FILE_SHARE_WRITE,
+                        WinFileFlags.OPEN_EXISTING,
+                        WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT,
+                    ) ?: return false
+                    handles.add(handle)
+                    val info = backend.handleInfo(handle) ?: return false
+                    if (!safeDirAttributes(info.attributes)) return false
+                    if (index == lexicalChain.lastIndex &&
+                        (WinAttributes.isHidden(info.attributes) || WinAttributes.isSystem(info.attributes))
+                    ) {
+                        return false
+                    }
+                    val currentVolume = volume
+                    if (currentVolume == null) volume = info.volumeSerial
+                    else if (currentVolume != info.volumeSerial) return false
+                    val finalPath = parseFinalHandlePath(backend.finalPath(handle) ?: return false) ?: return false
+                    if (!childContinuity(parent, finalPath)) return false
+                    canonicalParent = finalPath
+                }
+            }
+            val bound = bindWindowsRoot() ?: return false
+            winEvidence = bound
+            return true
+        } catch (_: Throwable) {
+            return false
+        } finally {
+            closeHandles(handles)
+        }
+    }
+
+    private fun ensureNioRootDirectory(): Boolean {
+        val chain = FolderPathPolicy.parentChain(rootLexical)
+        if (chain.isEmpty()) return false
+        try {
+            var firstMissing = -1
+            for ((index, component) in chain.withIndex()) {
+                val attrs = try {
+                    Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: java.nio.file.NoSuchFileException) {
+                    firstMissing = index
+                    break
+                } catch (_: Throwable) {
+                    return false
+                }
+                if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return false
+                if (Files.isSymbolicLink(component)) return false
+            }
+            if (firstMissing >= 0) {
+                for (index in firstMissing until chain.size) {
+                    val component = chain[index]
+                    try {
+                        Files.createDirectory(component)
+                    } catch (_: Throwable) {
+                        return false
+                    }
+                    val attrs = try {
+                        Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: Throwable) {
+                        return false
+                    }
+                    if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return false
+                    if (Files.isSymbolicLink(component)) return false
+                }
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+        val bound = bindNioRoot() ?: return false
+        nioEvidence = bound
+        return true
+    }
+
     private fun verifyWindowsAncestorsForCreate(): Boolean {
         val backend = winBackend ?: return false
         val parsed = FolderPathPolicy.parseSafeAbsolutePath(rootLexical.toString()) ?: return false
@@ -669,12 +846,14 @@ internal class DesktopCacheAccess(
                     WinFileFlags.FILE_FLAG_BACKUP_SEMANTICS or WinFileFlags.FILE_FLAG_OPEN_REPARSE_POINT,
                 )
                 if (handle == null) {
-                    // Only an actually missing component ends the verified existing prefix.
-                    return try {
-                        backend.pathAttributes(openPath) == null
+                    // Only a confirmed missing component ends the verified existing prefix; access-denied/IO
+                    // failures are indeterminate and must reject creation.
+                    val query = try {
+                        backend.queryPathAttributes(openPath)
                     } catch (_: Throwable) {
-                        false
+                        return false
                     }
+                    return query is PathAttributesQuery.Missing
                 }
                 handles.add(handle)
                 val info = backend.handleInfo(handle) ?: return false
@@ -760,81 +939,118 @@ internal class DesktopCacheAccess(
         return BoundNioRoot(canonical, entries, chain.lastIndex)
     }
 
-    private fun verifyNioRootChain(bound: BoundNioRoot): Boolean {
+    private fun verifyNioRootChainResult(bound: BoundNioRoot): CachePinResult? {
         val chain = FolderPathPolicy.parentChain(rootLexical)
-        if (chain.size != bound.chain.size) return false
+        if (chain.size != bound.chain.size) return CachePinResult.Unsafe
         return try {
             for ((i, component) in chain.withIndex()) {
-                val attrs = Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return false
-                if (Files.isSymbolicLink(component)) return false
-                if (nioKey(component, attrs) != bound.chain[i].key) return false
+                val attrs = try {
+                    Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: java.nio.file.NoSuchFileException) {
+                    return CachePinResult.Missing
+                } catch (_: Throwable) {
+                    return CachePinResult.Indeterminate
+                }
+                if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return CachePinResult.Unsafe
+                if (Files.isSymbolicLink(component)) return CachePinResult.Unsafe
+                if (nioKey(component, attrs) != bound.chain[i].key) return CachePinResult.Unsafe
             }
-            true
+            null
         } catch (_: Throwable) {
-            false
+            CachePinResult.Indeterminate
         }
     }
 
-    private fun pinNio(path: Path, relative: Path, expectedBytes: Long?): CacheFileLease? {
+    private fun verifyNioRootChain(bound: BoundNioRoot): Boolean = verifyNioRootChainResult(bound) == null
+
+    private fun pinNio(path: Path, relative: Path, expectedBytes: Long?): CachePinResult {
         val bound = nioEvidence ?: run {
-            if (!bindRoot()) return null
+            if (!bindRoot()) return CachePinResult.Unsafe
             nioEvidence
-        } ?: return null
-        if (!verifyNioRootChain(bound)) return null
+        } ?: return CachePinResult.Unsafe
+        verifyNioRootChainResult(bound)?.let { return it }
         val chain = FolderPathPolicy.parentChain(path)
         val handlesKeys = ArrayList<Pair<Path, String>>(chain.size)
         try {
             for (i in 0 until chain.size - 1) {
                 val component = chain[i]
-                val attrs = Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return null
-                if (Files.isSymbolicLink(component)) return null
+                val attrs = try {
+                    Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: java.nio.file.NoSuchFileException) {
+                    throw PinFailure(CachePinResult.Missing)
+                } catch (_: Throwable) {
+                    throw PinFailure(CachePinResult.Indeterminate)
+                }
+                if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) {
+                    throw PinFailure(CachePinResult.Unsafe)
+                }
+                if (Files.isSymbolicLink(component)) throw PinFailure(CachePinResult.Unsafe)
                 handlesKeys.add(component to nioKey(component, attrs))
             }
-            val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-            if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther) return null
-            if (Files.isSymbolicLink(path)) return null
-            if (attrs.size() < 0L) return null
-            if (expectedBytes != null && (attrs.size() <= 0L || attrs.size() != expectedBytes)) return null
-            if (nioLinkCount(path) != 1L) return null
+            val attrs = try {
+                Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: java.nio.file.NoSuchFileException) {
+                throw PinFailure(CachePinResult.Missing)
+            } catch (_: Throwable) {
+                throw PinFailure(CachePinResult.Indeterminate)
+            }
+            if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther || Files.isSymbolicLink(path)) {
+                throw PinFailure(CachePinResult.Unsafe)
+            }
+            if (attrs.size() < 0L) throw PinFailure(CachePinResult.Invalid)
+            if (expectedBytes != null && (attrs.size() <= 0L || attrs.size() != expectedBytes)) {
+                throw PinFailure(CachePinResult.Invalid)
+            }
+            val links = nioLinkCount(path) ?: throw PinFailure(CachePinResult.Indeterminate)
+            if (links != 1L) throw PinFailure(CachePinResult.Unsafe)
             val key = nioKey(path, attrs)
             val channel = try {
-                FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
-            } catch (_: UnsupportedOperationException) {
                 try {
+                    FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: UnsupportedOperationException) {
                     FileChannel.open(path, StandardOpenOption.READ)
-                } catch (_: Throwable) {
-                    return null
                 }
             } catch (_: Throwable) {
-                return null
+                throw PinFailure(CachePinResult.Indeterminate)
             }
             try {
-                val after = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                if (!after.isRegularFile || after.isSymbolicLink || after.isOther ||
-                    nioKey(path, after) != key || after.size() != attrs.size() ||
-                    after.lastModifiedTime() != attrs.lastModifiedTime() || nioLinkCount(path) != 1L
-                ) {
-                    channel.close()
-                    return null
+                val after = try {
+                    Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: java.nio.file.NoSuchFileException) {
+                    throw PinFailure(CachePinResult.Missing)
+                } catch (_: Throwable) {
+                    throw PinFailure(CachePinResult.Indeterminate)
                 }
+                if (!after.isRegularFile || after.isSymbolicLink || after.isOther) {
+                    throw PinFailure(CachePinResult.Unsafe)
+                }
+                if (nioKey(path, after) != key) throw PinFailure(CachePinResult.Unsafe)
+                if (after.size() != attrs.size() || after.lastModifiedTime() != attrs.lastModifiedTime()) {
+                    throw PinFailure(CachePinResult.Invalid)
+                }
+                val afterLinks = nioLinkCount(path) ?: throw PinFailure(CachePinResult.Indeterminate)
+                if (afterLinks != 1L) throw PinFailure(CachePinResult.Unsafe)
                 for ((component, expectedKey) in handlesKeys) {
-                    val now = Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    val now = try {
+                        Files.readAttributes(component, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: java.nio.file.NoSuchFileException) {
+                        throw PinFailure(CachePinResult.Missing)
+                    } catch (_: Throwable) {
+                        throw PinFailure(CachePinResult.Indeterminate)
+                    }
                     if (!now.isDirectory || now.isSymbolicLink || now.isOther ||
                         nioKey(component, now) != expectedKey
                     ) {
-                        channel.close()
-                        return null
+                        throw PinFailure(CachePinResult.Unsafe)
                     }
                 }
-                if (!verifyNioRootChain(bound)) {
-                    channel.close()
-                    return null
-                }
+                verifyNioRootChainResult(bound)?.let { throw PinFailure(it) }
+            } catch (f: PinFailure) {
+                runCatching { channel.close() }
+                throw f
             } catch (_: Throwable) {
                 runCatching { channel.close() }
-                return null
+                throw PinFailure(CachePinResult.Indeterminate)
             }
             val identity = CacheFileIdentity(
                 volumeSerial = 0L,
@@ -863,9 +1079,11 @@ internal class DesktopCacheAccess(
                             nioLinkCount(path) == 1L && parentsOk
                     }.getOrDefault(false)
             }
-            return CacheFileLease(path, identity, channel, validator) {}
+            return CachePinResult.Pinned(CacheFileLease(path, identity, channel, validator) {})
+        } catch (f: PinFailure) {
+            return f.result
         } catch (_: Throwable) {
-            return null
+            return CachePinResult.Indeterminate
         }
     }
 }

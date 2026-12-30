@@ -166,6 +166,8 @@ class DesktopDownloads internal constructor(
     private val cache: DesktopCacheAccess = cacheAccess ?: DesktopCacheAccess(directory)
     /** Test seam invoked after the staged-part identity check and before the final atomic commit move. */
     @Volatile internal var beforeCommitMove: (() -> Unit)? = null
+    /** Test seam invoked before durably writing the index (inside the mutation owner). */
+    @Volatile internal var beforeIndexPersist: (() -> Unit)? = null
     private val indexFile: Path = directory.resolve(INDEX_FILE_NAME)
     private val recoveryMarker: Path = directory.resolve(RECOVERY_MARKER_NAME)
     private val indexV1Backup: Path = directory.resolve(INDEX_V1_BACKUP_NAME)
@@ -181,6 +183,7 @@ class DesktopDownloads internal constructor(
     // ---- handle/publish/generation state (handleLock) ----
     private val activeHandles = HashMap<String, Int>()
     private val pendingDelete = HashMap<String, PendingDelete>()
+    private val pendingDeleteReservations = HashMap<String, PendingDelete>()
     private val pendingReplace = HashMap<String, PendingReplace>()
     private val removingIds = HashSet<String>()
     private val pendingTrash = ArrayList<PendingTrash>()
@@ -912,16 +915,9 @@ class DesktopDownloads internal constructor(
     // ---- initialization / recovery --------------------------------------------------------------------------
 
     private fun initializeLocked() {
-        if (Files.exists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
-            !Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-        ) {
-            throw IOException("downloads path is not a directory: $directory")
-        }
-        if (!cache.verifyRootAncestorsForCreate()) {
-            throw IOException("downloads root ancestors are not trusted private directories")
-        }
-        Files.createDirectories(directory)
-        if (!cache.bindRoot()) {
+        // Verify ancestors component-by-component and create missing components while Windows verified
+        // ancestors are held open; never query the complete downloads path before that verification.
+        if (!cache.ensureRootDirectory()) {
             throw IOException("downloads root is not a trusted private directory")
         }
 
@@ -986,12 +982,19 @@ class DesktopDownloads internal constructor(
             restoreAndCleanTransactionFilesLocked()
         }
 
-        // Drop entries whose file vanished, changed size or is not a verified safe single-link private file;
-        // delete corrupt leftovers only after handle/stamp verification (links are left untouched, fail closed).
+        // Drop entries whose file is confirmed missing, invalid, or unsafe; preserve indexed media when
+        // verification fails transiently (sharing violation, denied access, reader-channel acquisition failure).
         val badIds = db.saved.mapNotNull { (id, item) ->
             val path = fileFor(id)
-            val valid = item.bytes > 0L && cache.isSafeRegularFile(path, item.bytes)
-            if (valid) null else id
+            if (item.bytes <= 0L) return@mapNotNull id
+            when (cache.inspectRegularFile(path, item.bytes)) {
+                CacheFileState.OK -> null
+                CacheFileState.INDETERMINATE -> {
+                    xlog("downloads: preserving saved file after transient cache verification failure")
+                    null
+                }
+                CacheFileState.MISSING, CacheFileState.INVALID, CacheFileState.UNSAFE -> id
+            }
         }
         for (id in badIds) {
             db.saved.remove(id)
@@ -1061,6 +1064,7 @@ class DesktopDownloads internal constructor(
             validatedRows.clear()
             fileGeneration.clear()
             pendingDelete.clear()
+            pendingDeleteReservations.clear()
             pendingReplace.clear()
             ownedParts.clear()
             for (id in db.saved.keys) fileGeneration[id] = ++generationCounter
@@ -1234,12 +1238,17 @@ class DesktopDownloads internal constructor(
             val dest = directory.resolve("$key$AUDIO_SUFFIX")
             if (id != null) {
                 val row = db.saved[id]
-                val destOk = row != null && cache.isSafeRegularFile(dest, row.bytes)
-                if (!destOk) {
-                    if (!cache.safeMoveReplacing(file, dest)) {
-                        xlog("downloads: could not restore transaction file safely")
+                if (row != null) {
+                    when (cache.inspectRegularFile(dest, row.bytes)) {
+                        CacheFileState.OK -> Unit // healthy destination: drop the transaction file
+                        CacheFileState.INDETERMINATE -> continue // leave both untouched until access recovers
+                        CacheFileState.MISSING, CacheFileState.INVALID, CacheFileState.UNSAFE -> {
+                            if (!cache.safeMoveReplacing(file, dest)) {
+                                xlog("downloads: could not restore transaction file safely")
+                            }
+                            continue
+                        }
                     }
-                    continue
                 }
             }
             cache.safeDeleteFile(file)
@@ -1321,6 +1330,7 @@ class DesktopDownloads internal constructor(
 
     /** Atomic durable index write; throws on failure so callers do not publish unpersisted bookkeeping. */
     private fun saveIndexLocked() {
+        beforeIndexPersist?.invoke()
         writeIndexFile(db)
     }
 
@@ -1407,6 +1417,32 @@ class DesktopDownloads internal constructor(
 
     // ---- handles / deferred deletion / deferred replacement -------------------------------------------------
 
+    private fun reservePendingDelete(id: String, pending: PendingDelete): Boolean = synchronized(handleLock) {
+        if (pendingDelete[id] !== pending) return false
+        if (pendingDeleteReservations.containsKey(id)) return false
+        pendingDeleteReservations[id] = pending
+        true
+    }
+
+    private fun releasePendingDeleteReservation(id: String, pending: PendingDelete, deleteIfIdle: Boolean) {
+        var pendingToDelete: PendingDelete? = null
+        synchronized(handleLock) {
+            if (pendingDeleteReservations[id] === pending) pendingDeleteReservations.remove(id)
+            if (deleteIfIdle &&
+                !pendingDeleteReservations.containsKey(id) &&
+                pendingDelete[id] === pending &&
+                (activeHandles[id] ?: 0) == 0 &&
+                !removingIds.contains(id) &&
+                pending.generation == fileGeneration[id]
+            ) {
+                pendingToDelete = pending
+            }
+        }
+        val target = pendingToDelete
+        if (target == null) return
+        attemptPendingDelete(id, target)
+    }
+
     private fun releaseHandle(id: String) {
         var finalizePr: PendingReplace? = null
         var finalizeId: String? = null
@@ -1422,7 +1458,9 @@ class DesktopDownloads internal constructor(
             val pd = pendingDelete[id]
             val pr = pendingReplace[id]
             if (pd != null) {
-                if (pd.generation == fileGeneration[id]) {
+                if (pendingDeleteReservations.containsKey(id)) {
+                    // An in-progress resurrection owns deletion eligibility for this pending generation.
+                } else if (pd.generation == fileGeneration[id]) {
                     val ok = deleteFileRaw(fileFor(id))
                     if (ok) {
                         pendingDelete.remove(id)
@@ -1483,6 +1521,7 @@ class DesktopDownloads internal constructor(
             if (closed) return
             val current = pendingDelete[id]
             if (current !== expected) return
+            if (pendingDeleteReservations.containsKey(id)) return
             if ((activeHandles[id] ?: 0) > 0) return
             if (current.generation != fileGeneration[id]) return
             if (removingIds.contains(id)) return
@@ -1512,9 +1551,11 @@ class DesktopDownloads internal constructor(
             trash = pendingTrash.toList()
         }
         for ((id, record) in deleteIds) {
-            if (synchronized(handleLock) { pendingDelete[id] === record && (activeHandles[id] ?: 0) == 0 && record.generation == fileGeneration[id] }) {
-                attemptPendingDelete(id, record)
+            val eligible = synchronized(handleLock) {
+                pendingDelete[id] === record && !pendingDeleteReservations.containsKey(id) &&
+                    (activeHandles[id] ?: 0) == 0 && record.generation == fileGeneration[id]
             }
+            if (eligible) attemptPendingDelete(id, record)
         }
         retryPendingTrashNow(trash)
     }
@@ -2070,7 +2111,10 @@ class DesktopDownloads internal constructor(
                 } catch (_: Throwable) {
                     null
                 }
-                if (validated !is CachedInspectResult.Valid) return null
+                if (validated !is CachedInspectResult.Valid) {
+                    synchronized(handleLock) { validatedRows.remove(id) }
+                    return null
+                }
                 if (!lease.stillCurrent()) return null
                 synchronized(handleLock) {
                     if (publishedRows[id] == saved && publishedGeneration[id] == pubGen &&
@@ -2226,9 +2270,12 @@ class DesktopDownloads internal constructor(
                 val dest = fileFor(id)
                 val safeInfo = cache.safeFileIdentity(dest)
                 if (safeInfo == null) {
-                    if (Files.exists(dest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                        // Unsafe link/reparse/root mismatch: never follow or replace it blindly; fail closed.
-                        return@withLock TrackOutcome.Failed
+                    synchronized(handleLock) { validatedRows.remove(id) }
+                    when (cache.inspectRegularFile(dest)) {
+                        // Confirmed absent: a replacement transfer/import may proceed below.
+                        CacheFileState.MISSING -> Unit
+                        // Unsafe/indeterminate existing path: never follow, replace or delete it blindly.
+                        else -> return@withLock TrackOutcome.Failed
                     }
                 } else if (safeInfo.size == existingSnapshot.bytes && existingSnapshot.bytes > 0L) {
                     val (check, verifiedIdentity) = validatePinned(
@@ -2237,16 +2284,16 @@ class DesktopDownloads internal constructor(
                     val reusable = check is CachedInspectResult.Valid ||
                         (check is CachedInspectResult.Failed && check.reason.isTemporarilyUnsupported)
                     if (reusable && verifiedIdentity != null) {
+                        if (check !is CachedInspectResult.Valid) {
+                            // Unprobed/temporarily unsupported copy: never reuse a prior validation cache.
+                            synchronized(handleLock) { validatedRows.remove(id) }
+                        }
                         if (!manual) {
                             if (existingSnapshot.manual) return@withLock TrackOutcome.Failed
                             if (existingSnapshot.bytes > budget) return@withLock TrackOutcome.Failed
                             val genOk = synchronized(handleLock) { smartGeneration == smartGen }
                             val smartOk = lock.withLock { db.smart }
                             if (!genOk || !smartOk) return@withLock TrackOutcome.Failed
-                            if (check !is CachedInspectResult.Valid) {
-                                // Unprobed/temporarily unsupported copy: never reuse a prior validation cache.
-                                synchronized(handleLock) { validatedRows.remove(id) }
-                            }
                             // Healthy smart copy needs no scan/network; nothing to persist.
                             clearFolderIssueOnReuse(rootGenForCheck)
                             return@withLock TrackOutcome.Saved(existingSnapshot.bytes)
@@ -2297,69 +2344,86 @@ class DesktopDownloads internal constructor(
                         clearFolderIssueOnReuse(rootGenForCheck)
                         return@withLock TrackOutcome.Saved(existingSnapshot.bytes)
                     }
+                    // Revalidation failed (INVALID/KIND_MISMATCH/etc.) or gave no verified identity: never keep a
+                    // previous validation cache across replacement failure or rollback.
+                    synchronized(handleLock) { validatedRows.remove(id) }
+                } else {
+                    synchronized(handleLock) { validatedRows.remove(id) }
                 }
             }
 
             // 2. Removed row whose pending-delete file is still intact: resurrect format/source without transfer.
             val pendingSnapshot = synchronized(handleLock) { pendingDelete[id] }
-            if (existingSnapshot == null && pendingSnapshot != null) {
-                val verified = verifyPendingFile(id, pendingSnapshot)
-                val verifiedFormat = verified?.format
-                val verifiedIdentity = verified?.identity
-                val verifiedValid = verified?.validated == true
-                if (verifiedFormat != null && verifiedIdentity != null) {
-                    val committedRow = lock.withLock {
-                        if (closed) return@withLock null
-                        val stillSame = synchronized(handleLock) {
-                            pendingDelete[id] === pendingSnapshot &&
-                                idGenerations[id] == idGen &&
-                                rootGeneration == rootGenForCheck &&
-                                !removingIds.contains(id) &&
-                                (manual || smartGeneration == smartGen)
-                        }
-                        if (!stillSame) return@withLock null
-                        if (!manual) {
-                            if (!db.smart) return@withLock null
-                            val target = effectiveBudgetLocked()
-                            val bytes = pendingSnapshot.row.bytes
-                            if (bytes <= 0L || bytes > perTrackMaxBytes || bytes > budget) return@withLock null
-                            val others = db.saved.entries.filter { it.key != id && !it.value.manual }
-                            if (others.sumOf { it.value.bytes } + bytes > target) return@withLock null
-                            if (others.size + 1 > smartTrackCap(target)) return@withLock null
-                        }
-                        val row = Download(
-                            song = song,
-                            bytes = pendingSnapshot.row.bytes,
-                            manual = manual,
-                            format = verifiedFormat,
-                            source = pendingSnapshot.row.source,
-                        )
-                        val oldRow = db.saved[id]
-                        db.saved[id] = row
-                        try {
-                            saveIndexLocked()
-                        } catch (t: Throwable) {
-                            if (oldRow == null) db.saved.remove(id) else db.saved[id] = oldRow
-                            xlog("downloads: resurrection persist failed (${t::class.simpleName})")
-                            return@withLock null
-                        }
-                        synchronized(handleLock) {
-                            if (pendingDelete[id] === pendingSnapshot) pendingDelete.remove(id)
-                            val gen = ++generationCounter
-                            fileGeneration[id] = gen
-                            if (verifiedValid) {
-                                validatedRows[id] = ValidatedRow(rowFingerprint(row), gen, verifiedIdentity)
-                            } else {
-                                // Resurrected without a completed probe: the first open after capability restoration
-                                // must re-probe under the pinned lease.
-                                validatedRows.remove(id)
+            if (existingSnapshot == null && pendingSnapshot != null && reservePendingDelete(id, pendingSnapshot)) {
+                var committed = false
+                try {
+                    val verified = verifyPendingFile(id, pendingSnapshot)
+                    val verifiedFormat = verified?.format
+                    val verifiedIdentity = verified?.identity
+                    val verifiedValid = verified?.validated == true
+                    if (verifiedFormat != null && verifiedIdentity != null) {
+                        val committedRow = lock.withLock {
+                            if (closed) return@withLock null
+                            val stillSame = synchronized(handleLock) {
+                                pendingDelete[id] === pendingSnapshot &&
+                                    pendingDeleteReservations[id] === pendingSnapshot &&
+                                    idGenerations[id] == idGen &&
+                                    rootGeneration == rootGenForCheck &&
+                                    !removingIds.contains(id) &&
+                                    (manual || smartGeneration == smartGen)
                             }
-                            if (rootGeneration == rootGenForCheck) folderIssue = null
+                            if (!stillSame) return@withLock null
+                            if (!manual) {
+                                if (!db.smart) return@withLock null
+                                val target = effectiveBudgetLocked()
+                                val bytes = pendingSnapshot.row.bytes
+                                if (bytes <= 0L || bytes > perTrackMaxBytes || bytes > budget) return@withLock null
+                                val others = db.saved.entries.filter { it.key != id && !it.value.manual }
+                                if (others.sumOf { it.value.bytes } + bytes > target) return@withLock null
+                                if (others.size + 1 > smartTrackCap(target)) return@withLock null
+                            }
+                            val row = Download(
+                                song = song,
+                                bytes = pendingSnapshot.row.bytes,
+                                manual = manual,
+                                format = verifiedFormat,
+                                source = pendingSnapshot.row.source,
+                            )
+                            val oldRow = db.saved[id]
+                            db.saved[id] = row
+                            try {
+                                saveIndexLocked()
+                            } catch (t: Throwable) {
+                                if (oldRow == null) db.saved.remove(id) else db.saved[id] = oldRow
+                                xlog("downloads: resurrection persist failed (${t::class.simpleName})")
+                                return@withLock null
+                            }
+                            synchronized(handleLock) {
+                                if (pendingDelete[id] === pendingSnapshot) pendingDelete.remove(id)
+                                if (pendingDeleteReservations[id] === pendingSnapshot) {
+                                    pendingDeleteReservations.remove(id)
+                                }
+                                val gen = ++generationCounter
+                                fileGeneration[id] = gen
+                                if (verifiedValid) {
+                                    validatedRows[id] = ValidatedRow(rowFingerprint(row), gen, verifiedIdentity)
+                                } else {
+                                    // Resurrected without a completed probe: the first open after capability restoration
+                                    // must re-probe under the pinned lease.
+                                    validatedRows.remove(id)
+                                }
+                                if (rootGeneration == rootGenForCheck) folderIssue = null
+                            }
+                            publishLocked()
+                            row
                         }
-                        publishLocked()
-                        row
+                        if (committedRow != null) {
+                            committed = true
+                            return@withLock TrackOutcome.Saved(committedRow.bytes)
+                        }
                     }
-                    return@withLock if (committedRow != null) TrackOutcome.Saved(committedRow.bytes) else TrackOutcome.Failed
+                } finally {
+                    if (!committed) releasePendingDeleteReservation(id, pendingSnapshot, deleteIfIdle = true)
                 }
             }
 
@@ -2883,16 +2947,17 @@ class DesktopDownloads internal constructor(
         var committedIdentity: CacheFileIdentity? = null
         try {
             if (!cache.rootStillBound()) throw IOException("downloads root is not current")
-            if (Files.exists(dest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                if (cache.safeFileIdentity(dest) == null) {
-                    throw IOException("existing destination is not a safe private file")
+            when (cache.inspectRegularFile(dest)) {
+                CacheFileState.MISSING -> Unit
+                CacheFileState.OK -> {
+                    val b = Files.createTempFile(directory, "${keyFor(id)}.", ROLLBACK_SUFFIX)
+                    backup = b
+                    if (!cache.safeMoveReplacing(dest, b)) {
+                        throw IOException("could not stage previous cache file for rollback")
+                    }
+                    backupHoldsPrevious = true
                 }
-                val b = Files.createTempFile(directory, "${keyFor(id)}.", ROLLBACK_SUFFIX)
-                backup = b
-                if (!cache.safeMoveReplacing(dest, b)) {
-                    throw IOException("could not stage previous cache file for rollback")
-                }
-                backupHoldsPrevious = true
+                else -> throw IOException("existing destination is not a safe private file")
             }
             val partInfo = cache.safeFileIdentity(part, plan.bytes)
                 ?: throw IOException("staged part changed before move")
@@ -2932,6 +2997,7 @@ class DesktopDownloads internal constructor(
             }
             deleteOwnedPart(part)
             xlog("downloads: staged move failed (${t::class.simpleName})")
+            synchronized(handleLock) { validatedRows.remove(id) }
             setFolderIssueLockedNoPublish(plan.rootGen, SaveIssue.IO)
             publishLocked()
             return TrackOutcome.Failed

@@ -257,6 +257,7 @@ class DesktopWave3GraphTest {
                 val revisionBefore = graph.yt.streamSupportRevision
                 graph.player.onDecoderFailure!!.invoke(AudioFormat("aac", "mp4", 140, 128, 44_100, "lc"))
                 assertTrue(awaitTrue { providerCalls.get() >= 2 }, "decoder failure triggers one off-UI re-probe")
+                assertTrue(awaitTrue { !graph.decoderReprobePending })
                 delay(80)
                 assertEquals(fullKinds, graph.decoderMask.value)
                 assertEquals(StreamSupport(aacLc = true, heAac = false), streamSupportOf(graph.yt))
@@ -271,8 +272,14 @@ class DesktopWave3GraphTest {
                 val aac = AudioFormat("aac", "mp4", 140, 128, 44_100, "lc")
                 repeat(5) { graph.player.onDecoderFailure!!.invoke(aac) }
                 assertTrue(awaitTrue { graph.decoderMask.value == WEBM_OPUS }, "confirmed lost AAC bit is revoked")
+                assertTrue(awaitTrue { !graph.decoderReprobePending })
                 assertTrue(awaitTrue { graph.capabilities.get(FeatureKey.OFFLINE_DOWNLOADS) is FeatureState.Degraded })
-                assertEquals(callsBeforeRevoke + 1, providerCalls.get(), "burst of failures coalesces into one re-probe")
+                delay(80)
+                assertEquals(
+                    callsBeforeRevoke + 1,
+                    providerCalls.get(),
+                    "burst of failures coalesces into one queued re-probe with no delayed redundant pass",
+                )
                 assertTrue(providerThreads.drop(callsBeforeRevoke).none { it == revokeCallerThread }, "re-probe runs off the caller thread")
                 assertEquals(StreamSupport(aacLc = false, heAac = false), streamSupportOf(graph.yt))
                 assertEquals(2L, graph.yt.streamSupportRevision, "mode change gets its own monotonic revision")

@@ -34,6 +34,8 @@ class DesktopCacheRootBindingTest {
         var attributesFor: (Path) -> Int = { WinAttributes.DIRECTORY }
         var volumeFor: (Path) -> Long = { 7L }
         var finalPathFor: (Path) -> String? = { it.toString() }
+        var queryOverride: ((Path) -> PathAttributesQuery)? = null
+        var failOpen: (Path) -> Boolean = { false }
         private var nextId = 0
         private val pathIds = HashMap<String, Int>()
 
@@ -48,10 +50,14 @@ class DesktopCacheRootBindingTest {
             return drive
         }
 
-        override fun pathAttributes(path: String): PathAttributes? {
-            val normalized = normalized(path) ?: return null
-            if (!existing(normalized)) return null
-            return PathAttributes(attributesFor(normalized), 0L, 0L)
+        override fun pathAttributes(path: String): PathAttributes? =
+            (queryPathAttributes(path) as? PathAttributesQuery.Present)?.attributes
+
+        override fun queryPathAttributes(path: String): PathAttributesQuery {
+            val normalized = normalized(path) ?: return PathAttributesQuery.Indeterminate(-1)
+            queryOverride?.let { return it(normalized) }
+            if (!existing(normalized)) return PathAttributesQuery.Missing
+            return PathAttributesQuery.Present(PathAttributes(attributesFor(normalized), 0L, 0L))
         }
 
         override fun open(
@@ -63,7 +69,7 @@ class DesktopCacheRootBindingTest {
         ): MusicHandle? {
             val normalized = normalized(path) ?: return null
             openCalls.add(normalized)
-            if (!existing(normalized)) return null
+            if (!existing(normalized) || failOpen(normalized)) return null
             val key = FolderPathPolicy.comparisonText(normalized)
             val id = pathIds.getOrPut(key) { ++nextId }
             return FakeHandle(normalized, id)
@@ -157,6 +163,50 @@ class DesktopCacheRootBindingTest {
                 b.existing = { p -> !same(p, root) && !same(p, rootParent) }
             }
             assertTrue(DesktopCacheAccess(root, backend = missingSuffix).verifyRootAncestorsForCreate())
+
+            // Indeterminate attribute-query errors (access denied / IO) are not confirmed absence and must reject.
+            val indeterminate = FakeWinBackend().also { b ->
+                b.existing = { p -> !same(p, root) && !same(p, rootParent) }
+                b.queryOverride = { p ->
+                    if (same(p, rootParent)) PathAttributesQuery.Indeterminate(5)
+                    else if (b.existing(p)) PathAttributesQuery.Present(PathAttributes(b.attributesFor(p), 0L, 0L))
+                    else PathAttributesQuery.Missing
+                }
+            }
+            val indeterminateCache = DesktopCacheAccess(root, backend = indeterminate)
+            assertFalse(indeterminateCache.verifyRootAncestorsForCreate())
+            assertFalse(indeterminateCache.ensureRootDirectory())
+            assertFalse(Files.exists(rootParent), "indeterminate verification must not create directories")
+            assertTrue(
+                indeterminate.openCalls.none { same(it, root) },
+                "must stop at the indeterminate ancestor before querying the full downloads path",
+            )
+
+            // A component that exists (Present) but cannot be opened is not confirmed absent either.
+            val presentButUnopenable = FakeWinBackend().also { b ->
+                b.existing = { p -> !same(p, root) }
+                b.failOpen = { p -> same(p, rootParent) }
+            }
+            assertFalse(DesktopCacheAccess(root, backend = presentButUnopenable).verifyRootAncestorsForCreate())
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun windowsEnsureRootDirectoryCreatesConfirmedMissingSuffixAndBinds() {
+        val base = tempDir()
+        try {
+            val profile = base.resolve("new-profile")
+            val root = profile.resolve("downloads")
+            val backend = FakeWinBackend().also { b ->
+                b.existing = { p -> Files.exists(p) }
+                b.attributesFor = { p -> if (Files.isDirectory(p)) WinAttributes.DIRECTORY else 0 }
+            }
+            val cache = DesktopCacheAccess(root, backend = backend)
+            assertTrue(cache.ensureRootDirectory())
+            assertTrue(Files.isDirectory(root), "confirmed missing components are created component-by-component")
+            assertTrue(cache.rootStillBound())
         } finally {
             deleteRecursively(base)
         }
