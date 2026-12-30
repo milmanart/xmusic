@@ -280,6 +280,7 @@ public static class XMusicShortcutIdentity {
     ): Boolean {
         if (!isSupported) return false
         if (appUserModelId.isNullOrEmpty()) return false
+        runCatching { Files.createDirectories(lnkPath.parent) }
         // Pass all values through environment variables so no path/text is interpolated into PowerShell code.
         val command = """
             ${'$'}ErrorActionPreference = 'Stop'
@@ -294,7 +295,7 @@ public static class XMusicShortcutIdentity {
             if (-not ('XMusicShortcutIdentity' -as [type])) { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${'$'}env:XMUSIC_IDENTITY_CS_B64))) }
             if (-not ([XMusicShortcutIdentity]::Set(${'$'}env:XMUSIC_LNK, ${'$'}env:XMUSIC_AUMID))) { exit 3 }
         """.trimIndent()
-        val (code, _) = runCatching {
+        val (code, createOutput) = runCatching {
             powershell(
                 command,
                 mapOf(
@@ -309,7 +310,10 @@ public static class XMusicShortcutIdentity {
                 ),
             )
         }.getOrElse { return false }
-        if (code != 0 || !Files.isRegularFile(lnkPath)) return false
+        if (code != 0 || !Files.isRegularFile(lnkPath)) {
+            xlog("shell: shortcut helper failed code=$code: ${createOutput.take(400).replace(lnkPath.toString(), "<lnk>")}")
+            return false
+        }
         // Verify the stored AUMID via IPropertyStore (Get uses [out] parameter by ref through C# wrapper).
         val verify = """
             ${'$'}ErrorActionPreference = 'Stop'
@@ -318,7 +322,7 @@ public static class XMusicShortcutIdentity {
             if (-not ${'$'}value) { exit 3 }
             if (${'$'}value -ne ${'$'}env:XMUSIC_AUMID) { exit 4 }
         """.trimIndent()
-        val (verifyCode, _) = runCatching {
+        val (verifyCode, verifyOutput) = runCatching {
             powershell(
                 verify,
                 mapOf(
@@ -328,6 +332,9 @@ public static class XMusicShortcutIdentity {
                 ),
             )
         }.getOrElse { return false }
+        if (verifyCode != 0) {
+            xlog("shell: shortcut verify failed code=$verifyCode: ${verifyOutput.take(400).replace(lnkPath.toString(), "<lnk>")}")
+        }
         return verifyCode == 0
     }
 
