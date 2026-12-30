@@ -130,7 +130,7 @@ class PackCatalogAndInventoryTest {
             assertTrue(depView.active)
             assertTrue(depView.enabled)
             assertTrue(depView.selected)
-            assertEquals(PackHealth.READY, depView.health)
+            assertEquals(PackHealth.READY, depView.health, "view=$depView")
             assertEquals(PackRemediation.NONE, depView.remediation)
             assertEquals(PackConsentStatus.GRANTED, depView.consent)
             assertEquals("1.0.0", depView.version)

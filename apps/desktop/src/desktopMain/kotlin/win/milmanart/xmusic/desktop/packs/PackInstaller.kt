@@ -631,6 +631,9 @@ class PackInstaller(
             receiptPathWritten = receiptTarget
             faults.beforePublish()
             writeOwnerMarker(staging!!, id, version, accepted.manifestSha256, txId)
+            // The staging marker identifies interrupted staging under .tmp; it must not be published
+            // into the immutable version directory (which verifies the exact manifest file set).
+            Files.deleteIfExists(staging!!.resolve(PackFiles.STAGING_MARKER))
             val packDir = packDir(id)
             if (PackFiles.isLinkOrReparsePoint(packDir)) {
                 return PackInstallResult.Rejected(PackFailureCode.UNSAFE_PATH, "pack directory contains a link/reparse point")
@@ -936,6 +939,7 @@ class PackInstaller(
         if (!removedAll) return false
         val ownerMarker = vdir.resolve(PackFiles.OWNER_MARKER)
         runCatching { Files.deleteIfExists(ownerMarker) }
+        runCatching { Files.deleteIfExists(vdir.resolve(PackFiles.STAGING_MARKER)) }
         // Remove empty directories bottom-up; never delete a directory containing foreign files.
         runCatching {
             Files.walk(vdir).use { stream ->
@@ -1354,8 +1358,15 @@ class PackInstaller(
                 val name = child.fileName?.toString() ?: continue
                 if (PackFiles.isLinkOrReparsePoint(child)) continue
                 if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
-                    val marker = PackMarkerCodec.read(child.resolve(PackFiles.STAGING_MARKER))
-                    if (marker != null && marker.kind == "staging") {
+                    val stagingMarker = PackMarkerCodec.read(child.resolve(PackFiles.STAGING_MARKER))
+                    val ownerMarker = if (stagingMarker == null) {
+                        PackMarkerCodec.read(child.resolve(PackFiles.OWNER_MARKER))
+                    } else {
+                        null
+                    }
+                    val ownedStaging = (stagingMarker != null && stagingMarker.kind == "staging") ||
+                        (ownerMarker != null && ownerMarker.kind == "installed")
+                    if (ownedStaging) {
                         if (PackFiles.deleteTree(child)) cleanedStaging.add(name)
                     }
                 } else if (PackFiles.isOwnTempFile(name)) {

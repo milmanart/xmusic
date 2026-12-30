@@ -32,7 +32,7 @@ class PackInstallerTest {
 
     private fun assertActive(installer: PackInstaller, env: PackEnvironment, id: String, version: String) {
         val resolved = installer.resolve(id, env)
-        val ready = assertIs<PackResolveResult.Ready>(resolved, "expected active $id@$version")
+        val ready = assertIs<PackResolveResult.Ready>(resolved, "expected active $id@$version, was $resolved")
         assertEquals(version, ready.version)
     }
 
@@ -74,6 +74,7 @@ class PackInstallerTest {
             assertTrue(progress.isNotEmpty())
             assertTrue(Files.isRegularFile(root.resolve("focus/1.0.0/bin/worker.exe")))
             assertTrue(Files.isRegularFile(root.resolve("focus/1.0.0/.xmusic-pack-owner.json")))
+            assertFalse(Files.exists(root.resolve("focus/1.0.0/.xmusic-pack-staging.json")), "staging marker must not be published")
             assertTrue(Files.isRegularFile(root.resolve("focus/receipts/1.0.0.json")))
             assertTrue(Files.isRegularFile(root.resolve("focus/activation.json")))
             assertNoStagingRemnants(root)
@@ -327,6 +328,10 @@ class PackInstallerTest {
             Files.createDirectories(ownedStage)
             Files.writeString(ownedStage.resolve(".xmusic-pack-staging.json"), PackTestFixtures.markerJson("staging", "core", "1.0.0", sha, "tx-owned"))
             Files.writeString(ownedStage.resolve("partial.bin"), "partial")
+            val ownerOnlyStage = tmp.resolve("stage-owner-only.tmp")
+            Files.createDirectories(ownerOnlyStage)
+            Files.writeString(ownerOnlyStage.resolve(".xmusic-pack-owner.json"), PackTestFixtures.markerJson("installed", "core", "1.0.0", sha, "tx-owner-only"))
+            Files.writeString(ownerOnlyStage.resolve("partial.bin"), "partial")
             val foreignStage = tmp.resolve("foreign-dir")
             Files.createDirectories(foreignStage)
             Files.writeString(foreignStage.resolve("keep.txt"), "keep")
@@ -344,8 +349,10 @@ class PackInstallerTest {
             val reopened = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
             val report = reopened.initialRecovery
             assertTrue(report.cleanedStaging.contains("stage-owned.tmp"), "report=$report")
+            assertTrue(report.cleanedStaging.contains("stage-owner-only.tmp"), "report=$report")
             assertTrue(report.removedOrphanVersions.contains("core/9.9.9"), "report=$report")
             assertFalse(Files.exists(ownedStage))
+            assertFalse(Files.exists(ownerOnlyStage))
             assertFalse(Files.exists(orphan))
             assertTrue(Files.exists(foreignStage.resolve("keep.txt")))
             assertTrue(Files.exists(tmp.resolve("foreign.txt")))

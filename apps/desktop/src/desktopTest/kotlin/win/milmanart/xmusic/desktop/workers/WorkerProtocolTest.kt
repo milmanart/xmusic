@@ -301,6 +301,9 @@ class WorkerProtocolTest {
         expectError(WorkerProtocolError.DIMENSION_MISMATCH) {
             decodeControlJson(jsonWith(jrObj, "byteLength", "99").toString())
         }
+        expectError(WorkerProtocolError.OVERFLOW) {
+            decodeControlJson(jsonWith(jrObj, "byteLength", "999999999999999999999999").toString())
+        }
         expectError(WorkerProtocolError.DIMENSION_MISMATCH) {
             decodeControlJson(jsonWith(jrObj, "dims", "[1,1,2]").toString())
         }

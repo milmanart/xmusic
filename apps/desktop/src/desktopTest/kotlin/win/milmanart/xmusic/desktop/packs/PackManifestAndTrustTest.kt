@@ -388,16 +388,23 @@ class PackManifestAndTrustTest {
 
     @Test
     fun allowlistAndLimitsAreEnforced() {
-        val built = PackTestFixtures.build(id = "focus-model", role = "focus-model")
         val allow = PackAllowlist(
             allowedRoles = setOf(PackRole.DATA),
             allowedPackIds = setOf("core"),
             allowedDependencyIds = setOf("dep"),
             allowedEntrypointExtensions = setOf("onnx"),
         )
-        val denied = PackManifestParser.parse(built.json.toByteArray(), PackLimits(), allow)
+        // Allowed identity, disallowed role.
+        val roleDenied = PackTestFixtures.build(id = "core", role = "focus-model")
+        val denied = PackManifestParser.parse(roleDenied.json.toByteArray(), PackLimits(), allow)
         assertIs<PackManifestParseResult.Invalid>(denied)
         assertEquals(PackFailureCode.INVALID_ROLE, denied.code)
+
+        // Allowed role, disallowed pack id.
+        val idDenied = PackTestFixtures.build(id = "focus-model", role = "data")
+        val deniedId = PackManifestParser.parse(idDenied.json.toByteArray(), PackLimits(), allow)
+        assertIs<PackManifestParseResult.Invalid>(deniedId)
+        assertEquals(PackFailureCode.INVALID_ID, deniedId.code)
 
         val huge = ByteArray(64) { ' '.code.toByte() }
         assertInvalid(String(huge), PackFailureCode.MANIFEST_TOO_LARGE, PackLimits(maxManifestBytes = 16))

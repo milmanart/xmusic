@@ -851,7 +851,10 @@ object WorkerControlCodec {
                     throw WorkerProtocolException(WorkerProtocolError.SLOT_OUT_OF_RANGE, "slot $slot is out of range")
                 }
                 val dims = WorkerJson.dims(obj, "dims", limits.maxTensorBytes)
-                val bytes = WorkerJson.intVal(obj, "byteLength", 0, limits.maxTensorBytes)
+                // Parse the declared length as a bounded integer first; only the dims-derived
+                // size gate determines whether it fits maxTensorBytes. A length within Int range
+                // that disagrees with dims is a dimension mismatch, not an arithmetic overflow.
+                val bytes = WorkerJson.intVal(obj, "byteLength", 0, Int.MAX_VALUE)
                 val expectedBytes = tensorByteCount(dims)
                 if (expectedBytes == null || expectedBytes > limits.maxTensorBytes.toLong()) {
                     throw WorkerProtocolException(WorkerProtocolError.OVERFLOW, "tensor dimensions overflow")
