@@ -782,4 +782,63 @@ class DiscordRpcProtocolTest {
             ),
         )
     }
+    @Test
+    fun metadataIdsAndSingleDirectoryRelativeLocatorsAreBoundedWithoutBlockingLegitNames() {
+        val huge = " ".repeat(200_000)
+        assertNull(DiscordPresencePayloadBuilder.watchUrl(huge + "dQw4w9WgXcQ"))
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(
+                    artistIds = listOf(huge + "UC1234567890123456789012"),
+                    artists = emptyList(),
+                ),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(albumId = huge + "OLAK5uy_kAlbum", artists = emptyList()),
+                null,
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("recordings/private.wav")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.artistUrl(
+                DiscordTrackMetadata(artists = listOf("Artist recordings/private.wav")),
+            ),
+        )
+        assertNull(
+            DiscordPresencePayloadBuilder.albumUrl(
+                DiscordTrackMetadata(album = "recordings/private.wav", artists = listOf("Artist")),
+                null,
+            ),
+        )
+        assertEquals(
+            "https://music.youtube.com/search?q=AC%2FDC",
+            DiscordPresencePayloadBuilder.artistUrl(DiscordTrackMetadata(artists = listOf("AC/DC"))),
+        )
+        val legit = DiscordPresencePayloadBuilder.buildActivity(
+            sample(artists = listOf("AC/DC")),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertEquals("AC/DC", legit["state"]!!.jsonPrimitive.content)
+        val relative = DiscordPresencePayloadBuilder.buildActivity(
+            sample(
+                title = "Song recordings/private.wav",
+                artists = listOf("recordings/private.wav"),
+                album = "recordings/private.wav",
+            ),
+            DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+            focusBadgeRequested = true,
+        )
+        assertFalse(relative.containsKey("details"))
+        assertFalse(relative.containsKey("state"))
+        assertFalse(relative.containsKey("state_url"))
+        assertFalse(relative["assets"]!!.jsonObject.containsKey("large_text"))
+    }
+
 }

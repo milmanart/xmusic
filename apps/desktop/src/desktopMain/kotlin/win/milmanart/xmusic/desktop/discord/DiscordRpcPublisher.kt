@@ -9,6 +9,7 @@ import kotlinx.serialization.json.buildJsonObject
 import win.milmanart.xmusic.tr
 import java.net.URI
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
@@ -60,6 +61,12 @@ object DiscordPresencePayloadBuilder {
     private val DRIVE_PATH = Regex("[A-Za-z]:[\\\\/]")
     private val EMBEDDED_URI_SCHEME = Regex("(?i)[A-Za-z][A-Za-z0-9+.-]*:(//|/|\\\\)")
     private val EMBEDDED_POSIX_PATH = Regex("(?:^|[\\s(\\[{\"'])/(?:[^\\s/]+/)*[^\\s/]*")
+    private val RELATIVE_FILE_LOCATOR = Regex(
+        "(?i)(?:^|[\\s(\\[{\"'])(?:[^\\s/]+/)+[^\\s/]+\\.(?:" +
+            "wav|mp3|flac|ogg|opus|m4a|aac|wma|aiff?|alac|mp4|mkv|mov|avi|webm|midi?|pdf|txt|docx?|" +
+            "zip|rar|7z|exe|dll|bat|cmd|ps1|lnk|json|log|csv|m3u8?|wpl|pls" +
+            ")(?=$|[\\s)\\]}\"',.;:!?])",
+    )
     private val SIGNED_URL_PARAM = Regex(
         "(?i)(?:^|[?&\\s])(?:sig|signature|token|expire|expires|exp|key|auth|authorization|access_token|x-amz-[a-z0-9-]+|x-goog-[a-z0-9-]+)=",
     )
@@ -184,8 +191,15 @@ object DiscordPresencePayloadBuilder {
         return count
     }
 
+    private fun boundedId(raw: String?, maxChars: Int): String? {
+        if (raw == null || raw.length > maxChars + MAX_METADATA_SIZE_SLACK_CHARS) return null
+        val text = raw.trim()
+        if (text.isEmpty() || text.length > maxChars) return null
+        return text
+    }
+
     fun watchUrl(videoId: String?): String? {
-        val id = videoId?.trim().orEmpty()
+        val id = boundedId(videoId, 64) ?: return null
         if (!VIDEO_ID.matches(id)) return null
         val url = "https://music.youtube.com/watch?v=$id"
         return url.takeIf { it.length <= MAX_URL_CHARS }
@@ -196,7 +210,7 @@ object DiscordPresencePayloadBuilder {
         for (rawId in track.artistIds) {
             if (consideredIds >= MAX_METADATA_ENTRIES) break
             consideredIds++
-            val id = rawId.trim()
+            val id = boundedId(rawId, 64) ?: continue
             if (CHANNEL_ID.matches(id)) {
                 val url = "https://music.youtube.com/channel/$id"
                 if (url.length <= MAX_URL_CHARS) return url
@@ -207,8 +221,8 @@ object DiscordPresencePayloadBuilder {
     }
 
     fun albumUrl(track: DiscordTrackMetadata, watch: String?): String? {
-        val albumId = track.albumId?.trim().orEmpty()
-        if (albumId.isNotEmpty()) {
+        val albumId = boundedId(track.albumId, 128)
+        if (albumId != null) {
             val playlistCandidate = if (albumId.startsWith("VL")) albumId.removePrefix("VL") else albumId
             val url = when {
                 PLAYLIST_QUERY_ID.matches(playlistCandidate) ->
@@ -343,6 +357,7 @@ object DiscordPresencePayloadBuilder {
         if (text.contains("//") || text.contains("/../") || text.contains("/./") || text.endsWith("/")) return null
         if (text.count { it == '/' } > 1) return null
         if (EMBEDDED_POSIX_PATH.containsMatchIn(text)) return null
+        if (RELATIVE_FILE_LOCATOR.containsMatchIn(text)) return null
         if (text == "." || text == "..") return null
         return text
     }
@@ -352,38 +367,58 @@ object DiscordPresencePayloadBuilder {
  * Persistent per-connection inbound state shared across idle monitoring and request reads. Partial header/payload
  * bytes and decoded frames survive an idle-monitor stop so a handoff cannot desynchronize the stream.
  */
-private class ConnectionReceiveState {
+internal enum class ReceiveTerminal { CLOSE, CORRUPT }
+
+internal class ConnectionReceiveState {
     private val lock = Any()
     private val accumulator = DiscordRpcFrameAccumulator()
     private val frames = ArrayDeque<DiscordRpcFrame>()
+    private var terminal: ReceiveTerminal? = null
 
     fun feedChunk(chunk: ByteArray) {
         if (chunk.isEmpty()) return
         synchronized(lock) {
+            if (terminal != null) return
             val parsed = accumulator.feed(chunk)
             for (frame in parsed) frames.addLast(frame)
         }
     }
 
     fun pollFrame(): DiscordRpcFrame? = synchronized(lock) {
+        if (terminal != null) return@synchronized null
         if (frames.isEmpty()) null else frames.removeFirst()
     }
 
     fun requeueFront(frame: DiscordRpcFrame) {
         synchronized(lock) {
-            frames.addFirst(frame)
+            if (terminal == null) frames.addFirst(frame)
         }
     }
 
-    fun hasPartialFrame(): Boolean = synchronized(lock) { accumulator.hasPartialFrame() }
+    fun hasPartialFrame(): Boolean = synchronized(lock) {
+        terminal == null && accumulator.hasPartialFrame()
+    }
+
+    /** Terminal frames stay terminal even if the idle monitor is stopped before it can deliver onLost. */
+    fun markTerminal(corrupt: Boolean) {
+        synchronized(lock) {
+            if (terminal == null) terminal = if (corrupt) ReceiveTerminal.CORRUPT else ReceiveTerminal.CLOSE
+        }
+    }
+
+    fun terminal(): ReceiveTerminal? = synchronized(lock) { terminal }
+
+    internal fun pendingFrameCountForTest(): Int = synchronized(lock) { frames.size }
 }
 
-private class IdleReceiveMonitor(
+internal class IdleReceiveMonitor(
     val connection: DiscordRpcConnection,
     private val receiver: ConnectionReceiveState,
     private val onLost: (Boolean) -> Unit,
 ) {
     @Volatile private var stopped = false
+    internal var onFramePolledForTest: (() -> Unit)? = null
+    internal val receiveStateForTest: ConnectionReceiveState get() = receiver
     private val thread = Thread({ runLoop() }, "xmusic-discord-rpc-monitor")
 
     init {
@@ -423,6 +458,7 @@ private class IdleReceiveMonitor(
                     try {
                         receiver.feedChunk(chunk)
                     } catch (_: Throwable) {
+                        receiver.markTerminal(true)
                         if (!stopped) notifyLost(true)
                         return
                     }
@@ -439,33 +475,48 @@ private class IdleReceiveMonitor(
     private fun drainBufferedFrames(): Boolean {
         while (true) {
             if (stopped) return false
+            if (receiver.terminal() != null) return false
             val frame = receiver.pollFrame() ?: return true
-            if (stopped) {
-                receiver.requeueFront(frame)
-                return false
-            }
+            onFramePolledForTest?.invoke()
             when (frame.opcode) {
                 DiscordRpcProtocol.OP_PING -> {
+                    if (stopped) {
+                        receiver.requeueFront(frame)
+                        return false
+                    }
                     try {
                         val pong = DiscordRpcProtocol.encodeFrame(DiscordRpcProtocol.buildPong(frame.payload))
                         connection.writeAll(pong, IDLE_PONG_TIMEOUT_MS)
                     } catch (_: Throwable) {
+                        receiver.markTerminal(false)
                         if (!stopped) notifyLost(false)
                         return false
                     }
                 }
-                DiscordRpcProtocol.OP_PONG -> { }
+                DiscordRpcProtocol.OP_PONG -> {
+                    if (stopped) {
+                        receiver.requeueFront(frame)
+                        return false
+                    }
+                }
                 DiscordRpcProtocol.OP_CLOSE -> {
+                    receiver.markTerminal(false)
                     if (!stopped) notifyLost(false)
                     return false
                 }
                 DiscordRpcProtocol.OP_FRAME -> {
                     if (DiscordRpcProtocol.parseEnvelope(frame.payload) == null) {
+                        receiver.markTerminal(true)
                         if (!stopped) notifyLost(true)
+                        return false
+                    }
+                    if (stopped) {
+                        receiver.requeueFront(frame)
                         return false
                     }
                 }
                 else -> {
+                    receiver.markTerminal(true)
                     if (!stopped) notifyLost(true)
                     return false
                 }
@@ -506,7 +557,10 @@ private class LifecycleDetach(
     val monitor: IdleReceiveMonitor?,
     val clearable: DetachedConnectionState?,
     val cancelledConnection: DiscordRpcConnection?,
-)
+) {
+    var applied = false
+    var watcherStarted = false
+}
 
 /**
  * Bounded local Discord RPC publisher (§4.2). Desired state is updated under a short state monitor; discovery,
@@ -532,6 +586,7 @@ class DiscordRpcPublisher(
         private const val NO_TIME = Long.MIN_VALUE
         private const val MAX_IDENTITY_ARTISTS = 64
         private val DISCORD_CLIENT_IMAGES = setOf("discord.exe", "discordptb.exe", "discordcanary.exe")
+        private const val HEX_DIGITS = "0123456789abcdef"
     }
 
     private val stateLock = Any()
@@ -563,7 +618,9 @@ class DiscordRpcPublisher(
     private var lifecycleEpoch = 0L
     private var pendingLifecycleDetach = false
     private var pendingClearFailure: DiscordRpcStatus? = null
+    private var playbackTransitionEpoch = 0L
     internal var onDrivePassCompleteForTest: (() -> Unit)? = null
+    internal var configureMonitorForTest: ((IdleReceiveMonitor) -> Unit)? = null
 
     private var connection: DiscordRpcConnection? = null
     private var connectionReceiver: ConnectionReceiveState? = null
@@ -605,8 +662,8 @@ class DiscordRpcPublisher(
                 pendingIdleConnect = false
                 forceConnectAttempt = false
                 detach = detachForLifecycleLocked()
-                if (detach != null) {
-                    pendingRetirements.addLast(detach!!)
+                detach?.let {
+                    pendingRetirements.addLast(it)
                     pendingLifecycleDetach = true
                 }
                 setStatusLocked(DiscordRpcStatus.OFF, null)
@@ -641,8 +698,8 @@ class DiscordRpcPublisher(
             lifecycleEpoch++
             pendingClearFailure = null
             detach = detachForLifecycleLocked()
-            if (detach != null) {
-                pendingRetirements.addLast(detach!!)
+            detach?.let {
+                pendingRetirements.addLast(it)
                 pendingLifecycleDetach = true
             }
             idValid = validation.ok
@@ -679,8 +736,8 @@ class DiscordRpcPublisher(
             lifecycleEpoch++
             pendingClearFailure = null
             detach = detachForLifecycleLocked()
-            if (detach != null) {
-                pendingRetirements.addLast(detach!!)
+            detach?.let {
+                pendingRetirements.addLast(it)
                 pendingLifecycleDetach = true
             }
             this.selectedPipeIndex = selectedPipeIndex
@@ -714,8 +771,8 @@ class DiscordRpcPublisher(
             lifecycleEpoch++
             pendingClearFailure = null
             detach = detachForLifecycleLocked()
-            if (detach != null) {
-                pendingRetirements.addLast(detach!!)
+            detach?.let {
+                pendingRetirements.addLast(it)
                 pendingLifecycleDetach = true
             }
             hostInstallPath = normalized
@@ -769,6 +826,7 @@ class DiscordRpcPublisher(
                 setStatusLocked(DiscordRpcStatus.OFF, null)
                 return
             }
+            playbackTransitionEpoch++
             pendingClearFailure = null
             val wasActive = desired != null
             desired = active
@@ -808,7 +866,6 @@ class DiscordRpcPublisher(
         synchronized(stateLock) {
             if (closed || !suspended) return
             lifecycleEpoch++
-            pendingClearFailure = null
             suspended = false
             frozenTimestamps = null
             frozenIncarnationKey = null
@@ -916,8 +973,8 @@ class DiscordRpcPublisher(
             pendingIdleConnect = false
             forceConnectAttempt = false
             detach = detachForLifecycleLocked()
-            if (detach != null) {
-                pendingRetirements.addLast(detach!!)
+            detach?.let {
+                pendingRetirements.addLast(it)
                 pendingLifecycleDetach = true
             }
             _state.value = DiscordRpcPublisherState(
@@ -938,6 +995,7 @@ class DiscordRpcPublisher(
         synchronized(stateLock) {
             if (closed) return
             lifecycleEpoch++
+            playbackTransitionEpoch++
             if (suspendNow) suspended = true
             desired = null
             frozenTimestamps = null
@@ -954,8 +1012,8 @@ class DiscordRpcPublisher(
             if (active != null) {
                 cancelledWasConnection = connection === active
                 detach = detachForLifecycleLocked()
-                if (detach != null) {
-                    pendingRetirements.addLast(detach!!)
+                detach?.let {
+                    pendingRetirements.addLast(it)
                     pendingLifecycleDetach = true
                 }
             }
@@ -1017,18 +1075,72 @@ class DiscordRpcPublisher(
         }
     }
 
-    private fun drainPendingRetirementsUnderIoLock() {
+    private fun detachConnections(detach: LifecycleDetach): List<DiscordRpcConnection> {
+        val out = ArrayList<DiscordRpcConnection>(2)
+        detach.cancelledConnection?.let { out += it }
+        detach.clearable?.connection?.let { conn ->
+            if (out.none { it === conn }) out += conn
+        }
+        return out
+    }
+
+    private fun detachRetired(detach: LifecycleDetach): Boolean =
+        detachConnections(detach).all { it.isRetired() }
+
+    /**
+     * Applies queued detach work and removes an entry only after the transport reports actual native retirement.
+     * If retirement is still pending after close(), an asynchronous waiter keeps the barrier and requests a new
+     * drive once the handle/workspace is really retired, so lifecycle callers remain bounded.
+     */
+    private fun drainPendingRetirementsUnderIoLock(): Boolean {
         while (true) {
             val detach = synchronized(stateLock) {
-                if (pendingRetirements.isEmpty()) {
+                val first = pendingRetirements.firstOrNull()
+                if (first == null) {
                     pendingLifecycleDetach = false
                     null
                 } else {
-                    pendingRetirements.removeFirst()
+                    first
                 }
-            } ?: return
-            applyLifecycleDetach(detach, attemptClear = true, sendCloseFrame = true)
+            } ?: return true
+            if (!detach.applied) {
+                applyLifecycleDetach(detach, attemptClear = true, sendCloseFrame = true)
+                detach.applied = true
+            }
+            if (!detachRetired(detach)) {
+                scheduleRetirementWatcher(detach)
+                return false
+            }
+            synchronized(stateLock) {
+                if (pendingRetirements.firstOrNull() === detach) pendingRetirements.removeFirst()
+            }
         }
+    }
+
+    private fun scheduleRetirementWatcher(detach: LifecycleDetach) {
+        val start = synchronized(stateLock) {
+            if (detach.watcherStarted) {
+                false
+            } else {
+                detach.watcherStarted = true
+                true
+            }
+        }
+        if (!start) return
+        val connections = detachConnections(detach)
+        val thread = Thread({
+            while (connections.any { !it.isRetired() }) {
+                for (conn in connections) {
+                    if (!conn.isRetired()) runCatching { conn.awaitRetired(1_000L) }
+                }
+            }
+            synchronized(stateLock) {
+                if (pendingRetirements.firstOrNull() === detach) pendingRetirements.removeFirst()
+            }
+            requestDrive(forceRetirementDrain = true)
+        }, "xmusic-discord-retirement-waiter")
+        thread.isDaemon = true
+        thread.start()
     }
 
     private fun drive() {
@@ -1052,27 +1164,30 @@ class DiscordRpcPublisher(
         try {
             while (true) {
                 synchronized(driveStateLock) { driveRequested = false }
+                var blockedOnRetirement = false
                 ioLock.lock()
                 try {
-                    drainPendingRetirementsUnderIoLock()
-                    if (!closed) {
+                    val drained = drainPendingRetirementsUnderIoLock()
+                    blockedOnRetirement = !drained
+                    if (drained && !closed) {
                         runDrivePass()
                     }
                 } finally {
                     ioLock.unlock()
                 }
-                onDrivePassCompleteForTest?.invoke()
-                val pendingRetirement = synchronized(stateLock) { pendingRetirements.isNotEmpty() }
+                if (!blockedOnRetirement) onDrivePassCompleteForTest?.invoke()
+                val pendingRetirementReady = !blockedOnRetirement &&
+                    synchronized(stateLock) { pendingRetirements.isNotEmpty() }
                 val more = synchronized(driveStateLock) {
                     if (closed) {
-                        if (pendingRetirement || driveRequested) {
+                        if (pendingRetirementReady || driveRequested) {
                             true
                         } else {
                             driveOwner = false
                             released = true
                             false
                         }
-                    } else if (driveRequested || pendingRetirement) {
+                    } else if (driveRequested || pendingRetirementReady) {
                         true
                     } else {
                         driveOwner = false
@@ -1119,7 +1234,7 @@ class DiscordRpcPublisher(
         if (closed || !optIn || !idValid || pendingLifecycleDetach) return null
         val conn = connection
         if (conn != null && desired == null) {
-            return if (shownActivity) IoAction.Clear(conn, lifecycleEpoch) else null
+            return if (shownActivity) IoAction.Clear(conn, lifecycleEpoch, playbackTransitionEpoch) else null
         }
         if (suspended) return null
         if (conn == null) {
@@ -1404,9 +1519,16 @@ class DiscordRpcPublisher(
         }
         val clients = LinkedHashMap<String, VerifiedDiscordClient>()
         for (process in snapshot.processes) {
+            if (process.pid <= 0L) continue
             val raw = process.imagePath?.trim().orEmpty()
             val rawBasename = raw.substringAfterLast('\\').substringAfterLast('/').trim()
-            val name = (process.name.trim().ifEmpty { rawBasename }).lowercase(Locale.ROOT)
+            val declared = process.name.trim().lowercase(Locale.ROOT)
+            val rawBaseLower = rawBasename.lowercase(Locale.ROOT)
+            if (declared.isNotEmpty() && rawBaseLower.isNotEmpty() && declared != rawBaseLower) {
+                // Contradictory Toolhelp/image basenames must never let one source silently hide the other.
+                return RunningClientEvidence(complete = false, distinctClients = 0, unique = null)
+            }
+            val name = if (declared.isNotEmpty()) declared else rawBaseLower
             if (name.isEmpty()) return RunningClientEvidence(complete = false, distinctClients = 0, unique = null)
             if (name !in DISCORD_CLIENT_IMAGES) continue
             if (raw.isEmpty()) return RunningClientEvidence(complete = false, distinctClients = 0, unique = null)
@@ -1667,10 +1789,12 @@ class DiscordRpcPublisher(
                 synchronized(stateLock) {
                     if (activeIoConnection === conn) activeIoConnection = null
                     if (connection === conn) {
+                        val hadShownActivity = shownActivity
                         snap = detachPutConnectionLocked()
                         pendingSendAtMonoMs = null
                         retryAtMonoMs = null
                         retryConsumedForTransition = true
+                        if (hadShownActivity) pendingClearFailure = DiscordRpcStatus.PEER_UNKNOWN
                         setStatusLocked(DiscordRpcStatus.PEER_UNKNOWN, null)
                     }
                 }
@@ -1754,6 +1878,7 @@ class DiscordRpcPublisher(
 
     private fun performClear(action: IoAction.Clear): Boolean {
         val conn = action.connection
+        val transitionEpoch = action.transitionEpoch
         val started = synchronized(stateLock) {
             if (closed || connection !== conn) {
                 false
@@ -1778,11 +1903,11 @@ class DiscordRpcPublisher(
             when (drainBufferedFrames(conn, receiver, deadline)) {
                 BufferedDrainResult.OK -> { }
                 BufferedDrainResult.TIMEOUT -> {
-                    applyClearFailure(conn, DiscordRpcStatus.TIMEOUT)
+                    applyClearFailure(conn, DiscordRpcStatus.TIMEOUT, transitionEpoch)
                     return false
                 }
                 BufferedDrainResult.CLOSED -> {
-                    applyClearFailure(conn, DiscordRpcStatus.NO_PIPE)
+                    applyClearFailure(conn, DiscordRpcStatus.NO_PIPE, transitionEpoch)
                     return false
                 }
                 BufferedDrainResult.CORRUPT -> {
@@ -1806,10 +1931,10 @@ class DiscordRpcPublisher(
             try {
                 conn.writeAll(bytes, remainingMs(deadline))
             } catch (_: DiscordRpcTimeoutException) {
-                applyClearFailure(conn, DiscordRpcStatus.TIMEOUT)
+                applyClearFailure(conn, DiscordRpcStatus.TIMEOUT, transitionEpoch)
                 return false
             } catch (_: Throwable) {
-                applyClearFailure(conn, DiscordRpcStatus.NO_PIPE)
+                applyClearFailure(conn, DiscordRpcStatus.NO_PIPE, transitionEpoch)
                 return false
             }
             val outcome = awaitResponse(conn, receiver, nonce, deadline) {
@@ -1830,15 +1955,15 @@ class DiscordRpcPublisher(
                     return true
                 }
                 RequestOutcome.Rejected -> {
-                    applyClearFailure(conn, DiscordRpcStatus.REJECTED)
+                    applyClearFailure(conn, DiscordRpcStatus.REJECTED, transitionEpoch)
                     return false
                 }
                 RequestOutcome.Timeout -> {
-                    applyClearFailure(conn, DiscordRpcStatus.TIMEOUT)
+                    applyClearFailure(conn, DiscordRpcStatus.TIMEOUT, transitionEpoch)
                     return false
                 }
                 RequestOutcome.Closed -> {
-                    applyClearFailure(conn, DiscordRpcStatus.NO_PIPE)
+                    applyClearFailure(conn, DiscordRpcStatus.NO_PIPE, transitionEpoch)
                     return false
                 }
                 RequestOutcome.Corrupt -> {
@@ -1863,6 +1988,11 @@ class DiscordRpcPublisher(
         deadlineMonoMs: Long,
     ): BufferedDrainResult {
         while (true) {
+            when (receiver.terminal()) {
+                ReceiveTerminal.CLOSE -> return BufferedDrainResult.CLOSED
+                ReceiveTerminal.CORRUPT -> return BufferedDrainResult.CORRUPT
+                null -> { }
+            }
             val frame = receiver.pollFrame() ?: return BufferedDrainResult.OK
             when (frame.opcode) {
                 DiscordRpcProtocol.OP_PING -> {
@@ -1924,17 +2054,20 @@ class DiscordRpcPublisher(
                         DiscordRpcProtocol.OP_FRAME -> {
                             val envelope = DiscordRpcProtocol.parseEnvelope(frame.payload)
                                 ?: return RequestOutcome.Corrupt
+                            if (clock.monoMs >= deadlineMonoMs) return RequestOutcome.Timeout
                             if (envelope.evt == "ERROR" || envelope.hasError || envelope.success == false) {
                                 if (envelope.nonce == null || envelope.nonce != nonce) continue
                                 if (envelope.cmd != null && envelope.cmd != "SET_ACTIVITY") {
                                     return RequestOutcome.Corrupt
                                 }
+                                if (clock.monoMs >= deadlineMonoMs) return RequestOutcome.Timeout
                                 return RequestOutcome.Rejected
                             }
                             if (envelope.nonce == null || envelope.nonce != nonce) continue
                             if (envelope.cmd != "SET_ACTIVITY" || envelope.evt != null) {
                                 return RequestOutcome.Corrupt
                             }
+                            if (clock.monoMs >= deadlineMonoMs) return RequestOutcome.Timeout
                             return RequestOutcome.Acked
                         }
                         else -> return RequestOutcome.Corrupt
@@ -1950,6 +2083,11 @@ class DiscordRpcPublisher(
         deadlineMonoMs: Long,
     ): FrameRead {
         if (clock.monoMs >= deadlineMonoMs) return FrameRead.Timeout
+        when (receiver.terminal()) {
+            ReceiveTerminal.CLOSE -> return FrameRead.Closed
+            ReceiveTerminal.CORRUPT -> return FrameRead.BadFrame
+            null -> { }
+        }
         receiver.pollFrame()?.let {
             return if (clock.monoMs >= deadlineMonoMs) FrameRead.Timeout else FrameRead.Frame(it)
         }
@@ -1999,6 +2137,11 @@ class DiscordRpcPublisher(
         deadlineMonoMs: Long,
     ): FrameRead {
         while (true) {
+            when (receiver.terminal()) {
+                ReceiveTerminal.CLOSE -> return FrameRead.Closed
+                ReceiveTerminal.CORRUPT -> return FrameRead.BadFrame
+                null -> { }
+            }
             receiver.pollFrame()?.let {
                 return if (clock.monoMs >= deadlineMonoMs) FrameRead.Timeout else FrameRead.Frame(it)
             }
@@ -2047,15 +2190,19 @@ class DiscordRpcPublisher(
         closeDetachedWithoutClear(snap)
     }
 
-    private fun applyClearFailure(conn: DiscordRpcConnection, status: DiscordRpcStatus) {
+    private fun applyClearFailure(conn: DiscordRpcConnection, status: DiscordRpcStatus, originatingTransition: Long) {
         var snap: DetachedConnectionState? = null
         synchronized(stateLock) {
             if (connection === conn) {
+                val newerTransition = playbackTransitionEpoch != originatingTransition
                 snap = detachPutConnectionLocked()
-                retryAtMonoMs = null
-                retryConsumedForTransition = true
                 pendingClearFailure = status
                 setStatusLocked(status, null)
+                if (!newerTransition) {
+                    // Only the transition that originated this clear loses its retry eligibility.
+                    retryAtMonoMs = null
+                    retryConsumedForTransition = true
+                }
             } else if (activeIoConnection === conn) {
                 activeIoConnection = null
             }
@@ -2112,6 +2259,7 @@ class DiscordRpcPublisher(
             if (closed || connection !== conn || idleMonitor != null) return
             val shared = receiver ?: connectionReceiver ?: ConnectionReceiveState().also { connectionReceiver = it }
             val monitor = IdleReceiveMonitor(conn, shared, onLost = { corrupt -> onIdleSessionLost(conn, corrupt) })
+            configureMonitorForTest?.invoke(monitor)
             idleMonitor = monitor
             monitorToStart = monitor
         }
@@ -2225,6 +2373,10 @@ class DiscordRpcPublisher(
             val frame = DiscordRpcProtocol.buildSetActivityClear(selfPid, nonce)
             val bytes = DiscordRpcProtocol.encodeFrame(frame)
             val deadline = clock.monoMs + DiscordRpcProtocol.REQUEST_TIMEOUT_MS
+            when (drainBufferedFrames(conn, receiver, deadline)) {
+                BufferedDrainResult.OK -> { }
+                else -> return
+            }
             synchronized(stateLock) {
                 lastActivityAttemptAtMonoMs = clock.monoMs
             }
@@ -2268,8 +2420,27 @@ class DiscordRpcPublisher(
         return "$identity\u0001${sample.seekRevision}"
     }
 
-    private fun boundedIdentityPart(raw: String?, maxScalars: Int): String =
-        raw?.let { DiscordPresencePayloadBuilder.truncateScalars(it, maxScalars) }?.trim().orEmpty()
+    private fun boundedIdentityPart(raw: String?, maxScalars: Int): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val prefix = DiscordPresencePayloadBuilder.truncateScalars(trimmed, maxScalars)
+        if (prefix.length == trimmed.length) return trimmed
+        // Never treat a truncated identifier as a unique identity; bind the full value with a digest.
+        val digest = try {
+            val bytes = MessageDigest.getInstance("SHA-256").digest(trimmed.toByteArray(Charsets.UTF_8))
+            buildString(67) {
+                append("sha256:")
+                for (byte in bytes) {
+                    val value = byte.toInt() and 0xFF
+                    append(HEX_DIGITS[value ushr 4])
+                    append(HEX_DIGITS[value and 0x0F])
+                }
+            }
+        } catch (_: Throwable) {
+            "len:${trimmed.length}:${trimmed.hashCode()}"
+        }
+        return digest
+    }
 
     private fun boundedPlaybackIdentity(track: DiscordTrackMetadata): String {
         val out = StringBuilder()
@@ -2312,7 +2483,11 @@ class DiscordRpcPublisher(
             val clientId: String,
             val epoch: Long,
         ) : IoAction
-        data class Clear(val connection: DiscordRpcConnection, val epoch: Long) : IoAction
+        data class Clear(
+            val connection: DiscordRpcConnection,
+            val epoch: Long,
+            val transitionEpoch: Long,
+        ) : IoAction
     }
 
     private sealed interface FrameRead {
