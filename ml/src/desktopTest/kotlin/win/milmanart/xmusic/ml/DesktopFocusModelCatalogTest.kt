@@ -315,16 +315,16 @@ class DesktopFocusModelCatalogTest {
                 root,
             )
             val errors = duplicate.structuralErrors()
-            assertTrue(errors.any { it.contains("duplicate model focus-mdx@1.0.0") })
+            assertTrue(errors.any { it.contains("duplicate model focus-good@1.0.0") })
             val duplicateViews = duplicate.inventory(cpu).models
             assertEquals(2, duplicateViews.size)
             assertTrue(duplicateViews.all { it.state == FocusModelState.UNTRUSTED })
             assertTrue(duplicateViews.all { it.failure == ArtifactFailure.UNTRUSTED_DESCRIPTOR })
             val dupInstall = assertIs<FocusModelInstallOutcome.Rejected>(
-                duplicate.install("focus-mdx", "1.0.0", cpu, true, source),
+                duplicate.install("focus-good", "1.0.0", cpu, true, source),
             )
             assertEquals(ArtifactFailure.UNTRUSTED_DESCRIPTOR, dupInstall.failure)
-            assertIs<FocusModelResolveOutcome.NotInstalled>(duplicate.resolve("focus-mdx"))
+            assertIs<FocusModelResolveOutcome.NotInstalled>(duplicate.resolve("focus-good"))
         } finally {
             deleteTree(root)
         }
