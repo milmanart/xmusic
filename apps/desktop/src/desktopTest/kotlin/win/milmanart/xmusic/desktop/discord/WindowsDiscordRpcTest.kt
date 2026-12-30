@@ -139,7 +139,8 @@ private class FakeConnection(
 
     private val lock = ReentrantLock()
     private val condition = lock.newCondition()
-    val written = ArrayList<DiscordRpcFrame>()
+    // Frames are appended by the publisher thread and polled by awaitCondition loops on the test thread.
+    val written: MutableList<DiscordRpcFrame> = java.util.concurrent.CopyOnWriteArrayList()
     private val decoder = DiscordRpcFrameAccumulator()
     private val inbox = ArrayDeque<Byte>()
     @Volatile var closed = false
