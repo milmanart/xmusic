@@ -38,8 +38,13 @@ import win.milmanart.xmusic.player.DownloadedStream
 import win.milmanart.xmusic.player.SMART_ADD_PLAYS
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.channels.FileChannel
+import java.nio.file.Paths
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -138,6 +143,7 @@ class DesktopDownloadsFormatTest {
         mask: Int = WEBM_OPUS or MP4_LC,
         probe: (Path, Long) -> CachedAudioProbe = contentProbe(),
         freeSpace: () -> Long = { 10L * 1024 * 1024 * 1024 + DOWNLOAD_HEADROOM_BYTES },
+        cacheAccess: DesktopCacheAccess? = null,
     ): DesktopDownloads = DesktopDownloads(
         profileDir = dir,
         downloadAudio = { _, _, _, _ -> 0L },
@@ -148,7 +154,87 @@ class DesktopDownloadsFormatTest {
         downloadDetailed = structured.download,
         maskProvider = { mask },
         cachedProbe = probe,
+        cacheAccess = cacheAccess,
     )
+
+    /** Windows-style cache backend over a real temporary tree for deterministic startup fault injection. */
+    private class ShellWinBackend : WinFileBackend {
+        private class Handle(val path: Path, val id: Long) : MusicHandle
+
+        var failLeafOpen: (Path) -> Boolean = { false }
+        private val ids = HashMap<String, Int>()
+        private var nextId = 0
+
+        private fun normalized(raw: String): Path? = try {
+            Paths.get(raw).toAbsolutePath().normalize()
+        } catch (_: Throwable) {
+            null
+        }
+
+        private fun idFor(path: Path): Long = synchronized(ids) {
+            ids.getOrPut(FolderPathPolicy.comparisonText(path)) { ++nextId }.toLong()
+        }
+
+        override fun driveType(rootPath: String): Int = WinFileFlags.DRIVE_FIXED
+
+        override fun queryPathAttributes(path: String): PathAttributesQuery {
+            val p = normalized(path) ?: return PathAttributesQuery.Indeterminate(-1)
+            return try {
+                if (!Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    PathAttributesQuery.Missing
+                } else {
+                    val directory = Files.isDirectory(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    PathAttributesQuery.Present(
+                        PathAttributes(
+                            rawAttributes = if (directory) WinAttributes.DIRECTORY else 0,
+                            size = if (directory) 0L else Files.size(p),
+                            lastWriteTime = 0L,
+                        ),
+                    )
+                }
+            } catch (_: Throwable) {
+                PathAttributesQuery.Indeterminate(-1)
+            }
+        }
+
+        override fun pathAttributes(path: String): PathAttributes? =
+            (queryPathAttributes(path) as? PathAttributesQuery.Present)?.attributes
+
+        override fun open(
+            path: String,
+            desiredAccess: Int,
+            shareMode: Int,
+            disposition: Int,
+            flags: Int,
+        ): MusicHandle? {
+            val p = normalized(path) ?: return null
+            if (!Files.exists(p)) return null
+            val directory = Files.isDirectory(p)
+            if (!directory && desiredAccess == WinFileFlags.GENERIC_READ && failLeafOpen(p)) return null
+            return Handle(p, idFor(p))
+        }
+
+        override fun handleInfo(handle: MusicHandle): FileStamp? {
+            val h = handle as? Handle ?: return null
+            if (!Files.exists(h.path)) return null
+            val directory = Files.isDirectory(h.path)
+            if (!directory && !Files.isRegularFile(h.path)) return null
+            return FileStamp(
+                volumeSerial = 7L,
+                fileId = h.id,
+                size = if (directory) 0L else Files.size(h.path),
+                lastWriteTime = if (directory) 0L else Files.getLastModifiedTime(h.path).toMillis(),
+                attributes = if (directory) WinAttributes.DIRECTORY else 0,
+                linkCount = 1,
+            )
+        }
+
+        override fun finalPath(handle: MusicHandle): String? = (handle as? Handle)?.path?.toString()
+        override fun read(handle: MusicHandle, buffer: ByteArray, offset: Int, length: Int): Int = 0
+        override fun write(handle: MusicHandle, buffer: ByteArray, offset: Int, length: Int): Int = 0
+        override fun flush(handle: MusicHandle): Boolean = true
+        override fun close(handle: MusicHandle) = Unit
+    }
 
     private fun legacyStore(
         dir: Path,
@@ -926,6 +1012,85 @@ class DesktopDownloadsFormatTest {
     }
 
     @Test
+    fun startupTransientVerificationFailurePreservesRowAndRecovers() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val bytes = webmOpus("transient", 80)
+            val initialScript = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, bytes)
+                        DownloadedStream(bytes.size.toLong(), fmt, identity("transient-id", 251, fmt, bytes.size.toLong()))
+                    },
+                ),
+            )
+            val initial = detailedStore(dir, initialScript, WEBM_OPUS, contentProbe())
+            try {
+                assertEquals(DownloadsInitState.READY, initial.awaitInitialized())
+                initial.save(listOf(Song("transient-id", "Transient")))
+                initial.awaitIdle()
+            } finally {
+                initial.closeAndJoin()
+            }
+            val file = audioFile(dir, "transient-id")
+            assertTrue(Files.exists(file))
+
+            // Phase 1: the leaf exists (attributes present) but opening it fails as a transient sharing violation.
+            val backend = ShellWinBackend()
+            backend.failLeafOpen = { p -> FolderPathPolicy.samePath(p, file) }
+            val cache1 = DesktopCacheAccess(downloadsDir(dir), backend = backend)
+            val probes1 = AtomicInteger()
+            val store1 = detailedStore(
+                dir, ScriptedDetailed(mutableListOf()), WEBM_OPUS, contentProbe(probes1), cacheAccess = cache1,
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store1.awaitInitialized())
+                assertEquals(listOf("transient-id"), store1.state.value.saved.map { it.song.videoId })
+                assertTrue(Files.exists(file), "transient leaf-open failure must not delete indexed media")
+                assertEquals(0, probes1.get(), "startup identity inspection must not probe content")
+                backend.failLeafOpen = { false }
+                val handle = assertNotNull(store1.open("transient-id"))
+                val read = ByteArray(bytes.size)
+                handle.read(0, read, bytes.size)
+                assertTrue(read.contentEquals(bytes))
+                handle.close()
+            } finally {
+                store1.closeAndJoin()
+            }
+
+            // Phase 2: attributes/handle open succeed, but reader-channel acquisition fails transiently.
+            val backend2 = ShellWinBackend()
+            val cache2 = DesktopCacheAccess(downloadsDir(dir), backend = backend2)
+            cache2.openReadChannelForTest = { p ->
+                if (FolderPathPolicy.samePath(p, file)) throw java.io.IOException("sharing violation")
+                FileChannel.open(p, StandardOpenOption.READ)
+            }
+            val probes2 = AtomicInteger()
+            val store2 = detailedStore(
+                dir, ScriptedDetailed(mutableListOf()), WEBM_OPUS, contentProbe(probes2), cacheAccess = cache2,
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store2.awaitInitialized())
+                assertEquals(listOf("transient-id"), store2.state.value.saved.map { it.song.videoId })
+                assertTrue(Files.exists(file), "reader-channel failure must preserve indexed media")
+                assertEquals(0, probes2.get())
+                cache2.openReadChannelForTest = null
+                val handle = assertNotNull(store2.open("transient-id"))
+                val read = ByteArray(bytes.size)
+                handle.read(0, read, bytes.size)
+                assertTrue(read.contentEquals(bytes))
+                handle.close()
+            } finally {
+                cache2.openReadChannelForTest = null
+                store2.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
     fun resurrectionReusesFormatSourceAndDefersNonIntactReplacementUntilReadersDrain() = runBlocking<Unit> {
         val dir = tempDir()
         try {
@@ -1204,25 +1369,31 @@ class DesktopDownloadsFormatTest {
                 val dest = audioFile(dir, "swap-id")
                 assertTrue(Files.readAllBytes(dest).contentEquals(oldBytes))
 
-                // Make the existing copy unverifiable in place (same size, invalid container) so a manual save
-                // actually downloads a replacement part instead of reusing the healthy row.
+                // Make the existing copy unverifiable in place (same size, invalid container) and preserve the
+                // original modification timestamp so its verified cache identity would still look current.
                 val previousBytes = ByteArray(oldBytes.size) { 0x33 }
+                val originalStamp = Files.getLastModifiedTime(dest)
                 Files.write(dest, previousBytes)
+                Files.setLastModifiedTime(dest, originalStamp)
                 var hookCalls = 0
+                var swapCompleted = false
+                var swapError: Throwable? = null
                 store.beforeCommitMove = {
                     hookCalls++
-                    val part = assertNotNull(
-                        Files.list(downloadsDir(dir)).use { stream ->
+                    val result = runCatching {
+                        val part = Files.list(downloadsDir(dir)).use { stream ->
                             stream.filter { it.fileName.toString().endsWith(".part") }.findFirst().orElse(null)
-                        },
-                    )
-                    val swapped = Files.createTempFile(dir, "swapped-", ".bin")
-                    Files.write(swapped, swappedBytes)
-                    Files.move(swapped, part, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        } ?: error("staged part missing")
+                        val swapped = Files.createTempFile(dir, "swapped-", ".bin")
+                        Files.write(swapped, swappedBytes)
+                        Files.move(swapped, part, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    }
+                    if (result.isSuccess) swapCompleted = true else swapError = result.exceptionOrNull()
                 }
                 store.save(listOf(Song("swap-id", "Swap")))
                 store.awaitIdle()
                 assertEquals(1, hookCalls)
+                assertTrue(swapCompleted, "staged part swap must complete: $swapError")
                 assertEquals(2, script.calls.size)
                 val row = assertNotNull(store.state.value.saved.singleOrNull())
                 assertEquals(oldBytes.size.toLong(), row.bytes, "swapped commit must not replace the row")
@@ -1244,6 +1415,167 @@ class DesktopDownloadsFormatTest {
                 handle.read(0, read, oldBytes.size)
                 assertTrue(read.contentEquals(oldBytes))
                 handle.close()
+            } finally {
+                store.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun failedRevalidationInvalidatesCachedTrustWhenReplacementFails() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val bytes = webmOpus("reval", 80)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, bytes)
+                        DownloadedStream(bytes.size.toLong(), fmt, identity("reval-id", 251, fmt, bytes.size.toLong()))
+                    },
+                ),
+            )
+            val probes = AtomicInteger()
+            val store = detailedStore(dir, script, WEBM_OPUS, contentProbe(probes))
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.save(listOf(Song("reval-id", "Reval")))
+                store.awaitIdle()
+                val dest = audioFile(dir, "reval-id")
+                val original = Files.readAllBytes(dest)
+                val originalStamp = Files.getLastModifiedTime(dest)
+                val corrupt = ByteArray(original.size) { 0x44 }
+                Files.write(dest, corrupt)
+                Files.setLastModifiedTime(dest, originalStamp)
+                val probesBeforeSave = probes.get()
+                store.save(listOf(Song("reval-id", "Reval")))
+                store.awaitIdle()
+                assertEquals(2, script.calls.size, "replacement download attempt was made and failed")
+                assertTrue(probes.get() > probesBeforeSave, "save revalidated the existing cached file")
+                val row = assertNotNull(store.state.value.saved.singleOrNull())
+                assertEquals(original.size.toLong(), row.bytes)
+                assertTrue(Files.readAllBytes(dest).contentEquals(corrupt))
+                assertNull(
+                    store.open("reval-id"),
+                    "failed revalidation must clear cached trust even when timestamp/size are preserved",
+                )
+            } finally {
+                store.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun lastReaderCloseDuringResurrectionPersistDoesNotDeletePendingFile() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val bytes = webmOpus("resurrect-race", 96)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, bytes)
+                        DownloadedStream(bytes.size.toLong(), fmt, identity("resurrect-race", 251, fmt, bytes.size.toLong()))
+                    },
+                ),
+            )
+            val store = detailedStore(dir, script, WEBM_OPUS, contentProbe())
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                val song = Song("resurrect-race", "Race")
+                store.save(listOf(song))
+                store.awaitIdle()
+                val reader = assertNotNull(store.open("resurrect-race"))
+                val file = audioFile(dir, "resurrect-race")
+                val original = Files.readAllBytes(file)
+                store.remove("resurrect-race")
+                store.awaitIdle()
+                assertTrue(store.state.value.saved.isEmpty())
+                assertTrue(Files.exists(file))
+
+                val persistEntered = CountDownLatch(1)
+                val releasePersist = CountDownLatch(1)
+                store.beforeIndexPersist = {
+                    persistEntered.countDown()
+                    releasePersist.await(5, TimeUnit.SECONDS)
+                }
+                try {
+                    store.save(listOf(song))
+                    assertTrue(persistEntered.await(5, TimeUnit.SECONDS), "resurrection reached index persist")
+                    // Last reader closes while resurrection holds the pending generation reservation.
+                    reader.close()
+                    releasePersist.countDown()
+                    store.awaitIdle()
+                } finally {
+                    releasePersist.countDown()
+                    store.beforeIndexPersist = null
+                }
+                val row = assertNotNull(store.state.value.saved.singleOrNull())
+                assertEquals("resurrect-race", row.song.videoId)
+                assertTrue(Files.exists(file), "pending deletion must stay reserved through resurrection persist")
+                assertTrue(Files.readAllBytes(file).contentEquals(original))
+                val handle = assertNotNull(store.open("resurrect-race"))
+                val read = ByteArray(original.size)
+                handle.read(0, read, original.size)
+                assertTrue(read.contentEquals(original))
+                handle.close()
+            } finally {
+                store.closeAndJoin()
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun failedResurrectionAfterLastReaderCloseRestoresPendingDeletion() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val fmt = webmFormat()
+            val bytes = webmOpus("resurrect-fail", 80)
+            val script = ScriptedDetailed(
+                mutableListOf(
+                    { _, write ->
+                        writeAll(write, bytes)
+                        DownloadedStream(bytes.size.toLong(), fmt, identity("resurrect-fail", 251, fmt, bytes.size.toLong()))
+                    },
+                ),
+            )
+            val store = detailedStore(dir, script, WEBM_OPUS, contentProbe())
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                val song = Song("resurrect-fail", "Race Fail")
+                store.save(listOf(song))
+                store.awaitIdle()
+                val reader = assertNotNull(store.open("resurrect-fail"))
+                val file = audioFile(dir, "resurrect-fail")
+                store.remove("resurrect-fail")
+                store.awaitIdle()
+                assertTrue(Files.exists(file))
+
+                val persistEntered = CountDownLatch(1)
+                val releasePersist = CountDownLatch(1)
+                store.beforeIndexPersist = {
+                    persistEntered.countDown()
+                    releasePersist.await(5, TimeUnit.SECONDS)
+                    throw java.io.IOException("persist failure")
+                }
+                try {
+                    store.save(listOf(song))
+                    assertTrue(persistEntered.await(5, TimeUnit.SECONDS))
+                    reader.close()
+                    releasePersist.countDown()
+                    store.awaitIdle()
+                } finally {
+                    releasePersist.countDown()
+                    store.beforeIndexPersist = null
+                }
+                assertTrue(store.state.value.saved.isEmpty())
+                assertFalse(Files.exists(file), "failed resurrection must restore pending deletion eligibility")
             } finally {
                 store.closeAndJoin()
             }

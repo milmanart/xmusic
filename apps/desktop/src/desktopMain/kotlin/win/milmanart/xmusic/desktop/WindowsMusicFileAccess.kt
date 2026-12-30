@@ -89,6 +89,13 @@ internal data class PathAttributes(
     val lastWriteTime: Long,
 )
 
+/** Typed result of a Win32 path attribute query: confirmed presence, confirmed absence, or indeterminate error. */
+internal sealed interface PathAttributesQuery {
+    data class Present(val attributes: PathAttributes) : PathAttributesQuery
+    data object Missing : PathAttributesQuery
+    data class Indeterminate(val errorCode: Int = 0) : PathAttributesQuery
+}
+
 /** Identity and metadata obtained from an open handle (GetFileInformationByHandle). */
 internal data class FileStamp(
     val volumeSerial: Long,
@@ -113,6 +120,9 @@ internal interface MusicHandle
 internal interface WinFileBackend {
     fun driveType(rootPath: String): Int
     fun pathAttributes(path: String): PathAttributes?
+    /** Error-aware attribute query; injected backends that do not override it are treated conservatively. */
+    fun queryPathAttributes(path: String): PathAttributesQuery =
+        pathAttributes(path)?.let { PathAttributesQuery.Present(it) } ?: PathAttributesQuery.Indeterminate()
     fun open(path: String, desiredAccess: Int, shareMode: Int, disposition: Int, flags: Int): MusicHandle?
     fun handleInfo(handle: MusicHandle): FileStamp?
     fun finalPath(handle: MusicHandle): String?
@@ -163,6 +173,11 @@ private class JnaMusicHandle(val pointer: Pointer) : MusicHandle
 internal class JnaWinFileBackend : WinFileBackend {
     private val api: MusicKernel32 by lazy { Native.load("kernel32", MusicKernel32::class.java) }
 
+    private companion object {
+        const val ERROR_FILE_NOT_FOUND = 2
+        const val ERROR_PATH_NOT_FOUND = 3
+    }
+
     private fun requireWindows() {
         if (DesktopOs.current() != DesktopOs.WINDOWS) throw FolderException(SaveIssue.RUNTIME)
     }
@@ -172,16 +187,27 @@ internal class JnaWinFileBackend : WinFileBackend {
         return api.GetDriveTypeW(WString(rootPath))
     }
 
-    override fun pathAttributes(path: String): PathAttributes? {
+    override fun pathAttributes(path: String): PathAttributes? =
+        (queryPathAttributes(path) as? PathAttributesQuery.Present)?.attributes
+
+    override fun queryPathAttributes(path: String): PathAttributesQuery {
         requireWindows()
         val data = Memory(64)
         data.clear()
-        if (api.GetFileAttributesExW(WString(path), 0, data) == 0) return null
-        return PathAttributes(
-            rawAttributes = data.getInt(0L),
-            size = fileSize(data, 28L),
-            lastWriteTime = fileTime(data, 20L),
-        )
+        if (api.GetFileAttributesExW(WString(path), 0, data) != 0) {
+            return PathAttributesQuery.Present(
+                PathAttributes(
+                    rawAttributes = data.getInt(0L),
+                    size = fileSize(data, 28L),
+                    lastWriteTime = fileTime(data, 20L),
+                ),
+            )
+        }
+        val error = Native.getLastError()
+        return when (error) {
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND -> PathAttributesQuery.Missing
+            else -> PathAttributesQuery.Indeterminate(error)
+        }
     }
 
     override fun open(path: String, desiredAccess: Int, shareMode: Int, disposition: Int, flags: Int): MusicHandle? {

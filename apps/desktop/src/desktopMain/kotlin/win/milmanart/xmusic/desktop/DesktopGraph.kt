@@ -193,6 +193,7 @@ class DesktopGraph private constructor(
     private var decoderReprobeJob: Job? = null
     private val decoderReprobeLock = Any()
     private var decoderReprobeRunning = false
+    private var decoderReprobeSampling = false
     private var decoderReprobeRerun = false
     private var decoderReprobeRerunImmediate = false
     /** Deterministic test/diagnostic hook: true while a coalesced capability probe is queued or running. */
@@ -502,14 +503,18 @@ class DesktopGraph private constructor(
     private fun scheduleDecoderProbe(delayMs: Long, immediate: Boolean) {
         synchronized(decoderReprobeLock) {
             if (decoderReprobeRunning) {
-                // A probe is queued or in flight: remember one coalesced follow-up (immediate if an explicit
-                // refresh arrived so capability recovery is never dropped while a debounced probe winds down).
-                decoderReprobeRerun = true
-                if (immediate) decoderReprobeRerunImmediate = true
+                if (decoderReprobeSampling) {
+                    // Genuinely in-flight provider sample: remember one coalesced follow-up after it completes.
+                    decoderReprobeRerun = true
+                    if (immediate) decoderReprobeRerunImmediate = true
+                }
+                // Requests during the queued/debounce phase coalesce into that queued pass; its provider
+                // sample will read the latest capability snapshot.
                 return
             }
             if (isShuttingDown() || isShutdownComplete()) return
             decoderReprobeRunning = true
+            decoderReprobeSampling = false
             decoderReprobeRerun = false
             decoderReprobeRerunImmediate = false
         }
@@ -518,10 +523,12 @@ class DesktopGraph private constructor(
 
     private fun launchDecoderProbeJob(delayMs: Long) {
         val job = graphScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
             var waitMs = delayMs
             while (true) {
                 if (waitMs > 0L) delay(waitMs)
                 if (isShuttingDown() || isShutdownComplete()) return@launch
+                synchronized(decoderReprobeLock) { decoderReprobeSampling = true }
                 val fresh = runCatching { decoderCapabilityProvider(engine) }.getOrNull()
                 if (fresh != null && !isShuttingDown() && !isShutdownComplete() &&
                     fresh.mask != decoderMaskFlow.value
@@ -529,12 +536,15 @@ class DesktopGraph private constructor(
                     applyDecoderMaskSnapshot(fresh.mask)
                 }
                 val next = synchronized(decoderReprobeLock) {
+                    decoderReprobeSampling = false
                     if (decoderReprobeRerun) {
                         decoderReprobeRerun = false
                         val nextImmediate = decoderReprobeRerunImmediate
                         decoderReprobeRerunImmediate = false
                         if (nextImmediate) 0L else DECODER_REPROBE_DEBOUNCE_MS
                     } else {
+                        decoderReprobeRunning = false
+                        if (decoderReprobeJob === self) decoderReprobeJob = null
                         null
                     }
                 } ?: return@launch
@@ -544,7 +554,9 @@ class DesktopGraph private constructor(
         synchronized(decoderReprobeLock) { decoderReprobeJob = job }
         job.invokeOnCompletion {
             val followUp: Long? = synchronized(decoderReprobeLock) {
-                if (decoderReprobeJob === job) decoderReprobeJob = null
+                if (decoderReprobeJob !== job) return@synchronized null
+                decoderReprobeJob = null
+                decoderReprobeSampling = false
                 if (!decoderReprobeRunning) return@synchronized null
                 if (decoderReprobeRerun) {
                     decoderReprobeRerun = false
@@ -560,6 +572,7 @@ class DesktopGraph private constructor(
                 if (isShuttingDown() || isShutdownComplete()) {
                     synchronized(decoderReprobeLock) {
                         decoderReprobeRunning = false
+                        decoderReprobeSampling = false
                         decoderReprobeRerun = false
                     }
                 } else {
