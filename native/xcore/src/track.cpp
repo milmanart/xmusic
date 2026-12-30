@@ -2268,9 +2268,11 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
             }
         }
         int64_t s = pk.start;
-        // A packet at or beyond the requested window end is not a gap inside this window: stop this call and
-        // leave the cursor before it (the caller may seek across the region later, e.g. sparse WebM prefetch).
-        if (s >= to) break;
+        const int64_t keep = std::max<int64_t>(0, n - pk.trim_end);
+        // A presenting packet at or beyond the requested window end is not a gap inside this window: stop this
+        // call and leave the cursor before it (the caller may seek across it later, e.g. sparse WebM prefetch).
+        // Fully trimmed trailing packets advance the laced BlockGroup continuation without presenting audio.
+        if (s >= to && keep > 0) break;
         if (!dec_has_output_) {
             // H3: an unfillable leading/gap interval must terminate instead of re-decoding the same
             // packets forever; tiny <= 48-sample offsets snap onto the requested continuation.
@@ -2285,7 +2287,6 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
             mark_error_locked(XC_ERR_FORMAT, "unfillable timeline gap");
             return false;
         }
-        const int64_t keep = std::max<int64_t>(0, n - pk.trim_end);
         // H3b: once DiscardPadding trims presented audio, any later packet that presents audio after the
         // trimmed hole is an unfillable timeline gap; trailing fully trimmed packets present no audio.
         if (webm_trim_pending_ && keep > 0 && s > webm_presented_end_ + 48) {
