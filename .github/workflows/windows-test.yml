@@ -138,7 +138,11 @@ jobs:
             :audio:jniSmoke `
             :apps:desktop:stageDesktopRuntime `
             :apps:desktop:verifyDesktopArgfile `
-            :apps:desktop:createDistributable
+            :apps:desktop:stageReleaseAppImage `
+            :apps:desktop:verifyReleaseAppImage `
+            :apps:desktop:createDistributable `
+            -PreleaseVersion=0.0.0-ci `
+            -PrequireReleaseNative=true
 
       - name: Package EXE app image
         shell: pwsh
