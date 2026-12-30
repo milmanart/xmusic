@@ -16,6 +16,9 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 
+/** Non-restorable marker persisted as a last-resort logout fallback when deletion cannot be performed. */
+internal const val DESKTOP_SECRET_TOMBSTONE = "xmusic-desktop-secret-tombstone-v1"
+
 /**
  * Desktop-side [SecretStore] with explicit lifetime and persistence semantics.
  *
@@ -27,6 +30,16 @@ import java.security.MessageDigest
 interface DesktopSecretStore : SecretStore, AutoCloseable {
     val isPersistent: Boolean
     override fun close()
+
+    /**
+     * Best-effort invalidation fallback for when [clear] fails: atomically overwrites the stored value with a
+     * non-restorable tombstone so a fresh process cannot restore the previous credential. Returns true only when
+     * the tombstone was written and read back; callers must still surface the original logout failure.
+     */
+    fun tombstone(): Boolean = runCatching {
+        put(DESKTOP_SECRET_TOMBSTONE)
+        get() == DESKTOP_SECRET_TOMBSTONE
+    }.getOrDefault(false)
 }
 
 /**

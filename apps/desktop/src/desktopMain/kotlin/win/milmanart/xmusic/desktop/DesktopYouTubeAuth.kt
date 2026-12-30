@@ -121,6 +121,19 @@ class DesktopYouTubeAuth(
         runCatching { prefs?.put(PREF_YOUTUBE_CLEAR_PENDING, null) }
     }
 
+    /**
+     * Records a failed secret deletion. When the pending-clear marker cannot be persisted (or prefs are
+     * unavailable), falls back to tombstoning the stored secret so a fresh process cannot resurrect the session.
+     */
+    private fun markClearPendingOrTombstoneLocked(): Boolean {
+        if (saveClearPendingMarkerLocked()) return true
+        val tombstoned = runCatching { secrets.tombstone() }.getOrDefault(false)
+        if (!tombstoned) {
+            xlog("desktop: YouTube logout could not persist marker or tombstone")
+        }
+        return false
+    }
+
     private fun expiredMessage(): String =
         tr("Сессия YouTube Music истекла — войдите снова", "YouTube Music session expired — sign in again")
 
@@ -143,6 +156,8 @@ class DesktopYouTubeAuth(
                 if (cleared.isSuccess) {
                     clearPendingMarkerLocked()
                 } else {
+                    // Keep failing closed even if the marker is later lost: invalidate any remaining blob.
+                    runCatching { secrets.tombstone() }
                     invalidateOpsLocked()
                     appliedCookie = null
                     yt.setCookie(null)
@@ -151,6 +166,15 @@ class DesktopYouTubeAuth(
                 }
             }
             val stored = runCatching { secrets.get() }.getOrNull()
+            if (stored == DESKTOP_SECRET_TOMBSTONE) {
+                // A tombstoned credential is never restored; try to finish deleting it.
+                runCatching { secrets.clear() }
+                invalidateOpsLocked()
+                appliedCookie = null
+                yt.setCookie(null)
+                _state.value = YouTubeAuthState()
+                return
+            }
             val sanitized = stored?.let(::sanitizeCookieHeader)
             if (sanitized == null || !hasSapisidCookie(sanitized)) {
                 if (stored != null) runCatching { secrets.clear() }
@@ -358,7 +382,7 @@ class DesktopYouTubeAuth(
             val cleared = runCatching { secrets.clear() }
             if (cleared.isFailure) {
                 clearFailed = true
-                saveClearPendingMarkerLocked()
+                markClearPendingOrTombstoneLocked()
             } else {
                 clearPendingMarkerLocked()
             }
@@ -423,7 +447,7 @@ class DesktopYouTubeAuth(
             _state.value = YouTubeAuthState(sessionExpiredNotice = true)
             val cleared = runCatching { secrets.clear() }
             if (cleared.isFailure) {
-                saveClearPendingMarkerLocked()
+                markClearPendingOrTombstoneLocked()
             } else {
                 clearPendingMarkerLocked()
             }

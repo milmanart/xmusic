@@ -9,11 +9,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.longOrNull
 import win.milmanart.xmusic.tr
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -104,15 +102,19 @@ fun openSystemBrowser(url: String): Boolean = runCatching {
  * - Otherwise: implicit `response_type=id_token`; the loopback page extracts `#id_token`/`state` and posts them
  *   to `/done`.
  *
- * Both flows verify `state` in constant time, decode the JWT payload and require `aud == client_id` plus the
- * expected `nonce`. The `id_token` is never logged. The one-shot [HttpServer] is always stopped in `finally`.
+ * Both flows verify `state` in constant time and strictly verify the RS256-signed Google `id_token`
+ * ([GoogleIdTokenVerifier]): signature against Google's JWKS, issuer, audience/azp, nonce, required
+ * expiration and subject. The `id_token` is never logged. The one-shot [HttpServer] is always stopped in
+ * `finally`.
  */
 class DesktopGoogleAuth(
     private val config: GoogleOAuthConfig = GoogleOAuthConfig.load(),
     private val authEndpoint: String = "https://accounts.google.com/o/oauth2/v2/auth",
     private val tokenEndpoint: String = "https://oauth2.googleapis.com/token",
+    jwksFetcher: GoogleJwksFetcher = HttpGoogleJwksFetcher(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val idTokenVerifier = GoogleIdTokenVerifier(jwksFetcher)
 
     suspend fun signIn(
         nonce: String? = null,
@@ -393,24 +395,8 @@ class DesktopGoogleAuth(
         """.trimIndent()
     }
 
-    private fun validateIdToken(idToken: String, expectedAud: String, expectedNonce: String): Boolean {
-        val parts = idToken.split('.')
-        if (parts.size < 2 || parts[0].isEmpty() || parts[1].isEmpty()) return false
-        val payload = decodeBase64Url(parts[1]) ?: return false
-        val obj = runCatching { json.parseToJsonElement(payload.toString(Charsets.UTF_8)) as? JsonObject }
-            .getOrNull() ?: return false
-        val audOk = when (val aud = obj["aud"]) {
-            is JsonPrimitive -> aud.contentOrNull == expectedAud
-            is JsonArray -> aud.any { it is JsonPrimitive && it.contentOrNull == expectedAud }
-            else -> false
-        }
-        if (!audOk) return false
-        val tokenNonce = (obj["nonce"] as? JsonPrimitive)?.contentOrNull ?: return false
-        if (!constantTimeEquals(tokenNonce, expectedNonce)) return false
-        val exp = (obj["exp"] as? JsonPrimitive)?.longOrNull
-        if (exp != null && exp + 60L < System.currentTimeMillis() / 1000L) return false
-        return true
-    }
+    private fun validateIdToken(idToken: String, expectedAud: String, expectedNonce: String): Boolean =
+        idTokenVerifier.verify(idToken, expectedAud, expectedNonce)
 
     private fun respondHtml(exchange: HttpExchange, html: String, status: Int = 200) {
         respond(exchange, "text/html; charset=utf-8", html, status)
@@ -480,11 +466,6 @@ class DesktopGoogleAuth(
         val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
         return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
     }
-
-    private fun decodeBase64Url(raw: String): ByteArray? = runCatching {
-        val padded = raw + "=".repeat(((4 - raw.length % 4) % 4))
-        Base64.getUrlDecoder().decode(padded)
-    }.getOrNull()
 
     private fun constantTimeEquals(a: String, b: String): Boolean = runCatching {
         MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))

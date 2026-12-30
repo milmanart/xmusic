@@ -9,14 +9,14 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.tr
-import java.io.ByteArrayOutputStream
+import java.math.BigInteger
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -24,9 +24,16 @@ import java.net.ServerSocket
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.KeyPair
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.Signature
+import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -39,21 +46,99 @@ import kotlin.test.assertTrue
 class DesktopGoogleAuthTest {
     private val loopback: InetAddress = InetAddress.getByName("127.0.0.1")
 
+    private class FakeJwksFetcher(
+        var document: GoogleJwksDocument,
+    ) : GoogleJwksFetcher {
+        val fetchCount = AtomicInteger()
+        var failure: Throwable? = null
+
+        override fun fetch(): GoogleJwksDocument {
+            fetchCount.incrementAndGet()
+            failure?.let { throw it }
+            return document
+        }
+    }
+
     private fun freePort(): Int = ServerSocket(0, 1, loopback).use { it.localPort }
 
     private fun b64url(bytes: ByteArray): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 
-    private fun jwt(aud: String, nonce: String?, expSeconds: Long = System.currentTimeMillis() / 1000L + 3600L): String {
-        val header = b64url("""{"alg":"none","typ":"JWT"}""".toByteArray(Charsets.UTF_8))
+    private fun unsignedBytes(value: BigInteger): ByteArray {
+        val bytes = value.toByteArray()
+        return if (bytes.size > 1 && bytes[0] == 0.toByte()) bytes.copyOfRange(1, bytes.size) else bytes
+    }
+
+    private fun jwksJson(vararg keys: Pair<String, PublicKey>): String {
+        val entries = keys.joinToString(",") { (kid, key) ->
+            val rsa = key as RSAPublicKey
+            val n = b64url(unsignedBytes(rsa.modulus))
+            val e = b64url(unsignedBytes(rsa.publicExponent))
+            """{"kty":"RSA","alg":"RS256","use":"sig","kid":"$kid","n":"$n","e":"$e"}"""
+        }
+        return """{"keys":[$entries]}"""
+    }
+
+    private fun defaultFetcher(): FakeJwksFetcher =
+        FakeJwksFetcher(GoogleJwksDocument(jwksJson("test-key-1" to RSA_KEY.public), "public, max-age=3600"))
+
+    private fun signedJwt(
+        payloadJson: String,
+        key: PrivateKey = RSA_KEY.private,
+        kid: String? = "test-key-1",
+        alg: String = "RS256",
+    ): String {
+        val header = buildJsonObject {
+            put("alg", alg)
+            put("typ", "JWT")
+            if (kid != null) put("kid", kid)
+        }.toString()
+        val h = b64url(header.toByteArray(Charsets.UTF_8))
+        val p = b64url(payloadJson.toByteArray(Charsets.UTF_8))
+        val sig = if (alg == "RS256") {
+            val signer = Signature.getInstance("SHA256withRSA")
+            signer.initSign(key)
+            signer.update("$h.$p".toByteArray(Charsets.US_ASCII))
+            b64url(signer.sign())
+        } else {
+            b64url("not-a-valid-signature".toByteArray(Charsets.UTF_8))
+        }
+        return "$h.$p.$sig"
+    }
+
+    private fun claims(
+        aud: JsonElement = JsonPrimitive("web-client"),
+        nonce: String? = "nonce-1",
+        issuer: String? = ISSUER_HTTPS,
+        exp: Long? = FIXED_NOW_SECONDS + 3600L,
+        iat: Long? = FIXED_NOW_SECONDS,
+        sub: String? = "user-1",
+        azp: String? = null,
+    ): JsonObject = buildJsonObject {
+        if (issuer != null) put("iss", issuer)
+        put("aud", aud)
+        if (nonce != null) put("nonce", nonce)
+        if (exp != null) put("exp", exp)
+        if (iat != null) put("iat", iat)
+        if (sub != null) put("sub", sub)
+        if (azp != null) put("azp", azp)
+    }
+
+    /** Signed token with a real-clock expiry for loopback flow tests. */
+    private fun jwt(
+        aud: String,
+        nonce: String?,
+        expSeconds: Long = System.currentTimeMillis() / 1000L + 3600L,
+    ): String {
         val payload = buildJsonObject {
+            put("iss", ISSUER_HTTPS)
             put("aud", aud)
             put("sub", "user-1")
             put("email", "user@example.com")
             put("exp", expSeconds)
             if (nonce != null) put("nonce", nonce)
-        }.toString().toByteArray(Charsets.UTF_8)
-        return "$header.${b64url(payload)}.sig"
+        }
+        return signedJwt(payload.toString())
     }
 
     private fun parseQuery(url: String): Map<String, String> {
@@ -116,6 +201,263 @@ class DesktopGoogleAuthTest {
         b64url(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)))
 
     @Test
+    fun strictVerifierAcceptsValidSignedTokenAndIssuerForms() {
+        val fetcher = defaultFetcher()
+        val verifier = GoogleIdTokenVerifier(fetcher) { FIXED_NOW_MS }
+        val token = signedJwt(claims().toString())
+        assertTrue(verifier.verify(token, "web-client", "nonce-1"))
+        assertTrue(verifier.verify(signedJwt(claims(issuer = ISSUER_BARE).toString()), "web-client", "nonce-1"))
+        assertEquals(1, fetcher.fetchCount.get(), "second verification must reuse cached JWKS")
+        assertFalse(verifier.verify(token, "", "nonce-1"))
+        assertFalse(verifier.verify(token, "web-client", ""))
+    }
+
+    @Test
+    fun strictVerifierRejectsBadSignaturesKidsAndAlgorithms() {
+        val fetcher = defaultFetcher()
+        val verifier = GoogleIdTokenVerifier(fetcher) { FIXED_NOW_MS }
+        val payload = claims().toString()
+        val good = signedJwt(payload)
+        assertTrue(verifier.verify(good, "web-client", "nonce-1"))
+
+        // Signed by a different RSA key while naming a trusted kid.
+        assertFalse(verifier.verify(signedJwt(payload, key = OTHER_RSA_KEY.private), "web-client", "nonce-1"))
+        // Tampered signature.
+        val parts = good.split('.')
+        val tampered = "${parts[0]}.${parts[1]}.${b64url(ByteArray(256) { 0x5A })}"
+        assertFalse(verifier.verify(tampered, "web-client", "nonce-1"))
+        // Wrong/missing kid.
+        assertFalse(verifier.verify(signedJwt(payload, kid = "unknown-kid"), "web-client", "nonce-1"))
+        assertFalse(verifier.verify(signedJwt(payload, kid = null), "web-client", "nonce-1"))
+        // alg none / HS* / RS512 / lowercase variants.
+        assertFalse(verifier.verify(signedJwt(payload, alg = "none"), "web-client", "nonce-1"))
+        assertFalse(verifier.verify(signedJwt(payload, alg = "HS256"), "web-client", "nonce-1"))
+        assertFalse(verifier.verify(signedJwt(payload, alg = "RS512"), "web-client", "nonce-1"))
+        assertFalse(verifier.verify(signedJwt(payload, alg = "rs256"), "web-client", "nonce-1"))
+        val noneHeader = b64url("""{"alg":"none","typ":"JWT"}""".toByteArray(Charsets.UTF_8))
+        val p = b64url(payload.toByteArray(Charsets.UTF_8))
+        assertFalse(verifier.verify("$noneHeader.$p.", "web-client", "nonce-1"))
+        assertFalse(verifier.verify("$noneHeader.$p.${b64url(byteArrayOf(1, 2, 3))}", "web-client", "nonce-1"))
+        // Ambiguous critical header extensions are rejected.
+        val critHeader = b64url("""{"alg":"RS256","kid":"test-key-1","crit":["exp"]}""".toByteArray(Charsets.UTF_8))
+        assertFalse(verifier.verify("$critHeader.$p.${parts[2]}", "web-client", "nonce-1"))
+    }
+
+    @Test
+    fun strictVerifierEnforcesIssuerAudienceNonceExpiryAndSubject() {
+        val fetcher = defaultFetcher()
+        val verifier = GoogleIdTokenVerifier(fetcher) { FIXED_NOW_MS }
+        fun check(payload: JsonObject, expected: Boolean, label: String) {
+            val token = signedJwt(payload.toString())
+            assertEquals(expected, verifier.verify(token, "web-client", "nonce-1"), label)
+        }
+        check(claims(), true, "baseline")
+        check(claims(issuer = "https://evil.example"), false, "wrong issuer")
+        check(claims(issuer = null), false, "missing issuer")
+        check(claims(aud = JsonPrimitive("other-client")), false, "wrong aud")
+        check(claims(aud = JsonPrimitive("web-client")), true, "scalar aud")
+        check(claims(aud = buildJsonArray { add(JsonPrimitive("web-client")) }), true, "single-element aud array")
+        check(
+            claims(aud = buildJsonArray { add(JsonPrimitive("other")); add(JsonPrimitive("web-client")) }),
+            false,
+            "multi aud without azp",
+        )
+        check(
+            claims(
+                aud = buildJsonArray { add(JsonPrimitive("other")); add(JsonPrimitive("web-client")) },
+                azp = "web-client",
+            ),
+            true,
+            "multi aud with matching azp",
+        )
+        check(
+            claims(
+                aud = buildJsonArray { add(JsonPrimitive("other")); add(JsonPrimitive("web-client")) },
+                azp = "other",
+            ),
+            false,
+            "multi aud with wrong azp",
+        )
+        check(claims(azp = "other"), false, "scalar aud with wrong azp")
+        check(claims(nonce = "wrong-nonce"), false, "wrong nonce")
+        check(claims(nonce = null), false, "missing nonce")
+        check(claims(exp = null), false, "missing exp")
+        check(claims(exp = FIXED_NOW_SECONDS - 61), false, "expired beyond skew")
+        check(claims(exp = FIXED_NOW_SECONDS - 30), true, "expired within skew")
+        check(claims(iat = FIXED_NOW_SECONDS + 61), false, "iat too far future")
+        check(claims(iat = FIXED_NOW_SECONDS + 30), true, "iat within skew")
+        check(claims(sub = null), false, "missing sub")
+        check(claims(sub = ""), false, "empty sub")
+        check(claims(sub = "   "), false, "blank sub")
+        val stringExp = buildJsonObject {
+            put("iss", ISSUER_HTTPS)
+            put("aud", "web-client")
+            put("nonce", "nonce-1")
+            put("exp", (FIXED_NOW_SECONDS + 3600L).toString())
+            put("sub", "user-1")
+        }
+        check(stringExp, false, "string exp must be rejected")
+        val numericSub = buildJsonObject {
+            put("iss", ISSUER_HTTPS)
+            put("aud", "web-client")
+            put("nonce", "nonce-1")
+            put("exp", FIXED_NOW_SECONDS + 3600L)
+            put("sub", 12345)
+        }
+        check(numericSub, false, "numeric sub must be rejected")
+    }
+
+    @Test
+    fun strictVerifierRejectsMalformedOversizedAndDuplicateClaims() {
+        val fetcher = defaultFetcher()
+        val verifier = GoogleIdTokenVerifier(fetcher) { FIXED_NOW_MS }
+        val payload = claims().toString()
+        val good = signedJwt(payload)
+        assertTrue(verifier.verify(good, "web-client", "nonce-1"))
+
+        assertFalse(verifier.verify("", "web-client", "nonce-1"), "empty token")
+        assertFalse(verifier.verify("abc", "web-client", "nonce-1"), "no segments")
+        assertFalse(verifier.verify("a.b", "web-client", "nonce-1"), "two segments")
+        val parts = good.split('.')
+        assertFalse(verifier.verify("${parts[0]}.${parts[1]}.${parts[2]}.extra", "web-client", "nonce-1"), "four segments")
+        assertFalse(
+            verifier.verify("${b64url(byteArrayOf(1, 2, 3))}.${parts[1]}.${parts[2]}", "web-client", "nonce-1"),
+            "non-JSON header",
+        )
+        assertFalse(verifier.verify("!!.??.**", "web-client", "nonce-1"), "non-base64url segments")
+        assertFalse(verifier.verify(signedJwt("not-json"), "web-client", "nonce-1"), "signed non-JSON payload")
+
+        val freshFetcher = defaultFetcher()
+        val freshVerifier = GoogleIdTokenVerifier(freshFetcher) { FIXED_NOW_MS }
+        val hugePayload = claims().toString().dropLast(1) + ""","pad":"${"a".repeat(20_000)}"}"""
+        val hugeToken = signedJwt(hugePayload)
+        assertFalse(freshVerifier.verify(hugeToken, "web-client", "nonce-1"), "oversized token")
+        assertEquals(0, freshFetcher.fetchCount.get(), "oversized token must be rejected before fetching JWKS")
+        val hugeHeaderJson = buildJsonObject {
+            put("alg", "RS256")
+            put("kid", "test-key-1")
+            put("pad", "a".repeat(5_000))
+        }.toString()
+        val hugeHeader = b64url(hugeHeaderJson.toByteArray(Charsets.UTF_8))
+        val hugeHeaderToken = "$hugeHeader.${parts[1]}.${parts[2]}"
+        assertFalse(freshVerifier.verify(hugeHeaderToken, "web-client", "nonce-1"), "oversized header")
+        assertEquals(0, freshFetcher.fetchCount.get(), "oversized header must be rejected before fetching JWKS")
+
+        val duplicateExp = """{"iss":"$ISSUER_HTTPS","aud":"web-client","nonce":"nonce-1","exp":${FIXED_NOW_SECONDS + 3600},"exp":${FIXED_NOW_SECONDS - 9999},"sub":"user-1"}"""
+        assertFalse(verifier.verify(signedJwt(duplicateExp), "web-client", "nonce-1"), "duplicate exp")
+        val duplicateIss = """{"iss":"$ISSUER_HTTPS","iss":"https://evil.example","aud":"web-client","nonce":"nonce-1","exp":${FIXED_NOW_SECONDS + 3600},"sub":"user-1"}"""
+        assertFalse(verifier.verify(signedJwt(duplicateIss), "web-client", "nonce-1"), "duplicate iss")
+        val duplicateSub = """{"iss":"$ISSUER_HTTPS","aud":"web-client","nonce":"nonce-1","exp":${FIXED_NOW_SECONDS + 3600},"sub":"user-1","sub":"user-2"}"""
+        assertFalse(verifier.verify(signedJwt(duplicateSub), "web-client", "nonce-1"), "duplicate sub")
+
+        val tamperedPayload = b64url(claims(sub = "attacker").toString().toByteArray(Charsets.UTF_8))
+        assertFalse(verifier.verify("${parts[0]}.$tamperedPayload.${parts[2]}", "web-client", "nonce-1"), "tampered payload")
+    }
+
+    @Test
+    fun strictVerifierCachesJwksRefreshesAndFailsClosed() {
+        val clock = AtomicLong(FIXED_NOW_MS)
+        val fetcher = defaultFetcher()
+        val verifier = GoogleIdTokenVerifier(fetcher) { clock.get() }
+        val key1Token = signedJwt(claims().toString(), key = RSA_KEY.private, kid = "test-key-1")
+        val key2Token = signedJwt(claims().toString(), key = OTHER_RSA_KEY.private, kid = "test-key-2")
+        assertTrue(verifier.verify(key1Token, "web-client", "nonce-1"))
+        assertEquals(1, fetcher.fetchCount.get())
+        assertTrue(verifier.verify(key1Token, "web-client", "nonce-1"))
+        assertEquals(1, fetcher.fetchCount.get(), "JWKS must be reused within max-age")
+
+        // max-age=3600: still cached shortly before expiry.
+        clock.addAndGet(3_600_000L - 1_000L)
+        assertTrue(verifier.verify(key1Token, "web-client", "nonce-1"))
+        assertEquals(1, fetcher.fetchCount.get())
+
+        // After expiry the verifier refreshes and learns the rotated key.
+        clock.addAndGet(2_000L)
+        fetcher.document = GoogleJwksDocument(jwksJson("test-key-2" to OTHER_RSA_KEY.public), "public, max-age=3600")
+        assertTrue(verifier.verify(key2Token, "web-client", "nonce-1"))
+        assertEquals(2, fetcher.fetchCount.get(), "expired JWKS must be refreshed")
+        // Old kid is unknown in the fresh cache; refresh is rate-limited.
+        assertFalse(verifier.verify(key1Token, "web-client", "nonce-1"))
+        assertEquals(2, fetcher.fetchCount.get(), "unknown-kid refresh must be rate limited")
+
+        // Once the refresh interval passes, an unknown kid triggers a refresh.
+        clock.addAndGet(5_000L)
+        fetcher.document = GoogleJwksDocument(
+            jwksJson("test-key-1" to RSA_KEY.public, "test-key-2" to OTHER_RSA_KEY.public),
+            "public, max-age=3600",
+        )
+        assertTrue(verifier.verify(key1Token, "web-client", "nonce-1"))
+        assertEquals(3, fetcher.fetchCount.get())
+
+        // Expired cache + fetch failure fails closed instead of using stale keys.
+        clock.addAndGet(3_601_000L)
+        fetcher.failure = IllegalStateException("offline")
+        assertFalse(verifier.verify(key2Token, "web-client", "nonce-1"))
+        val failures = fetcher.fetchCount.get()
+        // Failure backoff prevents hammering while still failing closed.
+        assertFalse(verifier.verify(key2Token, "web-client", "nonce-1"))
+        assertEquals(failures, fetcher.fetchCount.get())
+        // Recovery after backoff.
+        clock.addAndGet(6_000L)
+        fetcher.failure = null
+        assertTrue(verifier.verify(key2Token, "web-client", "nonce-1"))
+        assertEquals(failures + 1, fetcher.fetchCount.get())
+
+        // Malformed JWKS initial fetch fails closed.
+        val failingFetcher = FakeJwksFetcher(GoogleJwksDocument("not-json", "max-age=3600"))
+        val failingVerifier = GoogleIdTokenVerifier(failingFetcher) { FIXED_NOW_MS }
+        assertFalse(failingVerifier.verify(key1Token, "web-client", "nonce-1"), "malformed JWKS must fail closed")
+
+        // max-age=0 disables caching.
+        val zeroFetcher = FakeJwksFetcher(GoogleJwksDocument(jwksJson("test-key-1" to RSA_KEY.public), "public, max-age=0"))
+        val zeroVerifier = GoogleIdTokenVerifier(zeroFetcher) { FIXED_NOW_MS }
+        assertTrue(zeroVerifier.verify(key1Token, "web-client", "nonce-1"))
+        assertTrue(zeroVerifier.verify(key1Token, "web-client", "nonce-1"))
+        assertEquals(2, zeroFetcher.fetchCount.get(), "max-age=0 must not cache")
+
+        // Huge max-age is bounded to a finite TTL.
+        val boundedFetcher = FakeJwksFetcher(
+            GoogleJwksDocument(jwksJson("test-key-1" to RSA_KEY.public), "public, max-age=999999"),
+        )
+        val boundedClock = AtomicLong(FIXED_NOW_MS)
+        val boundedVerifier = GoogleIdTokenVerifier(boundedFetcher) { boundedClock.get() }
+        assertTrue(boundedVerifier.verify(key1Token, "web-client", "nonce-1"))
+        assertEquals(1, boundedFetcher.fetchCount.get())
+        boundedClock.addAndGet(7 * 3600 * 1000L)
+        assertTrue(boundedVerifier.verify(key1Token, "web-client", "nonce-1"))
+        assertEquals(2, boundedFetcher.fetchCount.get(), "oversized max-age must be clamped")
+    }
+
+    @Test
+    fun implicitFlowRejectsUnsignedToken() = runBlocking {
+        val port = freePort()
+        val auth = DesktopGoogleAuth(
+            GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port)),
+            jwksFetcher = defaultFetcher(),
+        )
+        val failedText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
+        val result = auth.signIn(
+            nonce = "nonce-1",
+            timeoutMs = 5_000,
+            openBrowser = { url ->
+                val state = parseQuery(url).getValue("state")
+                val signed = jwt("web-client", "nonce-1")
+                val payloadPart = signed.split('.')[1]
+                val noneHeader = b64url("""{"alg":"none","typ":"JWT"}""".toByteArray(Charsets.UTF_8))
+                val response = httpRequestResult(
+                    "POST",
+                    "http://127.0.0.1:$port/done",
+                    formEncode(mapOf("id_token" to "$noneHeader.$payloadPart.", "state" to state)),
+                )
+                assertTrue(response.body.contains(failedText), "unsigned token must be rejected: ${response.body}")
+                true
+            },
+        )
+        assertTrue(result.isFailure)
+        assertEquals(failedText, result.exceptionOrNull()?.message)
+    }
+
+    @Test
     fun implicitFlowVerifiesStateAndNonceOverRealLoopback() = runBlocking {
         val busy = ServerSocket(0, 1, loopback)
         val freePort = freePort()
@@ -125,7 +467,7 @@ class DesktopGoogleAuthTest {
                 desktopClientId = null,
                 ports = listOf(busy.localPort, freePort), // first port occupied -> falls back to the next one
             )
-            val auth = DesktopGoogleAuth(config)
+            val auth = DesktopGoogleAuth(config, jwksFetcher = defaultFetcher())
             var capturedToken = ""
             val result = auth.signIn(
                 nonce = "broker-nonce-xyz",
@@ -178,7 +520,7 @@ class DesktopGoogleAuthTest {
     ): Result<String> {
         val port = freePort()
         val config = GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port))
-        val auth = DesktopGoogleAuth(config)
+        val auth = DesktopGoogleAuth(config, jwksFetcher = defaultFetcher())
         return auth.signIn(
             nonce = nonce,
             timeoutMs = timeoutMs,
@@ -236,7 +578,7 @@ class DesktopGoogleAuthTest {
     fun strayWrongStateAndWrongFlowRequestsDoNotCancelActiveImplicitSignIn() = runBlocking {
         val port = freePort()
         val config = GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port))
-        val auth = DesktopGoogleAuth(config)
+        val auth = DesktopGoogleAuth(config, jwksFetcher = defaultFetcher())
         val successText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
         val errorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
         val token = jwt("web-client", "nonce-1")
@@ -279,7 +621,7 @@ class DesktopGoogleAuthTest {
     fun implicitRejectsCodeCallback() = runBlocking {
         val port = freePort()
         val config = GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port))
-        val auth = DesktopGoogleAuth(config)
+        val auth = DesktopGoogleAuth(config, jwksFetcher = defaultFetcher())
         val errorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
         val result = auth.signIn(
             nonce = "nonce-2",
@@ -391,6 +733,7 @@ class DesktopGoogleAuthTest {
             val auth = DesktopGoogleAuth(
                 config = config,
                 tokenEndpoint = "http://127.0.0.1:$tokenPort/token",
+                jwksFetcher = defaultFetcher(),
             )
             val result = auth.signIn(
                 nonce = "pkce-broker-nonce",
@@ -429,6 +772,54 @@ class DesktopGoogleAuthTest {
     }
 
     @Test
+    fun pkceExchangeRejectsUnverifiedIdToken() = runBlocking {
+        val tokenServer = HttpServer.create(InetSocketAddress(loopback, 0), 0)
+        tokenServer.createContext("/token") { exchange ->
+            try {
+                exchange.requestBody.use { it.readBytes() }
+                val header = b64url("""{"alg":"none","typ":"JWT"}""".toByteArray(Charsets.UTF_8))
+                val payloadPart = b64url(claims(nonce = "pkce-bad-nonce").toString().toByteArray(Charsets.UTF_8))
+                val body = buildJsonObject {
+                    put("id_token", "$header.$payloadPart.")
+                }.toString().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.set("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            } finally {
+                runCatching { exchange.close() }
+            }
+        }
+        tokenServer.start()
+        val tokenPort = tokenServer.address.port
+        try {
+            val port = freePort()
+            val auth = DesktopGoogleAuth(
+                config = GoogleOAuthConfig("web-client", "desktop-client-456", listOf(port)),
+                tokenEndpoint = "http://127.0.0.1:$tokenPort/token",
+                jwksFetcher = defaultFetcher(),
+            )
+            val errorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
+            val result = auth.signIn(
+                nonce = "pkce-bad-nonce",
+                timeoutMs = 5_000,
+                openBrowser = { url ->
+                    val query = parseQuery(url)
+                    val response = httpRequest(
+                        "GET",
+                        "http://127.0.0.1:$port/?code=bad-code&state=${query.getValue("state")}",
+                    )
+                    assertTrue(response.second.contains(errorText), "expected PKCE error page: ${response.second}")
+                    true
+                },
+            )
+            assertTrue(result.isFailure, "PKCE exchange must reject an unverified id_token")
+            assertEquals(errorText, result.exceptionOrNull()?.message)
+        } finally {
+            runCatching { tokenServer.stop(0) }
+        }
+    }
+
+    @Test
     fun pkceExchangeFailureShowsErrorPageNotSuccess() = runBlocking {
         val tokenServer = HttpServer.create(InetSocketAddress(loopback, 0), 0)
         val tokenHits = AtomicInteger()
@@ -453,6 +844,7 @@ class DesktopGoogleAuthTest {
             val auth = DesktopGoogleAuth(
                 config = GoogleOAuthConfig("web-client", "desktop-client-456", listOf(port)),
                 tokenEndpoint = "http://127.0.0.1:$tokenPort/token",
+                jwksFetcher = defaultFetcher(),
             )
             val successText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
             val errorText = tr("Ошибка входа — вернитесь в xMusic", "Sign-in failed — return to xMusic")
@@ -474,6 +866,20 @@ class DesktopGoogleAuthTest {
             assertEquals(1, tokenHits.get(), "token exchange must happen before the browser success page")
         } finally {
             runCatching { tokenServer.stop(0) }
+        }
+    }
+
+    private companion object {
+        const val ISSUER_HTTPS = "https://accounts.google.com"
+        const val ISSUER_BARE = "accounts.google.com"
+        const val FIXED_NOW_SECONDS = 1_700_000_000L
+        const val FIXED_NOW_MS = FIXED_NOW_SECONDS * 1000L
+
+        val RSA_KEY: KeyPair by lazy {
+            KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        }
+        val OTHER_RSA_KEY: KeyPair by lazy {
+            KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         }
     }
 }
