@@ -85,7 +85,7 @@ class ClipSyncPolicyTest {
         val p = Progress(positionMs = 1000, durationMs = 20000, seekRevision = 1, atMs = 0)
         val first = policy.decide(p, playing = true, nowMs = 1000, clipPositionMs = 2000, clipDurationMs = 20000)
         assertEquals(1250L, first.seekToMs)  // heard 1000 + initial lead 250
-        assertTrue(first.seeking)
+        assertTrue(policy.seeking)
         assertTrue(first.wantPlaying)
         // Frames from the old seek epoch are stale while seeking.
         assertEquals(FrameDisposition.STALE_EPOCH, policy.onFrame(0, 1300, 1050, 1050, playing = true))
