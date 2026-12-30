@@ -528,7 +528,6 @@ class DesktopGraph private constructor(
         // Coherent folder snapshot observer: settings locks are only touched on this background collector.
         folderObserver = backgroundScope.launch {
             downloads.folderPublication
-                .distinctUntilChanged()
                 .collect {
                     if (!isShuttingDown()) publishFolderSnapshot()
                 }
