@@ -413,7 +413,7 @@ public static class XMusicShortcutIdentity {
             ${'$'}failed = ${'$'}false
             foreach (${'$'}lnkPath in ${'$'}matches) {
                 if (-not ([XMusicShortcutIdentity]::Set(${'$'}lnkPath, ${'$'}env:XMUSIC_AUMID))) {
-                    Write-Output ("repair failed: " + ${'$'}lnkPath + " (" + [XMusicShortcutIdentity]::LastFailure + ")")
+                    Write-Output ('repair failed: ' + ${'$'}lnkPath + ' (' + [XMusicShortcutIdentity]::LastFailure + ')')
                     ${'$'}failed = ${'$'}true
                 }
             }
