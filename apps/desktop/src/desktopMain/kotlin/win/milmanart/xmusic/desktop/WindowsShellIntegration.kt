@@ -312,7 +312,7 @@ public static class XMusicShortcutIdentity {
             )
         }.getOrElse { return false }
         if (code != 0 || !Files.isRegularFile(lnkPath)) {
-            xlog("shell: shortcut helper failed code=$code: ${createOutput.take(400).replace(lnkPath.toString(), "<lnk>")}")
+            System.err.println("shell: shortcut helper failed code=$code: ${createOutput.take(400).replace(lnkPath.toString(), "<lnk>")}")
             return false
         }
         // Verify the stored AUMID via IPropertyStore (Get uses [out] parameter by ref through C# wrapper).
@@ -334,7 +334,7 @@ public static class XMusicShortcutIdentity {
             )
         }.getOrElse { return false }
         if (verifyCode != 0) {
-            xlog("shell: shortcut verify failed code=$verifyCode: ${verifyOutput.take(400).replace(lnkPath.toString(), "<lnk>")}")
+            System.err.println("shell: shortcut verify failed code=$verifyCode: ${verifyOutput.take(400).replace(lnkPath.toString(), "<lnk>")}")
         }
         return verifyCode == 0
     }
