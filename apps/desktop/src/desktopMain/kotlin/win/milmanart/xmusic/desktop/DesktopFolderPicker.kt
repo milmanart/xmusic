@@ -14,13 +14,13 @@ import javax.swing.SwingUtilities
  * Lifecycle handle for one desktop folder picker request.
  * [cancel] is safe from any thread; it dismisses the ownerless dialog on the EDT and completes the request once.
  */
-internal interface DesktopFolderPickerRequest {
+interface DesktopFolderPickerRequest {
     val isActive: Boolean
     fun cancel()
 }
 
 /** Injectable desktop directory picker; duplicate/concurrent dialogs are rejected while a request is active. */
-internal interface DesktopFolderPicker {
+interface DesktopFolderPicker {
     /**
      * Starts a single directory picker request. Returns null for a headless host or while another request is active.
      * The callback is invoked exactly once with the chosen path or null (cancel/error/dismissal).
