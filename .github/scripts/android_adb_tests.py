@@ -322,8 +322,29 @@ class AdbTester:
 
     def check_focus(self, name: str) -> None:
         dump = self.shell("dumpsys", "activity", "activities", check=False)
-        (self.out_dir / f"activities-{name}.txt").write_text(dump, encoding="utf-8")
         resumed = self._resumed_lines(dump)
+        # A cold google_apis emulator can spontaneously raise the system Google Sign-In credential
+        # overlay over the app. It is not part of xMusic and belongs to GMS; dismiss it and bring
+        # the still-running MainActivity back to the foreground instead of failing the smoke run.
+        if not self._main_activity_resumed(resumed) and any(
+            "com.google.android.gms" in line or "com.google.android.gsf" in line for line in resumed
+        ):
+            self.log(f"System Google sign-in overlay over app ({name}); dismissing and restoring xMusic")
+            self.shell("input", "keyevent", "4", check=False)
+            time.sleep(1.0)
+            dump = self.shell("dumpsys", "activity", "activities", check=False)
+            resumed = self._resumed_lines(dump)
+            if not self._main_activity_resumed(resumed):
+                self.shell("am", "force-stop", "com.google.android.gms", check=False)
+                self.shell("am", "start", "-n", ACTIVITY, timeout=60, check=False)
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    time.sleep(1.0)
+                    dump = self.shell("dumpsys", "activity", "activities", check=False)
+                    resumed = self._resumed_lines(dump)
+                    if self._main_activity_resumed(resumed):
+                        break
+        (self.out_dir / f"activities-{name}.txt").write_text(dump, encoding="utf-8")
         if not self._main_activity_resumed(resumed):
             raise RuntimeError(
                 f"MainActivity is not the resumed activity ({name}). Resumed lines: {resumed[:5]}"
