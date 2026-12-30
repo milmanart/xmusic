@@ -33,6 +33,8 @@ data class PackChoice(
     val tombstoned: Boolean = false,
     val consentedAtEpochMs: Long = 0L,
     val purpose: String = PackSelectionStore.DEFAULT_PURPOSE,
+    /** Per-version granted consent fingerprints; rollback/compatibility fallback never fabricates consent. */
+    val consents: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -53,7 +55,8 @@ class PackSelectionStore(file: Path) {
 
     fun save(choice: PackChoice): Boolean = synchronized(lock) {
         if (!PackPathRules.validatePackId(choice.packId).ok) return false
-        if (choice.purpose.isEmpty() || choice.purpose.length > 64) return false
+        if (!isValidPurpose(choice.purpose)) return false
+        if (choice.consents.size > 64) return false
         val map = LinkedHashMap(loadLocked())
         map[choice.packId] = choice
         writeLocked(map)
@@ -83,7 +86,17 @@ class PackSelectionStore(file: Path) {
                 val consentedAt = longField(obj["consentedAtEpochMs"]) ?: 0L
                 val purpose = optionalString(obj["purpose"]) ?: DEFAULT_PURPOSE
                 if (selectedVersion != null && !PackVersions.isValid(selectedVersion)) continue
-                out[id] = PackChoice(id, selectedVersion, fingerprint, enabled, tombstoned, consentedAt, purpose)
+                val consents = LinkedHashMap<String, String>()
+                (obj["consents"] as? JsonObject)?.let { consentObj ->
+                    if (consentObj.size <= 64) {
+                        for ((version, value) in consentObj) {
+                            if (!PackVersions.isValid(version)) continue
+                            val granted = optionalString(value) ?: continue
+                            consents[version] = granted
+                        }
+                    }
+                }
+                out[id] = PackChoice(id, selectedVersion, fingerprint, enabled, tombstoned, consentedAt, purpose, consents)
             }
             return out
         } catch (_: Throwable) {
@@ -105,6 +118,11 @@ class PackSelectionStore(file: Path) {
                         put("tombstoned", choice.tombstoned)
                         put("consentedAtEpochMs", choice.consentedAtEpochMs)
                         put("purpose", choice.purpose)
+                        putJsonObject("consents") {
+                            for ((version, fingerprint) in choice.consents.toSortedMap()) {
+                                put(version, fingerprint)
+                            }
+                        }
                     }
                 }
             }
@@ -136,6 +154,9 @@ class PackSelectionStore(file: Path) {
         const val SCHEMA_VERSION = 1
         const val DEFAULT_PURPOSE = "pack.install"
         const val MAX_BYTES = 64 * 1024
+
+        fun isValidPurpose(purpose: String): Boolean =
+            purpose.isNotEmpty() && purpose.length <= 64 && purpose.all { it.code in 0x21..0x7e }
     }
 }
 
@@ -295,6 +316,8 @@ data class PackActivation(
     val pendingCleanup: Boolean = false,
     val cleanupVersions: List<String> = emptyList(),
     val updatedEpochMs: Long = 0L,
+    val generation: Long = 0L,
+    val highestAcceptedSequence: Long = 0L,
 ) {
     companion object {
         const val SCHEMA_VERSION = 1
@@ -305,6 +328,7 @@ object PackActivationCodec {
     private val KEYS = setOf(
         "schemaVersion", "packId", "activeVersion", "previousVersion", "activeManifestSha256",
         "previousManifestSha256", "disabled", "tombstoned", "pendingCleanup", "cleanupVersions", "updatedEpochMs",
+        "generation", "highestAcceptedSequence",
     )
 
     fun encode(activation: PackActivation): ByteArray {
@@ -322,6 +346,8 @@ object PackActivationCodec {
                 for (version in activation.cleanupVersions) add(JsonPrimitive(version))
             }
             put("updatedEpochMs", activation.updatedEpochMs)
+            put("generation", activation.generation)
+            put("highestAcceptedSequence", activation.highestAcceptedSequence)
         }
         return json.toString().toByteArray(StandardCharsets.UTF_8)
     }
@@ -354,6 +380,9 @@ object PackActivationCodec {
                 (el as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { PackVersions.isValid(it) }
             } ?: emptyList()
             val updated = (root["updatedEpochMs"] as? JsonPrimitive)?.let { if (it.isString) null else it.content.toLongOrNull() } ?: 0L
+            val generation = (root["generation"] as? JsonPrimitive)?.let { if (it.isString) null else it.content.toLongOrNull() } ?: 0L
+            val highestSequence = (root["highestAcceptedSequence"] as? JsonPrimitive)?.let { if (it.isString) null else it.content.toLongOrNull() } ?: 0L
+            if (generation < 0L || highestSequence < 0L) return null
             PackActivation(
                 schemaVersion = schema,
                 packId = packId,
@@ -366,6 +395,8 @@ object PackActivationCodec {
                 pendingCleanup = pending,
                 cleanupVersions = versions,
                 updatedEpochMs = updated,
+                generation = generation,
+                highestAcceptedSequence = highestSequence,
             )
         } catch (_: Throwable) {
             null
@@ -420,7 +451,11 @@ internal object PackFiles {
         }
     }
 
-    fun writeAtomic(target: Path, bytes: ByteArray): Boolean {
+    fun writeAtomic(
+        target: Path,
+        bytes: ByteArray,
+        onBeforeMove: ((source: Path, target: Path) -> Unit)? = null,
+    ): Boolean {
         val normalized = target.toAbsolutePath().normalize()
         val parent = normalized.parent ?: return false
         var temp: Path? = null
@@ -429,13 +464,14 @@ internal object PackFiles {
             if (isLinkOrReparsePoint(parent)) return false
             temp = parent.resolve(TEMP_PREFIX + UUID.randomUUID().toString())
             Files.write(temp, bytes)
-            try {
-                Files.move(temp, normalized, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(temp, normalized, StandardCopyOption.REPLACE_EXISTING)
-            }
+            onBeforeMove?.invoke(temp, normalized)
+            // A non-atomic replacement fallback is forbidden: callers rely on the previous
+            // receipt remaining readable until the complete new receipt is atomically installed.
+            Files.move(temp, normalized, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             temp = null
             true
+        } catch (_: AtomicMoveNotSupportedException) {
+            false
         } catch (_: Throwable) {
             false
         } finally {

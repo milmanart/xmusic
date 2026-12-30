@@ -3,22 +3,20 @@ package win.milmanart.xmusic.desktop.packs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runBlocking
 import win.milmanart.xmusic.ml.Sha256
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
-import java.nio.channels.FileChannel
-import java.nio.channels.FileLock
-import java.nio.channels.OverlappingFileLockException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.locks.ReentrantLock
 
 /** Source of verified-after-download pack file bytes. No source is opened without explicit consent. */
 interface PackContentSource {
@@ -27,6 +25,13 @@ interface PackContentSource {
 
     /** Opens one declared path; caller enforces size and SHA-256 while streaming. */
     fun open(path: String): InputStream
+
+    /**
+     * Non-null when the source is an archive container (for example "zip"). Archive extraction
+     * is explicitly deferred: delivery remains disabled and the installer rejects the source
+     * with [PackFailureCode.UNSUPPORTED_SOURCE] before any write.
+     */
+    fun archiveFormat(): String? = null
 }
 
 class MapPackContentSource(private val files: Map<String, ByteArray>) : PackContentSource {
@@ -38,18 +43,49 @@ class MapPackContentSource(private val files: Map<String, ByteArray>) : PackCont
     }
 }
 
+/**
+ * Explicitly deferred archive content source. Bounded compressed/expanded ZIP staging is not
+ * enabled in this wave, so archive delivery is rejected honestly before listing or writing.
+ */
+class DeferredArchivePackContentSource(
+    private val archiveFormat: String = "zip",
+) : PackContentSource {
+    override fun archiveFormat(): String = archiveFormat
+
+    override fun listEntries(): List<String> =
+        throw IOException("archive source '$archiveFormat' is not supported; delivery is disabled")
+
+    override fun open(path: String): InputStream =
+        throw IOException("archive source '$archiveFormat' is not supported; delivery is disabled")
+}
+
 /** Directory-backed source used by tests and local staging fixtures; rejects links/reparse points. */
-class DirectoryPackContentSource(directory: Path) : PackContentSource {
+class DirectoryPackContentSource(
+    directory: Path,
+    private val maxEntries: Int = 4096,
+    private val maxTraversedEntries: Int = 16_384,
+    private val maxDepth: Int = 128,
+) : PackContentSource {
     private val root: Path = directory.toAbsolutePath().normalize()
+
+    init {
+        require(maxEntries > 0) { "maxEntries must be positive" }
+        require(maxTraversedEntries >= maxEntries) { "maxTraversedEntries must cover maxEntries" }
+        require(maxDepth > 0) { "maxDepth must be positive" }
+    }
 
     override fun listEntries(): List<String> {
         if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw IOException("source directory is missing")
         if (PackFiles.isLinkOrReparsePoint(root)) throw IOException("source directory is a link or reparse point")
         val out = ArrayList<String>()
-        Files.walk(root).use { stream ->
-            val paths = stream.sorted().toList()
-            for (path in paths) {
+        var traversed = 0
+        Files.walk(root, maxDepth).use { stream ->
+            val iterator = stream.iterator()
+            while (iterator.hasNext()) {
+                val path = iterator.next()
                 if (path == root) continue
+                traversed++
+                if (traversed > maxTraversedEntries) throw IOException("source traversal exceeds $maxTraversedEntries entries")
                 if (PackFiles.isLinkOrReparsePoint(path)) {
                     throw IOException("source contains a symlink/reparse point: ${root.relativize(path)}")
                 }
@@ -59,6 +95,7 @@ class DirectoryPackContentSource(directory: Path) : PackContentSource {
                 val check = PackPathRules.validateRelative(relative)
                 if (!check.ok) throw IOException("unsafe source path: ${check.message}")
                 out.add(relative)
+                if (out.size > maxEntries) throw IOException("source provides more than $maxEntries files")
             }
         }
         return out
@@ -83,11 +120,20 @@ data class PackValidationResult(
 
 /** Isolated candidate validation hook (data-only descriptor check or external probe worker). */
 interface PackPostInstallValidator {
+    /** Unsupported roles remain unavailable until a validator explicitly supports them. */
+    fun supports(role: PackRole): Boolean = true
+
     suspend fun validate(manifest: PackManifest, stagedRoot: Path): PackValidationResult
 }
 
+/** Default validator is intentionally scoped to data-only packs. Executable and model roles need role validators. */
 class DefaultDataPackValidator : PackPostInstallValidator {
+    override fun supports(role: PackRole): Boolean = role == PackRole.DATA
+
     override suspend fun validate(manifest: PackManifest, stagedRoot: Path): PackValidationResult {
+        if (!supports(manifest.role)) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "no validator supplied for role '${manifest.role.wire}'")
+        }
         val entry = stagedRoot.resolve(manifest.entrypoint).normalize()
         if (!entry.startsWith(stagedRoot.normalize())) {
             return PackValidationResult(false, PackFailureCode.UNSAFE_PATH, "entrypoint escapes staging root")
@@ -95,6 +141,101 @@ class DefaultDataPackValidator : PackPostInstallValidator {
         if (!Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS) || PackFiles.isLinkOrReparsePoint(entry)) {
             return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "entrypoint '${manifest.entrypoint}' is missing")
         }
+        return PackValidationResult(true)
+    }
+}
+
+/** Trusted host descriptor for model packs; validation compares identity, schema, entrypoint and digest. */
+data class PackModelDescriptor(
+    val packId: String,
+    val version: String,
+    val modelSchema: String,
+    val entrypoint: String,
+    val entrypointSha256: String,
+    val dims: List<Int> = emptyList(),
+    val manifestSha256: String? = null,
+) {
+    companion object {
+        const val MDX_DIMS_DESCRIPTOR = "4x2560x256"
+        const val MDX_TENSOR_BYTES = 4L * 2560L * 256L * 4L
+    }
+}
+
+class ModelDescriptorPackValidator(
+    private val descriptor: PackModelDescriptor,
+) : PackPostInstallValidator {
+    override fun supports(role: PackRole): Boolean = role == PackRole.FOCUS_MODEL
+
+    override suspend fun validate(manifest: PackManifest, stagedRoot: Path): PackValidationResult {
+        if (!supports(manifest.role)) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "model descriptor validator rejects role '${manifest.role.wire}'")
+        }
+        if (manifest.id != descriptor.packId || manifest.version != descriptor.version) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "model descriptor identity mismatch")
+        }
+        if (manifest.modelSchema != descriptor.modelSchema || manifest.entrypoint != descriptor.entrypoint) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "model descriptor schema/entrypoint mismatch")
+        }
+        val file = manifest.files.firstOrNull { it.path == manifest.entrypoint }
+            ?: return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "model entrypoint is not declared")
+        if (!PackFiles.isValidHash(descriptor.entrypointSha256) ||
+            !Sha256.constantTimeEqualsHex(file.sha256, descriptor.entrypointSha256)
+        ) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "model descriptor digest mismatch")
+        }
+        val entry = stagedRoot.resolve(manifest.entrypoint).normalize()
+        if (!entry.startsWith(stagedRoot.normalize()) || PackFiles.hasReparsePointUnder(stagedRoot, entry)) {
+            return PackValidationResult(false, PackFailureCode.UNSAFE_PATH, "model entrypoint is unsafe")
+        }
+        if (!Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "model entrypoint is missing")
+        }
+        val actual = PackFiles.sha256File(entry, file.sizeBytes)
+            ?: return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "cannot hash model entrypoint")
+        if (!Sha256.constantTimeEqualsHex(actual, descriptor.entrypointSha256)) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "staged model digest mismatch")
+        }
+        return PackValidationResult(true)
+    }
+}
+
+/** Isolated external probe contract supplied by the host for executable pack roles. */
+interface PackExecutableProbe {
+    suspend fun probe(manifest: PackManifest, executable: Path, sha256: String): PackValidationResult
+}
+
+class ExecutablePackValidator(
+    private val probe: PackExecutableProbe,
+    private val roles: Set<PackRole> = setOf(PackRole.FOCUS_RUNTIME, PackRole.RTC_WORKER, PackRole.SOLVER),
+) : PackPostInstallValidator {
+    override fun supports(role: PackRole): Boolean = role in roles
+
+    override suspend fun validate(manifest: PackManifest, stagedRoot: Path): PackValidationResult {
+        if (!supports(manifest.role)) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "no executable validator for role '${manifest.role.wire}'")
+        }
+        val declared = manifest.files.firstOrNull { it.path == manifest.entrypoint }
+            ?: return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "entrypoint is not listed in manifest files")
+        val entry = stagedRoot.resolve(manifest.entrypoint).normalize()
+        if (!entry.startsWith(stagedRoot.normalize()) || PackFiles.hasReparsePointUnder(stagedRoot, entry)) {
+            return PackValidationResult(false, PackFailureCode.UNSAFE_PATH, "entrypoint is unsafe")
+        }
+        if (!Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "entrypoint '${manifest.entrypoint}' is missing")
+        }
+        val digest = PackFiles.sha256File(entry, declared.sizeBytes)
+            ?: return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "cannot hash entrypoint")
+        if (!Sha256.constantTimeEqualsHex(digest, declared.sha256)) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "staged entrypoint digest mismatch")
+        }
+        val probed = try {
+            probe.probe(manifest, entry, digest)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            return PackValidationResult(false, PackFailureCode.PROBE_FAILED, "probe failed: ${t.message ?: t::class.simpleName}")
+        }
+        if (!probed.ok) return probed
         return PackValidationResult(true)
     }
 }
@@ -108,72 +249,13 @@ interface PackFaultInjector {
     fun beforePublish() {}
     fun beforeActivation() {}
     fun onCancellationCheck() {}
+    fun beforeAtomicMove(source: Path, target: Path) {}
+    fun beforeDeleteFile(path: Path) {}
 }
 
 object NoPackFaults : PackFaultInjector
 
 class PackInjectedFailure(val code: PackFailureCode, message: String) : Exception(message)
-
-/** Cross-process (file lock) + in-process transaction lock keyed by every pack in a dependency set. */
-class PackTransactionLock(root: Path) {
-    private val locksDir: Path = root.toAbsolutePath().normalize().resolve(".locks")
-    private val processLocks = ConcurrentHashMap<String, ReentrantLock>()
-
-    suspend fun <T> withExclusiveLocks(ids: Collection<String>, block: suspend () -> T): T? {
-        val sorted = ids.distinct().sorted()
-        if (sorted.isEmpty()) return null
-        if (sorted.any { !PackPathRules.validatePackId(it).ok }) return null
-        val heldProcess = ArrayList<ReentrantLock>()
-        val channels = ArrayList<FileChannel>()
-        val fileLocks = ArrayList<FileLock>()
-        try {
-            Files.createDirectories(locksDir)
-            if (PackFiles.isLinkOrReparsePoint(locksDir)) return null
-            for (id in sorted) {
-                val processLock = processLocks.computeIfAbsent(id) { ReentrantLock() }
-                if (!processLock.tryLock()) return null
-                heldProcess.add(processLock)
-                val channel = try {
-                    FileChannel.open(locksDir.resolve(lockFileName(id)), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
-                } catch (_: IOException) {
-                    return null
-                }
-                channels.add(channel)
-                val fileLock = try {
-                    channel.tryLock()
-                } catch (_: OverlappingFileLockException) {
-                    null
-                } catch (_: IOException) {
-                    null
-                }
-                if (fileLock == null) return null
-                fileLocks.add(fileLock)
-            }
-            return block()
-        } finally {
-            for (lock in fileLocks) runCatching { lock.release() }
-            for (channel in channels) runCatching { channel.close() }
-            for (i in heldProcess.indices.reversed()) runCatching { heldProcess[i].unlock() }
-        }
-    }
-
-    private fun lockFileName(id: String): String = "pack-" + Sha256.hex(id.toByteArray(StandardCharsets.UTF_8)) + ".lock"
-}
-
-class PackLease internal constructor(
-    val packId: String,
-    private val onRelease: () -> Unit,
-) : AutoCloseable {
-    private var closed = false
-
-    override fun close() {
-        synchronized(this) {
-            if (closed) return
-            closed = true
-        }
-        onRelease()
-    }
-}
 
 data class PackConsentOffer(
     val packId: String,
@@ -305,18 +387,26 @@ class PackInstaller(
     private val faults: PackFaultInjector = NoPackFaults,
     private val validator: PackPostInstallValidator = DefaultDataPackValidator(),
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
+    private val barriers: PackTransactionBarriers = NoPackTransactionBarriers,
 ) {
     private val normalizedRoot: Path = root.toAbsolutePath().normalize()
-    private val txLock = PackTransactionLock(normalizedRoot)
+    private val coordinator: PackRootCoordinator = PackProcessRegistry.coordinator(normalizedRoot)
     private val stateLock = Any()
-    private val leases = HashMap<String, Int>()
     private val externalSelections = HashMap<String, MutableSet<String>>()
 
     val initialRecovery: PackRecoveryReport
 
     init {
-        initialRecovery = synchronized(stateLock) { recoverLocked() }
+        initialRecovery = runBlocking {
+            coordinator.withExclusive { synchronized(stateLock) { recoverLocked() } }
+        }
     }
+
+    private data class PackIssue(
+        val code: PackFailureCode,
+        val health: PackHealth,
+        val message: String,
+    )
 
     private data class VersionVerification(
         val health: PackHealth,
@@ -343,6 +433,17 @@ class PackInstaller(
         }
         val accepted = admission as PackAdmissionResult.Accepted
         val manifest = accepted.manifest
+        val admitted = catalog.admitted(manifest.id, manifest.version)
+            ?: return PackInstallResult.Rejected(
+                PackFailureCode.UNTRUSTED_KEY,
+                "release ${manifest.id}@${manifest.version} is not admitted by the trusted catalog",
+            )
+        if (admitted.manifestSha256 != accepted.manifestSha256 || admitted.keyId != accepted.keyId || admitted.manifest != manifest) {
+            return PackInstallResult.Rejected(
+                PackFailureCode.CONFLICTING_IDENTITY,
+                "release ${manifest.id}@${manifest.version} does not match the admitted catalog identity",
+            )
+        }
         val compat = manifest.checkCompatibility(env)
         if (!compat.compatible) {
             val issue = compat.issues.first()
@@ -372,32 +473,23 @@ class PackInstaller(
         if (source == null) {
             return PackInstallResult.Rejected(PackFailureCode.IO_ERROR, "no consented content source was provided")
         }
-
-        val lockIds = dependencyLockSet(manifest)
-        val result = txLock.withExclusiveLocks(lockIds) {
-            installLocked(accepted, release, manifest, env, offer, confirmTombstone, source, onProgress)
+        val archiveFormat = source.archiveFormat()
+        if (archiveFormat != null) {
+            return PackInstallResult.Rejected(
+                PackFailureCode.UNSUPPORTED_SOURCE,
+                "archive source '$archiveFormat' is not supported; bounded archive staging is deferred and delivery is disabled",
+            )
         }
-        return result ?: PackInstallResult.Rejected(
-            PackFailureCode.LOCKED,
-            "pack transaction already in progress for ${lockIds.sorted().joinToString(",")}",
-        )
-    }
 
-    private fun dependencyLockSet(manifest: PackManifest): Set<String> {
-        val ids = LinkedHashSet<String>()
-        val queue = ArrayDeque<String>()
-        queue.add(manifest.id)
-        ids.add(manifest.id)
-        while (queue.isNotEmpty()) {
-            val id = queue.removeFirst()
-            val deps = if (id == manifest.id) manifest.requiredDependencies() else {
-                catalog.versions(id).flatMap { it.requiredDependencies() }.distinctBy { it.id }
+        return try {
+            coordinator.withExclusive {
+                installLocked(accepted, release, manifest, env, offer, confirmTombstone, source, onProgress)
             }
-            for (dep in deps) {
-                if (ids.add(dep.id)) queue.add(dep.id)
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            PackInstallResult.Rejected(mapFailure(t), "pack transaction failed: ${t.message ?: t::class.simpleName}")
         }
-        return ids
     }
 
     private suspend fun installLocked(
@@ -412,6 +504,7 @@ class PackInstaller(
     ): PackInstallResult {
         val id = manifest.id
         val version = manifest.version
+        currentCoroutineContext().ensureActive()
         val corruptActivation = synchronized(stateLock) {
             activationFileExists(id) && readActivation(id) == null
         }
@@ -419,33 +512,23 @@ class PackInstaller(
             return PackInstallResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt for '$id' is corrupt")
         }
         val activation = synchronized(stateLock) { readActivation(id) }
+        val initialGeneration = activation?.generation ?: 0L
         val tombstoned = (activation?.tombstoned == true) ||
             (selectionStore?.choice(id)?.tombstoned == true)
         if (tombstoned && !confirmTombstone) {
             return PackInstallResult.Rejected(PackFailureCode.TOMBSTONED, "pack '$id' is tombstoned; explicit reinstall confirmation is required")
         }
+        val sequenceFloor = acceptedSequenceFloor(id, activation)
+        if (manifest.releaseSequence < sequenceFloor) {
+            return PackInstallResult.Rejected(
+                PackFailureCode.STALE_RELEASE,
+                "release sequence ${manifest.releaseSequence} of $id@$version is below accepted floor $sequenceFloor; only explicit trusted rollback may downgrade",
+            )
+        }
 
-        // Required dependencies must already be active and compatible.
-        for (dep in manifest.requiredDependencies()) {
-            val depActivation = synchronized(stateLock) { readActivation(dep.id) }
-                ?: return PackInstallResult.Rejected(PackFailureCode.MISSING_DEPENDENCY, "required dependency '${dep.id}' is not installed")
-            val depVersion = depActivation.activeVersion
-            if (depActivation.disabled || depActivation.tombstoned || depVersion == null) {
-                return PackInstallResult.Rejected(PackFailureCode.MISSING_DEPENDENCY, "required dependency '${dep.id}' is not active")
-            }
-            if (!dep.range.contains(depVersion)) {
-                return PackInstallResult.Rejected(
-                    PackFailureCode.INCOMPATIBLE_DEPENDENCY,
-                    "dependency '${dep.id}' version '$depVersion' is outside ${dep.range.describe()}",
-                )
-            }
-            val depVerify = verifyVersionLocked(dep.id, depVersion, env)
-            if (depVerify.health != PackHealth.READY) {
-                return PackInstallResult.Rejected(
-                    PackFailureCode.INCOMPATIBLE_DEPENDENCY,
-                    "dependency '${dep.id}@$depVersion' is not ready: ${depVerify.message}",
-                )
-            }
+        // Required dependencies (recursively) must already be active, compatible and profile-admitted.
+        dependencyClosureIssue(manifest, env, HashSet(), LinkedHashSet())?.let { issue ->
+            return PackInstallResult.Rejected(issue.code, issue.message)
         }
 
         val vdir = versionDir(id, version)
@@ -461,10 +544,12 @@ class PackInstaller(
             if (existingReceipt.manifestSha256 != accepted.manifestSha256) {
                 return PackInstallResult.Rejected(PackFailureCode.CONFLICTING_IDENTITY, "existing $id@$version has a different manifest")
             }
+            currentCoroutineContext().ensureActive()
             val updated = synchronized(stateLock) {
-                val current = readActivation(id) ?: PackActivation(packId = id)
-                val next = nextActivationForInstall(current, manifest, accepted.manifestSha256, existingReceipt, env)
-                if (!writeActivation(next)) null else next
+                commitActivation(
+                    nextActivationForInstall(activation ?: PackActivation(packId = id), manifest, accepted.manifestSha256, existingReceipt, env),
+                    initialGeneration,
+                )
             }
             if (updated == null) return PackInstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot publish activation receipt")
             val persisted = persistSelection(manifest, env)
@@ -515,6 +600,7 @@ class PackInstaller(
             return PackInstallResult.Rejected(PackFailureCode.UNSAFE_PATH, "staging root is not a safe directory")
         }
         val txId = UUID.randomUUID().toString()
+        coordinator.registerTransaction(txId)
         var staging: Path? = tmpRoot.resolve("stage-$txId.tmp")
         var publishedNew: Path? = null
         var receiptPathWritten: Path? = null
@@ -592,6 +678,12 @@ class PackInstaller(
             if (totalExpanded != totalBytes) {
                 return PackInstallResult.Rejected(PackFailureCode.SIZE_MISMATCH, "expanded bytes $totalExpanded do not match declared $totalBytes")
             }
+            if (!validator.supports(manifest.role)) {
+                return PackInstallResult.Rejected(
+                    PackFailureCode.PROBE_FAILED,
+                    "no role-specific validator is available for '${manifest.role.wire}'; pack remains unavailable",
+                )
+            }
             faults.beforeValidation()
             val validation = try {
                 validator.validate(manifest, staging!!)
@@ -625,11 +717,16 @@ class PackInstaller(
             if (PackFiles.hasReparsePointUnder(normalizedRoot, receiptTarget)) {
                 return PackInstallResult.Rejected(PackFailureCode.UNSAFE_PATH, "receipt path contains a link/reparse point")
             }
-            if (!PackFiles.writeAtomic(receiptTarget, PackReceiptCodec.encode(receipt))) {
-                return PackInstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot write install receipt")
+            val receiptWritten = PackFiles.writeAtomic(receiptTarget, PackReceiptCodec.encode(receipt)) { source, target ->
+                faults.beforeAtomicMove(source, target)
+            }
+            if (!receiptWritten) {
+                return PackInstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot write install receipt atomically")
             }
             receiptPathWritten = receiptTarget
             faults.beforePublish()
+            barriers.beforePublish(id, version)
+            currentCoroutineContext().ensureActive()
             writeOwnerMarker(staging!!, id, version, accepted.manifestSha256, txId)
             // The staging marker identifies interrupted staging under .tmp; it must not be published
             // into the immutable version directory (which verifies the exact manifest file set).
@@ -642,22 +739,45 @@ class PackInstaller(
             if (PackFiles.isLinkOrReparsePoint(packDir)) {
                 return PackInstallResult.Rejected(PackFailureCode.UNSAFE_PATH, "pack directory contains a link/reparse point")
             }
+            faults.beforeAtomicMove(staging!!, vdir)
             try {
-                Files.move(staging!!, vdir, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                Files.move(staging!!, vdir)
+                Files.move(staging!!, vdir, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                return PackInstallResult.Rejected(
+                    PackFailureCode.IO_ERROR,
+                    "atomic publication move is not supported by the pack filesystem; refusing non-atomic publish",
+                )
             }
             staging = null
             publishedNew = vdir
             faults.beforeActivation()
+            barriers.beforeActivation(id, version)
+            currentCoroutineContext().ensureActive()
+            val commitIssue = synchronized(stateLock) {
+                when {
+                    activationFileExists(id) && readActivation(id) == null -> "activation receipt became corrupt before commit"
+                    (readActivation(id)?.generation ?: 0L) != initialGeneration -> "activation generation changed during install transaction"
+                    ((readActivation(id)?.tombstoned == true) || (selectionStore?.choice(id)?.tombstoned == true)) &&
+                        !confirmTombstone -> "pack became tombstoned during install transaction"
+                    (selectionStore?.choice(id)?.let { it.enabled || it.tombstoned } == false) && !confirmTombstone ->
+                        "pack profile selection became disabled during install transaction"
+                    else -> null
+                }
+            }
+            if (commitIssue != null) {
+                return PackInstallResult.Rejected(PackFailureCode.CONFLICTING_IDENTITY, commitIssue)
+            }
             val next = synchronized(stateLock) {
                 val current = readActivation(id) ?: PackActivation(packId = id)
-                val updated = nextActivationForInstall(current, manifest, accepted.manifestSha256, receipt, env)
-                if (!writeActivation(updated)) null else updated
+                commitActivation(
+                    nextActivationForInstall(current, manifest, accepted.manifestSha256, receipt, env),
+                    initialGeneration,
+                )
             }
             if (next == null) {
                 return PackInstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot atomically publish activation receipt")
             }
+            barriers.afterActivation(id, version)
             publishedNew = null
             receiptPathWritten = null
             val persisted = persistSelection(manifest, env)
@@ -667,6 +787,7 @@ class PackInstaller(
         } catch (t: Throwable) {
             return PackInstallResult.Rejected(mapFailure(t), "install of $id@$version failed: ${t.message ?: t::class.simpleName}")
         } finally {
+            coordinator.unregisterTransaction(txId)
             staging?.let { PackFiles.deleteTree(it) }
             receiptPathWritten?.let { runCatching { Files.deleteIfExists(it) } }
             if (publishedNew != null) {
@@ -703,22 +824,29 @@ class PackInstaller(
             previousManifestSha256 = previousSha,
             disabled = false,
             tombstoned = false,
-            pendingCleanup = current.pendingCleanup && cleanup.isNotEmpty(),
+            pendingCleanup = cleanup.isNotEmpty(),
             cleanupVersions = cleanup,
             updatedEpochMs = env.nowEpochMs,
+            highestAcceptedSequence = maxOf(current.highestAcceptedSequence, manifest.releaseSequence),
         )
     }
 
     private fun persistSelection(manifest: PackManifest, env: PackEnvironment): Boolean {
         val store = selectionStore ?: return false
+        val fingerprint = manifest.consentFingerprint()
+        val existing = store.choice(manifest.id)
+        val consents = LinkedHashMap(existing?.consents.orEmpty())
+        consents[manifest.version] = fingerprint
         return store.save(
             PackChoice(
                 packId = manifest.id,
                 selectedVersion = manifest.version,
-                consentFingerprint = manifest.consentFingerprint(),
+                consentFingerprint = fingerprint,
                 enabled = true,
                 tombstoned = false,
                 consentedAtEpochMs = env.nowEpochMs,
+                purpose = existing?.purpose?.takeIf { PackSelectionStore.isValidPurpose(it) } ?: PackSelectionStore.DEFAULT_PURPOSE,
+                consents = consents,
             )
         )
     }
@@ -727,23 +855,23 @@ class PackInstaller(
     // Leases, disable/enable, uninstall, cleanup
     // ---------------------------------------------------------------------------------------------
 
-    fun acquireLease(packId: String): PackLease {
-        synchronized(stateLock) {
-            leases[packId] = (leases[packId] ?: 0) + 1
-        }
-        return PackLease(packId) { releaseLease(packId) }
+    fun acquireLease(packId: String, version: String? = null): PackLease {
+        val resolvedVersion = version ?: synchronized(stateLock) {
+            readActivation(packId)?.activeVersion
+        } ?: throw IllegalStateException("pack '$packId' has no active version to lease")
+        return coordinator.acquireLease(packId, resolvedVersion) { drainCleanupAfterLease(packId) }
     }
 
-    fun activeLeaseCount(packId: String): Int = synchronized(stateLock) { leases[packId] ?: 0 }
+    fun activeLeaseCount(packId: String, version: String? = null): Int =
+        coordinator.activeLeaseCount(packId, version)
 
-    private fun releaseLease(packId: String) {
-        val cleanup = synchronized(stateLock) {
-            val count = leases[packId] ?: 0
-            if (count <= 1) leases.remove(packId) else leases[packId] = count - 1
-            (leases[packId] ?: 0) == 0
-        }
-        if (cleanup) {
-            synchronized(stateLock) { cleanupPendingLocked(packId, nowProvider()) }
+    private fun drainCleanupAfterLease(packId: String) {
+        runCatching {
+            runBlocking {
+                coordinator.withExclusive {
+                    synchronized(stateLock) { cleanupPendingLocked(packId, nowProvider()) }
+                }
+            }
         }
     }
 
@@ -753,80 +881,92 @@ class PackInstaller(
         }
     }
 
-    fun uninstall(packId: String): PackUninstallResult = synchronized(stateLock) {
-        if (!PackPathRules.validatePackId(packId).ok) {
-            return PackUninstallResult.Rejected(PackFailureCode.INVALID_ID, "invalid pack id '$packId'")
-        }
-        val activation = loadActivationForUpdate(packId)
-            ?: return PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt for '$packId' is corrupt")
-        val versions = ownedVersionsForPack(packId, activation)
-        val currentChoice = selectionStore?.choice(packId)
-        selectionStore?.save(
-            PackChoice(
-                packId = packId,
-                selectedVersion = null,
-                consentFingerprint = currentChoice?.consentFingerprint,
-                enabled = false,
-                tombstoned = true,
-                consentedAtEpochMs = currentChoice?.consentedAtEpochMs ?: 0L,
-                purpose = currentChoice?.purpose ?: PackSelectionStore.DEFAULT_PURPOSE,
-            )
-        )
-        if ((leases[packId] ?: 0) > 0) {
-            val updated = activation.copy(
-                activeVersion = null,
-                previousVersion = null,
-                activeManifestSha256 = null,
-                previousManifestSha256 = null,
-                disabled = true,
-                tombstoned = true,
-                pendingCleanup = true,
-                cleanupVersions = versions,
-                updatedEpochMs = nowProvider(),
-            )
-            if (!writeActivation(updated)) {
-                return PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist scheduled cleanup receipt")
+    fun uninstall(packId: String): PackUninstallResult = runBlocking {
+        coordinator.withExclusive {
+            synchronized(stateLock) {
+                if (!PackPathRules.validatePackId(packId).ok) {
+                    return@withExclusive PackUninstallResult.Rejected(PackFailureCode.INVALID_ID, "invalid pack id '$packId'")
+                }
+                val activation = loadActivationForUpdate(packId)
+                    ?: return@withExclusive PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt for '$packId' is corrupt")
+                val versions = ownedVersionsForPack(packId, activation)
+                val currentChoice = selectionStore?.choice(packId)
+                selectionStore?.save(
+                    PackChoice(
+                        packId = packId,
+                        selectedVersion = null,
+                        consentFingerprint = currentChoice?.consentFingerprint,
+                        enabled = false,
+                        tombstoned = true,
+                        consentedAtEpochMs = currentChoice?.consentedAtEpochMs ?: 0L,
+                        purpose = currentChoice?.purpose ?: PackSelectionStore.DEFAULT_PURPOSE,
+                        consents = currentChoice?.consents.orEmpty(),
+                    )
+                )
+                val scheduled = activation.copy(
+                    activeVersion = null,
+                    previousVersion = null,
+                    activeManifestSha256 = null,
+                    previousManifestSha256 = null,
+                    disabled = true,
+                    tombstoned = true,
+                    pendingCleanup = versions.isNotEmpty(),
+                    cleanupVersions = versions,
+                    updatedEpochMs = nowProvider(),
+                )
+                if (commitActivation(scheduled, activation.generation) == null) {
+                    return@withExclusive PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist scheduled cleanup receipt")
+                }
+                val removed = ArrayList<String>()
+                val remaining = ArrayList<String>()
+                for (version in versions) {
+                    if (coordinator.hasLease(packId, version)) {
+                        remaining.add(version)
+                    } else if (removeOwnedVersionLocked(packId, version)) {
+                        removed.add(version)
+                    } else {
+                        remaining.add(version)
+                    }
+                }
+                val finalActivation = scheduled.copy(
+                    pendingCleanup = remaining.isNotEmpty(),
+                    cleanupVersions = remaining,
+                    updatedEpochMs = nowProvider(),
+                )
+                if (commitActivation(finalActivation, scheduled.generation) == null) {
+                    return@withExclusive PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist cleanup completion receipt")
+                }
+                if (remaining.isEmpty()) {
+                    PackUninstallResult.Removed(packId, removed)
+                } else {
+                    PackUninstallResult.ScheduledCleanup(packId, remaining)
+                }
             }
-            return PackUninstallResult.ScheduledCleanup(packId, versions)
         }
-        val updated = activation.copy(
-            activeVersion = null,
-            previousVersion = null,
-            activeManifestSha256 = null,
-            previousManifestSha256 = null,
-            disabled = true,
-            tombstoned = true,
-            pendingCleanup = false,
-            cleanupVersions = emptyList(),
-            updatedEpochMs = nowProvider(),
-        )
-        if (!writeActivation(updated)) {
-            return PackUninstallResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist uninstall tombstone")
-        }
-        val removed = ArrayList<String>()
-        for (version in versions) {
-            if (removeOwnedVersionLocked(packId, version)) removed.add(version)
-        }
-        PackUninstallResult.Removed(packId, removed)
     }
 
-    fun disable(packId: String): Boolean = synchronized(stateLock) {
-        val activation = loadActivationForUpdate(packId) ?: return false
-        val updated = activation.copy(disabled = true, tombstoned = true, updatedEpochMs = nowProvider())
-        if (!writeActivation(updated)) return false
-        val existing = selectionStore?.choice(packId)
-        selectionStore?.save(
-            PackChoice(
-                packId = packId,
-                selectedVersion = existing?.selectedVersion ?: activation.activeVersion,
-                consentFingerprint = existing?.consentFingerprint,
-                enabled = false,
-                tombstoned = true,
-                consentedAtEpochMs = existing?.consentedAtEpochMs ?: 0L,
-                purpose = existing?.purpose ?: PackSelectionStore.DEFAULT_PURPOSE,
-            )
-        )
-        true
+    fun disable(packId: String): Boolean = runBlocking {
+        coordinator.withExclusive {
+            synchronized(stateLock) {
+                val activation = loadActivationForUpdate(packId) ?: return@withExclusive false
+                val updated = activation.copy(disabled = true, tombstoned = true, updatedEpochMs = nowProvider())
+                if (commitActivation(updated, activation.generation) == null) return@withExclusive false
+                val existing = selectionStore?.choice(packId)
+                selectionStore?.save(
+                    PackChoice(
+                        packId = packId,
+                        selectedVersion = existing?.selectedVersion ?: activation.activeVersion,
+                        consentFingerprint = existing?.consentFingerprint,
+                        enabled = false,
+                        tombstoned = true,
+                        consentedAtEpochMs = existing?.consentedAtEpochMs ?: 0L,
+                        purpose = existing?.purpose ?: PackSelectionStore.DEFAULT_PURPOSE,
+                        consents = existing?.consents.orEmpty(),
+                    )
+                )
+                true
+            }
+        }
     }
 
     fun enable(
@@ -834,50 +974,87 @@ class PackInstaller(
         env: PackEnvironment,
         consent: Boolean,
         confirmTombstone: Boolean = false,
-    ): PackEnableResult = synchronized(stateLock) {
-        if (!consent) {
-            return PackEnableResult.Rejected(PackFailureCode.CONSENT_REQUIRED, "enabling a pack requires explicit consent")
+    ): PackEnableResult = runBlocking {
+        coordinator.withExclusive {
+            synchronized(stateLock) {
+                if (!consent) {
+                    return@withExclusive PackEnableResult.Rejected(PackFailureCode.CONSENT_REQUIRED, "enabling a pack requires explicit consent")
+                }
+                val activation = loadActivationForUpdate(packId)
+                    ?: return@withExclusive PackEnableResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt for '$packId' is missing or corrupt")
+                if (activation.tombstoned && !confirmTombstone) {
+                    return@withExclusive PackEnableResult.Rejected(PackFailureCode.TOMBSTONED, "pack '$packId' is tombstoned; explicit confirmation is required")
+                }
+                val active = activation.activeVersion
+                    ?: return@withExclusive PackEnableResult.Rejected(PackFailureCode.NOT_INSTALLED, "pack '$packId' has no active version")
+                activationIntegrityIssue(packId, activation)?.let { issue ->
+                    return@withExclusive PackEnableResult.Rejected(mapHealthCode(issue.health), "pack '$packId' activation integrity failed: ${issue.message}")
+                }
+                val verify = verifyVersionLocked(packId, active, env)
+                if (verify.health != PackHealth.READY || verify.manifest == null) {
+                    return@withExclusive PackEnableResult.Rejected(mapHealthCode(verify.health), "pack '$packId@$active' cannot be enabled: ${verify.message}")
+                }
+                if (!validator.supports(verify.manifest.role)) {
+                    return@withExclusive PackEnableResult.Rejected(
+                        PackFailureCode.PROBE_FAILED,
+                        "no role-specific validator is available for '${verify.manifest.role.wire}'",
+                    )
+                }
+                dependencyClosureIssue(verify.manifest, env, HashSet(), LinkedHashSet())?.let { issue ->
+                    return@withExclusive PackEnableResult.Rejected(issue.code, "pack '$packId@$active' cannot be enabled: ${issue.message}")
+                }
+                val updated = activation.copy(disabled = false, tombstoned = false, updatedEpochMs = env.nowEpochMs)
+                if (commitActivation(updated, activation.generation) == null) {
+                    return@withExclusive PackEnableResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist activation receipt")
+                }
+                val store = selectionStore
+                if (store != null) {
+                    val existing = store.choice(packId)
+                    val fingerprint = verify.manifest.consentFingerprint()
+                    val consents = LinkedHashMap(existing?.consents.orEmpty())
+                    consents[active] = fingerprint
+                    store.save(
+                        PackChoice(
+                            packId = packId,
+                            selectedVersion = active,
+                            consentFingerprint = fingerprint,
+                            enabled = true,
+                            tombstoned = false,
+                            consentedAtEpochMs = env.nowEpochMs,
+                            purpose = existing?.purpose?.takeIf { PackSelectionStore.isValidPurpose(it) } ?: PackSelectionStore.DEFAULT_PURPOSE,
+                            consents = consents,
+                        )
+                    )
+                }
+                PackEnableResult.Enabled(packId, active)
+            }
         }
-        val activation = loadActivationForUpdate(packId)
-            ?: return PackEnableResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt for '$packId' is missing or corrupt")
-        if (activation.tombstoned && !confirmTombstone) {
-            return PackEnableResult.Rejected(PackFailureCode.TOMBSTONED, "pack '$packId' is tombstoned; explicit confirmation is required")
-        }
-        val active = activation.activeVersion
-            ?: return PackEnableResult.Rejected(PackFailureCode.NOT_INSTALLED, "pack '$packId' has no active version")
-        val verify = verifyVersionLocked(packId, active, env)
-        if (verify.health != PackHealth.READY || verify.manifest == null) {
-            return PackEnableResult.Rejected(mapHealthCode(verify.health), "pack '$packId@$active' cannot be enabled: ${verify.message}")
-        }
-        val updated = activation.copy(disabled = false, tombstoned = false, updatedEpochMs = env.nowEpochMs)
-        if (!writeActivation(updated)) {
-            return PackEnableResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist activation receipt")
-        }
-        selectionStore?.save(
-            PackChoice(
-                packId = packId,
-                selectedVersion = active,
-                consentFingerprint = verify.manifest.consentFingerprint(),
-                enabled = true,
-                tombstoned = false,
-                consentedAtEpochMs = env.nowEpochMs,
-            )
-        )
-        PackEnableResult.Enabled(packId, active)
     }
 
     private fun cleanupPendingLocked(packId: String, nowEpochMs: Long) {
         val activation = readActivation(packId) ?: return
-        if (!activation.pendingCleanup || (leases[packId] ?: 0) > 0) return
+        if (activation.cleanupVersions.isEmpty()) {
+            if (activation.pendingCleanup && commitActivation(activation.copy(pendingCleanup = false, updatedEpochMs = nowEpochMs), activation.generation) == null) {
+                // best effort normalization
+            }
+            return
+        }
+        val remaining = ArrayList<String>()
         for (version in activation.cleanupVersions) {
-            removeOwnedVersionLocked(packId, version)
+            if (coordinator.hasLease(packId, version)) {
+                remaining.add(version)
+                continue
+            }
+            if (!removeOwnedVersionLocked(packId, version)) remaining.add(version)
         }
         val updated = activation.copy(
-            pendingCleanup = false,
-            cleanupVersions = emptyList(),
+            pendingCleanup = remaining.isNotEmpty(),
+            cleanupVersions = remaining,
             updatedEpochMs = nowEpochMs,
         )
-        writeActivation(updated)
+        if (remaining != activation.cleanupVersions || activation.pendingCleanup != updated.pendingCleanup) {
+            commitActivation(updated, activation.generation)
+        }
     }
 
     private fun ownedVersionsForPack(packId: String, activation: PackActivation): List<String> {
@@ -889,7 +1066,11 @@ class PackInstaller(
         if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) && !PackFiles.isLinkOrReparsePoint(dir)) {
             runCatching {
                 Files.list(dir).use { stream ->
-                    for (p in stream.toList()) {
+                    var seen = 0
+                    val it = stream.iterator()
+                    while (it.hasNext()) {
+                        val p = it.next()
+                        if (++seen > catalog.limits.maxFiles * 8 + 64) break
                         val name = p.fileName?.toString() ?: continue
                         if (!PackVersions.isValid(name) || !Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) continue
                         val marker = PackMarkerCodec.read(p.resolve(PackFiles.OWNER_MARKER))
@@ -933,13 +1114,26 @@ class PackInstaller(
                 continue
             }
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                if (!runCatching { Files.deleteIfExists(target) }.getOrDefault(false)) removedAll = false
+                val deleted = try {
+                    faults.beforeDeleteFile(target)
+                    Files.deleteIfExists(target)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!deleted) removedAll = false
             }
         }
         if (!removedAll) return false
         val ownerMarker = vdir.resolve(PackFiles.OWNER_MARKER)
-        runCatching { Files.deleteIfExists(ownerMarker) }
-        runCatching { Files.deleteIfExists(vdir.resolve(PackFiles.STAGING_MARKER)) }
+        val stagingMarker = vdir.resolve(PackFiles.STAGING_MARKER)
+        try {
+            if (Files.exists(ownerMarker, LinkOption.NOFOLLOW_LINKS)) faults.beforeDeleteFile(ownerMarker)
+            Files.deleteIfExists(ownerMarker)
+            if (Files.exists(stagingMarker, LinkOption.NOFOLLOW_LINKS)) faults.beforeDeleteFile(stagingMarker)
+            Files.deleteIfExists(stagingMarker)
+        } catch (_: Throwable) {
+            return false
+        }
         // Remove empty directories bottom-up; never delete a directory containing foreign files.
         runCatching {
             Files.walk(vdir).use { stream ->
@@ -959,32 +1153,41 @@ class PackInstaller(
     // ---------------------------------------------------------------------------------------------
 
     fun resolve(packId: String, env: PackEnvironment): PackResolveResult {
-        val (activation, corrupt) = synchronized(stateLock) {
+        val (activationExists, activation) = synchronized(stateLock) {
             activationFileExists(packId) to readActivation(packId)
         }
-        if (corrupt == null) {
-            return if (activation) {
+        if (activation == null) {
+            return if (activationExists) {
                 PackResolveResult.Unavailable(PackFailureCode.IO_ERROR, PackHealth.CORRUPT, "activation receipt is corrupt")
             } else {
                 PackResolveResult.Unavailable(PackFailureCode.NOT_INSTALLED, PackHealth.NOT_INSTALLED, "pack is not installed")
             }
         }
-        if (corrupt.disabled) {
+        if (activation.disabled) {
             return PackResolveResult.Unavailable(PackFailureCode.TOMBSTONED, PackHealth.DISABLED, "pack is disabled")
         }
-        if (corrupt.tombstoned) {
+        if (activation.tombstoned) {
             return PackResolveResult.Unavailable(PackFailureCode.TOMBSTONED, PackHealth.TOMBSTONED, "pack is tombstoned")
         }
-        val active = corrupt.activeVersion
-            ?: return PackResolveResult.Unavailable(PackFailureCode.NOT_INSTALLED, PackHealth.NOT_INSTALLED, "pack has no active version")
-        if (corrupt.pendingCleanup) {
+        if (activation.pendingCleanup || activation.cleanupVersions.isNotEmpty()) {
             return PackResolveResult.Unavailable(PackFailureCode.NOT_INSTALLED, PackHealth.PENDING_REMOVAL, "pack removal is pending lease drain")
         }
+        activationIntegrityIssue(packId, activation)?.let { issue ->
+            return PackResolveResult.Unavailable(mapHealthCode(issue.health), issue.health, issue.message)
+        }
+        val active = activation.activeVersion
+            ?: return PackResolveResult.Unavailable(PackFailureCode.NOT_INSTALLED, PackHealth.NOT_INSTALLED, "pack has no active version")
         val verify = verifyVersionLocked(packId, active, env)
         val manifest = verify.manifest
         val receipt = verify.receipt
         if (verify.health != PackHealth.READY || manifest == null || receipt == null) {
             return PackResolveResult.Unavailable(mapHealthCode(verify.health), verify.health, verify.message)
+        }
+        profileAdmissionIssue(packId, manifest)?.let { issue ->
+            return PackResolveResult.Unavailable(issue.code, issue.health, issue.message)
+        }
+        dependencyClosureIssue(manifest, env, HashSet(), LinkedHashSet())?.let { issue ->
+            return PackResolveResult.Unavailable(issue.code, issue.health, issue.message)
         }
         return PackResolveResult.Ready(
             packId = packId,
@@ -1009,51 +1212,234 @@ class PackInstaller(
         return target
     }
 
-    fun revalidate(packId: String, env: PackEnvironment): PackRevalidateRecord = synchronized(stateLock) {
-        if (!PackPathRules.validatePackId(packId).ok) {
-            return PackRevalidateRecord(packId, null, null, PackHealth.CORRUPT, PackRemediation.NONE, "invalid pack id")
+    fun revalidate(packId: String, env: PackEnvironment): PackRevalidateRecord = runBlocking {
+        coordinator.withExclusive {
+            synchronized(stateLock) {
+                if (!PackPathRules.validatePackId(packId).ok) {
+                    return@withExclusive PackRevalidateRecord(packId, null, null, PackHealth.CORRUPT, PackRemediation.NONE, "invalid pack id")
+                }
+                val activationExists = activationFileExists(packId)
+                val activation = if (activationExists) readActivation(packId) else null
+                if (!activationExists) {
+                    return@withExclusive PackRevalidateRecord(packId, null, null, PackHealth.NOT_INSTALLED, PackRemediation.NONE, "pack is not installed")
+                }
+                if (activation == null) {
+                    return@withExclusive PackRevalidateRecord(packId, null, null, PackHealth.CORRUPT, PackRemediation.REINSTALL, "activation receipt is corrupt")
+                }
+                if (activation.cleanupVersions.isNotEmpty() || activation.pendingCleanup) {
+                    return@withExclusive PackRevalidateRecord(
+                        packId,
+                        activation.activeVersion,
+                        activation.previousVersion,
+                        PackHealth.PENDING_REMOVAL,
+                        PackRemediation.WAIT_FOR_LEASE,
+                        "uninstall is waiting for leases to drain",
+                    )
+                }
+                if (activation.tombstoned && activation.activeVersion == null) {
+                    return@withExclusive PackRevalidateRecord(packId, null, null, PackHealth.TOMBSTONED, PackRemediation.NONE, "pack is tombstoned")
+                }
+                val active = activation.activeVersion
+                if (active == null) {
+                    return@withExclusive PackRevalidateRecord(packId, null, activation.previousVersion, PackHealth.NOT_INSTALLED, PackRemediation.NONE, "pack has no active version")
+                }
+                val integrityIssue = activationIntegrityIssue(packId, activation)
+                val verify = if (integrityIssue != null) {
+                    VersionVerification(PackHealth.CORRUPT, "activation integrity failed: ${integrityIssue.message}")
+                } else {
+                    verifyVersionLocked(packId, active, env)
+                }
+                var health = verify.health
+                var message = verify.message
+                if (integrityIssue != null) {
+                    health = PackHealth.CORRUPT
+                    message = integrityIssue.message
+                } else if (activation.disabled) {
+                    health = PackHealth.DISABLED
+                    message = "pack is disabled"
+                } else if (activation.tombstoned) {
+                    health = PackHealth.TOMBSTONED
+                    message = "pack is tombstoned"
+                } else if (health == PackHealth.READY) {
+                    val verifyManifest = verify.manifest
+                    if (verifyManifest != null) {
+                        profileAdmissionIssue(packId, verifyManifest)?.let { issue ->
+                            health = when (issue.code) {
+                                PackFailureCode.TOMBSTONED -> PackHealth.TOMBSTONED
+                                else -> PackHealth.DISABLED
+                            }
+                            message = issue.message
+                        }
+                        if (health == PackHealth.READY) {
+                            dependencyClosureIssue(verifyManifest, env, HashSet(), LinkedHashSet())?.let { issue ->
+                                health = issue.health
+                                message = issue.message
+                            }
+                        }
+                    }
+                }
+                var fellBackTo: String? = null
+                val previousVersion = activation.previousVersion
+                if ((health == PackHealth.CORRUPT || health == PackHealth.MISSING) && previousVersion != null) {
+                    val previous = previousVersion
+                    val prevVerify = verifyVersionLocked(packId, previous, env)
+                    val prevReceipt = prevVerify.receipt
+                    val prevClosure = prevVerify.manifest?.let { dependencyClosureIssue(it, env, HashSet(), LinkedHashSet()) }
+                    if (prevVerify.health == PackHealth.READY && prevReceipt != null && prevClosure == null) {
+                        val updated = activation.copy(
+                            activeVersion = previous,
+                            activeManifestSha256 = prevReceipt.manifestSha256,
+                            previousVersion = null,
+                            previousManifestSha256 = null,
+                            updatedEpochMs = env.nowEpochMs,
+                        )
+                        if (commitActivation(updated, activation.generation) != null) {
+                            val existingChoice = selectionStore?.choice(packId)
+                            if (existingChoice != null) {
+                                selectionStore?.save(existingChoice.copy(selectedVersion = previous))
+                            }
+                            fellBackTo = previous
+                            health = when {
+                                updated.disabled -> PackHealth.DISABLED
+                                updated.tombstoned -> PackHealth.TOMBSTONED
+                                else -> PackHealth.READY
+                            }
+                            message = "active $active failed (${verify.message}); fell back to verified $previous"
+                        }
+                    }
+                }
+                val remediation = remediationFor(health)
+                PackRevalidateRecord(
+                    packId = packId,
+                    activeVersion = fellBackTo ?: active,
+                    previousVersion = if (fellBackTo != null) null else activation.previousVersion,
+                    health = health,
+                    remediation = remediation,
+                    message = message,
+                    fellBackTo = fellBackTo,
+                )
+            }
         }
-        val activationExists = activationFileExists(packId)
-        val activation = if (activationExists) readActivation(packId) else null
-        if (!activationExists) {
-            return PackRevalidateRecord(packId, null, null, PackHealth.NOT_INSTALLED, PackRemediation.NONE, "pack is not installed")
+    }
+
+    /** Explicit rollback to the still-trusted, compatible previous version; swaps active/previous. */
+    fun rollback(packId: String, env: PackEnvironment): PackRollbackResult = runBlocking {
+        coordinator.withExclusive {
+            synchronized(stateLock) {
+                val activation = loadActivationForUpdate(packId)
+                    ?: return@withExclusive PackRollbackResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt is missing or corrupt")
+                val previous = activation.previousVersion
+                    ?: return@withExclusive PackRollbackResult.Rejected(PackFailureCode.NO_PREVIOUS_VERSION, "pack '$packId' has no previous version")
+                activationIntegrityIssue(packId, activation)?.let { issue ->
+                    return@withExclusive PackRollbackResult.Rejected(mapHealthCode(issue.health), "activation integrity failed: ${issue.message}")
+                }
+                val prevVerify = verifyVersionLocked(packId, previous, env)
+                val prevManifest = prevVerify.manifest
+                val prevReceipt = prevVerify.receipt
+                if (prevVerify.health != PackHealth.READY || prevManifest == null || prevReceipt == null) {
+                    return@withExclusive PackRollbackResult.Rejected(
+                        mapHealthCode(prevVerify.health),
+                        "previous version $packId@$previous is not trusted/compatible: ${prevVerify.message}",
+                    )
+                }
+                if (!validator.supports(prevManifest.role)) {
+                    return@withExclusive PackRollbackResult.Rejected(
+                        PackFailureCode.PROBE_FAILED,
+                        "no role-specific validator is available for '${prevManifest.role.wire}'",
+                    )
+                }
+                dependencyClosureIssue(prevManifest, env, HashSet(), LinkedHashSet())?.let { issue ->
+                    return@withExclusive PackRollbackResult.Rejected(issue.code, "previous version $packId@$previous dependency closure failed: ${issue.message}")
+                }
+                val oldActive = activation.activeVersion
+                val oldSha = activation.activeManifestSha256
+                val updated = activation.copy(
+                    activeVersion = previous,
+                    activeManifestSha256 = prevReceipt.manifestSha256,
+                    previousVersion = if (oldActive != null && oldActive != previous) oldActive else activation.previousVersion,
+                    previousManifestSha256 = if (oldActive != null && oldActive != previous) oldSha else activation.previousManifestSha256,
+                    updatedEpochMs = env.nowEpochMs,
+                )
+                if (commitActivation(updated, activation.generation) == null) {
+                    return@withExclusive PackRollbackResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist rollback activation receipt")
+                }
+                val existing = selectionStore?.choice(packId)
+                if (existing != null) {
+                    selectionStore?.save(existing.copy(selectedVersion = previous))
+                } else {
+                    selectionStore?.save(
+                        PackChoice(
+                            packId = packId,
+                            selectedVersion = previous,
+                            consentFingerprint = null,
+                            enabled = false,
+                            tombstoned = updated.tombstoned,
+                            consentedAtEpochMs = 0L,
+                        )
+                    )
+                }
+                PackRollbackResult.Activated(packId, previous)
+            }
         }
-        if (activation == null) {
-            return PackRevalidateRecord(packId, null, null, PackHealth.CORRUPT, PackRemediation.REINSTALL, "activation receipt is corrupt")
-        }
-        if (activation.pendingCleanup) {
-            return PackRevalidateRecord(
-                packId,
-                activation.activeVersion,
-                activation.previousVersion,
-                PackHealth.PENDING_REMOVAL,
-                PackRemediation.WAIT_FOR_LEASE,
-                "uninstall is waiting for leases to drain",
-            )
-        }
-        if (activation.tombstoned && activation.activeVersion == null) {
-            return PackRevalidateRecord(packId, null, null, PackHealth.TOMBSTONED, PackRemediation.NONE, "pack is tombstoned")
-        }
-        val active = activation.activeVersion
-        if (active == null) {
-            return PackRevalidateRecord(packId, null, activation.previousVersion, PackHealth.NOT_INSTALLED, PackRemediation.NONE, "pack has no active version")
-        }
-        val verify = verifyVersionLocked(packId, active, env)
-        var health = verify.health
-        var message = verify.message
-        if (activation.disabled) {
-            health = PackHealth.DISABLED
-            message = "pack is disabled"
-        } else if (activation.tombstoned) {
-            health = PackHealth.TOMBSTONED
-            message = "pack is tombstoned"
-        }
-        var fellBackTo: String? = null
-        if ((health == PackHealth.CORRUPT || health == PackHealth.MISSING) && activation.previousVersion != null) {
-            val previous = activation.previousVersion
-            val prevVerify = verifyVersionLocked(packId, previous, env)
-            val prevReceipt = prevVerify.receipt
-            if (prevVerify.health == PackHealth.READY && prevReceipt != null) {
+    }
+
+    /** Explicit recovery to a still-trusted previous version, dropping the failed active slot. */
+    fun recoverPrevious(packId: String, env: PackEnvironment): PackRollbackResult = runBlocking {
+        coordinator.withExclusive {
+            synchronized(stateLock) {
+                val activation = loadActivationForUpdate(packId)
+                    ?: return@withExclusive PackRollbackResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt is missing or corrupt")
+                val previous = activation.previousVersion
+                    ?: return@withExclusive PackRollbackResult.Rejected(PackFailureCode.NO_PREVIOUS_VERSION, "pack '$packId' has no previous version")
+                val recordedPrevDigest = activation.previousManifestSha256
+                val recordedPrevReceipt = readReceipt(packId, previous)
+                if (recordedPrevReceipt != null &&
+                    (recordedPrevDigest == null || !Sha256.constantTimeEqualsHex(recordedPrevDigest, recordedPrevReceipt.manifestSha256))
+                ) {
+                    return@withExclusive PackRollbackResult.Rejected(
+                        PackFailureCode.CONFLICTING_IDENTITY,
+                        "activation recorded previous manifest digest for $packId@$previous does not match the signed receipt",
+                    )
+                }
+                val activeSlot = activation.activeVersion
+                if (activeSlot != null) {
+                    val activeReceipt = readReceipt(packId, activeSlot)
+                    if (activeReceipt != null) {
+                        val recordedActiveDigest = activation.activeManifestSha256
+                        if (recordedActiveDigest == null ||
+                            !Sha256.constantTimeEqualsHex(recordedActiveDigest, activeReceipt.manifestSha256)
+                        ) {
+                            return@withExclusive PackRollbackResult.Rejected(
+                                PackFailureCode.CONFLICTING_IDENTITY,
+                                "activation recorded active manifest digest for $packId@$activeSlot does not match the signed receipt",
+                            )
+                        }
+                        if (activation.highestAcceptedSequence < activeReceipt.releaseSequence) {
+                            return@withExclusive PackRollbackResult.Rejected(
+                                PackFailureCode.CONFLICTING_IDENTITY,
+                                "activation release-sequence floor is below the active receipt sequence",
+                            )
+                        }
+                    }
+                }
+                val prevVerify = verifyVersionLocked(packId, previous, env)
+                val prevManifest = prevVerify.manifest
+                val prevReceipt = prevVerify.receipt
+                if (prevVerify.health != PackHealth.READY || prevManifest == null || prevReceipt == null) {
+                    return@withExclusive PackRollbackResult.Rejected(
+                        mapHealthCode(prevVerify.health),
+                        "previous version $packId@$previous is not trusted/compatible: ${prevVerify.message}",
+                    )
+                }
+                if (!validator.supports(prevManifest.role)) {
+                    return@withExclusive PackRollbackResult.Rejected(
+                        PackFailureCode.PROBE_FAILED,
+                        "no role-specific validator is available for '${prevManifest.role.wire}'",
+                    )
+                }
+                dependencyClosureIssue(prevManifest, env, HashSet(), LinkedHashSet())?.let { issue ->
+                    return@withExclusive PackRollbackResult.Rejected(issue.code, "previous version $packId@$previous dependency closure failed: ${issue.message}")
+                }
                 val updated = activation.copy(
                     activeVersion = previous,
                     activeManifestSha256 = prevReceipt.manifestSha256,
@@ -1061,122 +1447,27 @@ class PackInstaller(
                     previousManifestSha256 = null,
                     updatedEpochMs = env.nowEpochMs,
                 )
-                if (writeActivation(updated)) {
-                    val manifest = prevVerify.manifest
-                    if (manifest != null) {
-                        selectionStore?.save(
-                            PackChoice(
-                                packId = packId,
-                                selectedVersion = previous,
-                                consentFingerprint = manifest.consentFingerprint(),
-                                enabled = !updated.disabled && !updated.tombstoned,
-                                tombstoned = updated.tombstoned,
-                                consentedAtEpochMs = env.nowEpochMs,
-                            )
-                        )
-                    }
-                    fellBackTo = previous
-                    health = when {
-                        updated.disabled -> PackHealth.DISABLED
-                        updated.tombstoned -> PackHealth.TOMBSTONED
-                        else -> PackHealth.READY
-                    }
-                    message = "active $active failed (${verify.message}); fell back to verified $previous"
+                if (commitActivation(updated, activation.generation) == null) {
+                    return@withExclusive PackRollbackResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist recovery activation receipt")
                 }
+                val existing = selectionStore?.choice(packId)
+                if (existing != null) {
+                    selectionStore?.save(existing.copy(selectedVersion = previous))
+                } else {
+                    selectionStore?.save(
+                        PackChoice(
+                            packId = packId,
+                            selectedVersion = previous,
+                            consentFingerprint = null,
+                            enabled = false,
+                            tombstoned = updated.tombstoned,
+                            consentedAtEpochMs = 0L,
+                        )
+                    )
+                }
+                PackRollbackResult.Activated(packId, previous)
             }
         }
-        val remediation = remediationFor(health)
-        PackRevalidateRecord(
-            packId = packId,
-            activeVersion = fellBackTo ?: active,
-            previousVersion = if (fellBackTo != null) null else activation.previousVersion,
-            health = health,
-            remediation = remediation,
-            message = message,
-            fellBackTo = fellBackTo,
-        )
-    }
-
-    /** Explicit rollback to the still-trusted, compatible previous version; swaps active/previous. */
-    fun rollback(packId: String, env: PackEnvironment): PackRollbackResult = synchronized(stateLock) {
-        val activation = loadActivationForUpdate(packId)
-            ?: return PackRollbackResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt is missing or corrupt")
-        val previous = activation.previousVersion
-            ?: return PackRollbackResult.Rejected(PackFailureCode.NO_PREVIOUS_VERSION, "pack '$packId' has no previous version")
-        val prevVerify = verifyVersionLocked(packId, previous, env)
-        val prevManifest = prevVerify.manifest
-        val prevReceipt = prevVerify.receipt
-        if (prevVerify.health != PackHealth.READY || prevManifest == null || prevReceipt == null) {
-            return PackRollbackResult.Rejected(
-                mapHealthCode(prevVerify.health),
-                "previous version $packId@$previous is not trusted/compatible: ${prevVerify.message}",
-            )
-        }
-        val oldActive = activation.activeVersion
-        val oldSha = activation.activeManifestSha256
-        val updated = activation.copy(
-            activeVersion = previous,
-            activeManifestSha256 = prevReceipt.manifestSha256,
-            previousVersion = if (oldActive != null && oldActive != previous) oldActive else activation.previousVersion,
-            previousManifestSha256 = if (oldActive != null && oldActive != previous) oldSha else activation.previousManifestSha256,
-            disabled = false,
-            tombstoned = false,
-            updatedEpochMs = env.nowEpochMs,
-        )
-        if (!writeActivation(updated)) {
-            return PackRollbackResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist rollback activation receipt")
-        }
-        selectionStore?.save(
-            PackChoice(
-                packId = packId,
-                selectedVersion = previous,
-                consentFingerprint = prevManifest.consentFingerprint(),
-                enabled = true,
-                tombstoned = false,
-                consentedAtEpochMs = env.nowEpochMs,
-            )
-        )
-        PackRollbackResult.Activated(packId, previous)
-    }
-
-    /** Explicit recovery to a still-trusted previous version, dropping the failed active slot. */
-    fun recoverPrevious(packId: String, env: PackEnvironment): PackRollbackResult = synchronized(stateLock) {
-        val activation = loadActivationForUpdate(packId)
-            ?: return PackRollbackResult.Rejected(PackFailureCode.IO_ERROR, "activation receipt is missing or corrupt")
-        val previous = activation.previousVersion
-            ?: return PackRollbackResult.Rejected(PackFailureCode.NO_PREVIOUS_VERSION, "pack '$packId' has no previous version")
-        val prevVerify = verifyVersionLocked(packId, previous, env)
-        val prevManifest = prevVerify.manifest
-        val prevReceipt = prevVerify.receipt
-        if (prevVerify.health != PackHealth.READY || prevManifest == null || prevReceipt == null) {
-            return PackRollbackResult.Rejected(
-                mapHealthCode(prevVerify.health),
-                "previous version $packId@$previous is not trusted/compatible: ${prevVerify.message}",
-            )
-        }
-        val updated = activation.copy(
-            activeVersion = previous,
-            activeManifestSha256 = prevReceipt.manifestSha256,
-            previousVersion = null,
-            previousManifestSha256 = null,
-            disabled = false,
-            tombstoned = false,
-            updatedEpochMs = env.nowEpochMs,
-        )
-        if (!writeActivation(updated)) {
-            return PackRollbackResult.Rejected(PackFailureCode.IO_ERROR, "cannot persist recovery activation receipt")
-        }
-        selectionStore?.save(
-            PackChoice(
-                packId = packId,
-                selectedVersion = previous,
-                consentFingerprint = prevManifest.consentFingerprint(),
-                enabled = true,
-                tombstoned = false,
-                consentedAtEpochMs = env.nowEpochMs,
-            )
-        )
-        PackRollbackResult.Activated(packId, previous)
     }
 
     /**
@@ -1184,82 +1475,89 @@ class PackInstaller(
      * an app rollback) switches to its compatible previous version when one is still trusted;
      * otherwise it is held disabled with a tombstone so it cannot silently activate/reinstall.
      */
-    fun enforceCompatibility(env: PackEnvironment): List<PackCompatibilityDisable> = synchronized(stateLock) {
-        val out = ArrayList<PackCompatibilityDisable>()
-        for (packId in installedPackIds()) {
-            val activation = readActivation(packId) ?: continue
-            val active = activation.activeVersion ?: continue
-            if (activation.pendingCleanup) continue
-            val verify = verifyVersionLocked(packId, active, env)
-            if (verify.health != PackHealth.INCOMPATIBLE) continue
-            var switched = false
-            val previous = activation.previousVersion
-            if (previous != null && previous != active) {
-                val prevVerify = verifyVersionLocked(packId, previous, env)
-                val prevManifest = prevVerify.manifest
-                val prevReceipt = prevVerify.receipt
-                if (prevVerify.health == PackHealth.READY && prevManifest != null && prevReceipt != null) {
-                    val updated = activation.copy(
-                        activeVersion = previous,
-                        activeManifestSha256 = prevReceipt.manifestSha256,
-                        previousVersion = null,
-                        previousManifestSha256 = null,
-                        disabled = false,
-                        tombstoned = false,
-                        updatedEpochMs = env.nowEpochMs,
-                    )
-                    if (writeActivation(updated)) {
+    fun enforceCompatibility(env: PackEnvironment): List<PackCompatibilityDisable> = runBlocking {
+        coordinator.withExclusive {
+            synchronized(stateLock) {
+                val out = ArrayList<PackCompatibilityDisable>()
+                for (packId in installedPackIds()) {
+                    val activation = readActivation(packId) ?: continue
+                    val active = activation.activeVersion ?: continue
+                    if (activation.pendingCleanup || activation.cleanupVersions.isNotEmpty()) continue
+                    val verify = verifyVersionLocked(packId, active, env)
+                    val verifyManifest = verify.manifest
+                    val closureIssue = if (verify.health == PackHealth.READY && verifyManifest != null) {
+                        dependencyClosureIssue(verifyManifest, env, HashSet(), LinkedHashSet())
+                    } else {
+                        null
+                    }
+                    if (verify.health != PackHealth.INCOMPATIBLE && closureIssue == null) continue
+                    var switched = false
+                    val previous = activation.previousVersion
+                    if (previous != null && previous != active) {
+                        val prevVerify = verifyVersionLocked(packId, previous, env)
+                        val prevManifest = prevVerify.manifest
+                        val prevReceipt = prevVerify.receipt
+                        val prevClosure = prevManifest?.let { dependencyClosureIssue(it, env, HashSet(), LinkedHashSet()) }
+                        if (prevVerify.health == PackHealth.READY && prevManifest != null && prevReceipt != null && prevClosure == null &&
+                            validator.supports(prevManifest.role)
+                        ) {
+                            val updated = activation.copy(
+                                activeVersion = previous,
+                                activeManifestSha256 = prevReceipt.manifestSha256,
+                                previousVersion = null,
+                                previousManifestSha256 = null,
+                                updatedEpochMs = env.nowEpochMs,
+                            )
+                            if (commitActivation(updated, activation.generation) != null) {
+                                val existingChoice = selectionStore?.choice(packId)
+                                if (existingChoice != null) {
+                                    selectionStore?.save(existingChoice.copy(selectedVersion = previous))
+                                }
+                                switched = true
+                                out.add(
+                                    PackCompatibilityDisable(
+                                        packId = packId,
+                                        version = active,
+                                        code = PackFailureCode.UNSUPPORTED_APP,
+                                        message = "switched $packId from incompatible $active to compatible $previous",
+                                        switchedToVersion = previous,
+                                        disabled = updated.disabled || updated.tombstoned,
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    if (!switched) {
+                        val updated = activation.copy(disabled = true, tombstoned = true, updatedEpochMs = env.nowEpochMs)
+                        commitActivation(updated, activation.generation)
+                        val existing = selectionStore?.choice(packId)
                         selectionStore?.save(
                             PackChoice(
                                 packId = packId,
-                                selectedVersion = previous,
-                                consentFingerprint = prevManifest.consentFingerprint(),
-                                enabled = true,
-                                tombstoned = false,
-                                consentedAtEpochMs = env.nowEpochMs,
+                                selectedVersion = active,
+                                consentFingerprint = existing?.consentFingerprint,
+                                enabled = false,
+                                tombstoned = true,
+                                consentedAtEpochMs = existing?.consentedAtEpochMs ?: 0L,
+                                purpose = existing?.purpose ?: PackSelectionStore.DEFAULT_PURPOSE,
+                                consents = existing?.consents.orEmpty(),
                             )
                         )
-                        switched = true
                         out.add(
                             PackCompatibilityDisable(
                                 packId = packId,
                                 version = active,
                                 code = PackFailureCode.UNSUPPORTED_APP,
-                                message = "switched $packId from incompatible $active to compatible $previous",
-                                switchedToVersion = previous,
-                                disabled = false,
+                                message = "disabled incompatible $packId@$active: ${closureIssue?.message ?: verify.message}",
+                                switchedToVersion = null,
+                                disabled = true,
                             )
                         )
                     }
                 }
-            }
-            if (!switched) {
-                val updated = activation.copy(disabled = true, tombstoned = true, updatedEpochMs = env.nowEpochMs)
-                writeActivation(updated)
-                val existing = selectionStore?.choice(packId)
-                selectionStore?.save(
-                    PackChoice(
-                        packId = packId,
-                        selectedVersion = active,
-                        consentFingerprint = existing?.consentFingerprint,
-                        enabled = false,
-                        tombstoned = true,
-                        consentedAtEpochMs = existing?.consentedAtEpochMs ?: 0L,
-                    )
-                )
-                out.add(
-                    PackCompatibilityDisable(
-                        packId = packId,
-                        version = active,
-                        code = PackFailureCode.UNSUPPORTED_APP,
-                        message = "disabled incompatible $packId@$active: ${verify.message}",
-                        switchedToVersion = null,
-                        disabled = true,
-                    )
-                )
+                out
             }
         }
-        out
     }
 
     fun installedRecords(env: PackEnvironment): List<PackInstalledRecord> = synchronized(stateLock) {
@@ -1268,35 +1566,44 @@ class PackInstaller(
             val activation = readActivation(packId)
             val active = activation?.activeVersion
             val previous = activation?.previousVersion
+            val cleanupVersions = activation?.cleanupVersions.orEmpty().toSet()
             val versions = LinkedHashSet<String>()
-            activation?.cleanupVersions?.forEach { versions.add(it) }
+            cleanupVersions.forEach { versions.add(it) }
             active?.let { versions.add(it) }
             previous?.let { versions.add(it) }
             val packDir = packDir(packId)
             if (Files.isDirectory(packDir, LinkOption.NOFOLLOW_LINKS)) {
                 runCatching {
                     Files.list(packDir).use { stream ->
-                        for (p in stream.toList()) {
+                        var seen = 0
+                        val it = stream.iterator()
+                        while (it.hasNext()) {
+                            val p = it.next()
+                            if (++seen > catalog.limits.maxFiles * 8 + 64) break
                             val name = p.fileName?.toString() ?: continue
                             if (PackVersions.isValid(name) && Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) versions.add(name)
                         }
                     }
                 }
             }
+            val integrityIssue = activation?.let { activationIntegrityIssue(packId, it) }
             for (version in versions) {
                 val verify = verifyVersionLocked(packId, version, env)
                 val manifest = verify.manifest ?: catalog.manifest(packId, version)
                 val receipt = verify.receipt ?: readReceipt(packId, version)
                 val isActive = version == active
                 val isPrevious = version == previous
+                val pendingCleanup = version in cleanupVersions
                 var health = verify.health
                 var message = verify.message
-                if (isActive && activation != null) {
+                if (pendingCleanup) {
+                    health = PackHealth.PENDING_REMOVAL
+                    message = "uninstall cleanup is pending for $packId@$version"
+                } else if ((isActive || isPrevious) && integrityIssue != null) {
+                    health = PackHealth.CORRUPT
+                    message = integrityIssue.message
+                } else if (isActive && activation != null) {
                     when {
-                        activation.pendingCleanup -> {
-                            health = PackHealth.PENDING_REMOVAL
-                            message = "uninstall is waiting for leases"
-                        }
                         activation.disabled -> {
                             health = PackHealth.DISABLED
                             message = "pack is disabled"
@@ -1306,8 +1613,24 @@ class PackInstaller(
                             message = "pack is tombstoned"
                         }
                     }
+                    if (health == PackHealth.READY && manifest != null) {
+                        profileAdmissionIssue(packId, manifest)?.let { issue ->
+                            health = if (issue.code == PackFailureCode.TOMBSTONED) PackHealth.TOMBSTONED else PackHealth.DISABLED
+                            message = issue.message
+                        }
+                    }
                 }
-                val enabled = isActive && activation != null && !activation.disabled && !activation.tombstoned && !activation.pendingCleanup
+                var closureBroken = false
+                if (health == PackHealth.READY && manifest != null) {
+                    dependencyClosureIssue(manifest, env, HashSet(), LinkedHashSet())?.let { issue ->
+                        health = issue.health
+                        message = issue.message
+                        closureBroken = true
+                    }
+                }
+                val profileOk = if (isActive && manifest != null) profileAdmissionIssue(packId, manifest) == null else false
+                val enabled = isActive && activation != null && !activation.disabled && !activation.tombstoned &&
+                    !pendingCleanup && profileOk && !closureBroken
                 records.add(
                     PackInstalledRecord(
                         packId = packId,
@@ -1317,7 +1640,7 @@ class PackInstaller(
                         previous = isPrevious,
                         enabled = enabled,
                         tombstoned = activation?.tombstoned == true,
-                        pendingCleanup = activation?.pendingCleanup == true && isActive,
+                        pendingCleanup = pendingCleanup,
                         health = health,
                         remediation = remediationFor(health),
                         message = message,
@@ -1336,7 +1659,9 @@ class PackInstaller(
     // Recovery
     // ---------------------------------------------------------------------------------------------
 
-    fun recover(): PackRecoveryReport = synchronized(stateLock) { recoverLocked() }
+    fun recover(): PackRecoveryReport = runBlocking {
+        coordinator.withExclusive { synchronized(stateLock) { recoverLocked() } }
+    }
 
     private fun recoverLocked(): PackRecoveryReport {
         val cleanedStaging = ArrayList<String>()
@@ -1353,8 +1678,19 @@ class PackInstaller(
         // 1. Owned staging directories only (foreign directories without our marker are preserved).
         val tmpRoot = normalizedRoot.resolve(".tmp")
         if (Files.isDirectory(tmpRoot, LinkOption.NOFOLLOW_LINKS) && !PackFiles.isLinkOrReparsePoint(tmpRoot)) {
-            val children = runCatching { Files.list(tmpRoot).use { it.toList() } }.getOrDefault(emptyList())
-            for (child in children) {
+            val tmpChildren = ArrayList<Path>()
+            runCatching {
+                Files.list(tmpRoot).use { stream ->
+                    val it = stream.iterator()
+                    var seen = 0
+                    while (it.hasNext()) {
+                        val child = it.next()
+                        if (++seen > catalog.limits.maxFiles * 8 + 64) break
+                        tmpChildren.add(child)
+                    }
+                }
+            }
+            for (child in tmpChildren) {
                 val name = child.fileName?.toString() ?: continue
                 if (PackFiles.isLinkOrReparsePoint(child)) continue
                 if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
@@ -1364,9 +1700,12 @@ class PackInstaller(
                     } else {
                         null
                     }
+                    val marker = stagingMarker ?: ownerMarker
                     val ownedStaging = (stagingMarker != null && stagingMarker.kind == "staging") ||
                         (ownerMarker != null && ownerMarker.kind == "installed")
-                    if (ownedStaging) {
+                    // Never delete a staging transaction that is still live in this process.
+                    val liveTransaction = marker != null && coordinator.isTransactionLive(marker.txId)
+                    if (ownedStaging && !liveTransaction) {
                         if (PackFiles.deleteTree(child)) cleanedStaging.add(name)
                     }
                 } else if (PackFiles.isOwnTempFile(name)) {
@@ -1384,7 +1723,11 @@ class PackInstaller(
             // Clean only our own temp files in the pack directory.
             runCatching {
                 Files.list(packDir).use { stream ->
-                    for (p in stream.toList()) {
+                    val it = stream.iterator()
+                    var seen = 0
+                    while (it.hasNext()) {
+                        val p = it.next()
+                        if (++seen > catalog.limits.maxFiles * 8 + 64) break
                         val name = p.fileName?.toString() ?: continue
                         if (PackFiles.isOwnTempFile(name) && Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
                             runCatching { Files.deleteIfExists(p) }
@@ -1401,27 +1744,39 @@ class PackInstaller(
                     continue
                 }
             }
-            val cleanupPending = activation?.pendingCleanup == true && (leases[packId] ?: 0) == 0
+            val pendingVersions = activation?.cleanupVersions.orEmpty()
+            val cleanupPending = activation != null && (pendingVersions.isNotEmpty() || activation.pendingCleanup)
             val keep = HashSet<String>()
             activation?.activeVersion?.let { keep.add(it) }
             activation?.previousVersion?.let { keep.add(it) }
-            if (activation?.pendingCleanup == true && !cleanupPending) {
-                activation.cleanupVersions.forEach { keep.add(it) }
+            if (activation?.pendingCleanup == true || pendingVersions.isNotEmpty()) {
+                activation?.cleanupVersions?.forEach { keep.add(it) }
             }
             // Orphan owned version directories.
-            val versionDirs = runCatching {
+            val versionDirs = ArrayList<Path>()
+            runCatching {
                 Files.list(packDir).use { stream ->
-                    stream.toList().filter { p ->
+                    val it = stream.iterator()
+                    var seen = 0
+                    while (it.hasNext()) {
+                        val p = it.next()
+                        if (++seen > catalog.limits.maxFiles * 8 + 64) break
                         val name = p.fileName?.toString()
-                        name != null && PackVersions.isValid(name) && Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)
+                        if (name != null && PackVersions.isValid(name) && Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+                            versionDirs.add(p)
+                        }
                     }
                 }
-            }.getOrDefault(emptyList())
+            }
             val versionsWithDirs = HashSet<String>()
             for (vdir in versionDirs) {
                 val version = vdir.fileName.toString()
                 versionsWithDirs.add(version)
                 if (version in keep) continue
+                if (coordinator.hasLease(packId, version)) {
+                    keep.add(version)
+                    continue
+                }
                 val marker = PackMarkerCodec.read(vdir.resolve(PackFiles.OWNER_MARKER))
                 val receipt = readReceipt(packId, version)
                 val owned = (marker != null && marker.packId == packId && marker.version == version) ||
@@ -1432,24 +1787,29 @@ class PackInstaller(
                     PackFiles.deleteTree(vdir) -> true
                     else -> false
                 }
-                if (removed) removedOrphans.add("$packId/$version")
+                if (removed) removedOrphans.add("$packId/$version") else errors.add("failed to remove orphan $packId/$version")
             }
-            // Pending cleanup now drains (no leases survive process restart).
-            if (activation != null && cleanupPending) {
-                var allRemoved = true
-                for (version in activation.cleanupVersions) {
-                    if (!removeOwnedVersionLocked(packId, version)) {
-                        // Version with no dir is already removed; foreign leftover doesn't block tombstone cleanup.
-                        if (versionsWithDirs.contains(version)) allRemoved = false
+            // Pending cleanup drains for unleased versions; failed removals remain durable.
+            val activationSnapshot = activation
+            if (activationSnapshot != null && cleanupPending) {
+                val remaining = ArrayList<String>()
+                for (version in activationSnapshot.cleanupVersions) {
+                    if (coordinator.hasLease(packId, version)) {
+                        remaining.add(version)
+                        continue
                     }
+                    if (!removeOwnedVersionLocked(packId, version)) remaining.add(version)
                 }
-                val updated = activation.copy(
-                    pendingCleanup = false,
-                    cleanupVersions = emptyList(),
+                val updated = activationSnapshot.copy(
+                    pendingCleanup = remaining.isNotEmpty(),
+                    cleanupVersions = remaining,
                     updatedEpochMs = nowProvider(),
                 )
-                if (writeActivation(updated)) completedCleanups.add(packId)
-                if (!allRemoved) errors.add("owned cleanup for '$packId' left protected files")
+                if (commitActivation(updated, activationSnapshot.generation) != null) {
+                    if (remaining.isEmpty()) completedCleanups.add(packId) else errors.add("owned cleanup for '$packId' left pending versions: ${remaining.joinToString(",")}")
+                } else {
+                    errors.add("cannot persist cleanup state for '$packId'")
+                }
             }
             // Orphan owned receipts (only our schema/packId) whose version dir no longer exists and is unreferenced.
             val receiptsDir = receiptsDir(packId)
@@ -1533,6 +1893,9 @@ class PackInstaller(
         if (manifest.expandedSizeBytes != receipt.expandedSizeBytes || manifest.downloadSizeBytes != receipt.downloadSizeBytes) {
             return VersionVerification(PackHealth.CORRUPT, "receipt sizes do not match manifest", manifest, receipt)
         }
+        if (manifest.releaseSequence != receipt.releaseSequence) {
+            return VersionVerification(PackHealth.CORRUPT, "receipt release sequence does not match signed manifest", manifest, receipt)
+        }
         if (manifest.entrypoint != receipt.entrypoint || manifest.consentFingerprint() != receipt.consentFingerprint) {
             return VersionVerification(PackHealth.CORRUPT, "receipt entrypoint/consent fingerprint mismatch", manifest, receipt)
         }
@@ -1574,10 +1937,16 @@ class PackInstaller(
             }
             listed.add(PackPathRules.caseKey(file.path))
         }
-        // Detect unlisted files/symlinks inside the installed version directory.
+        // Detect unlisted files/symlinks inside the installed version directory with bounded streaming.
+        val maxVisited = catalog.limits.maxFiles * 8 + 1024
+        val maxWalkDepth = (catalog.limits.maxPathLength / 2).coerceAtLeast(8)
         val walkResult = runCatching {
-            Files.walk(vdir).use { stream ->
-                for (p in stream.toList()) {
+            Files.walk(vdir, maxWalkDepth).use { stream ->
+                val it = stream.iterator()
+                var visited = 0
+                while (it.hasNext()) {
+                    val p = it.next()
+                    if (++visited > maxVisited) return@use false
                     if (p == vdir) continue
                     if (PackFiles.isLinkOrReparsePoint(p)) return@use false
                     if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) continue
@@ -1589,9 +1958,148 @@ class PackInstaller(
             }
         }.getOrDefault(false)
         if (!walkResult) {
-            return VersionVerification(PackHealth.CORRUPT, "installed directory contains unlisted files or links", manifest, receipt)
+            return VersionVerification(PackHealth.CORRUPT, "installed directory contains unlisted files or links or exceeds traversal budget", manifest, receipt)
         }
         return VersionVerification(PackHealth.READY, "verified", manifest, receipt)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Activation integrity, profile admission, dependency closure and transactional commits
+    // ---------------------------------------------------------------------------------------------
+
+    private fun acceptedSequenceFloor(packId: String, activation: PackActivation?): Long {
+        var floor = activation?.highestAcceptedSequence ?: 0L
+        activation?.activeVersion?.let { v -> readReceipt(packId, v)?.let { floor = maxOf(floor, it.releaseSequence) } }
+        activation?.previousVersion?.let { v -> readReceipt(packId, v)?.let { floor = maxOf(floor, it.releaseSequence) } }
+        activation?.cleanupVersions?.forEach { v -> readReceipt(packId, v)?.let { floor = maxOf(floor, it.releaseSequence) } }
+        return floor
+    }
+
+    private fun activationIntegrityIssue(packId: String, activation: PackActivation): PackIssue? {
+        val active = activation.activeVersion
+        if (active != null) {
+            val receipt = readReceipt(packId, active)
+                ?: return PackIssue(PackFailureCode.IO_ERROR, PackHealth.CORRUPT, "activation references $packId@$active but its receipt is missing/corrupt")
+            if (activation.activeManifestSha256 == null ||
+                !Sha256.constantTimeEqualsHex(activation.activeManifestSha256, receipt.manifestSha256)
+            ) {
+                return PackIssue(PackFailureCode.CONFLICTING_IDENTITY, PackHealth.CORRUPT, "activation recorded manifest digest for $packId@$active does not match the signed receipt")
+            }
+            if (activation.highestAcceptedSequence < receipt.releaseSequence) {
+                return PackIssue(PackFailureCode.CONFLICTING_IDENTITY, PackHealth.CORRUPT, "activation release-sequence floor is below the recorded active receipt sequence")
+            }
+        }
+        val previous = activation.previousVersion
+        if (previous != null) {
+            val receipt = readReceipt(packId, previous)
+                ?: return PackIssue(PackFailureCode.IO_ERROR, PackHealth.CORRUPT, "activation references previous $packId@$previous but its receipt is missing/corrupt")
+            if (activation.previousManifestSha256 == null ||
+                !Sha256.constantTimeEqualsHex(activation.previousManifestSha256, receipt.manifestSha256)
+            ) {
+                return PackIssue(PackFailureCode.CONFLICTING_IDENTITY, PackHealth.CORRUPT, "activation recorded previous manifest digest for $packId@$previous does not match the signed receipt")
+            }
+        }
+        return null
+    }
+
+    private fun profileAdmissionIssue(packId: String, manifest: PackManifest): PackIssue? {
+        val store = selectionStore
+            ?: return PackIssue(PackFailureCode.CONSENT_REQUIRED, PackHealth.DISABLED, "no profile selection store is configured")
+        val choice = store.choice(packId)
+            ?: return PackIssue(PackFailureCode.CONSENT_REQUIRED, PackHealth.DISABLED, "pack '$packId' is not admitted for this profile")
+        if (!PackSelectionStore.isValidPurpose(choice.purpose) || choice.purpose != PackSelectionStore.DEFAULT_PURPOSE) {
+            return PackIssue(PackFailureCode.CONSENT_REQUIRED, PackHealth.DISABLED, "profile consent purpose is not valid for pack admission")
+        }
+        if (choice.tombstoned) {
+            return PackIssue(PackFailureCode.TOMBSTONED, PackHealth.TOMBSTONED, "pack is disabled/tombstoned for this profile")
+        }
+        if (!choice.enabled) {
+            return PackIssue(PackFailureCode.TOMBSTONED, PackHealth.DISABLED, "pack is disabled for this profile")
+        }
+        if (choice.selectedVersion != null && choice.selectedVersion != manifest.version) {
+            return PackIssue(PackFailureCode.NOT_INSTALLED, PackHealth.DISABLED, "profile selects '${choice.selectedVersion}', not '${manifest.version}'")
+        }
+        val fingerprint = manifest.consentFingerprint()
+        val consented = choice.consentFingerprint == fingerprint || choice.consents[manifest.version] == fingerprint
+        if (!consented) {
+            return PackIssue(PackFailureCode.CONSENT_REQUIRED, PackHealth.DISABLED, "explicit purpose-scoped profile consent is required for $packId@${manifest.version}")
+        }
+        return null
+    }
+
+    private fun dependencyClosureIssue(
+        manifest: PackManifest,
+        env: PackEnvironment,
+        visited: MutableSet<String>,
+        stack: MutableSet<String>,
+    ): PackIssue? {
+        if (!stack.add(manifest.id)) {
+            return PackIssue(PackFailureCode.DEPENDENCY_CYCLE, PackHealth.INCOMPATIBLE, "dependency cycle involving '${manifest.id}'")
+        }
+        try {
+            for (dep in manifest.requiredDependencies()) {
+                val depActivation = readActivation(dep.id)
+                    ?: return PackIssue(PackFailureCode.MISSING_DEPENDENCY, PackHealth.MISSING, "required dependency '${dep.id}' is not installed")
+                if (depActivation.pendingCleanup || depActivation.cleanupVersions.isNotEmpty()) {
+                    return PackIssue(PackFailureCode.MISSING_DEPENDENCY, PackHealth.MISSING, "required dependency '${dep.id}' is pending removal")
+                }
+                val depVersion = depActivation.activeVersion
+                    ?: return PackIssue(PackFailureCode.MISSING_DEPENDENCY, PackHealth.MISSING, "required dependency '${dep.id}' has no active version")
+                if (depActivation.disabled || depActivation.tombstoned) {
+                    return PackIssue(PackFailureCode.MISSING_DEPENDENCY, PackHealth.DISABLED, "required dependency '${dep.id}' is not active")
+                }
+                if (!dep.range.contains(depVersion)) {
+                    return PackIssue(
+                        PackFailureCode.INCOMPATIBLE_DEPENDENCY,
+                        PackHealth.INCOMPATIBLE,
+                        "dependency '${dep.id}' version '$depVersion' is outside ${dep.range.describe()}",
+                    )
+                }
+                activationIntegrityIssue(dep.id, depActivation)?.let { issue ->
+                    return PackIssue(PackFailureCode.INCOMPATIBLE_DEPENDENCY, PackHealth.CORRUPT, "dependency '${dep.id}' activation is inconsistent: ${issue.message}")
+                }
+                val depVerify = verifyVersionLocked(dep.id, depVersion, env)
+                val depManifest = depVerify.manifest
+                if (depVerify.health != PackHealth.READY || depManifest == null) {
+                    return PackIssue(
+                        PackFailureCode.INCOMPATIBLE_DEPENDENCY,
+                        PackHealth.INCOMPATIBLE,
+                        "dependency '${dep.id}@$depVersion' is not ready: ${depVerify.message}",
+                    )
+                }
+                profileAdmissionIssue(dep.id, depManifest)?.let { issue ->
+                    val code = if (issue.code == PackFailureCode.CONSENT_REQUIRED) PackFailureCode.CONSENT_REQUIRED else PackFailureCode.MISSING_DEPENDENCY
+                    return PackIssue(code, issue.health, "dependency '${dep.id}': ${issue.message}")
+                }
+                if (dep.id !in visited) {
+                    visited.add(dep.id)
+                    dependencyClosureIssue(depManifest, env, visited, stack)?.let { nested ->
+                        return PackIssue(nested.code, nested.health, "dependency '${dep.id}': ${nested.message}")
+                    }
+                }
+            }
+        } finally {
+            stack.remove(manifest.id)
+        }
+        return null
+    }
+
+    private fun commitActivation(next: PackActivation, expectedGeneration: Long): PackActivation? {
+        if (!PackPathRules.validatePackId(next.packId).ok) return null
+        val target = activationPath(next.packId)
+        if (PackFiles.hasReparsePointUnder(normalizedRoot, target)) return null
+        val exists = activationFileExists(next.packId)
+        val currentGeneration = if (exists) {
+            readActivation(next.packId)?.generation ?: return null
+        } else {
+            0L
+        }
+        if (currentGeneration != expectedGeneration) return null
+        val updated = next.copy(generation = expectedGeneration + 1)
+        val written = PackFiles.writeAtomic(target, PackActivationCodec.encode(updated)) { source, destination ->
+            faults.beforeAtomicMove(source, destination)
+        }
+        return if (written) updated else null
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1625,12 +2133,6 @@ class PackInstaller(
         return readActivation(packId)
     }
 
-    private fun writeActivation(activation: PackActivation): Boolean {
-        val target = activationPath(activation.packId)
-        if (PackFiles.hasReparsePointUnder(normalizedRoot, target)) return false
-        return PackFiles.writeAtomic(target, PackActivationCodec.encode(activation))
-    }
-
     private fun readReceipt(packId: String, version: String): PackReceipt? {
         if (!PackPathRules.validatePackId(packId).ok || !PackVersions.isValid(version)) return null
         val bytes = PackFiles.readBounded(receiptPath(packId, version), PackReceipt.MAX_BYTES) ?: return null
@@ -1644,7 +2146,11 @@ class PackInstaller(
         val out = ArrayList<String>()
         runCatching {
             Files.list(normalizedRoot).use { stream ->
-                for (p in stream.toList()) {
+                val it = stream.iterator()
+                var seen = 0
+                while (it.hasNext()) {
+                    val p = it.next()
+                    if (++seen > MAX_PACK_DIRECTORIES + 16) break
                     val name = p.fileName?.toString() ?: continue
                     if (name == ".tmp" || name == ".locks") continue
                     if (!PackPathRules.validatePackId(name).ok) continue
@@ -1698,7 +2204,14 @@ class PackInstaller(
         if (message.contains("no space") || message.contains("disk full") || message.contains("not enough space") || message.contains("quota")) {
             return PackFailureCode.DISK_FULL
         }
+        if (message.contains("more than") || message.contains("traversal exceeds") || message.contains("maxdepth")) {
+            return PackFailureCode.LIMIT_EXCEEDED
+        }
         return PackFailureCode.IO_ERROR
+    }
+
+    companion object {
+        private const val MAX_PACK_DIRECTORIES = 4096
     }
 
     private fun mapHealthCode(health: PackHealth): PackFailureCode = when (health) {

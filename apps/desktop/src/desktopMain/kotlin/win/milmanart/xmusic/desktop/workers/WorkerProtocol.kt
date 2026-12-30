@@ -34,6 +34,8 @@ enum class WorkerProtocolError {
     ABI_MISMATCH,
     MODEL_SCHEMA_MISMATCH,
     FEATURE_MISMATCH,
+    BUILD_MISMATCH,
+    SLOT_OWNERSHIP_MISMATCH,
     SAMPLE_LAYOUT_MISMATCH,
     ARTIFACT_MISMATCH,
     NONCE_MISMATCH,
@@ -69,9 +71,9 @@ enum class WorkerRole(val wire: String) {
 
 data class WorkerLimits(
     val maxControlFrameBytes: Int = 64 * 1024,
-    val maxBinaryFrameBytes: Int = 8 * 1024 * 1024,
+    val maxBinaryFrameBytes: Int = 16 * 1024 * 1024,
     val maxSlots: Int = 4,
-    val maxTensorBytes: Int = 4 * 1024 * 1024,
+    val maxTensorBytes: Int = 10 * 1024 * 1024,
     val maxQueueDepth: Int = 8,
     val maxLogBytes: Int = 4096,
     val maxStringLength: Int = 256,
@@ -151,6 +153,167 @@ const val WORKER_PROTOCOL_MAJOR = 1
 const val WORKER_MIN_MINOR = 1
 const val WORKER_MAX_MINOR = 3
 const val WORKER_HANDSHAKE_MAX_BYTES = 64 * 1024
+
+/** Real Focus MDX tensor dimensions frozen by native/xcore/src/mdx_stft.h: [4, 2560, 256] float32 (10 MiB). */
+const val WORKER_MDX_TENSOR_DIMS_TEXT = "4x2560x256"
+const val WORKER_MDX_TENSOR_FLOATS = 4 * 2560 * 256
+const val WORKER_MDX_TENSOR_BYTES = WORKER_MDX_TENSOR_FLOATS * 4
+val WORKER_MDX_TENSOR_DIMS: List<Int> = listOf(4, 2560, 256)
+
+/**
+ * Bounded RTC wire framing contract frozen separately from Focus shared-memory tensors.
+ * Control JSON and binary XA payloads travel on distinct channels; each frame is bounded before
+ * allocation and backpressure drops excess frames instead of growing unbounded queues.
+ */
+object WorkerRtcProtocol {
+    const val FRAME_VERSION = 1
+    const val MAX_CONTROL_BYTES = 16 * 1024
+    const val MAX_FRAME_BYTES = 64 * 1024
+    const val MAX_PAYLOAD_BYTES = 32 * 1024
+    const val MAX_PENDING_FRAMES = 64
+
+    init {
+        require(MAX_PAYLOAD_BYTES <= MAX_FRAME_BYTES - 24) { "RTC payload must fit a bounded frame" }
+    }
+}
+
+/** Explicit build compatibility policy; host and worker binaries must belong to the same build. */
+object WorkerBuildCompatibility {
+    fun compatible(hostBuild: String, workerBuild: String): Boolean = hostBuild == workerBuild
+
+    fun isValidBuild(build: String): Boolean =
+        build.isNotEmpty() && build.length <= 256 && build.none { it.code < 0x20 || it.code == 0x7f }
+}
+
+enum class WorkerSlotKind(val wire: String) {
+    INPUT("input"),
+    OUTPUT("output");
+
+    companion object {
+        fun fromWire(raw: String): WorkerSlotKind? = entries.firstOrNull { it.wire == raw }
+    }
+}
+
+enum class WorkerSlotOwnership {
+    FREE,
+    HOST,
+    WORKER,
+}
+
+/**
+ * Shared-memory tensor slot descriptor. Only bounded geometry and an ownership token cross the
+ * pipe; raw pointers or cross-process addresses are forbidden.
+ */
+data class WorkerSlotDescriptor(
+    val slot: Int,
+    val kind: WorkerSlotKind,
+    val requestId: Long,
+    val epoch: Long,
+    val generation: Long,
+    val dims: List<Int>,
+    val byteLength: Int,
+    val ownershipToken: Long,
+) {
+    fun validate(limits: WorkerLimits): WorkerProtocolError? {
+        if (slot !in 0 until limits.maxSlots) return WorkerProtocolError.SLOT_OUT_OF_RANGE
+        if (requestId < 1 || epoch < 0 || generation < 0 || ownershipToken < 0) return WorkerProtocolError.INVALID_FIELD
+        val expected = tensorByteCount(dims) ?: return WorkerProtocolError.DIMENSION_MISMATCH
+        if (expected > limits.maxTensorBytes.toLong()) return WorkerProtocolError.FRAME_TOO_LARGE
+        if (byteLength.toLong() != expected) return WorkerProtocolError.DIMENSION_MISMATCH
+        return null
+    }
+}
+
+/**
+ * Fixed-size producer/consumer slot table with explicit ownership transfer. Host fills an input
+ * slot while it owns the slot, transfers ownership to the worker via [WorkerControl.InputTensor]
+ * and releases it only after the worker acknowledges with [WorkerControl.SlotAck].
+ */
+class WorkerSlotPool(private val limits: WorkerLimits) {
+    private data class SlotState(
+        var owner: WorkerSlotOwnership = WorkerSlotOwnership.FREE,
+        var descriptor: WorkerSlotDescriptor? = null,
+    )
+
+    private val slots = Array(limits.maxSlots) { SlotState() }
+    private var nextToken = 1L
+
+    init {
+        require(limits.validate() == null) { "invalid slot limits" }
+    }
+
+    fun owner(slot: Int): WorkerSlotOwnership = slots.getOrNull(slot)?.owner ?: WorkerSlotOwnership.FREE
+
+    fun descriptor(slot: Int): WorkerSlotDescriptor? = slots.getOrNull(slot)?.descriptor
+
+    fun allocate(
+        kind: WorkerSlotKind,
+        requestId: Long,
+        epoch: Long,
+        generation: Long,
+        dims: List<Int>,
+        byteLength: Int,
+        initialOwner: WorkerSlotOwnership,
+    ): WorkerSlotDescriptor? {
+        if (initialOwner == WorkerSlotOwnership.FREE) return null
+        val free = slots.indexOfFirst { it.owner == WorkerSlotOwnership.FREE }
+        if (free < 0) return null
+        val token = nextToken++
+        val descriptor = WorkerSlotDescriptor(free, kind, requestId, epoch, generation, dims, byteLength, token)
+        if (descriptor.validate(limits) != null) return null
+        slots[free] = SlotState(initialOwner, descriptor)
+        return descriptor
+    }
+
+    fun allocateInputHostOwned(
+        requestId: Long,
+        epoch: Long,
+        generation: Long,
+        dims: List<Int>,
+        byteLength: Int,
+    ): WorkerSlotDescriptor? = allocate(WorkerSlotKind.INPUT, requestId, epoch, generation, dims, byteLength, WorkerSlotOwnership.HOST)
+
+    fun allocateOutputWorkerOwned(
+        requestId: Long,
+        epoch: Long,
+        generation: Long,
+        dims: List<Int>,
+        byteLength: Int,
+    ): WorkerSlotDescriptor? = allocate(WorkerSlotKind.OUTPUT, requestId, epoch, generation, dims, byteLength, WorkerSlotOwnership.WORKER)
+
+    fun transfer(descriptor: WorkerSlotDescriptor, from: WorkerSlotOwnership, to: WorkerSlotOwnership): Boolean {
+        val state = slots.getOrNull(descriptor.slot) ?: return false
+        val current = state.descriptor ?: return false
+        if (current != descriptor || state.owner != from || from == WorkerSlotOwnership.FREE || to == WorkerSlotOwnership.FREE) {
+            return false
+        }
+        state.owner = to
+        return true
+    }
+
+    /** Host transfers a populated input slot to the worker. */
+    fun transferInputToWorker(descriptor: WorkerSlotDescriptor): Boolean =
+        descriptor.kind == WorkerSlotKind.INPUT &&
+            transfer(descriptor, WorkerSlotOwnership.HOST, WorkerSlotOwnership.WORKER)
+
+    /** Worker transfers a completed output slot to the host. */
+    fun offerOutputToHost(descriptor: WorkerSlotDescriptor): Boolean =
+        descriptor.kind == WorkerSlotKind.OUTPUT &&
+            transfer(descriptor, WorkerSlotOwnership.WORKER, WorkerSlotOwnership.HOST)
+
+    /** Explicit acknowledgement consumes the slot and returns it to FREE (accepted or rejected). */
+    fun acknowledge(descriptor: WorkerSlotDescriptor, expectedOwner: WorkerSlotOwnership): Boolean {
+        val state = slots.getOrNull(descriptor.slot) ?: return false
+        if (state.descriptor != descriptor || state.owner != expectedOwner || expectedOwner == WorkerSlotOwnership.FREE) {
+            return false
+        }
+        state.owner = WorkerSlotOwnership.FREE
+        state.descriptor = null
+        return true
+    }
+
+    fun activeSlots(): Int = slots.count { it.owner != WorkerSlotOwnership.FREE }
+}
 
 data class WorkerHello(
     val protocolMajor: Int,
@@ -414,6 +577,59 @@ internal object WorkerJson {
         val problem = artifact.validate() ?: return artifact
         throw WorkerProtocolException(problem, "invalid artifact identity")
     }
+
+    fun encodeSlotDescriptor(builder: kotlinx.serialization.json.JsonObjectBuilder, key: String, descriptor: WorkerSlotDescriptor) {
+        builder.putJsonObject(key) {
+            put("slot", descriptor.slot)
+            put("kind", descriptor.kind.wire)
+            put("requestId", descriptor.requestId)
+            put("epoch", descriptor.epoch)
+            put("generation", descriptor.generation)
+            putJsonArray("dims") { descriptor.dims.forEach { add(JsonPrimitive(it)) } }
+            put("byteLength", descriptor.byteLength)
+            put("ownershipToken", descriptor.ownershipToken)
+        }
+    }
+
+    fun decodeSlotDescriptor(obj: JsonObject, key: String, limits: WorkerLimits): WorkerSlotDescriptor {
+        val slotObj = req(obj, key) as? JsonObject
+            ?: throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "field '$key' must be an object")
+        requireOnly(
+            slotObj,
+            setOf("slot", "kind", "requestId", "epoch", "generation", "dims", "byteLength", "ownershipToken"),
+        )
+        val kindWire = str(slotObj, "kind", 16)
+        val kind = WorkerSlotKind.fromWire(kindWire)
+            ?: throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "unknown slot kind '$kindWire'")
+        val descriptor = WorkerSlotDescriptor(
+            slot = intVal(slotObj, "slot", 0, Int.MAX_VALUE),
+            kind = kind,
+            requestId = longVal(slotObj, "requestId", 1L, Long.MAX_VALUE),
+            epoch = longVal(slotObj, "epoch", 0L, Long.MAX_VALUE),
+            generation = longVal(slotObj, "generation", 0L, Long.MAX_VALUE),
+            dims = dims(slotObj, "dims", limits.maxTensorBytes),
+            byteLength = intVal(slotObj, "byteLength", 0, Int.MAX_VALUE),
+            ownershipToken = longVal(slotObj, "ownershipToken", 0L, Long.MAX_VALUE),
+        )
+        val problem = descriptor.validate(limits)
+        if (problem != null) throw WorkerProtocolException(problem, "invalid slot descriptor")
+        return descriptor
+    }
+
+    fun optString(obj: JsonObject, key: String, maxLen: Int, allowEmpty: Boolean = false): String? {
+        val el = obj[key] ?: return null
+        if (el is JsonNull) return null
+        val prim = el as? JsonPrimitive
+            ?: throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "field '$key' must be a string or null")
+        if (!prim.isString) throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "field '$key' must be a string or null")
+        val value = prim.content
+        if (!allowEmpty && value.isEmpty()) throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "field '$key' is empty")
+        if (value.length > maxLen) throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "field '$key' is too long")
+        if (value.any { it.code < 0x20 || it.code == 0x7f }) {
+            throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "field '$key' contains control characters")
+        }
+        return value
+    }
 }
 
 object WorkerHandshakeCodec {
@@ -505,7 +721,9 @@ object WorkerHandshakeCodec {
     }
 
     private fun validateAcceptedBasic(accepted: WorkerAccepted) {
-        if (accepted.chosenMinor < 0) throw WorkerProtocolException(WorkerProtocolError.UNSUPPORTED_MINOR, "negative chosenMinor")
+        if (accepted.chosenMinor < WORKER_MIN_MINOR || accepted.chosenMinor > 1024) {
+            throw WorkerProtocolException(WorkerProtocolError.UNSUPPORTED_MINOR, "chosenMinor ${accepted.chosenMinor} is outside [$WORKER_MIN_MINOR, 1024]")
+        }
         val problem = accepted.limits.validate()
         if (problem != null) throw WorkerProtocolException(problem, "accepted limits are out of range")
         if (accepted.features.size > 64) throw WorkerProtocolException(WorkerProtocolError.FEATURE_MISMATCH, "too many accepted features")
@@ -518,8 +736,8 @@ object WorkerHandshakeCodec {
 
     fun validateHello(hello: WorkerHello): WorkerProtocolError? {
         if (hello.protocolMajor <= 0 || hello.protocolMajor > 1024) return WorkerProtocolError.UNSUPPORTED_MAJOR
-        if (hello.minor < 0 || hello.minor > 1024) return WorkerProtocolError.UNSUPPORTED_MINOR
-        if (hello.appBuild.isEmpty() || hello.appBuild.length > 256 || hello.appBuild.any { it.code < 0x20 }) return WorkerProtocolError.INVALID_FIELD
+        if (hello.minor < WORKER_MIN_MINOR || hello.minor > 1024) return WorkerProtocolError.UNSUPPORTED_MINOR
+        if (!WorkerBuildCompatibility.isValidBuild(hello.appBuild)) return WorkerProtocolError.INVALID_FIELD
         if (hello.platform.isEmpty() || hello.platform.length > 64) return WorkerProtocolError.INVALID_FIELD
         if (hello.arch.isEmpty() || hello.arch.length > 64) return WorkerProtocolError.INVALID_FIELD
         if (hello.runtimeAbi.isEmpty() || hello.runtimeAbi.length > 64) return WorkerProtocolError.INVALID_FIELD
@@ -549,6 +767,15 @@ object WorkerNegotiator {
         if (hello.nonce != expectation.nonce) {
             return WorkerNegotiationResult.Rejected(WorkerProtocolError.NONCE_MISMATCH, "worker hello nonce does not match this launch")
         }
+        if (!WorkerBuildCompatibility.isValidBuild(expectation.appBuild)) {
+            return WorkerNegotiationResult.Rejected(WorkerProtocolError.INVALID_FIELD, "host appBuild is invalid")
+        }
+        if (!WorkerBuildCompatibility.compatible(expectation.appBuild, hello.appBuild)) {
+            return WorkerNegotiationResult.Rejected(
+                WorkerProtocolError.BUILD_MISMATCH,
+                "worker build '${hello.appBuild}' is incompatible with host build '${expectation.appBuild}'",
+            )
+        }
         if (hello.protocolMajor != expectation.protocolMajor) {
             return WorkerNegotiationResult.Rejected(
                 WorkerProtocolError.UNSUPPORTED_MAJOR,
@@ -576,17 +803,17 @@ object WorkerNegotiator {
         if (hello.artifact != expectation.artifact) {
             return WorkerNegotiationResult.Rejected(WorkerProtocolError.ARTIFACT_MISMATCH, "artifact identity mismatch")
         }
-        if (expectation.minMinor < 0 || expectation.maxMinor < expectation.minMinor) {
+        if (expectation.minMinor < WORKER_MIN_MINOR || expectation.maxMinor < expectation.minMinor || expectation.maxMinor > WORKER_MAX_MINOR) {
             return WorkerNegotiationResult.Rejected(WorkerProtocolError.UNSUPPORTED_MINOR, "invalid host minor protocol range")
         }
-        if (hello.minor < expectation.minMinor) {
+        if (hello.minor < WORKER_MIN_MINOR || hello.minor < expectation.minMinor) {
             return WorkerNegotiationResult.Rejected(
                 WorkerProtocolError.UNSUPPORTED_MINOR,
-                "worker minor ${hello.minor} is below supported minimum ${expectation.minMinor}",
+                "worker minor ${hello.minor} is below supported minimum ${maxOf(expectation.minMinor, WORKER_MIN_MINOR)}",
             )
         }
         val chosenMinor = minOf(expectation.maxMinor, hello.minor)
-        if (chosenMinor < expectation.minMinor) {
+        if (chosenMinor < expectation.minMinor || chosenMinor < WORKER_MIN_MINOR) {
             return WorkerNegotiationResult.Rejected(WorkerProtocolError.UNSUPPORTED_MINOR, "no compatible minor protocol")
         }
         // Feature negotiation requires both sides' required features to be supported by the other.
@@ -626,9 +853,11 @@ object WorkerNegotiator {
 
     /** Worker-side validation of the host's Accepted frame. Returns null when valid. */
     fun validateAccepted(hello: WorkerHello, accepted: WorkerAccepted): String? {
-        if (accepted.chosenMinor < 0 || accepted.chosenMinor > hello.minor) {
-            return "chosenMinor ${accepted.chosenMinor} is outside [0, ${hello.minor}]"
+        if (accepted.chosenMinor < WORKER_MIN_MINOR || accepted.chosenMinor > WORKER_MAX_MINOR || accepted.chosenMinor > hello.minor) {
+            return "chosenMinor ${accepted.chosenMinor} is outside [$WORKER_MIN_MINOR, ${minOf(hello.minor, WORKER_MAX_MINOR)}]"
         }
+        if (accepted.features.size > 64) return "too many accepted features"
+        if (accepted.limits.validate() != null) return "accepted limits are invalid"
         if (accepted.features.any { it !in hello.supportedFeatures }) return "accepted feature is not advertised by worker"
         if (hello.requiredFeatures.any { it !in accepted.features }) return "accepted features miss worker required feature"
         if (accepted.limits.maxControlFrameBytes > hello.limits.maxControlFrameBytes ||
@@ -687,8 +916,21 @@ sealed interface WorkerControl {
     ) : WorkerControl
 
     data class CancelJob(val requestId: Long, val sessionId: String, val reason: String) : WorkerControl
+    data class CancelAck(val requestId: Long, val generation: Long) : WorkerControl
     data class LoadModel(val artifactSha256: String, val generation: Long) : WorkerControl
     data class UnloadModel(val generation: Long) : WorkerControl
+    data class ModelLoadedAck(val artifactSha256: String, val generation: Long) : WorkerControl
+    data class ModelUnloadedAck(val generation: Long) : WorkerControl
+    data class InputTensor(val descriptor: WorkerSlotDescriptor) : WorkerControl
+    data class SlotAck(
+        val requestId: Long,
+        val slot: Int,
+        val generation: Long,
+        val kind: WorkerSlotKind,
+        val ownershipToken: Long,
+        val accepted: Boolean,
+        val error: String? = null,
+    ) : WorkerControl
     data class Error(val requestId: Long?, val code: String, val message: String) : WorkerControl
 }
 
@@ -756,6 +998,11 @@ object WorkerControlCodec {
                     put("sessionId", control.sessionId)
                     put("reason", control.reason)
                 }
+                is WorkerControl.CancelAck -> {
+                    put("type", "cancelAck")
+                    put("requestId", control.requestId)
+                    put("generation", control.generation)
+                }
                 is WorkerControl.LoadModel -> {
                     put("type", "loadModel")
                     put("artifactSha256", control.artifactSha256)
@@ -764,6 +1011,29 @@ object WorkerControlCodec {
                 is WorkerControl.UnloadModel -> {
                     put("type", "unloadModel")
                     put("generation", control.generation)
+                }
+                is WorkerControl.ModelLoadedAck -> {
+                    put("type", "modelLoadedAck")
+                    put("artifactSha256", control.artifactSha256)
+                    put("generation", control.generation)
+                }
+                is WorkerControl.ModelUnloadedAck -> {
+                    put("type", "modelUnloadedAck")
+                    put("generation", control.generation)
+                }
+                is WorkerControl.InputTensor -> {
+                    put("type", "inputTensor")
+                    WorkerJson.encodeSlotDescriptor(this, "descriptor", control.descriptor)
+                }
+                is WorkerControl.SlotAck -> {
+                    put("type", "slotAck")
+                    put("requestId", control.requestId)
+                    put("slot", control.slot)
+                    put("generation", control.generation)
+                    put("kind", control.kind.wire)
+                    put("ownershipToken", control.ownershipToken)
+                    put("accepted", control.accepted)
+                    if (control.error == null) put("error", JsonNull) else put("error", control.error)
                 }
                 is WorkerControl.Error -> {
                     put("type", "error")
@@ -880,6 +1150,13 @@ object WorkerControlCodec {
                     reason = WorkerJson.str(obj, "reason", 256),
                 )
             }
+            "cancelAck" -> {
+                WorkerJson.requireOnly(obj, setOf("type", "requestId", "generation"))
+                WorkerControl.CancelAck(
+                    requestId = WorkerJson.longVal(obj, "requestId", 1L, Long.MAX_VALUE),
+                    generation = WorkerJson.longVal(obj, "generation", 0L, Long.MAX_VALUE),
+                )
+            }
             "loadModel" -> {
                 WorkerJson.requireOnly(obj, setOf("type", "artifactSha256", "generation"))
                 val sha = WorkerJson.str(obj, "artifactSha256", 64)
@@ -892,6 +1169,45 @@ object WorkerControlCodec {
             "unloadModel" -> {
                 WorkerJson.requireOnly(obj, setOf("type", "generation"))
                 WorkerControl.UnloadModel(WorkerJson.longVal(obj, "generation", 0L, Long.MAX_VALUE))
+            }
+            "modelLoadedAck" -> {
+                WorkerJson.requireOnly(obj, setOf("type", "artifactSha256", "generation"))
+                val sha = WorkerJson.str(obj, "artifactSha256", 64)
+                if (!HEX64.matches(sha)) throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "invalid artifact sha256")
+                WorkerControl.ModelLoadedAck(
+                    artifactSha256 = sha,
+                    generation = WorkerJson.longVal(obj, "generation", 0L, Long.MAX_VALUE),
+                )
+            }
+            "modelUnloadedAck" -> {
+                WorkerJson.requireOnly(obj, setOf("type", "generation"))
+                WorkerControl.ModelUnloadedAck(WorkerJson.longVal(obj, "generation", 0L, Long.MAX_VALUE))
+            }
+            "inputTensor" -> {
+                WorkerJson.requireOnly(obj, setOf("type", "descriptor"))
+                WorkerControl.InputTensor(WorkerJson.decodeSlotDescriptor(obj, "descriptor", limits))
+            }
+            "slotAck" -> {
+                WorkerJson.requireOnly(
+                    obj,
+                    setOf("type", "requestId", "slot", "generation", "kind", "ownershipToken", "accepted", "error"),
+                )
+                val slot = WorkerJson.intVal(obj, "slot", 0, Int.MAX_VALUE)
+                if (slot !in 0 until limits.maxSlots) {
+                    throw WorkerProtocolException(WorkerProtocolError.SLOT_OUT_OF_RANGE, "slot $slot is out of range")
+                }
+                val kindWire = WorkerJson.str(obj, "kind", 16)
+                val kind = WorkerSlotKind.fromWire(kindWire)
+                    ?: throw WorkerProtocolException(WorkerProtocolError.INVALID_FIELD, "unknown slot kind '$kindWire'")
+                WorkerControl.SlotAck(
+                    requestId = WorkerJson.longVal(obj, "requestId", 1L, Long.MAX_VALUE),
+                    slot = slot,
+                    generation = WorkerJson.longVal(obj, "generation", 0L, Long.MAX_VALUE),
+                    kind = kind,
+                    ownershipToken = WorkerJson.longVal(obj, "ownershipToken", 0L, Long.MAX_VALUE),
+                    accepted = WorkerJson.boolVal(obj, "accepted"),
+                    error = WorkerJson.optString(obj, "error", 256, allowEmpty = true),
+                )
             }
             "error" -> {
                 WorkerJson.requireOnly(obj, setOf("type", "requestId", "code", "message"))
@@ -941,8 +1257,29 @@ object WorkerControlCodec {
                 if (control.requestId < 1) invalid("invalid cancelJob requestId")
                 if (!Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$").matches(control.sessionId)) invalid("invalid sessionId")
             }
+            is WorkerControl.CancelAck -> {
+                if (control.requestId < 1 || control.generation < 0) invalid("invalid cancelAck")
+            }
             is WorkerControl.LoadModel -> if (!HEX64.matches(control.artifactSha256) || control.generation < 0) invalid("invalid loadModel")
             is WorkerControl.UnloadModel -> if (control.generation < 0) invalid("invalid unloadModel")
+            is WorkerControl.ModelLoadedAck -> {
+                if (!HEX64.matches(control.artifactSha256) || control.generation < 0) invalid("invalid modelLoadedAck")
+            }
+            is WorkerControl.ModelUnloadedAck -> if (control.generation < 0) invalid("invalid modelUnloadedAck")
+            is WorkerControl.InputTensor -> {
+                val d = control.descriptor
+                if (d.requestId < 1 || d.epoch < 0 || d.generation < 0 || d.ownershipToken < 0 || d.byteLength < 0) {
+                    invalid("invalid input tensor descriptor")
+                }
+                val expected = tensorByteCount(d.dims) ?: invalid("invalid input tensor descriptor dims")
+                if (expected != d.byteLength.toLong()) invalid("input tensor descriptor byteLength mismatch")
+            }
+            is WorkerControl.SlotAck -> {
+                if (control.requestId < 1 || control.slot < 0 || control.generation < 0 || control.ownershipToken < 0) {
+                    invalid("invalid slotAck")
+                }
+                if (control.error != null && control.error.length > 256) invalid("invalid slotAck error")
+            }
             is WorkerControl.Error -> if (control.code.isEmpty() || control.code.length > 64) invalid("invalid error code")
         }
     }
@@ -1017,6 +1354,19 @@ class WorkerCodec(val limits: WorkerLimits = WorkerLimits()) {
     fun encodeFrame(frame: WorkerFrame): ByteArray {
         val encoded: Triple<Int, ByteArray, Int> = when (frame) {
             is WorkerFrame.Control -> {
+                when (val control = frame.control) {
+                    is WorkerControl.InputTensor -> {
+                        control.descriptor.validate(limits)?.let { error ->
+                            throw WorkerProtocolException(error, "input tensor descriptor violates worker limits")
+                        }
+                    }
+                    is WorkerControl.SlotAck -> {
+                        if (control.slot !in 0 until limits.maxSlots) {
+                            throw WorkerProtocolException(WorkerProtocolError.SLOT_OUT_OF_RANGE, "slot ${control.slot} is out of range")
+                        }
+                    }
+                    else -> Unit
+                }
                 val json = WorkerControlCodec.encode(frame.control).toByteArray(StandardCharsets.UTF_8)
                 if (json.size + 1 > limits.maxControlFrameBytes) {
                     throw WorkerProtocolException(WorkerProtocolError.FRAME_TOO_LARGE, "control frame exceeds maxControlFrameBytes")

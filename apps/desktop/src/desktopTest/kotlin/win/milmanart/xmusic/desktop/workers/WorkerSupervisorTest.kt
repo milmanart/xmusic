@@ -3,15 +3,30 @@ package win.milmanart.xmusic.desktop.workers
 import win.milmanart.xmusic.ml.Sha256
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WorkerSupervisorTest {
+    private class HostPlaybackFake {
+        var playing: Boolean = true
+        var playheadMs: Long = 0L
+        var ticks: Int = 0
+
+        fun advance(ms: Long) {
+            playheadMs += ms
+            ticks++
+        }
+    }
+
     private class Rig(
         val dir: Path,
         val exe: Path,
@@ -301,7 +316,8 @@ class WorkerSupervisorTest {
             // Job progress deadline (and extension) triggers shutdown.
             val rig3 = rig(temp.resolve("third"))
             val offer3 = startReady(rig3)
-            val playback = true
+            val host3 = HostPlaybackFake()
+            host3.advance(250L)
             val spec = WorkerTestFixtures.jobSpec(deadlineMonoMs = 1_000L, expectedDims = listOf(1, 2, 4))
             val submitted = assertIs<WorkerSubmitResult.Submitted>(rig3.supervisor.submitInference(spec))
             assertEquals(1L, submitted.requestId)
@@ -328,7 +344,9 @@ class WorkerSupervisorTest {
             assertEquals(1, rig3.port.lastChild().gracefulStops)
             assertTrue(rig3.supervisor.rejectionCodes().contains(WorkerProtocolError.JOB_DEADLINE_EXPIRED))
             assertEquals(WorkerJobState.FAILED, assertNotNull(submitted.handle.outcome()).state)
-            assertTrue(playback, "worker shutdown must not touch host playback")
+            assertTrue(host3.playing, "worker shutdown must not touch host playback")
+            assertEquals(250L, host3.playheadMs)
+            assertEquals(1, host3.ticks)
             // Already-expired submission is rejected before allocation.
             val expiredRig = rig(temp.resolve("expired"))
             val off4 = startReady(expiredRig)
@@ -348,7 +366,8 @@ class WorkerSupervisorTest {
             val rig = rig(temp)
             val offer = startReady(rig)
             val limits = offer.limits
-            val playback = true
+            val host = HostPlaybackFake()
+            host.advance(500L)
 
             // Cancel sends a control frame and completes the job independently of playback.
             val j1 = assertIs<WorkerSubmitResult.Submitted>(rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(100_000L)))
@@ -423,7 +442,8 @@ class WorkerSupervisorTest {
             assertEquals(0, rig.supervisor.activeJobCount())
             assertTrue(outcome.tensor!!.data.contentEquals(data))
             assertEquals(0, rig.supervisor.failureCount())
-            assertTrue(playback)
+            assertTrue(host.playing)
+            assertEquals(500L, host.playheadMs)
 
             // Crash fails only the worker job; host playback state stays untouched and retry is scheduled.
             val j7 = assertIs<WorkerSubmitResult.Submitted>(rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(100_000L)))
@@ -432,7 +452,10 @@ class WorkerSupervisorTest {
             assertEquals(1, rig.supervisor.failureCount())
             assertEquals(WorkerState.RETRY_WAIT, rig.supervisor.state())
             assertEquals(1, rig.jobPort.last().closeCalls)
-            assertTrue(playback, "worker crash isolation must never touch host playback")
+            host.advance(100L)
+            assertTrue(host.playing, "worker crash isolation must never touch host playback")
+            assertEquals(600L, host.playheadMs)
+            assertEquals(2, host.ticks)
             rig.clock.now = 600L
             rig.supervisor.onTick(600L)
             assertEquals(2, rig.supervisor.launchCount())
@@ -452,7 +475,8 @@ class WorkerSupervisorTest {
             assertEquals(1, shutdownRig.port.lastChild().terminateTreeCalls)
             assertEquals(1, shutdownRig.jobPort.last().terminateCalls)
             assertEquals(1, shutdownRig.jobPort.last().closeCalls)
-            assertTrue(playback)
+            assertTrue(host.playing)
+            assertEquals(600L, host.playheadMs)
         } finally {
             WorkerTestFixtures.deleteTree(temp)
         }
@@ -526,6 +550,15 @@ class WorkerSupervisorTest {
             val job = assertIs<WorkerSubmitResult.Submitted>(
                 rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(deadlineMonoMs = 1_000_000L))
             )
+            // modelLoaded is only established by the worker's explicit acknowledgement.
+            assertFalse(rig.supervisor.modelLoaded())
+            rig.port.feed(
+                WorkerTestFixtures.controlFrame(
+                    WorkerControl.ModelLoadedAck(WorkerTestFixtures.artifactSha, 3L),
+                    offer.limits,
+                )
+            )
+            assertTrue(rig.supervisor.modelLoaded())
             rig.clock.now = 1_000L
             rig.port.feed(WorkerTestFixtures.controlFrame(WorkerControl.JobAccepted(job.requestId, 0, 3L), offer.limits))
             rig.port.feed(
@@ -549,20 +582,30 @@ class WorkerSupervisorTest {
             assertTrue(rig.supervisor.modelLoaded())
             rig.clock.now = 301_000L
             rig.supervisor.onTick(301_000L)
+            // Unload is pending until the worker acknowledges; modelLoaded stays true until then.
+            assertTrue(rig.supervisor.modelLoaded())
+            assertEquals(WorkerControl.UnloadModel(0L), acceptedFrames(rig, offer.limits).last())
+            rig.port.feed(WorkerTestFixtures.controlFrame(WorkerControl.ModelUnloadedAck(0L), offer.limits))
             assertEquals(WorkerState.IDLE_UNLOADED, rig.supervisor.state())
             assertFalse(rig.supervisor.modelLoaded())
-            assertEquals(WorkerControl.UnloadModel(0L), acceptedFrames(rig, offer.limits).last())
 
             // Next inference reloads the model and prevents idle unload while a job is active.
             val next = assertIs<WorkerSubmitResult.Submitted>(
                 rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(deadlineMonoMs = 1_000_000L))
             )
             assertEquals(WorkerState.READY, rig.supervisor.state())
-            assertTrue(rig.supervisor.modelLoaded())
+            assertFalse(rig.supervisor.modelLoaded(), "model reload must await acknowledgement")
             val recent = acceptedFrames(rig, offer.limits)
             val loadFrame = recent[recent.size - 2]
             assertIs<WorkerControl.LoadModel>(loadFrame)
             assertIs<WorkerControl.SubmitJob>(recent.last())
+            rig.port.feed(
+                WorkerTestFixtures.controlFrame(
+                    WorkerControl.ModelLoadedAck(WorkerTestFixtures.artifactSha, 3L),
+                    offer.limits,
+                )
+            )
+            assertTrue(rig.supervisor.modelLoaded())
             rig.clock.now = 601_000L
             rig.supervisor.onTick(601_000L)
             assertEquals(WorkerState.READY, rig.supervisor.state())
@@ -608,6 +651,10 @@ class WorkerSupervisorTest {
             assertEquals(
                 WorkerProtocolError.EXECUTABLE_INVALID,
                 verifyRejected(WorkerLaunchRequest(temp.resolve("missing.exe").toAbsolutePath().normalize(), null)).error,
+            )
+            assertEquals(
+                WorkerProtocolError.EXECUTABLE_INVALID,
+                verifyRejected(WorkerLaunchRequest(exe.toAbsolutePath().normalize(), null)).error,
             )
             assertEquals(
                 WorkerProtocolError.EXECUTABLE_INVALID,
@@ -704,4 +751,330 @@ class WorkerSupervisorTest {
             WorkerTestFixtures.deleteTree(temp)
         }
     }
+
+    @Test
+    fun stalledWriterLaunchAndStopNeverBlockWatchdogMonitor() {
+        val temp = WorkerTestFixtures.tempFile().parent!!
+        try {
+            // Stalled pipe writer: submit blocks in send outside the monitor; onTick still runs.
+            val rig = rig(temp)
+            val offer = startReady(rig)
+            val sendEntered = CountDownLatch(1)
+            val releaseSend = CountDownLatch(1)
+            val child = rig.port.lastChild()
+            child.beforeSend = {
+                sendEntered.countDown()
+                releaseSend.await()
+            }
+            val writerExecutor = Executors.newFixedThreadPool(2)
+            try {
+                val submitFuture = writerExecutor.submit<WorkerSubmitResult> {
+                    rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(100_000L))
+                }
+                assertTrue(sendEntered.await(2, TimeUnit.SECONDS), "writer should have entered blocked send")
+                val tickFuture = writerExecutor.submit(Runnable { rig.supervisor.onTick(2_000L) })
+                tickFuture.get(2, TimeUnit.SECONDS)
+                assertEquals(WorkerState.READY, rig.supervisor.state())
+                releaseSend.countDown()
+                assertIs<WorkerSubmitResult.Submitted>(submitFuture.get(2, TimeUnit.SECONDS))
+                child.beforeSend = null
+                assertTrue(acceptedFrames(rig, offer.limits).isNotEmpty())
+            } finally {
+                writerExecutor.shutdownNow()
+            }
+
+            // Stalled launch: start blocks in processPort.launch; onTick timeout still progresses.
+            val launchConfig = WorkerSupervisorConfig(
+                handshakeTimeoutMs = 1_000L,
+                maxAutomaticRetries = 0,
+                circuitCooldownMs = 5_000L,
+            )
+            val launchRig = rig(temp.resolve("stalled-launch"), config = launchConfig)
+            val launchEntered = CountDownLatch(1)
+            val releaseLaunch = CountDownLatch(1)
+            launchRig.port.beforeLaunch = {
+                launchEntered.countDown()
+                releaseLaunch.await()
+            }
+            val launchExecutor = Executors.newFixedThreadPool(2)
+            try {
+                val startFuture = launchExecutor.submit<WorkerStartResult> { launchRig.supervisor.start(0L) }
+                assertTrue(launchEntered.await(2, TimeUnit.SECONDS), "launch should have entered blocked port")
+                val tickFuture = launchExecutor.submit(Runnable { launchRig.supervisor.onTick(1_000L) })
+                tickFuture.get(2, TimeUnit.SECONDS)
+                assertEquals(1, launchRig.supervisor.failureCount())
+                assertEquals(WorkerState.CIRCUIT_OPEN, launchRig.supervisor.state())
+                releaseLaunch.countDown()
+                assertIs<WorkerStartResult.Rejected>(startFuture.get(2, TimeUnit.SECONDS))
+                assertTrue(launchRig.port.children.isNotEmpty())
+                assertEquals(1, launchRig.port.lastChild().terminateTreeCalls)
+                assertEquals(1, launchRig.port.lastChild().closeCalls)
+            } finally {
+                launchExecutor.shutdownNow()
+            }
+
+            // Stalled graceful stop: shutdown blocks outside the monitor; tick forces termination.
+            val stopRig = rig(temp.resolve("stalled-stop"))
+            startReady(stopRig)
+            val stopChild = stopRig.port.lastChild()
+            val stopEntered = CountDownLatch(1)
+            val releaseStop = CountDownLatch(1)
+            stopChild.beforeGracefulStop = {
+                stopEntered.countDown()
+                releaseStop.await()
+            }
+            val stopExecutor = Executors.newFixedThreadPool(2)
+            try {
+                val shutdownFuture = stopExecutor.submit(Runnable { stopRig.supervisor.shutdown(0L) })
+                assertTrue(stopEntered.await(2, TimeUnit.SECONDS), "shutdown should be blocked in graceful stop")
+                val tickFuture = stopExecutor.submit(Runnable { stopRig.supervisor.onTick(1_000L) })
+                tickFuture.get(2, TimeUnit.SECONDS)
+                assertEquals(WorkerState.STOPPED, stopRig.supervisor.state())
+                releaseStop.countDown()
+                shutdownFuture.get(2, TimeUnit.SECONDS)
+                assertEquals(1, stopChild.terminateTreeCalls)
+                assertEquals(1, stopChild.closeCalls)
+            } finally {
+                stopExecutor.shutdownNow()
+            }
+        } finally {
+            WorkerTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun continuingProgressCannotExtendJobPastIndependentAbsoluteDeadline() {
+        val temp = WorkerTestFixtures.tempFile().parent!!
+        try {
+            val rig = rig(
+                temp,
+                config = WorkerSupervisorConfig(maxJobDurationMs = 3_000L, heartbeatIntervalMs = 1_000_000L),
+            )
+            val offer = startReady(rig)
+            val submitted = assertIs<WorkerSubmitResult.Submitted>(
+                rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(deadlineMonoMs = 1_000L))
+            )
+            rig.port.feed(WorkerTestFixtures.controlFrame(WorkerControl.JobAccepted(1L, 0, 3L), offer.limits))
+            rig.port.feed(
+                WorkerTestFixtures.controlFrame(
+                    WorkerControl.JobProgress(1L, 0, 7L, 3L, 100, 2_000L),
+                    offer.limits,
+                )
+            )
+            rig.supervisor.onTick(1_500L)
+            assertEquals(WorkerState.READY, rig.supervisor.state())
+            rig.port.feed(
+                WorkerTestFixtures.controlFrame(
+                    WorkerControl.JobProgress(1L, 0, 7L, 3L, 200, 10_000L),
+                    offer.limits,
+                )
+            )
+            rig.supervisor.onTick(2_900L)
+            assertEquals(WorkerState.READY, rig.supervisor.state())
+            rig.supervisor.onTick(3_001L)
+            assertEquals(WorkerState.STOPPING, rig.supervisor.state())
+            assertTrue(rig.supervisor.rejectionCodes().contains(WorkerProtocolError.JOB_DEADLINE_EXPIRED))
+            assertEquals(WorkerJobState.FAILED, assertNotNull(submitted.handle.outcome()).state)
+        } finally {
+            WorkerTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun retainedTensorBudgetEvictsPayloadsWithoutRevertingTerminalState() {
+        val temp = WorkerTestFixtures.tempFile().parent!!
+        try {
+            val rig = rig(
+                temp,
+                config = WorkerSupervisorConfig(maxRetainedTensorBytes = 32L, heartbeatIntervalMs = 1_000_000L),
+            )
+            val offer = startReady(rig)
+            val handles = ArrayList<WorkerJobHandle>()
+            repeat(4) {
+                val submitted = assertIs<WorkerSubmitResult.Submitted>(
+                    rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(100_000L))
+                )
+                handles.add(submitted.handle)
+                rig.port.feed(WorkerTestFixtures.controlFrame(WorkerControl.JobAccepted(submitted.requestId, 0, 3L), offer.limits))
+                rig.port.feed(
+                    WorkerTestFixtures.controlFrame(
+                        WorkerControl.JobResult(submitted.requestId, 0, 7L, 3L, 1L, listOf(1, 2, 4), 32),
+                        offer.limits,
+                    )
+                )
+                rig.port.feed(
+                    WorkerTestFixtures.tensorFrame(
+                        WorkerTensorFrame(submitted.requestId, 0, 7L, 3L, 1L, listOf(1, 2, 4), WorkerTestFixtures.tensorData(listOf(1, 2, 4))),
+                        offer.limits,
+                    )
+                )
+                assertEquals(WorkerJobState.COMPLETED, submitted.handle.state)
+            }
+            assertTrue(rig.supervisor.retainedTensorBytes() <= 32L)
+            val first = assertNotNull(handles.first().outcome())
+            assertEquals(WorkerJobState.COMPLETED, first.state)
+            assertTrue(first.tensorEvicted)
+            assertNull(first.tensor)
+            val last = assertNotNull(handles.last().outcome())
+            assertEquals(WorkerJobState.COMPLETED, last.state)
+            assertNotNull(last.tensor)
+            assertTrue(handles.all { it.state == WorkerJobState.COMPLETED })
+        } finally {
+            WorkerTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun nonceHistoryStaysBoundedAcrossUniqueLaunchesAndAcceptanceInvalidatesOnExit() {
+        val temp = WorkerTestFixtures.tempFile().parent!!
+        try {
+            val bin = temp.resolve("bin")
+            Files.createDirectories(bin)
+            val exe = bin.resolve("xmusic-worker.exe")
+            Files.writeString(exe, "worker-binary")
+            val actualSha = Sha256.hex("worker-binary".toByteArray())
+            val port = FakeProcessPort()
+            val jobPort = FakeJobObjectPort()
+            var nonce = 0
+            val supervisor = WorkerSupervisor(
+                role = WorkerRole.FOCUS_SEPARATION,
+                expectation = WorkerTestFixtures.expectations(),
+                launchRequest = WorkerLaunchRequest(exe.toAbsolutePath().normalize(), actualSha),
+                processPort = port,
+                jobObjectPort = jobPort,
+                clock = FakeWorkerClock(0L),
+                config = WorkerSupervisorConfig(maxAutomaticRetries = 0, circuitCooldownMs = 0L),
+                nonceSource = { "n-${nonce++}" },
+            )
+            assertIs<WorkerStartResult.Started>(supervisor.start(0L))
+            port.crash(1)
+            assertNull(supervisor.accepted(), "accepted handshake evidence must be invalidated on exit")
+            assertFalse(supervisor.modelLoaded())
+            repeat(299) {
+                assertIs<WorkerStartResult.Started>(supervisor.explicitRetry(0L))
+                port.crash(1)
+            }
+            assertEquals(300, port.launches.size)
+            assertEquals(300, port.launches.map { it.nonce }.toSet().size)
+            assertTrue(supervisor.retainedNonceCount() <= 256)
+            assertNull(supervisor.accepted())
+        } finally {
+            WorkerTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun observableHostSurvivesWorkerCrashAndStaleOutputIsRejected() {
+        val temp = WorkerTestFixtures.tempFile().parent!!
+        try {
+            class ObservableHostFake {
+                var playing: Boolean = true
+                var playheadMs: Long = 0L
+                var serviceTicks: Int = 0
+                fun advance(ms: Long) {
+                    playheadMs += ms
+                    serviceTicks++
+                }
+            }
+            val host = ObservableHostFake()
+            val rig = rig(temp)
+            val offer = startReady(rig)
+            val j1 = assertIs<WorkerSubmitResult.Submitted>(
+                rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(100_000L))
+            )
+            host.advance(500L)
+            rig.port.crash(9)
+            assertEquals(WorkerJobState.FAILED, assertNotNull(j1.handle.outcome()).state)
+            assertEquals(WorkerState.RETRY_WAIT, rig.supervisor.state())
+            assertNull(rig.supervisor.accepted())
+            assertFalse(rig.supervisor.modelLoaded())
+            assertTrue(host.playing)
+            assertEquals(500L, host.playheadMs)
+            assertTrue(host.serviceTicks > 0)
+
+            // A stale frame delivered through the crashed child's old listener is ignored.
+            val staleFrame = WorkerTestFixtures.controlFrame(
+                WorkerControl.JobResult(j1.requestId, 0, 7L, 3L, 1L, listOf(1, 2, 4), 32),
+                offer.limits,
+            )
+            rig.port.listener(0).onFrame(staleFrame)
+            assertEquals(500L, host.playheadMs)
+            assertEquals(WorkerState.RETRY_WAIT, rig.supervisor.state())
+            host.advance(250L)
+
+            rig.clock.now = 600L
+            rig.supervisor.onTick(600L)
+            assertEquals(2, rig.supervisor.launchCount())
+            assertEquals(WorkerState.HANDSHAKING, rig.supervisor.state())
+            val newOffer = handshake(rig)
+            assertEquals(WorkerState.READY, rig.supervisor.state())
+            rig.port.listener(0).onFrame(staleFrame)
+            assertEquals(WorkerState.READY, rig.supervisor.state())
+
+            val j2 = assertIs<WorkerSubmitResult.Submitted>(
+                rig.supervisor.submitInference(WorkerTestFixtures.jobSpec(100_000L))
+            )
+            rig.port.feed(WorkerTestFixtures.controlFrame(WorkerControl.JobAccepted(j2.requestId, 0, 3L), newOffer.limits))
+            rig.port.feed(
+                WorkerTestFixtures.controlFrame(
+                    WorkerControl.JobResult(j2.requestId, 0, 99L, 3L, 1L, listOf(1, 2, 4), 32),
+                    newOffer.limits,
+                )
+            )
+            assertEquals(WorkerJobState.FAILED, assertNotNull(j2.handle.outcome()).state)
+            assertTrue(rig.supervisor.rejectionCodes().contains(WorkerProtocolError.STALE_OUTPUT))
+            assertTrue(host.playing)
+            assertEquals(750L, host.playheadMs)
+            assertNotNull(rig.supervisor.accepted())
+        } finally {
+            WorkerTestFixtures.deleteTree(temp)
+        }
+    }
+
+
+    @Test
+    fun focusRoleAcceptsRealMdxTensorAndPublishesSharedInputSlotDescriptor() {
+        val temp = WorkerTestFixtures.tempFile().parent!!
+        try {
+            val rig = rig(temp)
+            val offer = startReady(rig)
+            val submitted = assertIs<WorkerSubmitResult.Submitted>(
+                rig.supervisor.submitInference(
+                    WorkerTestFixtures.jobSpec(deadlineMonoMs = 100_000L, expectedDims = WORKER_MDX_TENSOR_DIMS)
+                )
+            )
+            val submitControl = assertIs<WorkerControl.SubmitJob>(acceptedFrames(rig, offer.limits).last())
+            assertEquals(WORKER_MDX_TENSOR_DIMS, submitControl.expectedDims)
+
+            val pool = WorkerSlotPool(offer.limits)
+            val descriptor = assertNotNull(
+                pool.allocateInputHostOwned(submitted.requestId, 7L, 3L, listOf(1, 2, 4), 32)
+            )
+            assertTrue(pool.transferInputToWorker(descriptor))
+            assertTrue(rig.supervisor.publishInputTensor(descriptor))
+            val inputFrame = assertIs<WorkerControl.InputTensor>(acceptedFrames(rig, offer.limits).last())
+            assertEquals(descriptor, inputFrame.descriptor)
+            rig.port.feed(
+                WorkerTestFixtures.controlFrame(
+                    WorkerControl.SlotAck(
+                        requestId = submitted.requestId,
+                        slot = descriptor.slot,
+                        generation = 3L,
+                        kind = WorkerSlotKind.INPUT,
+                        ownershipToken = descriptor.ownershipToken,
+                        accepted = true,
+                    ),
+                    offer.limits,
+                )
+            )
+            assertEquals(WorkerState.READY, rig.supervisor.state())
+            assertTrue(rig.supervisor.cancelJob(submitted.requestId, "stop"))
+            assertEquals(1, rig.supervisor.pendingCancelAckCount())
+            rig.port.feed(WorkerTestFixtures.controlFrame(WorkerControl.CancelAck(submitted.requestId, 3L), offer.limits))
+            assertEquals(0, rig.supervisor.pendingCancelAckCount())
+        } finally {
+            WorkerTestFixtures.deleteTree(temp)
+        }
+    }
+
 }

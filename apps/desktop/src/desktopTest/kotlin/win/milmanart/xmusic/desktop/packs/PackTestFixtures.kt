@@ -202,4 +202,14 @@ object PackTestFixtures {
 
     fun markerJson(kind: String, packId: String, version: String, manifestSha256: String, txId: String): String =
         """{"kind":"$kind","packId":"$packId","version":"$version","manifestSha256":"$manifestSha256","txId":"$txId"}"""
+
+    val acceptingProbe: PackExecutableProbe = object : PackExecutableProbe {
+        override suspend fun probe(manifest: PackManifest, executable: java.nio.file.Path, sha256: String): PackValidationResult =
+            PackValidationResult(true)
+    }
+
+    fun executableValidator(
+        roles: Set<PackRole> = setOf(PackRole.FOCUS_RUNTIME, PackRole.RTC_WORKER, PackRole.SOLVER),
+        probe: PackExecutableProbe = acceptingProbe,
+    ): PackPostInstallValidator = ExecutablePackValidator(probe, roles)
 }

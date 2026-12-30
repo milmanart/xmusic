@@ -1,13 +1,23 @@
 package win.milmanart.xmusic.desktop.packs
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
+import win.milmanart.xmusic.desktop.workers.WORKER_MDX_TENSOR_DIMS
 import win.milmanart.xmusic.ml.Sha256
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -54,7 +64,8 @@ class PackInstallerTest {
             val (catalog, releases) = newCatalog(signer, built)
             val root = temp.resolve("packs")
             val selection = PackSelectionStore(temp.resolve("profile/selection.json"))
-            val installer = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+            val validator = PackTestFixtures.executableValidator()
+            val installer = PackInstaller(root, catalog, selection, validator = validator, nowProvider = { 2_000L })
             val env = PackTestFixtures.env()
             val progress = ArrayList<PackInstallProgress>()
             val installed = runBlocking {
@@ -87,7 +98,7 @@ class PackInstallerTest {
             assertEquals("worker.exe", entry.fileName.toString())
 
             // Reopen with a fresh installer instance: receipt, signature and files revalidate.
-            val reopened = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+            val reopened = PackInstaller(root, catalog, selection, validator = validator, nowProvider = { 2_000L })
             assertEquals(PackHealth.READY, reopened.revalidate("focus", env).health)
             assertActive(reopened, env, "focus", "1.0.0")
 
@@ -620,7 +631,13 @@ class PackInstallerTest {
             val lease = installer.acquireLease("core")
             assertIs<PackUninstallResult.ScheduledCleanup>(installer.uninstall("core"))
             assertTrue(Files.exists(root.resolve("core/1.0.0/model.onnx")))
-            // Simulate process restart: leases vanish, recovery drains scheduled cleanup.
+            // A simultaneous installer instance shares version lease tracking; it must not drain cleanup.
+            val simultaneous = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+            assertEquals(1, simultaneous.activeLeaseCount("core", "1.0.0"))
+            assertEquals(PackHealth.PENDING_REMOVAL, simultaneous.revalidate("core", env).health)
+            assertTrue(Files.exists(root.resolve("core/1.0.0/model.onnx")))
+            // Simulate actual process restart: in-memory leases vanish and recovery drains scheduled cleanup.
+            PackProcessRegistry.simulateProcessExitForTests(root)
             val reopened = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
             assertTrue(reopened.initialRecovery.completedCleanups.contains("core"), "report=${reopened.initialRecovery}")
             assertFalse(Files.exists(root.resolve("core/1.0.0/model.onnx")))
@@ -654,11 +671,23 @@ class PackInstallerTest {
             val installer = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
             val tx = PackTransactionLock(root)
             runBlocking {
-                tx.withExclusiveLocks(listOf("core")) {
-                    val blocked = installer.install(releases[1], env, consent = true, source = MapPackContentSource(depFiles))
-                    assertEquals(PackFailureCode.LOCKED, assertIs<PackInstallResult.Rejected>(blocked).code)
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val holder = launch {
+                    tx.withExclusiveLocks(listOf("core")) {
+                        entered.complete(Unit)
+                        release.await()
+                    }
                 }
-                val installedCore = installer.install(releases[0], env, consent = true, source = MapPackContentSource(coreFiles))
+                entered.await()
+                val attempted = async(Dispatchers.Default) {
+                    installer.install(releases[0], env, consent = true, source = MapPackContentSource(coreFiles))
+                }
+                yield()
+                assertFalse(attempted.isCompleted, "install must wait for the root transaction coordinator")
+                release.complete(Unit)
+                holder.join()
+                val installedCore = attempted.await()
                 assertIs<PackInstallResult.Installed>(installedCore)
                 val installedApp = installer.install(releases[1], env, consent = true, source = MapPackContentSource(depFiles))
                 assertIs<PackInstallResult.Installed>(installedApp)
@@ -667,4 +696,561 @@ class PackInstallerTest {
             PackTestFixtures.deleteTree(temp)
         }
     }
+
+    @Test
+    fun rootCoordinatorSerializesConcurrentMutationsAtDeterministicBarrier() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("h1-key")
+            val v1Files = linkedMapOf("model.onnx" to "v1".toByteArray())
+            val v2Files = linkedMapOf("model.onnx" to "v2".toByteArray())
+            val v1 = PackTestFixtures.build(id = "core", version = "1.0.0", sequence = 1, files = v1Files, entrypoint = "model.onnx")
+            val v2 = PackTestFixtures.build(id = "core", version = "2.0.0", sequence = 2, files = v2Files, entrypoint = "model.onnx")
+            val (catalog, releases) = newCatalog(signer, v1, v2)
+            val root = temp.resolve("packs")
+            val selection = PackSelectionStore(temp.resolve("selection.json"))
+            val env = PackTestFixtures.env()
+            val installer = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installer.install(releases[0], env, consent = true, source = MapPackContentSource(v1Files)) }
+            )
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val barrier = object : PackTransactionBarriers {
+                override suspend fun beforeActivation(packId: String, version: String) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+            }
+            val blockingInstaller = PackInstaller(root, catalog, selection, barriers = barrier, nowProvider = { 2_000L })
+            runBlocking {
+                val installJob = async(Dispatchers.Default) {
+                    blockingInstaller.install(releases[1], env, consent = true, source = MapPackContentSource(v2Files))
+                }
+                entered.await()
+                val disableJob = async(Dispatchers.Default) { installer.disable("core") }
+                yield()
+                assertFalse(disableJob.isCompleted, "disable must be serialized behind the install transaction")
+                release.complete(Unit)
+                assertIs<PackInstallResult.Installed>(installJob.await())
+                assertTrue(disableJob.await())
+            }
+            assertEquals(PackHealth.DISABLED, installer.revalidate("core", env).health)
+            val choice = assertNotNull(selection.choice("core"))
+            assertFalse(choice.enabled)
+            assertTrue(choice.tombstoned)
+            val activation = assertNotNull(PackActivationCodec.decode(Files.readAllBytes(root.resolve("core/activation.json"))))
+            assertEquals("2.0.0", activation.activeVersion)
+            assertTrue(activation.disabled)
+            assertTrue(activation.tombstoned)
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun cancellationAndGenerationChangeBeforeCommitRollBackCandidate() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("h1-cancel-key")
+            val v1Files = linkedMapOf("model.onnx" to "v1".toByteArray())
+            val v2Files = linkedMapOf("model.onnx" to "v2".toByteArray())
+            val v1 = PackTestFixtures.build(id = "core", version = "1.0.0", sequence = 1, files = v1Files, entrypoint = "model.onnx")
+            val v2 = PackTestFixtures.build(id = "core", version = "2.0.0", sequence = 2, files = v2Files, entrypoint = "model.onnx")
+            val (catalog, releases) = newCatalog(signer, v1, v2)
+            val root = temp.resolve("packs")
+            val selection = PackSelectionStore(temp.resolve("selection.json"))
+            val env = PackTestFixtures.env()
+            val installer = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installer.install(releases[0], env, consent = true, source = MapPackContentSource(v1Files)) }
+            )
+            val entered = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val cancelBarrier = object : PackTransactionBarriers {
+                override suspend fun beforeActivation(packId: String, version: String) {
+                    entered.complete(Unit)
+                    gate.await()
+                }
+            }
+            val cancellingInstaller = PackInstaller(root, catalog, selection, barriers = cancelBarrier, nowProvider = { 2_000L })
+            runBlocking {
+                val job = async(Dispatchers.Default) {
+                    cancellingInstaller.install(releases[1], env, consent = true, source = MapPackContentSource(v2Files))
+                }
+                entered.await()
+                job.cancel()
+                gate.complete(Unit)
+                var cancelled = false
+                try {
+                    job.await()
+                } catch (_: CancellationException) {
+                    cancelled = true
+                }
+                assertTrue(cancelled, "cancelled install must propagate CancellationException")
+            }
+            assertActive(installer, env, "core", "1.0.0")
+            assertFalse(Files.exists(root.resolve("core/2.0.0")))
+            assertFalse(Files.exists(root.resolve("core/receipts/2.0.0.json")))
+            assertNoStagingRemnants(root)
+
+            val tamperBarrier = object : PackTransactionBarriers {
+                override suspend fun beforeActivation(packId: String, version: String) {
+                    val path = root.resolve("core/activation.json")
+                    val current = PackActivationCodec.decode(Files.readAllBytes(path)) ?: return
+                    PackFiles.writeAtomic(path, PackActivationCodec.encode(current.copy(generation = current.generation + 1)))
+                }
+            }
+            val tamperingInstaller = PackInstaller(root, catalog, selection, barriers = tamperBarrier, nowProvider = { 2_000L })
+            val rejected = runBlocking {
+                tamperingInstaller.install(releases[1], env, consent = true, source = MapPackContentSource(v2Files))
+            }
+            assertEquals(PackFailureCode.CONFLICTING_IDENTITY, assertIs<PackInstallResult.Rejected>(rejected).code)
+            assertActive(installer, env, "core", "1.0.0")
+            assertFalse(Files.exists(root.resolve("core/2.0.0")))
+            assertFalse(Files.exists(root.resolve("core/receipts/2.0.0.json")))
+            assertNoStagingRemnants(root)
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun dispatcherMigrationReleasesCoroutineTransactionOwnership() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("h2-key")
+            val files = linkedMapOf("model.onnx" to "migrating".toByteArray())
+            val built = PackTestFixtures.build(id = "core", files = files, entrypoint = "model.onnx")
+            val (catalog, releases) = newCatalog(signer, built)
+            val root = temp.resolve("packs")
+            val selection = PackSelectionStore(temp.resolve("selection.json"))
+            val env = PackTestFixtures.env()
+            val migratingValidator = object : PackPostInstallValidator {
+                override suspend fun validate(manifest: PackManifest, stagedRoot: Path): PackValidationResult =
+                    withContext(Dispatchers.IO) {
+                        yield()
+                        PackValidationResult(true)
+                    }
+            }
+            val installer = PackInstaller(root, catalog, selection, validator = migratingValidator, nowProvider = { 2_000L })
+            val installed = runBlocking {
+                installer.install(releases[0], env, consent = true, source = MapPackContentSource(files))
+            }
+            assertIs<PackInstallResult.Installed>(installed)
+            assertTrue(installer.disable("core"))
+            val enabled = installer.enable("core", env, consent = true, confirmTombstone = true)
+            assertIs<PackEnableResult.Enabled>(enabled)
+            assertActive(installer, env, "core", "1.0.0")
+            assertIs<PackUninstallResult.Removed>(installer.uninstall("core"))
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun catalogAdmissionSequenceFloorAndActivationDigestAreEnforced() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("h3-key")
+            val v1Files = linkedMapOf("model.onnx" to "v1".toByteArray())
+            val v2Files = linkedMapOf("model.onnx" to "v2".toByteArray())
+            val unadmittedFiles = linkedMapOf("model.onnx" to "u".toByteArray())
+            val v1 = PackTestFixtures.build(id = "core", version = "1.0.0", sequence = 1, files = v1Files, entrypoint = "model.onnx")
+            val v2 = PackTestFixtures.build(id = "core", version = "2.0.0", sequence = 2, files = v2Files, entrypoint = "model.onnx")
+            val unadmitted = PackTestFixtures.build(id = "other", version = "1.0.0", sequence = 1, files = unadmittedFiles, entrypoint = "model.onnx")
+            val catalog = VerifiedPackCatalog(PackKeyRing(listOf(signer.trustedKey())))
+            val r1 = signer.release(v1.json)
+            val r2 = signer.release(v2.json)
+            val rUnadmitted = signer.release(unadmitted.json)
+            assertIs<PackAdmissionResult.Accepted>(catalog.admit(r1, 2_000L))
+            assertIs<PackAdmissionResult.Accepted>(catalog.admit(r2, 2_000L))
+            val root = temp.resolve("packs")
+            val selection = PackSelectionStore(temp.resolve("selection.json"))
+            val env = PackTestFixtures.env()
+            val installer = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+
+            val notAdmitted = runBlocking {
+                installer.install(rUnadmitted, env, consent = true, source = MapPackContentSource(unadmittedFiles))
+            }
+            assertEquals(PackFailureCode.UNTRUSTED_KEY, assertIs<PackInstallResult.Rejected>(notAdmitted).code)
+            assertFalse(Files.exists(root.resolve("other")))
+
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installer.install(r1, env, consent = true, source = MapPackContentSource(v1Files)) }
+            )
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installer.install(r2, env, consent = true, source = MapPackContentSource(v2Files)) }
+            )
+            assertActive(installer, env, "core", "2.0.0")
+            val activation = assertNotNull(PackActivationCodec.decode(Files.readAllBytes(root.resolve("core/activation.json"))))
+            assertEquals(2L, activation.highestAcceptedSequence)
+
+            val downgrade = runBlocking {
+                installer.install(r1, env, consent = true, source = MapPackContentSource(v1Files))
+            }
+            assertEquals(PackFailureCode.STALE_RELEASE, assertIs<PackInstallResult.Rejected>(downgrade).code)
+            assertActive(installer, env, "core", "2.0.0")
+
+            val rolledBack = installer.rollback("core", env)
+            assertEquals("1.0.0", assertIs<PackRollbackResult.Activated>(rolledBack).version)
+            assertActive(installer, env, "core", "1.0.0")
+            val afterRollback = assertNotNull(PackActivationCodec.decode(Files.readAllBytes(root.resolve("core/activation.json"))))
+            assertEquals(2L, afterRollback.highestAcceptedSequence, "explicit rollback must not lower accepted sequence floor")
+
+            val path = root.resolve("core/activation.json")
+            val tampered = afterRollback.copy(activeManifestSha256 = "0".repeat(64))
+            PackFiles.writeAtomic(path, PackActivationCodec.encode(tampered))
+            val unavailable = assertIs<PackResolveResult.Unavailable>(installer.resolve("core", env))
+            assertEquals(PackHealth.CORRUPT, unavailable.health)
+            assertEquals(PackHealth.CORRUPT, installer.revalidate("core", env).health)
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun profileAdmissionSeparatesConsentAndPreservesDisabledStateAcrossRollbackAndCompatibility() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("h4-key")
+            val v1Files = linkedMapOf("model.onnx" to "v1".toByteArray())
+            val v2Files = linkedMapOf("model.onnx" to "v2".toByteArray())
+            val v1 = PackTestFixtures.build(
+                id = "core", version = "1.0.0", sequence = 1, appMin = "1.0.0", appMaxExclusive = "4.0.0",
+                files = v1Files, entrypoint = "model.onnx",
+            )
+            val v2 = PackTestFixtures.build(
+                id = "core", version = "2.0.0", sequence = 2, appMin = "2.0.0", appMaxExclusive = "4.0.0",
+                files = v2Files, entrypoint = "model.onnx",
+            )
+            val (catalog, releases) = newCatalog(signer, v1, v2)
+            val root = temp.resolve("packs")
+            val selectionA = PackSelectionStore(temp.resolve("profileA/selection.json"))
+            val selectionB = PackSelectionStore(temp.resolve("profileB/selection.json"))
+            val envOld = PackTestFixtures.env(appVersion = "1.5.0")
+            val envNew = PackTestFixtures.env(appVersion = "2.5.0")
+            val installerA = PackInstaller(root, catalog, selectionA, nowProvider = { 2_000L })
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installerA.install(releases[0], envOld, consent = true, source = MapPackContentSource(v1Files)) }
+            )
+
+            // A second profile sees the machine install but is not admitted until it consents/enables.
+            val installerB = PackInstaller(root, catalog, selectionB, nowProvider = { 2_000L })
+            val deniedB = assertIs<PackResolveResult.Unavailable>(installerB.resolve("core", envOld))
+            assertEquals(PackFailureCode.CONSENT_REQUIRED, deniedB.code)
+            val rowB = PackInventoryService(catalog, installerB, selectionB).inventory(envOld).first { it.id == "core" && it.version == "1.0.0" }
+            assertTrue(rowB.installed)
+            assertFalse(rowB.enabled)
+            assertEquals(PackConsentStatus.NEEDS_CONSENT, rowB.consent)
+            assertIs<PackEnableResult.Enabled>(installerB.enable("core", envOld, consent = true))
+            assertActive(installerB, envOld, "core", "1.0.0")
+
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installerA.install(releases[1], envNew, consent = true, source = MapPackContentSource(v2Files)) }
+            )
+            assertTrue(installerA.disable("core"))
+            val rollback = installerA.rollback("core", envNew)
+            assertEquals("1.0.0", assertIs<PackRollbackResult.Activated>(rollback).version)
+            assertEquals(PackHealth.DISABLED, installerA.revalidate("core", envOld).health)
+            val disabledChoice = assertNotNull(selectionA.choice("core"))
+            assertFalse(disabledChoice.enabled)
+            assertTrue(disabledChoice.tombstoned)
+            val activation = assertNotNull(PackActivationCodec.decode(Files.readAllBytes(root.resolve("core/activation.json"))))
+            assertTrue(activation.disabled)
+            assertTrue(activation.tombstoned)
+
+            assertIs<PackEnableResult.Enabled>(installerA.enable("core", envOld, consent = true, confirmTombstone = true))
+            assertActive(installerA, envOld, "core", "1.0.0")
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installerA.install(releases[1], envNew, consent = true, source = MapPackContentSource(v2Files)) }
+            )
+            assertTrue(installerA.disable("core"))
+            val enforced = installerA.enforceCompatibility(envOld)
+            val switched = enforced.first { it.packId == "core" && it.switchedToVersion == "1.0.0" }
+            assertTrue(switched.disabled, "compatibility fallback must preserve disabled state")
+            assertEquals(PackHealth.DISABLED, installerA.revalidate("core", envOld).health)
+            val afterFallback = assertNotNull(selectionA.choice("core"))
+            assertEquals("1.0.0", afterFallback.selectedVersion)
+            assertFalse(afterFallback.enabled)
+            assertTrue(afterFallback.tombstoned)
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun dependencyClosureIsVerifiedForResolveEnableRollbackCompatibilityAndInventory() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("h5-key")
+            val coreV1Files = linkedMapOf("core.onnx" to "core-v1".toByteArray())
+            val coreV2Files = linkedMapOf("core.onnx" to "core-v2".toByteArray())
+            val appFiles = linkedMapOf("app.onnx" to "app".toByteArray())
+            val coreV1 = PackTestFixtures.build(
+                id = "core", version = "1.0.0", sequence = 1, files = coreV1Files, entrypoint = "core.onnx",
+            )
+            val coreV2 = PackTestFixtures.build(
+                id = "core", version = "2.0.0", sequence = 2, files = coreV2Files, entrypoint = "core.onnx",
+            )
+            val app = PackTestFixtures.build(
+                id = "app", version = "1.0.0", sequence = 1,
+                dependencies = listOf(PackTestFixtures.DepSpec("core", "1.0.0", "2.0.0")),
+                files = appFiles, entrypoint = "app.onnx",
+            )
+            val (catalog, releases) = newCatalog(signer, coreV1, coreV2, app)
+            val root = temp.resolve("packs")
+            val selection = PackSelectionStore(temp.resolve("selection.json"))
+            val env = PackTestFixtures.env()
+            val installer = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+            val inventory = PackInventoryService(catalog, installer, selection)
+
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installer.install(releases[0], env, consent = true, source = MapPackContentSource(coreV1Files)) }
+            )
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installer.install(releases[2], env, consent = true, source = MapPackContentSource(appFiles)) }
+            )
+            assertActive(installer, env, "app", "1.0.0")
+
+            assertTrue(installer.disable("core"))
+            val disabledDep = assertIs<PackResolveResult.Unavailable>(installer.resolve("app", env))
+            assertEquals(PackFailureCode.MISSING_DEPENDENCY, disabledDep.code)
+            assertEquals(PackHealth.DISABLED, installer.revalidate("app", env).health)
+            val disabledView = inventory.inventory(env).first { it.id == "app" && it.version == "1.0.0" }
+            assertFalse(disabledView.enabled)
+            assertTrue(disabledView.health != PackHealth.READY)
+            assertIs<PackEnableResult.Rejected>(installer.enable("app", env, consent = true))
+
+            assertIs<PackEnableResult.Enabled>(installer.enable("core", env, consent = true, confirmTombstone = true))
+            assertActive(installer, env, "app", "1.0.0")
+
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installer.install(releases[1], env, consent = true, source = MapPackContentSource(coreV2Files)) }
+            )
+            assertActive(installer, env, "core", "2.0.0")
+            val incompatibleDep = assertIs<PackResolveResult.Unavailable>(installer.resolve("app", env))
+            assertEquals(PackFailureCode.INCOMPATIBLE_DEPENDENCY, incompatibleDep.code)
+            assertEquals(PackHealth.INCOMPATIBLE, installer.revalidate("app", env).health)
+            val incompatibleView = inventory.inventory(env).first { it.id == "app" && it.version == "1.0.0" }
+            assertEquals(PackHealth.INCOMPATIBLE, incompatibleView.health)
+
+            assertEquals("1.0.0", assertIs<PackRollbackResult.Activated>(installer.rollback("core", env)).version)
+            assertActive(installer, env, "app", "1.0.0")
+            val removed = installer.uninstall("core")
+            assertIs<PackUninstallResult.Removed>(removed)
+            val missingDep = assertIs<PackResolveResult.Unavailable>(installer.resolve("app", env))
+            assertEquals(PackFailureCode.MISSING_DEPENDENCY, missingDep.code)
+            assertEquals(PackHealth.MISSING, inventory.inventory(env).first { it.id == "app" && it.version == "1.0.0" }.health)
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun roleValidatorsArchiveAndAtomicMoveContractsAreEnforced() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("h8-key")
+            val modelFiles = linkedMapOf("model.onnx" to "model-bytes".toByteArray())
+            val runtimeFiles = linkedMapOf("bin/worker.exe" to "worker-bytes".toByteArray())
+            val dataFiles = linkedMapOf("data.bin" to "data".toByteArray())
+            val modelBuilt = PackTestFixtures.build(id = "focus-model", role = "focus-model", files = modelFiles, entrypoint = "model.onnx")
+            val runtimeBuilt = PackTestFixtures.build(id = "focus-runtime", role = "focus-runtime", files = runtimeFiles, entrypoint = "bin/worker.exe")
+            val dataBuilt = PackTestFixtures.build(id = "data-pack", role = "data", version = "1.0.0", sequence = 1, files = dataFiles, entrypoint = "data.bin")
+            val catalog = VerifiedPackCatalog(PackKeyRing(listOf(signer.trustedKey())))
+            val rModel = signer.release(modelBuilt.json)
+            val rRuntime = signer.release(runtimeBuilt.json)
+            val rData = signer.release(dataBuilt.json)
+            for (r in listOf(rModel, rRuntime, rData)) assertIs<PackAdmissionResult.Accepted>(catalog.admit(r, 2_000L))
+            val root = temp.resolve("packs")
+            val selection = PackSelectionStore(temp.resolve("selection.json"))
+            val env = PackTestFixtures.env()
+            val defaultInstaller = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+
+            val unsupportedModel = runBlocking {
+                defaultInstaller.install(rModel, env, consent = true, source = MapPackContentSource(modelFiles))
+            }
+            assertEquals(PackFailureCode.PROBE_FAILED, assertIs<PackInstallResult.Rejected>(unsupportedModel).code)
+            assertFalse(Files.exists(root.resolve("focus-model/1.0.0")))
+
+            val descriptor = PackModelDescriptor(
+                packId = "focus-model",
+                version = "1.0.0",
+                modelSchema = "mdx-v1",
+                entrypoint = "model.onnx",
+                entrypointSha256 = Sha256.hex(modelFiles["model.onnx"]!!),
+                dims = WORKER_MDX_TENSOR_DIMS,
+            )
+            val modelInstaller = PackInstaller(
+                root, catalog, selection,
+                validator = ModelDescriptorPackValidator(descriptor),
+                nowProvider = { 2_000L },
+            )
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { modelInstaller.install(rModel, env, consent = true, source = MapPackContentSource(modelFiles)) }
+            )
+            val wrongRoot = temp.resolve("wrong-model-root")
+            val wrongSelection = PackSelectionStore(temp.resolve("wrong-selection.json"))
+            val wrongDescriptor = PackInstaller(
+                wrongRoot, catalog, wrongSelection,
+                validator = ModelDescriptorPackValidator(descriptor.copy(version = "2.0.0")),
+                nowProvider = { 2_000L },
+            )
+            val wrongModel = runBlocking {
+                wrongDescriptor.install(rModel, env, consent = true, source = MapPackContentSource(modelFiles))
+            }
+            assertEquals(PackFailureCode.PROBE_FAILED, assertIs<PackInstallResult.Rejected>(wrongModel).code)
+            assertFalse(Files.exists(wrongRoot.resolve("focus-model/1.0.0")))
+
+            var probedDigest: String? = null
+            val probe = object : PackExecutableProbe {
+                override suspend fun probe(manifest: PackManifest, executable: Path, sha256: String): PackValidationResult {
+                    probedDigest = sha256
+                    return if (sha256 == Sha256.hex(runtimeFiles["bin/worker.exe"]!!)) PackValidationResult(true)
+                    else PackValidationResult(false, PackFailureCode.PROBE_FAILED, "probe digest mismatch")
+                }
+            }
+            val runtimeInstaller = PackInstaller(
+                root, catalog, selection,
+                validator = PackTestFixtures.executableValidator(probe = probe),
+                nowProvider = { 2_000L },
+            )
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { runtimeInstaller.install(rRuntime, env, consent = true, source = MapPackContentSource(runtimeFiles)) }
+            )
+            assertEquals(Sha256.hex(runtimeFiles["bin/worker.exe"]!!), probedDigest)
+
+            val archive = runBlocking {
+                defaultInstaller.install(rData, env, consent = true, source = DeferredArchivePackContentSource("zip"))
+            }
+            assertEquals(PackFailureCode.UNSUPPORTED_SOURCE, assertIs<PackInstallResult.Rejected>(archive).code)
+            assertFalse(Files.exists(root.resolve("data-pack")))
+
+            var moves = 0
+            val atomicFault = object : PackFaultInjector {
+                override fun beforeAtomicMove(source: Path, target: Path) {
+                    moves++
+                    if (moves == 1) throw AtomicMoveNotSupportedException(source.toString(), target.toString(), "atomic moves unsupported")
+                }
+            }
+            val atomicInstaller = PackInstaller(root, catalog, selection, faults = atomicFault, nowProvider = { 2_000L })
+            val atomicRejected = runBlocking {
+                atomicInstaller.install(rData, env, consent = true, source = MapPackContentSource(dataFiles))
+            }
+            assertEquals(PackFailureCode.IO_ERROR, assertIs<PackInstallResult.Rejected>(atomicRejected).code)
+            assertFalse(Files.exists(root.resolve("data-pack/1.0.0")))
+            assertFalse(Files.exists(root.resolve("data-pack/receipts/1.0.0.json")))
+            assertNoStagingRemnants(root)
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
+    @Test
+    fun failedCleanupRemovalsPersistAndInventoryReportsPending() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("m3-key")
+            val files = linkedMapOf("model.onnx" to "cleanup-model".toByteArray())
+            val built = PackTestFixtures.build(id = "core", files = files, entrypoint = "model.onnx")
+            val (catalog, releases) = newCatalog(signer, built)
+            val root = temp.resolve("packs")
+            val selection = PackSelectionStore(temp.resolve("selection.json"))
+            val env = PackTestFixtures.env()
+            val installer = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+            assertIs<PackInstallResult.Installed>(
+                runBlocking { installer.install(releases[0], env, consent = true, source = MapPackContentSource(files)) }
+            )
+            val target = root.resolve("core/1.0.0/model.onnx")
+            val failing = PackInstaller(
+                root, catalog, selection,
+                faults = object : PackFaultInjector {
+                    override fun beforeDeleteFile(path: Path) {
+                        if (path == target) throw IOException("simulated delete failure")
+                    }
+                },
+                nowProvider = { 2_000L },
+            )
+            val scheduled = failing.uninstall("core")
+            val pending = assertIs<PackUninstallResult.ScheduledCleanup>(scheduled)
+            assertEquals(listOf("1.0.0"), pending.pendingVersions)
+            assertTrue(Files.exists(target))
+            val activation = assertNotNull(PackActivationCodec.decode(Files.readAllBytes(root.resolve("core/activation.json"))))
+            assertTrue(activation.pendingCleanup)
+            assertEquals(listOf("1.0.0"), activation.cleanupVersions)
+            assertEquals(PackHealth.PENDING_REMOVAL, failing.revalidate("core", env).health)
+            val inventory = PackInventoryService(catalog, failing, selection)
+            val row = inventory.inventory(env).first { it.id == "core" && it.version == "1.0.0" }
+            assertEquals(PackHealth.PENDING_REMOVAL, row.health)
+            assertFalse(row.active)
+            assertFalse(row.enabled)
+
+            val recovered = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+            assertTrue(recovered.initialRecovery.completedCleanups.contains("core"), "report=${recovered.initialRecovery}")
+            assertFalse(Files.exists(target))
+            assertEquals(PackHealth.TOMBSTONED, recovered.revalidate("core", env).health)
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
+
+    @Test
+    fun directoryEnumerationBudgetsAndAtomicPublishFaultsLeaveNoPartialState() {
+        val temp = PackTestFixtures.tempDir()
+        try {
+            val signer = PackTestSigner("m2-m6-key")
+            val files = linkedMapOf(
+                "a/one.bin" to "one".toByteArray(),
+                "b/two.bin" to "two".toByteArray(),
+            )
+            val built = PackTestFixtures.build(id = "core", files = files, entrypoint = "a/one.bin")
+            val (catalog, releases) = newCatalog(signer, built)
+            val root = temp.resolve("packs")
+            val selection = PackSelectionStore(temp.resolve("selection.json"))
+            val env = PackTestFixtures.env()
+            val sourceDir = temp.resolve("source")
+            Files.createDirectories(sourceDir.resolve("a"))
+            Files.createDirectories(sourceDir.resolve("b"))
+            Files.writeString(sourceDir.resolve("a/one.bin"), "one")
+            Files.writeString(sourceDir.resolve("b/two.bin"), "two")
+            val installer = PackInstaller(root, catalog, selection, nowProvider = { 2_000L })
+
+            val entryBounded = DirectoryPackContentSource(sourceDir, maxEntries = 1, maxTraversedEntries = 4)
+            val entryRejected = runBlocking {
+                installer.install(releases[0], env, consent = true, source = entryBounded)
+            }
+            assertEquals(PackFailureCode.LIMIT_EXCEEDED, assertIs<PackInstallResult.Rejected>(entryRejected).code)
+            assertFalse(Files.exists(root.resolve("core")))
+
+            val traversalBounded = DirectoryPackContentSource(sourceDir, maxEntries = 2, maxTraversedEntries = 2)
+            val traversalRejected = runBlocking {
+                installer.install(releases[0], env, consent = true, source = traversalBounded)
+            }
+            assertEquals(PackFailureCode.LIMIT_EXCEEDED, assertIs<PackInstallResult.Rejected>(traversalRejected).code)
+            assertFalse(Files.exists(root.resolve("core")))
+
+            var moves = 0
+            val publishFault = object : PackFaultInjector {
+                override fun beforeAtomicMove(source: Path, target: Path) {
+                    moves++
+                    if (moves == 2) {
+                        throw AtomicMoveNotSupportedException(source.toString(), target.toString(), "directory atomic move unsupported")
+                    }
+                }
+            }
+            val publishing = PackInstaller(root, catalog, selection, faults = publishFault, nowProvider = { 2_000L })
+            val publishRejected = runBlocking {
+                publishing.install(releases[0], env, consent = true, source = MapPackContentSource(files))
+            }
+            assertEquals(PackFailureCode.IO_ERROR, assertIs<PackInstallResult.Rejected>(publishRejected).code)
+            assertFalse(Files.exists(root.resolve("core/1.0.0")))
+            assertFalse(Files.exists(root.resolve("core/receipts/1.0.0.json")))
+            assertNoStagingRemnants(root)
+        } finally {
+            PackTestFixtures.deleteTree(temp)
+        }
+    }
+
 }

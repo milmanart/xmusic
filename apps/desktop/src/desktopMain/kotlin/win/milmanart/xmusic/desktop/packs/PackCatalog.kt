@@ -77,6 +77,17 @@ class VerifiedPackCatalog(
         byPack[packId]?.get(version)?.manifest
     }
 
+    /** Returns the admitted release identity for [packId]@[version], or null when not admitted. */
+    fun admitted(packId: String, version: String): PackAdmissionResult.Accepted? = synchronized(lock) {
+        val entry = byPack[packId]?.get(version) ?: return null
+        PackAdmissionResult.Accepted(entry.manifest, entry.keyId, entry.manifestSha256)
+    }
+
+    fun isAdmitted(packId: String, version: String, manifestSha256: String, keyId: String): Boolean = synchronized(lock) {
+        val entry = byPack[packId]?.get(version) ?: return false
+        entry.manifestSha256 == manifestSha256 && entry.keyId == keyId
+    }
+
     fun versions(packId: String): List<PackManifest> = synchronized(lock) {
         byPack[packId]?.values?.map { it.manifest }?.sortedBy { it.releaseSequence } ?: emptyList()
     }

@@ -11,6 +11,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -335,4 +336,85 @@ class WorkerProtocolTest {
         assertTrue(tensorByteCount(emptyList()) == null)
         assertFalse(WorkerLimits.tightened(limits, limits.copy(maxSlots = 1)).maxSlots > 1)
     }
+
+    @Test
+    fun mdxTensorDimensionsSharedSlotsCancelAckAndBuildCompatibilityAreFrozen() {
+        assertEquals(listOf(4, 2560, 256), WORKER_MDX_TENSOR_DIMS)
+        assertEquals(4 * 2560 * 256, WORKER_MDX_TENSOR_FLOATS)
+        assertEquals(10 * 1024 * 1024, WORKER_MDX_TENSOR_BYTES)
+        val focusLimits = WorkerRolePolicy.limitsFor(WorkerRole.FOCUS_SEPARATION)
+        assertEquals(WORKER_MDX_TENSOR_BYTES, focusLimits.maxTensorBytes)
+        assertTrue(focusLimits.maxBinaryFrameBytes > WORKER_MDX_TENSOR_BYTES)
+        assertEquals(WORKER_MDX_TENSOR_BYTES.toLong(), tensorByteCount(WORKER_MDX_TENSOR_DIMS))
+
+        val limits = WorkerLimits()
+        val codec = WorkerCodec(limits)
+        val data = ByteArray(WORKER_MDX_TENSOR_BYTES)
+        val tensor = WorkerTensorFrame(1L, 0, 7L, 3L, 9L, WORKER_MDX_TENSOR_DIMS, data)
+        val encoded = codec.encodeFrame(WorkerFrame.Tensor(tensor))
+        assertTrue(encoded.size > WORKER_MDX_TENSOR_BYTES)
+        val decoded = assertIs<WorkerFrame.Tensor>(codec.decodeFrame(encoded))
+        assertEquals(WORKER_MDX_TENSOR_DIMS, decoded.tensor.dims)
+        assertEquals(WORKER_MDX_TENSOR_BYTES, decoded.tensor.data.size)
+
+        val pool = WorkerSlotPool(limits)
+        val input = assertNotNull(pool.allocateInputHostOwned(1L, 7L, 3L, listOf(1, 2, 4), 32))
+        assertEquals(WorkerSlotOwnership.HOST, pool.owner(input.slot))
+        assertTrue(pool.transferInputToWorker(input))
+        assertEquals(WorkerSlotOwnership.WORKER, pool.owner(input.slot))
+        assertFalse(pool.transferInputToWorker(input), "ownership cannot be transferred twice")
+
+        val inputControl = WorkerControl.InputTensor(input)
+        val inputFrame = codec.encodeFrame(WorkerFrame.Control(inputControl))
+        assertEquals(WorkerFrame.Control(inputControl), codec.decodeFrame(inputFrame))
+        val slotAck = WorkerControl.SlotAck(1L, input.slot, 3L, WorkerSlotKind.INPUT, input.ownershipToken, accepted = true)
+        val ackFrame = codec.encodeFrame(WorkerFrame.Control(slotAck))
+        assertEquals(WorkerFrame.Control(slotAck), codec.decodeFrame(ackFrame))
+        assertTrue(pool.acknowledge(input, WorkerSlotOwnership.WORKER))
+        assertEquals(WorkerSlotOwnership.FREE, pool.owner(input.slot))
+        assertNull(pool.descriptor(input.slot))
+        assertFalse(pool.acknowledge(input, WorkerSlotOwnership.WORKER), "double acknowledgement must be rejected")
+
+        val output = assertNotNull(pool.allocateOutputWorkerOwned(2L, 7L, 3L, listOf(1, 2, 4), 32))
+        assertTrue(pool.offerOutputToHost(output))
+        assertTrue(pool.acknowledge(output, WorkerSlotOwnership.HOST))
+
+        val controls = listOf(
+            WorkerControl.CancelAck(1L, 3L),
+            WorkerControl.ModelLoadedAck(WorkerTestFixtures.artifactSha, 3L),
+            WorkerControl.ModelUnloadedAck(0L),
+            WorkerControl.SlotAck(2L, 1, 3L, WorkerSlotKind.OUTPUT, 77L, accepted = false, error = "rejected"),
+        )
+        for (control in controls) {
+            val frame = WorkerFrame.Control(control)
+            assertEquals(frame, codec.decodeFrame(codec.encodeFrame(frame)))
+        }
+
+        val offer = WorkerTestFixtures.effectiveOffer(WorkerTestFixtures.expectations())
+        val mismatch = WorkerTestFixtures.hello(offer, appBuild = "other-build")
+        assertEquals(
+            WorkerProtocolError.BUILD_MISMATCH,
+            assertIs<WorkerNegotiationResult.Rejected>(WorkerNegotiator.negotiate(offer, mismatch)).error,
+        )
+
+        val accepted = WorkerTestFixtures.accepted(chosenMinor = 2, features = setOf("separate"), limits = offer.limits)
+        val hello = WorkerTestFixtures.hello(offer, minor = 2, limits = offer.limits)
+        assertTrue(WorkerNegotiator.validateAccepted(hello, accepted.copy(chosenMinor = 0)) != null)
+        assertTrue(WorkerNegotiator.validateAccepted(hello, accepted.copy(chosenMinor = 4)) != null)
+        expectError(WorkerProtocolError.UNSUPPORTED_MINOR) {
+            WorkerHandshakeCodec.encodeAccepted(accepted.copy(chosenMinor = 0))
+        }
+        val validAccepted = WorkerHandshakeCodec.encodeAccepted(accepted)
+        val acceptedObj = Json.parseToJsonElement(String(validAccepted, Charsets.UTF_8)) as JsonObject
+        val map = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(acceptedObj)
+        map["chosenMinor"] = JsonPrimitive(0)
+        val zeroAcceptedJson = JsonObject(map).toString().toByteArray(Charsets.UTF_8)
+        expectError(WorkerProtocolError.UNSUPPORTED_MINOR) {
+            WorkerHandshakeCodec.decodeAccepted(zeroAcceptedJson)
+        }
+
+        assertTrue(WorkerRtcProtocol.MAX_PAYLOAD_BYTES <= WorkerRtcProtocol.MAX_FRAME_BYTES)
+        assertEquals(1, WorkerRtcProtocol.FRAME_VERSION)
+    }
+
 }
