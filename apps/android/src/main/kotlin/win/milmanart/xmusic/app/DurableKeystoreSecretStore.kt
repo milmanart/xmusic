@@ -54,7 +54,8 @@ internal fun parseKeystoreEnvelope(packed: String): KeystoreEnvelope? {
  * Durable AndroidKeyStore-backed [DurableSecretStore]:
  * - writes and clears use synchronous `.commit()` and throw when persistence fails;
  * - AES-256-GCM ciphertext is bound to [prefKey] via AAD in the versioned `v2:` envelope, so Connect and YouTube
- *   blobs (and any future purpose) cannot be swapped; legacy `iv:ct` blobs are decrypted once and migrated to `v2:`;
+ *   blobs (and any future purpose) cannot be swapped; legacy `iv:ct` blobs remain readable once and migration to
+ *   `v2:` is best effort (a failed migration leaves the legacy blob for a later attempt);
  * - [clear] failures propagate so callers can persist a pending sign-out marker and tombstone fallback.
  */
 class DurableKeystoreSecretStore internal constructor(

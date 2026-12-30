@@ -9,6 +9,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -59,11 +60,66 @@ import kotlin.test.assertTrue
 class DesktopConnectTest {
     private class MemoryPrefs(initial: Map<String, String> = emptyMap()) : Prefs {
         private val map = LinkedHashMap(initial)
+        var failDurableRemove = false
         @Synchronized override fun get(key: String): String? = map[key]
         @Synchronized override fun put(key: String, value: String?) {
             if (value == null) map.remove(key) else map[key] = value
         }
+        @Synchronized override fun putDurable(key: String, value: String?): Boolean {
+            if (value == null && map[key] == "1" && failDurableRemove) return false
+            return try {
+                put(key, value)
+                get(key) == value
+            } catch (_: Throwable) {
+                false
+            }
+        }
         @Synchronized fun snapshot(): Map<String, String> = LinkedHashMap(map)
+    }
+
+    /** Secret store whose next put blocks deterministically, letting a sign-out race a successful broker auth. */
+    private class BlockingSecretStore(private var value: String? = null) : DesktopSecretStore {
+        override val isPersistent: Boolean = true
+        @Volatile var blockNextPut = false
+        val putEntered = CountDownLatch(1)
+        val releasePut = CountDownLatch(1)
+        val putCalls = AtomicInteger()
+        @Synchronized override fun get(): String? = value
+        @Synchronized override fun put(json: String) {
+            putCalls.incrementAndGet()
+            if (blockNextPut) {
+                blockNextPut = false
+                putEntered.countDown()
+                releasePut.await(15, TimeUnit.SECONDS)
+            }
+            value = json
+        }
+        @Synchronized override fun clear() { value = null }
+        override fun close() = Unit
+    }
+
+    private fun clientFor(
+        broker: DesktopTestBroker,
+        secrets: DesktopSecretStore,
+        prefs: Prefs,
+    ): ConnectClient = ConnectClient(
+        http = HttpClient { install(WebSockets) },
+        secrets = secrets,
+        prefs = prefs,
+        device = { DeviceInfo("pc", "windows", "model", "1.0") },
+        urlProvider = { broker.url() },
+        userAgent = "xMusic/test",
+    )
+
+    private fun syntheticGoogleIdToken(sub: String): String {
+        val payload = buildJsonObject {
+            put("iss", "https://accounts.google.com")
+            put("sub", sub)
+            put("email", "marker@example.test")
+        }.toString()
+        val encodedPayload = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(payload.toByteArray(Charsets.UTF_8))
+        return "e30.$encodedPayload.sig"
     }
 
     private class EphemeralSigner {
@@ -387,6 +443,148 @@ class DesktopConnectTest {
             }
         } finally {
             deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun pairSignOutRacingSuccessfulAuthResponseLeavesFreshClientUnlinked() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs()
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                secrets.blockNextPut = true
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(secrets.putEntered.await(15, TimeUnit.SECONDS), "successful auth must reach credential commit")
+                assertTrue(broker.receivedMessages("auth.pair").isNotEmpty(), "local broker must have answered auth.pair")
+                val signOut = async(Dispatchers.Default) { client.signOut() }
+                // signOut cancels the pending auth result before waiting for the serialized credential lock.
+                val pairResult = withTimeout(10_000) { pair.await() }
+                assertTrue(pairResult.isFailure, "cancelled pairing must fail")
+                secrets.releasePut.countDown()
+                withTimeout(15_000) { signOut.await() }
+
+                assertTrue(secrets.putCalls.get() >= 1, "successful auth response reached the commit path")
+                assertNull(secrets.get(), "sign-out racing a successful auth must leave no persisted credential")
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.signOutPending)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertNull(prefs.get("connect.signout.pending"))
+            } finally {
+                secrets.releasePut.countDown()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "fresh client must not reconstruct a cancelled login")
+                assertFalse(fresh.ui.value.ready)
+                assertNull(secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun googleSignInPersistsSubjectAndManualUnlinkInSerializedCredentialCommit() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = InMemorySecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                val result = client.signInGoogle(syntheticGoogleIdToken("google-sub-marker-1"), "challenge-1")
+                assertTrue(result.isSuccess, "Google auth failed: ${result.exceptionOrNull()}")
+                assertTrue(broker.receivedMessages("auth.google").isNotEmpty())
+                val persisted = assertNotNull(secrets.get())
+                assertTrue("\"google_sub\":\"google-sub-marker-1\"" in persisted)
+                assertNull(prefs.get("connect.manual.unlink"), "Google login clears manual unlink in the same commit")
+                assertTrue(awaitTrue { client.ui.value.linked && client.ui.value.ready })
+            } finally {
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertTrue(fresh.ui.value.linked, "fresh client must reconstruct persisted Google login")
+                val persisted = assertNotNull(secrets.get())
+                assertTrue("\"google_sub\":\"google-sub-marker-1\"" in persisted)
+                fresh.start()
+                assertTrue(awaitTrue { fresh.ui.value.ready }, "reconstructed client should reconnect with saved token")
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun googleSignOutRacingSuccessfulAuthResponseLeavesFreshClientUnlinked() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                secrets.blockNextPut = true
+                val auth = async(Dispatchers.Default) {
+                    client.signInGoogle(syntheticGoogleIdToken("google-sub-race"), "challenge-race")
+                }
+                assertTrue(secrets.putEntered.await(15, TimeUnit.SECONDS), "Google auth must reach credential commit")
+                assertTrue(broker.receivedMessages("auth.google").isNotEmpty())
+                val signOut = async(Dispatchers.Default) { client.signOut() }
+                val authResult = withTimeout(10_000) { auth.await() }
+                assertTrue(authResult.isFailure, "cancelled Google auth must fail")
+                secrets.releasePut.countDown()
+                withTimeout(15_000) { signOut.await() }
+
+                assertTrue(secrets.putCalls.get() >= 1, "successful Google auth response reached the commit path")
+                assertNull(secrets.get(), "sign-out must clear Google credentials committed by the race")
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.signOutPending)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertNull(prefs.get("connect.signout.pending"))
+            } finally {
+                secrets.releasePut.countDown()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "fresh client must not restore cancelled Google login")
+                assertNull(secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun connectLoginPendingMarkerRemovalFailureFailsClosedAndFreshClientRecovers() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = InMemorySecretStore()
+            val prefs = MemoryPrefs()
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                // Simulate a durable pending-clear marker left by a previous failed sign-out.
+                prefs.put("connect.signout.pending", "1")
+                prefs.failDurableRemove = true
+                val result = client.pair("123456")
+                assertTrue(result.isFailure, "login must not report success while the clear marker remains")
+                assertEquals("sign_out_pending", (result.exceptionOrNull() as? ConnectException)?.code)
+                assertFalse(client.ui.value.linked)
+                assertTrue(client.ui.value.signOutPending, "recovery state must stay fail-closed")
+                assertNull(secrets.get(), "newly written credential must be invalidated on marker-removal failure")
+                assertEquals("1", prefs.get("connect.signout.pending"))
+            } finally {
+                prefs.failDurableRemove = false
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked)
+                assertFalse(fresh.ui.value.signOutPending)
+                assertNull(prefs.get("connect.signout.pending"), "fresh start with working prefs finishes marker cleanup")
+            } finally {
+                fresh.close()
+            }
         }
     }
 

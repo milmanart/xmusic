@@ -176,6 +176,7 @@ class DesktopAccountRuntimeTest {
             put("aud", aud)
             put("sub", "user-1")
             put("exp", System.currentTimeMillis() / 1000L + 3600L)
+            put("iat", System.currentTimeMillis() / 1000L)
             put("nonce", nonce)
         }.toString()
         val h = b64url(header.toByteArray(Charsets.UTF_8))

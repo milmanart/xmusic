@@ -223,7 +223,19 @@ class ConnectClient(
     private var lastCapsUpdateAt = 0L
     private var capsUpdateJob: Job? = null
 
-    private class PendingAuth(val id: Long, val msg: JsonObject, val result: CompletableDeferred<Result<Unit>>)
+    private class PendingAuth(
+        val id: Long,
+        val msg: JsonObject,
+        val result: CompletableDeferred<Result<Unit>>,
+        /** Sign-out generation captured when the authentication request was created. */
+        val authEpoch: Long,
+        /** Verified Google subject carried through the same credential commit for `auth.google`. */
+        val googleSub: String? = null,
+        val googleAuth: Boolean = false,
+    ) {
+        @Volatile
+        var cancelled: Boolean = false
+    }
 
     private class PendingRpc(
         val sessionGen: Long,
@@ -243,8 +255,8 @@ class ConnectClient(
             signOutPending = true
             val cleared = clearSecretsWithTombstoneFallback()
             if (cleared) {
-                signOutPending = false
-                clearSignOutPendingMarker()
+                val markerCleared = clearSignOutPendingMarkerIfPresent()
+                signOutPending = !markerCleared
             }
         } else {
             val saved = try {
@@ -482,23 +494,15 @@ class ConnectClient(
         if (tok.isEmpty()) return Result.failure(ConnectException("bad_google_token", "Empty token"))
         if (ch.isEmpty()) return Result.failure(ConnectException("bad_challenge", "Missing challenge"))
         val sub = googleSubFromIdToken(tok)
-        val epoch = withLock { signOutEpoch }
-        return authenticate(buildJsonObject {
-            put("t", "auth.google")
-            put("id_token", tok)
-            put("challenge", ch)
-        }).also { r ->
-            if (r.isSuccess) {
-                val stillCurrent = withLock { signOutEpoch == epoch && deviceToken != null }
-                if (stillCurrent) {
-                    if (sub != null) {
-                        mutate { googleSub = sub }
-                        runCatching { persistGoogleSub(sub) }
-                    }
-                    prefs.put(KEY_MANUAL_UNLINK, null)
-                }
-            }
-        }
+        return authenticate(
+            msg = buildJsonObject {
+                put("t", "auth.google")
+                put("id_token", tok)
+                put("challenge", ch)
+            },
+            googleSub = sub,
+            googleAuth = true,
+        )
     }
 
     /** Local, unverified `sub` from the token payload (comparison only; the broker verifies). */
@@ -550,8 +554,9 @@ class ConnectClient(
 
     /** Unlinks this device (`device.revoke` on itself) and forgets the token. */
     suspend fun signOut() {
-        // An explicit sign-out cancels any in-flight pairing/Google authentication and invalidates its epoch.
-        cancelPendingAuth("signed_out", "Signed out")
+        // An explicit sign-out cancels any in-flight pairing/Google authentication and invalidates its epoch before
+        // any network work, so a broker response racing with this call can never commit credentials.
+        invalidateAuthGenerationForSignOut()
         val me = selfId()
         if (me != null) runCatching { revoke(me) }
         // revoke(self) already cleared credentials when online; clear locally when offline or revoke failed.
@@ -983,10 +988,14 @@ class ConnectClient(
 
     // ---- auth ----------------------------------------------------------------------------------------------------
 
-    private suspend fun authenticate(msg: JsonObject): Result<Unit> {
+    private suspend fun authenticate(
+        msg: JsonObject,
+        googleSub: String? = null,
+        googleAuth: Boolean = false,
+    ): Result<Unit> {
         start()
-        val id = withLock { ++authSeq }
-        val pending = PendingAuth(id, msg, CompletableDeferred())
+        val (id, epoch) = withLock { val nextId = ++authSeq; nextId to signOutEpoch }
+        val pending = PendingAuth(id, msg, CompletableDeferred(), epoch, googleSub, googleAuth)
         val (accepted, replaced) = platformLocked(closeLock) {
             if (closed) {
                 false to null
@@ -1001,8 +1010,12 @@ class ConnectClient(
             replaced.result.complete(Result.failure(ConnectException("superseded", "Superseded by newer auth")))
         }
         if (!started.value) {
-            platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
+            clearPendingAuthReference(pending)
             return Result.failure(ConnectException("disconnected", "Connection closed"))
+        }
+        if (withLock { signOutEpoch != epoch }) {
+            clearPendingAuthReference(pending)
+            return Result.failure(ConnectException("signed_out", "Signed out during authentication"))
         }
         // An open session is closed so the loop reconnects with this auth message (as on the desktop).
         invalidateSyncSession()
@@ -1011,17 +1024,25 @@ class ConnectClient(
         val res = try {
             withTimeoutOrNull(AUTH_WAIT_MS) { pending.result.await() }
         } catch (e: CancellationException) {
-            platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
+            clearPendingAuthReference(pending)
             throw e
         } catch (t: Throwable) {
-            platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
+            clearPendingAuthReference(pending)
             return Result.failure(ConnectException("auth_failed", t::class.simpleName ?: "auth failed"))
         }
         if (res == null) {
-            platformLocked(closeLock) { if (pendingAuth.value === pending) pendingAuth.value = null }
+            clearPendingAuthReference(pending)
             return Result.failure(ConnectException("timeout", "auth timed out"))
         }
         return res
+    }
+
+    private fun clearPendingAuthReference(pending: PendingAuth) {
+        pending.cancelled = true
+        platformLocked(closeLock) {
+            if (pendingAuth.value === pending) pendingAuth.value = null
+            if (activeAuth === pending) activeAuth = null
+        }
     }
 
     // ---- connection loop -----------------------------------------------------------------------------------------
@@ -1052,6 +1073,11 @@ class ConnectClient(
             val url = urlProvider().trim()
             if (url.isEmpty()) {
                 delay(1_000)
+                continue
+            }
+            if (auth != null && withLock { signOutEpoch != auth.authEpoch }) {
+                platformLocked(closeLock) { if (activeAuth === auth) activeAuth = null }
+                failAuth(auth, ConnectException("signed_out", "Signed out during authentication"))
                 continue
             }
 
@@ -1122,8 +1148,11 @@ class ConnectClient(
     }
 
     private suspend fun runSession(url: String, auth: PendingAuth?, token: String?) {
+        val authEpoch = auth?.authEpoch ?: withLock { signOutEpoch }
+        if (auth != null && withLock { signOutEpoch != authEpoch }) {
+            throw ConnectException("signed_out", "Signed out during authentication")
+        }
         val gen = withLock { ++sessionGen }
-        val authEpoch = withLock { signOutEpoch }
         val s = http.webSocketSession {
             url(url)
             // Cloudflare rejects library user agents; the broker wants "xMusic/<version> (<platform>)" (§10).
@@ -1154,12 +1183,23 @@ class ConnectClient(
                         AUTH_TIMEOUT_MS,
                     )
                 }
+                if (auth?.cancelled == true) {
+                    throw ConnectException("cancelled", "Authentication cancelled")
+                }
                 if (withLock { signOutEpoch != authEpoch }) {
                     throw ConnectException("signed_out", "Signed out during authentication")
                 }
                 val newToken = ok.str("device_token") ?: token
                     ?: throw ConnectException("bad_token", "no device token")
-                storeCreds(ok.str("account_id"), ok.str("device_id"), newToken, authEpoch)
+                storeCreds(
+                    account = ok.str("account_id"),
+                    device = ok.str("device_id"),
+                    token = newToken,
+                    expectedSignOutEpoch = authEpoch,
+                    googleSubOverride = auth?.googleSub,
+                    googleAuth = auth?.googleAuth == true,
+                    authPending = auth,
+                )
 
                 val welcome = rpc(
                     helloMessage(
@@ -1170,9 +1210,21 @@ class ConnectClient(
                     ),
                     AUTH_TIMEOUT_MS,
                 )
+                if (auth?.cancelled == true) {
+                    throw ConnectException("cancelled", "Authentication cancelled")
+                }
+                if (withLock { signOutEpoch != authEpoch }) {
+                    throw ConnectException("signed_out", "Signed out during authentication")
+                }
                 applyWelcome(welcome, s, gen)
                 takeoverPending.welcomeApplied()
                 syncClock()
+                if (auth?.cancelled == true) {
+                    throw ConnectException("cancelled", "Authentication cancelled")
+                }
+                if (withLock { signOutEpoch != authEpoch }) {
+                    throw ConnectException("signed_out", "Signed out during authentication")
+                }
                 established.value = true
                 auth?.result?.complete(Result.success(Unit))
 
@@ -1660,20 +1712,28 @@ class ConnectClient(
         device: String?,
         token: String,
         expectedSignOutEpoch: Long? = null,
+        googleSubOverride: String? = null,
+        googleAuth: Boolean = false,
+        authPending: PendingAuth? = null,
     ) {
         // Clear any ticket before credentials are replaced.
         invalidateSyncSession()
         lock.withLock {
+            if (authPending?.cancelled == true) {
+                throw ConnectException("cancelled", "Authentication cancelled")
+            }
             if (expectedSignOutEpoch != null && signOutEpoch != expectedSignOutEpoch) {
                 throw ConnectException("signed_out", "Signed out during authentication")
             }
+            val hadPendingSignOutMarker = prefs.get(signOutPendingKey) == "1"
             val newAccount = account ?: accountId
             val newDevice = device ?: deviceId
+            val newSub = googleSubOverride ?: googleSub
             val payload = buildJsonObject {
                 put("account_id", newAccount)
                 put("device_id", newDevice)
                 put("device_token", token)
-                googleSub?.let { put("google_sub", it) }
+                newSub?.let { put("google_sub", it) }
             }.toString()
             try {
                 secrets.put(payload)
@@ -1682,28 +1742,27 @@ class ConnectClient(
                 notifySecretStoreFailure("write", t)
                 throw t
             }
-            // New credentials were stored: any earlier failed sign-out no longer applies.
+            if (hadPendingSignOutMarker && !clearSignOutPendingMarker()) {
+                // The durable pending-clear marker still shadows the newly written credential. Fail closed:
+                // invalidate the new blob and keep the recovery state explicit so a restart cannot restore it.
+                val clearedNew = runCatching { secrets.clear() }.isSuccess
+                if (!clearedNew) runCatching { secrets.writeTombstone() }
+                signOutPending = true
+                accountId = null
+                deviceId = null
+                deviceToken = null
+                googleSub = null
+                _ui.value = snapshotUi()
+                throw ConnectException("sign_out_pending", "Sign-out marker could not be cleared")
+            }
             signOutPending = false
-            clearSignOutPendingMarker()
             accountId = newAccount
             deviceId = newDevice
             deviceToken = token
+            googleSub = newSub
+            if (googleAuth) runCatching { prefs.put(KEY_MANUAL_UNLINK, null) }
             _ui.value = snapshotUi()
         }
-    }
-
-    private fun persistGoogleSub(sub: String) {
-        val cur = runCatching { secrets.get() }.getOrNull()
-        val obj = cur?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
-        val merged = buildJsonObject {
-            obj?.entries?.forEach { (k, v) -> if (k != "google_sub") put(k, v) }
-            put("google_sub", sub)
-        }
-        runCatching { secrets.put(merged.toString()) }
-            .onFailure {
-                log("secret write failed (${it::class.simpleName ?: "error"})")
-                notifySecretStoreFailure("write", it)
-            }
     }
 
     private fun cancelPendingAuth(code: String, message: String) {
@@ -1715,6 +1774,7 @@ class ConnectClient(
             listOfNotNull(queued, running)
         }
         for (p in pending) {
+            p.cancelled = true
             if (!p.result.isCompleted) {
                 p.result.complete(Result.failure(ConnectException(code, message)))
             }
@@ -1746,25 +1806,43 @@ class ConnectClient(
         return ok
     }
 
+    private fun clearSignOutPendingMarkerIfPresent(): Boolean {
+        if (prefs.get(signOutPendingKey) != "1") return true
+        return clearSignOutPendingMarker()
+    }
+
+    private fun bumpSignOutEpochLocked() {
+        if (signOutEpoch == Long.MAX_VALUE) signOutEpoch = 0L else signOutEpoch += 1
+    }
+
+    private suspend fun invalidateAuthGenerationForSignOut() {
+        cancelPendingAuth("signed_out", "Signed out")
+        lock.withLock { bumpSignOutEpochLocked() }
+    }
+
     private suspend fun clearCreds() {
         cancelPendingAuth("signed_out", "Signed out")
         // Clear any ticket before credentials are removed.
         invalidateSyncSession()
         var closedSession: DefaultClientWebSocketSession? = null
         lock.withLock {
-            if (signOutEpoch == Long.MAX_VALUE) signOutEpoch = 0L else signOutEpoch += 1
+            bumpSignOutEpochLocked()
+            val hadPendingSignOutMarker = prefs.get(signOutPendingKey) == "1"
             // Durable sign-out: if the store cannot delete the persisted token, remember a pending sign-out and
             // proactively tombstone the blob so a restart can never restore the old credential.
             val cleared = clearSecretsWithTombstoneFallback()
-            if (cleared) {
-                clearSignOutPendingMarker()
-            } else {
-                persistSignOutPendingMarker()
+            val markerCleared = when {
+                !cleared -> {
+                    persistSignOutPendingMarker()
+                    false
+                }
+                hadPendingSignOutMarker -> clearSignOutPendingMarker()
+                else -> true
             }
             runCatching { prefs.put(KEY_PROFILE_NAME, null) }
             runCatching { prefs.put(KEY_PROFILE_EMAIL, null) }
             // Do not bump sessionGen mid-session: runSession/teardown own that generation for pending RPC cleanup.
-            signOutPending = !cleared
+            signOutPending = !cleared || !markerCleared
             accountId = null
             deviceId = null
             deviceToken = null
@@ -1775,6 +1853,9 @@ class ConnectClient(
             host = null
             pairCode = null
             pairExpiresTs = null
+            connected = false
+            ready = false
+            error = null
             _state.value = RemoteState()
             _queue.value = RemoteQueue()
             _ui.value = snapshotUi()

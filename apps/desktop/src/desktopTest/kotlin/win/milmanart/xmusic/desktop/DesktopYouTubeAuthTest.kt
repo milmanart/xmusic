@@ -588,9 +588,11 @@ class DesktopYouTubeAuthTest {
     fun reLoginAfterFailedClearDropsPendingMarkerAndSurvivesRestart() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val solver = DesktopJsSolver(denoPath = null)
+        val dir = Files.createTempDirectory("xmusic-ytauth-relogin-")
         try {
+            val prefsFile = dir.resolve("prefs.json")
+            val prefs = FilePrefs(prefsFile)
             val store = FailingClearStore()
-            val prefs = MemoryPrefs()
             val yt = FakeInnerTube()
             val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
             assertTrue(auth.applyCookies("SAPISID=old-sid; __Secure-3PAPISID=old-psid").isSuccess)
@@ -598,18 +600,65 @@ class DesktopYouTubeAuthTest {
             assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
             assertNull(auth.currentCookieHeader())
 
-            // Signed-out user logs into a new account in the same process.
+            // Signed-out user logs into a new account in the same process with durable real prefs.
             val newCookie = "SAPISID=new-sid; __Secure-3PAPISID=new-psid"
             assertTrue(auth.applyCookies(newCookie).isSuccess)
             assertNull(prefs.get(PREF_YOUTUBE_CLEAR_PENDING), "successful login must clear the old pending marker")
+            assertNull(FilePrefs(prefsFile).get(PREF_YOUTUBE_CLEAR_PENDING))
 
             val yt2 = FakeInnerTube()
-            val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = prefs)
+            val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = FilePrefs(prefsFile))
             auth2.restoreOnStart()
             assertTrue(auth2.state.value.signedIn, "new session must survive restart after clearing marker")
             assertEquals(newCookie, yt2.cookieHeader)
         } finally {
             solver.close()
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun reLoginMarkerRemovalFailureEntersRecoveryAndFreshInstanceStaysSignedOut() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val solver = DesktopJsSolver(denoPath = null)
+        val dir = Files.createTempDirectory("xmusic-ytauth-relogin-fail-")
+        try {
+            val prefsFile = dir.resolve("prefs.json")
+            val prefs = FilePrefs(prefsFile)
+            val store = FailingClearStore()
+            val yt = FakeInnerTube()
+            val auth = DesktopYouTubeAuth(yt, store, solver, scope, prefs = prefs)
+            assertTrue(auth.applyCookies("SAPISID=old-sid; __Secure-3PAPISID=old-psid").isSuccess)
+            assertTrue(auth.signOutAll().isFailure)
+            assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+            assertEquals(DESKTOP_SECRET_TOMBSTONE, store.stored)
+            // The secret delete succeeds now, but durable marker removal is still failing on disk.
+            store.failClear = false
+            prefs.writeFailureForTest = { true }
+            val newCookie = "SAPISID=new-sid; __Secure-3PAPISID=new-psid"
+            val result = auth.applyCookies(newCookie)
+            assertTrue(result.isFailure, "login must fail when the old pending marker cannot be durably removed")
+            assertTrue(auth.state.value.recoveryRequired, "explicit recovery state must be reported")
+            assertFalse(auth.state.value.signedIn)
+            assertNull(auth.currentCookieHeader())
+            assertNull(store.stored, "new credential must be rolled back when marker removal fails")
+            assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+            prefs.writeFailureForTest = { false }
+
+            // Fresh application instance on the same real on-disk state stays signed out and retries cleanup.
+            val freshPrefs = FilePrefs(prefsFile)
+            assertEquals("1", freshPrefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+            val yt2 = FakeInnerTube()
+            val auth2 = DesktopYouTubeAuth(yt2, store, solver, scope, prefs = freshPrefs)
+            auth2.restoreOnStart()
+            assertFalse(auth2.state.value.signedIn)
+            assertNull(auth2.currentCookieHeader())
+            assertNull(yt2.cookieHeader)
+            assertNull(store.stored)
+            assertNull(freshPrefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+        } finally {
+            solver.close()
+            deleteRecursively(dir)
         }
     }
 

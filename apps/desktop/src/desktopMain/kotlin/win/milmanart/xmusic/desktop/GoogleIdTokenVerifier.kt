@@ -89,7 +89,8 @@ class HttpGoogleJwksFetcher(
  * - `aud` must contain the expected client id; multiple audiences require `azp == client id`;
  * - `nonce` must match the expected value in constant time;
  * - `exp` is required and enforced with at most 60 seconds of clock skew;
- * - `iat`/`nbf`, when present, must be numeric and not too far in the future;
+ * - `iat` is required (OIDC Core 1.0 §2) and must be numeric and not too far in the future;
+ * - `nbf`, when present, must be numeric and not too far in the future;
  * - `sub` must be non-empty; duplicate top-level claims/header fields are rejected.
  *
  * JWKS documents are cached according to `Cache-Control: max-age`, with a bounded TTL, and any
@@ -184,10 +185,9 @@ class GoogleIdTokenVerifier(
         val nowSeconds = nowMs() / 1000L
         val exp = longValue(payload, "exp") ?: return false
         if (exp < nowSeconds - CLOCK_SKEW_SECONDS) return false
-        if (payload.containsKey("iat")) {
-            val iat = longValue(payload, "iat") ?: return false
-            if (iat > nowSeconds + CLOCK_SKEW_SECONDS) return false
-        }
+        // OIDC Core 1.0 §2 requires iat; missing/non-numeric/future values are rejected.
+        val iat = longValue(payload, "iat") ?: return false
+        if (iat > nowSeconds + CLOCK_SKEW_SECONDS) return false
         if (payload.containsKey("nbf")) {
             val nbf = longValue(payload, "nbf") ?: return false
             if (nbf > nowSeconds + CLOCK_SKEW_SECONDS) return false

@@ -253,7 +253,7 @@ internal class DesktopTestBroker : AutoCloseable {
                     h
                 }
                 val out: Outgoing = when (t) {
-                    "auth.token", "auth.pair" -> Outgoing(
+                    "auth.token", "auth.pair", "auth.google" -> Outgoing(
                         reply = buildJsonObject {
                             if (id != null) put("re", id)
                             put("t", t)

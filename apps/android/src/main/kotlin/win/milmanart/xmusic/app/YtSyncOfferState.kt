@@ -6,7 +6,8 @@ import win.milmanart.xmusic.ui.YtSyncOfferUi
 
 /**
  * Pure sender-side state for one QR session offer (Android parity with desktop `DesktopYtSyncHost`):
- * one request per code, exact sender/SID binding for ACKs, key wipe on expiry/cancel/ACK, allowlisted error UI.
+ * one request per code, exact sender/SID binding for ACKs, key wipe on expiry/cancel/successful ACK (`ok=true`; a
+ * failed ACK keeps the key until retry/cancel/expiry), and allowlisted error UI.
  */
 internal class YtSyncOfferState(
     private val nowMs: () -> Long = { Platform.nowMs() },
@@ -91,7 +92,11 @@ internal class YtSyncOfferState(
             expectedRecipient == request.recipient && sent && !done
     }
 
-    /** Returns true when the ACK was addressed to this offer's current recipient/SID and applied. */
+    /**
+     * Returns true when the ACK was addressed to this offer's current recipient/SID and applied.
+     * `ok=true` retires the offer and wipes the one-time key; `ok=false` only records an allowlisted failure and
+     * keeps the key until retry/cancel/expiry.
+     */
     fun onAck(from: String, sid: String, ok: Boolean, error: String): Boolean {
         val held = offer ?: return false
         if (done || !sent) return false
