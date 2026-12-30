@@ -773,6 +773,7 @@ private fun DesktopApplicationContent(
         val cancelFolderPicker: () -> Unit = remember(graph) {
             {
                 folderPickGeneration.incrementAndGet()
+                graph.invalidateFolderSelection()
                 activeFolderPicker.getAndSet(null)?.cancel()
             }
         }
@@ -833,17 +834,30 @@ private fun DesktopApplicationContent(
                         if (activeFolderPicker.get() == null) {
                             val title = tr("Выбрать папку с музыкой", "Choose music folder")
                             val requestId = folderPickGeneration.incrementAndGet()
+                            val selectionToken = graph.folderSelectionToken()
+                            val expectedGeneration = folderSnapshot.generation
                             val handleRef = AtomicReference<DesktopFolderPickerRequest?>(null)
                             val request = openMusicFolderPicker(title) { picked ->
                                 handleRef.get()?.let { handle ->
                                     activeFolderPicker.compareAndSet(handle, null)
                                 }
-                                if (picked != null && folderPickGeneration.get() == requestId &&
-                                    !graph.shutdownInProgress && !graph.isShutdownFinished
-                                ) {
+                                if (picked != null) {
                                     scope.launch {
                                         withContext(Dispatchers.IO) {
-                                            runCatching { graph.selectMusicFolder(picked) }
+                                            // Re-check and bind at the actual mutation, not only before IO dispatch:
+                                            // the graph validates the token/generation atomically under its command lock.
+                                            if (folderPickGeneration.get() != requestId ||
+                                                graph.shutdownInProgress || graph.isShutdownFinished
+                                            ) {
+                                                return@withContext
+                                            }
+                                            runCatching {
+                                                graph.selectMusicFolder(
+                                                    picked,
+                                                    expectedGeneration = expectedGeneration,
+                                                    selectionToken = selectionToken,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -866,16 +880,27 @@ private fun DesktopApplicationContent(
                 clear = {
                     if (!smoke) {
                         // Disconnect invalidates any outstanding picker request/generation immediately.
+                        val expectedGeneration = folderSnapshot.generation
                         cancelFolderPicker()
-                        scope.launch(Dispatchers.IO) { runCatching { graph.clearMusicFolder() } }
+                        scope.launch(Dispatchers.IO) {
+                            runCatching { graph.clearMusicFolder(expectedGeneration = expectedGeneration) }
+                        }
                     }
                 },
                 rescan = {
-                    if (!smoke) scope.launch(Dispatchers.IO) { runCatching { graph.rescanMusicFolder() } }
+                    if (!smoke) {
+                        val expectedGeneration = folderSnapshot.generation
+                        scope.launch(Dispatchers.IO) {
+                            runCatching { graph.rescanMusicFolder(expectedGeneration = expectedGeneration) }
+                        }
+                    }
                 },
                 setNetworkFallback = { enabled ->
                     if (!smoke) {
-                        scope.launch(Dispatchers.IO) { runCatching { graph.setFolderNetworkFallback(enabled) } }
+                        val expectedGeneration = folderSnapshot.generation
+                        scope.launch(Dispatchers.IO) {
+                            runCatching { graph.setFolderNetworkFallback(enabled, expectedGeneration = expectedGeneration) }
+                        }
                     }
                 },
                 name = folderSnapshot.folder.name,
@@ -884,6 +909,7 @@ private fun DesktopApplicationContent(
                 issue = folderSnapshot.folder.issue,
                 sessionOnly = folderSnapshot.sessionOnly,
                 notice = folderSnapshot.notice,
+                generation = folderSnapshot.generation,
             ),
         )
         val googleSignInCallback: (suspend (String?) -> Result<String>)? = if (

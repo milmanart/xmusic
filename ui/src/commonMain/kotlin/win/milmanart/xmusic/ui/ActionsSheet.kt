@@ -20,6 +20,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -32,6 +34,7 @@ private data class ActionEntry(
     val label: String,
     val icon: ImageVector?,
     val primary: Boolean = false,
+    val enabled: Boolean = true,
     val onClick: () -> Unit,
 )
 
@@ -47,10 +50,15 @@ fun SongActionsSheet(
     onOpenAlbum: (() -> Unit)? = null,
     onDownload: (() -> Unit)? = null,
     onClose: () -> Unit,
+    playbackEnabled: Boolean = true,
 ) {
     val entries = buildList {
-        add(ActionEntry(tr("Добавить в плейлист", "Add to playlist"), XIcons.Next, primary = true) { onPlayNext(); onClose() })
-        add(ActionEntry(tr("В конец очереди", "Add to queue"), XIcons.Queue) { onEnqueue(); onClose() })
+        add(ActionEntry(tr("Добавить в плейлист", "Add to playlist"), XIcons.Next, primary = true, enabled = playbackEnabled) {
+            if (playbackEnabled) { onPlayNext(); onClose() }
+        })
+        add(ActionEntry(tr("В конец очереди", "Add to queue"), XIcons.Queue, enabled = playbackEnabled) {
+            if (playbackEnabled) { onEnqueue(); onClose() }
+        })
         if (onDownload != null) add(ActionEntry(tr("Скачать трек", "Download track"), XIcons.Download) { onDownload(); onClose() })
         if (onCopy != null) add(ActionEntry(tr("Копировать название", "Copy title"), XIcons.Copy) { onCopy(); onClose() })
         if (onOpenArtist != null) add(ActionEntry(tr("Открыть исполнителя", "Open artist"), XIcons.User) { onOpenArtist(); onClose() })
@@ -111,7 +119,7 @@ private fun AdaptiveActionsMenu(
                 Spacer(Modifier.height(12.dp))
                 entries.forEachIndexed { idx, entry ->
                     if (idx > 0) Spacer(Modifier.height(8.dp))
-                    Btn(entry.label, entry.icon, primary = entry.primary, onClick = entry.onClick)
+                    Btn(entry.label, entry.icon, primary = entry.primary, enabled = entry.enabled, onClick = entry.onClick)
                 }
             }
         }
@@ -138,20 +146,28 @@ private fun AdaptiveActionsMenu(
                 Spacer(Modifier.height(6.dp))
                 for (entry in entries) {
                     val rowShape = RoundedCornerShape(12.dp)
+                    val rowTint = if (entry.enabled) {
+                        if (entry.primary) x.primary else x.onSurfaceVariant
+                    } else x.outlineVariant
                     Row(
                         Modifier.fillMaxWidth()
                             .clip(rowShape)
-                            .pressable(.985f, focusShape = rowShape, onClick = entry.onClick)
+                            .then(if (!entry.enabled) Modifier.semantics { disabled() } else Modifier)
+                            .pressable(.985f, enabled = entry.enabled, focusShape = rowShape, onClick = entry.onClick)
                             .padding(horizontal = 10.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (entry.icon != null) {
-                            Icon(entry.icon, null, Modifier.size(18.dp), tint = if (entry.primary) x.primary else x.onSurfaceVariant)
+                            Icon(entry.icon, null, Modifier.size(18.dp), tint = rowTint)
                         }
                         Text(
                             entry.label,
-                            style = t(14, if (entry.primary) FontWeight.SemiBold else FontWeight.Medium, x.onSurface),
+                            style = t(
+                                14,
+                                if (entry.primary) FontWeight.SemiBold else FontWeight.Medium,
+                                if (entry.enabled) x.onSurface else x.outlineVariant,
+                            ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

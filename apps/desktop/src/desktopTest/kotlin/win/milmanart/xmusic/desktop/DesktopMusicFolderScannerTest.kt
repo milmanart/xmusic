@@ -295,7 +295,7 @@ class DesktopMusicFolderScannerTest {
         fs.attributeHandlers[inaccessibleFileKey] = { null }
 
         val index = scanner(fs).indexFolder(root, 1)
-        assertTrue(index.complete, "intentional exclusions do not make the index incomplete")
+        assertFalse(index.complete, "denied directory enumeration must make the index incomplete")
         assertEquals(setOf("good", "nested"), index.matches.keys)
         for (excluded in listOf(
             "hidden", "system", "link", "offline", "recall1", "recall2", "special",
@@ -303,9 +303,9 @@ class DesktopMusicFolderScannerTest {
         )) {
             assertFalse(index.matches.containsKey(excluded), "excluded key leaked: $excluded")
         }
-        assertEquals(FolderMatch.Unique(root.resolve("good.mp3")), scanner(fs).match(index, song("good")))
-        assertEquals(FolderMatch.Unique(root.resolve("okdir/nested.mp3")), scanner(fs).match(index, song("nested")))
-        assertEquals(FolderMatch.Missing, scanner(fs).match(index, song("hidden")))
+        assertEquals(FolderMatch.Incomplete, scanner(fs).match(index, song("good")))
+        assertEquals(FolderMatch.Incomplete, scanner(fs).match(index, song("nested")))
+        assertEquals(FolderMatch.Incomplete, scanner(fs).match(index, song("hidden")))
     }
 
     @Test
@@ -455,6 +455,14 @@ class DesktopMusicFolderScannerTest {
         val subIndex = scanner(subFs).indexFolder(root, 1)
         assertFalse(subIndex.complete)
         assertEquals(FolderMatch.Incomplete, scanner(subFs).match(subIndex, song("wanted")))
+
+        val deniedRootFs = FakeFs(root)
+        deniedRootFs.addFile("wanted.mp3")
+        deniedRootFs.listHandlers[FolderPathPolicy.comparisonText(root)] = { null }
+        val denied = assertFailsWith<FolderException> {
+            scanner(deniedRootFs).indexFolder(root, 1)
+        }
+        assertEquals(SaveIssue.IO, denied.issue, "denied root enumeration fails the scan instead of an empty index")
 
         val failingFs = FakeFs(root)
         failingFs.validateFailure = FolderException(SaveIssue.INVALID)

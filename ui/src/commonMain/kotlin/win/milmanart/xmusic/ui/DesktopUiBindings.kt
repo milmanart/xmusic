@@ -49,6 +49,8 @@ data class DesktopFolderActions(
     val issue: SaveIssue? = null,
     val sessionOnly: Boolean = false,
     val notice: String? = null,
+    /** Root generation this snapshot/control state belongs to; stale commands must not mutate a newer root. */
+    val generation: Long = 0L,
 )
 
 /** Desktop audio settings state: output devices and the 10-band equalizer profile. */

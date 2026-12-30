@@ -5,7 +5,6 @@ import java.awt.GraphicsEnvironment
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.nio.file.Path
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JDialog
 import javax.swing.JFileChooser
 import javax.swing.SwingUtilities
@@ -147,8 +146,13 @@ internal class SwingFolderPickerDialog(
 
 /**
  * Non-blocking Swing directory picker. All dialog work and dismissal run on the EDT via [onEdt]; callers never
- * block an EDT/coroutine dispatcher on invokeAndWait. The active request guard is released only when the dialog
- * actually completes, so an interrupted/cancelled caller can never leave an ownerless modal dialog behind.
+ * block an EDT/coroutine dispatcher on invokeAndWait. Cancellation is atomic with completion: a late approval queued
+ * before dismissal can never deliver a path, and the active request guard is released only when the dialog actually
+ * completes so an interrupted/cancelled caller cannot leave an ownerless modal dialog behind.
+ *
+ * Integration note (Discord async picker consumers, present only on integration branches): keep the same atomic
+ * picker semantics and additionally cancel rejected registrations and validate the consumer generation inside its
+ * mutation lock after the callback (for example Vencord checkout generation at applyChosenVencordCheckout time).
  */
 internal class SwingDesktopFolderPicker(
     private val headless: () -> Boolean = { GraphicsEnvironment.isHeadless() },
@@ -162,30 +166,69 @@ internal class SwingDesktopFolderPicker(
         val title: String,
         val onResult: (Path?) -> Unit,
     ) : DesktopFolderPickerRequest {
-        private val done = AtomicBoolean(false)
-        private val cancelRequested = AtomicBoolean(false)
-        @Volatile var cancelled = false
-        @Volatile var dialog: FolderPickerDialogHandle? = null
+        private val stateLock = Any()
+        private var done = false
+        private var cancelRequested = false
+        private var cancelTaskPosted = false
+        private var dialog: FolderPickerDialogHandle? = null
 
-        override val isActive: Boolean get() = !done.get()
+        override val isActive: Boolean get() = synchronized(stateLock) { !done && !cancelRequested }
+
+        /** True while neither a result nor a cancellation has won the single terminal transition. */
+        fun isOpenForDialog(): Boolean = synchronized(stateLock) { !done && !cancelRequested }
+
+        /**
+         * Atomically settles the single terminal outcome. Once cancellation is requested, an approval callback is
+         * ignored and only [finishCancellation] (after EDT dismissal) may complete with null.
+         */
+        private fun completeTerminal(path: Path?, cancellation: Boolean): Boolean {
+            val callback: (Path?) -> Unit
+            val finalPath: Path?
+            synchronized(stateLock) {
+                if (done) return false
+                if (cancelRequested && !cancellation) return false
+                done = true
+                finalPath = if (cancelRequested || cancellation) null else path
+                callback = onResult
+            }
+            synchronized(lock) { if (active === this) active = null }
+            runCatching { callback(finalPath) }
+            return true
+        }
 
         fun complete(path: Path?) {
-            if (!done.compareAndSet(false, true)) return
-            synchronized(lock) { if (active === this) active = null }
-            runCatching { onResult(path) }
+            completeTerminal(path, cancellation = false)
+        }
+
+        fun finishCancellation() {
+            completeTerminal(null, cancellation = true)
+        }
+
+        /** Registers the dialog unless cancellation already won; a rejected dialog must be dismissed. */
+        fun attachDialog(handle: FolderPickerDialogHandle): Boolean = synchronized(stateLock) {
+            if (done || cancelRequested) return false
+            dialog = handle
+            true
         }
 
         override fun cancel() {
-            if (!cancelRequested.compareAndSet(false, true)) return
-            cancelled = true
+            val postCancel: Boolean
+            synchronized(stateLock) {
+                if (done || cancelRequested) return
+                cancelRequested = true
+                postCancel = !cancelTaskPosted
+                cancelTaskPosted = true
+            }
+            if (!postCancel) return
             try {
                 onEdt {
-                    val handle = dialog
+                    val handle: FolderPickerDialogHandle?
+                    synchronized(stateLock) { handle = dialog }
                     if (handle != null) runCatching { handle.dismiss() }
-                    complete(null)
+                    finishCancellation()
                 }
             } catch (_: Throwable) {
-                complete(null)
+                finishCancellation()
             }
         }
     }
@@ -200,7 +243,7 @@ internal class SwingDesktopFolderPicker(
         }
         try {
             onEdt {
-                if (request.cancelled || !request.isActive) {
+                if (!request.isOpenForDialog()) {
                     request.complete(null)
                     return@onEdt
                 }
@@ -209,8 +252,7 @@ internal class SwingDesktopFolderPicker(
                     request.complete(null)
                     return@onEdt
                 }
-                request.dialog = dialog
-                if (request.cancelled) {
+                if (!request.attachDialog(dialog)) {
                     runCatching { dialog.dismiss() }
                     request.complete(null)
                     return@onEdt

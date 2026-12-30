@@ -494,11 +494,11 @@ internal class WindowsMusicFileAccess(
                 names
             }
         } catch (_: AccessDeniedException) {
-            null
+            throw FolderException(SaveIssue.IO)
         } catch (_: SecurityException) {
-            null
+            throw FolderException(SaveIssue.IO)
         } catch (_: NoSuchFileException) {
-            null
+            throw FolderException(SaveIssue.IO)
         } catch (_: IOException) {
             throw FolderException(SaveIssue.IO)
         }

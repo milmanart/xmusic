@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -15,6 +16,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -368,13 +370,20 @@ class OfflineLibraryUiTest {
         val cache = PageCache().apply { libraryTab = 1 }
         val desktop = desktopBindings()
         try {
-            var showControl by mutableStateOf(true)
+            var mode by mutableStateOf(0)
+            val catalogLive = Song(
+                "catalog-live", "Catalog Live", listOf("Artist"), listOf("UC"), durationMs = 90_000,
+                thumb = "https://offline.invalid/thumb-catalog-live.jpg",
+            )
+            val catalogNext = Song(
+                "catalog-next", "Catalog Next", listOf("Artist"), listOf("UC"), durationMs = 95_000,
+                thumb = "https://offline.invalid/thumb-catalog-next.jpg",
+            )
             setContent {
                 OfflineLibraryTheme {
-                    if (showControl) {
-                        Art("https://offline.invalid/control.jpg", Modifier.size(24.dp), 0.dp)
-                    } else {
-                        CompositionLocalProvider(
+                    when (mode) {
+                        0 -> Art("https://offline.invalid/control.jpg", Modifier.size(24.dp), 0.dp)
+                        1 -> CompositionLocalProvider(
                             LocalChrome provides ChromeState(),
                             LocalWindowLayout provides WindowLayout.EXPANDED,
                             LocalDesktopPlaybackUi provides DesktopPlaybackUi(desktop, openSound = {}),
@@ -396,6 +405,21 @@ class OfflineLibraryUiTest {
                                 )
                             }
                         }
+                        else -> {
+                            val ui by player.ui.collectAsState()
+                            CompositionLocalProvider(
+                                LocalChrome provides ChromeState(),
+                                LocalWindowLayout provides WindowLayout.EXPANDED,
+                                LocalDesktopPlaybackUi provides DesktopPlaybackUi(desktop, openSound = {}),
+                                LocalUriHandler provides object : UriHandler {
+                                    override fun openUri(uri: String) = Unit
+                                },
+                            ) {
+                                Box(Modifier.fillMaxSize()) {
+                                    QueueContent(ui = ui, player = player)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -404,7 +428,7 @@ class OfflineLibraryUiTest {
             runBlocking { delay(150) }
             waitForIdle()
             val baseline = requests.get()
-            runOnUiThread { showControl = false }
+            runOnUiThread { mode = 1 }
             waitForIdle()
             runBlocking { delay(250) }
             waitForIdle()
@@ -424,11 +448,104 @@ class OfflineLibraryUiTest {
             )
             assertTrue(player.ui.value.current?.thumb == null)
             assertEquals(baseline, requests.get(), "downloads-context playback must not fetch artwork")
+
+            // Live queue mutations from the Downloads context keep the context and drop catalog artwork.
+            player.enqueue(catalogLive)
+            waitUntil(timeoutMillis = 5_000) {
+                player.ui.value.queue.any { it.videoId == catalogLive.videoId }
+            }
+            player.playNext(catalogNext)
+            waitUntil(timeoutMillis = 5_000) {
+                player.ui.value.queue.any { it.videoId == catalogNext.videoId }
+            }
+            assertEquals("downloads", player.ui.value.queueContext)
+            assertTrue(
+                player.ui.value.queue.all { it.thumb == null },
+                "mutated downloads queue must carry no remote artwork URLs: ${player.ui.value.queue.map { it.thumb }}",
+            )
+            assertEquals(baseline, requests.get(), "live downloads queue mutations must not fetch artwork")
+
+            // The queue panel itself renders those mutated rows without remote artwork requests.
+            runOnUiThread { mode = 2 }
+            waitForIdle()
+            runBlocking { delay(250) }
+            waitForIdle()
+            onNodeWithText("Catalog Live").assertExists()
+            onNodeWithText("Catalog Next").assertExists()
+            assertEquals(baseline, requests.get(), "queue panel must not request downloads-context artwork")
         } finally {
             SingletonImageLoader.reset()
             countingHttp.close()
             runBlocking { player.shutdown() }
             http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun downloadsContextMenuActionsStartEmptyQueueInDownloadsContextWithoutArtwork() = runBlocking {
+        val alphaWithThumb = alpha.copy(thumb = "https://offline.invalid/thumb-alpha.jpg")
+        suspend fun awaitQueue(player: Player, size: Int) {
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (player.ui.value.queue.size != size && System.nanoTime() < deadline) delay(10)
+            assertEquals(size, player.ui.value.queue.size)
+        }
+        for (usePlayNext in listOf(true, false)) {
+            val http = HttpClient().apply { close() }
+            val player = Player(InnerTube(http), http, OfflineTestEngine(), hostDeviceKind = HostDeviceKind.PC)
+            player.downloads = FakeDownloads(downloadsState())
+            try {
+                if (usePlayNext) player.playNext(alphaWithThumb, context = "downloads")
+                else player.enqueue(alphaWithThumb, context = "downloads")
+                awaitQueue(player, 1)
+                assertEquals("downloads", player.ui.value.queueContext)
+                assertEquals(0, player.ui.value.index)
+                assertTrue(
+                    player.ui.value.queue.single().thumb == null,
+                    "starting playback from Downloads menu must sanitize artwork",
+                )
+            } finally {
+                player.shutdown()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun unavailableSongActionsDisablePlaybackEntries() = runDesktopComposeUiTest(width = 800, height = 600) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            var playNext = 0
+            var enqueue = 0
+            var closed = 0
+            setContent {
+                OfflineLibraryTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides ChromeState(),
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                        LocalUriHandler provides object : UriHandler {
+                            override fun openUri(uri: String) = Unit
+                        },
+                    ) {
+                        SongActionsSheet(
+                            song = alpha,
+                            onPlayNext = { playNext++ },
+                            onEnqueue = { enqueue++ },
+                            playbackEnabled = false,
+                            onClose = { closed++ },
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText("Добавить в плейлист").assertExists().assertIsNotEnabled()
+            onNodeWithText("В конец очереди").assertExists().assertIsNotEnabled()
+            waitForIdle()
+            assertEquals(0, playNext, "disabled Play Next must not commit")
+            assertEquals(0, enqueue, "disabled Enqueue must not commit")
+            assertEquals(0, closed)
+        } finally {
             Lang.set(previous)
         }
     }

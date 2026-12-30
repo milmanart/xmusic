@@ -454,6 +454,13 @@ class DesktopIntegrationOsTest {
         assertEquals(200_000L, state.durationMs, "falls back to the song duration while the stream metadata is empty")
         assertEquals("vid-1", state.videoId)
         assertEquals("https://example.test/thumb.jpg", state.artworkUrl)
+        assertEquals(
+            null,
+            assertNotNull(
+                mediaSessionState(ui.copy(queueContext = "downloads"), Progress(positionMs = 61_900L, durationMs = 0L)),
+            ).artworkUrl,
+            "downloads-context media session must never project remote artwork",
+        )
 
         // Position is clamped to the duration; a paused track reports paused even if the engine flag is stale.
         val clamped = assertNotNull(

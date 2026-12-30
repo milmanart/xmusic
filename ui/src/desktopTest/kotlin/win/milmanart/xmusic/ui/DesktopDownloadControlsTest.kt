@@ -270,6 +270,52 @@ class DesktopDownloadControlsTest {
     }
 
     @Test
+    fun rapidReversalSupersedesPendingRequestInsteadOfSuppressingCommittedSelection() {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            runDesktopComposeUiTest(width = 900, height = 1400) {
+                val fake = newFake()
+                fake.autoApplyMaxBytes = false
+                setContent {
+                    DownloadTestTheme {
+                        Box(Modifier.fillMaxSize()) {
+                            DesktopDownloadSettings(fake, folder = null)
+                        }
+                    }
+                }
+                waitForIdle()
+                onNodeWithTag("smart-preset-1024").performClick()
+                waitForIdle()
+                assertEquals(listOf(1_073_741_824L), fake.maxBytesCalls)
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("500 МиБ")
+
+                // Immediately returning to the still-committed 500 MiB is a reversal, not a no-op: it must
+                // supersede the delayed 1024 MiB request.
+                onNodeWithTag("smart-preset-500").performClick()
+                waitForIdle()
+                assertEquals(listOf(1_073_741_824L, 524_288_000L), fake.maxBytesCalls)
+
+                // Even if the delayed 1024 write lands first, the explicit later 500 write reconciles the UI.
+                fake.mutable.value = fake.mutable.value.copy(maxBytes = 1_073_741_824L)
+                waitForIdle()
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("1 ГиБ")
+                fake.mutable.value = fake.mutable.value.copy(maxBytes = 524_288_000L)
+                waitForIdle()
+                onNodeWithTag("desktop-smart-target-value").assertTextEquals("500 МиБ")
+
+                // With no pending request, clicking the committed preset stays a true no-op.
+                val callsBefore = fake.maxBytesCalls.size
+                onNodeWithTag("smart-preset-500").performClick()
+                waitForIdle()
+                assertEquals(callsBefore, fake.maxBytesCalls.size)
+            }
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
     fun smartToggleWiresDownloadsAndManualCopyIsExplicit() {
         val previous = Lang.current
         Lang.set("ru")

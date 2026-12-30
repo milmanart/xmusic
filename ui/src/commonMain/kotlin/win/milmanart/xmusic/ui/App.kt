@@ -172,6 +172,9 @@ enum class ToastKind { INFO, ERROR }
 
 data class ToastMsg(val id: Long, val text: String, val kind: ToastKind = ToastKind.INFO)
 
+/** Context-menu target with the queue context it was opened from (Downloads menus stay local-only/sanitized). */
+private data class SongActionTarget(val song: Song, val downloadsContext: Boolean = false)
+
 /** Classifies a free-form toast message as error or neutral info so only real errors turn red. */
 internal fun inferToastKind(message: String): ToastKind {
     val lower = message.lowercase()
@@ -380,7 +383,7 @@ fun App(
         var showQrSyncSheet by remember { mutableStateOf(false) }
         var showYtSyncQr by remember { mutableStateOf(false) }
         // Long-press actions of a song or a card.
-        var songActions by remember { mutableStateOf<Song?>(null) }
+        var songActions by remember { mutableStateOf<SongActionTarget?>(null) }
         var tileActions by remember { mutableStateOf<Tile?>(null) }
         var qrAutoLaunch by remember { mutableStateOf(false) }
         fun openDesktopAccount() {
@@ -813,7 +816,7 @@ fun App(
                                             onOpenQueue = { showQueue = true },
                                             onOpenDevices = devicesAction,
                                             focusAvailable = focusSurfaceAllowed,
-                                            onSongContextMenu = { songActions = it },
+                                            onSongContextMenu = { songActions = SongActionTarget(it, ui.queueContext == "downloads") },
                                         )
                                     }
                                 } else null,
@@ -824,7 +827,7 @@ fun App(
                                             player = player,
                                             onOpenArtist = openArtistFromPage,
                                             onCopyText = copyText,
-                                            onSongLongPress = { songActions = it },
+                                            onSongLongPress = { songActions = SongActionTarget(it, ui.queueContext == "downloads") },
                                             onOpenDevices = devicesAction,
                                             onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), false) },
                                             signedIn = accountSignedIn,
@@ -864,7 +867,7 @@ fun App(
                                         updates?.install()
                                     },
                                     onOpenArtist = openArtistFromPage,
-                                    onSongLongPress = { songActions = it },
+                                    onSongLongPress = { songActions = SongActionTarget(it) },
                                     onTileLongPress = { tileActions = it },
                                     homeRec = homeRec,
                                     onRecImpression = onRecImpression,
@@ -887,7 +890,7 @@ fun App(
                                     },
                                 )
                                 Page.SEARCH -> SearchPage(cache, yt, player, ui, ::open, openArtistFromPage,
-                                    { songActions = it }, { tileActions = it },
+                                    { songActions = SongActionTarget(it) }, { tileActions = it },
                                     focusRequest = shortcuts.searchFocusRequest)
                                 Page.LIBRARY -> LibraryPage(
                                     cache = cache,
@@ -906,7 +909,10 @@ fun App(
                                     } else null,
                                     onOpenArtist = openArtistFromPage,
                                     onCandidatesDiscovered = onCandidatesDiscovered,
-                                    onSongLongPress = { songActions = it },
+                                    onSongLongPress = { songActions = SongActionTarget(it) },
+                                    onOfflineSongLongPress = if (desktop?.folder != null) {
+                                        { songActions = SongActionTarget(it, downloadsContext = true) }
+                                    } else null,
                                     onTileLongPress = { tileActions = it },
                                     signInAvailable = signInAllowed,
                                     downloadsEnabled = offlineAllowed,
@@ -1041,10 +1047,10 @@ fun App(
                                     val tile = r.tile ?: return@AnimatedContent
                                     if (tile.kind == Tile.Kind.ARTIST) {
                                         ArtistPage(tile, yt, player, ui, ::leaveCollection, copyText, openArtistFromPage,
-                                            { songActions = it }, ::open, { tileActions = it })
+                                            { songActions = SongActionTarget(it) }, ::open, { tileActions = it })
                                     } else {
                                         CollectionPage(tile, yt, player, ui, openArtistFromPage, r.selectionMeta, onCuratedTracks,
-                                            { songActions = it }, downloadsEnabled = offlineAllowed, onBack = ::leaveCollection)
+                                            { songActions = SongActionTarget(it) }, downloadsEnabled = offlineAllowed, onBack = ::leaveCollection)
                                     }
                                 }
                             }
@@ -1135,7 +1141,7 @@ fun App(
                             focusAvailable = focusSurfaceAllowed,
                             downloadsAvailable = offlineAllowed,
                             capabilities = capSnapshot,
-                            onSongContextMenu = { songActions = it },
+                            onSongContextMenu = { songActions = SongActionTarget(it, ui.queueContext == "downloads") },
                             onAccountSettings = if (desktop != null) ({ openDesktopAccount() }) else null,
                         )
                     } else if (fullPlayerOpen) {
@@ -1163,7 +1169,7 @@ fun App(
                             focusAvailable = focusSurfaceAllowed,
                             downloadsAvailable = offlineAllowed,
                             capabilities = capSnapshot,
-                            onSongContextMenu = { songActions = it },
+                            onSongContextMenu = { songActions = SongActionTarget(it, ui.queueContext == "downloads") },
                             onAccountSettings = if (desktop != null) ({ openDesktopAccount() }) else null,
                         )
                     }
@@ -1181,17 +1187,35 @@ fun App(
                                     .padding(horizontal = 16.dp, vertical = 9.dp))
                         }
                     }
-                    songActions?.let { song ->
+                    songActions?.let { target ->
+                        val song = target.song
+                        val downloadsContext = target.downloadsContext
+                        fun downloadsPlayableNow(id: String): Boolean {
+                            if (id.isBlank()) return false
+                            val state = player.downloads?.state?.value ?: return false
+                            return id !in state.unavailableIds && state.saved.any { it.song.videoId == id }
+                        }
+                        val playbackEnabled = !downloadsContext || downloadsPlayableNow(song.videoId)
                         SongActionsSheet(
                             song = song,
+                            playbackEnabled = playbackEnabled,
                             onPlayNext = {
-                                player.playNext(song)
-                                pushToast(
-                                    tr("Добавлено в плейлист: {t}", "Added to playlist: {t}").replace("{t}", song.title),
-                                    ToastKind.INFO,
-                                )
+                                // Revalidate at commit time: availability may have changed while the menu was open.
+                                if (!downloadsContext || downloadsPlayableNow(song.videoId)) {
+                                    val actionSong = if (downloadsContext) song.copy(thumb = null) else song
+                                    player.playNext(actionSong, context = if (downloadsContext) "downloads" else null)
+                                    pushToast(
+                                        tr("Добавлено в плейлист: {t}", "Added to playlist: {t}").replace("{t}", song.title),
+                                        ToastKind.INFO,
+                                    )
+                                }
                             },
-                            onEnqueue = { player.enqueue(song) },
+                            onEnqueue = {
+                                if (!downloadsContext || downloadsPlayableNow(song.videoId)) {
+                                    val actionSong = if (downloadsContext) song.copy(thumb = null) else song
+                                    player.enqueue(actionSong, context = if (downloadsContext) "downloads" else null)
+                                }
+                            },
                             onDownload = if (offlineAllowed) player.downloads?.let { { it.save(listOf(song)) } } else null,
                             onCopy = copyText?.let { { it(song.title + " — " + song.artistLine) } },
                             onOpenArtist = song.artistIds.firstOrNull { it.isNotBlank() }?.let { id ->
@@ -1216,7 +1240,7 @@ fun App(
                     }
                     // Expanded shows the queue in the side pane; only compact/medium use the modal sheet.
                     if (showQueue && !expandedLayout) QueueSheet(ui, player,
-                        onSongLongPress = { songActions = it },
+                        onSongLongPress = { songActions = SongActionTarget(it, ui.queueContext == "downloads") },
                         onOpenArtist = { id, name ->
                             showQueue = false
                             openCatalog(Tile(Tile.Kind.ARTIST, id, name, "", null), false)

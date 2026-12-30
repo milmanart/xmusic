@@ -173,6 +173,9 @@ class DesktopDownloads internal constructor(
 
     private val ioJob = SupervisorJob()
     private val ioScope = CoroutineScope(ioJob + ioDispatcher)
+    // Folder commands/persistence must never queue behind a blocked transfer on the serialized download worker;
+    // stale folder work is cancelled/ignored by rootGeneration checks instead.
+    private val folderScope = CoroutineScope(ioJob + Dispatchers.IO)
     /** Single mutation owner for db/index transitions and publishing. Never held across scans/reads/transfers. */
     private val lock = Mutex()
     private val handleLock = Any()
@@ -391,7 +394,11 @@ class DesktopDownloads internal constructor(
         block: suspend () -> Unit,
     ): Job {
         val handle = TrackedJob(kind, id, rootGen, smart, smartGen)
-        val job = ioScope.launch(start = CoroutineStart.LAZY) { block() }
+        val scope = when (kind) {
+            JobKind.FOLDER_SCAN, JobKind.FOLDER_CLEAR, JobKind.FOLDER_FALLBACK -> folderScope
+            else -> ioScope
+        }
+        val job = scope.launch(start = CoroutineStart.LAZY) { block() }
         handle.job = job
         job.invokeOnCompletion { synchronized(jobLock) { tracked.remove(handle) } }
         synchronized(jobLock) {
@@ -459,19 +466,22 @@ class DesktopDownloads internal constructor(
         return _initState.value
     }
 
+    /** Monotonic root generation for binding folder commands to the UI-displayed root. */
+    internal val folderGeneration: Long get() = synchronized(handleLock) { rootGeneration }
+
     // ---- folder state / public folder API ---------------------------------------------------------------
 
     /** Selects a new music folder (session-only if [folderSettings] is null). Choosing a folder starts fallback off. */
-    fun selectMusicFolder(root: Path) {
+    fun selectMusicFolder(root: Path): Job? {
         val normalized: Path = try {
             root.toAbsolutePath().normalize()
         } catch (_: Throwable) {
-            return
+            return null
         }
         val gen: Long
         val leftoverParts = ArrayList<Path>()
         synchronized(handleLock) {
-            if (closed || _initState.value == DownloadsInitState.FAILED) return
+            if (closed || _initState.value == DownloadsInitState.FAILED) return null
             rootGeneration++
             gen = rootGeneration
             folderScanJob = null
@@ -495,15 +505,15 @@ class DesktopDownloads internal constructor(
                 it.kind == JobKind.REFRESH_SMART || it.kind == JobKind.FINALIZE_REPLACE
         }
         leftoverParts.forEach { deleteOwnedPart(it) }
-        launchSelectScan(gen, normalized) ?: Unit
+        return launchSelectScan(gen, normalized)
     }
 
     /** Clears the music folder; cached copies stay. A failed settings clear disables scans and surfaces BLOCKED. */
-    fun clearMusicFolder() {
+    fun clearMusicFolder(): Job? {
         val gen: Long
         val leftoverParts = ArrayList<Path>()
         synchronized(handleLock) {
-            if (closed || _initState.value == DownloadsInitState.FAILED) return
+            if (closed || _initState.value == DownloadsInitState.FAILED) return null
             rootGeneration++
             gen = rootGeneration
             folderScanJob = null
@@ -527,8 +537,8 @@ class DesktopDownloads internal constructor(
                 it.kind == JobKind.REFRESH_SMART || it.kind == JobKind.FINALIZE_REPLACE
         }
         leftoverParts.forEach { deleteOwnedPart(it) }
-        val settings = folderSettings ?: return
-        launchTracked(JobKind.FOLDER_CLEAR, rootGen = gen) {
+        val settings = folderSettings ?: return null
+        return launchTracked(JobKind.FOLDER_CLEAR, rootGen = gen) {
             if (closed) return@launchTracked
             val ok = try { settings.clear() } catch (_: Throwable) { false }
             if (!ok || settings.blocked) {
@@ -544,36 +554,40 @@ class DesktopDownloads internal constructor(
     }
 
     /** Deliberate rescan; concurrent scan requests for the same root coalesce into the active scan. */
-    fun rescanMusicFolder() {
+    fun rescanMusicFolder(): Job? {
         var gen = 0L
         var root: Path? = null
         synchronized(handleLock) {
-            if (closed || _initState.value == DownloadsInitState.FAILED) return
-            val current = folderRoot ?: return
-            if (folderBlockedNoNetwork || folderStatus == FolderStatus.BLOCKED) return
+            if (closed || _initState.value == DownloadsInitState.FAILED) return null
+            val current = folderRoot ?: return null
+            if (folderBlockedNoNetwork || folderStatus == FolderStatus.BLOCKED) return null
             val active = folderScanJob
-            if (active != null && active.isActive && folderScanRootGeneration == rootGeneration) return
+            if (active != null && active.isActive && folderScanRootGeneration == rootGeneration) return active
             gen = rootGeneration
             root = current
         }
-        launchPlainScan(gen, root ?: return)
+        return launchPlainScan(gen, root ?: return null)
     }
 
-    /** Explicit hybrid consent for the configured folder (new folders always start disabled). */
-    fun setFolderNetworkFallback(enabled: Boolean) {
+    /**
+     * Explicit hybrid consent for the configured folder (new folders always start disabled). The effective state is
+     * published immediately; a grant stays effective only after its durable write succeeds, while a withdrawal is
+     * fail-closed immediately even if persistence fails.
+     */
+    fun setFolderNetworkFallback(enabled: Boolean): Job? {
         val gen: Long
         val root: Path
         synchronized(handleLock) {
-            if (closed || _initState.value == DownloadsInitState.FAILED) return
-            val current = folderRoot ?: return
-            if (folderBlockedNoNetwork || folderStatus == FolderStatus.BLOCKED) return
+            if (closed || _initState.value == DownloadsInitState.FAILED) return null
+            val current = folderRoot ?: return null
+            if (folderBlockedNoNetwork || folderStatus == FolderStatus.BLOCKED) return null
             root = current
             gen = rootGeneration
             folderNetworkFallback = enabled
             publishFolderStateLocked()
         }
-        val settings = folderSettings ?: return
-        launchTracked(JobKind.FOLDER_FALLBACK, rootGen = gen) {
+        val settings = folderSettings ?: return null
+        return launchTracked(JobKind.FOLDER_FALLBACK, rootGen = gen) {
             if (closed) return@launchTracked
             val stillTarget = synchronized(handleLock) {
                 val current = folderRoot
@@ -581,10 +595,15 @@ class DesktopDownloads internal constructor(
                 else FolderPathPolicy.samePath(current, root)
             }
             if (!stillTarget) return@launchTracked
-            try {
-                settings.save(FolderConfig(root = root, allowNetwork = enabled))
+            val persisted = try {
+                if (enabled) {
+                    settings.save(FolderConfig(root = root, allowNetwork = true))
+                } else {
+                    settings.withdrawNetworkConsent(root)
+                }
             } catch (t: Throwable) {
                 xlog("downloads: folder fallback setting save failed (${t::class.simpleName})")
+                false
             }
             synchronized(handleLock) {
                 val current = folderRoot
@@ -592,7 +611,7 @@ class DesktopDownloads internal constructor(
                     !folderBlockedNoNetwork && folderStatus != FolderStatus.BLOCKED &&
                     FolderPathPolicy.samePath(current, root)
                 ) {
-                    folderNetworkFallback = enabled
+                    folderNetworkFallback = if (enabled) persisted else false
                     publishFolderStateLocked()
                 }
             }
@@ -724,10 +743,14 @@ class DesktopDownloads internal constructor(
     private suspend fun runSelectAndScanJob(gen: Long, requested: Path, scanGen: Long) {
         val settings = folderSettings
         var effectiveRoot = requested
+        var effectiveFallback = false
         if (settings != null) {
-            if (synchronized(handleLock) { closed || rootGeneration != gen }) return
+            val desiredFallback = synchronized(handleLock) {
+                if (closed || rootGeneration != gen) return
+                folderNetworkFallback
+            }
             val saved = try {
-                settings.save(FolderConfig(root = requested, allowNetwork = false))
+                settings.save(FolderConfig(root = requested, allowNetwork = desiredFallback))
             } catch (_: Throwable) {
                 false
             }
@@ -748,11 +771,14 @@ class DesktopDownloads internal constructor(
                     return
                 }
                 effectiveRoot = cfgRoot
+                effectiveFallback = loaded.allowNetwork
             } else if (settings.sessionOnly && cfgRoot != null) {
                 // Protect/write failure permits session-only use; the chosen folder stays active for this process.
                 effectiveRoot = cfgRoot
+                effectiveFallback = desiredFallback && loaded.allowNetwork
             } else if (cfgRoot != null && FolderPathPolicy.samePath(cfgRoot, requested)) {
                 effectiveRoot = cfgRoot
+                effectiveFallback = desiredFallback && loaded.allowNetwork
             } else {
                 failFolderSetup(gen, scanGen, blocked = false, issue = SaveIssue.INVALID, rootOverride = requested)
                 return
@@ -762,7 +788,7 @@ class DesktopDownloads internal constructor(
             if (closed || rootGeneration != gen || folderActiveScanGeneration != scanGen) return
             folderRoot = effectiveRoot
             folderBlockedNoNetwork = false
-            folderNetworkFallback = false
+            folderNetworkFallback = effectiveFallback
             folderDisplayName = sanitizeFolderDisplayName(effectiveRoot)
             folderStatus = FolderStatus.SCANNING
             folderIssue = null
@@ -896,6 +922,7 @@ class DesktopDownloads internal constructor(
         if (pending != null) {
             pending.join()
         }
+        var indexCandidate: Pair<FolderIndex, Path>? = null
         synchronized(handleLock) {
             if (closed) return FolderIndexLookup.Stale
             if (rootGeneration != genAtStart) return FolderIndexLookup.Stale
@@ -903,10 +930,46 @@ class DesktopDownloads internal constructor(
             val root = folderRoot ?: return FolderIndexLookup.NoFolder
             val idx = folderIndex
             if (idx != null && folderIndexRootGeneration == genAtStart) {
+                indexCandidate = idx to root
+            } else {
+                return FolderIndexLookup.Unavailable(folderIssue ?: SaveIssue.INVALID, folderStatus)
+            }
+        }
+        val candidate = indexCandidate ?: return FolderIndexLookup.Unavailable(SaveIssue.INVALID, FolderStatus.UNAVAILABLE)
+        // A fresh cached index may outlive an unplugged/denied root; revalidate before using it.
+        if (!scanner.validateRootAvailability(candidate.second)) {
+            markFolderUnavailable(genAtStart, SaveIssue.IO)
+            return FolderIndexLookup.Unavailable(SaveIssue.IO, FolderStatus.UNAVAILABLE)
+        }
+        synchronized(handleLock) {
+            if (closed) return FolderIndexLookup.Stale
+            if (rootGeneration != genAtStart) return FolderIndexLookup.Stale
+            if (folderBlockedNoNetwork) return FolderIndexLookup.Blocked
+            val root = folderRoot ?: return FolderIndexLookup.NoFolder
+            val idx = folderIndex
+            if (idx === candidate.first && folderIndexRootGeneration == genAtStart) {
                 return FolderIndexLookup.Index(idx, root, folderNetworkFallback)
             }
             return FolderIndexLookup.Unavailable(folderIssue ?: SaveIssue.INVALID, folderStatus)
         }
+    }
+
+    private fun markFolderUnavailable(rootGen: Long, issue: SaveIssue) {
+        synchronized(handleLock) {
+            if (closed || rootGeneration != rootGen) return
+            folderStatus = FolderStatus.UNAVAILABLE
+            folderIssue = issue
+            folderIndex = null
+            folderIndexAtMono = 0L
+            folderIndexRootGeneration = -1L
+            publishFolderStateLocked()
+        }
+    }
+
+    private suspend fun revalidateFolderForFallback(rootGen: Long, root: Path): Boolean {
+        val available = scanner.validateRootAvailability(root)
+        if (!available) markFolderUnavailable(rootGen, SaveIssue.IO)
+        return available
     }
 
     // ---- initialization / recovery --------------------------------------------------------------------------
@@ -2446,6 +2509,9 @@ class DesktopDownloads internal constructor(
                                         setFolderIssue(policy.rootGen, attempt.issue)
                                         return@withLock TrackOutcome.Failed
                                     }
+                                    if (!revalidateFolderForFallback(policy.rootGen, root)) {
+                                        return@withLock TrackOutcome.Failed
+                                    }
                                     setFolderIssue(policy.rootGen, attempt.issue)
                                     val net = routeNetwork(
                                         song = song,
@@ -2469,6 +2535,9 @@ class DesktopDownloads internal constructor(
                                 ) {
                                     return@withLock TrackOutcome.Failed
                                 }
+                                if (!revalidateFolderForFallback(policy.rootGen, root)) {
+                                    return@withLock TrackOutcome.Failed
+                                }
                                 return@withLock routeNetwork(
                                     song = song,
                                     manual = manual,
@@ -2489,6 +2558,9 @@ class DesktopDownloads internal constructor(
                                     nowPolicy.blockedNoNetwork || !nowPolicy.networkFallback ||
                                     !FolderPathPolicy.samePath(configuredRoot, root)
                                 ) {
+                                    return@withLock TrackOutcome.Failed
+                                }
+                                if (!revalidateFolderForFallback(policy.rootGen, root)) {
                                     return@withLock TrackOutcome.Failed
                                 }
                                 return@withLock routeNetwork(

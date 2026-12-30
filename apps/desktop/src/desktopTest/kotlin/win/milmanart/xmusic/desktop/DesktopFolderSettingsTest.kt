@@ -442,6 +442,57 @@ class DesktopFolderSettingsTest {
     }
 
     @Test
+    fun transactionalConsentWriteFailuresInBothDirectionsDoNotLeakAcrossFlushAndRestart() {
+        val base = tempDir("xmusic-folder-tx-")
+        val folder = tempDir("xmusic-folder-tx-music-")
+        try {
+            val prefsFile = base.resolve("profile").resolve("prefs.json")
+            val protector = FakeProtector()
+            val (settings, prefs) = newSettings(base, protector, prefsFile)
+            val canonical = folder.toRealPath()
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            assertEquals("0", prefs.get(DesktopFolderSettings.KEY_NETWORK))
+
+            // Failed grant: durable "0" stays untouched in memory and on disk; later flush/restart stay disabled.
+            prefs.writeFailureForTest = { true }
+            assertFalse(settings.save(FolderConfig(canonical, allowNetwork = true)))
+            assertEquals(FolderSettingsError.WRITE_FAILED, settings.lastError)
+            assertNotNull(settings.notice)
+            assertFalse(settings.sessionOnly, "an already durable root must stay durable across a failed toggle")
+            assertEquals("0", prefs.get(DesktopFolderSettings.KEY_NETWORK))
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            prefs.writeFailureForTest = null
+            assertTrue(prefs.flush())
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertFalse(DesktopFolderSettings(FilePrefs(prefsFile), protector).load().allowNetwork)
+
+            // Successful grant, then failed withdrawal: durable grant remains visible until flush, while the
+            // withdrawal is queued fail-closed and wins after the next successful flush/restart.
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
+            assertEquals("1", prefs.get(DesktopFolderSettings.KEY_NETWORK))
+            prefs.writeFailureForTest = { true }
+            assertFalse(settings.withdrawNetworkConsent(canonical))
+            assertEquals(FolderSettingsError.WRITE_FAILED, settings.lastError)
+            assertNotNull(settings.notice)
+            assertEquals("1", prefs.get(DesktopFolderSettings.KEY_NETWORK), "durable view stays old until flush")
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertTrue(prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK))
+            prefs.writeFailureForTest = null
+            assertTrue(prefs.flush())
+            assertEquals("0", prefs.get(DesktopFolderSettings.KEY_NETWORK))
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            val restarted = DesktopFolderSettings(FilePrefs(prefsFile), protector)
+            val restored = restarted.load()
+            assertEquals(canonical, restored.root)
+            assertFalse(restored.allowNetwork)
+            assertFalse(restored.blocked)
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    @Test
     fun realDpapiRoundTripPersistsProtectedCanonicalPath() {
         if (DesktopOs.current() != DesktopOs.WINDOWS) return
         val base = tempDir("xmusic-folder-settings-")

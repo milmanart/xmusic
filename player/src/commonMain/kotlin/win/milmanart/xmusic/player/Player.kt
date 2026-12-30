@@ -296,6 +296,10 @@ class Player(
     private var warmKey: WarmKey? = null
     private var warmAtMs = 0L
 
+    /** Downloads-context queues never carry remote artwork URLs (UI rows, queue panel, media session included). */
+    private fun sanitizeForQueueContext(songs: List<Song>, context: String?): List<Song> =
+        if (normalizeQueueContext(context) == "downloads") songs.map { it.copy(thumb = null) } else songs
+
     private fun clearWarm() {
         val old = platformLocked(warmLock) {
             val j = warmJob
@@ -973,7 +977,8 @@ class Player(
         val buffering = playing && (st.buffering || u.load == Load.Resolving || u.load is Load.Ad)
         val metadata = if (c.supportsPlaybackMetadata) playbackMetadata(u) else null
         val context = remoteQueueContext()
-        val window = connectQueueWindow(u.queue, u.index, publishedWindowStart, context)
+        val publishedQueue = if (context == "downloads") u.queue.map { it.copy(thumb = null) } else u.queue
+        val window = connectQueueWindow(publishedQueue, u.index, publishedWindowStart, context)
         val patch = buildJsonObject {
             put("track_id", u.current?.videoId)
             put("index", u.index - window.start)
@@ -1221,7 +1226,15 @@ class Player(
                     chosen.videoId, chosen.title, chosen.durationMs, ChoiceOrigin.PHONE_TO_PC, selection, remoteConfirmed = false,
                 )
             }
-            sendSetQueue(c, songs, index, 0, play = true, context = normalizedContext, onUnavailable = { playHere(true) })
+            sendSetQueue(
+                c,
+                sanitizeForQueueContext(songs, normalizedContext),
+                index,
+                0,
+                play = true,
+                context = normalizedContext,
+                onUnavailable = { playHere(true) },
+            )
         } else {
             playHere(true)
         }
@@ -1423,7 +1436,7 @@ class Player(
         scope.launch { if (isIntentCurrent(intent)) jumpNow(index) }
     }
 
-    fun enqueue(song: Song) {
+    fun enqueue(song: Song, context: String? = null) {
         if (closed) return
         Telemetry.log(
             "queue_enqueue",
@@ -1436,19 +1449,25 @@ class Player(
                 put("remoteActive", connect?.ui?.value?.remoteActive == true)
             },
         )
+        val requestedContext = normalizeQueueContext(context)
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
+            val outgoing = if (requestedContext == "downloads" || _ui.value.queueContext == "downloads") {
+                song.copy(thumb = null)
+            } else song
             c.sendCmd("enqueue", buildJsonObject {
-                put("item", connectJson.encodeToJsonElement(Song.serializer(), song))
+                put("item", connectJson.encodeToJsonElement(Song.serializer(), outgoing))
             })
             return
         }
         noteOfflineAction()
         scope.launch {
             val u = _ui.value
-            if (u.queue.isEmpty()) setQueue(listOf(song), 0, context = u.queueContext)
+            val inDownloads = requestedContext == "downloads" || u.queueContext == "downloads"
+            val item = if (inDownloads) song.copy(thumb = null) else song
+            if (u.queue.isEmpty()) setQueue(listOf(item), 0, context = requestedContext ?: u.queueContext)
             else {
-                val q = u.queue + song
+                val q = u.queue + item
                 _ui.update { it.copy(queue = q) }
                 invalidateObsoletePreload(q, u.index)
                 publishState()
@@ -1463,7 +1482,7 @@ class Player(
     private var nextInsertAt: Int? = null
     private var nextInsertTrackId: String? = null
 
-    fun playNext(song: Song) {
+    fun playNext(song: Song, context: String? = null) {
         if (closed) return
         Telemetry.log(
             "queue_play_next",
@@ -1477,28 +1496,34 @@ class Player(
                 put("remoteActive", connect?.ui?.value?.remoteActive == true)
             },
         )
+        val requestedContext = normalizeQueueContext(context)
         val c = connect
         if (c != null && c.ui.value.remoteActive) {
+            val outgoing = if (requestedContext == "downloads" || _ui.value.queueContext == "downloads") {
+                song.copy(thumb = null)
+            } else song
             c.sendCmd("play_next", buildJsonObject {
-                put("item", connectJson.encodeToJsonElement(Song.serializer(), song))
+                put("item", connectJson.encodeToJsonElement(Song.serializer(), outgoing))
             })
             return
         }
         noteOfflineAction()
-        scope.launch { insertPlayNextLocal(song) }
+        scope.launch { insertPlayNextLocal(song, requestedContext) }
     }
 
     /** Inserts [song] into the FIFO play-next cursor: the first goes after the current track, later ones after those. */
-    private fun insertPlayNextLocal(song: Song) {
+    private fun insertPlayNextLocal(song: Song, requestedContext: String? = null) {
         val u = _ui.value
+        val inDownloads = requestedContext == "downloads" || u.queueContext == "downloads"
+        val item = if (inDownloads) song.copy(thumb = null) else song
         if (u.queue.isEmpty()) {
-            setQueue(listOf(song), 0, context = u.queueContext)
+            setQueue(listOf(item), 0, context = requestedContext ?: u.queueContext)
             return
         }
         val trackId = u.current?.videoId
         val at = nextInsertAt?.takeIf { nextInsertTrackId == trackId && it in 0..u.queue.size }
             ?: (u.index + 1).coerceIn(0, u.queue.size)
-        val q = u.queue.toMutableList().apply { add(at, song) }
+        val q = u.queue.toMutableList().apply { add(at, item) }
         val newIndex = if (at <= u.index) u.index + 1 else u.index
         _ui.update { it.copy(queue = q, index = newIndex) }
         nextInsertAt = at + 1
@@ -1930,13 +1955,14 @@ class Player(
         queueGeneration += 1
         recovery = RecoveryState()
         if (normalizedContext == "downloads") clearWarm()
-        val i = index.coerceIn(0, songs.lastIndex)
+        val queueSongs = sanitizeForQueueContext(songs, normalizedContext)
+        val i = index.coerceIn(0, queueSongs.lastIndex)
         _ui.update {
-            it.copy(queue = songs, index = i, queueContext = normalizedContext, wantPlay = false, playing = false,
+            it.copy(queue = queueSongs, index = i, queueContext = normalizedContext, wantPlay = false, playing = false,
                 load = Load.Idle, badge = null, premium = false, details = null, focusBadge = null, vocalReady = false)
         }
         _progress.update {
-            Progress(positionMs = posMs, durationMs = songs[i].durationMs, seekRevision = it.seekRevision + 1,
+            Progress(positionMs = posMs, durationMs = queueSongs[i].durationMs, seekRevision = it.seekRevision + 1,
                 atMs = Platform.monoMs())
         }
     }
@@ -1973,11 +1999,12 @@ class Player(
             return
         }
         val normalizedContext = normalizeQueueContext(context)
+        val queueSongs = sanitizeForQueueContext(songs, normalizedContext)
         bumpRadioGeneration()
         if (normalizedContext == "downloads") clearWarm()
-        _ui.update { it.copy(queue = songs, index = index, queueContext = normalizedContext) }
+        _ui.update { it.copy(queue = queueSongs, index = index.coerceIn(0, queueSongs.lastIndex), queueContext = normalizedContext) }
         dropNext()
-        startAt(index, posMs, autoplay)
+        startAt(index.coerceIn(0, queueSongs.lastIndex), posMs, autoplay)
     }
 
     private fun seekPosition(ms: Long): Long {
@@ -3019,7 +3046,8 @@ class Player(
     private fun appendRadioSongs(old: PlayerUi, add: List<Song>) {
         if (add.isEmpty()) return
         if (old.index !in old.queue.indices) return
-        val combined = old.queue + add
+        val safeAdd = if (old.queueContext == "downloads") add.map { it.copy(thumb = null) } else add
+        val combined = old.queue + safeAdd
         val (queue, index) = trimPlayed(combined, old.index, RADIO_KEEP_PLAYED)
         val drop = old.index - index
         if (drop > 0) {
@@ -3454,13 +3482,14 @@ class Player(
             return true
         }
         val u = _ui.value
+        val item = if (u.queueContext == "downloads") song.copy(thumb = null) else song
         if (u.queue.isEmpty()) {
-            setQueue(listOf(song), 0, context = u.queueContext)
+            setQueue(listOf(item), 0, context = u.queueContext)
             return true
         }
         val q = u.queue.toMutableList()
         val at = q.size
-        q.add(at, song)
+        q.add(at, item)
         _ui.update { it.copy(queue = q) }
         if (at == u.index + 1) dropNext()
         invalidateObsoletePreload(q, u.index)
@@ -3587,7 +3616,8 @@ class Player(
         val keepFocus = takeOverKeepsFocus
         takeOverKeepsFocus = false
         val focusOn = if (offload == null) false else if (keepFocus) vocalOff else state.vocalOff
-        _ui.update { it.copy(queue = items, index = idx, queueContext = context, remoteDevice = null, badge = null,
+        val queueItems = sanitizeForQueueContext(items, context)
+        _ui.update { it.copy(queue = queueItems, index = idx, queueContext = context, remoteDevice = null, badge = null,
             premium = false, details = null, focusBadge = null, vocalOff = focusOn, vocalReady = false,
             repeat = rep, shuffle = state.shuffle, volume = volume) }
         if (!keepFocus) setVocalMode(focusOn, publish = false)
@@ -3946,8 +3976,9 @@ class Player(
                 incomingVolume
             } else pending.target
         } ?: incomingVolume
+        val displayItems = sanitizeForQueueContext(items, remoteContext)
         val next = shown.copy(
-            queue = items,
+            queue = displayItems,
             index = idx,
             queueContext = remoteContext,
             playing = st.isPlaying,

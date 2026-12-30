@@ -83,7 +83,7 @@ fun NowPlayingPane(
     onAccountSettings: (() -> Unit)? = null,
 ) {
     val x = LocalX.current
-    val song = ui.current
+    val song = ui.current?.let { if (ui.queueContext == "downloads") it.copy(thumb = null) else it }
     val translationEnabled = capabilityIsUsable(capabilities, FeatureKey.SUBTITLE_TRANSLATION)
     // Same contract as ExpandedPlayer: real platform support is the base, a supplied snapshot can only hide it.
     val videoEnabled = trackVideoAvailable && capabilityIsUsable(capabilities, FeatureKey.TRACK_VIDEO)
