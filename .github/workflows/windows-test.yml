@@ -184,8 +184,8 @@ jobs:
           $emptyNative = Join-Path $env:RUNNER_TEMP "xmusic-empty-native"
           New-Item -ItemType Directory -Force $emptyNative | Out-Null
           .\gradlew.bat --console=plain :apps:desktop:stageReleaseAppImage :apps:desktop:verifyReleaseAppImage `
-            -PreleaseVersion=0.5.0-unified -PrequireReleaseNative=false `
-            -PxcoreDir=native\xcore\build\windows-x64 -PsmtcDir=$emptyNative
+            "-PreleaseVersion=0.5.0-unified" "-PrequireReleaseNative=false" `
+            "-PxcoreDir=native\xcore\build\windows-x64" "-PsmtcDir=$emptyNative"
           if ($LASTEXITCODE -ne 0) { throw "incremental staging verification failed" }
           if (Test-Path "apps\desktop\build\release\versions\0.5.0-unified\app\win_smtc.dll") {
             throw "stale win_smtc.dll remained after incremental staging without smtc"
