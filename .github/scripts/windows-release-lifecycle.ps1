@@ -16,6 +16,13 @@ $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDir "..\.."))
 
 function Fail([string]$Message) { throw "release-lifecycle: $Message" }
 
+# Prefer PowerShell 7 for the smoke helper: Windows PowerShell 5.1 returns a null ExitCode on some
+# Start-Process -PassThru handles, while pwsh exposes the real launcher exit code.
+$smokeHost = (Get-Command pwsh.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
+if ($null -eq $smokeHost) { $smokeHost = (Get-Command pwsh -ErrorAction SilentlyContinue | Select-Object -First 1) }
+if ($null -eq $smokeHost) { $smokeHost = (Get-Command powershell.exe -ErrorAction SilentlyContinue | Select-Object -First 1) }
+if ($null -eq $smokeHost) { Fail "no PowerShell host found for smoke helper" }
+
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { Fail $Message }
 }
@@ -82,7 +89,7 @@ Invoke-VerifyImage $image2 $true
 $smokeScript = Join-Path $repoRoot ".github\scripts\windows-smoke.ps1"
 $portableSmokeRoot = Join-Path $workRoot "portable-smoke"
 Expand-Archive -LiteralPath $firstZip -DestinationPath $portableSmokeRoot -Force
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $smokeScript `
+& $smokeHost.Source -NoProfile -ExecutionPolicy Bypass -File $smokeScript `
     -ExePath (Join-Path $portableSmokeRoot "xMusic.exe") `
     -OutDir (Join-Path $resultsRoot "smoke-portable") `
     -SmokeMs 3000
@@ -114,7 +121,7 @@ Assert-True (Test-Path -LiteralPath $uninstallKey) "install did not register HKC
 $reg = Get-ItemProperty -LiteralPath $uninstallKey
 Assert-True ($reg.InstallLocation -ieq $installRoot) "registered InstallLocation mismatch: $($reg.InstallLocation)"
 
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $smokeScript `
+& $smokeHost.Source -NoProfile -ExecutionPolicy Bypass -File $smokeScript `
     -ExePath (Join-Path $installRoot "xMusic.exe") `
     -OutDir (Join-Path $resultsRoot "smoke-installed") `
     -SmokeMs 3000
