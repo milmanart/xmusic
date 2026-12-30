@@ -22,6 +22,18 @@ inline constexpr int MAX_TRIES_BEFORE_ROLLBACK = 2;
 // Bounds for untrusted/on-disk files. current.json is tiny; jvmArgs.txt only contains JVM options/classpath.
 inline constexpr size_t MAX_CURRENT_JSON_BYTES = 64 * 1024;
 inline constexpr size_t MAX_JVM_ARGS_BYTES = 256 * 1024;
+inline constexpr size_t MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
+
+// Installation ownership marker written by the installer and shipped in release images. Cleanup operations
+// (confirmation pruning, uninstall) refuse roots whose marker is missing or does not match this exact content.
+inline constexpr const char* INSTALL_MARKER_NAME = "xmusic-install.json";
+inline constexpr const char* INSTALL_MARKER_CONTENT =
+    "{\"schemaVersion\":1,\"product\":\"xMusic\",\"marker\":\"xmusic-install-v1\"}\n";
+inline constexpr const char* INSTALL_LOCK_NAME = ".xmusic-install.lock";
+
+// True only for directories owned by our transactions: ".<safeVersionName>.tmp" / ".<safeVersionName>.old.tmp".
+// Generic dot directories or unrelated "*.tmp" directories are never classified as owned staging.
+bool isOwnedVersionStagingName(const std::string& name);
 
 // Exit codes returned by the launcher itself. A successfully spawned child's exit code is propagated verbatim
 // (and can therefore coincide with these numbers).
@@ -74,7 +86,16 @@ public:
     virtual bool isRegularFile(const std::filesystem::path& path) = 0;
     virtual ReadStatus readFileCapped(const std::filesystem::path& path, size_t maxBytes, std::string& out,
                                       std::string& error) = 0;
+    // Streaming SHA-256 and size for a plain regular file, failing when the file exceeds maxBytes.
+    virtual bool hashFileSha256(const std::filesystem::path& path, uint64_t maxBytes, std::string& outHex,
+                                uint64_t& outSize, std::string& error) = 0;
     virtual bool writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) = 0;
+    // Exclusively creates a new plain sibling file (CREATE_NEW / O_EXCL, rejecting links).
+    virtual bool writeFileExclusive(const std::filesystem::path& path, const std::string& data,
+                                    std::string& error) = 0;
+    // Installation-scoped cross-process state lock (<root>/.xmusic-install.lock).
+    virtual bool acquireInstallLock(const std::filesystem::path& root, std::string& error) = 0;
+    virtual void releaseInstallLock(const std::filesystem::path& root) = 0;
     // Atomically replaces dstPath with tmpPath (same directory). On failure the old dstPath must remain intact.
     virtual bool atomicReplace(const std::filesystem::path& tmpPath, const std::filesystem::path& dstPath,
                                std::string& error) = 0;
@@ -94,13 +115,28 @@ public:
     bool isRegularFile(const std::filesystem::path& path) override;
     ReadStatus readFileCapped(const std::filesystem::path& path, size_t maxBytes, std::string& out,
                               std::string& error) override;
+    bool hashFileSha256(const std::filesystem::path& path, uint64_t maxBytes, std::string& outHex,
+                        uint64_t& outSize, std::string& error) override;
     bool writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) override;
+    bool writeFileExclusive(const std::filesystem::path& path, const std::string& data,
+                            std::string& error) override;
+    bool acquireInstallLock(const std::filesystem::path& root, std::string& error) override;
+    void releaseInstallLock(const std::filesystem::path& root) override;
     bool atomicReplace(const std::filesystem::path& tmpPath, const std::filesystem::path& dstPath,
                        std::string& error) override;
     bool removeFile(const std::filesystem::path& path, std::string& error) override;
     bool listDirectory(const std::filesystem::path& path, std::vector<DirEntry>& out,
                        std::string& error) override;
     bool removeTree(const std::filesystem::path& path, std::string& error) override;
+
+private:
+    bool lockHeld_ = false;
+    std::filesystem::path lockPath_;
+#ifdef _WIN32
+    void* lockHandle_ = nullptr;
+#else
+    int lockFd_ = -1;
+#endif
 };
 
 // Process invocation request. executable/workingDirectory are native paths; args are UTF-8 argv entries
@@ -109,6 +145,9 @@ struct ProcessSpec {
     std::filesystem::path executable;
     std::vector<std::string> args;
     std::filesystem::path workingDirectory;
+    // Launcher-provided installed identity exported to the child environment (UTF-8 values).
+    std::filesystem::path installRoot;
+    std::string launchVersion;
 };
 
 struct LaunchOutcome {
@@ -151,8 +190,12 @@ struct PendingDecision {
 
 PendingDecision decidePendingAttempt(const CurrentState& current, bool previousUsable, int64_t nowSeconds);
 
-// True only when versions/<version>/app is a plain directory containing a non-empty, bounded jvmArgs.txt
-// regular file and versions itself is a plain directory.
+// Marker validation shared by launcher layout checks and cleanup operations.
+bool validateInstallMarker(FileSystem& fs, const std::filesystem::path& root, std::string& error);
+
+// True only when versions/<version>/app is a plain directory with valid relocatable jvmArgs.txt, a MainKt entry
+// point, existing referenced classpath entries and native artifacts, plus matching manifest hashes when the
+// root manifest describes this exact version. versions itself is a plain directory.
 bool isCompleteVersion(FileSystem& fs, const std::filesystem::path& root, const std::string& version,
                        std::string& reason);
 

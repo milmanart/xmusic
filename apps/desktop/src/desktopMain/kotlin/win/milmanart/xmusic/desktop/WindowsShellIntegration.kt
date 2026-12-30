@@ -3,12 +3,26 @@ package win.milmanart.xmusic.desktop
 import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.WString
+import com.sun.jna.platform.win32.Advapi32
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
+import com.sun.jna.platform.win32.WinNT
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.Base64
 import java.util.concurrent.TimeUnit
+
+/** Result of reading an HKCU registry key; distinguishes a missing key from a lookup error. */
+sealed class RegistrySnapshotResult {
+    data class Ok(
+        val exists: Boolean,
+        val strings: Map<String, String> = emptyMap(),
+        val dwords: Map<String, Int> = emptyMap(),
+    ) : RegistrySnapshotResult()
+    data class Error(val message: String) : RegistrySnapshotResult()
+}
 
 /**
  * Side-effect port for Windows shell integration (AppUserModelID, HKCU uninstall registration and `.lnk`
@@ -18,10 +32,13 @@ import java.util.concurrent.TimeUnit
 interface WindowsShellPort {
     val isSupported: Boolean
     fun setAppUserModelId(appId: String): Boolean
-    fun registryKeyExists(keyPath: String): Boolean
+    fun registrySnapshot(keyPath: String): RegistrySnapshotResult
+    fun registryKeyExists(keyPath: String): Boolean =
+        (registrySnapshot(keyPath) as? RegistrySnapshotResult.Ok)?.exists == true
     fun setRegistryString(keyPath: String, valueName: String, value: String): Boolean
     fun setRegistryDword(keyPath: String, valueName: String, value: Int): Boolean
     fun deleteRegistryKeyIfExists(keyPath: String): Boolean
+    fun restoreRegistryKey(keyPath: String, snapshot: RegistrySnapshotResult.Ok): Boolean
     fun createShortcut(
         lnkPath: Path,
         target: Path,
@@ -31,6 +48,10 @@ interface WindowsShellPort {
         description: String,
         appUserModelId: String?,
     ): Boolean
+    fun shortcutExists(lnkPath: Path): Boolean
+    fun shortcutTarget(lnkPath: Path): Path?
+    fun repairOwnedShortcuts(target: Path, appUserModelId: String): Boolean
+    fun notifyShellChanged(): Boolean
     fun deleteFileIfExists(path: Path): Boolean
     fun desktopDirectory(): Path
     fun startMenuProgramsDirectory(): Path
@@ -44,6 +65,130 @@ object DefaultWindowsShellPort : WindowsShellPort {
 
     private val shell32: Shell32Extra by lazy { Native.load("shell32", Shell32Extra::class.java) }
 
+    private const val SHORTCUT_HELPER_CS = """
+using System;
+using System.Runtime.InteropServices;
+public static class XMusicShortcutIdentity {
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROPVARIANT {
+        public ushort vt; public ushort r1; public ushort r2; public ushort r3;
+        public IntPtr p; public IntPtr p2;
+    }
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        [PreserveSig] int GetCount(out uint cProps);
+        [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+        [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
+        [PreserveSig] int Commit();
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SHGetPropertyStoreFromParsingName(string path, IntPtr bindCtx, uint flags, ref Guid riid, out IPropertyStore store);
+    [DllImport("ole32.dll")]
+    static extern int PropVariantClear(ref PROPVARIANT pv);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern void SHChangeNotify(int eventId, uint flags, string item, IntPtr extra);
+    static PROPERTYKEY Key() {
+        PROPERTYKEY k = new PROPERTYKEY();
+        k.fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        k.pid = 5;
+        return k;
+    }
+    static IPropertyStore Open(string path, uint flags) {
+        Guid iid = new Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99");
+        IPropertyStore store;
+        int hr = SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, flags, ref iid, out store);
+        if (hr != 0) return null;
+        return store;
+    }
+    public static bool Set(string path, string appId) {
+        try {
+            IPropertyStore store = Open(path, 2);
+            if (store == null) return false;
+            PROPERTYKEY key = Key();
+            PROPVARIANT pv = new PROPVARIANT();
+            pv.vt = 31;
+            pv.p = Marshal.StringToCoTaskMemUni(appId);
+            try {
+                int hr = store.SetValue(ref key, ref pv);
+                if (hr != 0) return false;
+                hr = store.Commit();
+                if (hr != 0) return false;
+            } finally {
+                PropVariantClear(ref pv);
+            }
+            string actual;
+            if (!Get(path, out actual)) return false;
+            if (!string.Equals(actual, appId, StringComparison.Ordinal)) return false;
+            SHChangeNotify(0x00002000, 0x0005, path, IntPtr.Zero);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+    public static bool Get(string path, out string value) {
+        value = null;
+        try {
+            IPropertyStore store = Open(path, 0);
+            if (store == null) return false;
+            PROPERTYKEY key = Key();
+            PROPVARIANT pv;
+            int hr = store.GetValue(ref key, out pv);
+            if (hr != 0) return false;
+            try {
+                if (pv.vt != 31 || pv.p == IntPtr.Zero) return false;
+                value = Marshal.PtrToStringUni(pv.p);
+                return value != null;
+            } finally {
+                PropVariantClear(ref pv);
+            }
+        } catch {
+            return false;
+        }
+    }
+    public static void NotifyAll() {
+        SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+"""
+
+    private fun helperBase64(): String =
+        Base64.getEncoder().encodeToString(SHORTCUT_HELPER_CS.toByteArray(Charsets.UTF_8))
+
+    private fun powershell(command: String, env: Map<String, String>, timeoutSeconds: Long = 30): Pair<Int, String> {
+        val builder = ProcessBuilder(
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            command,
+        )
+        val environment = builder.environment()
+        for ((key, value) in env) environment[key] = value
+        builder.redirectErrorStream(true)
+        val process = builder.start()
+        val output = StringBuilder()
+        val reader = Thread {
+            runCatching {
+                process.inputStream.bufferedReader(Charsets.UTF_8).use { stream ->
+                    stream.forEachLine { line -> output.append(line).append('\n') }
+                }
+            }
+        }
+        reader.start()
+        val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            return -1 to output.toString()
+        }
+        reader.join(1000)
+        return process.exitValue() to output.toString()
+    }
+
     override val isSupported: Boolean get() = DesktopOs.current() == DesktopOs.WINDOWS
 
     override fun setAppUserModelId(appId: String): Boolean {
@@ -51,9 +196,29 @@ object DefaultWindowsShellPort : WindowsShellPort {
         return runCatching { shell32.SetCurrentProcessExplicitAppUserModelID(WString(appId)) == 0 }.getOrDefault(false)
     }
 
-    override fun registryKeyExists(keyPath: String): Boolean {
-        if (!isSupported) return false
-        return runCatching { Advapi32Util.registryKeyExists(WinReg.HKEY_CURRENT_USER, keyPath) }.getOrDefault(false)
+    override fun registrySnapshot(keyPath: String): RegistrySnapshotResult {
+        if (!isSupported) return RegistrySnapshotResult.Error("unsupported platform")
+        return runCatching {
+            val handleRef = WinReg.HKEYByReference()
+            val rc = Advapi32.INSTANCE.RegOpenKeyEx(WinReg.HKEY_CURRENT_USER, keyPath, 0, WinNT.KEY_READ, handleRef)
+            if (rc == 2 || rc == 3) return RegistrySnapshotResult.Ok(exists = false)
+            if (rc != 0) return RegistrySnapshotResult.Error("RegOpenKeyEx failed: $rc")
+            try {
+                val values = Advapi32Util.registryGetValues(WinReg.HKEY_CURRENT_USER, keyPath)
+                val strings = LinkedHashMap<String, String>()
+                val dwords = LinkedHashMap<String, Int>()
+                for ((name, value) in values) {
+                    when (value) {
+                        is String -> strings[name] = value
+                        is Int -> dwords[name] = value
+                        else -> return RegistrySnapshotResult.Error("unsupported registry value type for $name")
+                    }
+                }
+                RegistrySnapshotResult.Ok(exists = true, strings = strings, dwords = dwords)
+            } finally {
+                if (handleRef.value != null) Advapi32.INSTANCE.RegCloseKey(handleRef.value)
+            }
+        }.getOrElse { RegistrySnapshotResult.Error(it::class.simpleName ?: "registry lookup error") }
     }
 
     override fun setRegistryString(keyPath: String, valueName: String, value: String): Boolean {
@@ -85,6 +250,21 @@ object DefaultWindowsShellPort : WindowsShellPort {
         }.getOrDefault(false)
     }
 
+    override fun restoreRegistryKey(keyPath: String, snapshot: RegistrySnapshotResult.Ok): Boolean {
+        if (!isSupported) return false
+        return runCatching {
+            if (!deleteRegistryKeyIfExists(keyPath)) return false
+            if (!snapshot.exists) return true
+            for ((name, value) in snapshot.strings) {
+                if (!setRegistryString(keyPath, name, value)) return false
+            }
+            for ((name, value) in snapshot.dwords) {
+                if (!setRegistryDword(keyPath, name, value)) return false
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     override fun createShortcut(
         lnkPath: Path,
         target: Path,
@@ -95,8 +275,9 @@ object DefaultWindowsShellPort : WindowsShellPort {
         appUserModelId: String?,
     ): Boolean {
         if (!isSupported) return false
+        if (appUserModelId.isNullOrEmpty()) return false
         // Pass all values through environment variables so no path/text is interpolated into PowerShell code.
-        val script = """
+        val command = """
             ${'$'}ErrorActionPreference = 'Stop'
             ${'$'}shell = New-Object -ComObject WScript.Shell
             ${'$'}shortcut = ${'$'}shell.CreateShortcut(${'$'}env:XMUSIC_LNK)
@@ -106,33 +287,121 @@ object DefaultWindowsShellPort : WindowsShellPort {
             ${'$'}shortcut.Description = ${'$'}env:XMUSIC_DESC
             if (${'$'}env:XMUSIC_ICON) { ${'$'}shortcut.IconLocation = ${'$'}env:XMUSIC_ICON }
             ${'$'}shortcut.Save()
+            if (-not ('XMusicShortcutIdentity' -as [type])) { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${'$'}env:XMUSIC_IDENTITY_CS_B64))) }
+            if (-not ([XMusicShortcutIdentity]::Set(${'$'}env:XMUSIC_LNK, ${'$'}env:XMUSIC_AUMID))) { exit 3 }
         """.trimIndent()
-        return runCatching {
-            val builder = ProcessBuilder(
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
+        val (code, _) = runCatching {
+            powershell(
+                command,
+                mapOf(
+                    "XMUSIC_LNK" to lnkPath.toString(),
+                    "XMUSIC_TARGET" to target.toString(),
+                    "XMUSIC_ARGS" to arguments,
+                    "XMUSIC_WORKDIR" to workingDirectory.toString(),
+                    "XMUSIC_ICON" to (iconPath?.let { "$it,0" } ?: ""),
+                    "XMUSIC_DESC" to description,
+                    "XMUSIC_AUMID" to appUserModelId,
+                    "XMUSIC_IDENTITY_CS_B64" to helperBase64(),
+                ),
             )
-            val env = builder.environment()
-            env["XMUSIC_LNK"] = lnkPath.toString()
-            env["XMUSIC_TARGET"] = target.toString()
-            env["XMUSIC_ARGS"] = arguments
-            env["XMUSIC_WORKDIR"] = workingDirectory.toString()
-            env["XMUSIC_ICON"] = iconPath?.let { "$it,0" } ?: ""
-            env["XMUSIC_DESC"] = description
-            builder.redirectErrorStream(true)
-            val process = builder.start()
-            val finished = process.waitFor(20, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                return@runCatching false
+        }.getOrElse { return false }
+        if (code != 0 || !Files.isRegularFile(lnkPath)) return false
+        // Verify the stored AUMID via IPropertyStore (Get uses [out] parameter by ref through C# wrapper).
+        val verify = """
+            ${'$'}ErrorActionPreference = 'Stop'
+            if (-not ('XMusicShortcutIdentity' -as [type])) { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${'$'}env:XMUSIC_IDENTITY_CS_B64))) }
+            ${'$'}value = [XMusicShortcutIdentity]::GetValue(${'$'}env:XMUSIC_LNK)
+            if (-not ${'$'}value) { exit 3 }
+            if (${'$'}value -ne ${'$'}env:XMUSIC_AUMID) { exit 4 }
+        """.trimIndent()
+        val (verifyCode, _) = runCatching {
+            powershell(
+                verify,
+                mapOf(
+                    "XMUSIC_LNK" to lnkPath.toString(),
+                    "XMUSIC_AUMID" to appUserModelId,
+                    "XMUSIC_IDENTITY_CS_B64" to helperBase64(),
+                ),
+            )
+        }.getOrElse { return false }
+        return verifyCode == 0
+    }
+
+    override fun shortcutExists(lnkPath: Path): Boolean =
+        runCatching { Files.exists(lnkPath, LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)
+
+    override fun shortcutTarget(lnkPath: Path): Path? {
+        if (!isSupported) return null
+        if (!Files.isRegularFile(lnkPath, LinkOption.NOFOLLOW_LINKS)) return null
+        val command = """
+            ${'$'}ErrorActionPreference = 'Stop'
+            ${'$'}shell = New-Object -ComObject WScript.Shell
+            ${'$'}shortcut = ${'$'}shell.CreateShortcut(${'$'}env:XMUSIC_LNK)
+            if (${'$'}shortcut.TargetPath) { Write-Output ${'$'}shortcut.TargetPath }
+        """.trimIndent()
+        val (code, output) = runCatching { powershell(command, mapOf("XMUSIC_LNK" to lnkPath.toString())) }
+            .getOrElse { return null }
+        if (code != 0) return null
+        val line = output.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return null
+        return runCatching { Paths.get(line).toAbsolutePath().normalize() }.getOrNull()
+    }
+
+    override fun repairOwnedShortcuts(target: Path, appUserModelId: String): Boolean {
+        if (!isSupported) return false
+        val command = """
+            ${'$'}ErrorActionPreference = 'Stop'
+            if (-not ('XMusicShortcutIdentity' -as [type])) { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${'$'}env:XMUSIC_IDENTITY_CS_B64))) }
+            ${'$'}target = [System.IO.Path]::GetFullPath(${'$'}env:XMUSIC_TARGET)
+            ${'$'}dirs = @()
+            if (${'$'}env:USERPROFILE) {
+                ${'$'}dirs += (Join-Path ${'$'}env:USERPROFILE 'Desktop')
             }
-            process.exitValue() == 0 && Files.isRegularFile(lnkPath)
-        }.getOrDefault(false)
+            if (${'$'}env:APPDATA) {
+                ${'$'}dirs += (Join-Path ${'$'}env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
+                ${'$'}dirs += (Join-Path ${'$'}env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')
+                ${'$'}dirs += (Join-Path ${'$'}env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\StartMenu')
+            }
+            ${'$'}shell = New-Object -ComObject WScript.Shell
+            ${'$'}failed = ${'$'}false
+            foreach (${'$'}dir in ${'$'}dirs) {
+                if (-not (Test-Path -LiteralPath ${'$'}dir -PathType Container)) { continue }
+                foreach (${'$'}lnk in @(Get-ChildItem -LiteralPath ${'$'}dir -Recurse -Filter '*.lnk' -Force -ErrorAction SilentlyContinue)) {
+                    ${'$'}shortcut = ${'$'}shell.CreateShortcut(${'$'}lnk.FullName)
+                    if (-not ${'$'}shortcut.TargetPath) { continue }
+                    ${'$'}resolved = [System.IO.Path]::GetFullPath(${'$'}shortcut.TargetPath)
+                    if (-not [string]::Equals(${'$'}resolved, ${'$'}target, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                    if (-not ([XMusicShortcutIdentity]::Set(${'$'}lnk.FullName, ${'$'}env:XMUSIC_AUMID))) {
+                        Write-Output ("repair failed: " + ${'$'}lnk.FullName)
+                        ${'$'}failed = ${'$'}true
+                    }
+                }
+            }
+            if (${'$'}failed) { exit 5 }
+            [XMusicShortcutIdentity]::NotifyAll()
+        """.trimIndent()
+        val (code, _) = runCatching {
+            powershell(
+                command,
+                mapOf(
+                    "XMUSIC_TARGET" to target.toString(),
+                    "XMUSIC_AUMID" to appUserModelId,
+                    "XMUSIC_IDENTITY_CS_B64" to helperBase64(),
+                ),
+            )
+        }.getOrElse { return false }
+        return code == 0
+    }
+
+    override fun notifyShellChanged(): Boolean {
+        if (!isSupported) return false
+        val command = """
+            ${'$'}ErrorActionPreference = 'Stop'
+            if (-not ('XMusicShortcutIdentity' -as [type])) { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${'$'}env:XMUSIC_IDENTITY_CS_B64))) }
+            [XMusicShortcutIdentity]::NotifyAll()
+        """.trimIndent()
+        val (code, _) = runCatching { powershell(command, mapOf("XMUSIC_IDENTITY_CS_B64" to helperBase64())) }
+            .getOrElse { return false }
+        return code == 0
     }
 
     override fun deleteFileIfExists(path: Path): Boolean =
@@ -182,23 +451,28 @@ internal data class ShortcutPolicy(
  * Stable Windows shell identity and optional install-time registration for xMusic.
  *
  * - `AppUserModelID = xMusic.Player` is applied to the current process before any window exists (non-smoke
- *   Windows only) so taskbar grouping/pinning and shortcuts share one identity.
+ *   Windows only) so taskbar grouping/pinning and shortcuts share one identity. Created and repaired shortcuts
+ *   store `System.AppUserModel.ID` through IPropertyStore, verified after writing, including pinned shortcuts.
  * - Uninstall registration is written only under
- *   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\xMusic` (no HKLM, no admin/elevation). Values:
- *   DisplayName, DisplayVersion, Publisher, DisplayIcon, InstallLocation, UninstallString, QuietUninstallString,
- *   NoModify=1, NoRepair=1.
+ *   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\xMusic` (no HKLM, no admin/elevation). Every write
+ *   snapshots the prior key first (distinguishing missing from lookup errors), verifies ownership/InstallLocation
+ *   (accepting legacy `rmdir /s` uninstall strings for migration), and restores the exact prior values on failure.
  * - Desktop/Start Menu `.lnk` creation is optional via [ShortcutPolicy] (installer-controlled; the app itself
- *   does not create shortcuts at startup). Taskbar pinning is not attempted; owner policy is documented in
- *   packaging/windows/README.md.
+ *   does not create shortcuts at startup); existing owned shortcuts (including pinned links) are repaired and the
+ *   shell is notified. Removal verifies the shortcut target belongs to the same install root before deleting.
  * - Smoke mode, non-Windows hosts and unsupported ports are complete no-ops (`ok=true, changed=false`).
  */
 internal object WindowsShellIntegration {
     const val APP_USER_MODEL_ID = "xMusic.Player"
     const val UNINSTALL_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\xMusic"
     const val SHORTCUT_FILE_NAME = "xMusic.lnk"
+    const val INSTALL_MARKER_NAME = "xmusic-install.json"
+    const val INSTALL_MARKER_CONTENT =
+        "{\"schemaVersion\":1,\"product\":\"xMusic\",\"marker\":\"xmusic-install-v1\"}\n"
 
     private const val MAX_VALUE_LENGTH = 1024
     private const val MAX_TEXT_LENGTH = 256
+    private const val MAX_MARKER_BYTES = 4096
 
     /** Sets the process AppUserModelID before any top-level window is created. Never throws. */
     fun applyProcessIdentity(
@@ -233,6 +507,27 @@ internal object WindowsShellIntegration {
         val prefix = if (r.endsWith("\\") || r.endsWith("/")) r else r + java.io.File.separator
         return c.length > prefix.length && c.startsWith(prefix, ignoreCase = ignoreCase)
     }
+
+    private fun pathEquals(a: Path, b: Path, ignoreCase: Boolean = true): Boolean {
+        val left = a.toAbsolutePath().normalize().toString()
+        val right = b.toAbsolutePath().normalize().toString()
+        return left.equals(right, ignoreCase = ignoreCase)
+    }
+
+    /** Validates the installation ownership marker for an absolute plain install root. */
+    internal fun validateInstallRoot(rootRaw: String): Path? = runCatching {
+        val root = safeAbsolutePath(rootRaw) ?: return null
+        if (DesktopPathSafety.isLinkOrReparsePoint(root)) return null
+        val attrs = Files.readAttributes(root, java.nio.file.attribute.BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return null
+        val marker = root.resolve(INSTALL_MARKER_NAME)
+        if (DesktopPathSafety.isLinkOrReparsePoint(marker)) return null
+        val markerAttrs = Files.readAttributes(marker, java.nio.file.attribute.BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!markerAttrs.isRegularFile || markerAttrs.size() <= 0 || markerAttrs.size() > MAX_MARKER_BYTES) return null
+        val content = String(Files.readAllBytes(marker), Charsets.UTF_8)
+        if (content != INSTALL_MARKER_CONTENT) return null
+        root
+    }.getOrNull()
 
     private fun quoteArg(value: String): String = "\"$value\""
 
@@ -273,7 +568,22 @@ internal object WindowsShellIntegration {
         return strings to dwords
     }
 
-    /** Writes the HKCU uninstall entry. All values are validated before the first registry write. */
+    /** Recognizes legacy `rmdir /s` uninstall command strings for this exact installation root. */
+    internal fun isLegacyRmdirUninstallString(value: String, installRoot: Path): Boolean {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return false
+        val regex = Regex(
+            "^(?:cmd(?:\\.exe)?\\s+/c\\s+)?rmdir\\s+/s(?:\\s+/q)?\\s+(?:\"([^\"]+)\"|(\\S.*))$",
+            RegexOption.IGNORE_CASE,
+        )
+        val match = regex.matchEntire(trimmed) ?: return false
+        val rawPath = (match.groupValues[1].ifEmpty { match.groupValues[2] }).trim()
+        if (rawPath.isEmpty()) return false
+        val parsed = safeAbsolutePath(rawPath) ?: return false
+        return pathEquals(parsed, installRoot)
+    }
+
+    /** Writes the HKCU uninstall entry transactionally: snapshot -> validate ownership -> write/restore. */
     fun registerUninstall(
         registration: UninstallRegistration,
         smoke: Boolean = false,
@@ -283,8 +593,27 @@ internal object WindowsShellIntegration {
         if (smoke || os != DesktopOs.WINDOWS || !port.isSupported) return ShellResult(ok = true, changed = false)
         val values = buildUninstallValues(registration)
             ?: return ShellResult(ok = false, error = "invalid uninstall registration values")
+        val root = validateInstallRoot(registration.installRoot)
+            ?: return ShellResult(ok = false, error = "install root is not a validated xMusic installation")
         val keyPath = UNINSTALL_KEY
-        val existed = runCatching { port.registryKeyExists(keyPath) }.getOrDefault(false)
+        val snapshot = runCatching { port.registrySnapshot(keyPath) }
+            .getOrElse { RegistrySnapshotResult.Error(it::class.simpleName ?: "registry lookup error") }
+        if (snapshot is RegistrySnapshotResult.Error) {
+            return ShellResult(ok = false, error = "cannot read uninstall registry key: ${snapshot.message}")
+        }
+        val before = snapshot as RegistrySnapshotResult.Ok
+        if (before.exists) {
+            val existingLocation = before.strings["InstallLocation"]
+            val existingUninstall = before.strings["UninstallString"]
+            val ownedBySameRoot = existingLocation != null && runCatching {
+                val existing = safeAbsolutePath(existingLocation)
+                existing != null && pathEquals(existing, root)
+            }.getOrDefault(false)
+            val legacyOwned = existingUninstall != null && isLegacyRmdirUninstallString(existingUninstall, root)
+            if (!ownedBySameRoot && !legacyOwned) {
+                return ShellResult(ok = false, error = "uninstall key belongs to another installation or is not owned")
+            }
+        }
         val (strings, dwords) = values
         var failed: String? = null
         for ((name, value) in strings) {
@@ -304,21 +633,41 @@ internal object WindowsShellIntegration {
             }
         }
         if (failed != null) {
-            if (!existed) runCatching { port.deleteRegistryKeyIfExists(keyPath) }
-            return ShellResult(ok = false, error = failed)
+            val restored = runCatching { port.restoreRegistryKey(keyPath, before) }.getOrDefault(false)
+            return ShellResult(
+                ok = false,
+                error = if (restored) failed else "$failed (and registry rollback failed)",
+            )
         }
         return ShellResult(ok = true, changed = true)
     }
 
-    /** Removes only xMusic's own HKCU uninstall key. */
+    /** Removes xMusic's own HKCU uninstall key only after verifying it belongs to a marked installation. */
     fun unregisterUninstall(
+        installRoot: String? = null,
         smoke: Boolean = false,
         os: DesktopOs = DesktopOs.current(),
         port: WindowsShellPort = DefaultWindowsShellPort,
     ): ShellResult {
         if (smoke || os != DesktopOs.WINDOWS || !port.isSupported) return ShellResult(ok = true, changed = false)
-        val existed = runCatching { port.registryKeyExists(UNINSTALL_KEY) }.getOrDefault(false)
-        if (!existed) return ShellResult(ok = true, changed = false)
+        val snapshot = runCatching { port.registrySnapshot(UNINSTALL_KEY) }
+            .getOrElse { RegistrySnapshotResult.Error(it::class.simpleName ?: "registry lookup error") }
+        if (snapshot is RegistrySnapshotResult.Error) {
+            return ShellResult(ok = false, error = "cannot read uninstall registry key: ${snapshot.message}")
+        }
+        val current = snapshot as RegistrySnapshotResult.Ok
+        if (!current.exists) return ShellResult(ok = true, changed = false)
+        val locationText = current.strings["InstallLocation"]
+            ?: return ShellResult(ok = false, error = "uninstall key has no InstallLocation")
+        val recorded = validateInstallRoot(locationText)
+            ?: return ShellResult(ok = false, error = "uninstall key does not reference a marked xMusic installation")
+        if (installRoot != null) {
+            val expected = validateInstallRoot(installRoot)
+                ?: return ShellResult(ok = false, error = "install root is not a validated xMusic installation")
+            if (!pathEquals(recorded, expected)) {
+                return ShellResult(ok = false, error = "uninstall key belongs to another installation")
+            }
+        }
         val deleted = runCatching { port.deleteRegistryKeyIfExists(UNINSTALL_KEY) }.getOrDefault(false)
         return if (deleted) ShellResult(ok = true, changed = true)
         else ShellResult(ok = false, error = "cannot remove uninstall registry key")
@@ -332,13 +681,13 @@ internal object WindowsShellIntegration {
         port: WindowsShellPort = DefaultWindowsShellPort,
     ): ShellResult {
         if (smoke || os != DesktopOs.WINDOWS || !port.isSupported) return ShellResult(ok = true, changed = false)
-        val root = safeAbsolutePath(installRootRaw)
-            ?: return ShellResult(ok = false, error = "invalid install root")
+        val root = validateInstallRoot(installRootRaw)
+            ?: return ShellResult(ok = false, error = "invalid or unmarked install root")
         val target = root.resolve("xMusic.exe")
         if (!safeText(target.toString(), MAX_VALUE_LENGTH)) {
             return ShellResult(ok = false, error = "invalid shortcut target")
         }
-        val icon = root.resolve("xmusic.ico").takeIf { Files.isRegularFile(it) } ?: target
+        val icon = root.resolve("xmusic.ico").takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) } ?: target
         val locations = ArrayList<Pair<String, Path>>()
         if (policy.desktop) {
             val dir = runCatching { port.desktopDirectory() }.getOrNull()
@@ -350,7 +699,12 @@ internal object WindowsShellIntegration {
                 ?: return ShellResult(ok = false, error = "start menu directory unavailable")
             locations.add("start menu" to dir.resolve(SHORTCUT_FILE_NAME))
         }
-        if (locations.isEmpty()) return ShellResult(ok = true, changed = false)
+        if (locations.isEmpty()) {
+            val repairedEmpty = runCatching { port.repairOwnedShortcuts(target, APP_USER_MODEL_ID) }.getOrDefault(false)
+            if (!repairedEmpty) return ShellResult(ok = false, error = "cannot repair owned shortcuts")
+            runCatching { port.notifyShellChanged() }
+            return ShellResult(ok = true, changed = false)
+        }
         var changed = false
         for ((label, lnk) in locations) {
             val created = runCatching {
@@ -367,25 +721,49 @@ internal object WindowsShellIntegration {
             if (!created) return ShellResult(ok = false, changed = changed, error = "cannot create $label shortcut")
             changed = true
         }
+        val repaired = runCatching { port.repairOwnedShortcuts(target, APP_USER_MODEL_ID) }.getOrDefault(false)
+        if (!repaired) return ShellResult(ok = false, changed = changed, error = "cannot repair owned shortcuts")
+        val notified = runCatching { port.notifyShellChanged() }.getOrDefault(false)
+        if (!notified) return ShellResult(ok = false, changed = changed, error = "cannot notify shell")
         return ShellResult(ok = true, changed = changed)
     }
 
     fun removeShortcuts(
         policy: ShortcutPolicy,
+        installRoot: String? = null,
         smoke: Boolean = false,
         os: DesktopOs = DesktopOs.current(),
         port: WindowsShellPort = DefaultWindowsShellPort,
     ): ShellResult {
         if (smoke || os != DesktopOs.WINDOWS || !port.isSupported) return ShellResult(ok = true, changed = false)
-        val paths = ArrayList<Path>()
-        if (policy.desktop) runCatching { port.desktopDirectory() }.getOrNull()?.let { paths.add(it.resolve(SHORTCUT_FILE_NAME)) }
-        if (policy.startMenu) runCatching { port.startMenuProgramsDirectory() }.getOrNull()?.let { paths.add(it.resolve(SHORTCUT_FILE_NAME)) }
+        val root = installRoot?.let { validateInstallRoot(it) }
+            ?: return ShellResult(ok = false, error = "validated install root required for safe shortcut removal")
+        val expected = root.resolve("xMusic.exe")
+        val paths = ArrayList<Pair<String, Path>>()
+        if (policy.desktop) {
+            val dir = runCatching { port.desktopDirectory() }.getOrNull()
+                ?: return ShellResult(ok = false, error = "desktop directory unavailable")
+            paths.add("desktop" to dir.resolve(SHORTCUT_FILE_NAME))
+        }
+        if (policy.startMenu) {
+            val dir = runCatching { port.startMenuProgramsDirectory() }.getOrNull()
+                ?: return ShellResult(ok = false, error = "start menu directory unavailable")
+            paths.add("start menu" to dir.resolve(SHORTCUT_FILE_NAME))
+        }
         var changed = false
-        for (path in paths) {
+        for ((label, path) in paths) {
+            val exists = runCatching { port.shortcutExists(path) }.getOrDefault(false)
+            if (!exists) continue
+            val target = runCatching { port.shortcutTarget(path) }.getOrNull()
+                ?: return ShellResult(ok = false, changed = changed, error = "cannot verify $label shortcut ownership")
+            if (!pathEquals(target, expected)) {
+                return ShellResult(ok = false, changed = changed, error = "$label shortcut belongs to another installation")
+            }
             val removed = runCatching { port.deleteFileIfExists(path) }.getOrDefault(false)
-            if (!removed) return ShellResult(ok = false, changed = changed, error = "cannot remove shortcut")
+            if (!removed) return ShellResult(ok = false, changed = changed, error = "cannot remove $label shortcut")
             changed = true
         }
+        if (changed) runCatching { port.notifyShellChanged() }
         return ShellResult(ok = true, changed = changed)
     }
 }

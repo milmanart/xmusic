@@ -23,11 +23,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "launcher_core.h"
+#include "sha256.h"
 
 namespace {
 
@@ -168,6 +171,7 @@ bool deletePlainTreeWin(const std::filesystem::path& path, std::string& error) {
 
 class Win32FileSystem final : public FileSystem {
 public:
+    ~Win32FileSystem() override { releaseInstallLock(std::filesystem::path()); }
     bool isDirectory(const std::filesystem::path& path) override {
         DWORD attrs = GetFileAttributesW(path.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES) return false;
@@ -253,21 +257,82 @@ public:
         return ReadStatus::Ok;
     }
 
-    bool writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) override {
+    bool hashFileSha256(const std::filesystem::path& path, uint64_t maxBytes, std::string& outHex, uint64_t& outSize,
+                        std::string& error) override {
+        outHex.clear();
+        outSize = 0;
         error.clear();
-        HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+            hasReparsePoint(path, attrs)) {
+            error = "not a plain regular file";
+            return false;
+        }
+        HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            error = win32Error(GetLastError());
+            return false;
+        }
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0) {
+            error = "cannot determine file size";
+            CloseHandle(handle);
+            return false;
+        }
+        if (static_cast<unsigned long long>(size.QuadPart) > maxBytes) {
+            error = "file exceeds size limit";
+            CloseHandle(handle);
+            return false;
+        }
+        xmusic::Sha256 hash;
+        char buffer[64 * 1024];
+        uint64_t total = 0;
+        for (;;) {
+            DWORD read = 0;
+            if (!ReadFile(handle, buffer, sizeof(buffer), &read, nullptr)) {
+                error = win32Error(GetLastError());
+                CloseHandle(handle);
+                return false;
+            }
+            if (read == 0) break;
+            total += read;
+            if (total > maxBytes) {
+                error = "file exceeds size limit";
+                CloseHandle(handle);
+                return false;
+            }
+            hash.update(buffer, read);
+        }
+        CloseHandle(handle);
+        outSize = total;
+        outHex = hash.finalHex();
+        return true;
+    }
+
+    bool writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) override {
+        // Refuse non-exclusive overwrite: all state writes go through writeFileExclusive/atomicReplace.
+        return writeFileExclusive(path, data, error);
+    }
+
+    bool writeFileExclusive(const std::filesystem::path& path, const std::string& data,
+                            std::string& error) override {
+        error.clear();
+        HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (handle == INVALID_HANDLE_VALUE) {
             error = win32Error(GetLastError());
             return false;
         }
         size_t offset = 0;
         while (offset < data.size()) {
-            DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size() - offset, 1u << 30));
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size() - offset, 1u << 20));
             DWORD written = 0;
             if (!WriteFile(handle, data.data() + offset, chunk, &written, nullptr) || written != chunk) {
                 error = win32Error(GetLastError());
                 CloseHandle(handle);
+                DeleteFileW(path.c_str());
                 return false;
             }
             offset += written;
@@ -275,6 +340,7 @@ public:
         if (!FlushFileBuffers(handle)) {
             error = win32Error(GetLastError());
             CloseHandle(handle);
+            DeleteFileW(path.c_str());
             return false;
         }
         if (!CloseHandle(handle)) {
@@ -284,9 +350,75 @@ public:
         return true;
     }
 
+    bool acquireInstallLock(const std::filesystem::path& root, std::string& error) override {
+        error.clear();
+        if (lockHeld_) {
+            error = "installation lock already held";
+            return false;
+        }
+        const std::filesystem::path lockPath = root / xmusic::launcher::INSTALL_LOCK_NAME;
+        DWORD attrs = GetFileAttributesW(lockPath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+            error = "installation lock path is not a plain file";
+            return false;
+        }
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            HANDLE handle = CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION info{};
+                if (GetFileInformationByHandle(handle, &info) &&
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    CloseHandle(handle);
+                    error = "installation lock path is a link/reparse point";
+                    return false;
+                }
+                lockHandle_ = handle;
+                lockHeld_ = true;
+                return true;
+            }
+            DWORD err = GetLastError();
+            if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                continue;
+            }
+            error = win32Error(err);
+            return false;
+        }
+        error = "timed out waiting for installation lock";
+        return false;
+    }
+
+    void releaseInstallLock(const std::filesystem::path& root) override {
+        (void)root;
+        if (lockHandle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(lockHandle_);
+            lockHandle_ = INVALID_HANDLE_VALUE;
+        }
+        lockHeld_ = false;
+    }
+
     bool atomicReplace(const std::filesystem::path& tmpPath, const std::filesystem::path& dstPath,
                        std::string& error) override {
         error.clear();
+        DWORD tmpAttrs = GetFileAttributesW(tmpPath.c_str());
+        if (tmpAttrs == INVALID_FILE_ATTRIBUTES || (tmpAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+            hasReparsePoint(tmpPath, tmpAttrs)) {
+            error = "temporary file is missing or not a plain regular file";
+            return false;
+        }
+        DWORD dstAttrs = GetFileAttributesW(dstPath.c_str());
+        if (dstAttrs != INVALID_FILE_ATTRIBUTES) {
+            if (hasReparsePoint(dstPath, dstAttrs)) {
+                error = "refusing to replace link/reparse point destination";
+                return false;
+            }
+            if ((dstAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                error = "destination is a directory";
+                return false;
+            }
+        }
         if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             error = "MoveFileExW failed: " + win32Error(GetLastError());
             return false;
@@ -351,6 +483,10 @@ public:
         if (!exists) return true;
         return deletePlainTreeWin(path, error);
     }
+
+private:
+    bool lockHeld_ = false;
+    HANDLE lockHandle_ = INVALID_HANDLE_VALUE;
 };
 
 // Standard Windows argv quoting so CreateProcessW receives the original argument vector unchanged.
@@ -399,11 +535,64 @@ public:
         std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
         mutableCommand.push_back(L'\0');
 
+        // Build a Unicode environment block that keeps the parent environment and adds launcher identity.
+        std::vector<wchar_t> environmentBlock;
+        {
+            wchar_t* raw = GetEnvironmentStringsW();
+            if (raw) {
+                const wchar_t* cursor = raw;
+                while (*cursor) {
+                    const std::wstring entry(cursor);
+                    const std::wstring lower = lowerAscii(entry);
+                    if (lower.rfind(L"xmusic_launch_root=", 0) != 0 &&
+                        lower.rfind(L"xmusic_launch_version=", 0) != 0) {
+                        environmentBlock.insert(environmentBlock.end(), entry.begin(), entry.end());
+                        environmentBlock.push_back(L'\0');
+                    }
+                    cursor += entry.size() + 1;
+                }
+                FreeEnvironmentStringsW(raw);
+            }
+            auto appendEnv = [&](const std::wstring& name, const std::wstring& value) {
+                const std::wstring line = name + L"=" + value;
+                environmentBlock.insert(environmentBlock.end(), line.begin(), line.end());
+                environmentBlock.push_back(L'\0');
+            };
+            if (!spec.installRoot.empty()) appendEnv(L"XMUSIC_LAUNCH_ROOT", spec.installRoot.wstring());
+            if (!spec.launchVersion.empty()) appendEnv(L"XMUSIC_LAUNCH_VERSION", utf8ToWide(spec.launchVersion));
+            environmentBlock.push_back(L'\0');
+        }
+
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
+        std::vector<HANDLE> duplicated;
+        auto duplicateStd = [&](DWORD which) -> HANDLE {
+            HANDLE source = GetStdHandle(which);
+            if (source == INVALID_HANDLE_VALUE || source == nullptr) return nullptr;
+            HANDLE copy = nullptr;
+            if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy, 0, TRUE,
+                                 DUPLICATE_SAME_ACCESS)) {
+                return nullptr;
+            }
+            duplicated.push_back(copy);
+            return copy;
+        };
+        HANDLE stdIn = duplicateStd(STD_INPUT_HANDLE);
+        HANDLE stdOut = duplicateStd(STD_OUTPUT_HANDLE);
+        HANDLE stdErr = duplicateStd(STD_ERROR_HANDLE);
+        if (stdIn != nullptr || stdOut != nullptr || stdErr != nullptr) {
+            startup.dwFlags |= STARTF_USESTDHANDLES;
+            startup.hStdInput = stdIn;
+            startup.hStdOutput = stdOut;
+            startup.hStdError = stdErr;
+        }
         PROCESS_INFORMATION process{};
-        if (!CreateProcessW(executable.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
-                            CREATE_UNICODE_ENVIRONMENT, nullptr, workingDirectory.c_str(), &startup, &process)) {
+        BOOL ok = CreateProcessW(executable.c_str(), mutableCommand.data(), nullptr, nullptr,
+                                 (!duplicated.empty()) ? TRUE : FALSE,
+                                 CREATE_UNICODE_ENVIRONMENT, environmentBlock.data(), workingDirectory.c_str(),
+                                 &startup, &process);
+        for (HANDLE handle : duplicated) CloseHandle(handle);
+        if (!ok) {
             outcome.launched = false;
             outcome.error = "CreateProcessW failed: " + win32Error(GetLastError());
             return outcome;
@@ -418,6 +607,14 @@ public:
         outcome.launched = true;
         outcome.exitCode = static_cast<int>(exitCode);
         return outcome;
+    }
+
+private:
+    static std::wstring lowerAscii(std::wstring value) {
+        for (wchar_t& c : value) {
+            if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+        return value;
     }
 };
 

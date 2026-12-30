@@ -5,6 +5,7 @@
 // with a temporary directory to exercise the real atomic-replace/read/list paths.
 
 #include "launcher_core.h"
+#include "sha256.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +17,16 @@
 #include <string>
 #include <system_error>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace xmusic::launcher;
@@ -54,6 +65,27 @@ void check(bool condition, const std::string& message, int line) {
         }                                                                                       \
     } while (0)
 
+fs::path uniqueTestDir(const std::string& name) {
+    const auto tick = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::high_resolution_clock::now().time_since_epoch())
+                          .count();
+    static int counter = 0;
+    fs::path base = fs::temp_directory_path() / ("xmusic-" + name + "-" + std::to_string(tick) + "-" +
+                                                 std::to_string(++counter));
+    std::error_code ec;
+    fs::create_directories(base, ec);
+    return base;
+}
+
+struct ScopedDir {
+    fs::path path;
+    explicit ScopedDir(fs::path p) : path(std::move(p)) {}
+    ~ScopedDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
 // ---------------------------------------------------------------------------------------------------------
 // Fakes
 // ---------------------------------------------------------------------------------------------------------
@@ -72,9 +104,11 @@ public:
     int replaceCount = 0;
     bool failWrite = false;
     bool failReplace = false;
+    bool lockHeld = false;
+    bool failLock = false;
     std::string errorOnReadSubstring;
 
-    static std::string key(const fs::path& p) { return p.lexically_normal().generic_string(); }
+    static std::string key(const fs::path& p) { return p.lexically_normal().generic_u8string(); }
 
     void addDir(const fs::path& p, int64_t mtime = 0, bool isLink = false) {
         nodes[key(p)] = FakeNode{true, isLink, mtime, ""};
@@ -83,6 +117,10 @@ public:
         nodes[key(p)] = FakeNode{false, isLink, mtime, data};
     }
     bool has(const fs::path& p) const { return nodes.find(key(p)) != nodes.end(); }
+    bool isLink(const fs::path& p) const {
+        auto it = nodes.find(key(p));
+        return it != nodes.end() && it->second.isLink;
+    }
     std::string text(const fs::path& p) const {
         auto it = nodes.find(key(p));
         return it == nodes.end() ? std::string() : it->second.data;
@@ -116,6 +154,24 @@ public:
         out = it->second.data;
         return ReadStatus::Ok;
     }
+    bool hashFileSha256(const fs::path& path, uint64_t maxBytes, std::string& outHex, uint64_t& outSize,
+                        std::string& error) override {
+        outHex.clear();
+        outSize = 0;
+        error.clear();
+        auto it = nodes.find(key(path));
+        if (it == nodes.end() || it->second.isDir || it->second.isLink) {
+            error = "not a plain regular file";
+            return false;
+        }
+        if (it->second.data.size() > maxBytes) {
+            error = "file exceeds size limit";
+            return false;
+        }
+        outSize = it->second.data.size();
+        outHex = xmusic::sha256Hex(it->second.data);
+        return true;
+    }
     bool writeFile(const fs::path& path, const std::string& data, std::string& error) override {
         error.clear();
         ++writeCount;
@@ -126,6 +182,40 @@ public:
         nodes[key(path)] = FakeNode{false, false, 0, data};
         return true;
     }
+    bool writeFileExclusive(const fs::path& path, const std::string& data, std::string& error) override {
+        error.clear();
+        ++writeCount;
+        if (failWrite) {
+            error = "injected write failure";
+            return false;
+        }
+        if (has(path)) {
+            error = "destination exists";
+            return false;
+        }
+        nodes[key(path)] = FakeNode{false, false, 0, data};
+        return true;
+    }
+    bool acquireInstallLock(const fs::path& root, std::string& error) override {
+        error.clear();
+        (void)root;
+        if (failLock || lockHeld) {
+            error = "injected lock failure";
+            return false;
+        }
+        lockHeld = true;
+        auto it = nodes.find(key(root));
+        if (it == nodes.end() || !it->second.isDir) {
+            error = "root missing";
+            lockHeld = false;
+            return false;
+        }
+        return true;
+    }
+    void releaseInstallLock(const fs::path& root) override {
+        (void)root;
+        lockHeld = false;
+    }
     bool atomicReplace(const fs::path& tmpPath, const fs::path& dstPath, std::string& error) override {
         error.clear();
         ++replaceCount;
@@ -134,8 +224,13 @@ public:
             return false;
         }
         auto tmp = nodes.find(key(tmpPath));
-        if (tmp == nodes.end() || tmp->second.isDir) {
-            error = "temporary file missing";
+        if (tmp == nodes.end() || tmp->second.isDir || tmp->second.isLink) {
+            error = "temporary file missing or link";
+            return false;
+        }
+        auto dst = nodes.find(key(dstPath));
+        if (dst != nodes.end() && dst->second.isLink) {
+            error = "refusing to replace link/reparse destination";
             return false;
         }
         FakeNode copy = tmp->second;
@@ -220,6 +315,7 @@ void makeRuntime(FakeFileSystem& f, const fs::path& root = kRoot) {
     f.addDir(root / "runtime");
     f.addDir(root / "runtime" / "bin");
     f.addFile(root / "runtime" / "bin" / "javaw.exe", "MZ");
+    f.addFile(root / INSTALL_MARKER_NAME, INSTALL_MARKER_CONTENT);
 }
 
 void addVersion(FakeFileSystem& f, const std::string& version, int64_t mtime = 0,
@@ -227,6 +323,14 @@ void addVersion(FakeFileSystem& f, const std::string& version, int64_t mtime = 0
                 const fs::path& root = kRoot) {
     f.addDir(root / "versions" / version, mtime);
     f.addDir(root / "versions" / version / "app", mtime);
+    f.addDir(root / "versions" / version / "app" / "lib", mtime);
+    f.addFile(root / "versions" / version / "app" / "lib" / "a.jar", "jar-" + version, mtime);
+    if (args.find("-Dxmusic.xcore.dir=.") != std::string::npos) {
+        f.addFile(root / "versions" / version / "app" / "xcore.dll", "xcore", mtime);
+    }
+    if (args.find("-Dxmusic.smtc.dir=.") != std::string::npos) {
+        f.addFile(root / "versions" / version / "app" / "win_smtc.dll", "smtc", mtime);
+    }
     f.addFile(root / "versions" / version / "app" / "jvmArgs.txt", args, mtime);
 }
 
@@ -428,6 +532,18 @@ void testPendingDecisionTable() {
     CHECK(d.rollbackUnavailable);
     CHECK_EQ(d.next.tries, 3);
     CHECK_EQ(d.next.startedAt, 1300);
+
+    // Quick relaunch inside the gap after the threshold must not rewrite state or rollback immediately, even if
+    // the previous version became available in the meantime.
+    s.tries = 3;
+    s.startedAt = 1000;
+    d = decidePendingAttempt(s, true, 1060);
+    CHECK(!d.rollback);
+    CHECK(!d.rollbackUnavailable);
+    CHECK(!d.stateChanged);
+    CHECK_EQ(d.next.tries, 3);
+    CHECK_EQ(d.next.startedAt, 1000);
+    CHECK_STR(d.next.version, "2.0.0");
 }
 
 void testCorruptCurrentJsonRecovery() {
@@ -523,7 +639,7 @@ void testRecoverySelectionRules() {
         CHECK_STR(r.targetVersion, "1.0.0");
         CHECK_STR(readCurrent(f).version, "1.0.0");
     }
-    // current.json that is a link/reparse point is not trusted; recovery replaces it with a regular file.
+    // current.json that is a link/reparse point is rejected and never overwritten/replaced.
     {
         FakeFileSystem f;
         FakeRunner runner;
@@ -534,9 +650,9 @@ void testRecoverySelectionRules() {
         f.addFile(kRoot / "current.json", serializeCurrentJson(crafted), 0, /*isLink=*/true);
         LauncherDependencies deps{f, runner, 20};
         LaunchResult r = runLauncher(kRoot, {}, deps);
-        CHECK(r.recovered);
-        CHECK_STR(r.targetVersion, "1.0.0");
-        CHECK(f.isRegularFile(kRoot / "current.json"));
+        CHECK_EQ(r.exitCode, kExitStateWriteFailed);
+        CHECK(runner.specs.empty());
+        CHECK(f.isLink(kRoot / "current.json"));
     }
     // Unsafe current version ("../evil") never escapes to a complete tree outside versions/.
     {
@@ -1053,6 +1169,7 @@ void testMissingLayoutAndIncompleteVersions() {
         f.addDir(kRoot / "runtime");
         f.addDir(kRoot / "runtime" / "bin");
         f.addFile(kRoot / "runtime" / "bin" / "javaw.exe", "MZ");
+        f.addFile(kRoot / INSTALL_MARKER_NAME, INSTALL_MARKER_CONTENT);
         f.addDir(kRoot / "versions", 0, /*isLink=*/true);
         CurrentState s;
         s.version = "1.0.0";
@@ -1234,38 +1351,212 @@ void testConfirmStartedProtocol() {
     CHECK(!confirmStarted(f, kRoot, "../evil", 1000).ok);
 }
 
+bool createDirLinkForTest(const fs::path& link, const fs::path& target) {
+    std::error_code ec;
+#ifdef _WIN32
+    // Directory junctions can be created without administrator privileges on Windows.
+    std::wstring cmd = L"cmd.exe /d /s /c \"mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back(L'\0');
+    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
+                        &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    ec.clear();
+    return exitCode == 0 && fs::exists(fs::symlink_status(link, ec)) && !ec;
+#else
+    fs::create_directory_symlink(target, link, ec);
+    return !ec && fs::exists(fs::symlink_status(link, ec));
+#endif
+}
+
+void testOwnershipStagingAndCompleteness() {
+    // Missing/invalid marker: launcher, layout validation and confirmation refuse and prune nothing.
+    {
+        FakeFileSystem f;
+        FakeRunner runner;
+        makeRuntime(f);
+        addVersion(f, "1.0.0", 10);
+        f.erase(kRoot / INSTALL_MARKER_NAME);
+        writeCurrent(f, CurrentState{"1.0.0", "", false, 0, 0, ""});
+        LauncherDependencies deps{f, runner, 100};
+        LaunchResult r = runLauncher(kRoot, {}, deps);
+        CHECK_EQ(r.exitCode, kExitInstallLayout);
+        CHECK(runner.specs.empty());
+        CHECK(!validateInstallLayout(f, kRoot).ok);
+        addVersion(f, "0.9.0", 5);
+        ConfirmStartedResult c = confirmStarted(f, kRoot, "1.0.0", 200);
+        CHECK(!c.ok);
+        CHECK(c.removedVersions.empty());
+        CHECK(f.has(kRoot / "versions" / "0.9.0"));
+        CHECK(!f.lockHeld);
+    }
+    // Confirmation prunes only owned ".<safe>.tmp" staging; unrelated dot and *.tmp dirs are preserved.
+    {
+        FakeFileSystem f;
+        makeRuntime(f);
+        addVersion(f, "1.0.0", 10);
+        f.addDir(kRoot / "versions" / ".1.0.1.tmp");
+        f.addDir(kRoot / "versions" / ".notes");
+        f.addFile(kRoot / "versions" / ".notes" / "private", "keep");
+        f.addDir(kRoot / "versions" / "notes.tmp");
+        f.addFile(kRoot / "versions" / "notes.tmp" / "private", "keep2");
+        f.addDir(kRoot / "versions" / ".cache.tmp");
+        f.addFile(kRoot / "versions" / ".cache.tmp" / "private", "keep3");
+        writeCurrent(f, CurrentState{"1.0.0", "", true, 1, 50, ""});
+        ConfirmStartedResult c = confirmStarted(f, kRoot, "1.0.0", 200);
+        CHECK(c.ok);
+        CHECK(!f.has(kRoot / "versions" / ".1.0.1.tmp"));
+        CHECK_STR(f.text(kRoot / "versions" / ".notes" / "private"), "keep");
+        CHECK_STR(f.text(kRoot / "versions" / "notes.tmp" / "private"), "keep2");
+        CHECK_STR(f.text(kRoot / "versions" / ".cache.tmp" / "private"), "keep3");
+        CHECK(!f.has(kRoot / "current.json.tmp"));
+        for (const auto& [nodeKey, node] : f.nodes) {
+            CHECK(nodeKey.find(".tmp") == std::string::npos || nodeKey.find("notes.tmp") != std::string::npos ||
+                  nodeKey.find(".notes") != std::string::npos || nodeKey.find(".cache.tmp") != std::string::npos);
+        }
+    }
+    // Incomplete version (missing referenced classpath jar) is rejected for launch and recovery.
+    {
+        FakeFileSystem f;
+        FakeRunner runner;
+        makeRuntime(f);
+        addVersion(f, "1.0.0", 10, "-cp\nlib/a.jar\nMainKt\n");
+        addVersion(f, "2.0.0", 20, "-cp\nlib/a.jar\nMainKt\n");
+        f.erase(kRoot / "versions" / "2.0.0" / "app" / "lib" / "a.jar");
+        LauncherDependencies deps{f, runner, 100};
+        LaunchResult r = runLauncher(kRoot, {}, deps);
+        CHECK_EQ(r.exitCode, 0);
+        CHECK(r.recovered);
+        CHECK_STR(r.targetVersion, "1.0.0");
+        CHECK_STR(readCurrent(f).version, "1.0.0");
+    }
+    // Entry point MainKt and native artifacts referenced by jvmArgs are required.
+    {
+        FakeFileSystem f;
+        FakeRunner runner;
+        makeRuntime(f);
+        addVersion(f, "1.0.0", 10, "-cp\nlib/a.jar\nMainKt\n");
+        addVersion(f, "2.0.0", 20, "-cp\nlib/a.jar\nNotTheMain\n");
+        addVersion(f, "3.0.0", 30, "-Dxmusic.xcore.dir=.\n-cp\nlib/a.jar\nMainKt\n");
+        f.erase(kRoot / "versions" / "3.0.0" / "app" / "xcore.dll");
+        LauncherDependencies deps{f, runner, 100};
+        LaunchResult r = runLauncher(kRoot, {}, deps);
+        CHECK_EQ(r.exitCode, 0);
+        CHECK_STR(r.targetVersion, "1.0.0");
+    }
+    // Lock acquisition failure reports a state failure without writing or launching.
+    {
+        FakeFileSystem f;
+        FakeRunner runner;
+        makeRuntime(f);
+        addVersion(f, "1.0.0", 10);
+        writeCurrent(f, CurrentState{"1.0.0", "", true, 0, 0, ""});
+        f.failLock = true;
+        LauncherDependencies deps{f, runner, 100};
+        LaunchResult r = runLauncher(kRoot, {}, deps);
+        CHECK_EQ(r.exitCode, kExitStateWriteFailed);
+        CHECK(runner.specs.empty());
+        CHECK_EQ(f.writeCount, 0);
+        CHECK(!f.lockHeld);
+    }
+    // Corrupt manifest metadata makes layout invalid fail-closed.
+    {
+        FakeFileSystem f;
+        makeRuntime(f);
+        addVersion(f, "1.0.0", 10);
+        f.addFile(kRoot / "manifest.json", "null");
+        writeCurrent(f, CurrentState{"1.0.0", "", false, 0, 0, ""});
+        CHECK(!validateInstallLayout(f, kRoot).ok);
+    }
+    // Version manifest hash mismatch rejects a recovery candidate even when its jar still exists.
+    {
+        FakeFileSystem f;
+        FakeRunner runner;
+        makeRuntime(f);
+        addVersion(f, "1.0.0", 10, "-cp\nlib/a.jar\nMainKt\n");
+        addVersion(f, "2.0.0", 20, "-cp\nlib/a.jar\nMainKt\n");
+        f.addFile(kRoot / "versions" / "2.0.0" / "version-manifest.json",
+                  "{\"schemaVersion\":1,\"version\":\"2.0.0\",\"files\":["
+                  "{\"path\":\"lib/a.jar\",\"sha256\":\"" +
+                      xmusic::sha256Hex("wrong-content") + "\",\"size\":13},"
+                  "{\"path\":\"jvmArgs.txt\",\"sha256\":\"" +
+                      xmusic::sha256Hex("-cp\nlib/a.jar\nMainKt\n") + "\",\"size\":22}]}");
+        LauncherDependencies deps{f, runner, 100};
+        LaunchResult r = runLauncher(kRoot, {}, deps);
+        CHECK_EQ(r.exitCode, 0);
+        CHECK(r.recovered);
+        CHECK_STR(r.targetVersion, "1.0.0");
+    }
+}
+
 void testStdFileSystemRemoveTreeSafety() {
     std::error_code ec;
-    const fs::path base = fs::temp_directory_path() / "xmusic-remove-tree-test";
-    fs::remove_all(base, ec);
-    fs::create_directories(base / "tree" / "nested", ec);
-    std::ofstream(base / "tree" / "nested" / "file.txt") << "data";
-    fs::create_symlink(base / "tree" / "nested" / "file.txt", base / "tree" / "link", ec);
+    ScopedDir scratch(uniqueTestDir("remove-tree"));
+    const fs::path tree = scratch.path / "tree";
+    fs::create_directories(tree / "nested", ec);
+    std::ofstream(tree / "nested" / "file.txt") << "data";
+    const fs::path fileLink = tree / "link";
+    fs::create_symlink(tree / "nested" / "file.txt", fileLink, ec);
+    if (!ec) {
+        StdFileSystem realFs;
+        std::string error;
+        CHECK(!realFs.removeTree(tree, error));
+        CHECK(fs::exists(tree / "nested" / "file.txt"));
+        fs::remove(fileLink, ec);
+    } else {
+        ec.clear();  // symlink creation unavailable on this host: skip only the symlink assertion
+    }
+    const fs::path linkTree = scratch.path / "linked-tree";
+    const fs::path outside = scratch.path / "outside";
+    fs::create_directories(outside, ec);
+    std::ofstream(outside / "keep.txt") << "keep";
+    const bool linked = createDirLinkForTest(linkTree, outside);
+    if (linked) {
+        StdFileSystem realFs;
+        std::string error;
+        CHECK(!realFs.removeTree(linkTree, error));
+        CHECK(fs::exists(outside / "keep.txt"));
+        // Removing a junction entry itself is allowed only through link-aware deletion; removeTree must refuse.
+#ifdef _WIN32
+        RemoveDirectoryW(linkTree.c_str());
+#else
+        std::error_code rmEc;
+        fs::remove(linkTree, rmEc);
+#endif
+    }
     StdFileSystem realFs;
     std::string error;
-    CHECK(!realFs.removeTree(base / "tree", error));
-    CHECK(fs::exists(base / "tree" / "nested" / "file.txt"));
-    fs::remove(base / "tree" / "link", ec);
-    CHECK(realFs.removeTree(base / "tree", error));
-    CHECK(!fs::exists(base / "tree"));
-    fs::remove_all(base, ec);
+    CHECK(realFs.removeTree(tree, error));
+    CHECK(!fs::exists(tree));
 }
 
 void testStdFileSystemIntegration() {
     std::error_code ec;
-    const fs::path root = fs::temp_directory_path() / "xmusic launcher test root";
-    fs::remove_all(root, ec);
+    ScopedDir scratch(uniqueTestDir("launcher-std"));
+    const fs::path root = scratch.path / "launcher test root";
     fs::create_directories(root / "runtime" / "bin", ec);
-    fs::create_directories(root / "versions" / "1.0.0" / "app", ec);
-    fs::create_directories(root / "versions" / "2.0.0" / "app", ec);
+    fs::create_directories(root / "versions" / "1.0.0" / "app" / "lib", ec);
+    fs::create_directories(root / "versions" / "2.0.0" / "app" / "lib", ec);
     CHECK(!ec);
     auto touch = [](const fs::path& path, const std::string& data) {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out << data;
     };
     touch(root / "runtime" / "bin" / "javaw.exe", "MZ");
-    touch(root / "versions" / "1.0.0" / "app" / "jvmArgs.txt", "-cp\nlib\nMainKt\n");
-    touch(root / "versions" / "2.0.0" / "app" / "jvmArgs.txt", "-cp\nlib\nMainKt\n");
+    touch(root / INSTALL_MARKER_NAME, INSTALL_MARKER_CONTENT);
+    touch(root / "versions" / "1.0.0" / "app" / "jvmArgs.txt", "-cp\nlib/a.jar\nMainKt\n");
+    touch(root / "versions" / "1.0.0" / "app" / "lib" / "a.jar", "jar1");
+    touch(root / "versions" / "2.0.0" / "app" / "jvmArgs.txt", "-cp\nlib/a.jar\nMainKt\n");
+    touch(root / "versions" / "2.0.0" / "app" / "lib" / "a.jar", "jar2");
     touch(root / "current.json", "{corrupt");
     std::error_code timeEc;
     fs::last_write_time(root / "versions" / "1.0.0", fs::last_write_time(root / "versions" / "1.0.0", timeEc) +
@@ -1284,6 +1575,8 @@ void testStdFileSystemIntegration() {
     CHECK_EQ(runner.specs.size(), size_t(1));
     if (runner.specs.size() == 1) {
         CHECK(runner.specs[0].workingDirectory == root / "versions" / "2.0.0" / "app");
+        CHECK(runner.specs[0].installRoot == root);
+        CHECK_STR(runner.specs[0].launchVersion, "2.0.0");
         CHECK_EQ(runner.specs[0].args.size(), size_t(2));
         if (runner.specs[0].args.size() == 2) {
             CHECK_STR(runner.specs[0].args[0],
@@ -1301,6 +1594,12 @@ void testStdFileSystemIntegration() {
     CHECK(!st.pending);
     CHECK_EQ(st.startedAt, 4242);
     CHECK(!fs::exists(root / "current.json.tmp"));
+    // No shared fixed temp files were created; only the installation lock may exist.
+    for (const auto& entry : fs::directory_iterator(root)) {
+        const std::string name = entry.path().filename().u8string();
+        CHECK(name != "current.json.tmp");
+        CHECK(name.find(".tmp") == std::string::npos);
+    }
 
     // Next launch is steady state and succeeds using the repaired current.json.
     runner.specs.clear();
@@ -1311,7 +1610,15 @@ void testStdFileSystemIntegration() {
     CHECK_STR(r.targetVersion, "2.0.0");
     CHECK_EQ(runner.specs.size(), size_t(1));
 
-    fs::remove_all(root, ec);
+    // Missing classpath jar makes a version incomplete and must not be selected for recovery.
+    fs::remove(root / "versions" / "2.0.0" / "app" / "lib" / "a.jar", ec);
+    fs::remove(root / "current.json", ec);
+    FakeRunner runner2;
+    LauncherDependencies deps3{realFs, runner2, 4260};
+    r = runLauncher(root, {}, deps3);
+    CHECK_EQ(r.exitCode, 0);
+    CHECK(r.recovered);
+    CHECK_STR(r.targetVersion, "1.0.0");
 }
 
 }  // namespace
@@ -1330,6 +1637,7 @@ int main() {
     testMissingLayoutAndIncompleteVersions();
     testValidateJvmArgsAndLayout();
     testConfirmStartedProtocol();
+    testOwnershipStagingAndCompleteness();
     testStdFileSystemRemoveTreeSafety();
     testStdFileSystemIntegration();
 

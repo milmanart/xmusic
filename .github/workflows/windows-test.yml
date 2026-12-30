@@ -195,6 +195,45 @@ jobs:
         run: |
           ./.github/scripts/windows-smoke.ps1 -ExePath "$env:APP_EXE" -OutDir "results"
 
+      - name: Build unsigned release images with MSVC CTest and run shipped lifecycle gate
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 `
+            -Version 0.5.0-unified `
+            -XcoreDir native\xcore\build\windows-x64 `
+            -SmtcDir native\win_smtc\build\windows-x64
+          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.5.0-unified) failed" }
+          ctest --test-dir native\win_launcher\build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "MSVC CTest failed" }
+          New-Item -ItemType Directory -Force results\release-lifecycle | Out-Null
+          $emptyNative = Join-Path $env:RUNNER_TEMP "xmusic-empty-native"
+          New-Item -ItemType Directory -Force $emptyNative | Out-Null
+          .\gradlew.bat --console=plain :apps:desktop:stageReleaseAppImage :apps:desktop:verifyReleaseAppImage `
+            -PreleaseVersion=0.5.0-unified -PrequireReleaseNative=false `
+            -PxcoreDir=native\xcore\build\windows-x64 -PsmtcDir=$emptyNative
+          if ($LASTEXITCODE -ne 0) { throw "incremental staging verification failed" }
+          if (Test-Path "apps\desktop\build\release\versions\0.5.0-unified\app\win_smtc.dll") {
+            throw "stale win_smtc.dll remained after incremental staging without smtc"
+          }
+          if (-not (Test-Path "apps\desktop\build\release\versions\0.5.0-unified\app\xcore.dll")) {
+            throw "xcore.dll missing from app root after staging"
+          }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 `
+            -Version 0.5.1-unified `
+            -XcoreDir native\xcore\build\windows-x64 `
+            -SmtcDir native\win_smtc\build\windows-x64 `
+            -SkipLauncherBuild -SkipTests
+          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.5.1-unified) failed" }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github\scripts\windows-release-lifecycle.ps1 `
+            -DistDir dist\windows `
+            -FirstVersion 0.5.0-unified `
+            -SecondVersion 0.5.1-unified `
+            -ResultsDir results\release-lifecycle
+          if ($LASTEXITCODE -ne 0) { throw "windows release lifecycle gate failed" }
+
       - name: Upload test results, screenshots and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -215,6 +254,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           path: results/xmusic-windows-app-image.zip
+
+      - name: Upload unsigned release artifacts and lifecycle results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmusic-windows-release
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            dist/windows/*.zip
+            dist/windows/*.sha256
+            dist/windows/*.release.json
+            dist/windows/xMusicSetup.exe
+            results/release-lifecycle/**
 
   windows-package-smoke:
     name: Extract packaged EXE and smoke test in a clean job

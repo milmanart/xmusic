@@ -6,6 +6,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -27,6 +30,10 @@ internal class LegacyMigrationHooks(
     val afterCopyFile: (relative: String, staged: Path) -> Unit = { _, _ -> },
     val failCopyFor: String? = null,
     val nowMillis: () -> Long = { System.currentTimeMillis() },
+)
+
+internal class LegacyWipeHooks(
+    val afterValidation: () -> Unit = {},
 )
 
 internal data class LegacyMigrationResult(
@@ -241,10 +248,14 @@ internal object DesktopLegacyMigration {
             writeManifest(staging, sourceAbs, sourceSnapshot, hooks.nowMillis())
             // Validate staged tree against source snapshot (manifest is an allowed extra managed file).
             val stagedSnapshot = scanPlainTree(staging, allowedExtraFile = MANIFEST_FILE_NAME) ?: return rollback()
-            if (!matchesSnapshot(stagedSnapshot, sourceSnapshot)) return rollback()
+            if (!matchesSnapshot(stagedSnapshot, sourceSnapshot) ||
+                stagedSnapshot.directories != sourceSnapshot.directories
+            ) return rollback()
             // Verify source was not mutated while copying.
             val sourceAfter = scanPlainTree(sourceAbs)
-            if (sourceAfter == null || !matchesSnapshot(sourceAfter, sourceSnapshot)) return rollback()
+            if (sourceAfter == null || !matchesSnapshot(sourceAfter, sourceSnapshot) ||
+                sourceAfter.directories != sourceSnapshot.directories
+            ) return rollback()
             if (stagedSnapshot.files.size != sourceSnapshot.files.size) return rollback()
             runCatching { Files.move(staging, finalDir, StandardCopyOption.ATOMIC_MOVE) }.onFailure {
                 return rollback()
@@ -261,15 +272,18 @@ internal object DesktopLegacyMigration {
     }
 
     /**
-     * Optional wipe of the legacy tree. Requires both explicit flags, a committed backup whose manifest still
-     * validates against the backup contents and names this exact source, and a source tree with no links/reparse
-     * points. On any failure nothing is deleted. Never called implicitly by the app or installer.
+     * Optional wipe of the legacy tree. Requires both explicit flags, a committed backup whose manifest,
+     * independent backup scan and current source snapshot are exactly equal (paths, sizes, hashes, including
+     * added/removed/changed/omitted files), and a source tree with no links/reparse points. Files are locked
+     * exclusively and re-scanned before deletion; any concurrent change or locked file aborts before deletion.
+     * Never called implicitly by the app or installer.
      */
     fun wipeLegacyData(
         source: Path,
         backupDir: Path,
         explicitConsent: Boolean,
         confirmWipe: Boolean,
+        hooks: LegacyWipeHooks = LegacyWipeHooks(),
     ): LegacyWipeResult {
         if (!explicitConsent || !confirmWipe) {
             return LegacyWipeResult(ok = false, error = "legacy wipe requires explicit consent and confirmation")
@@ -292,29 +306,112 @@ internal object DesktopLegacyMigration {
         }
         val manifest = readManifest(backupAbs)
             ?: return LegacyWipeResult(ok = false, error = "backup manifest is missing or invalid")
-        if (manifest.source != sourceAbs.toString()) {
+        val manifestSource = runCatching { Paths.get(manifest.source).toAbsolutePath().normalize() }.getOrNull()
+            ?: return LegacyWipeResult(ok = false, error = "backup manifest does not match this legacy source")
+        if (!DesktopPathSafety.isSameOrDescendantPath(manifestSource, sourceAbs) ||
+            !DesktopPathSafety.isSameOrDescendantPath(sourceAbs, manifestSource)
+        ) {
             return LegacyWipeResult(ok = false, error = "backup manifest does not match this legacy source")
         }
         val sourceTree = runCatching { scanPlainTree(sourceAbs) }.getOrNull()
-            ?: return LegacyWipeResult(ok = false, error = "legacy source contains links or exceeds bounds")
-        if (!validateBackupContents(backupAbs, manifest.files)) {
-            return LegacyWipeResult(ok = false, error = "backup validation failed; legacy data preserved")
+            ?: return LegacyWipeResult(ok = false, error = "legacy source is unavailable or locked, contains links, or exceeds bounds")
+        val backupTree = runCatching { scanPlainTree(backupAbs, allowedExtraFile = MANIFEST_FILE_NAME) }.getOrNull()
+            ?: return LegacyWipeResult(ok = false, error = "backup contains links or exceeds bounds")
+        val manifestSnapshot = snapshotFromManifest(manifest)
+        if (!matchesSnapshot(sourceTree, manifestSnapshot) || !matchesSnapshot(backupTree, manifestSnapshot)) {
+            return LegacyWipeResult(ok = false, error = "legacy source or backup differs from committed manifest; data preserved")
         }
-        val dirs = ArrayList<Path>()
-        val files = ArrayList<Path>()
-        if (!collectPlainTreePaths(sourceAbs, dirs, files)) {
-            return LegacyWipeResult(ok = false, error = "legacy source contains links; refusing to wipe")
+        if (sourceTree.directories != backupTree.directories) {
+            return LegacyWipeResult(ok = false, error = "legacy source directory layout differs from backup; data preserved")
+        }
+        hooks.afterValidation()
+        val backupAfterHook = runCatching { scanPlainTree(backupAbs, allowedExtraFile = MANIFEST_FILE_NAME) }.getOrNull()
+        if (backupAfterHook == null || !matchesSnapshot(backupAfterHook, manifestSnapshot) ||
+            backupAfterHook.directories != sourceTree.directories
+        ) {
+            return LegacyWipeResult(ok = false, error = "backup changed during validation; data preserved")
+        }
+
+        val channels = ArrayList<FileChannel>()
+        val lockedFiles = ArrayList<Pair<FileSnapshot, FileChannel>>()
+        val locks = ArrayList<FileLock>()
+        fun releaseAll() {
+            for (lock in locks.asReversed()) runCatching { lock.release() }
+            locks.clear()
+            for (channel in channels.asReversed()) runCatching { channel.close() }
+            channels.clear()
         }
         try {
-            for (file in files) Files.deleteIfExists(file)
-            for (dir in dirs.asReversed()) Files.deleteIfExists(dir)
-        } catch (_: Throwable) {
-            return LegacyWipeResult(ok = false, error = "legacy wipe failed")
+            for (file in sourceTree.files) {
+                val path = sourceAbs.resolve(file.relative)
+                if (!isSameOrDescendant(path, sourceAbs) || !isPlainRegularFile(path)) {
+                    releaseAll()
+                    return LegacyWipeResult(ok = false, error = "legacy source changed before wipe")
+                }
+                val channel = try {
+                    FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE)
+                } catch (_: Throwable) {
+                    releaseAll()
+                    return LegacyWipeResult(ok = false, error = "legacy file is unavailable or locked; data preserved")
+                }
+                channels.add(channel)
+                val lock = try {
+                    channel.tryLock()
+                } catch (_: OverlappingFileLockException) {
+                    releaseAll()
+                    return LegacyWipeResult(ok = false, error = "legacy file is locked; data preserved")
+                } catch (_: Throwable) {
+                    releaseAll()
+                    return LegacyWipeResult(ok = false, error = "legacy file is locked; data preserved")
+                }
+                if (lock == null) {
+                    releaseAll()
+                    return LegacyWipeResult(ok = false, error = "legacy file is locked; data preserved")
+                }
+                locks.add(lock)
+                lockedFiles.add(file to channel)
+            }
+            // Verify the locked source tree layout and exact file fingerprints without reopening paths.
+            val dirs = ArrayList<Path>()
+            val files = ArrayList<Path>()
+            if (!collectPlainTreePaths(sourceAbs, dirs, files)) {
+                releaseAll()
+                return LegacyWipeResult(ok = false, error = "legacy source contains links; refusing to wipe")
+            }
+            val relativeDirs = dirs.mapNotNull { dir ->
+                runCatching { sourceAbs.relativize(dir).toString().replace('\\', '/') }.getOrNull()
+            }.filter { it.isNotEmpty() }.sorted()
+            val relativeFiles = files.mapNotNull { file ->
+                runCatching { sourceAbs.relativize(file).toString().replace('\\', '/') }.getOrNull()
+            }.sorted()
+            if (relativeDirs != sourceTree.directories ||
+                relativeFiles != sourceTree.files.map { it.relative }.sorted()
+            ) {
+                releaseAll()
+                return LegacyWipeResult(ok = false, error = "legacy source changed during validation; data preserved")
+            }
+            for ((snapshot, channel) in lockedFiles) {
+                val size = runCatching { channel.size() }.getOrNull()
+                if (size != snapshot.size || sha256Channel(channel, snapshot.size) != snapshot.sha256) {
+                    releaseAll()
+                    return LegacyWipeResult(ok = false, error = "legacy source changed during validation; data preserved")
+                }
+            }
+            // Verified under exclusive locks; close our handles before deletion (Windows cannot delete open files).
+            releaseAll()
+            try {
+                for (file in files) Files.deleteIfExists(file)
+                for (dir in dirs.asReversed()) Files.deleteIfExists(dir)
+            } catch (_: Throwable) {
+                return LegacyWipeResult(ok = false, error = "legacy wipe failed")
+            }
+            if (Files.exists(sourceAbs, LinkOption.NOFOLLOW_LINKS)) {
+                return LegacyWipeResult(ok = false, error = "legacy source was not fully removed")
+            }
+            return LegacyWipeResult(ok = true, removed = true, removedFiles = sourceTree.files.size)
+        } finally {
+            releaseAll()
         }
-        if (Files.exists(sourceAbs, LinkOption.NOFOLLOW_LINKS)) {
-            return LegacyWipeResult(ok = false, error = "legacy source was not fully removed")
-        }
-        return LegacyWipeResult(ok = true, removed = true, removedFiles = sourceTree.files.size)
     }
 
     // ---- helpers ----
@@ -341,13 +438,29 @@ internal object DesktopLegacyMigration {
             }
     }.getOrDefault(false)
 
-    private fun isSameOrDescendant(candidate: Path, tree: Path): Boolean {
-        val c = candidate.toAbsolutePath().normalize().toString()
-        val t = tree.toAbsolutePath().normalize().toString()
-        if (c == t) return true
-        val sep = java.io.File.separator
-        val prefix = if (t.endsWith(sep)) t else t + sep
-        return c.startsWith(prefix)
+    private fun isSameOrDescendant(candidate: Path, tree: Path): Boolean =
+        DesktopPathSafety.isSameOrDescendantPath(candidate, tree)
+
+    private fun sha256Channel(channel: FileChannel, expectedSize: Long): String? {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            channel.position(0)
+            val buffer = java.nio.ByteBuffer.allocate(64 * 1024)
+            var total = 0L
+            while (true) {
+                buffer.clear()
+                val read = channel.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > expectedSize) return null
+                buffer.flip()
+                digest.update(buffer)
+            }
+            if (total != expectedSize) null
+            else digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun sha256File(path: Path): String {
@@ -434,7 +547,6 @@ internal object DesktopLegacyMigration {
 
     private fun matchesSnapshot(candidate: TreeSnapshot, reference: TreeSnapshot): Boolean {
         if (candidate.files.size != reference.files.size) return false
-        if (candidate.directories != reference.directories) return false
         for (index in reference.files.indices) {
             val a = candidate.files[index]
             val b = reference.files[index]
@@ -491,6 +603,7 @@ internal object DesktopLegacyMigration {
         if (legacyVersion != LEGACY_VERSION) return null
         val source = (obj["source"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
         val array = obj["files"] as? JsonArray ?: return null
+        val seenPaths = HashSet<String>()
         val files = ArrayList<FileSnapshot>()
         for (element in array) {
             val fileObj = element as? JsonObject ?: return null
@@ -501,19 +614,17 @@ internal object DesktopLegacyMigration {
                 return null
             }
             if (!Regex("^[0-9a-f]{64}$").matches(hash) || size < 0) return null
+            if (!seenPaths.add(rel)) return null
             files.add(FileSnapshot(rel, size, hash))
         }
+        files.sortBy { it.relative }
         return ManifestData(source, files)
     }
 
-    private fun validateBackupContents(backupDir: Path, files: List<FileSnapshot>): Boolean {
-        for (file in files) {
-            val path = backupDir.resolve(file.relative)
-            if (!isSameOrDescendant(path, backupDir) || !isPlainRegularFile(path)) return false
-            if (runCatching { Files.size(path) }.getOrNull() != file.size) return false
-            if (runCatching { sha256File(path) }.getOrNull() != file.sha256) return false
-        }
-        return true
+    private fun snapshotFromManifest(manifest: ManifestData): TreeSnapshot {
+        var total = 0L
+        for (file in manifest.files) total += file.size
+        return TreeSnapshot(emptyList(), manifest.files.sortedBy { it.relative }, total)
     }
 
     private fun collectPlainTreePaths(root: Path, dirs: MutableList<Path>, files: MutableList<Path>): Boolean {

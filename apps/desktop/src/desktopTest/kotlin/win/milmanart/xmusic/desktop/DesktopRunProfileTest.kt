@@ -229,8 +229,15 @@ class DesktopRunProfileTest {
     private fun makeInstalledLayout(root: Path, version: String, extra: (Path) -> Unit = {}) {
         Files.createDirectories(root.resolve("runtime").resolve("bin"))
         writeFile(root.resolve("runtime").resolve("bin").resolve("javaw.exe"), "MZ")
+        writeFile(root.resolve("xmusic-install.json"), DesktopLauncherProtocol.INSTALL_MARKER_CONTENT)
+        Files.createDirectories(root.resolve("versions").resolve(version).resolve("app").resolve("lib"))
         writeFile(root.resolve("versions").resolve(version).resolve("app").resolve("jvmArgs.txt"), "-cp\nlib\nMainKt\n")
         extra(root)
+    }
+
+    private fun makeVersionDir(root: Path, version: String, args: String = "-cp\nlib\nMainKt\n") {
+        Files.createDirectories(root.resolve("versions").resolve(version).resolve("app").resolve("lib"))
+        writeFile(root.resolve("versions").resolve(version).resolve("app").resolve("jvmArgs.txt"), args)
     }
 
     @Test
@@ -240,7 +247,7 @@ class DesktopRunProfileTest {
             val root = base.resolve("install root")
             val version = "1.0.0"
             makeInstalledLayout(root, version) { r ->
-                writeFile(r.resolve("versions").resolve("0.9.0").resolve("app").resolve("jvmArgs.txt"), "-cp\nlib\nMainKt\n")
+                makeVersionDir(r, "0.9.0")
                 Files.createDirectories(r.resolve("versions").resolve(".1.0.1.tmp"))
                 writeFile(r.resolve("versions").resolve(".1.0.1.tmp").resolve("partial"), "x")
                 Files.createDirectories(r.resolve("versions").resolve("unrelated-dir"))
@@ -294,13 +301,35 @@ class DesktopRunProfileTest {
             assertFalse(again.stateChanged)
             assertEquals(before, Files.readAllBytes(root.resolve("current.json")).toList())
 
-            // Java-home runtime detection also finds the root (version comes from current.json).
+            // Java-home detection requires launcher-provided identity; current.json self-reference is never used.
+            assertNull(
+                DesktopLauncherProtocol.detectInstalledLaunch(
+                    cwd = base.resolve("elsewhere"),
+                    javaHome = root.resolve("runtime"),
+                    overrideRoot = null,
+                    os = DesktopOs.OTHER,
+                    launcherVersion = null,
+                    launcherRoot = null,
+                ),
+            )
+            assertNull(
+                DesktopLauncherProtocol.detectInstalledLaunch(
+                    cwd = base.resolve("elsewhere"),
+                    javaHome = null,
+                    overrideRoot = root.toString(),
+                    os = DesktopOs.OTHER,
+                    launcherVersion = null,
+                    launcherRoot = null,
+                ),
+            )
             val viaJava = assertNotNull(
                 DesktopLauncherProtocol.detectInstalledLaunch(
                     cwd = base.resolve("elsewhere"),
                     javaHome = root.resolve("runtime"),
                     overrideRoot = null,
                     os = DesktopOs.OTHER,
+                    launcherVersion = version,
+                    launcherRoot = root.toString(),
                 ),
             )
             assertEquals(root, viaJava.root)
@@ -316,8 +345,8 @@ class DesktopRunProfileTest {
         try {
             val root = base.resolve("install")
             makeInstalledLayout(root, "2.0.0") { r ->
-                writeFile(r.resolve("versions").resolve("1.0.0").resolve("app").resolve("jvmArgs.txt"), "-cp\nlib\nMainKt\n")
-                writeFile(r.resolve("versions").resolve("0.5.0").resolve("app").resolve("jvmArgs.txt"), "-cp\nlib\nMainKt\n")
+                makeVersionDir(r, "1.0.0")
+                makeVersionDir(r, "0.5.0")
                 writeFile(
                     r.resolve("current.json"),
                     "{\"version\":\"2.0.0\",\"previous\":\"1.0.0\",\"pending\":true,\"tries\":1," +
@@ -438,6 +467,75 @@ class DesktopRunProfileTest {
         assertFalse(DesktopLauncherProtocol.isSafeVersionName("1.0.0."))
         assertFalse(DesktopLauncherProtocol.isSafeVersionName("LPT1"))
         assertTrue(DesktopLauncherProtocol.isSafeVersionName("0.5.0-unified"))
+    }
+
+    @Test
+    fun confirmationRequiresOwnershipCompletenessAndOnlyPrunesOwnedStaging() {
+        val base = tempDir()
+        try {
+            val root = base.resolve("install")
+            makeInstalledLayout(root, "1.0.0") { r ->
+                makeVersionDir(r, "0.9.0")
+                Files.createDirectories(r.resolve("versions").resolve(".1.0.1.tmp"))
+                writeFile(r.resolve("versions").resolve(".1.0.1.tmp").resolve("partial"), "x")
+                Files.createDirectories(r.resolve("versions").resolve(".notes"))
+                writeFile(r.resolve("versions").resolve(".notes").resolve("private"), "keep")
+                Files.createDirectories(r.resolve("versions").resolve("notes.tmp"))
+                writeFile(r.resolve("versions").resolve("notes.tmp").resolve("private"), "keep2")
+                Files.createDirectories(r.resolve("versions").resolve(".cache.tmp"))
+                writeFile(r.resolve("versions").resolve(".cache.tmp").resolve("private"), "keep3")
+                writeFile(
+                    r.resolve("current.json"),
+                    "{\"version\":\"1.0.0\",\"previous\":\"\",\"pending\":true,\"tries\":2," +
+                        "\"started_at\":123,\"rolledBackFrom\":\"\"}\n",
+                )
+            }
+            val cwd = root.resolve("versions").resolve("1.0.0").resolve("app")
+            val installed = assertNotNull(
+                DesktopLauncherProtocol.detectInstalledLaunch(cwd, null, null, DesktopOs.OTHER, null, null),
+            )
+            val outcome = DesktopLauncherProtocol.confirmStarted(installed)
+            assertTrue(outcome.ok, outcome.error)
+            assertTrue(outcome.removedVersions.contains("0.9.0"))
+            assertTrue(outcome.removedStaging.contains(".1.0.1.tmp"))
+            assertTrue(Files.exists(root.resolve("versions").resolve(".notes").resolve("private")))
+            assertTrue(Files.exists(root.resolve("versions").resolve("notes.tmp").resolve("private")))
+            assertTrue(Files.exists(root.resolve("versions").resolve(".cache.tmp").resolve("private")))
+            assertFalse(Files.exists(root.resolve("versions").resolve("0.9.0")))
+            assertFalse(Files.exists(root.resolve("versions").resolve(".1.0.1.tmp")))
+            assertTrue(Files.isRegularFile(root.resolve(DesktopLauncherProtocol.INSTALL_LOCK_NAME)))
+            Files.list(root).use { entries ->
+                assertTrue(entries.noneMatch { it.fileName.toString().endsWith(".tmp") })
+            }
+
+            // Missing/corrupt marker refuses confirmation and leaves everything untouched.
+            Files.writeString(root.resolve(DesktopLauncherProtocol.INSTALL_MARKER_NAME), "{}", Charsets.UTF_8)
+            // Detection rejects unmarked roots outright.
+            assertNull(DesktopLauncherProtocol.detectInstalledLaunch(cwd, null, null, DesktopOs.OTHER, null, null))
+            val directConfirm = DesktopLauncherProtocol.confirmStarted(installed.copy(runningVersion = "1.0.0"))
+            assertFalse(directConfirm.ok)
+            assertTrue(Files.exists(root.resolve("versions").resolve("1.0.0")))
+
+            // Missing referenced jar makes the version incomplete for detection/confirmation.
+            Files.writeString(root.resolve(DesktopLauncherProtocol.INSTALL_MARKER_NAME), DesktopLauncherProtocol.INSTALL_MARKER_CONTENT, Charsets.UTF_8)
+            Files.writeString(root.resolve("versions").resolve("1.0.0").resolve("app").resolve("jvmArgs.txt"), "-cp\nlib/a.jar\nMainKt\n", Charsets.UTF_8)
+            assertNull(DesktopLauncherProtocol.detectInstalledLaunch(cwd, null, null, DesktopOs.OTHER, null, null))
+            Files.createDirectories(root.resolve("versions").resolve("1.0.0").resolve("app").resolve("lib"))
+            writeFile(root.resolve("versions").resolve("1.0.0").resolve("app").resolve("lib").resolve("a.jar"), "jar")
+            assertNotNull(DesktopLauncherProtocol.detectInstalledLaunch(cwd, null, null, DesktopOs.OTHER, null, null))
+
+            // Windows case-insensitive version identity helper.
+            assertEquals(
+                DesktopLauncherProtocol.versionIdentity("1.0.0-RC", DesktopOs.WINDOWS),
+                DesktopLauncherProtocol.versionIdentity("1.0.0-rc", DesktopOs.WINDOWS),
+            )
+            assertNotEquals(
+                DesktopLauncherProtocol.versionIdentity("1.0.0-RC", DesktopOs.OTHER),
+                DesktopLauncherProtocol.versionIdentity("1.0.0-rc", DesktopOs.OTHER),
+            )
+        } finally {
+            deleteTree(base)
+        }
     }
 
     @Test

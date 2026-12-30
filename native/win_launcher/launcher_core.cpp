@@ -1,6 +1,7 @@
 #include "launcher_core.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -9,7 +10,9 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <system_error>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -20,8 +23,14 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
+
+#include "release_manifest.h"
+#include "sha256.h"
 
 namespace xmusic::launcher {
 
@@ -412,14 +421,47 @@ int compareVersions(const std::string& a, const std::string& b) {
 
 std::filesystem::path currentJsonPath(const std::filesystem::path& root) { return root / "current.json"; }
 
+std::filesystem::path childPath(const std::filesystem::path& parent, const std::string& utf8Name) {
+    return parent / std::filesystem::u8path(utf8Name);
+}
+
+uint64_t nextTempNonce() {
+    static std::atomic<uint64_t> counter{0};
+    uint64_t tick = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    return (tick << 16) ^ (++counter);
+}
+
 bool writeStateAtomic(FileSystem& fs, const std::filesystem::path& currentPath, const CurrentState& state,
                       std::string& error) {
-    std::filesystem::path tmp = currentPath;
-    tmp += ".tmp";
-    std::string data = serializeCurrentJson(state);
-    if (!fs.writeFile(tmp, data, error)) {
+    if (fs.isRegularFile(currentPath)) {
+        // Existing state is a plain regular file; okay to replace atomically.
+    } else {
+        // Either missing, or a link/directory: refuse to replace non-plain state.
+        std::string probeError;
         std::string ignored;
-        fs.removeFile(tmp, ignored);
+        if (fs.readFileCapped(currentPath, 1, ignored, probeError) != ReadStatus::NotFound) {
+            error = "current.json exists but is not a plain regular file";
+            return false;
+        }
+    }
+    const std::string data = serializeCurrentJson(state);
+    std::filesystem::path tmp;
+    bool created = false;
+    for (int attempt = 0; attempt < 8 && !created; ++attempt) {
+        const std::string name = currentPath.filename().u8string() + "." + std::to_string(nextTempNonce()) + ".tmp";
+        tmp = currentPath.parent_path() / std::filesystem::u8path(name);
+        std::string createError;
+        if (fs.writeFileExclusive(tmp, data, createError)) {
+            created = true;
+        } else if (!fs.isRegularFile(tmp)) {
+            error = createError;
+            return false;
+        }
+    }
+    if (!created) {
+        error = "cannot create unique temporary state file";
         return false;
     }
     if (!fs.atomicReplace(tmp, currentPath, error)) {
@@ -429,6 +471,29 @@ bool writeStateAtomic(FileSystem& fs, const std::filesystem::path& currentPath, 
     }
     return true;
 }
+
+class ScopedInstallLock {
+public:
+    ScopedInstallLock(FileSystem& fs, std::filesystem::path root, std::string& error)
+        : fs_(fs), root_(std::move(root)) {
+        acquired_ = fs_.acquireInstallLock(root_, error);
+    }
+    ~ScopedInstallLock() { release(); }
+    void release() {
+        if (acquired_) {
+            fs_.releaseInstallLock(root_);
+            acquired_ = false;
+        }
+    }
+    bool ok() const { return acquired_; }
+    ScopedInstallLock(const ScopedInstallLock&) = delete;
+    ScopedInstallLock& operator=(const ScopedInstallLock&) = delete;
+
+private:
+    FileSystem& fs_;
+    std::filesystem::path root_;
+    bool acquired_ = false;
+};
 
 struct RecoveryOutcome {
     bool found = false;
@@ -498,6 +563,8 @@ LaunchResult launchSelected(FileSystem& fs, ProcessRunner& runner, const std::fi
     ProcessSpec spec;
     spec.executable = runtimeExe;
     spec.workingDirectory = appDir;
+    spec.installRoot = root;
+    spec.launchVersion = version;
     spec.args.push_back("@" + argFile.u8string());
     for (const std::string& arg : forwardedArgs) spec.args.push_back(arg);
 
@@ -512,6 +579,18 @@ LaunchResult launchSelected(FileSystem& fs, ProcessRunner& runner, const std::fi
 }
 
 }  // namespace
+
+bool isOwnedVersionStagingName(const std::string& name) {
+    if (name.size() < 3 || name.front() != '.') return false;
+    std::string suffix = name.substr(name.size() - 4);
+    for (char& c : suffix) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    if (suffix != ".TMP") return false;
+    const std::string middle = name.substr(1, name.size() - 1 - 4);
+    if (middle.empty() || middle.front() < '0' || middle.front() > '9') return false;
+    return isSafeVersionName(middle);
+}
 
 bool isSafeVersionName(const std::string& name) {
     if (name.empty() || name.size() > 96) return false;
@@ -583,11 +662,14 @@ PendingDecision decidePendingAttempt(const CurrentState& current, bool previousU
 
     const bool separated =
         current.tries <= 0 || current.startedAt <= 0 || nowSeconds - current.startedAt > ATTEMPT_GAP_S;
-    if (separated) {
-        decision.next.tries = current.tries <= 0 ? 1 : current.tries + 1;
-        decision.next.startedAt = nowSeconds;
-        decision.stateChanged = true;
+    if (!separated) {
+        // Quick relaunches within the gap belong to the same attempt: no rewrite and no rollback even if the
+        // previous version happened to become available or the counter already exceeded the threshold.
+        return decision;
     }
+    decision.next.tries = current.tries <= 0 ? 1 : current.tries + 1;
+    decision.next.startedAt = nowSeconds;
+    decision.stateChanged = true;
 
     if (decision.next.tries > MAX_TRIES_BEFORE_ROLLBACK) {
         if (previousUsable) {
@@ -606,10 +688,305 @@ PendingDecision decidePendingAttempt(const CurrentState& current, bool previousU
             if (decision.next.tries > MAX_TRIES_BEFORE_ROLLBACK + 1) {
                 decision.next.tries = MAX_TRIES_BEFORE_ROLLBACK + 1;
             }
-            decision.stateChanged = true;
         }
     }
     return decision;
+}
+
+namespace {
+
+std::string trimAscii(const std::string& value) {
+    size_t begin = 0;
+    size_t end = value.size();
+    while (begin < end && (value[begin] == ' ' || value[begin] == '\t' || value[begin] == '\r' || value[begin] == '\n')) {
+        ++begin;
+    }
+    while (end > begin &&
+           (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r' || value[end - 1] == '\n')) {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
+std::string unquoteWholeValue(const std::string& value) {
+    if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+        return value.substr(1, value.size() - 2);
+    }
+    return value;
+}
+
+bool startsWithAscii(const std::string& value, const std::string& prefix) {
+    return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool endsWithAscii(const std::string& value, const std::string& suffix) {
+    return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+struct JvmArgsStructure {
+    std::vector<std::string> classpathEntries;
+    bool needsXcore = false;
+    bool needsSmtc = false;
+    bool hasMainEntry = false;
+};
+
+bool parseJvmArgsStructure(const std::string& content, JvmArgsStructure& out, std::string& error) {
+    out = JvmArgsStructure{};
+    std::vector<std::string> lines;
+    size_t start = 0;
+    for (size_t i = 0; i <= content.size(); ++i) {
+        if (i == content.size() || content[i] == '\n') {
+            lines.push_back(trimAscii(content.substr(start, i - start)));
+            start = i + 1;
+        }
+    }
+    bool expectingClasspath = false;
+    auto addClasspath = [&](const std::string& raw) -> bool {
+        const std::string value = unquoteWholeValue(raw);
+        if (value.empty()) {
+            error = "empty classpath";
+            return false;
+        }
+        size_t entryStart = 0;
+        for (size_t i = 0; i <= value.size(); ++i) {
+            if (i == value.size() || value[i] == ';') {
+                const std::string entry = value.substr(entryStart, i - entryStart);
+                if (entry.empty()) {
+                    error = "empty classpath entry";
+                    return false;
+                }
+                out.classpathEntries.push_back(entry);
+                entryStart = i + 1;
+            }
+        }
+        return true;
+    };
+    for (const std::string& line : lines) {
+        if (line.empty()) continue;
+        const std::string option = unquoteWholeValue(line);
+        if (expectingClasspath) {
+            if (!addClasspath(option)) return false;
+            expectingClasspath = false;
+            continue;
+        }
+        if (option == "-cp" || option == "-classpath") {
+            expectingClasspath = true;
+            continue;
+        }
+        if (startsWithAscii(option, "-cp=")) {
+            if (!addClasspath(option.substr(4))) return false;
+            continue;
+        }
+        if (startsWithAscii(option, "-classpath=")) {
+            if (!addClasspath(option.substr(11))) return false;
+            continue;
+        }
+        if (option == "-Dxmusic.xcore.dir=.") out.needsXcore = true;
+        if (option == "-Dxmusic.smtc.dir=.") out.needsSmtc = true;
+        if (!option.empty() && option.front() != '-' && endsWithAscii(option, "MainKt")) out.hasMainEntry = true;
+    }
+    if (expectingClasspath) {
+        error = "classpath option has no value";
+        return false;
+    }
+    return true;
+}
+
+bool collectPlainRelativeFiles(FileSystem& fs, const std::filesystem::path& base, const std::filesystem::path& current,
+                               const std::string& prefix, std::vector<std::string>& files, std::string& error,
+                               size_t& visited) {
+    if (++visited > 50000) {
+        error = "app tree is too large";
+        return false;
+    }
+    std::vector<DirEntry> entries;
+    if (!fs.listDirectory(current, entries, error)) return false;
+    for (const DirEntry& entry : entries) {
+        if (entry.isLink) {
+            error = "link/reparse point in app tree: " + entry.name;
+            return false;
+        }
+        const std::filesystem::path child = childPath(current, entry.name);
+        const std::string rel = prefix.empty() ? entry.name : prefix + "/" + entry.name;
+        if (entry.isDirectory) {
+            if (!collectPlainRelativeFiles(fs, base, child, rel, files, error, visited)) return false;
+        } else if (fs.isRegularFile(child)) {
+            files.push_back(rel);
+        } else {
+            error = "unsupported entry in app tree: " + rel;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validateVersionManifestFile(FileSystem& fs, const std::filesystem::path& root, const std::string& version,
+                                 const std::filesystem::path& appDir, const std::vector<std::string>& appFiles,
+                                 std::string& reason) {
+    const std::filesystem::path versionManifest = root / "versions" / std::filesystem::u8path(version) /
+                                                   "version-manifest.json";
+    {
+        std::string probe;
+        std::string probeError;
+        ReadStatus probeStatus = fs.readFileCapped(versionManifest, 1, probe, probeError);
+        if (probeStatus == ReadStatus::NotFound) return true;
+    }
+    if (!fs.isRegularFile(versionManifest)) {
+        reason = "versions/" + version + "/version-manifest.json is not a plain regular file";
+        return false;
+    }
+    std::string raw;
+    std::string readError;
+    if (fs.readFileCapped(versionManifest, MAX_MANIFEST_BYTES, raw, readError) != ReadStatus::Ok) {
+        reason = "version-manifest.json cannot be read: " + readError;
+        return false;
+    }
+    manifest::VersionManifest parsed;
+    std::string parseError;
+    if (!manifest::parseVersionManifest(raw, parsed, parseError)) {
+        reason = "version-manifest.json is invalid: " + parseError;
+        return false;
+    }
+    if (parsed.version != version) {
+        reason = "version-manifest.json version does not match version directory";
+        return false;
+    }
+    std::map<std::string, manifest::FileEntry> expected;
+    for (const manifest::FileEntry& entry : parsed.files) {
+        expected[entry.path] = entry;
+        const std::filesystem::path actual = appDir / std::filesystem::u8path(entry.path);
+        if (!fs.isRegularFile(actual)) {
+            reason = "version-manifest file is missing: " + entry.path;
+            return false;
+        }
+        std::string hash;
+        uint64_t size = 0;
+        std::string hashError;
+        if (!fs.hashFileSha256(actual, 1024ull * 1024ull * 1024ull, hash, size, hashError)) {
+            reason = "cannot hash version-manifest file " + entry.path + ": " + hashError;
+            return false;
+        }
+        if (size != entry.size || hash != entry.sha256) {
+            reason = "version-manifest hash/size mismatch for " + entry.path;
+            return false;
+        }
+    }
+    if (expected.size() != appFiles.size()) {
+        reason = "version-manifest inventory does not match app files on disk";
+        return false;
+    }
+    for (const std::string& rel : appFiles) {
+        if (expected.find(rel) == expected.end()) {
+            reason = "version-manifest is missing app file: " + rel;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validateVersionAgainstManifest(FileSystem& fs, const std::filesystem::path& root, const std::string& version,
+                                    const std::filesystem::path& appDir, std::string& reason) {
+    const std::filesystem::path manifestPath = root / "manifest.json";
+    if (!fs.isRegularFile(manifestPath)) {
+        if (fs.isDirectory(manifestPath)) {
+            reason = "manifest.json is not a plain regular file";
+            return false;
+        }
+        return true;
+    }
+    std::string raw;
+    std::string readError;
+    ReadStatus status = fs.readFileCapped(manifestPath, MAX_MANIFEST_BYTES, raw, readError);
+    if (status != ReadStatus::Ok) {
+        reason = "manifest.json cannot be read: " + readError;
+        return false;
+    }
+    manifest::ReleaseManifest manifestValue;
+    std::string parseError;
+    if (!manifest::parseReleaseManifest(raw, manifestValue, parseError)) {
+        reason = "manifest.json is invalid: " + parseError;
+        return false;
+    }
+    if (manifestValue.version != version) return true;  // manifest describes another version (e.g. rollback target)
+    if (!manifest::validateManifestAppEntries(manifestValue, version, parseError)) {
+        reason = "manifest app inventory is invalid: " + parseError;
+        return false;
+    }
+    std::map<std::string, bool> listed;
+    const std::string prefix = "versions/" + version + "/app/";
+    for (const manifest::FileEntry& entry : manifestValue.appFiles) {
+        const std::string rel = entry.path.substr(prefix.size());
+        listed[rel] = true;
+        const std::filesystem::path actual = appDir / std::filesystem::u8path(rel);
+        if (!fs.isRegularFile(actual)) {
+            reason = "manifest app file is missing: " + entry.path;
+            return false;
+        }
+        std::string hash;
+        uint64_t size = 0;
+        std::string hashError;
+        if (!fs.hashFileSha256(actual, 1024ull * 1024ull * 1024ull, hash, size, hashError)) {
+            reason = "cannot hash app file " + entry.path + ": " + hashError;
+            return false;
+        }
+        if (size != entry.size || hash != entry.sha256) {
+            reason = "manifest hash/size mismatch for " + entry.path;
+            return false;
+        }
+    }
+    std::vector<std::string> actualFiles;
+    std::string walkError;
+    size_t visited = 0;
+    if (!collectPlainRelativeFiles(fs, appDir, appDir, "", actualFiles, walkError, visited)) {
+        reason = walkError;
+        return false;
+    }
+    if (actualFiles.size() != listed.size()) {
+        reason = "manifest app inventory does not match files on disk";
+        return false;
+    }
+    for (const std::string& rel : actualFiles) {
+        if (listed.find(rel) == listed.end()) {
+            reason = "unlisted file in app directory: " + rel;
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string versionIdentityKey(const std::string& version) {
+#ifdef _WIN32
+    std::string key = version;
+    for (char& c : key) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return key;
+#else
+    return version;
+#endif
+}
+
+}  // namespace
+
+bool validateInstallMarker(FileSystem& fs, const std::filesystem::path& root, std::string& error) {
+    error.clear();
+    const std::filesystem::path marker = root / INSTALL_MARKER_NAME;
+    if (!fs.isRegularFile(marker)) {
+        error = "installation ownership marker is missing or not a plain regular file";
+        return false;
+    }
+    std::string content;
+    std::string readError;
+    ReadStatus status = fs.readFileCapped(marker, 4096, content, readError);
+    if (status != ReadStatus::Ok) {
+        error = "cannot read installation ownership marker: " + readError;
+        return false;
+    }
+    if (content != INSTALL_MARKER_CONTENT) {
+        error = "installation ownership marker content is invalid";
+        return false;
+    }
+    return true;
 }
 
 bool isCompleteVersion(FileSystem& fs, const std::filesystem::path& root, const std::string& version,
@@ -648,17 +1025,49 @@ bool isCompleteVersion(FileSystem& fs, const std::filesystem::path& root, const 
         reason = "cannot read jvmArgs.txt: " + readError;
         return false;
     }
-    bool hasNonWhitespace = false;
-    for (unsigned char c : content) {
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
-            hasNonWhitespace = true;
-            break;
-        }
-    }
-    if (!hasNonWhitespace) {
-        reason = "jvmArgs.txt is empty";
+    std::string argsError;
+    if (!validateJvmArgsText(content, argsError)) {
+        reason = "jvmArgs.txt is invalid: " + argsError;
         return false;
     }
+    JvmArgsStructure structure;
+    if (!parseJvmArgsStructure(content, structure, argsError)) {
+        reason = "jvmArgs.txt structure is invalid: " + argsError;
+        return false;
+    }
+    if (!structure.hasMainEntry) {
+        reason = "jvmArgs.txt has no MainKt entry point";
+        return false;
+    }
+    for (const std::string& entry : structure.classpathEntries) {
+        const std::filesystem::path entryPath = appDir / std::filesystem::u8path(entry);
+        if (endsWithAscii(entry, ".jar") || endsWithAscii(entry, ".JAR")) {
+            if (!fs.isRegularFile(entryPath)) {
+                reason = "referenced classpath jar is missing: " + entry;
+                return false;
+            }
+        } else if (!fs.isRegularFile(entryPath) && !fs.isDirectory(entryPath)) {
+            reason = "referenced classpath entry is missing: " + entry;
+            return false;
+        }
+    }
+    if (structure.needsXcore && !fs.isRegularFile(appDir / "xcore.dll")) {
+        reason = "jvmArgs.txt references xcore dir but xcore.dll is missing";
+        return false;
+    }
+    if (structure.needsSmtc && !fs.isRegularFile(appDir / "win_smtc.dll")) {
+        reason = "jvmArgs.txt references smtc dir but win_smtc.dll is missing";
+        return false;
+    }
+    std::vector<std::string> appFiles;
+    std::string walkError;
+    size_t visited = 0;
+    if (!collectPlainRelativeFiles(fs, appDir, appDir, "", appFiles, walkError, visited)) {
+        reason = walkError;
+        return false;
+    }
+    if (!validateVersionManifestFile(fs, root, version, appDir, appFiles, reason)) return false;
+    if (!validateVersionAgainstManifest(fs, root, version, appDir, reason)) return false;
     reason.clear();
     return true;
 }
@@ -676,6 +1085,19 @@ LaunchResult runLauncher(const std::filesystem::path& installRoot,
     if (!fs.isDirectory(runtimeDir) || !fs.isDirectory(runtimeBin) || !fs.isRegularFile(runtimeExe)) {
         result.exitCode = kExitInstallLayout;
         result.error = "install layout is invalid: runtime/bin/javaw.exe is missing";
+        return result;
+    }
+    std::string markerError;
+    if (!validateInstallMarker(fs, root, markerError)) {
+        result.exitCode = kExitInstallLayout;
+        result.error = "install layout is invalid: " + markerError;
+        return result;
+    }
+    std::string lockError;
+    ScopedInstallLock lock(fs, root, lockError);
+    if (!lock.ok()) {
+        result.exitCode = kExitStateWriteFailed;
+        result.error = "cannot acquire installation lock: " + lockError;
         return result;
     }
 
@@ -730,13 +1152,15 @@ LaunchResult runLauncher(const std::filesystem::path& installRoot,
             return result;
         }
         result.recovered = true;
+        lock.release();
         return launchSelected(fs, deps.runner, root, recovered.state.version, forwardedArgs, result);
     }
 
     CurrentState next = state;
     if (state.pending) {
         std::string previousReason;
-        const bool previousUsable = isSafeVersionName(state.previous) && state.previous != state.version &&
+        const bool previousUsable = isSafeVersionName(state.previous) &&
+                                    versionIdentityKey(state.previous) != versionIdentityKey(state.version) &&
                                     isCompleteVersion(fs, root, state.previous, previousReason);
         PendingDecision decision = decidePendingAttempt(state, previousUsable, deps.nowSeconds);
         next = decision.next;
@@ -750,6 +1174,7 @@ LaunchResult runLauncher(const std::filesystem::path& installRoot,
             }
         }
     }
+    lock.release();
     return launchSelected(fs, deps.runner, root, next.version, forwardedArgs, result);
 }
 
@@ -809,20 +1234,6 @@ bool isSafeRelativePath(const std::string& value) {
 
 bool startsWith(const std::string& value, const std::string& prefix) {
     return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
-}
-
-bool endsWithTmpIgnoreCase(const std::string& name) {
-    if (name.size() < 4) return false;
-    std::string suffix = name.substr(name.size() - 4);
-    for (char& c : suffix) {
-        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-    }
-    return suffix == ".TMP";
-}
-
-bool isStagingDirName(const std::string& name) {
-    if (name.empty()) return false;
-    return name.front() == '.' || endsWithTmpIgnoreCase(name);
 }
 
 bool validateClasspathValue(const std::string& raw, std::string& error) {
@@ -923,6 +1334,10 @@ bool validateJvmArgsText(const std::string& content, std::string& error) {
 
 LayoutValidation validateInstallLayout(FileSystem& fs, const std::filesystem::path& root) {
     LayoutValidation result;
+    std::string markerError;
+    if (!validateInstallMarker(fs, root, markerError)) {
+        result.problems.push_back(markerError);
+    }
     if (!fs.isDirectory(root / "runtime")) {
         result.problems.push_back("runtime directory is missing or not a plain directory");
     } else if (!fs.isDirectory(root / "runtime" / "bin")) {
@@ -1005,6 +1420,17 @@ ConfirmStartedResult confirmStarted(FileSystem& fs, const std::filesystem::path&
                                     const std::string& runningVersion, int64_t nowSeconds) {
     (void)nowSeconds;
     ConfirmStartedResult result;
+    std::string markerError;
+    if (!validateInstallMarker(fs, root, markerError)) {
+        result.error = "installation ownership validation failed: " + markerError;
+        return result;
+    }
+    std::string lockError;
+    ScopedInstallLock lock(fs, root, lockError);
+    if (!lock.ok()) {
+        result.error = "cannot acquire installation lock: " + lockError;
+        return result;
+    }
     std::string reason;
     if (!isSafeVersionName(runningVersion) || !isCompleteVersion(fs, root, runningVersion, reason)) {
         result.error = "running version is not complete: " + reason;
@@ -1025,7 +1451,7 @@ ConfirmStartedResult confirmStarted(FileSystem& fs, const std::filesystem::path&
         result.error = "current.json is invalid: " + parseError;
         return result;
     }
-    if (state.version != runningVersion) {
+    if (versionIdentityKey(state.version) != versionIdentityKey(runningVersion)) {
         result.error = "current.json selects a different version (" + state.version + ")";
         return result;
     }
@@ -1055,24 +1481,25 @@ ConfirmStartedResult confirmStarted(FileSystem& fs, const std::filesystem::path&
         return result;
     }
     std::vector<std::string> keep;
-    keep.push_back(state.version);
-    if (!state.previous.empty()) keep.push_back(state.previous);
-    keep.push_back(runningVersion);
+    keep.push_back(versionIdentityKey(state.version));
+    if (!state.previous.empty()) keep.push_back(versionIdentityKey(state.previous));
+    keep.push_back(versionIdentityKey(runningVersion));
     for (const DirEntry& entry : entries) {
         if (entry.isLink || !entry.isDirectory) continue;
-        const bool isKeep = std::find(keep.begin(), keep.end(), entry.name) != keep.end();
+        const bool isKeep =
+            std::find(keep.begin(), keep.end(), versionIdentityKey(entry.name)) != keep.end();
         if (isKeep) {
             result.keptVersions.push_back(entry.name);
             continue;
         }
-        const bool staging = isStagingDirName(entry.name);
+        const bool staging = isOwnedVersionStagingName(entry.name);
         if (!staging) {
             // Only complete safe-named versions are pruned; incomplete/unsafe directories are unrelated data.
             std::string reason;
             if (!isSafeVersionName(entry.name) || !isCompleteVersion(fs, root, entry.name, reason)) continue;
         }
         std::string removeError;
-        if (fs.removeTree(versionsDir / entry.name, removeError)) {
+        if (fs.removeTree(childPath(versionsDir, entry.name), removeError)) {
             if (staging) {
                 result.removedStaging.push_back(entry.name);
             } else {
@@ -1182,8 +1609,61 @@ ReadStatus StdFileSystem::readFileCapped(const std::filesystem::path& path, size
     return ReadStatus::Ok;
 }
 
+bool StdFileSystem::hashFileSha256(const std::filesystem::path& path, uint64_t maxBytes, std::string& outHex,
+                                   uint64_t& outSize, std::string& error) {
+    outHex.clear();
+    outSize = 0;
+    error.clear();
+    if (!isRegularFile(path)) {
+        error = "not a plain regular file";
+        return false;
+    }
+    std::error_code ec;
+    std::uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        error = ec.message();
+        return false;
+    }
+    if (size > maxBytes) {
+        error = "file exceeds size limit";
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "cannot open file";
+        return false;
+    }
+    Sha256 hash;
+    char buffer[64 * 1024];
+    uint64_t total = 0;
+    while (in) {
+        in.read(buffer, sizeof(buffer));
+        std::streamsize got = in.gcount();
+        if (got > 0) {
+            total += static_cast<uint64_t>(got);
+            if (total > maxBytes) {
+                error = "file exceeds size limit";
+                return false;
+            }
+            hash.update(buffer, static_cast<size_t>(got));
+        }
+    }
+    if (!in.eof() && in.fail()) {
+        error = "read failed";
+        return false;
+    }
+    outSize = total;
+    outHex = hash.finalHex();
+    return true;
+}
+
 bool StdFileSystem::writeFile(const std::filesystem::path& path, const std::string& data, std::string& error) {
     error.clear();
+    std::error_code linkEc;
+    if (isLinkLike(path, linkEc)) {
+        error = "refusing to write link/reparse point";
+        return false;
+    }
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) {
         error = "cannot open file for writing";
@@ -1203,9 +1683,193 @@ bool StdFileSystem::writeFile(const std::filesystem::path& path, const std::stri
     return true;
 }
 
+bool StdFileSystem::writeFileExclusive(const std::filesystem::path& path, const std::string& data,
+                                       std::string& error) {
+    error.clear();
+#ifdef _WIN32
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        error = "CreateFileW(CREATE_NEW) failed: win32 error " + std::to_string(GetLastError());
+        return false;
+    }
+    size_t offset = 0;
+    while (offset < data.size()) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size() - offset, 1u << 20));
+        DWORD written = 0;
+        if (!WriteFile(handle, data.data() + offset, chunk, &written, nullptr) || written != chunk) {
+            error = "WriteFile failed: win32 error " + std::to_string(GetLastError());
+            CloseHandle(handle);
+            DeleteFileW(path.c_str());
+            return false;
+        }
+        offset += written;
+    }
+    if (!FlushFileBuffers(handle)) {
+        error = "FlushFileBuffers failed: win32 error " + std::to_string(GetLastError());
+        CloseHandle(handle);
+        DeleteFileW(path.c_str());
+        return false;
+    }
+    if (!CloseHandle(handle)) {
+        error = "CloseHandle failed: win32 error " + std::to_string(GetLastError());
+        return false;
+    }
+    return true;
+#else
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        error = "open(O_EXCL) failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    size_t offset = 0;
+    while (offset < data.size()) {
+        ssize_t written = ::write(fd, data.data() + offset, data.size() - offset);
+        if (written <= 0) {
+            error = "write failed: " + std::string(std::strerror(errno));
+            ::close(fd);
+            ::unlink(path.c_str());
+            return false;
+        }
+        offset += static_cast<size_t>(written);
+    }
+    if (::fsync(fd) != 0) {
+        error = "fsync failed: " + std::string(std::strerror(errno));
+        ::close(fd);
+        ::unlink(path.c_str());
+        return false;
+    }
+    if (::close(fd) != 0) {
+        error = "close failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool StdFileSystem::acquireInstallLock(const std::filesystem::path& root, std::string& error) {
+    error.clear();
+    if (lockHeld_) {
+        error = "installation lock already held";
+        return false;
+    }
+    const std::filesystem::path lockPath = root / INSTALL_LOCK_NAME;
+    std::error_code lockLinkEc;
+    if (isLinkLike(lockPath, lockLinkEc)) {
+        error = "installation lock path is a link/reparse point";
+        return false;
+    }
+    for (int attempt = 0; attempt < 200; ++attempt) {
+#ifdef _WIN32
+        if (isDirectory(lockPath)) {
+            error = "installation lock path is a directory";
+            return false;
+        }
+        HANDLE handle = CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (GetFileInformationByHandle(handle, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                CloseHandle(handle);
+                error = "installation lock path is a link/reparse point";
+                return false;
+            }
+            lockHandle_ = handle;
+            lockPath_ = lockPath;
+            lockHeld_ = true;
+            return true;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
+        }
+        error = "cannot open installation lock: win32 error " + std::to_string(err);
+        return false;
+#else
+        if (isDirectory(lockPath)) {
+            error = "installation lock path is a directory";
+            return false;
+        }
+        int fd = ::open(lockPath.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            error = "cannot open installation lock: " + std::string(std::strerror(errno));
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            error = "installation lock path is not a plain regular file";
+            return false;
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            lockFd_ = fd;
+            lockPath_ = lockPath;
+            lockHeld_ = true;
+            return true;
+        }
+        int lockErr = errno;
+        ::close(fd);
+        if (lockErr == EWOULDBLOCK || lockErr == EAGAIN) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
+        }
+        error = "cannot lock installation lock: " + std::string(std::strerror(lockErr));
+        return false;
+#endif
+    }
+    error = "timed out waiting for installation lock";
+    return false;
+}
+
+void StdFileSystem::releaseInstallLock(const std::filesystem::path& root) {
+    if (!lockHeld_) return;
+#ifdef _WIN32
+    if (lockHandle_) {
+        CloseHandle(static_cast<HANDLE>(lockHandle_));
+        lockHandle_ = nullptr;
+    }
+#else
+    if (lockFd_ >= 0) {
+        ::flock(lockFd_, LOCK_UN);
+        ::close(lockFd_);
+        lockFd_ = -1;
+    }
+#endif
+    (void)root;
+    lockHeld_ = false;
+    lockPath_.clear();
+}
+
 bool StdFileSystem::atomicReplace(const std::filesystem::path& tmpPath, const std::filesystem::path& dstPath,
                                   std::string& error) {
     error.clear();
+    if (!isRegularFile(tmpPath)) {
+        error = "temporary file is missing or not a plain regular file";
+        return false;
+    }
+    std::error_code tmpLinkEc;
+    if (isLinkLike(tmpPath, tmpLinkEc)) {
+        error = "temporary file is a link/reparse point";
+        return false;
+    }
+    std::error_code dstLinkEc;
+    if (isLinkLike(dstPath, dstLinkEc)) {
+        error = "refusing to replace link/reparse point destination";
+        return false;
+    }
+    std::error_code dstEc;
+    std::filesystem::file_status dstStatus = std::filesystem::symlink_status(dstPath, dstEc);
+    if (!dstEc && std::filesystem::exists(dstStatus)) {
+        if (std::filesystem::is_symlink(dstStatus)) {
+            error = "refusing to replace link/reparse point destination";
+            return false;
+        }
+        if (!std::filesystem::is_regular_file(dstStatus)) {
+            error = "destination is not a plain regular file";
+            return false;
+        }
+    }
 #ifdef _WIN32
     if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         error = "MoveFileExW failed: win32 error " + std::to_string(GetLastError());
