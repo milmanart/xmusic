@@ -87,7 +87,6 @@ struct OpusPacket {
     int64_t start = 0;        // first output sample on the track timeline (may be < 0 before pre-skip)
     int32_t frames = 0;       // decoded frames at 48 kHz
     int32_t trim_end = 0;     // frames to drop at the end (DiscardPadding)
-    bool block_cont = false;  // continuation packet within a laced Block/SimpleBlock
 };
 
 struct Cluster {
