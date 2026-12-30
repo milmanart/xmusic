@@ -885,6 +885,9 @@ bool cluster_end_from_store(const ByteStore& store, const WebmHeader& h, Cluster
 
 bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c) {
     if (!buf || !c) return false;
+    c->pres_has_audible = false;
+    c->pres_first_audible_start = 0;
+    c->pres_trim_shift = 0;
     ebml::Header eh;
     bool invalid = false;
     if (!ebml::read_header(buf, n, &eh, &invalid) || eh.id != ebml::kCluster || eh.len <= 0) {
@@ -1173,6 +1176,14 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
     }
     if (cluster_tc >= 0) c->time_ms = h.ms_from_units(cluster_tc);
     c->packets = std::move(packets);
+    for (const auto& pk : c->packets) {
+        if (!webm_packet_audible(pk)) continue;
+        if (!c->pres_has_audible) {
+            c->pres_has_audible = true;
+            c->pres_first_audible_start = pk.start;
+        }
+        c->pres_trim_shift += webm_packet_presentation_trim_shift(pk);
+    }
     if (c->end == 0) c->end = c->offset + static_cast<int64_t>(pay_end);
     c->parsed = true;
     return true;
