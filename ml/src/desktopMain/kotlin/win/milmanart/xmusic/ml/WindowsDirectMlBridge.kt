@@ -210,13 +210,13 @@ data class FocusWorkerLimits(
                 ?: throw FocusWorkerProtocolException("invalid_limit", "limits must be an object")
             FocusWorkerJson.requireOnly(limitsObj, LIMIT_KEYS)
             return FocusWorkerLimits(
-                maxControlFrameBytes = FocusWorkerJson.intVal(limitsObj, "maxControlFrameBytes", 1, Int.MAX_VALUE).toInt(),
-                maxBinaryFrameBytes = FocusWorkerJson.intVal(limitsObj, "maxBinaryFrameBytes", 1, Int.MAX_VALUE).toInt(),
-                maxSlots = FocusWorkerJson.intVal(limitsObj, "maxSlots", 1, Int.MAX_VALUE).toInt(),
-                maxTensorBytes = FocusWorkerJson.intVal(limitsObj, "maxTensorBytes", 1, Int.MAX_VALUE).toInt(),
-                maxQueueDepth = FocusWorkerJson.intVal(limitsObj, "maxQueueDepth", 1, Int.MAX_VALUE).toInt(),
-                maxLogBytes = FocusWorkerJson.intVal(limitsObj, "maxLogBytes", 1, Int.MAX_VALUE).toInt(),
-                maxStringLength = FocusWorkerJson.intVal(limitsObj, "maxStringLength", 1, Int.MAX_VALUE).toInt(),
+                maxControlFrameBytes = FocusWorkerJson.intVal(limitsObj, "maxControlFrameBytes", 1L, Int.MAX_VALUE.toLong()).toInt(),
+                maxBinaryFrameBytes = FocusWorkerJson.intVal(limitsObj, "maxBinaryFrameBytes", 1L, Int.MAX_VALUE.toLong()).toInt(),
+                maxSlots = FocusWorkerJson.intVal(limitsObj, "maxSlots", 1L, Int.MAX_VALUE.toLong()).toInt(),
+                maxTensorBytes = FocusWorkerJson.intVal(limitsObj, "maxTensorBytes", 1L, Int.MAX_VALUE.toLong()).toInt(),
+                maxQueueDepth = FocusWorkerJson.intVal(limitsObj, "maxQueueDepth", 1L, Int.MAX_VALUE.toLong()).toInt(),
+                maxLogBytes = FocusWorkerJson.intVal(limitsObj, "maxLogBytes", 1L, Int.MAX_VALUE.toLong()).toInt(),
+                maxStringLength = FocusWorkerJson.intVal(limitsObj, "maxStringLength", 1L, Int.MAX_VALUE.toLong()).toInt(),
             ).also { limits ->
                 val problem = limits.validateProblem()
                 if (problem != null) throw FocusWorkerProtocolException("invalid_limit", problem)
@@ -256,9 +256,9 @@ data class FocusWorkerSampleLayout(
                 ?: throw FocusWorkerProtocolException("sample_layout_mismatch", "sampleLayout must be an object")
             FocusWorkerJson.requireOnly(layout, setOf("sampleRateHz", "channels", "framesPerChunk", "format"))
             val parsed = FocusWorkerSampleLayout(
-                sampleRateHz = FocusWorkerJson.intVal(layout, "sampleRateHz", 1, 384_000).toInt(),
-                channels = FocusWorkerJson.intVal(layout, "channels", 1, 16).toInt(),
-                framesPerChunk = FocusWorkerJson.intVal(layout, "framesPerChunk", 1, 1_000_000).toInt(),
+                sampleRateHz = FocusWorkerJson.intVal(layout, "sampleRateHz", 1L, 384_000L).toInt(),
+                channels = FocusWorkerJson.intVal(layout, "channels", 1L, 16L).toInt(),
+                framesPerChunk = FocusWorkerJson.intVal(layout, "framesPerChunk", 1L, 1_000_000L).toInt(),
                 format = FocusWorkerJson.str(layout, "format", 16),
             )
             val problem = parsed.validateProblem()
@@ -352,8 +352,8 @@ data class FocusWorkerHello(
                 throw FocusWorkerProtocolException("malformed", "expected hello message")
             }
             val hello = FocusWorkerHello(
-                protocolMajor = FocusWorkerJson.intVal(control, "protocolMajor", 1, 1024).toInt(),
-                minor = FocusWorkerJson.intVal(control, "minor", 0, 1024).toInt(),
+                protocolMajor = FocusWorkerJson.intVal(control, "protocolMajor", 1L, 1024L).toInt(),
+                minor = FocusWorkerJson.intVal(control, "minor", 0L, 1024L).toInt(),
                 role = FocusWorkerJson.str(control, "role", 32),
                 appBuild = FocusWorkerJson.str(control, "appBuild", 256),
                 platform = FocusWorkerJson.str(control, "platform", 64),
@@ -394,7 +394,6 @@ internal data class FocusWorkerErrorControl(
 
 internal object FocusWorkerJson {
     val FEATURE = Regex("^[a-z0-9][a-z0-9._-]{0,31}$")
-    private val SAFE_SESSION = Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
     fun parseObject(bytes: ByteArray, maxBytes: Int): JsonObject {
         if (bytes.isEmpty() || bytes.size > maxBytes) {
@@ -514,6 +513,7 @@ internal object FocusWorkerCodec {
     private const val FRAME_KIND_CONTROL = 1
     private const val FRAME_KIND_TENSOR = 2
     private const val TENSOR_HEADER_VERSION = 1
+    private val SAFE_SESSION = Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
     fun tensorByteCount(dims: List<Int>): Long? {
         if (dims.isEmpty() || dims.size > 4) return null
@@ -770,34 +770,40 @@ private class ProcessFocusWorkerConnection(private val process: Process) : Focus
 
     override fun read(timeoutMs: Long): FocusWorkerReadResult {
         return try {
-            val deadline = System.nanoTime() / 1_000_000L + timeoutMs.coerceAtLeast(0L)
-            while (true) {
-                val available = input.available()
-                if (!process.isAlive && available == 0) return FocusWorkerReadResult.Eof
-                if (available > 0) {
-                    val header = readExact(4) ?: return FocusWorkerReadResult.Eof
-                    val length = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN).int
-                    if (length <= 0 || length > 64 * 1024 * 1024) {
-                        return FocusWorkerReadResult.Failure("invalid frame length $length")
-                    }
-                    val body = readExact(length) ?: return FocusWorkerReadResult.Failure("truncated frame body")
-                    val frame = ByteArray(4 + length)
-                    header.copyInto(frame, 0)
-                    body.copyInto(frame, 4)
-                    return FocusWorkerReadResult.Frame(frame)
-                }
-                val now = System.nanoTime() / 1_000_000L
-                if (now >= deadline) return FocusWorkerReadResult.Timeout
-                try {
-                    Thread.sleep(2L)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return FocusWorkerReadResult.Failure("interrupted")
-                }
-            }
+            readWithDeadline(timeoutMs)
         } catch (t: Throwable) {
             FocusWorkerReadResult.Failure("read failed: ${t::class.simpleName}")
         }
+    }
+
+    @Suppress("UNREACHABLE_CODE")
+    private fun readWithDeadline(timeoutMs: Long): FocusWorkerReadResult {
+        val deadline = System.nanoTime() / 1_000_000L + timeoutMs.coerceAtLeast(0L)
+        while (true) {
+            val available = input.available()
+            if (!process.isAlive && available == 0) return FocusWorkerReadResult.Eof
+            if (available > 0) {
+                val header = readExact(4) ?: return FocusWorkerReadResult.Eof
+                val length = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN).int
+                if (length <= 0 || length > 64 * 1024 * 1024) {
+                    return FocusWorkerReadResult.Failure("invalid frame length $length")
+                }
+                val body = readExact(length) ?: return FocusWorkerReadResult.Failure("truncated frame body")
+                val frame = ByteArray(4 + length)
+                header.copyInto(frame, 0)
+                body.copyInto(frame, 4)
+                return FocusWorkerReadResult.Frame(frame)
+            }
+            val now = System.nanoTime() / 1_000_000L
+            if (now >= deadline) return FocusWorkerReadResult.Timeout
+            try {
+                Thread.sleep(2L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return FocusWorkerReadResult.Failure("interrupted")
+            }
+        }
+        return FocusWorkerReadResult.Failure("unreachable")
     }
 
     private fun readExact(count: Int): ByteArray? {
@@ -1337,7 +1343,7 @@ class WiredWindowsDirectMlBridge(
                             val typeName = if (type != null && type.isString) type.content else ""
                             when (typeName) {
                                 "heartbeatAck" -> {
-                                    val seq = FocusWorkerJson.intVal(control, "seq", 0, Long.MAX_VALUE)
+                                    val seq = FocusWorkerJson.intVal(control, "seq", 0L, Long.MAX_VALUE)
                                     if (seq == 1L) return
                                 }
                                 "error" -> {
@@ -1772,7 +1778,7 @@ private class WorkerMlSession(
     private var activeCount: Int = 0
     private var idleSignal: CompletableDeferred<Unit>? = null
     private var nextRequestIdValue: Long = 1L
-    private val activeRuns = ArrayList<ActiveRun>()
+    private val activeRunList = ArrayList<ActiveRun>()
     @Volatile private var placementValue: PlacementReport = PlacementReport.assess(
         requested = requested,
         actual = ActualPlacement(),
@@ -1819,7 +1825,7 @@ private class WorkerMlSession(
             }
             val newRequestId = nextRequestIdValue++
             val newActive = ActiveRun(requestId = newRequestId, epoch = current, deadlineMonoMs = deadlineMonoMs)
-            activeRuns.add(newActive)
+            activeRunList.add(newActive)
             activeCount++
             RunInit(newRequestId, current, now, newActive)
         }
@@ -1999,7 +2005,7 @@ private class WorkerMlSession(
             throw MlException(MlErrorCode.RUN_FAILED, "run failed: ${t.message ?: t::class.simpleName}", t)
         } finally {
             platformLocked(lock) {
-                activeRuns.remove(active)
+                activeRunList.remove(active)
                 activeCount--
                 val ownsGate = activeCount == 0
                 if (activeCount == 0) {
@@ -2073,9 +2079,9 @@ private class WorkerMlSession(
                     when (typeName) {
                         "jobAccepted" -> {
                             FocusWorkerJson.requireOnly(control, setOf("type", "requestId", "slot", "generation"))
-                            val id = FocusWorkerJson.intVal(control, "requestId", 1, Long.MAX_VALUE)
-                            val slot = FocusWorkerJson.intVal(control, "slot", 0, limits.maxSlots - 1L).toInt()
-                            val gen = FocusWorkerJson.intVal(control, "generation", 0, Long.MAX_VALUE)
+                            val id = FocusWorkerJson.intVal(control, "requestId", 1L, Long.MAX_VALUE)
+                            val slot = FocusWorkerJson.intVal(control, "slot", 0L, limits.maxSlots - 1L).toInt()
+                            val gen = FocusWorkerJson.intVal(control, "generation", 0L, Long.MAX_VALUE)
                             if (id == active.requestId && gen == generation) return slot
                         }
                         "error" -> {
@@ -2127,7 +2133,7 @@ private class WorkerMlSession(
                 else -> continue
             }
             val nodeCount = (obj["nodeCount"] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toLongOrNull()?.let {
-                if (it in 0..Int.MAX_VALUE) it.toInt() else null
+                if (it in 0L..Int.MAX_VALUE.toLong()) it.toInt() else null
             }
             val fraction = (obj["nodeFraction"] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toDoubleOrNull()
                 ?.takeIf { it.isFinite() && it in 0.0..1.0 }
@@ -2174,17 +2180,17 @@ private class WorkerMlSession(
     private fun parseJobResult(control: JsonObject): ParsedJobResult {
         FocusWorkerJson.requireOnly(control, setOf("type", "requestId", "slot", "epoch", "generation", "sequence", "dims", "byteLength"))
         val dims = FocusWorkerJson.dims(control, "dims", limits.maxTensorBytes)
-        val byteLength = FocusWorkerJson.intVal(control, "byteLength", 0, Int.MAX_VALUE).toInt()
+        val byteLength = FocusWorkerJson.intVal(control, "byteLength", 0L, Int.MAX_VALUE.toLong()).toInt()
         val expected = FocusWorkerCodec.tensorByteCount(dims)
             ?: throw FocusWorkerProtocolException("overflow", "jobResult dims overflow")
         if (expected > limits.maxTensorBytes.toLong()) throw FocusWorkerProtocolException("overflow", "jobResult exceeds maxTensorBytes")
         if (byteLength.toLong() != expected) throw FocusWorkerProtocolException("dimension_mismatch", "jobResult byteLength mismatch")
         return ParsedJobResult(
-            requestId = FocusWorkerJson.intVal(control, "requestId", 1, Long.MAX_VALUE),
-            slot = FocusWorkerJson.intVal(control, "slot", 0, limits.maxSlots - 1L).toInt(),
-            epoch = FocusWorkerJson.intVal(control, "epoch", 0, Long.MAX_VALUE),
-            generation = FocusWorkerJson.intVal(control, "generation", 0, Long.MAX_VALUE),
-            sequence = FocusWorkerJson.intVal(control, "sequence", 0, Long.MAX_VALUE),
+            requestId = FocusWorkerJson.intVal(control, "requestId", 1L, Long.MAX_VALUE),
+            slot = FocusWorkerJson.intVal(control, "slot", 0L, limits.maxSlots - 1L).toInt(),
+            epoch = FocusWorkerJson.intVal(control, "epoch", 0L, Long.MAX_VALUE),
+            generation = FocusWorkerJson.intVal(control, "generation", 0L, Long.MAX_VALUE),
+            sequence = FocusWorkerJson.intVal(control, "sequence", 0L, Long.MAX_VALUE),
             dims = dims,
             byteLength = byteLength,
         )
@@ -2261,7 +2267,7 @@ private class WorkerMlSession(
                 throw MlException(MlErrorCode.INVALID_EPOCH, "new epoch $newEpoch must be greater than current epoch $epochValue")
             }
             epochValue = newEpoch
-            for (r in activeRuns) {
+            for (r in activeRunList) {
                 if (r.epoch < newEpoch && r.abortCode == null) {
                     r.abortCode = MlErrorCode.STALE_EPOCH
                     toCancel.add(r.requestId)
@@ -2274,7 +2280,7 @@ private class WorkerMlSession(
     override suspend fun cancel() {
         val toCancel = ArrayList<Long>()
         val signal: CompletableDeferred<Unit>? = platformLocked(lock) {
-            for (r in activeRuns) {
+            for (r in activeRunList) {
                 if (r.abortCode == null) {
                     r.abortCode = MlErrorCode.CANCELLED
                     toCancel.add(r.requestId)

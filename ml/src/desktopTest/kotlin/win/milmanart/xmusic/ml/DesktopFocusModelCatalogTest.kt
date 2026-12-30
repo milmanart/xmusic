@@ -26,11 +26,11 @@ class DesktopFocusModelCatalogTest {
         constraints: RuntimeConstraints = RuntimeConstraints(),
         precision: Precision = Precision.FP32,
         task: ModelTask = ModelTask.VOCAL_SEPARATION,
-        bytes: ByteArray = modelBytes,
+        bytes: ByteArray? = null,
     ): ModelDescriptor = testDescriptor(
         id = id,
         version = version,
-        bytes = bytes,
+        bytes = bytes ?: modelBytes,
         metadata = metadata,
         audio = audio,
         constraints = constraints,
@@ -64,7 +64,7 @@ class DesktopFocusModelCatalogTest {
     ): FocusModelPack = FocusModelPack(packId, packVersion, manifest, enabled = enabled)
 
     @Test
-    fun inventoryDiscoveryConsentAndNoImplicitDownload() = runBlocking {
+    fun inventoryDiscoveryConsentAndNoImplicitDownload(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val descriptor = focusDescriptor()
@@ -94,8 +94,8 @@ class DesktopFocusModelCatalogTest {
 
             // Path-free views must never leak the managed store root.
             assertPathFree(view, root)
-            assertPathFree(inventory.packs, root)
-            assertPathFree(catalog.structuralErrors(), root)
+            assertPathFreePacks(inventory.packs, root)
+            assertPathFreeErrors(catalog.structuralErrors(), root)
 
             val needsConsent = assertIs<FeatureState.NeedsConsent>(
                 catalog.capabilityStates(cpuDevice()).getValue(FeatureKey.FOCUS_LOCAL),
@@ -148,7 +148,7 @@ class DesktopFocusModelCatalogTest {
     }
 
     @Test
-    fun versionsActivationRollbackCorruptionAndResolveFallback() = runBlocking {
+    fun versionsActivationRollbackCorruptionAndResolveFallback(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val v1 = focusDescriptor(version = "1.0.0", bytes = byteArrayOf(1, 2, 3))
@@ -231,7 +231,7 @@ class DesktopFocusModelCatalogTest {
     }
 
     @Test
-    fun schemaTaskAudioAbiPrecisionAndPackValidation() = runBlocking {
+    fun schemaTaskAudioAbiPrecisionAndPackValidation(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val cpu = cpuDevice()
@@ -331,7 +331,7 @@ class DesktopFocusModelCatalogTest {
     }
 
     @Test
-    fun installFailureIsPathFreeAndRepairable() = runBlocking {
+    fun installFailureIsPathFreeAndRepairable(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val descriptor = focusDescriptor()
@@ -368,7 +368,7 @@ class DesktopFocusModelCatalogTest {
         for (issue in view.compatibilityIssues) assertFalse(issue.contains(rootText))
     }
 
-    private fun assertPathFree(packs: List<FocusPackView>, root: Path) {
+    private fun assertPathFreePacks(packs: List<FocusPackView>, root: Path) {
         val rootText = root.toAbsolutePath().normalize().toString()
         for (p in packs) {
             assertFalse(p.packId.contains(rootText))
@@ -377,7 +377,7 @@ class DesktopFocusModelCatalogTest {
         }
     }
 
-    private fun assertPathFree(errors: List<String>, root: Path) {
+    private fun assertPathFreeErrors(errors: List<String>, root: Path) {
         val rootText = root.toAbsolutePath().normalize().toString()
         assertFalse(errors.any { it.contains(rootText) })
     }

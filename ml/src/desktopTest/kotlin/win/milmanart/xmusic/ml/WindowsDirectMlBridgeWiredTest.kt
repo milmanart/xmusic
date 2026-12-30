@@ -149,9 +149,9 @@ class WindowsDirectMlBridgeWiredTest {
                             FocusWorkerJson.requireOnly(control, setOf("type", "chosenMinor", "features", "limits"))
                             val limits = FocusWorkerLimits.parse(control["limits"])
                             acceptedLimits = limits
-                            val features = (control["features"] as? JsonArray).orEmpty()
-                                .mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
-                                .toSet()
+                            val features = ((control["features"] as? JsonArray)?.mapNotNull { element ->
+                                (element as? JsonPrimitive)?.takeIf { p -> p.isString }?.content
+                            } ?: emptyList()).toSet()
                             acceptedFeatures = features
                             accepted = true
                         }
@@ -184,8 +184,9 @@ class WindowsDirectMlBridgeWiredTest {
                                 val epoch = (control["trackEpoch"] as? JsonPrimitive)?.content?.toLongOrNull() ?: 0L
                                 val generation = (control["generation"] as? JsonPrimitive)?.content?.toLongOrNull() ?: 0L
                                 val deadline = (control["deadlineMonoMs"] as? JsonPrimitive)?.content?.toLongOrNull() ?: 0L
-                                val dims = (control["expectedDims"] as? JsonArray).orEmpty()
-                                    .mapNotNull { (it as? JsonPrimitive)?.content?.toIntOrNull() }
+                                val dims = (control["expectedDims"] as? JsonArray)?.mapNotNull { element ->
+                                    (element as? JsonPrimitive)?.content?.toIntOrNull()
+                                } ?: emptyList()
                                 val job = ActiveJob(requestId, 0, epoch, generation, deadline, dims, 0L)
                                 activeJob = job
                                 val acceptedControl = buildJsonObject {
@@ -419,19 +420,24 @@ class WindowsDirectMlBridgeWiredTest {
     )
 
     private fun newFakeLauncher(
-        probe: FakeWorkerBehavior = FakeWorkerBehavior(),
-        cpu: FakeWorkerBehavior = cpuBehavior(),
-        dml: FakeWorkerBehavior = gpuBehavior(),
-    ): FakeWorkerLauncher = FakeWorkerLauncher(
-        { spec ->
-            when (spec.backend) {
-                "cpu" -> cpu
-                "dml" -> dml
-                else -> probe
-            }
-        },
-        permissiveLimits,
-    )
+        probe: FakeWorkerBehavior? = null,
+        cpu: FakeWorkerBehavior? = null,
+        dml: FakeWorkerBehavior? = null,
+    ): FakeWorkerLauncher {
+        val probeBehavior = probe ?: FakeWorkerBehavior()
+        val cpuBehaviorValue = cpu ?: cpuBehavior()
+        val dmlBehaviorValue = dml ?: gpuBehavior()
+        return FakeWorkerLauncher(
+            { spec ->
+                when (spec.backend) {
+                    "cpu" -> cpuBehaviorValue
+                    "dml" -> dmlBehaviorValue
+                    else -> probeBehavior
+                }
+            },
+            permissiveLimits,
+        )
+    }
 
     @Test
     fun protocolCodecRoundtripAndBounds() {
@@ -446,11 +452,11 @@ class WindowsDirectMlBridgeWiredTest {
         assertEquals("heartbeat", (decodedControl.control["type"] as JsonPrimitive).content)
 
         val tensor = FocusWorkerCodec.encodeTensor(
-            requestId = 1,
+            requestId = 1L,
             slot = 0,
-            epoch = 2,
-            generation = 3,
-            sequence = 0,
+            epoch = 2L,
+            generation = 3L,
+            sequence = 0L,
             dims = listOf(1, 4),
             data = FocusWorkerCodec.floatsToBytesLe(floatArrayOf(1f, -2f, 3.5f, 0f)),
             limits = limits,
@@ -481,7 +487,7 @@ class WindowsDirectMlBridgeWiredTest {
         assertEquals(
             "dimension_mismatch",
             assertFailsWithCode {
-                FocusWorkerCodec.encodeTensor(1, 0, 0, 0, 0, listOf(1, 2), ByteArray(4), limits)
+                FocusWorkerCodec.encodeTensor(1L, 0, 0L, 0L, 0L, listOf(1, 2), ByteArray(4), limits)
             },
         )
         assertFalse(FocusWorkerCodec.safeId("../bad", 128))
@@ -500,7 +506,7 @@ class WindowsDirectMlBridgeWiredTest {
     }
 
     @Test
-    fun probeDevicesOnlyWhenRuntimeAdvertisedAndCapabilitiesNeverReadyFromDllPresence() = runBlocking {
+    fun probeDevicesOnlyWhenRuntimeAdvertisedAndCapabilitiesNeverReadyFromDllPresence(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val launcher = newFakeLauncher()
@@ -573,7 +579,7 @@ class WindowsDirectMlBridgeWiredTest {
     }
 
     @Test
-    fun supportsChecksCompatibilityAndBackendClass() = runBlocking {
+    fun supportsChecksCompatibilityAndBackendClass(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val launcher = newFakeLauncher()
@@ -611,7 +617,7 @@ class WindowsDirectMlBridgeWiredTest {
     }
 
     @Test
-    fun cpuSessionRunValidationCapabilitiesAndResourceGate() = runBlocking {
+    fun cpuSessionRunValidationCapabilitiesAndResourceGate(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val launcher = newFakeLauncher()
@@ -685,7 +691,7 @@ class WindowsDirectMlBridgeWiredTest {
     }
 
     @Test
-    fun dmlPlacementVerificationAndUnknownPlacementAreTruthful() = runBlocking {
+    fun dmlPlacementVerificationAndUnknownPlacementAreTruthful(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val launcher = newFakeLauncher()
@@ -730,7 +736,7 @@ class WindowsDirectMlBridgeWiredTest {
     }
 
     @Test
-    fun loadFailureReleasesGateAndMapsWorkerErrors() = runBlocking {
+    fun loadFailureReleasesGateAndMapsWorkerErrors(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val behavior = cpuBehavior().apply {
@@ -762,7 +768,7 @@ class WindowsDirectMlBridgeWiredTest {
     }
 
     @Test
-    fun handshakeNonceAndArtifactMismatchesFailLoadAndReleaseGate() = runBlocking {
+    fun handshakeNonceAndArtifactMismatchesFailLoadAndReleaseGate(): Unit = runBlocking {
         val root = tempRoot()
         try {
             val behavior = cpuBehavior().apply { helloNonceOverride = "wrong-nonce" }
@@ -781,7 +787,7 @@ class WindowsDirectMlBridgeWiredTest {
     }
 
     @Test
-    fun runCancellationDeadlineAndNonFiniteValidation() = runBlocking {
+    fun runCancellationDeadlineAndNonFiniteValidation(): Unit = runBlocking {
         val root = tempRoot()
         try {
             var clock = 1_000L

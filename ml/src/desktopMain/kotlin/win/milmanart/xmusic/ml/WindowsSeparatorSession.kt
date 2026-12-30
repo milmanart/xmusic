@@ -644,7 +644,7 @@ class WindowsSeparatorSession(
 class WindowsSeparatorProvider(
     private val bridge: WindowsDirectMlBridge,
     private val model: VerifiedModel?,
-    private val device: ComputeDevice,
+    private val computeDevice: ComputeDevice,
     private val options: LoadOptions = LoadOptions(),
     private val stft: SeparatorStft = WindowsMdxNativeStft,
     private val clock: MonoClock = { Platform.monoMs() },
@@ -661,10 +661,10 @@ class WindowsSeparatorProvider(
     private var availability: Boolean = false
     private var activeSessions: Int = 0
     private var lastDevice: SeparatorDeviceDescriptor = SeparatorDeviceDescriptor(
-        deviceId = device.id,
-        label = labelFor(device),
-        accelerator = device.accelerator,
-        backend = device.backend,
+        deviceId = computeDevice.id,
+        label = labelFor(computeDevice),
+        accelerator = computeDevice.accelerator,
+        backend = computeDevice.backend,
         placement = null,
         slowMode = false,
     )
@@ -690,7 +690,7 @@ class WindowsSeparatorProvider(
             platformLocked(lock) { availability = false }
             return false
         }
-        val supported = bridge.supports(configured.descriptor, device) is RuntimeSupport.Supported
+        val supported = bridge.supports(configured.descriptor, computeDevice) is RuntimeSupport.Supported
         val usable = status.ortAvailable && supported
         platformLocked(lock) { availability = usable }
         return usable
@@ -702,7 +702,7 @@ class WindowsSeparatorProvider(
             "no verified Focus model is configured for the Windows separator provider",
         )
         val ml = try {
-            bridge.load(configured, device, this.options)
+            bridge.load(configured, computeDevice, this.options)
         } catch (e: CancellationException) {
             throw e
         } catch (e: MlException) {
@@ -735,10 +735,10 @@ class WindowsSeparatorProvider(
                         // remains true if the bridge/model were last known loadable (a new session
                         // reloads on demand and re-proves placement).
                         lastDevice = SeparatorDeviceDescriptor(
-                            deviceId = device.id,
-                            label = labelFor(device),
-                            accelerator = device.accelerator,
-                            backend = device.backend,
+                            deviceId = computeDevice.id,
+                            label = labelFor(computeDevice),
+                            accelerator = computeDevice.accelerator,
+                            backend = computeDevice.backend,
                             placement = null,
                             slowMode = false,
                         )

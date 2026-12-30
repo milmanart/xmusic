@@ -90,6 +90,7 @@ class WindowsSeparatorSessionTest {
             listOf(PlacementEvidence(PlacementEvidenceKind.NONE)),
         ),
         override val buffers: List<BufferSpec> = defaultFakeBuffers(),
+        var placementAfterRun: PlacementReport? = null,
     ) : MlSession {
         @Volatile override var placement: PlacementReport = initialPlacement
         private val lock = Any()
@@ -105,7 +106,6 @@ class WindowsSeparatorSessionTest {
         val runMarkers = ArrayList<Int>()
         var throwOnRun: MlException? = null
         var nonfiniteOutput: Boolean = false
-        var placementAfterRun: PlacementReport? = null
         var onRun: (() -> Unit)? = null
         var runCalls: Int = 0
         var cancelCalls: Int = 0
@@ -133,8 +133,11 @@ class WindowsSeparatorSessionTest {
                 throw MlException(MlErrorCode.INVALID_INPUT, "unexpected spectrum size ${input.size}/${output.size}")
             }
             if (epoch != null) {
+                val expectedEpoch = epoch
                 platformLocked(lock) {
-                    if (epoch != epochValue) throw MlException(MlErrorCode.STALE_EPOCH, "stale epoch $epoch != $epochValue")
+                    if (expectedEpoch != epochValue) {
+                        throw MlException(MlErrorCode.STALE_EPOCH, "stale epoch $expectedEpoch != $epochValue")
+                    }
                 }
             }
             val state = platformLocked(lock) {
@@ -265,7 +268,7 @@ class WindowsSeparatorSessionTest {
     private fun makeSession(
         stft: FakeStft = FakeStft(),
         ml: FakeSeparatorMlSession? = null,
-        device: ComputeDevice = gpuDevice(),
+        device: ComputeDevice? = null,
         clock: MonoClock = { Platform.monoMs() },
         idleUnloadMs: Long = 300_000L,
         maxPendingCalls: Int = 8,
@@ -273,7 +276,8 @@ class WindowsSeparatorSessionTest {
         watchdogIntervalMs: Long = 1_000L,
         initialEpoch: Long = 0L,
     ): Pair<WindowsSeparatorSession, FakeSeparatorMlSession> {
-        val fakeMl = ml ?: FakeSeparatorMlSession(requested = requestedFor(device))
+        val resolvedDevice = device ?: gpuDevice()
+        val fakeMl = ml ?: FakeSeparatorMlSession(requested = requestedFor(resolvedDevice))
         val session = WindowsSeparatorSession(
             session = fakeMl,
             stft = stft,
@@ -289,7 +293,7 @@ class WindowsSeparatorSessionTest {
     }
 
     @Test
-    fun standardGridCompensationAndPcmConversion() = runBlocking {
+    fun standardGridCompensationAndPcmConversion(): Unit = runBlocking {
         val stft = FakeStft()
         val device = gpuDevice()
         val requested = requestedFor(device)
@@ -332,7 +336,7 @@ class WindowsSeparatorSessionTest {
     }
 
     @Test
-    fun bufferBoundsAndFailurePathsLeaveOutputUntouched() = runBlocking {
+    fun bufferBoundsAndFailurePathsLeaveOutputUntouched(): Unit = runBlocking {
         val stft = FakeStft()
         val fakeMl = FakeSeparatorMlSession(requested = requestedFor(gpuDevice()))
         val (session, _) = makeSession(stft, fakeMl)
@@ -404,7 +408,7 @@ class WindowsSeparatorSessionTest {
     }
 
     @Test
-    fun staleEpochAdvanceAndCancelRejectStaleOutput() = runBlocking {
+    fun staleEpochAdvanceAndCancelRejectStaleOutput(): Unit = runBlocking {
         val device = gpuDevice()
         val stft = FakeStft()
         val fakeMl = FakeSeparatorMlSession(requested = requestedFor(device))
@@ -468,7 +472,7 @@ class WindowsSeparatorSessionTest {
     }
 
     @Test
-    fun deadlineAndPriorityScheduling() = runBlocking {
+    fun deadlineAndPriorityScheduling(): Unit = runBlocking {
         var clock = 1_000L
         val device = gpuDevice()
         val stft = FakeStft()
@@ -543,7 +547,7 @@ class WindowsSeparatorSessionTest {
     }
 
     @Test
-    fun idleUnloadAfter300SecondsAndWatchdog() = runBlocking {
+    fun idleUnloadAfter300SecondsAndWatchdog(): Unit = runBlocking {
         var clock = 10_000L
         val device = gpuDevice()
         val stft = FakeStft()
@@ -667,7 +671,7 @@ class WindowsSeparatorSessionTest {
     }
 
     @Test
-    fun providerPlacementDryFallbackAndReloadAfterIdle() = runBlocking {
+    fun providerPlacementDryFallbackAndReloadAfterIdle(): Unit = runBlocking {
         val device = gpuDevice()
         val requested = requestedFor(device)
         val bridge = FakeWindowsBridge(device)
@@ -684,7 +688,7 @@ class WindowsSeparatorSessionTest {
         val provider = WindowsSeparatorProvider(
             bridge = bridge,
             model = model,
-            device = device,
+            computeDevice = device,
             stft = stft,
             clock = { clock },
             idleUnloadMs = 300_000L,
