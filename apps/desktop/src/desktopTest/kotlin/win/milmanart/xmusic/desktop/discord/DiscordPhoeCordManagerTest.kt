@@ -94,4 +94,39 @@ class DiscordPhoeCordManagerTest {
             cleanup(root)
         }
     }
+
+    @Test
+    fun enabledFlagAndPluginsOffAreHonored() {
+        val root = tempDir()
+        try {
+            val local = root.resolve("Local")
+            val roaming = root.resolve("Roaming")
+            val profile = root.resolve("Profile")
+            Files.createDirectories(local.resolve("PhoeCord"))
+            Files.writeString(local.resolve("PhoeCord/phoecord.exe"), "stub")
+            val data = roaming.resolve("phoecord")
+            val pluginDir = data.resolve("plugins/xmusic_only_presence")
+            Files.createDirectories(pluginDir)
+            Files.writeString(pluginDir.resolve("plugin.toml"), "id = \"xmusic_only_presence\"\n")
+            Files.writeString(pluginDir.resolve("plugin.wasm"), "legacy-wasm")
+            val config = data.resolve("config.toml")
+            val mgr = DiscordPhoeCordManager(
+                DiscordRoots(local, roaming, profile),
+                RealDiscordFileSystem(),
+                InMemoryDiscordMutex(),
+            )
+            Files.writeString(config, "[plugins.xmusic_only_presence]\nenabled = false\n")
+            assertEquals(DiscordFact.NO, mgr.inspect().enabled)
+            Files.writeString(config, "[plugins.xmusic_only_presence]\nallowed_app_ids = [\"42\"]\n")
+            assertEquals(DiscordFact.UNKNOWN, mgr.inspect().enabled)
+            Files.writeString(config, "plugins_off = [\"xmusic_only_presence\"]\n[plugins.xmusic_only_presence]\nenabled = true\n")
+            val off = mgr.inspect()
+            assertEquals(DiscordFact.NO, off.enabled)
+            assertTrue(off.inPluginsOff)
+            Files.writeString(config, "[plugins.xmusic_only_presence]\nenabled = true\n")
+            assertEquals(DiscordFact.YES, mgr.inspect().enabled)
+        } finally {
+            cleanup(root)
+        }
+    }
 }

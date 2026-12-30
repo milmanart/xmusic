@@ -82,9 +82,12 @@ class DiscordPhoeCordManager(
         }
         val inOff = PLUGIN_ID in summary.pluginsOff
         val enabled = when {
-            summary.hasPluginTable && !inOff -> DiscordFact.YES
+            summary.unsupported -> DiscordFact.UNKNOWN
             inOff -> DiscordFact.NO
             pluginState == DiscordPluginState.ABSENT -> DiscordFact.NO
+            summary.hasPluginTable && summary.enabledInTable == true -> DiscordFact.YES
+            summary.hasPluginTable && summary.enabledInTable == false -> DiscordFact.NO
+            summary.hasPluginTable -> DiscordFact.UNKNOWN
             else -> DiscordFact.UNKNOWN
         }
         return PhoeCordStatus(
@@ -165,32 +168,14 @@ class DiscordPhoeCordManager(
         }
     }
 
-    private fun listFilesRecursive(dir: Path): List<Path>? = try {
-        if (fs.hasReparsePoint(dir)) return null
-        val out = ArrayList<Path>()
-        Files.walk(dir).use { stream ->
-            val iter = stream.iterator()
-            while (iter.hasNext()) {
-                val p = iter.next()
-                if (Files.isSymbolicLink(p) || DesktopPathSafety.isLinkOrReparsePoint(p)) return null
-                if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) out.add(p)
-            }
-        }
-        out
-    } catch (_: Throwable) {
-        null
+    private fun listFilesRecursive(dir: Path): List<Path>? {
+        val deadline = DiscordBoundedTraversal.deadline(clock)
+        val files = DiscordBoundedTraversal.collectFiles(dir, fs, clock, deadline, maxEntries = 64) ?: return null
+        return files.map { it.path }
     }
 
-    private fun deleteTreeNoFollow(dir: Path): Boolean = try {
-        val entries = Files.walk(dir).use { it.sorted(Comparator.reverseOrder()).toList() }
-        for (p in entries) {
-            if (Files.isSymbolicLink(p)) return false
-            Files.deleteIfExists(p)
-        }
-        true
-    } catch (_: Throwable) {
-        false
-    }
+    private fun deleteTreeNoFollow(dir: Path): Boolean =
+        DiscordBoundedTraversal.deleteTreeNoFollow(dir, fs, clock)
 
     private fun atomicWrite(target: Path, bytes: ByteArray): Boolean {
         var temp: Path? = null

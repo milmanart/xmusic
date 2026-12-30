@@ -1,6 +1,9 @@
 package win.milmanart.xmusic.desktop.discord
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +32,8 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -93,13 +98,20 @@ class DesktopDiscordGraphTest {
     private class FakePublisher : DiscordRpcPublisherPort {
         private val _state = MutableStateFlow(DiscordRpcPublisherState())
         override val state: StateFlow<DiscordRpcPublisherState> = _state
-        val calls = Collections.synchronizedList(ArrayList<String>())
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         @Volatile var lastSample: DiscordPlaybackSample? = null
         @Volatile var shutDown = false
         @Volatile var nextWake: Long? = null
+        @Volatile var playbackEntered: CountDownLatch? = null
+        @Volatile var blockPlayback: CountDownLatch? = null
+        @Volatile var blockSuspend: CountDownLatch? = null
+        @Volatile var throwOnOptOut: Boolean = false
+        @Volatile var selectedPipe: Int? = null
+        @Volatile var automaticRoutingConfirmed: Boolean = false
 
         override fun setOptIn(enabled: Boolean) {
             calls += "setOptIn:$enabled"
+            if (!enabled && throwOnOptOut) throw IllegalStateException("opt-out-boom")
             _state.value = _state.value.copy(
                 status = if (enabled) DiscordRpcStatus.CLEARED else DiscordRpcStatus.OFF,
                 pipeIndex = if (enabled) _state.value.pipeIndex else null,
@@ -118,8 +130,20 @@ class DesktopDiscordGraphTest {
             calls += "setFocusBadgeRequested:$enabled"
         }
 
+        override fun setPipeSelection(selectedPipeIndex: Int?, automaticRoutingConfirmed: Boolean) {
+            calls += "setPipeSelection:${selectedPipeIndex ?: "auto"}:$automaticRoutingConfirmed"
+            selectedPipe = selectedPipeIndex
+            this.automaticRoutingConfirmed = automaticRoutingConfirmed
+        }
+
+        override fun setSelectedHostInstallPath(path: String?) {
+            calls += "setSelectedHostInstallPath:${path ?: "null"}"
+        }
+
         override fun onPlayback(sample: DiscordPlaybackSample?) {
             calls += "onPlayback"
+            playbackEntered?.countDown()
+            blockPlayback?.await(10, TimeUnit.SECONDS)
             lastSample = sample
             _state.value = _state.value.copy(status = DiscordRpcStatus.SENT, pipeIndex = 0)
         }
@@ -141,6 +165,7 @@ class DesktopDiscordGraphTest {
 
         override fun onSuspend() {
             calls += "onSuspend"
+            blockSuspend?.await(10, TimeUnit.SECONDS)
             _state.value = _state.value.copy(status = DiscordRpcStatus.CLEARED)
         }
 
@@ -184,6 +209,7 @@ class DesktopDiscordGraphTest {
         val suspends = AtomicInteger()
         val resumes = AtomicInteger()
         val closes = AtomicInteger()
+        val fences = AtomicInteger()
 
         override suspend fun refresh(): DiscordInventory? {
             refreshCalls.incrementAndGet()
@@ -207,6 +233,10 @@ class DesktopDiscordGraphTest {
 
         override fun retryRpc() {
             events += "retry"
+        }
+        override fun fenceShutdown() {
+            fences.incrementAndGet()
+            events += "fence"
         }
 
         override fun setEnabled(enabled: Boolean) = Unit
@@ -260,6 +290,20 @@ class DesktopDiscordGraphTest {
         return condition()
     }
 
+    private suspend fun awaitCall(pub: FakePublisher, call: String, count: Int = 1, timeoutMs: Long = 4_000L) {
+        assertTrue(
+            awaitTrue(timeoutMs) { pub.calls.count { it == call } >= count },
+            "expected $call x$count, got ${pub.calls}",
+        )
+    }
+
+    private suspend fun awaitLast(pub: FakePublisher, call: String, timeoutMs: Long = 4_000L) {
+        assertTrue(
+            awaitTrue(timeoutMs) { pub.calls.lastOrNull() == call },
+            "expected last $call, got ${pub.calls}",
+        )
+    }
+
     private fun emptyInventory(revision: Long): DiscordInventory = DiscordInventory(
         revision = revision,
         checkedAtUtcMs = 1_700_000_000_000L,
@@ -276,6 +320,7 @@ class DesktopDiscordGraphTest {
         scanner: (Long) -> DiscordInventory = { revision -> emptyInventory(revision) },
         scannerCheckouts: MutableList<Path?>? = null,
         clock: DiscordClock = FixedClock(),
+        ioDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
     ): DesktopDiscordService {
         val fs = RealDiscordFileSystem()
         val roots = DiscordRoots(
@@ -301,7 +346,7 @@ class DesktopDiscordGraphTest {
             fs = fs,
             runtimeAvailable = true,
             externalScope = null,
-            ioDispatcher = Dispatchers.Unconfined,
+            ioDispatcher = ioDispatcher,
         )
     }
 
@@ -513,6 +558,7 @@ class DesktopDiscordGraphTest {
                 assertTrue(graph.shutdown())
             }
             assertEquals(1, controller.closes.get())
+            assertTrue(controller.fences.get() >= 1, "graph shutdown must fence Discord at the start")
             assertEquals(0, controller.refreshCalls.get())
             assertTrue(graph.shutdownBlocking())
             assertEquals(1, controller.closes.get(), "discord close must be idempotent")
@@ -634,7 +680,8 @@ class DesktopDiscordGraphTest {
                     assertNull(st.effectiveClientId)
                     assertNull(st.rpcEffectiveClientId)
                     assertEquals(DiscordRpcStatus.INVALID_ID, st.rpcStatus)
-                    assertEquals(bad, prefs2.get(DesktopDiscordService.KEY_CLIENT_ID))
+                    assertEquals(DesktopDiscordService.INVALID_CLIENT_ID_MARKER, prefs2.get(DesktopDiscordService.KEY_CLIENT_ID))
+                    assertEquals(DesktopDiscordService.INVALID_CLIENT_ID_MARKER, st.clientIdInput)
                 }
                 assertEquals(1, publisherCreations.get())
                 assertEquals(DiscordRpcStatus.INVALID_ID, service2.state.value.rpcStatus)
@@ -655,7 +702,7 @@ class DesktopDiscordGraphTest {
                     assertFalse(st.clientIdValid)
                     assertNull(st.effectiveClientId)
                     assertEquals(DiscordRpcStatus.INVALID_ID, st.rpcStatus)
-                    assertEquals("-1", st.clientIdInput)
+                    assertEquals(DesktopDiscordService.INVALID_CLIENT_ID_MARKER, st.clientIdInput)
                     assertEquals(0, invalidRestartCreations.get())
                 } finally {
                     invalidRestart.close()
@@ -776,7 +823,7 @@ class DesktopDiscordGraphTest {
             assertEquals(DiscordPolicy.BUNDLED_XMUSIC_APP_ID, configs[0].effectiveClientId)
             assertTrue(pub.calls.contains("setClientId:"))
             assertTrue(pub.calls.contains("setOptIn:true"))
-            assertTrue(pub.calls.contains("onPlayback"), "enabling must replay the latest eligible sample")
+            awaitCall(pub, "onPlayback")
             val firstSample = assertNotNull(pub.lastSample)
             assertEquals("Test Track", firstSample.track.title)
             assertEquals(listOf("Test Artist"), firstSample.track.artists)
@@ -791,40 +838,46 @@ class DesktopDiscordGraphTest {
 
             // Progress ticks with unchanged identity/seek/buffer do not spam the publisher.
             service.onPlaybackState(playingSnapshot(Progress(positionMs = 1_500L, durationMs = 200_000L, seekRevision = 1L)))
+            delay(50)
             assertEquals(1, pub.calls.count { it == "onPlayback" })
 
             // Real seeks sample a fresh position.
             service.onPlaybackState(playingSnapshot(Progress(positionMs = 60_000L, durationMs = 200_000L, seekRevision = 2L)))
-            assertEquals(2, pub.calls.count { it == "onPlayback" })
+            awaitCall(pub, "onPlayback", 2)
+            assertTrue(awaitTrue { pub.lastSample?.positionMs == 60_000L })
             assertEquals(60_000L, assertNotNull(pub.lastSample).positionMs)
 
             // Remote takeover clears.
             service.onPlaybackState(playing.copy(remoteActive = true))
-            assertEquals("onRemoteTakeover", pub.calls.last())
+            awaitLast(pub, "onRemoteTakeover")
             // Local playback resumes and replays.
             service.onPlaybackState(playing)
-            assertEquals("onPlayback", pub.calls.last())
+            awaitLast(pub, "onPlayback")
             // Paused clears; resuming publishes again.
             service.onPlaybackState(playing.copy(ui = playing.ui.copy(playing = false), progress = playing.progress))
-            assertEquals("onPause", pub.calls.last())
+            awaitLast(pub, "onPause")
             service.onPlaybackState(playing)
-            assertEquals("onPlayback", pub.calls.last())
+            awaitLast(pub, "onPlayback")
             // Stopped (no current track) clears.
             service.onPlaybackState(DiscordPlaybackSnapshot(ui = PlayerUi(load = Load.Idle), progress = Progress()))
-            assertEquals("onStop", pub.calls.last())
+            awaitLast(pub, "onStop")
 
-            // Suspend clears, ignores snapshots while suspended, resume re-arms and replays.
+            // Suspend clears, ignores snapshots while suspended, resume re-arms and does not replay stale state.
             service.onPlaybackState(playing)
+            awaitLast(pub, "onPlayback")
             service.onSuspend()
-            assertEquals("onSuspend", pub.calls.last())
+            awaitLast(pub, "onSuspend")
             val callsAfterSuspend = pub.calls.size
             service.onPlaybackState(playing.copy(ui = playing.ui.copy(playing = false)))
+            delay(50)
             assertEquals(callsAfterSuspend, pub.calls.size, "suspended publisher ignores playback updates")
             service.onResume()
             assertTrue(pub.calls.contains("onResume"))
-            assertEquals("onResume", pub.calls.last(), "resume does not republish the paused snapshot")
+            assertTrue(awaitTrue { pub.calls.lastOrNull() == "onResume" }, "resume does not republish the stale playing snapshot")
+            delay(50)
+            assertEquals(callsAfterSuspend + 1, pub.calls.size, "resume must require a fresh eligible observation")
             service.onPlaybackState(playing)
-            assertEquals("onPlayback", pub.calls.last())
+            awaitLast(pub, "onPlayback")
 
             val order = pub.calls.toList()
             fun indexOf(call: String, from: Int = 0): Int {
@@ -877,8 +930,9 @@ class DesktopDiscordGraphTest {
                 service.onPlaybackState(playing)
                 service.setEnabled(true)
                 val pub = created.single()
+                awaitCall(pub, "onPlayback")
                 service.onPlaybackState(playingSnapshot(Progress(positionMs = 2_000L, seekRevision = 2L)))
-                assertTrue(pub.calls.contains("onPlayback"))
+                awaitCall(pub, "onPlayback", 2)
                 service.setEnabled(false)
                 assertEquals("0", prefs.get(DesktopDiscordService.KEY_ENABLED))
                 assertEquals(DiscordRpcStatus.OFF, service.state.value.rpcStatus)
@@ -892,7 +946,7 @@ class DesktopDiscordGraphTest {
                 // Re-enabling builds a fresh publisher and replays the latest observation.
                 service.setEnabled(true)
                 assertEquals(2, created.size)
-                assertTrue(created[1].calls.contains("onPlayback"))
+                awaitCall(created[1], "onPlayback")
             } finally {
                 service.close()
             }
@@ -995,6 +1049,8 @@ class DesktopDiscordGraphTest {
                 assertEquals(canonical, seenCheckouts.last())
                 assertEquals(inventory, service.state.value.inventory)
                 assertFalse(service.state.value.scanning)
+                assertFalse(service.state.value.toString().contains(canonical.toString()))
+                assertFalse(service.state.value.toString().contains("secret-discord-install"))
             } finally {
                 service.close()
             }
@@ -1110,6 +1166,14 @@ class DesktopDiscordGraphTest {
                 assertEquals(display, st.checkoutDisplayName)
                 assertTrue(st.checkoutSessionOnly)
                 assertEquals(DiscordCheckoutError.WRITE_FAILED, st.checkoutError)
+                assertNull(writePrefs.get(DesktopDiscordService.KEY_VENCORD_CHECKOUT))
+                // An unrelated successful preference write must never flush the rejected session-only path.
+                deleteRecursively(DesktopProfile.prefsFile(writeProfile))
+                writeService.setShowInstrumental(false)
+                assertNull(writePrefs.get(DesktopDiscordService.KEY_VENCORD_CHECKOUT))
+                assertFalse(
+                    Files.readString(DesktopProfile.prefsFile(writeProfile)).contains(canonical.toString()),
+                )
             } finally {
                 writeService.close()
             }
@@ -1150,6 +1214,812 @@ class DesktopDiscordGraphTest {
             }
         } finally {
             deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun blockedPublicationDoesNotHoldServiceMonitorOrDelayLifecycle() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        val gate = CountDownLatch(1)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { FakePublisher().also { created += it } },
+            )
+            try {
+                service.setEnabled(true)
+                val pub = created.single()
+                assertTrue(pub.calls.contains("setOptIn:true"))
+                val entered = CountDownLatch(1)
+                pub.playbackEntered = entered
+                pub.blockPlayback = gate
+                val startNs = System.nanoTime()
+                service.onPlaybackState(playingSnapshot())
+                assertTrue((System.nanoTime() - startNs) / 1_000_000L < 1_000L, "publication must not block caller")
+                assertTrue(entered.await(2, TimeUnit.SECONDS), "blocked publication did not start")
+
+                val suspendDone = CountDownLatch(1)
+                val suspendThread = Thread({
+                    service.onSuspend()
+                    suspendDone.countDown()
+                }, "xmusic-test-service-suspend")
+                suspendThread.isDaemon = true
+                suspendThread.start()
+                assertTrue(suspendDone.await(1, TimeUnit.SECONDS), "suspend must reach publisher while playback blocked")
+                assertTrue(pub.calls.contains("onSuspend"))
+
+                val optOutDone = CountDownLatch(1)
+                val optOutThread = Thread({
+                    service.setEnabled(false)
+                    optOutDone.countDown()
+                }, "xmusic-test-service-optout")
+                optOutThread.isDaemon = true
+                optOutThread.start()
+                assertTrue(optOutDone.await(1, TimeUnit.SECONDS), "opt-out must not wait for blocked playback")
+                assertTrue(pub.shutDown)
+                assertFalse(service.state.value.enabled)
+                assertEquals("0", prefs.get(DesktopDiscordService.KEY_ENABLED))
+            } finally {
+                gate.countDown()
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun playbackEligibilityRequiresConfirmedLocalLoadAndFreshObservationAfterResume() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { FakePublisher().also { created += it } },
+            )
+            try {
+                service.setEnabled(true)
+                val pub = created.single()
+                val playing = playingSnapshot()
+                service.onPlaybackState(playing)
+                awaitLast(pub, "onPlayback")
+                val songB = testSong().copy(videoId = "bbbbbbbbbbb", title = "Track B")
+                val resolving = DiscordPlaybackSnapshot(
+                    ui = playing.ui.copy(
+                        queue = playing.ui.queue + songB,
+                        index = 1,
+                        playing = true,
+                        wantPlay = true,
+                        load = Load.Resolving,
+                    ),
+                    progress = Progress(positionMs = 0L, durationMs = 200_000L, seekRevision = 2L),
+                )
+                service.onPlaybackState(resolving)
+                awaitLast(pub, "onPause")
+                val countAfterResolve = pub.calls.size
+                delay(80)
+                assertEquals(countAfterResolve, pub.calls.size, "resolving track must not be published")
+                assertEquals("Test Track", pub.lastSample?.track?.title)
+                // B fails: still nothing may be published for B.
+                service.onPlaybackState(resolving.copy(ui = resolving.ui.copy(load = Load.Error("failed"))))
+                delay(80)
+                assertEquals(countAfterResolve, pub.calls.size, "failed load must not be published")
+                assertEquals("Test Track", pub.lastSample?.track?.title)
+
+                // Waiting and remote-device states are excluded too.
+                service.onPlaybackState(playing)
+                awaitLast(pub, "onPlayback")
+                service.onPlaybackState(playing.copy(ui = playing.ui.copy(load = Load.Waiting)))
+                awaitLast(pub, "onPause")
+                service.onPlaybackState(playing)
+                awaitLast(pub, "onPlayback")
+                service.onPlaybackState(playing.copy(ui = playing.ui.copy(remoteDevice = "Phone")))
+                awaitLast(pub, "onRemoteTakeover")
+
+                // Suspend -> resume without an intervening paused observation must not republish the stale snapshot.
+                service.onPlaybackState(playing)
+                awaitLast(pub, "onPlayback")
+                service.onSuspend()
+                awaitLast(pub, "onSuspend")
+                val callsAfterSuspend = pub.calls.size
+                service.onResume()
+                awaitLast(pub, "onResume")
+                delay(100)
+                assertEquals(callsAfterSuspend + 1, pub.calls.size, "resume must wait for a fresh eligible observation")
+                service.onPlaybackState(playing)
+                awaitLast(pub, "onPlayback")
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun savedInstrumentalPreferenceConfiguresPublisherAndUsesRealReadiness() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val configs = ArrayList<DiscordPublisherConfig>()
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { config ->
+                    configs += config
+                    FakePublisher().also { created += it }
+                },
+            )
+            try {
+                service.setShowInstrumental(false)
+                service.setEnabled(true)
+                val pub = created.single()
+                assertFalse(configs.single().focusBadgeRequested)
+                assertTrue(pub.calls.contains("setFocusBadgeRequested:false"))
+                val playing = playingSnapshot()
+                val focusNotReady = playing.copy(
+                    ui = playing.ui.copy(vocalOff = true, vocalReady = false, focusBadge = "NPU"),
+                )
+                service.onPlaybackState(focusNotReady)
+                awaitLast(pub, "onPlayback")
+                assertFalse(assertNotNull(pub.lastSample).focusActive, "generic focusBadge is not instrumental readiness")
+                service.setShowInstrumental(true)
+                assertTrue(awaitTrue { pub.calls.contains("setFocusBadgeRequested:true") })
+                delay(80)
+                assertFalse(assertNotNull(pub.lastSample).focusActive)
+                service.onPlaybackState(focusNotReady.copy(ui = focusNotReady.ui.copy(vocalReady = true, focusBadge = null)))
+                awaitCall(pub, "onPlayback", 2)
+                assertTrue(assertNotNull(pub.lastSample).focusActive)
+                service.setShowInstrumental(false)
+                awaitCall(pub, "onPlayback", 3)
+                assertFalse(assertNotNull(pub.lastSample).focusActive)
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun metadataFingerprintCoversNonProgressPayloadFields() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { FakePublisher().also { created += it } },
+            )
+            try {
+                service.setEnabled(true)
+                val pub = created.single()
+                val baseSnap = playingSnapshot()
+                service.onPlaybackState(baseSnap)
+                awaitCall(pub, "onPlayback")
+                service.onPlaybackState(baseSnap.copy(progress = baseSnap.progress.copy(positionMs = 2_000L)))
+                delay(80)
+                assertEquals(1, pub.calls.count { it == "onPlayback" })
+                val baseSong = assertNotNull(baseSnap.ui.current)
+                val changedArtistIds = baseSnap.copy(
+                    ui = baseSnap.ui.copy(queue = listOf(baseSong.copy(artistIds = listOf("UC" + "b".repeat(22))))),
+                )
+                service.onPlaybackState(changedArtistIds)
+                awaitCall(pub, "onPlayback", 2)
+                val changedAlbumId = baseSnap.copy(
+                    ui = baseSnap.ui.copy(queue = listOf(baseSong.copy(albumId = "MPREb_changed01"))),
+                )
+                service.onPlaybackState(changedAlbumId)
+                awaitCall(pub, "onPlayback", 3)
+                val changedArtwork = baseSnap.copy(
+                    ui = baseSnap.ui.copy(
+                        queue = listOf(baseSong.copy(thumb = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg")),
+                    ),
+                )
+                service.onPlaybackState(changedArtwork)
+                awaitCall(pub, "onPlayback", 4)
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun validIdChangeDoesNotReplayAndPumpWakeIsGenerationGuarded() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { FakePublisher().also { created += it } },
+            )
+            try {
+                service.setEnabled(true)
+                val pub = created.single()
+                pub.nextWake = 1_000L
+                service.onPlaybackState(playingSnapshot())
+                awaitCall(pub, "onPlayback")
+                val playbackCount = pub.calls.count { it == "onPlayback" }
+                pub.nextWake = null
+                service.setClientId("1234567890123456789")
+                assertTrue(awaitTrue { pub.calls.contains("setClientId:1234567890123456789") })
+                service.setClientId("1234567890123456790")
+                assertTrue(awaitTrue { pub.calls.contains("setClientId:1234567890123456790") })
+                delay(1_100)
+                assertEquals(playbackCount, pub.calls.count { it == "onPlayback" }, "ID change must not replay the sample")
+                assertEquals(0, pub.calls.count { it == "pump" }, "stale cancelled wake must not pump")
+                // A due timer wakes the publisher and reschedules based on the next wake delay.
+                pub.nextWake = 20L
+                service.retryRpc()
+                awaitCall(pub, "pump")
+                pub.nextWake = null
+                delay(60)
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun explicitPipeSelectionIsSessionOnlyAndResetsToAutomatic() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { FakePublisher().also { created += it } },
+                scanner = { revision ->
+                    emptyInventory(revision).copy(pipes = listOf(DiscordPipe(0), DiscordPipe(2)))
+                },
+            )
+            try {
+                val inventory = assertNotNull(service.refresh())
+                assertEquals(listOf(0, 2), inventory.pipes.map { it.index })
+                service.setEnabled(true)
+                val pub = created.single()
+                service.selectRpcPipe(2)
+                assertEquals(2, pub.selectedPipe)
+                assertEquals(2, service.state.value.selectedRpcPipeIndex)
+                assertFalse(pub.automaticRoutingConfirmed)
+                assertTrue(pub.calls.contains("setPipeSelection:2:false"))
+                service.clearRpcPipeSelection()
+                assertNull(pub.selectedPipe)
+                assertNull(service.state.value.selectedRpcPipeIndex)
+                assertTrue(pub.calls.contains("setPipeSelection:auto:false"))
+                assertNull(prefs.get("discord.rpc.pipe"))
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun serviceStateRedactsScanPathsPartialIssuesAndInvalidCheckout() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val secret = "C:\\S3CR3T-PROFILE\\Vencord\\checkout"
+            var picked: Path? = null
+            val service = newService(
+                profile,
+                prefs,
+                picker = { picked },
+                scanner = { revision ->
+                    DiscordInventory(
+                        revision = revision,
+                        checkedAtUtcMs = 1_700_000_000_000L,
+                        durationMs = 1L,
+                        completeness = DiscordCompleteness.PARTIAL,
+                        hosts = listOf(
+                            DiscordHost(
+                                id = "electron:stable:1.2.3",
+                                generation = DiscordGeneration.ELECTRON,
+                                channel = DiscordChannel.STABLE,
+                                build = "1.2.3",
+                                installPath = secret,
+                                running = DiscordFact.YES,
+                                evidence = "layout+exe+app.asar",
+                                verified = true,
+                            ),
+                        ),
+                        loaders = listOf(
+                            DiscordLoader(
+                                id = "vencord:data",
+                                kind = "VENCORD",
+                                build = "installed-data",
+                                footprint = secret,
+                                dataId = "vencord",
+                                active = DiscordFact.UNKNOWN,
+                            ),
+                        ),
+                        bindings = listOf(
+                            DiscordBinding(
+                                hostId = "electron:stable:1.2.3",
+                                loaderId = "vencord:data",
+                                targetId = secret,
+                                compatibility = "SOURCE_BUILD_REQUIRED",
+                                plugin = DiscordPluginState.INSTALLED,
+                                enabled = DiscordFact.YES,
+                                loaded = DiscordFact.UNKNOWN,
+                                coverage = DiscordFilterCoverage.UNSUPPORTED,
+                                reason = "VENCORD_SOURCE_BUILD_REQUIRED",
+                            ),
+                        ),
+                        issues = listOf(DiscordIssue("CONFIG_INVALID", targetId = secret)),
+                    )
+                },
+            )
+            try {
+                val inventory = assertNotNull(service.refresh())
+                val state = service.state.value
+                assertEquals(inventory, state.inventory)
+                assertFalse(state.toString().contains("S3CR3T-PROFILE"))
+                assertFalse(inventory.toString().contains("S3CR3T-PROFILE"))
+                assertFalse(inventory.hosts.single().installPath.contains("S3CR3T-PROFILE"))
+                assertFalse(inventory.loaders.single().footprint.contains("S3CR3T-PROFILE"))
+                assertFalse(inventory.bindings.single().targetId.contains("S3CR3T-PROFILE"))
+                assertFalse(inventory.issues.single().targetId.orEmpty().contains("S3CR3T-PROFILE"))
+
+                picked = base.resolve("invalid-secret-checkout-dir")
+                Files.createDirectories(picked)
+                service.chooseVencordCheckout()
+                val invalidState = service.state.value
+                assertFalse(invalidState.toString().contains("invalid-secret-checkout-dir"))
+                assertNotNull(invalidState.checkoutInvalidReason)
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun optOutPersistenceFailureIsReportedRetryableAndPersistedByLaterWrite() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefsFile = DesktopProfile.prefsFile(profile)
+            val prefs = FilePrefs(prefsFile)
+            prefs.put(DesktopDiscordService.KEY_ENABLED, "1")
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { FakePublisher().also { created += it } },
+            )
+            try {
+                assertTrue(service.state.value.enabled)
+                assertTrue(created.isNotEmpty())
+                val realFile = prefsFile
+                Files.delete(realFile)
+                Files.createDirectories(realFile.resolve("blocker"))
+                Files.writeString(realFile.resolve("blocker").resolve("x"), "x")
+                service.setEnabled(false)
+                val st = service.state.value
+                assertFalse(st.enabled)
+                assertTrue(st.enabledPersistFailed)
+                assertEquals("DISCORD_ENABLED_NOT_SAVED", st.lastError)
+                assertTrue(created.first().shutDown)
+                assertEquals("0", prefs.get(DesktopDiscordService.KEY_ENABLED))
+
+                // A failed unrelated write keeps the warning; recovery via a later unrelated write persists the opt-out.
+                service.setShowInstrumental(false)
+                assertTrue(service.state.value.enabledPersistFailed)
+                deleteRecursively(realFile)
+                service.setShowInstrumental(true)
+                assertFalse(service.state.value.enabledPersistFailed)
+                assertEquals("0", FilePrefs(realFile).get(DesktopDiscordService.KEY_ENABLED))
+                val restartCreations = AtomicInteger()
+                val restarted = newService(
+                    profile,
+                    FilePrefs(realFile),
+                    publisherFactory = {
+                        restartCreations.incrementAndGet()
+                        FakePublisher()
+                    },
+                )
+                try {
+                    assertFalse(restarted.state.value.enabled)
+                    assertEquals(0, restartCreations.get())
+                } finally {
+                    restarted.close()
+                }
+            } finally {
+                service.close()
+            }
+
+            // Explicit Retry path after disk recovery.
+            val retryProfile = base.resolve("retry-profile")
+            Files.createDirectories(retryProfile)
+            val retryFile = DesktopProfile.prefsFile(retryProfile)
+            val retryPrefs = FilePrefs(retryFile)
+            retryPrefs.put(DesktopDiscordService.KEY_ENABLED, "1")
+            val retryService = newService(retryProfile, retryPrefs)
+            try {
+                Files.delete(retryFile)
+                Files.createDirectories(retryFile.resolve("blocker"))
+                Files.writeString(retryFile.resolve("blocker").resolve("x"), "x")
+                retryService.setEnabled(false)
+                assertTrue(retryService.state.value.enabledPersistFailed)
+                deleteRecursively(retryFile)
+                retryService.retryPersist()
+                assertFalse(retryService.state.value.enabledPersistFailed)
+                assertEquals("0", FilePrefs(retryFile).get(DesktopDiscordService.KEY_ENABLED))
+            } finally {
+                retryService.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun refreshCoalescesConcurrentCallersAndWaiterCancellationDoesNotDetachScan() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val scans = AtomicInteger()
+            val service = newService(
+                profile,
+                prefs,
+                scanner = { revision ->
+                    val n = scans.incrementAndGet()
+                    if (n == 1) {
+                        started.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                    }
+                    emptyInventory(revision)
+                },
+                ioDispatcher = Dispatchers.Default,
+            )
+            try {
+                val first = async(Dispatchers.Default) { service.refresh() }
+                assertTrue(started.await(2, TimeUnit.SECONDS), "scan did not start")
+                val second = async(Dispatchers.Default) { service.refresh() }
+                assertTrue(awaitTrue { service.state.value.scanning })
+                delay(100)
+                first.cancelAndJoin()
+                release.countDown()
+                val inv = assertNotNull(second.await())
+                assertEquals(1, scans.get(), "concurrent refresh callers share one service-owned scan")
+                assertEquals(1L, inv.revision)
+                assertFalse(service.state.value.scanning)
+                val third = assertNotNull(service.refresh())
+                assertEquals(2, scans.get(), "shared deferred is cleared only after scan completion")
+                assertEquals(2L, third.revision)
+            } finally {
+                release.countDown()
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun checkoutChangeOrClearMidScanDiscardsObsoleteInventory() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val checkoutA = createCheckout(base, "checkout-a").toRealPath()
+            val checkoutB = createCheckout(base, "checkout-b").toRealPath()
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val scans = AtomicInteger()
+            val started1 = CountDownLatch(1)
+            val release1 = CountDownLatch(1)
+            val started2 = CountDownLatch(1)
+            val release2 = CountDownLatch(1)
+            val seen = ArrayList<Path?>()
+            var picked: Path? = checkoutA
+            val serviceWithPicker = newService(
+                    profile,
+                    prefs,
+                    picker = { picked },
+                    scannerCheckouts = seen,
+                    scanner = { revision ->
+                        when (scans.incrementAndGet()) {
+                            1 -> {
+                                started1.countDown()
+                                release1.await(5, TimeUnit.SECONDS)
+                            }
+                            3 -> {
+                                started2.countDown()
+                                release2.await(5, TimeUnit.SECONDS)
+                            }
+                        }
+                        emptyInventory(revision)
+                    },
+                    ioDispatcher = Dispatchers.Default,
+                )
+            try {
+                    serviceWithPicker.chooseVencordCheckout()
+                    assertEquals(checkoutA.fileName.toString(), serviceWithPicker.state.value.checkoutDisplayName)
+                    val first = async(Dispatchers.Default) { serviceWithPicker.refresh() }
+                    assertTrue(started1.await(2, TimeUnit.SECONDS))
+                    assertEquals(checkoutA, seen.last())
+                    picked = checkoutB
+                    serviceWithPicker.chooseVencordCheckout()
+                    assertEquals(checkoutB.fileName.toString(), serviceWithPicker.state.value.checkoutDisplayName)
+                    release1.countDown()
+                    assertNull(first.await(), "obsolete scan result must be discarded after checkout change")
+                    assertNull(serviceWithPicker.state.value.inventory)
+                    assertFalse(serviceWithPicker.state.value.scanning)
+
+                    // Refresh for B succeeds; then clear checkout mid-scan and discard the obsolete completion.
+                    val immediate = assertNotNull(serviceWithPicker.refresh())
+                    assertEquals(2, scans.get())
+                    assertEquals(2L, immediate.revision)
+                    assertNotNull(serviceWithPicker.state.value.inventory)
+                    val third = async(Dispatchers.Default) { serviceWithPicker.refresh() }
+                    assertTrue(started2.await(2, TimeUnit.SECONDS))
+                    serviceWithPicker.clearVencordCheckout()
+                    assertNull(serviceWithPicker.state.value.inventory)
+                    release2.countDown()
+                    assertNull(third.await(), "obsolete scan result must be discarded after checkout clear")
+                    assertNull(serviceWithPicker.state.value.inventory)
+                    assertNull(serviceWithPicker.state.value.checkoutDisplayName)
+                    assertFalse(serviceWithPicker.state.value.scanning)
+            } finally {
+                release1.countDown()
+                release2.countDown()
+                serviceWithPicker.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun invalidClientIdPersistsBoundedMarkerThatCannotBecomeValidOnRestart() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val service = newService(profile, prefs)
+            try {
+                service.setEnabled(true)
+                val tricky = "42" + " ".repeat(254) + "x"
+                service.setClientId(tricky)
+                val stored = assertNotNull(prefs.get(DesktopDiscordService.KEY_CLIENT_ID))
+                assertEquals(DesktopDiscordService.INVALID_CLIENT_ID_MARKER, stored)
+                assertFalse(DiscordPolicy.validatePrefAppId(stored).ok)
+                assertFalse(service.state.value.toString().contains(tricky))
+                val huge = "1".repeat(100_000)
+                service.setClientId(huge)
+                assertFalse(service.state.value.toString().contains(huge))
+                assertEquals(DesktopDiscordService.INVALID_CLIENT_ID_MARKER, prefs.get(DesktopDiscordService.KEY_CLIENT_ID))
+            } finally {
+                service.close()
+            }
+            val creations = AtomicInteger()
+            val restarted = newService(
+                profile,
+                FilePrefs(DesktopProfile.prefsFile(profile)),
+                publisherFactory = {
+                    creations.incrementAndGet()
+                    FakePublisher()
+                },
+            )
+            try {
+                assertFalse(restarted.state.value.clientIdValid)
+                assertNull(restarted.state.value.effectiveClientId)
+                assertEquals(DiscordRpcStatus.INVALID_ID, restarted.state.value.rpcStatus)
+                assertEquals(0, creations.get())
+            } finally {
+                restarted.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun incompatibleVencordIdGatesRpcUntilBothIdsMatch() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val settings = profile.resolve("Roaming").resolve("Vencord").resolve("settings").resolve("settings.json")
+            Files.createDirectories(settings.parent)
+            Files.writeString(
+                settings,
+                """{"plugins":{"XMusicOnlyPresence":{"enabled":true,"allowedAppId":"42","keepCustomStatus":true}}}""",
+            )
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { FakePublisher().also { created += it } },
+            )
+            try {
+                assertNotNull(service.refresh())
+                val vencord = assertNotNull(service.state.value.vencordStatus)
+                assertEquals(DiscordPluginState.INSTALLED, vencord.state)
+                assertEquals("42", vencord.allowedAppId)
+                service.setEnabled(true)
+                assertNull(service.state.value.vencordStatus?.allowedAppId?.takeIf { it != "42" })
+                assertTrue(service.state.value.rpcIdPolicyBlocked)
+                assertEquals(0, created.size, "known incompatible Vencord ID must gate publisher creation")
+                service.setClientId("43")
+                assertEquals(0, created.size)
+                assertTrue(service.state.value.rpcIdPolicyBlocked)
+                assertEquals("VENCORD_ID_MISMATCH", service.state.value.lastError)
+                service.setClientId("42")
+                assertEquals(1, created.size, "matching IDs allow publisher creation")
+                assertFalse(service.state.value.rpcIdPolicyBlocked)
+                assertTrue(awaitTrue { created[0].calls.contains("setClientId:42") })
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun pendingOptOutMarkerPreventsStaleEnabledPreferenceRestoringOnRestart() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefsFile = DesktopProfile.prefsFile(profile)
+            val prefs = FilePrefs(prefsFile)
+            prefs.put(DesktopDiscordService.KEY_ENABLED, "1")
+            Files.writeString(profile.resolve(DesktopDiscordService.OPT_OUT_PENDING_FILE), "1")
+            val creations = AtomicInteger()
+            val restarted = newService(
+                profile,
+                FilePrefs(prefsFile),
+                publisherFactory = {
+                    creations.incrementAndGet()
+                    FakePublisher()
+                },
+            )
+            try {
+                assertFalse(restarted.state.value.enabled, "stale enabled=1 must not resume RPC after failed opt-out")
+                assertTrue(restarted.state.value.enabledPersistFailed)
+                assertEquals(0, creations.get())
+                restarted.setEnabled(false)
+                assertEquals("0", FilePrefs(prefsFile).get(DesktopDiscordService.KEY_ENABLED))
+                assertFalse(Files.exists(profile.resolve(DesktopDiscordService.OPT_OUT_PENDING_FILE)))
+                assertFalse(restarted.state.value.enabledPersistFailed)
+            } finally {
+                restarted.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun optOutExceptionStillGuaranteesPublisherShutdown() = runBlocking<Unit> {
+        val base = tempDir()
+        val profile = base.resolve("profile")
+        Files.createDirectories(profile)
+        try {
+            val prefs = FilePrefs(DesktopProfile.prefsFile(profile))
+            val created = ArrayList<FakePublisher>()
+            val service = newService(
+                profile,
+                prefs,
+                publisherFactory = { FakePublisher().also { created += it } },
+            )
+            try {
+                service.setEnabled(true)
+                val pub = created.single()
+                pub.throwOnOptOut = true
+                service.setEnabled(false)
+                assertTrue(pub.shutDown, "shutdown must run even when opt-out throws")
+                assertEquals("shutdown", pub.calls.last())
+                assertFalse(service.state.value.enabled)
+            } finally {
+                service.close()
+            }
+        } finally {
+            deleteRecursively(base)
+        }
+    }
+
+    @Test
+    fun graphShutdownFencesBeforeBlockedDiscordClose() = runBlocking<Unit> {
+        val dir = tempDir()
+        try {
+            val controller = object : DesktopDiscordController {
+                private val _state = MutableStateFlow(
+                    DesktopDiscordState(
+                        availability = DesktopDiscordAvailability.AVAILABLE,
+                        rpcEffectiveClientId = DiscordPolicy.BUNDLED_XMUSIC_APP_ID,
+                    ),
+                )
+                override val state: StateFlow<DesktopDiscordState> = _state
+                val events = Collections.synchronizedList(ArrayList<String>())
+                val release = CountDownLatch(1)
+                override suspend fun refresh(): DiscordInventory? = null
+                override fun onPlaybackState(snapshot: DiscordPlaybackSnapshot) = Unit
+                override fun onSuspend() { events += "suspend" }
+                override fun onResume() = Unit
+                override fun retryRpc() = Unit
+                override fun setEnabled(enabled: Boolean) = Unit
+                override fun setClientId(raw: String) = Unit
+                override fun setShowInstrumental(enabled: Boolean) = Unit
+                override fun setKeepCustomStatus(enabled: Boolean) = Unit
+                override fun setVencordFilterDesired(enabled: Boolean) = Unit
+                override fun setPhoecordFilterDesired(enabled: Boolean) = Unit
+                override fun chooseVencordCheckout() = Unit
+                override fun clearVencordCheckout() = Unit
+                override fun fenceShutdown() {
+                    events += "fence"
+                }
+                override suspend fun close() {
+                    events += "close-start"
+                    release.await(5, TimeUnit.SECONDS)
+                    events += "close-end"
+                }
+            }
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { FakeEngine() },
+                connectConfig = DesktopConnectConfig.Disabled,
+                solverFactory = { DesktopJsSolver(denoPath = null) },
+                youtubeSecretsFactory = { InMemorySecretStore() },
+                discordOs = DesktopOs.WINDOWS,
+                discordSecretProtector = FakeProtector(),
+                discordServiceFactory = { controller },
+            )
+            try {
+                val started = System.nanoTime()
+                val result = graph.shutdown(timeoutMs = 3_000L)
+                val elapsed = (System.nanoTime() - started) / 1_000_000L
+                assertFalse(result, "blocked close must exceed budget rather than hang")
+                assertTrue(elapsed < 6_000L, "shutdown must not wait for blocked JVM close")
+                assertTrue(controller.events.contains("fence"))
+                assertTrue(controller.events.indexOf("fence") < controller.events.indexOf("close-start"))
+            } finally {
+                controller.release.countDown()
+                runCatching { graph.shutdownBlocking(5_000L) }
+            }
+        } finally {
+            deleteRecursively(dir)
         }
     }
 }

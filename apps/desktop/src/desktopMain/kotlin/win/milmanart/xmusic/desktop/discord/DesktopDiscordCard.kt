@@ -18,6 +18,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.desktop.DesktopGraph
@@ -57,6 +59,9 @@ data class DesktopDiscordCardActions(
     val chooseCheckout: () -> Unit = {},
     val clearCheckout: () -> Unit = {},
     val retryRpc: () -> Unit = {},
+    val selectPipe: (Int) -> Unit = {},
+    val resetPipe: () -> Unit = {},
+    val retryPersist: () -> Unit = {},
 )
 
 /** Graph-backed wrapper used by DesktopSettingsCard; all work is off the UI thread. */
@@ -92,6 +97,15 @@ fun DesktopDiscordCard(graph: DesktopGraph) {
                 scope.launch { withContext(Dispatchers.IO) { runCatching { graph.discord.clearVencordCheckout() } } }
             },
             retryRpc = { scope.launch { withContext(Dispatchers.IO) { runCatching { graph.discord.retryRpc() } } } },
+            selectPipe = { index ->
+                scope.launch { withContext(Dispatchers.IO) { runCatching { graph.discord.selectRpcPipe(index) } } }
+            },
+            resetPipe = {
+                scope.launch { withContext(Dispatchers.IO) { runCatching { graph.discord.clearRpcPipeSelection() } } }
+            },
+            retryPersist = {
+                scope.launch { withContext(Dispatchers.IO) { runCatching { graph.discord.retryPersist() } } }
+            },
         )
     }
     DesktopDiscordCard(state = state, actions = actions)
@@ -111,6 +125,9 @@ fun DesktopDiscordCard(
     val x = LocalX.current
     val shortcuts = LocalShortcutState.current
     var expanded by remember { mutableStateOf(initiallyExpanded) }
+    LaunchedEffect(expanded, state.runtimeAvailable) {
+        if (expanded && state.runtimeAvailable) actions.refresh()
+    }
     Card(tr("Discord", "Discord")) {
         Row(
             Modifier.fillMaxWidth()
@@ -426,7 +443,23 @@ fun DesktopDiscordCard(
         }
 
         val inventory = state.inventory
+        val nowMono = rememberDiscordNowMono(state.inventoryCheckedAtMonoMs)
+        val inventoryStale = discordInventoryStale(state, nowMono)
         if (inventory != null) {
+            inventory.checkedAtUtcMs.takeIf { it > 0L }?.let { checked ->
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr("Последняя проверка: ", "Last check: ") + discordLastCheckLabel(checked),
+                    style = t(12, color = x.onSurfaceVariant),
+                    modifier = Modifier.testTag("desktop-discord-inventory-last-check"),
+                )
+            }
+            if (inventoryStale) {
+                TaggedStatus(
+                    "desktop-discord-stale-badge",
+                    tr("Данные устарели (старше 30 с); живые факты понижены до UNKNOWN.", "Inventory stale (older than 30s); live facts downgraded to UNKNOWN."),
+                )
+            }
             Spacer(Modifier.height(8.dp))
             val hostsById = remember(inventory) { inventory.hosts.associateBy { it.id } }
             Text(
@@ -440,10 +473,12 @@ fun DesktopDiscordCard(
                 Text(tr("Хосты Discord не обнаружены.", "No Discord hosts detected."), style = t(12, color = x.onSurfaceVariant))
             } else {
                 inventory.hosts.forEach { host ->
+                    val running = if (inventoryStale) DiscordFact.UNKNOWN else host.running
+                    val candidate = if (!host.verified) " · " + tr("кандидат", "candidate") else ""
                     Text(
                         "• ${discordHostLabel(host)} (${host.generation}) · " +
-                            tr("запущен", "running") + ": " + discordFactLabel(host.running) +
-                            " · ${host.evidence}",
+                            tr("запущен", "running") + ": " + discordFactLabel(running) +
+                            " · ${host.evidence}$candidate",
                         style = t(12, color = x.onSurfaceVariant),
                     )
                 }
@@ -451,9 +486,10 @@ fun DesktopDiscordCard(
             if (inventory.loaders.isNotEmpty()) {
                 Text(tr("Загрузчики", "Loaders"), style = t(13, FontWeight.SemiBold))
                 inventory.loaders.forEach { loader ->
+                    val active = if (inventoryStale) DiscordFact.UNKNOWN else loader.active
                     Text(
                         "• ${loader.kind} · ${loader.build ?: "?"} · " +
-                            tr("активен", "active") + ": " + discordFactLabel(loader.active),
+                            tr("активен", "active") + ": " + discordFactLabel(active),
                         style = t(12, color = x.onSurfaceVariant),
                     )
                 }
@@ -470,12 +506,13 @@ fun DesktopDiscordCard(
                         else -> loaderKind
                     }
                     val reason = binding.reason?.let { " · $it" } ?: ""
+                    val loaded = if (inventoryStale) DiscordFact.UNKNOWN else binding.loaded
                     Text(
                         "• $hostLabel · $loaderKind · " +
                             tr("цель", "target") + ": $targetLabel · ${binding.compatibility} · " +
                             tr("плагин", "plugin") + ": " + discordPluginLabel(binding.plugin) +
                             " · " + tr("включён", "enabled") + ": " + discordFactLabel(binding.enabled) +
-                            " · " + tr("загружен", "loaded") + ": " + discordFactLabel(binding.loaded) +
+                            " · " + tr("загружен", "loaded") + ": " + discordFactLabel(loaded) +
                             " · " + tr("покрытие", "coverage") + ": " + discordCoverageLabel(binding.coverage) +
                             reason,
                         style = t(12, color = x.onSurfaceVariant),
@@ -495,36 +532,81 @@ fun DesktopDiscordCard(
 
         state.vencordStatus?.let { status ->
             Spacer(Modifier.height(6.dp))
+            val builtText = if (status.built) "yes" else "no"
+            val ignoreText = if (status.ignoreActivitiesEnabled) "yes" else "no"
+            val statusLine = buildString {
+                append("Vencord: ").append(discordPluginLabel(status.state))
+                append(" · built=").append(builtText)
+                append(" · enabled=").append(discordFactLabel(status.enabled))
+                append(" · IgnoreActivities=").append(ignoreText)
+                status.reason?.let { append(" · ").append(it) }
+            }
             Text(
-                "Vencord: " + discordPluginLabel(status.state) +
-                    " · built=" + if (status.built) "yes" else "no" +
-                    " · enabled=" + discordFactLabel(status.enabled) +
-                    " · IgnoreActivities=" + if (status.ignoreActivitiesEnabled) "yes" else "no" +
-                    (status.reason?.let { " · $it" } ?: ""),
+                statusLine,
                 style = t(12, color = x.onSurfaceVariant),
                 modifier = Modifier.testTag("desktop-discord-vencord-status"),
             )
             val configuredId = status.allowedAppId
-            if (configuredId != null && state.effectiveClientId != null) {
-                val configured = DiscordPolicy.resolvePolicy(configuredId, status.keepCustomStatus)
-                if (!configured.validId || configured.effectiveId != state.effectiveClientId) {
-                    Text(
-                        tr(
-                            "ID в Vencord отличается от эффективного ID xMusic — обновите его вручную в Vencord.",
-                            "The ID configured in Vencord differs from xMusic's effective ID — update it manually in Vencord.",
-                        ),
-                        style = t(12, color = x.err),
-                        modifier = Modifier.testTag("desktop-discord-vencord-id-mismatch"),
-                    )
+            if (configuredId != null) {
+                if (state.effectiveClientId != null) {
+                    val configured = DiscordPolicy.resolvePolicy(configuredId, status.keepCustomStatus)
+                    if (!configured.validId) {
+                        Text(
+                            tr(
+                                "ID в Vencord не удалось подтвердить — проверьте настройки Vencord вручную.",
+                                "The ID configured in Vencord could not be verified — check Vencord settings manually.",
+                            ),
+                            style = t(12, color = x.err),
+                            modifier = Modifier.testTag("desktop-discord-vencord-id-unverified"),
+                        )
+                    } else if (configured.effectiveId != state.effectiveClientId) {
+                        Text(
+                            tr(
+                                "ID в Vencord отличается от эффективного ID xMusic — обновите его вручную в Vencord.",
+                                "The ID configured in Vencord differs from xMusic's effective ID — update it manually in Vencord.",
+                            ),
+                            style = t(12, color = x.err),
+                            modifier = Modifier.testTag("desktop-discord-vencord-id-mismatch"),
+                        )
+                    }
                 }
+            } else if (status.state != DiscordPluginState.ABSENT && status.state != DiscordPluginState.UNKNOWN) {
+                Text(
+                    tr(
+                        "ID в Vencord не указан — проверьте настройки Vencord вручную.",
+                        "No ID is configured in Vencord — check Vencord settings manually.",
+                    ),
+                    style = t(12, color = x.err),
+                    modifier = Modifier.testTag("desktop-discord-vencord-id-unverified"),
+                )
+            }
+            if (status.keepCustomStatus != null && status.keepCustomStatus != state.keepCustomStatus) {
+                Text(
+                    tr(
+                        "Настройка Custom Status в Vencord отличается от xMusic.",
+                        "Vencord's Custom Status setting differs from xMusic.",
+                    ),
+                    style = t(12, color = x.err),
+                    modifier = Modifier.testTag("desktop-discord-vencord-custom-status-mismatch"),
+                )
             }
         }
+        if (state.rpcIdPolicyBlocked) {
+            TaggedStatus(
+                "desktop-discord-rpc-id-blocked",
+                tr(
+                    "Публикация RPC остановлена: выбранный ID несовместим с активным фильтром Vencord.",
+                    "RPC publishing is paused: the selected ID is incompatible with the active Vencord filter.",
+                ),
+            )
+        }
         state.phoecordStatus?.let { status ->
+            val phoeLine = "PhoeCord: ${discordPluginLabel(status.pluginState)}" +
+                " · enabled=${discordFactLabel(status.enabled)}" +
+                " · coverage=UNSUPPORTED" +
+                " · ${status.reason ?: "NO_LOCAL_HOOK"}"
             Text(
-                "PhoeCord: " + discordPluginLabel(status.pluginState) +
-                    " · enabled=" + discordFactLabel(status.enabled) +
-                    " · coverage=UNSUPPORTED" +
-                    " · " + (status.reason ?: "NO_LOCAL_HOOK"),
+                phoeLine,
                 style = t(12, color = x.onSurfaceVariant),
                 modifier = Modifier.testTag("desktop-discord-phoecord-status"),
             )
@@ -565,12 +647,73 @@ private fun RpcStatusBlock(state: DesktopDiscordState, actions: DesktopDiscordCa
         style = t(13, color = x.onSurfaceVariant),
         modifier = Modifier.testTag("desktop-discord-rpc-pipe"),
     )
+    state.selectedRpcPipeIndex?.let { selected ->
+        Text(
+            tr("Выбранный канал (только сеанс): ", "Selected pipe (session only): ") + selected,
+            style = t(12, color = x.onSurfaceVariant),
+            modifier = Modifier.testTag("desktop-discord-rpc-selected-pipe"),
+        )
+    }
     Text(
         tr("Эффективный ID: ", "Effective ID: ") + effective,
         style = t(13, color = x.onSurfaceVariant),
         modifier = Modifier.testTag("desktop-discord-rpc-effective-id"),
     )
-    if (state.enabled && state.rpcStatus in RETRYABLE_RPC_STATUSES) {
+    if (state.enabledPersistFailed) {
+        TaggedStatus(
+            "desktop-discord-enabled-unsaved",
+            tr(
+                "Настройка RPC не сохранена на диск. Повторите сохранение, иначе после перезапуска может восстановиться прежнее состояние.",
+                "The RPC setting could not be saved to disk. Retry saving or a previous state may return after restart.",
+            ),
+        )
+        Spacer(Modifier.height(4.dp))
+        Btn(
+            tr("Повторить сохранение", "Retry saving"),
+            icon = null,
+            primary = false,
+            modifier = Modifier.testTag("desktop-discord-retry-persist"),
+        ) { actions.retryPersist() }
+    }
+    val pipes = state.inventory?.pipes?.map { it.index }.orEmpty()
+    val routingAmbiguous = pipes.size > 1 || state.rpcStatus == DiscordRpcStatus.CHOOSE_PIPE
+    if (routingAmbiguous || state.selectedRpcPipeIndex != null) {
+        if (routingAmbiguous) {
+            TaggedStatus(
+                "desktop-discord-routing-warning",
+                tr(
+                    "Несколько каналов Discord: аккаунт получателя определить нельзя. Выберите точный канал для этого сеанса.",
+                    "Multiple Discord pipes: the receiving account cannot be inferred. Choose an exact pipe for this session.",
+                ),
+            )
+        }
+        if (pipes.isNotEmpty() || state.selectedRpcPipeIndex != null) {
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                pipes.forEach { index ->
+                    Btn(
+                        tr("Канал ", "Pipe ") + index,
+                        icon = null,
+                        primary = state.selectedRpcPipeIndex == index,
+                        modifier = Modifier.testTag("desktop-discord-pipe-option-$index"),
+                    ) { actions.selectPipe(index) }
+                }
+                if (state.selectedRpcPipeIndex != null) {
+                    Btn(
+                        tr("Автовыбор", "Reset to automatic"),
+                        icon = null,
+                        primary = false,
+                        modifier = Modifier.testTag("desktop-discord-pipe-reset"),
+                    ) { actions.resetPipe() }
+                }
+            }
+        }
+    }
+    val retryable = state.rpcStatus in RETRYABLE_RPC_STATUSES || state.lastError == "RPC_INIT_FAILED"
+    if (state.enabled && retryable) {
         Spacer(Modifier.height(6.dp))
         Btn(
             tr("Повторить RPC", "Retry RPC"),
@@ -579,6 +722,43 @@ private fun RpcStatusBlock(state: DesktopDiscordState, actions: DesktopDiscordCa
             modifier = Modifier.testTag("desktop-discord-rpc-retry"),
         ) { actions.retryRpc() }
     }
+}
+
+@Composable
+private fun rememberDiscordNowMono(checkedAtMonoMs: Long?): Long {
+    var now by remember { mutableStateOf(discordMonoMs()) }
+    LaunchedEffect(checkedAtMonoMs) {
+        now = discordMonoMs()
+        val checked = checkedAtMonoMs
+        if (checked != null) {
+            val remaining = 30_000L - (now - checked)
+            if (remaining > 0L) {
+                delay(remaining)
+                now = discordMonoMs()
+            }
+        }
+    }
+    return now
+}
+
+internal fun discordMonoMs(): Long = System.nanoTime() / 1_000_000L
+
+internal fun discordInventoryStale(state: DesktopDiscordState, nowMonoMs: Long, maxAgeMs: Long = 30_000L): Boolean {
+    val inventory = state.inventory ?: return false
+    val checkedMono = state.inventoryCheckedAtMonoMs
+    if (checkedMono != null) return nowMonoMs - checkedMono > maxAgeMs
+    if (inventory.checkedAtUtcMs <= 0L) return false
+    return kotlin.math.abs(System.currentTimeMillis() - inventory.checkedAtUtcMs) > maxAgeMs
+}
+
+internal fun discordLastCheckLabel(checkedAtUtcMs: Long): String = try {
+    java.time.Instant.ofEpochMilli(checkedAtUtcMs)
+        .atOffset(java.time.ZoneOffset.UTC)
+        .toLocalTime()
+        .truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
+        .toString() + " UTC"
+} catch (_: Throwable) {
+    "—"
 }
 
 @Composable
@@ -607,11 +787,12 @@ internal fun discordSharedScopes(inventory: DiscordInventory?): List<DiscordShar
     val hostsById = inventory.hosts.associateBy { it.id }
     val loadersById = inventory.loaders.associateBy { it.id }
     return inventory.bindings
-        .filter { it.hostId != null }
-        .groupBy { it.loaderId }
-        .mapNotNull { (loaderId, rows) ->
+        .filter { it.hostId != null && it.targetId.isNotBlank() }
+        .groupBy { it.targetId }
+        .mapNotNull { (_, rows) ->
             val hostIds = rows.mapNotNull { it.hostId }.distinct()
             if (hostIds.size <= 1) return@mapNotNull null
+            val loaderId = rows.first().loaderId
             val kind = loadersById[loaderId]?.kind ?: loaderId.substringBefore(':').uppercase()
             val labels = hostIds.map { id ->
                 val host = hostsById[id]

@@ -56,9 +56,11 @@ class DesktopDiscordCardUiTest {
             waitForIdle()
             onNodeWithTag("desktop-discord-refresh").assertExists()
             onNodeWithTag("desktop-discord-enabled").assertExists()
+            waitForIdle()
+            assertEquals(1, refreshCalls, "expanding the card triggers one scan")
             onNodeWithTag("desktop-discord-refresh").performClick()
             waitForIdle()
-            assertEquals(1, refreshCalls)
+            assertEquals(2, refreshCalls)
 
             onNodeWithTag("desktop-discord-section-toggle").performClick()
             waitForIdle()
@@ -331,6 +333,10 @@ class DesktopDiscordCardUiTest {
             onAllNodesWithText("VENCORD_SOURCE_BUILD_REQUIRED", substring = true, useUnmergedTree = true).assertCountEquals(2)
             onAllNodesWithText("PHOENIX_PHOECORD", substring = true, useUnmergedTree = true).assertCountEquals(1)
             onNodeWithTag("desktop-discord-vencord-status").assertExists()
+            onNodeWithText(
+                "Vencord: INSTALLED · built=yes · enabled=YES · IgnoreActivities=yes",
+                substring = true,
+            ).assertExists()
             onNodeWithTag("desktop-discord-vencord-id-mismatch").assertExists()
             onNodeWithTag("desktop-discord-phoecord-status").assertExists()
             onNodeWithTag("desktop-discord-overlap-warning").assertExists()
@@ -488,6 +494,182 @@ class DesktopDiscordCardUiTest {
             availability.value = DesktopDiscordAvailability.UNAVAILABLE
             waitForIdle()
             onNodeWithText("Discord integration is unavailable in this run.").assertIsDisplayed()
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun routingWarningPipeSelectionResetAndRetryAfterInitFailure() = withLang("en") {
+        val selected = ArrayList<String>()
+        var retries = 0
+        var resets = 0
+        val inventory = DiscordInventory(
+            revision = 2,
+            checkedAtUtcMs = 1_700_000_000_000L,
+            durationMs = 1,
+            completeness = DiscordCompleteness.COMPLETE,
+            pipes = listOf(DiscordPipe(0), DiscordPipe(2)),
+        )
+        runDesktopComposeUiTest(width = 900, height = 2200) {
+            setContent {
+                XTheme("dark") {
+                    CompositionLocalProvider(LocalShortcutState provides ShortcutState()) {
+                        DesktopDiscordCard(
+                            state = DesktopDiscordState(
+                                availability = DesktopDiscordAvailability.AVAILABLE,
+                                enabled = true,
+                                rpcStatus = DiscordRpcStatus.CHOOSE_PIPE,
+                                inventory = inventory,
+                                selectedRpcPipeIndex = 2,
+                            ),
+                            actions = DesktopDiscordCardActions(
+                                selectPipe = { selected += "select:$it" },
+                                resetPipe = {
+                                    resets++
+                                    selected += "reset"
+                                },
+                                retryRpc = { retries++ },
+                            ),
+                            initiallyExpanded = true,
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("desktop-discord-routing-warning").assertExists()
+            onNodeWithText("Selected pipe (session only): 2").assertExists()
+            onNodeWithTag("desktop-discord-pipe-option-0").performClick()
+            onNodeWithTag("desktop-discord-pipe-option-2").performClick()
+            onNodeWithTag("desktop-discord-pipe-reset").performClick()
+            onNodeWithTag("desktop-discord-rpc-retry").performClick()
+            waitForIdle()
+            assertEquals(listOf("select:0", "select:2", "reset"), selected)
+            assertEquals(1, resets)
+            assertEquals(1, retries)
+        }
+
+        runDesktopComposeUiTest(width = 900, height = 1800) {
+            setContent {
+                XTheme("dark") {
+                    CompositionLocalProvider(LocalShortcutState provides ShortcutState()) {
+                        DesktopDiscordCard(
+                            state = DesktopDiscordState(
+                                availability = DesktopDiscordAvailability.AVAILABLE,
+                                enabled = true,
+                                rpcStatus = DiscordRpcStatus.OFF,
+                                lastError = "RPC_INIT_FAILED",
+                                enabledPersistFailed = true,
+                            ),
+                            actions = DesktopDiscordCardActions(
+                                retryRpc = { retries++ },
+                                retryPersist = { resets++ },
+                            ),
+                            initiallyExpanded = true,
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("desktop-discord-rpc-retry").assertExists()
+            onNodeWithTag("desktop-discord-enabled-unsaved").assertExists()
+            onNodeWithTag("desktop-discord-retry-persist").performClick()
+            onNodeWithTag("desktop-discord-rpc-retry").performClick()
+            waitForIdle()
+            assertEquals(2, retries)
+            assertEquals(2, resets)
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun staleInventoryShowsLastCheckBadgeAndDowngradesLiveFacts() = withLang("en") {
+        val inventory = DiscordInventory(
+            revision = 3,
+            checkedAtUtcMs = 1_700_000_000_000L,
+            durationMs = 1,
+            completeness = DiscordCompleteness.COMPLETE,
+            hosts = listOf(
+                DiscordHost(
+                    id = "electron:stable:1.0.0",
+                    generation = DiscordGeneration.ELECTRON,
+                    channel = DiscordChannel.STABLE,
+                    build = "1.0.0",
+                    installPath = "",
+                    running = DiscordFact.YES,
+                    evidence = "layout+exe+app.asar",
+                    verified = false,
+                ),
+            ),
+            loaders = listOf(DiscordLoader("vencord:data", "VENCORD", "installed-data", "", "vencord", DiscordFact.YES)),
+            bindings = listOf(
+                DiscordBinding(
+                    hostId = "electron:stable:1.0.0",
+                    loaderId = "vencord:data",
+                    targetId = "vencord:data",
+                    compatibility = "SOURCE_BUILD_REQUIRED",
+                    plugin = DiscordPluginState.INSTALLED,
+                    enabled = DiscordFact.YES,
+                    loaded = DiscordFact.YES,
+                    coverage = DiscordFilterCoverage.UNSUPPORTED,
+                ),
+            ),
+        )
+        runDesktopComposeUiTest(width = 900, height = 2200) {
+            setContent {
+                XTheme("dark") {
+                    CompositionLocalProvider(LocalShortcutState provides ShortcutState()) {
+                        DesktopDiscordCard(
+                            state = DesktopDiscordState(
+                                availability = DesktopDiscordAvailability.AVAILABLE,
+                                inventory = inventory,
+                                inventoryCheckedAtMonoMs = 0L,
+                            ),
+                            initiallyExpanded = true,
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("desktop-discord-inventory-last-check").assertExists()
+            onNodeWithTag("desktop-discord-stale-badge").assertExists()
+            onNodeWithText("running: UNKNOWN", substring = true).assertExists()
+            onNodeWithText("active: UNKNOWN", substring = true).assertExists()
+            onNodeWithText("loaded: UNKNOWN", substring = true).assertExists()
+            onNodeWithText("candidate", substring = true).assertExists()
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun vencordUnverifiedIdAndCustomStatusMismatchAreShown() = withLang("en") {
+        runDesktopComposeUiTest(width = 900, height = 1800) {
+            setContent {
+                XTheme("dark") {
+                    CompositionLocalProvider(LocalShortcutState provides ShortcutState()) {
+                        DesktopDiscordCard(
+                            state = DesktopDiscordState(
+                                availability = DesktopDiscordAvailability.AVAILABLE,
+                                enabled = true,
+                                keepCustomStatus = true,
+                                effectiveClientId = "42",
+                                vencordStatus = VencordStatus(
+                                    state = DiscordPluginState.INSTALLED,
+                                    built = true,
+                                    enabled = DiscordFact.YES,
+                                    ignoreActivitiesEnabled = false,
+                                    allowedAppId = null,
+                                    keepCustomStatus = false,
+                                    reason = null,
+                                ),
+                            ),
+                            initiallyExpanded = true,
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("desktop-discord-vencord-id-unverified").assertExists()
+            onNodeWithTag("desktop-discord-vencord-custom-status-mismatch").assertExists()
         }
     }
 }

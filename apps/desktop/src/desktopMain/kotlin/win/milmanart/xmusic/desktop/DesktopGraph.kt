@@ -690,14 +690,15 @@ class DesktopGraph private constructor(
     private fun onPowerSuspend() {
         if (isShuttingDown()) return
         suspended.set(true)
-        runCatching { discord.onSuspend() }
-            .onFailure { xlog("desktop: discord suspend failed (${it::class.simpleName})") }
+        // Stop local audio and release sleep inhibition first; Discord publication is fenced after local silence.
         runCatching { player.pauseLocal() }
             .onFailure { xlog("desktop: pause on suspend failed (${it::class.simpleName})") }
         if (sleepHeld.compareAndSet(true, false)) {
             runCatching { integration.sleepInhibitor.release() }
                 .onFailure { xlog("desktop: sleep release on suspend failed (${it::class.simpleName})") }
         }
+        runCatching { discord.onSuspend() }
+            .onFailure { xlog("desktop: discord suspend failed (${it::class.simpleName})") }
     }
 
     /** Resume handler: network/Connect refresh and background output enumeration only (never applies a device). */
@@ -1302,6 +1303,12 @@ class DesktopGraph private constructor(
         }
 
         // 1. Fence and join all observation jobs before touching shared resources.
+        // Fence Discord first so a stalled publisher handshake cannot delay shutdown or lifecycle invalidation.
+        try {
+            discord.fenceShutdown()
+        } catch (t: Throwable) {
+            recordFailure("discord fence", t)
+        }
         joinObserver("media_session_observer", mediaSessionObserver)
         mediaSessionObserver = null
         joinObserver("discord_observer", discordObserver)
@@ -1397,14 +1404,32 @@ class DesktopGraph private constructor(
         } catch (t: Throwable) {
             recordFailure("hotkey controller stop", t)
         }
-        try {
-            val discordClosed = withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { discord.close() }
-            if (discordClosed == null) {
-                ok = false
-                xlog("desktop: discord close timed out after $CONTROLLER_SHUTDOWN_TIMEOUT_MS ms")
+        // Run Discord close on an independent IO job: a blocked JVM call cannot be interrupted by coroutine
+        // timeout cancellation alone, so the cleanup budget must not depend on interrupting it. The service's
+        // finally still guarantees publisher shutdown once the call returns.
+        val discordCloseFailed = AtomicBoolean(false)
+        val discordCloseJob = CoroutineScope(Dispatchers.IO).launch {
+            try {
+                discord.close()
+            } catch (t: Throwable) {
+                discordCloseFailed.set(true)
+                xlog("desktop: discord close failed (${t::class.simpleName})")
             }
+        }
+        val discordClosed = try {
+            withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) {
+                discordCloseJob.join()
+                true
+            } ?: false
         } catch (t: Throwable) {
             recordFailure("discord close", t)
+            false
+        }
+        if (!discordClosed) {
+            ok = false
+            xlog("desktop: discord close timed out after $CONTROLLER_SHUTDOWN_TIMEOUT_MS ms")
+        } else if (discordCloseFailed.get()) {
+            ok = false
         }
 
         // 4. Close OS integration outside locks and verify native SMTC teardown.
@@ -2195,9 +2220,11 @@ class DesktopGraph private constructor(
                             }
                             val discord = createdDiscord
                             if (discord != null) {
-                                runCatching {
-                                    withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { discord.close() }
+                                runCatching { discord.fenceShutdown() }
+                                val closeJob = CoroutineScope(Dispatchers.IO).launch {
+                                    runCatching { discord.close() }
                                 }
+                                withTimeoutOrNull(CONTROLLER_SHUTDOWN_TIMEOUT_MS) { closeJob.join() }
                             }
                             val integration = createdIntegration
                             if (integration != null) {

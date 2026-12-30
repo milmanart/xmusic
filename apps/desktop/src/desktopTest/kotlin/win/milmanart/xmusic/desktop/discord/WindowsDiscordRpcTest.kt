@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -1735,6 +1736,175 @@ class WindowsDiscordRpcTest {
         pingPub.close()
         closePub.close()
         corruptPub.close()
+    }
+
+    @Test
+    fun serviceLifecycleInvalidationReachesPublisherDuringBlockedDiscovery() = runBlocking<Unit> {
+        val profile = java.nio.file.Files.createTempDirectory("xmusic-discord-service-blocked-")
+        val entered = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        val clock = FakeClock()
+        val publisher = DiscordRpcPublisher(
+            clock = clock,
+            pipeSource = BlockingPipeSource(listOf("discord-ipc-0"), entered, gate),
+            transport = FakeTransport(),
+            peerSource = FakePeerSource(),
+            selfPid = 9999L,
+            processSource = FakeProcessSource(verifiedClientProcesses()),
+            imageVerifier = FakeImageVerifier(),
+        )
+        val prefs = win.milmanart.xmusic.desktop.FilePrefs(profile.resolve("prefs.json"))
+        val roots = DiscordRoots(profile.resolve("Local"), profile.resolve("Roaming"), profile)
+        val fs = RealDiscordFileSystem()
+        val protector = object : win.milmanart.xmusic.desktop.SecretProtector {
+            override fun protect(plain: ByteArray, entropy: ByteArray, description: String): ByteArray = plain
+            override fun unprotect(blob: ByteArray, entropy: ByteArray): ByteArray = blob
+        }
+        val service = DesktopDiscordService(
+            profileDir = profile,
+            prefs = prefs,
+            roots = roots,
+            scannerProvider = {
+                DiscordScannerPort { rev ->
+                    DiscordInventory(
+                        revision = rev,
+                        checkedAtUtcMs = 1L,
+                        durationMs = 0L,
+                        completeness = DiscordCompleteness.COMPLETE,
+                    )
+                }
+            },
+            vencordManager = DiscordVencordManager(roots, fs, InMemoryDiscordMutex(), clock),
+            phoecordManager = DiscordPhoeCordManager(roots, fs, InMemoryDiscordMutex(), clock),
+            protector = protector,
+            picker = { null },
+            publisherFactory = { DiscordRpcPublisherAdapter(publisher) },
+            clock = clock,
+            fs = fs,
+            runtimeAvailable = true,
+            externalScope = null,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            service.setEnabled(true)
+            val ui = win.milmanart.xmusic.player.PlayerUi(
+                queue = listOf(
+                    win.milmanart.xmusic.innertube.Song(
+                        videoId = "dQw4w9WgXcQ",
+                        title = "Track",
+                        artists = listOf("Artist"),
+                        durationMs = 200_000L,
+                    ),
+                ),
+                index = 0,
+                playing = true,
+                wantPlay = true,
+                load = win.milmanart.xmusic.player.Load.Idle,
+            )
+            service.onPlaybackState(
+                DiscordPlaybackSnapshot(
+                    ui = ui,
+                    progress = win.milmanart.xmusic.player.Progress(positionMs = 1_000L, durationMs = 200_000L),
+                ),
+            )
+            assertTrue(entered.await(2, TimeUnit.SECONDS), "publisher discovery did not block")
+            assertReturnsWithin(1_000L) { service.onSuspend() }
+            assertEquals(DiscordRpcStatus.CLEARED, publisher.state.value.status)
+            assertReturnsWithin(1_500L) { service.setEnabled(false) }
+            assertEquals(DiscordRpcStatus.OFF, publisher.state.value.status)
+        } finally {
+            gate.countDown()
+            service.close()
+            runCatching {
+                java.nio.file.Files.walk(profile).use { stream ->
+                    stream.sorted(Comparator.reverseOrder()).forEach { java.nio.file.Files.deleteIfExists(it) }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun serviceSuspendReachesPublisherDuringBlockedRequest() = runBlocking<Unit> {
+        val profile = java.nio.file.Files.createTempDirectory("xmusic-discord-service-request-")
+        val requestWritten = CountDownLatch(1)
+        val connection = BlockingRequestConnection(requestWritten)
+        val transport = object : DiscordRpcTransport {
+            override fun open(pipeIndex: Int): DiscordRpcConnection = connection
+        }
+        val clock = FakeClock()
+        val publisher = DiscordRpcPublisher(
+            clock = clock,
+            pipeSource = FakePipeSource(),
+            transport = transport,
+            peerSource = FakePeerSource(),
+            selfPid = 9999L,
+            processSource = FakeProcessSource(verifiedClientProcesses()),
+            imageVerifier = FakeImageVerifier(),
+        )
+        val prefs = win.milmanart.xmusic.desktop.FilePrefs(profile.resolve("prefs.json"))
+        val roots = DiscordRoots(profile.resolve("Local"), profile.resolve("Roaming"), profile)
+        val fs = RealDiscordFileSystem()
+        val protector = object : win.milmanart.xmusic.desktop.SecretProtector {
+            override fun protect(plain: ByteArray, entropy: ByteArray, description: String): ByteArray = plain
+            override fun unprotect(blob: ByteArray, entropy: ByteArray): ByteArray = blob
+        }
+        val service = DesktopDiscordService(
+            profileDir = profile,
+            prefs = prefs,
+            roots = roots,
+            scannerProvider = {
+                DiscordScannerPort { rev ->
+                    DiscordInventory(
+                        revision = rev,
+                        checkedAtUtcMs = 1L,
+                        durationMs = 0L,
+                        completeness = DiscordCompleteness.COMPLETE,
+                    )
+                }
+            },
+            vencordManager = DiscordVencordManager(roots, fs, InMemoryDiscordMutex(), clock),
+            phoecordManager = DiscordPhoeCordManager(roots, fs, InMemoryDiscordMutex(), clock),
+            protector = protector,
+            picker = { null },
+            publisherFactory = { DiscordRpcPublisherAdapter(publisher) },
+            clock = clock,
+            fs = fs,
+            runtimeAvailable = true,
+            externalScope = null,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            service.setEnabled(true)
+            val song = win.milmanart.xmusic.innertube.Song(
+                videoId = "dQw4w9WgXcQ",
+                title = "Track",
+                artists = listOf("Artist"),
+                durationMs = 200_000L,
+            )
+            service.onPlaybackState(
+                DiscordPlaybackSnapshot(
+                    ui = win.milmanart.xmusic.player.PlayerUi(
+                        queue = listOf(song),
+                        index = 0,
+                        playing = true,
+                        wantPlay = true,
+                        load = win.milmanart.xmusic.player.Load.Idle,
+                    ),
+                    progress = win.milmanart.xmusic.player.Progress(positionMs = 1_000L, durationMs = 200_000L),
+                ),
+            )
+            assertTrue(requestWritten.await(2, TimeUnit.SECONDS), "request was not written")
+            assertReturnsWithin(1_500L) { service.onSuspend() }
+            assertTrue(connection.closed)
+            assertTrue(publisher.state.value.status != DiscordRpcStatus.SENT)
+        } finally {
+            service.close()
+            runCatching {
+                java.nio.file.Files.walk(profile).use { stream ->
+                    stream.sorted(Comparator.reverseOrder()).forEach { java.nio.file.Files.deleteIfExists(it) }
+                }
+            }
+        }
     }
 
     @Test
