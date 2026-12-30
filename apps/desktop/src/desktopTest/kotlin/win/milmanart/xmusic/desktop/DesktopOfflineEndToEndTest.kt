@@ -233,6 +233,9 @@ class DesktopOfflineEndToEndTest {
             }
         }
 
+        /** Underlying native engine status (real track id/cursor), independent of the simulated device cursor. */
+        fun nativeStatus(): EngineStatus = invokeNative("status") as EngineStatus
+
         private fun invoke(proxy: Any, method: Method, args: Array<Any?>): Any? {
             return when (method.name) {
                 "isOpen" -> invokeNative("isOpen")
@@ -595,6 +598,16 @@ class DesktopOfflineEndToEndTest {
                         },
                         "${spec.videoId} post-seek decoded output failed: ${track.info()}",
                     )
+                    // Assert the real native engine cursor/track id as well as decoded PCM: a silently no-op seek
+                    // must fail even though origRead is an absolute cached-buffer read.
+                    assertTrue(
+                        awaitTrue {
+                            val st = seam1.nativeStatus()
+                            st.trackId == track.id && st.cursor == postSeekSample
+                        },
+                        "${spec.videoId} native seek state mismatch: ${seam1.nativeStatus()} (track ${track.id}, " +
+                            "expected cursor $postSeekSample)",
+                    )
                     graph1.player.pause()
                     assertTrue(awaitTrue { !graph1.player.ui.value.wantPlay })
                     assertTrue(awaitTrue { seam1.engine.status().state == PlayState.PAUSED })
@@ -677,6 +690,14 @@ class DesktopOfflineEndToEndTest {
                     shutdownPositionMs * 48L,
                     seam2.lastStartSample,
                     "resume must start the local track at the preserved nonzero position",
+                )
+                assertTrue(
+                    awaitTrue {
+                        val st = seam2.nativeStatus()
+                        st.trackId == resumedTrack.id && st.cursor == resumeSample
+                    },
+                    "$lastVideoId native resume state mismatch: ${seam2.nativeStatus()} (track ${resumedTrack.id}, " +
+                        "expected cursor $resumeSample)",
                 )
                 guard2.assertNoNetwork()
                 graph2.player.pause()

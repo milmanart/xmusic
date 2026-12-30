@@ -212,7 +212,12 @@ class DesktopGraph private constructor(
      * together on a background thread only after folder actions and persistence settle. Main/UI observes this flow
      * instead of reading settings locks during composition.
      */
-    private val _folderSnapshot = MutableStateFlow(DesktopFolderSnapshot(folder = downloads.state.value.folder))
+    private val _folderSnapshot = MutableStateFlow(
+        run {
+            val publication = downloads.folderPublication.value
+            DesktopFolderSnapshot(folder = publication.folder, generation = publication.generation)
+        },
+    )
     internal val folderSnapshot: StateFlow<DesktopFolderSnapshot> = _folderSnapshot.asStateFlow()
 
     /** Backwards-compatible sanitized folder state view; the root path is never included. */
@@ -241,8 +246,10 @@ class DesktopGraph private constructor(
 
     private fun computeFolderSnapshot(): DesktopFolderSnapshot {
         val settings = folderSettings
-        val state = downloads.state.value.folder
-        val generation = downloads.folderGeneration
+        // Read the atomically published folder state/generation pair; never sample them separately.
+        val publication = downloads.folderPublication.value
+        val state = publication.folder
+        val generation = publication.generation
         val transitional = folderTransitionGeneration == generation
         val sessionOnly = if (transitional) {
             false
@@ -309,7 +316,7 @@ class DesktopGraph private constructor(
             ignoreInvalidRootNotice = false
             folderNoticeOverride = null
             networkFallbackOverride = null
-            job = downloads.selectMusicFolder(root)
+            job = downloads.selectMusicFolder(root, expectedGeneration = expectedGeneration)
             startedGen = downloads.folderGeneration
             if (job != null) folderTransitionGeneration = startedGen
             initiated = job != null
@@ -332,15 +339,13 @@ class DesktopGraph private constructor(
         var initiated = false
         synchronized(folderCommandLock) {
             if (isShuttingDown()) return
+            // Obsolete disconnect controls are rejected: a stale generation must not clear a newer root.
+            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
             val beforeGen = downloads.folderGeneration
-            // Disconnect is a fail-closed revocation: a mismatched displayed generation must never block it.
-            if (expectedGeneration != null && beforeGen != expectedGeneration) {
-                // stale control: still clear the current root
-            }
             ignoreInvalidRootNotice = false
             folderNoticeOverride = null
             networkFallbackOverride = null
-            job = downloads.clearMusicFolder()
+            job = downloads.clearMusicFolder(expectedGeneration = expectedGeneration)
             startedGen = downloads.folderGeneration
             if (startedGen != beforeGen) folderTransitionGeneration = startedGen
             initiated = job != null || startedGen != beforeGen
@@ -364,7 +369,7 @@ class DesktopGraph private constructor(
         synchronized(folderCommandLock) {
             if (isShuttingDown()) return
             if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
-            job = downloads.rescanMusicFolder()
+            job = downloads.rescanMusicFolder(expectedGeneration = expectedGeneration)
             startedGen = downloads.folderGeneration
         }
         val started = job ?: return
@@ -379,17 +384,18 @@ class DesktopGraph private constructor(
         var accepted = false
         synchronized(folderCommandLock) {
             if (isShuttingDown()) return
-            // Withdrawal is fail-closed even for a stale displayed generation; only grants are generation-bound.
-            if (enabled && expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
+            // Every consent mutation is bound to the displayed root generation; stale controls are rejected.
+            if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return
             ignoreInvalidRootNotice = false
             folderNoticeOverride = null
             networkFallbackOverride = null
-            job = downloads.setFolderNetworkFallback(enabled)
+            job = downloads.setFolderNetworkFallback(enabled, expectedGeneration = expectedGeneration)
             startedGen = downloads.folderGeneration
             accepted = true
         }
         if (!accepted) return
-        // Revocation is effective immediately; grants show their optimistic transition until persistence settles.
+        // Withdrawal is effective immediately (fail-closed); a grant becomes effective only when the serialized
+        // settings job commits it.
         publishFolderSnapshot()
         job?.join()
         if (downloads.folderGeneration == startedGen) {
@@ -521,8 +527,7 @@ class DesktopGraph private constructor(
         }
         // Coherent folder snapshot observer: settings locks are only touched on this background collector.
         folderObserver = backgroundScope.launch {
-            downloads.state
-                .map { it.folder }
+            downloads.folderPublication
                 .distinctUntilChanged()
                 .collect {
                     if (!isShuttingDown()) publishFolderSnapshot()

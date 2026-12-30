@@ -43,6 +43,8 @@ class FilePrefs(val file: Path) : Prefs {
     private var dirty = false
     /** Test seam: return true to simulate an actual snapshot write failure before touching the filesystem. */
     @Volatile internal var writeFailureForTest: (() -> Boolean)? = null
+    /** Test seam: runs immediately before each snapshot write to deterministically hold or reorder concurrent writes. */
+    @Volatile internal var beforeWriteSnapshotForTest: (() -> Unit)? = null
 
     init {
         loadFromDisk()
@@ -221,6 +223,15 @@ class FilePrefs(val file: Path) : Prefs {
         if (runCatching { writeFailureForTest?.invoke() == true }.getOrDefault(false)) {
             xlog("prefs: failed to save ${file.fileName} (simulated write failure)")
             return false
+        }
+        val hook = beforeWriteSnapshotForTest
+        if (hook != null) {
+            try {
+                hook()
+            } catch (t: Throwable) {
+                xlog("prefs: failed to save ${file.fileName} (write hook: ${t::class.simpleName})")
+                return false
+            }
         }
         val bytes = serializeSnapshot(snapshot).toByteArray(StandardCharsets.UTF_8)
         var tmp: Path? = null

@@ -1661,6 +1661,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  language: String = "system",
                  onLanguage: (String) -> Unit = {},
                  downloads: Downloads? = null,
+                 downloadBudgetState: DesktopDownloadBudgetState? = null,
                  personalizationCard: (@Composable () -> Unit)? = null,
                  modelsDevCard: (@Composable () -> Unit)? = null,
                  desktopSettingsCard: (@Composable () -> Unit)? = null,
@@ -1669,6 +1670,9 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
     val x = LocalX.current
     val uriHandler = LocalUriHandler.current
     val langRu = Lang.isRu
+    // Longer-lived than the animated tab content: pending budget writes survive leaving/reopening the tab.
+    val localDownloadBudget = remember(downloads) { DesktopDownloadBudgetState() }
+    val retainedDownloadBudget = downloadBudgetState ?: localDownloadBudget
     // A null snapshot keeps the legacy (pre-registry) Settings untouched. With a snapshot every feature is gated
     // honestly: unavailable ones show a status row with the reason instead of a control that cannot work.
     val downloadsVisible = shouldShowDownloadsTab(capabilities)
@@ -2023,7 +2027,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                         }
                         SettingsTab.DOWNLOADS -> {
                             if (desktop != null) {
-                                DesktopDownloadSettings(downloads, desktop.folder)
+                                DesktopDownloadSettings(downloads, desktop.folder, retainedDownloadBudget)
                             } else {
                                 DownloadSettingsCard(downloads)
                             }

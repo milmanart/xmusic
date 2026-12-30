@@ -296,22 +296,47 @@ internal class DesktopMusicFolderScanner(
         index
     }
 
-    /** Cheap root accessibility revalidation without walking the tree (used before cached-index/hybrid paths). */
-    suspend fun validateRootAvailability(root: Path): Boolean = withContext(Dispatchers.IO) {
-        val forbidden = try {
-            forbiddenRoots()
-        } catch (_: Throwable) {
-            emptyList()
+    /**
+     * Cheap root accessibility revalidation without walking the tree (used before cached-index/hybrid paths).
+     * Verifies not only attributes/handles but also real directory-enumeration permission and, when bound to a
+     * scanned [expectedGeneration], that the root's underlying file identity (file id + volume) still matches the
+     * evidence of that scan. Any failure fails closed.
+     */
+    suspend fun validateRootAvailability(root: Path, expectedGeneration: Long? = null): Boolean =
+        withContext(Dispatchers.IO) {
+            val forbidden = try {
+                forbiddenRoots()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            try {
+                val validated = fs.validateRoot(root, forbidden)
+                // Enumeration permission is part of root availability: a listing denial must never fall through
+                // to a cached index or network hybrid fallback.
+                fs.listDirectory(validated.canonical) ?: return@withContext false
+                if (expectedGeneration != null) {
+                    val evidence = synchronized(evidenceLock) { lastEvidence }
+                        ?: return@withContext false
+                    if (evidence.generation != expectedGeneration) return@withContext false
+                    if (!FolderPathPolicy.samePath(evidence.validatedRoot.canonical, validated.canonical)) {
+                        return@withContext false
+                    }
+                    val oldRoot = evidence.validatedRoot.chain.lastOrNull() ?: return@withContext false
+                    val newRoot = validated.chain.lastOrNull() ?: return@withContext false
+                    if (!FolderPathPolicy.samePath(oldRoot.path, newRoot.path) ||
+                        oldRoot.stamp.fileId != newRoot.stamp.fileId ||
+                        oldRoot.stamp.volumeSerial != newRoot.stamp.volumeSerial
+                    ) {
+                        return@withContext false
+                    }
+                }
+                true
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                false
+            }
         }
-        try {
-            fs.validateRoot(root, forbidden)
-            true
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Throwable) {
-            false
-        }
-    }
 
     fun match(index: FolderIndex, song: Song): FolderMatch {
         if (!index.complete) return FolderMatch.Incomplete

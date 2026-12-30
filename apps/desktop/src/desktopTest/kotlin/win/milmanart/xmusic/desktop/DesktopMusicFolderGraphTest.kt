@@ -873,6 +873,156 @@ class DesktopMusicFolderGraphTest {
     }
 
     @Test
+    fun pickerRegistrationRevalidatesAfterRegistrationAndCancelsHandleOnCloseBetweenChecks() {
+        val gate = DesktopFolderPickerRegistration()
+        val attempt = gate.beginAttempt()
+        var shutdownChecks = 0
+        var shuttingDown = false
+        var cancels = 0
+        var active = true
+        val request = object : DesktopFolderPickerRequest {
+            override val isActive: Boolean get() = active
+            override fun cancel() {
+                cancels++
+                active = false
+            }
+        }
+        // First validation (before registration) sees running; second validation (after active is set) sees shutdown.
+        val accepted = gate.register(request, attempt) {
+            shutdownChecks++
+            if (shutdownChecks == 2) shuttingDown = true
+            shuttingDown
+        }
+        assertFalse(accepted, "close-between-check-and-registration must reject the handle")
+        assertTrue(shutdownChecks >= 2, "validations must repeat after registration")
+        assertEquals(1, cancels, "rejected handle must be cancelled exactly once")
+        assertFalse(gate.hasActive())
+        assertFalse(gate.isRegistered(request))
+
+        // Serialized invalidation cancels an already registered handle and invalidates its callback generation.
+        val liveAttempt = gate.beginAttempt()
+        var liveActive = true
+        var liveCancels = 0
+        val live = object : DesktopFolderPickerRequest {
+            override val isActive: Boolean get() = liveActive
+            override fun cancel() {
+                liveCancels++
+                liveActive = false
+            }
+        }
+        assertTrue(gate.register(live, liveAttempt) { false })
+        assertTrue(gate.isRegistered(live))
+        assertTrue(gate.isCurrent(liveAttempt))
+        gate.invalidate()
+        assertFalse(gate.isRegistered(live))
+        assertFalse(gate.isCurrent(liveAttempt))
+        assertEquals(1, liveCancels)
+    }
+
+    @Test
+    fun failedWithdrawalStaysRevokedAcrossRestartWithoutAnySuccessfulPrefsFlush() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-revoke-restart-")
+        val root = tempDir("xmusic-folder-revoke-restart-root-")
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            val protector = FakeProtector()
+            val graph = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                val gen = graph.folderSnapshot.value.generation
+                graph.setFolderNetworkFallback(true, expectedGeneration = gen)
+                assertTrue(graph.folderSnapshot.value.folder.networkFallback)
+                assertEquals("1", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+
+                val prefs = filePrefsOf(graph)
+                prefs.writeFailureForTest = { true }
+                graph.setFolderNetworkFallback(false, expectedGeneration = gen)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+                assertTrue(prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK))
+                // Shutdown's prefs flush also fails: no successful flush ever happens before restart.
+            } finally {
+                // Deliberately failing prefs flush makes shutdown report false; the disk still keeps "1".
+                graph.shutdown()
+            }
+            assertEquals("1", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+            val restarted = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, restarted.downloads.awaitInitialized())
+                restarted.downloads.awaitIdle()
+                assertTrue(awaitTrue {
+                    val folder = restarted.folderSnapshot.value.folder
+                    folder.status == FolderStatus.READY && !folder.networkFallback
+                })
+                assertFalse(restarted.folderSnapshot.value.folder.networkFallback)
+                assertFalse(restarted.folderSnapshot.value.sessionOnly)
+            } finally {
+                assertTrue(restarted.shutdown())
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun staleClearGenerationIsRejectedAndDoesNotDisconnectCurrentFolder() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-stale-clear-profile-")
+        val rootA = tempDir("xmusic-folder-stale-clear-a-")
+        val rootB = tempDir("xmusic-folder-stale-clear-b-")
+        try {
+            Files.write(rootA.resolve("a.webm"), webmBytes("a"))
+            Files.write(rootB.resolve("b.webm"), webmBytes("b"))
+            val nameB = rootB.toRealPath().fileName.toString()
+            val protector = FakeProtector()
+            val graph = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(rootA)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+                val genA = graph.folderSnapshot.value.generation
+                graph.selectMusicFolder(rootB)
+                assertTrue(awaitTrue {
+                    val f = graph.folderSnapshot.value.folder
+                    f.status == FolderStatus.READY && f.name == nameB
+                })
+                val genB = graph.folderSnapshot.value.generation
+                assertTrue(genB > genA)
+                // Every stale-generation mutation is rejected before touching state/settings.
+                graph.selectMusicFolder(rootA, expectedGeneration = genA)
+                graph.rescanMusicFolder(expectedGeneration = genA)
+                graph.setFolderNetworkFallback(true, expectedGeneration = genA)
+                graph.clearMusicFolder(expectedGeneration = genA)
+                val now = graph.folderSnapshot.value
+                assertEquals(genB, now.generation)
+                assertEquals(FolderStatus.READY, now.folder.status)
+                assertEquals(nameB, now.folder.name)
+                assertFalse(now.folder.networkFallback)
+                assertNotNull(FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_FOLDER))
+                assertEquals("0", FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK))
+            } finally {
+                assertTrue(graph.shutdown())
+            }
+            val restarted = createGraph(profile, protector = protector)
+            try {
+                assertEquals(DownloadsInitState.READY, restarted.downloads.awaitInitialized())
+                restarted.downloads.awaitIdle()
+                assertTrue(awaitTrue {
+                    val f = restarted.folderSnapshot.value.folder
+                    f.status == FolderStatus.READY && f.name == nameB
+                })
+            } finally {
+                assertTrue(restarted.shutdown())
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(rootA)
+            deleteRecursively(rootB)
+        }
+    }
+
+    @Test
     fun smokeNeverConstructsFolderSettingsOrTouchesDpapiOrPrefs() = runBlocking<Unit> {
         val profile = tempDir("xmusic-folder-smoke-profile-")
         val root = tempDir("xmusic-folder-smoke-root-")

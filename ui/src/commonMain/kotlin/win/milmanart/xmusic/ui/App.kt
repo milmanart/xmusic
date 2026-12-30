@@ -348,6 +348,8 @@ fun App(
             }
         }
         var route by remember { mutableStateOf(Route(initialPage)) }
+        // Retains a pending smart-budget request across settings/tab navigation (reversal ordering).
+        val downloadBudgetState = remember(player.downloads) { DesktopDownloadBudgetState() }
         LaunchedEffect(route) {
             val r = route
             Telemetry.log(
@@ -1037,6 +1039,7 @@ fun App(
                                         language = it; AppLanguage.setChoice(it)
                                     },
                                     downloads = player.downloads,
+                                    downloadBudgetState = downloadBudgetState,
                                     personalizationCard = personalizationCard,
                                     modelsDevCard = modelsDevCard,
                                     desktopSettingsCard = desktopSettingsCard,

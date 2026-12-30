@@ -94,12 +94,21 @@ internal fun folderIssueLabel(issue: SaveIssue): String = when (issue) {
     SaveIssue.NETWORK -> tr("Ошибка сети", "Network error")
 }
 
+/** Longer-lived pending budget request so leaving/reopening Settings keeps reversal/supersession semantics. */
+internal class DesktopDownloadBudgetState {
+    var pendingRequestMib by mutableStateOf<Int?>(null)
+}
+
 /**
  * Desktop downloads settings: smart target in MiB/GiB (single commit on drag end) plus the music-folder section.
  * Rendered only when a desktop host supplies [DesktopUiBindings]; a null desktop keeps the legacy mobile card.
  */
 @Composable
-internal fun DesktopDownloadSettings(downloads: Downloads?, folder: DesktopFolderActions?) {
+internal fun DesktopDownloadSettings(
+    downloads: Downloads?,
+    folder: DesktopFolderActions?,
+    budgetState: DesktopDownloadBudgetState? = null,
+) {
     if (downloads == null) {
         Card(tr("Сохранение песен", "Saved songs")) {
             StatusLine(tr("Загрузки недоступны на этом устройстве", "Downloads are unavailable on this device"))
@@ -107,30 +116,35 @@ internal fun DesktopDownloadSettings(downloads: Downloads?, folder: DesktopFolde
     } else {
         LaunchedEffect(downloads) { downloads.refreshStorage() }
         val offline = downloads.state.collectAsStateWithLifecycle().value
-        DesktopSmartDownloadsCard(downloads, offline)
+        val localBudget = remember(downloads) { DesktopDownloadBudgetState() }
+        DesktopSmartDownloadsCard(downloads, offline, budgetState ?: localBudget)
     }
     if (folder != null) DesktopMusicFolderCard(folder)
 }
 
 @Composable
-private fun DesktopSmartDownloadsCard(downloads: Downloads, offline: win.milmanart.xmusic.player.DownloadState) {
+private fun DesktopSmartDownloadsCard(
+    downloads: Downloads,
+    offline: win.milmanart.xmusic.player.DownloadState,
+    budgetState: DesktopDownloadBudgetState,
+) {
     val x = LocalX.current
     val committedMib = smartTargetMiB(offline.maxBytes)
     var sliderMib by remember { mutableIntStateOf(committedMib) }
     var dragging by remember { mutableStateOf(false) }
     // Last request that has not yet reconciled with the authoritative store snapshot (delayed/rejected write).
-    var pendingRequestMib by remember { mutableStateOf<Int?>(null) }
+    // It lives in [budgetState] so leaving/reopening the settings tab preserves reversal/supersession ordering.
     // The store snapshot is authoritative whenever the user is not dragging: delayed, rejected or superseded
     // writes always reconcile back to the committed value (and follow later external changes).
     LaunchedEffect(committedMib, dragging) {
         if (!dragging) sliderMib = committedMib
-        val pending = pendingRequestMib
-        if (pending != null && smartTargetBytes(pending) == offline.maxBytes) pendingRequestMib = null
+        val pending = budgetState.pendingRequestMib
+        if (pending != null && smartTargetBytes(pending) == offline.maxBytes) budgetState.pendingRequestMib = null
     }
     fun commitTargetMiB(raw: Int) {
         val clamped = clampSmartTargetMiB(raw)
         val bytes = smartTargetBytes(clamped)
-        val pending = pendingRequestMib
+        val pending = budgetState.pendingRequestMib
         // Only a genuinely unchanged selection is a no-op; matching the still-committed value while a different
         // request is pending is a deliberate reversal and must supersede that pending write.
         val unchanged = bytes == offline.maxBytes && (pending == null || smartTargetBytes(pending) == bytes)
@@ -138,7 +152,7 @@ private fun DesktopSmartDownloadsCard(downloads: Downloads, offline: win.milmana
             if (!dragging) sliderMib = committedMib
             return
         }
-        pendingRequestMib = clamped
+        budgetState.pendingRequestMib = clamped
         Telemetry.log(
             "download_limit_set",
             source = "DOWNLOADS",
