@@ -483,6 +483,9 @@ WebmScanResult webm_find_next_cluster(WebmScanIo& io, int64_t from, int64_t limi
         const int hr = io.header(pos, &eh, &end);
         if (hr == 0) return WebmScanResult::NeedBytes;
         if (hr < 0 || eh.id == 0 || eh.len <= 0) return WebmScanResult::Invalid;
+        // RFC 8794 section 11.3.1: Segment-level CRC-32 can only be the unique first child of Segment.
+        // This scanner only runs at or after the first Cluster, so any 0xBF here is misplaced.
+        if (eh.id == ebml::kCRC32) return WebmScanResult::Invalid;
         if (eh.id == ebml::kCluster) {
             *found = pos;
             return WebmScanResult::Ok;
