@@ -111,7 +111,7 @@ bool for_children(const uint8_t* buf, size_t n, Fn fn, size_t* guard = nullptr, 
         bool invalid = false;
         if (!ebml::read_header(buf + p, n - p, &eh, &invalid)) return !invalid && p == n;
         if (eh.size == ebml::kUnknownSize || p + eh.len + eh.size > n) return false;
-        if (!fn(eh.id, buf + p + eh.len, static_cast<size_t>(eh.size))) return true;
+        if (!fn(eh.id, buf + p + eh.len, static_cast<size_t>(eh.size), eh.len)) return true;
         p += eh.len + static_cast<size_t>(eh.size);
     }
     return true;
@@ -122,7 +122,7 @@ bool parse_info(const uint8_t* b, size_t n, WebmHeader* h) {
     uint64_t scale = 1000000;
     double duration = 0.0;
     bool have_duration = false;
-    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
+    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s, int) {
             if (id == ebml::kTimecodeScale) {
                 if (s == 0 || s > 8) { ok = false; return false; }
                 scale = ebml::read_uint(p, s);
@@ -154,13 +154,13 @@ bool parse_info(const uint8_t* b, size_t n, WebmHeader* h) {
 
 bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
     bool found = false;
-    for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
+    for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s, int) {
         if (id != ebml::kTrackEntry || found) return true;
         uint64_t number = 0, type = 0, delay = 0;
         std::string codec;
         const uint8_t* priv = nullptr;
         size_t priv_n = 0;
-        for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
+        for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs, int) {
             if (cid == ebml::kTrackNumber) number = ebml::read_uint(q, qs);
             else if (cid == ebml::kTrackType) type = ebml::read_uint(q, qs);
             else if (cid == ebml::kCodecID) codec.assign(reinterpret_cast<const char*>(q), qs);
@@ -200,12 +200,12 @@ bool parse_tracks(const uint8_t* b, size_t n, WebmHeader* h, std::string* err) {
 
 bool parse_seekhead(const uint8_t* b, size_t n, WebmHeader* h) {
     bool ok = true;
-    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
+    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s, int) {
             if (id != ebml::kSeek) return true;
             uint32_t sid = 0;
             uint64_t pos = 0;
             bool have_id = false, have_pos = false;
-            if (!for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
+            if (!for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs, int) {
                     if (cid == ebml::kSeekID) {
                         if (have_id || qs < 1 || qs > 4) { ok = false; return false; }
                         sid = static_cast<uint32_t>(ebml::read_uint(q, qs));
@@ -252,9 +252,10 @@ bool parse_cues(const uint8_t* b, size_t n, WebmHeader* h) {
         return true;
     };
     size_t top_guard = 0;
-    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s) {
+    if (!for_children(b, n, [&](uint32_t id, const uint8_t* p, size_t s, int hl) {
             if (id != ebml::kCuePoint) return true;
-            if (!charge(static_cast<int64_t>(8 + s))) {
+            int64_t cb = 0;
+            if (!webm_cue_element_bytes(hl, s, &cb) || !charge(cb)) {
                 ok = false;
                 return false;
             }
@@ -265,24 +266,36 @@ bool parse_cues(const uint8_t* b, size_t n, WebmHeader* h) {
             int positions = 0;
             bool point_ok = true;
             size_t q_guard = 0;
-            if (!for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) {
+            if (!for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs, int chl) {
                     if (cid == ebml::kCueTime) {
                         if (++cue_times > 1 || qs < 1 || qs > 8) { point_ok = false; return false; }
-                        if (!charge(static_cast<int64_t>(8 + qs))) { point_ok = false; return false; }
+                        int64_t ch = 0;
+                        if (!webm_cue_element_bytes(chl, qs, &ch) || !charge(ch)) {
+                            point_ok = false;
+                            return false;
+                        }
                         const uint64_t t = ebml::read_uint(q, qs);
                         if (t > static_cast<uint64_t>(INT64_MAX)) { point_ok = false; return false; }
                         t_units = static_cast<int64_t>(t);
                     } else if (cid == ebml::kCueTrackPositions) {
                         if (++track_positions > 1) { point_ok = false; return false; }
-                        if (!charge(static_cast<int64_t>(8 + qs))) { point_ok = false; return false; }
+                        int64_t ch = 0;
+                        if (!webm_cue_element_bytes(chl, qs, &ch) || !charge(ch)) {
+                            point_ok = false;
+                            return false;
+                        }
                         size_t r_guard = 0;
-                        if (!for_children(q, qs, [&](uint32_t tid, const uint8_t* r, size_t rs) {
+                        if (!for_children(q, qs, [&](uint32_t tid, const uint8_t* r, size_t rs, int rhl) {
                                 if (tid == ebml::kCueClusterPosition) {
                                     if (++positions > 1 || rs < 1 || rs > 8) {
                                         point_ok = false;
                                         return false;
                                     }
-                                    if (!charge(static_cast<int64_t>(8 + rs))) { point_ok = false; return false; }
+                                    int64_t rh = 0;
+                                    if (!webm_cue_element_bytes(rhl, rs, &rh) || !charge(rh)) {
+                                        point_ok = false;
+                                        return false;
+                                    }
                                     const uint64_t v = ebml::read_uint(r, rs);
                                     const uint64_t seg_len =
                                         h->segment_end >= h->segment_data
@@ -664,6 +677,10 @@ ParseResult parse_header(const ByteStore& store, WebmHeader* out, int64_t* need_
             *error = "unknown-size element in header";
             return ParseResult::Error;
         }
+        if (eh.id == ebml::kCues && static_cast<int64_t>(eh.size) > kWebmMaxCuesBytes) {
+            *error = "Cues too large";
+            return ParseResult::Error;
+        }
         if (eh.id == ebml::kSeekHead || eh.id == ebml::kInfo || eh.id == ebml::kTracks || eh.id == ebml::kCues) {
             r = load_body(pos, eh);
             if (r == 0) return ParseResult::NeedBytes;
@@ -1022,7 +1039,7 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
         return true;
     };
 
-    bool children_ok = for_children(pay, pay_n, [&](uint32_t id, const uint8_t* p, size_t s) -> bool {
+    bool children_ok = for_children(pay, pay_n, [&](uint32_t id, const uint8_t* p, size_t s, int) -> bool {
         if (bad_cluster) return false;
         if (id == ebml::kTimecode) {
             if (cluster_tc >= 0 || s < 1 || s > 8) {
@@ -1047,7 +1064,7 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
             size_t blk_n = 0;
             int64_t discard = 0;
             bool group_bad = false;
-            const bool group_ok = for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs) -> bool {
+            const bool group_ok = for_children(p, s, [&](uint32_t cid, const uint8_t* q, size_t qs, int) -> bool {
                 if (cid == ebml::kBlock) {
                     if (blk) { group_bad = true; return false; }
                     blk = q;
@@ -1061,6 +1078,10 @@ bool parse_cluster(const uint8_t* buf, size_t n, const WebmHeader& h, Cluster* c
                     }
                 } else if (cid == 0x9B || cid == 0xFB) {  // BlockDuration / ReferenceBlock (signed)
                     if (qs < 1 || qs > 8) { group_bad = true; return false; }
+                } else if (cid == ebml::kVoid) {
+                    // Global EBML metadata (Void) is structurally validated by for_children.
+                } else if (cid == ebml::kCRC32) {
+                    if (qs != 4) { group_bad = true; return false; }
                 } else {
                     group_bad = true;
                     return false;

@@ -939,7 +939,9 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
         }
         const size_t pend = p + static_cast<size_t>(ph.len) + static_cast<size_t>(ph.size);
         if (ph.id == 0xBB) {  // CuePoint
-            if (!probe_cue_charge(entry_count, meta_bytes, static_cast<int64_t>(ph.len + ph.size))) {
+            int64_t cb = 0;
+            if (!webm_cue_element_bytes(ph.len, ph.size, &cb) ||
+                !probe_cue_charge(entry_count, meta_bytes, cb)) {
                 *rc = kProbeInvalid;
                 return false;
             }
@@ -968,7 +970,9 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
                         *rc = kProbeInvalid;
                         return false;
                     }
-                    if (!probe_cue_charge(entry_count, meta_bytes, static_cast<int64_t>(ch.len + ch.size))) {
+                    int64_t cb = 0;
+                    if (!webm_cue_element_bytes(ch.len, ch.size, &cb) ||
+                        !probe_cue_charge(entry_count, meta_bytes, cb)) {
                         *rc = kProbeInvalid;
                         return false;
                     }
@@ -983,7 +987,9 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
                         *rc = kProbeInvalid;
                         return false;
                     }
-                    if (!probe_cue_charge(entry_count, meta_bytes, static_cast<int64_t>(ch.len + ch.size))) {
+                    int64_t cb = 0;
+                    if (!webm_cue_element_bytes(ch.len, ch.size, &cb) ||
+                        !probe_cue_charge(entry_count, meta_bytes, cb)) {
                         *rc = kProbeInvalid;
                         return false;
                     }
@@ -1008,7 +1014,9 @@ bool probe_parse_cues_body(const uint8_t* body, size_t n, int64_t segment_data, 
                                 *rc = kProbeInvalid;
                                 return false;
                             }
-                            if (!probe_cue_charge(entry_count, meta_bytes, static_cast<int64_t>(sh.len + sh.size))) {
+                            int64_t cb = 0;
+                            if (!webm_cue_element_bytes(sh.len, sh.size, &cb) ||
+                                !probe_cue_charge(entry_count, meta_bytes, cb)) {
                                 *rc = kProbeInvalid;
                                 return false;
                             }
@@ -1247,6 +1255,12 @@ bool probe_parse_cluster_strict(const uint8_t* buf, size_t n, int64_t file_off, 
                         *rc = kProbeInvalid;
                         return false;
                     }
+                } else if (sub.id == 0xEC) {  // EBML Void
+                } else if (sub.id == 0xBF) {  // EBML CRC-32
+                    if (slen != 4) {
+                        *rc = kProbeInvalid;
+                        return false;
+                    }
                 } else {
                     *rc = kProbeInvalid;
                     return false;
@@ -1476,16 +1490,6 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 if (prev_cue_ms >= 0 && ms <= prev_cue_ms) return kProbeInvalid;
                 prev_cue_ms = ms;
             }
-            std::vector<int64_t> cue_rel;
-            cue_rel.reserve(cue_points.size());
-            for (const auto& cp : cue_points) cue_rel.push_back(static_cast<int64_t>(cp.cluster_pos));
-            if (std::adjacent_find(cue_rel.begin(), cue_rel.end()) != cue_rel.end()) return kProbeInvalid;
-            std::vector<int64_t> physical;
-            physical.reserve(cluster_spans.size());
-            for (const auto& sp : cluster_spans) {
-                if (sp.offset < wh.segment_data) return kProbeInvalid;
-                physical.push_back(sp.offset - wh.segment_data);
-            }
             struct ProbeCueValidationScratch {
                 int64_t base = 0;
                 const std::vector<int64_t>* a = nullptr;
@@ -1498,9 +1502,21 @@ int probe_webm_file(HANDLE h, int64_t size, xc_media_probe* out) {
                 }
             };
             const int64_t validation_base = persistent_scratch();
+            std::vector<int64_t> cue_rel;
+            cue_rel.reserve(cue_points.size());
+            std::vector<int64_t> physical;
+            physical.reserve(cluster_spans.size());
             ProbeCueValidationScratch cue_validation_note{validation_base, &cue_rel, &physical};
             probe_metric_bytes(validation_base + static_cast<int64_t>(cue_rel.capacity() * sizeof(int64_t) +
                                                                       physical.capacity() * sizeof(int64_t)));
+            for (const auto& cp : cue_points) cue_rel.push_back(static_cast<int64_t>(cp.cluster_pos));
+            for (const auto& sp : cluster_spans) {
+                if (sp.offset < wh.segment_data) return kProbeInvalid;
+                physical.push_back(sp.offset - wh.segment_data);
+            }
+            probe_metric_bytes(validation_base + static_cast<int64_t>(cue_rel.capacity() * sizeof(int64_t) +
+                                                                      physical.capacity() * sizeof(int64_t)));
+            if (std::adjacent_find(cue_rel.begin(), cue_rel.end()) != cue_rel.end()) return kProbeInvalid;
             if (physical != cue_rel) return kProbeInvalid;
             for (size_t i = 0; i < cue_points.size(); ++i) {
                 const auto& sp = cluster_spans[i];

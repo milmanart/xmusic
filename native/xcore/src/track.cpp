@@ -568,6 +568,9 @@ void Track::try_header_locked() {
     webm_last_packet_end_ = 0;
     webm_cue_val_state_ = WebmCueValidationState{};
     webm_cue_val_need_from_ = webm_cue_val_need_to_ = 0;
+    webm_scan_need_from_ = webm_scan_need_to_ = 0;
+    webm_endpoint_pending_ = false;
+    if (h_.have_cues && !h_.cues_physical_validated) validate_webm_cues_locked();
     int64_t dur_ms = h_.duration_ms();
     if (dur_ms <= 0 && h_.have_cues && !h_.clusters.empty()) {
         int64_t t = h_.clusters.back().time_ms;
@@ -714,7 +717,12 @@ bool Track::ensure_parsed_locked(size_t i) {
         WebmClusterGeometry geo;
         int64_t nf = 0, nt = 0;
         WebmScanResult sr = webm_store_cluster_geometry(bytes_, c.offset, h_.segment_end, &geo, &nf, &nt);
-        if (sr == WebmScanResult::NeedBytes) return false;
+        if (sr == WebmScanResult::NeedBytes) {
+            webm_scan_need_from_ = nf;
+            webm_scan_need_to_ = nt;
+            return false;
+        }
+        webm_scan_need_from_ = webm_scan_need_to_ = 0;
         if (sr != WebmScanResult::Ok || geo.end <= c.offset || geo.end > h_.segment_end) {
             mark_error_locked(XC_ERR_FORMAT, "WebM cluster structure");
             return false;
@@ -756,12 +764,18 @@ bool Track::discover_next_webm_cluster_locked() {
     const Cluster& last = h_.clusters.back();
     if (!last.parsed) return false;
     if (last.end >= h_.segment_end) {
+        webm_scan_need_from_ = webm_scan_need_to_ = 0;
         webm_no_more_clusters_ = true;
         return true;
     }
     int64_t found = -1, nf = 0, nt = 0;
     WebmScanResult sr = webm_store_find_next_cluster(bytes_, last.end, h_.segment_end, &found, &nf, &nt);
-    if (sr == WebmScanResult::NeedBytes) return false;
+    if (sr == WebmScanResult::NeedBytes) {
+        webm_scan_need_from_ = nf;
+        webm_scan_need_to_ = nt;
+        return false;
+    }
+    webm_scan_need_from_ = webm_scan_need_to_ = 0;
     if (sr != WebmScanResult::Ok) {
         mark_error_locked(XC_ERR_FORMAT, "WebM cluster structure");
         return false;
@@ -772,7 +786,12 @@ bool Track::discover_next_webm_cluster_locked() {
     }
     WebmClusterGeometry geo;
     sr = webm_store_cluster_geometry(bytes_, found, h_.segment_end, &geo, &nf, &nt);
-    if (sr == WebmScanResult::NeedBytes) return false;
+    if (sr == WebmScanResult::NeedBytes) {
+        webm_scan_need_from_ = nf;
+        webm_scan_need_to_ = nt;
+        return false;
+    }
+    webm_scan_need_from_ = webm_scan_need_to_ = 0;
     if (sr != WebmScanResult::Ok || geo.end <= found || geo.end > h_.segment_end) {
         mark_error_locked(XC_ERR_FORMAT, "WebM cluster structure");
         return false;
@@ -791,6 +810,7 @@ bool Track::discover_next_webm_cluster_locked() {
 }
 
 void Track::publish_webm_exact_end_locked() {
+    webm_endpoint_pending_ = false;
     if (exact_end_) return;
     exact_end_ = true;
     const int64_t exact = std::max<int64_t>(1, webm_last_packet_end_);
@@ -1025,9 +1045,38 @@ bool Track::next_fetch(int32_t max_len, int64_t* from, int64_t* to) {
         }
     }
     if (kind_.load(std::memory_order_acquire) == kKindMp4) return next_fetch_mp4_locked(max_len, from, to);
+    // H10/M8: structural cluster/cue discovery may need a bounded header read beyond the audio preload
+    // boundary (e.g. the next cluster header that terminates an unknown-size cluster, or trailing metadata).
+    auto emit_webm_need = [&](int64_t& nf, int64_t& nt) -> bool {
+        if (nt <= nf) return false;
+        const int64_t Lseg = h_.segment_end > 0 ? std::min<int64_t>(L, h_.segment_end) : L;
+        const int64_t a = std::max<int64_t>(0, nf);
+        const int64_t b = std::min<int64_t>(Lseg, nt);
+        if (b <= a) {
+            nf = nt = 0;
+            return false;
+        }
+        auto g = bytes_.first_gap(a, b);
+        if (g.first < g.second) {
+            *from = g.first;
+            int64_t cap = std::min<int64_t>(L, std::min<int64_t>(g.second, g.first + max_len));
+            if (cap <= *from) cap = std::min<int64_t>(L, *from + 1);
+            *to = cap;
+            return *to > *from;
+        }
+        nf = nt = 0;
+        return false;
+    };
+    if (emit_webm_need(webm_scan_need_from_, webm_scan_need_to_)) return true;
+    if (h_.have_cues && !h_.cues_physical_validated &&
+        emit_webm_need(webm_cue_val_need_from_, webm_cue_val_need_to_)) {
+        return true;
+    }
     if (h_.clusters.empty()) return false;
     const int64_t P = playhead.load(std::memory_order_relaxed);
-    size_t ci = cluster_for_sample_locked(std::max<int64_t>(0, P - kFetchBack));
+    // H10/M8: initial playback must fetch the physical first cluster even when short Opus clusters share
+    // the same provisional start time around pre-skip.
+    size_t ci = P <= kFetchBack ? 0 : cluster_for_sample_locked(P - kFetchBack);
     int64_t start = h_.clusters[ci].offset;
     int64_t limit_end = h_.segment_end > 0 ? std::min(L, h_.segment_end) : L;
     const int64_t lim_ms = fetch_limit_ms_.load(std::memory_order_relaxed);
@@ -1562,6 +1611,23 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
     to = std::min(to, end);
     from = std::max<int64_t>(0, from);
     if (from >= to) return false;
+    // H10 endpoint: the final packet may have positive DiscardPadding (dec_next_ advances untrimmed while
+    // PCM ends earlier). If trailing metadata is still missing, keep decode stopped and retry only the
+    // pending endpoint discovery when bytes arrive instead of resetting/re-decoding the trimmed packet.
+    if (webm_endpoint_pending_) {
+        if (!h_.have_cues) {
+            if (!discover_next_webm_cluster_locked()) return false;
+            webm_endpoint_pending_ = false;
+            if (dec_cluster_ + 1 >= h_.clusters.size() && webm_no_more_clusters_) {
+                if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
+                const int64_t exact = end_samples.load(std::memory_order_acquire);
+                to = std::min(to, exact);
+                if (from >= to) return false;
+            }
+        } else {
+            webm_endpoint_pending_ = false;
+        }
+    }
     int64_t need = orig.first_missing(from, to);
     if (need >= to) return false;
 
@@ -1606,7 +1672,10 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
     while (done < max_packets) {
         if (dec_cluster_ >= h_.clusters.size()) {
             if (!h_.have_cues && !h_.clusters.empty() && !webm_no_more_clusters_) {
-                if (!discover_next_webm_cluster_locked()) break;
+                if (!discover_next_webm_cluster_locked()) {
+                    webm_endpoint_pending_ = true;
+                    break;
+                }
                 if (dec_cluster_ < h_.clusters.size()) continue;
                 if (webm_no_more_clusters_) {
                     if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
@@ -1618,7 +1687,10 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
         Cluster& cl = h_.clusters[dec_cluster_];
         if (dec_packet_ >= cl.packets.size()) {
             if (!h_.have_cues && dec_cluster_ + 1 == h_.clusters.size() && !webm_no_more_clusters_) {
-                if (!discover_next_webm_cluster_locked()) break;
+                if (!discover_next_webm_cluster_locked()) {
+                    webm_endpoint_pending_ = true;
+                    break;
+                }
                 if (dec_cluster_ + 1 == h_.clusters.size() && webm_no_more_clusters_) {
                     if (!exact_end_ && webm_last_packet_end_ > 0) publish_webm_exact_end_locked();
                     ++dec_cluster_;
@@ -1667,6 +1739,8 @@ bool Track::decode_some(int64_t from, int64_t to, int max_packets, DecoderContex
                     at_physical_end = true;
                 } else if (discover_next_webm_cluster_locked()) {
                     if (dec_cluster_ + 1 == h_.clusters.size() && webm_no_more_clusters_) at_physical_end = true;
+                } else {
+                    webm_endpoint_pending_ = true;
                 }
             }
             if (at_physical_end) publish_webm_exact_end_locked();

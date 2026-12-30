@@ -2657,6 +2657,10 @@ struct Mp4Index::Impl {
                 ReadResult br = ensure_pending_bytes(pf.charged_trun_bytes, want_trun, -1);
                 if (br == ReadResult::Yield) return yield_pending();
                 if (br != ReadResult::Ready) { fail(ReadResult::Unsupported, "fragment sample index budget"); abort_pending(); return -2; }
+                // H4/M2: eviction/charging inside ensure_pending_bytes can consume most of the remaining
+                // quota. Recheck before the trun loop; the charge state is already advanced, so a resumed
+                // call does not repeat the LRU work.
+                if (work_ops > 0 && work_over(800000)) return yield_pending();
                 pf.trun_pre.reserve(pf.trun_box_count);
                 if (!sync_pending_charge(
                         pf.charged_trun_bytes,
@@ -2671,9 +2675,19 @@ struct Mp4Index::Impl {
                 RawBox cb;
                 const uint32_t kKnownTrunFlags = 0x000001u | 0x000004u | 0x000100u | 0x000200u |
                                                  0x000400u | 0x000800u;
+                size_t trun_ord = 0;
                 while (ti2.next(&cb)) {
+                    if (cb.type != fourcc("trun")) {
+                        if (work_ops >= call_limit()) return yield_pending();
+                        work_tick();
+                        continue;
+                    }
+                    if (trun_ord < pf.trun_pre.size()) {
+                        ++trun_ord;  // resume after the already validated prefix of trun boxes
+                        continue;
+                    }
+                    if (work_ops >= call_limit()) return yield_pending();
                     work_tick();
-                    if (cb.type != fourcc("trun")) continue;
                     work_add(4);
                     const uint8_t* pp =
                         pf.moof_bytes.data() + static_cast<size_t>(cb.payload_off - moof_off);
@@ -2704,6 +2718,7 @@ struct Mp4Index::Impl {
                     if (tp.count == 0) {
                         if (!pf.dur_is_empty || s.pos != s.n) { abort_pending(); return -1; }
                         pf.trun_pre.push_back(tp);
+                        ++trun_ord;
                         continue;
                     }
                     const uint64_t need_bytes =
@@ -2725,6 +2740,7 @@ struct Mp4Index::Impl {
                         return -2;
                     }
                     pf.trun_pre.push_back(tp);
+                    ++trun_ord;
                 }
                 if (ti2.bad || pf.trun_pre.size() != pf.trun_box_count) {
                     abort_pending();
@@ -3662,19 +3678,19 @@ struct Mp4Index::Impl {
                     linear_have_expected = true;
                     pos = b.off + byte_size;
                 } else {
+                    // H4/M2: retain the empty fragment slot (and its one-time nested box accounting) so a
+                    // subsequent authoritative validate_all reuses it instead of reparsing and double-charging.
                     const int64_t byte_size = slot.byte_size;
-                    ReadResult br = commit_pending_boxes();
-                    if (br == ReadResult::Yield) {
+                    size_t idx = 0;
+                    ReadResult ir = insert_pending_slot(&idx);
+                    if (ir != ReadResult::Ready) {
                         restore_fail(fs);
-                        prefix_scan_pos = b.off;
-                        return PrefixOutcome::Yield;
-                    }
-                    if (br != ReadResult::Ready) {
-                        restore_fail(fs);
-                        clear_pending_frag();
+                        if (ir == ReadResult::Yield) {
+                            prefix_scan_pos = b.off;
+                            return PrefixOutcome::Yield;
+                        }
                         return PrefixOutcome::Invalid;
                     }
-                    clear_pending_frag();
                     pos = b.off + byte_size;
                 }
                 prefix_scan_pos = pos;
@@ -4850,29 +4866,36 @@ struct Mp4Index::Impl {
         for (;;) {
             if (slot_idx >= frags.size()) return ReadResult::End;
             const int64_t slot_moof = frags[slot_idx].moof_offset;
-            ReadResult gr = ensure_slot_grid(store, slot_idx, need);
-            if (gr == ReadResult::NeedBytes) return gr;
-            if (gr != ReadResult::Ready) return gr;
-            slot_idx = find_slot_by_offset(slot_moof);
-            if (slot_idx >= frags.size()) return fail(ReadResult::Invalid, "cursor slot missing");
-            ReadResult lr = load_slot_samples(store, slot_idx, need);
-            if (lr == ReadResult::NeedBytes) return lr;
-            if (lr != ReadResult::Ready) return lr;
             const int64_t next_sample = cursor_sample + 1;
-            if (next_sample >= 0 && static_cast<uint64_t>(next_sample) < frags[slot_idx].sample_count) {
-                cursor_sample = next_sample;
-                if (!slot_grid_valid(frags[slot_idx])) return fail(ReadResult::Invalid, "slot grid missing");
-                const PackedAu& p = frags[slot_idx].samples[static_cast<size_t>(next_sample)];
-                au.offset = p.offset;
-                au.dts = p.dts;
-                au.duration = p.duration;
-                au.size = p.size;
-                const int64_t au_index = slot_grid_au(frags[slot_idx]) + next_sample;
-                located_ordinal = au_index;
-                located_src_pos = au_index * 1024;
-                clear_pin();
-                return ReadResult::Ready;
+            const bool exhausted =
+                next_sample >= 0 && static_cast<uint64_t>(next_sample) >= frags[slot_idx].sample_count;
+            if (!exhausted) {
+                ReadResult gr = ensure_slot_grid(store, slot_idx, need);
+                if (gr == ReadResult::NeedBytes) return gr;
+                if (gr != ReadResult::Ready) return gr;
+                slot_idx = find_slot_by_offset(slot_moof);
+                if (slot_idx >= frags.size()) return fail(ReadResult::Invalid, "cursor slot missing");
+                ReadResult lr = load_slot_samples(store, slot_idx, need);
+                if (lr == ReadResult::NeedBytes) return lr;
+                if (lr != ReadResult::Ready) return lr;
+                const int64_t ns = cursor_sample + 1;
+                if (ns >= 0 && static_cast<uint64_t>(ns) < frags[slot_idx].sample_count) {
+                    cursor_sample = ns;
+                    if (!slot_grid_valid(frags[slot_idx])) return fail(ReadResult::Invalid, "slot grid missing");
+                    const PackedAu& p = frags[slot_idx].samples[static_cast<size_t>(ns)];
+                    au.offset = p.offset;
+                    au.dts = p.dts;
+                    au.duration = p.duration;
+                    au.size = p.size;
+                    const int64_t au_index = slot_grid_au(frags[slot_idx]) + ns;
+                    located_ordinal = au_index;
+                    located_src_pos = au_index * 1024;
+                    clear_pin();
+                    return ReadResult::Ready;
+                }
             }
+            // Exhausted predecessor: advance using retained metadata only (no detail reload that could clear
+            // a suspended successor parse's pending state).
             size_t next_slot = frags.size();
             ReadResult sr = successor_slot(store, slot_idx, &next_slot, need);
             if (sr == ReadResult::NeedBytes) return sr;
@@ -5189,50 +5212,54 @@ struct Mp4Index::Impl {
             if (work_ops >= call_limit()) return yield_now();
             size_t slot = find_slot_by_offset(fm.slot_moof);
             if (slot >= frags.size()) return fail(ReadResult::Invalid, "missing slot");
-            ReadResult gr = ensure_slot_grid(store, slot, need);
-            if (gr == ReadResult::NeedBytes) return gr;
-            if (gr == ReadResult::Yield) return gr;
-            if (gr != ReadResult::Ready) return gr;
-            slot = find_slot_by_offset(fm.slot_moof);
-            if (slot >= frags.size()) return fail(ReadResult::Invalid, "missing slot");
-            ReadResult lr = load_slot_samples(store, slot, need);
-            if (lr == ReadResult::NeedBytes) return lr;
-            if (lr == ReadResult::Yield) return lr;
-            if (lr != ReadResult::Ready) return lr;
-            const auto& smp = frags[slot].samples;
-            while (fm.sample >= 0 && static_cast<size_t>(fm.sample) < smp.size()) {
-                if (work_ops >= call_limit()) return yield_now();
-                const PackedAu& au = smp[static_cast<size_t>(fm.sample)];
-                if (au.dts > t1) return finish_no_miss();
-                if (au.dts + static_cast<int64_t>(au.duration) <= t0) {
+            const bool need_detail =
+                !(fm.sample >= 0 && static_cast<uint64_t>(fm.sample) < frags[slot].sample_count);
+            if (need_detail) {
+                ReadResult gr = ensure_slot_grid(store, slot, need);
+                if (gr == ReadResult::NeedBytes) return gr;
+                if (gr == ReadResult::Yield) return gr;
+                if (gr != ReadResult::Ready) return gr;
+                slot = find_slot_by_offset(fm.slot_moof);
+                if (slot >= frags.size()) return fail(ReadResult::Invalid, "missing slot");
+                ReadResult lr = load_slot_samples(store, slot, need);
+                if (lr == ReadResult::NeedBytes) return lr;
+                if (lr == ReadResult::Yield) return lr;
+                if (lr != ReadResult::Ready) return lr;
+                const auto& smp = frags[slot].samples;
+                while (fm.sample >= 0 && static_cast<size_t>(fm.sample) < smp.size()) {
+                    if (work_ops >= call_limit()) return yield_now();
+                    const PackedAu& au = smp[static_cast<size_t>(fm.sample)];
+                    if (au.dts > t1) return finish_no_miss();
+                    if (au.dts + static_cast<int64_t>(au.duration) <= t0) {
+                        ++fm.sample;
+                        work_tick();
+                        continue;
+                    }
+                    if (!store.has(au.offset, au.offset + static_cast<int64_t>(au.size))) {
+                        if (work_ops > 0 && work_over(4120)) return yield_now();
+                        *miss_from = au.offset;
+                        int64_t run_end = au.offset + static_cast<int64_t>(au.size);
+                        int64_t j = fm.sample + 1;
+                        int frames_scanned = 0;
+                        for (; j >= 0 && static_cast<size_t>(j) < smp.size() && frames_scanned < 4096;
+                             ++j, ++frames_scanned) {
+                            work_tick();
+                            const PackedAu& nx = smp[static_cast<size_t>(j)];
+                            if (nx.dts > t1) break;
+                            if (nx.offset != run_end) break;
+                            if (store.has(nx.offset, nx.offset + static_cast<int64_t>(nx.size))) break;
+                            run_end = nx.offset + static_cast<int64_t>(nx.size);
+                        }
+                        *miss_to = run_end;
+                        fm = FirstMissingState{};
+                        clear_pin();
+                        return ReadResult::Ready;
+                    }
                     ++fm.sample;
                     work_tick();
-                    continue;
                 }
-                if (!store.has(au.offset, au.offset + static_cast<int64_t>(au.size))) {
-                    if (work_ops > 0 && work_over(4120)) return yield_now();
-                    *miss_from = au.offset;
-                    int64_t run_end = au.offset + static_cast<int64_t>(au.size);
-                    int64_t j = fm.sample + 1;
-                    int frames_scanned = 0;
-                    for (; j >= 0 && static_cast<size_t>(j) < smp.size() && frames_scanned < 4096;
-                         ++j, ++frames_scanned) {
-                        work_tick();
-                        const PackedAu& nx = smp[static_cast<size_t>(j)];
-                        if (nx.dts > t1) break;
-                        if (nx.offset != run_end) break;
-                        if (store.has(nx.offset, nx.offset + static_cast<int64_t>(nx.size))) break;
-                        run_end = nx.offset + static_cast<int64_t>(nx.size);
-                    }
-                    *miss_to = run_end;
-                    fm = FirstMissingState{};
-                    clear_pin();
-                    return ReadResult::Ready;
-                }
-                ++fm.sample;
-                work_tick();
             }
-            // Move to successor slot for the rest of the window.
+            // Move to successor slot for the rest of the window (exhausted predecessor metadata only).
             size_t next = frags.size();
             ReadResult sr = successor_slot(store, slot, &next, need);
             if (sr == ReadResult::End) return finish_no_miss();

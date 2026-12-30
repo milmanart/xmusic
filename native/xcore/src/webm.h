@@ -63,6 +63,8 @@ constexpr uint32_t kSimpleBlock = 0xA3;
 constexpr uint32_t kBlockGroup = 0xA0;
 constexpr uint32_t kBlock = 0xA1;
 constexpr uint32_t kDiscardPadding = 0x75A2;
+constexpr uint32_t kCRC32 = 0xBF;
+constexpr uint32_t kVoid = 0xEC;
 constexpr uint64_t kUnknownSize = ~0ull;
 
 // Element header: id, payload size (kUnknownSize if unknown) and header length.
@@ -138,6 +140,13 @@ enum class ParseResult { Done, NeedBytes, Error };
 constexpr size_t kWebmMaxCueEntries = 32768;
 constexpr int64_t kWebmMaxCueMetadataBytes = 1ll << 20;
 constexpr int64_t kWebmMaxCuesBytes = 4ll << 20;
+
+// Shared cue-metadata charging calculation for playback and strict probe (actual encoded header length).
+inline bool webm_cue_element_bytes(int header_len, uint64_t payload_size, int64_t* out) {
+    if (!out || header_len <= 0 || payload_size > static_cast<uint64_t>(INT64_MAX - header_len)) return false;
+    *out = static_cast<int64_t>(header_len) + static_cast<int64_t>(payload_size);
+    return true;
+}
 
 // M9 shared bounded laced-cluster/packet limits (strict probe and playback agree).
 constexpr size_t kWebmMaxClusterPackets = 4096;
