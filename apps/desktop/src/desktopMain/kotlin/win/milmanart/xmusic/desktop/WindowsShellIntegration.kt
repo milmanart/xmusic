@@ -15,7 +15,7 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /** Result of reading an HKCU registry key; distinguishes a missing key from a lookup error. */
-internal sealed class RegistrySnapshotResult {
+sealed class RegistrySnapshotResult {
     data class Ok(
         val exists: Boolean,
         val strings: Map<String, String> = emptyMap(),

@@ -603,6 +603,7 @@ internal object DesktopLegacyMigration {
         if (legacyVersion != LEGACY_VERSION) return null
         val source = (obj["source"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
         val array = obj["files"] as? JsonArray ?: return null
+        val seenPaths = HashSet<String>()
         val files = ArrayList<FileSnapshot>()
         for (element in array) {
             val fileObj = element as? JsonObject ?: return null
