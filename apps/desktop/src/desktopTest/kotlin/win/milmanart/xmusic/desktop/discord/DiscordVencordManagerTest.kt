@@ -1,10 +1,18 @@
 package win.milmanart.xmusic.desktop.discord
 
+import win.milmanart.xmusic.desktop.FileStamp
+import win.milmanart.xmusic.desktop.MusicHandle
+import win.milmanart.xmusic.desktop.PathAttributes
+import win.milmanart.xmusic.desktop.WinAttributes
+import win.milmanart.xmusic.desktop.WinFileBackend
+import win.milmanart.xmusic.desktop.WinFileFlags
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DiscordVencordManagerTest {
@@ -157,6 +165,140 @@ class DiscordVencordManagerTest {
             val r = mgr.stage(co, bundle())
             assertFalse(r.ok)
             assertEquals("BUSY", r.reason)
+        } finally {
+            cleanup(root)
+        }
+    }
+
+    @Test
+    fun statusInspectsSettingsIndependentlyOfCheckout() {
+        val root = tempDir()
+        try {
+            val settings = root.resolve("Roaming/Vencord/settings/settings.json")
+            Files.createDirectories(settings.parent)
+            Files.writeString(
+                settings,
+                """{"plugins":{"XMusicOnlyPresence":{"enabled":false,"allowedAppId":"42","keepCustomStatus":false}}}""",
+            )
+            val mgr = DiscordVencordManager(
+                DiscordRoots(root.resolve("Local"), root.resolve("Roaming"), root.resolve("Profile")),
+                RealDiscordFileSystem(),
+                InMemoryDiscordMutex(),
+            )
+            val st = mgr.status(null)
+            assertEquals(DiscordPluginState.DISABLED, st.state)
+            assertEquals(DiscordFact.NO, st.enabled)
+            assertEquals("42", st.allowedAppId)
+            assertEquals(false, st.keepCustomStatus)
+        } finally {
+            cleanup(root)
+        }
+    }
+
+    @Test
+    fun manuallyCopiedReviewedPluginWithoutReceiptIsNotForeign() {
+        val root = tempDir()
+        try {
+            val co = checkout(root)
+            val b = bundle()
+            val settings = root.resolve("Roaming/Vencord/settings/settings.json")
+            Files.createDirectories(settings.parent)
+            Files.writeString(settings, """{"plugins":{"XMusicOnlyPresence":{"enabled":true}}}""")
+            val target = co.resolve("src/userplugins/xmusicOnlyPresence")
+            Files.createDirectories(target)
+            for ((name, text) in b.files) Files.writeString(target.resolve(name), text)
+            Files.createDirectories(co.resolve("dist"))
+            Files.writeString(co.resolve("dist/renderer.js"), "/* XMusicOnlyPresence */")
+            val mgr = DiscordVencordManager(
+                DiscordRoots(root.resolve("Local"), root.resolve("Roaming"), root.resolve("Profile")),
+                RealDiscordFileSystem(),
+                InMemoryDiscordMutex(),
+                reviewedBundle = b,
+            )
+            val st = mgr.status(co)
+            assertEquals(DiscordPluginState.INSTALLED, st.state, st.reason)
+            assertTrue(st.built)
+        } finally {
+            cleanup(root)
+        }
+    }
+
+    @Test
+    fun oversizedPluginInspectionIsBoundedAndFailsClosed() {
+        val root = tempDir()
+        try {
+            val co = checkout(root)
+            val settings = root.resolve("Roaming/Vencord/settings/settings.json")
+            Files.createDirectories(settings.parent)
+            Files.writeString(settings, """{"plugins":{"XMusicOnlyPresence":{"enabled":true}}}""")
+            val target = co.resolve("src/userplugins/xmusicOnlyPresence")
+            Files.createDirectories(target)
+            Files.writeString(target.resolve("plugin-manifest.json"), """{}""")
+            val big = target.resolve("big.bin")
+            Files.newOutputStream(big).use { out ->
+                val chunk = ByteArray(64 * 1024)
+                val chunks = (8 * 1024 * 1024) / chunk.size + 2
+                repeat(chunks) { out.write(chunk) }
+            }
+            val mgr = DiscordVencordManager(
+                DiscordRoots(root.resolve("Local"), root.resolve("Roaming"), root.resolve("Profile")),
+                RealDiscordFileSystem(),
+                InMemoryDiscordMutex(),
+            )
+            val st = mgr.status(co)
+            assertEquals(DiscordPluginState.UNKNOWN, st.state)
+            assertEquals("PLUGIN_INSPECTION_LIMIT", st.reason)
+        } finally {
+            cleanup(root)
+        }
+    }
+
+    @Test
+    fun mappedNetworkAndReparseVolumesAreRejected() {
+        val root = tempDir()
+        try {
+            val co = checkout(root)
+            class FakeBackend(
+                private val drive: Int,
+                private val attrs: Int,
+            ) : WinFileBackend {
+                override fun driveType(rootPath: String): Int = drive
+                override fun pathAttributes(path: String): PathAttributes =
+                    PathAttributes(attrs, 10L, 1L)
+                override fun open(path: String, desiredAccess: Int, shareMode: Int, disposition: Int, flags: Int): MusicHandle? = null
+                override fun handleInfo(handle: MusicHandle): FileStamp? = null
+                override fun finalPath(handle: MusicHandle): String? = null
+                override fun read(handle: MusicHandle, buffer: ByteArray, offset: Int, length: Int): Int = -1
+                override fun write(handle: MusicHandle, buffer: ByteArray, offset: Int, length: Int): Int = -1
+                override fun flush(handle: MusicHandle): Boolean = false
+                override fun close(handle: MusicHandle) = Unit
+            }
+            val network = DiscordPathSafety.validateDirectory(
+                co,
+                emptyList(),
+                RealDiscordFileSystem(FakeBackend(4, WinAttributes.DIRECTORY)),
+            )
+            assertFalse(network.ok)
+            assertEquals("NON_LOCAL_VOLUME", network.reason)
+
+            val reparse = DiscordPathSafety.validateDirectory(
+                co,
+                emptyList(),
+                RealDiscordFileSystem(
+                    FakeBackend(WinFileFlags.DRIVE_FIXED, WinAttributes.DIRECTORY or WinAttributes.REPARSE_POINT),
+                ),
+            )
+            assertFalse(reparse.ok)
+            assertEquals("REPARSE_POINT", reparse.reason)
+
+            val manager = DiscordVencordManager(
+                DiscordRoots(root.resolve("Local"), root.resolve("Roaming"), root.resolve("Profile")),
+                RealDiscordFileSystem(FakeBackend(WinFileFlags.DRIVE_FIXED, WinAttributes.DIRECTORY or WinAttributes.OFFLINE)),
+                InMemoryDiscordMutex(),
+            )
+            val offline = manager.validateCheckout(co)
+            assertFalse(offline.ok)
+            assertTrue(offline.reason == "NON_LOCAL_PATH" || offline.reason == "REPARSE_POINT")
         } finally {
             cleanup(root)
         }

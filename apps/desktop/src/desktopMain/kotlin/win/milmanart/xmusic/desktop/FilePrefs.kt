@@ -48,23 +48,59 @@ class FilePrefs(val file: Path) : Prefs {
      * applies and callers never crash because of a read-only profile directory.
      */
     override fun put(key: String, value: String?) {
+        putChecked(key, value)
+    }
+
+    /**
+     * Same as [put], but reports whether the updated in-memory value was durably written. A failed write keeps the
+     * new in-memory value and leaves [dirty] set so a later [flush] or unrelated successful write persists it.
+     */
+    internal fun putChecked(key: String, value: String?): Boolean {
         require(!looksLikeSecretKey(key)) {
             "FilePrefs stores plaintext service preferences only; key '$key' looks like a secret. " +
                 "Use a SecretStore implementation instead."
         }
         synchronized(lock) {
             val previous = if (value == null) values.remove(key) else values.put(key, value)
-            if (previous == value) return
+            if (previous == value) return if (dirty) persistLocked() else true
             dirty = true
-            persistLocked()
+            return persistLocked()
         }
     }
 
     /**
-     * Applies all [changes] under one lock and persists once when at least one value changed. Every key goes
-     * through the same secret-key validation as [put]. Returns true when the file on disk reflects the updated
-     * in-memory state (or nothing needed writing); a failed write leaves [dirty] set so [flush] retries it.
+     * Transactional batch update: applies all [changes] and persists once. If the disk write fails, the previous
+     * in-memory values are restored so a session-only value can never be flushed later by an unrelated write.
      */
+    internal fun putBatchTransactional(changes: Map<String, String?>): Boolean {
+        for (key in changes.keys) {
+            require(!looksLikeSecretKey(key)) {
+                "FilePrefs stores plaintext service preferences only; key '$key' looks like a secret. " +
+                    "Use a SecretStore implementation instead."
+            }
+        }
+        synchronized(lock) {
+            val previous = LinkedHashMap<String, String?>()
+            for (key in changes.keys) previous[key] = values[key]
+            val previousDirty = dirty
+            var changed = false
+            for ((key, value) in changes) {
+                val old = if (value == null) values.remove(key) else values.put(key, value)
+                if (old != value) changed = true
+            }
+            if (!changed) return if (dirty) persistLocked() else true
+            dirty = true
+            val persisted = persistLocked()
+            if (!persisted) {
+                for ((key, value) in previous) {
+                    if (value == null) values.remove(key) else values.put(key, value)
+                }
+                dirty = previousDirty
+            }
+            return persisted
+        }
+    }
+
     internal fun putBatch(changes: Map<String, String?>): Boolean {
         for (key in changes.keys) {
             require(!looksLikeSecretKey(key)) {
@@ -78,7 +114,7 @@ class FilePrefs(val file: Path) : Prefs {
                 val previous = if (value == null) values.remove(key) else values.put(key, value)
                 if (previous != value) changed = true
             }
-            if (!changed) return !dirty
+            if (!changed) return if (dirty) persistLocked() else true
             dirty = true
             return persistLocked()
         }
@@ -190,7 +226,7 @@ class FilePrefs(val file: Path) : Prefs {
             dirty = false
             true
         } catch (t: Throwable) {
-            xlog("prefs: failed to save ${file.fileName} (${t::class.simpleName}: ${t.message?.take(160)})")
+            xlog("prefs: failed to save ${file.fileName} (${t::class.simpleName})")
             if (tmp != null) runCatching { Files.deleteIfExists(tmp) }
             false
         }

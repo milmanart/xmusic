@@ -285,4 +285,56 @@ class FilePrefsTest {
             deleteRecursively(dir)
         }
     }
+
+    @Test
+    fun failedWriteDiagnosticsRedactRawPathsAndMessages() {
+        val dir = tempDir()
+        try {
+            val blocked = dir.resolve("blocked-prefs")
+            Files.createDirectories(blocked.resolve("child"))
+            Files.writeString(blocked.resolve("child").resolve("x.txt"), "x")
+            val err = java.io.ByteArrayOutputStream()
+            val original = System.err
+            System.setErr(java.io.PrintStream(err, true, "UTF-8"))
+            try {
+                val prefs = FilePrefs(blocked)
+                prefs.put("ui.theme", "dark")
+                assertFalse(prefs.flush())
+            } finally {
+                System.setErr(original)
+            }
+            val logged = err.toString("UTF-8")
+            assertTrue(logged.contains("prefs: failed to save"))
+            assertFalse(logged.contains(dir.toString()), "failed write log must not leak the profile path")
+            assertFalse(logged.contains(blocked.toString()), "failed write log must not leak temp/target path details")
+            assertFalse(logged.contains(".tmp"), "failed write log must not leak temp file names")
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun transactionalBatchRestoresPreviousInMemoryValuesAfterFailure() {
+        val dir = tempDir()
+        try {
+            val file = dir.resolve("prefs.json")
+            val prefs = FilePrefs(file)
+            prefs.put("discord.vencord.checkout.v1", "old-value")
+            Files.delete(file)
+            Files.createDirectories(file.resolve("blocker"))
+            Files.writeString(file.resolve("blocker").resolve("x"), "x")
+
+            assertFalse(prefs.putBatchTransactional(mapOf("discord.vencord.checkout.v1" to "session-only-new")))
+            assertEquals("old-value", prefs.get("discord.vencord.checkout.v1"))
+
+            deleteRecursively(file)
+            // An unrelated successful write must not flush the rejected session-only value.
+            assertTrue(prefs.putChecked("ui.theme", "dark"))
+            val reloaded = FilePrefs(file)
+            assertEquals("old-value", reloaded.get("discord.vencord.checkout.v1"))
+            assertEquals("dark", reloaded.get("ui.theme"))
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
 }

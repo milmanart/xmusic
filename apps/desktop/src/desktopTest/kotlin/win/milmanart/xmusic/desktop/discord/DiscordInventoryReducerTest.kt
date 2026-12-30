@@ -4,7 +4,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DiscordInventoryReducerTest {
@@ -47,19 +49,24 @@ class DiscordInventoryReducerTest {
             Files.writeString(pluginDir.resolve("plugin.wasm"), "legacy-wasm")
             Files.createDirectories(local.resolve("PhoeCord"))
             Files.writeString(local.resolve("PhoeCord").resolve("phoecord.exe"), "stub")
-            Files.writeString(phoeData.resolve("config.toml"), "[plugins.xmusic_only_presence]\nallowed_app_ids = [\"1576693200893120772\"]\nkeep_custom_status = true\n")
+            Files.writeString(phoeData.resolve("config.toml"), "[plugins.xmusic_only_presence]\nenabled = true\nallowed_app_ids = [\"1576693200893120772\"]\nkeep_custom_status = true\n")
 
+            val processList = listOf(
+                DiscordProcess(100, "Discord.exe", electronExe.toString()),
+                DiscordProcess(101, "Discord.exe", phoenixExe.toString()),
+            )
             val processes = object : DiscordProcessSource {
-                override fun snapshot(): List<DiscordProcess> = listOf(
-                    DiscordProcess(100, "Discord.exe", electronExe.toString()),
-                    DiscordProcess(101, "Discord.exe", phoenixExe.toString()),
-                )
+                override fun snapshot(): List<DiscordProcess> = processList
+                override fun snapshotComplete(): DiscordProcessSnapshot =
+                    DiscordProcessSnapshot(processList, complete = true)
             }
+            val pipeNames = listOf(
+                "\\\\.\\pipe\\discord-ipc-10", "\\\\.\\pipe\\discord-ipc-0", "discord-ipc-2",
+                "discord-ipc-01", "\\\\.\\pipe\\other",
+            )
             val pipes = object : DiscordPipeSource {
-                override fun names(): List<String> = listOf(
-                    "\\\\.\\pipe\\discord-ipc-10", "\\\\.\\pipe\\discord-ipc-0", "discord-ipc-2",
-                    "discord-ipc-01", "\\\\.\\pipe\\other",
-                )
+                override fun names(): List<String> = pipeNames
+                override fun observe(): DiscordPipeObservation = DiscordPipeObservation(pipeNames, complete = true)
             }
             val scanner = DiscordInventoryScanner(
                 DiscordRoots(local, roaming, profile),
@@ -75,6 +82,8 @@ class DiscordInventoryReducerTest {
             assertEquals(DiscordFact.YES, inv.hosts.first { it.id == "electron:stable:1.2.3" }.running)
             assertEquals(DiscordFact.YES, inv.hosts.first { it.id == "phoenix:2.0.0" }.running)
             assertEquals(listOf(0, 2, 10), inv.pipes.map { it.index })
+            assertFalse(inv.toString().contains(root.toString()))
+            assertTrue(inv.hosts.first { it.id == "electron:stable:1.2.3" }.verified)
             val vencordBinding = inv.bindings.first { it.loaderId.startsWith("vencord") && it.hostId == "electron:stable:1.2.3" }
             assertEquals(DiscordPluginState.INSTALLED, vencordBinding.plugin)
             assertEquals(DiscordFilterCoverage.UNSUPPORTED, vencordBinding.coverage)
@@ -95,13 +104,18 @@ class DiscordInventoryReducerTest {
     fun pipeCapTruncatesAndMarksPartial() {
         val root = tempDir()
         try {
+            val pipeNames = (0..80).map { "discord-ipc-$it" }
             val pipes = object : DiscordPipeSource {
-                override fun names(): List<String> = (0..80).map { "discord-ipc-$it" }
+                override fun names(): List<String> = pipeNames
+                override fun observe(): DiscordPipeObservation = DiscordPipeObservation(pipeNames, complete = true)
             }
             val inv = DiscordInventoryScanner(
                 DiscordRoots(root.resolve("L"), root.resolve("R"), root.resolve("P")),
                 RealDiscordFileSystem(),
-                object : DiscordProcessSource { override fun snapshot() = emptyList<DiscordProcess>() },
+                object : DiscordProcessSource {
+                    override fun snapshot() = emptyList<DiscordProcess>()
+                    override fun snapshotComplete() = DiscordProcessSnapshot(emptyList(), complete = true)
+                },
                 pipes,
                 FixedClock(1, 1),
             ).scan(1)
@@ -141,16 +155,147 @@ class DiscordInventoryReducerTest {
             val inv = DiscordInventoryScanner(
                 DiscordRoots(local, roaming, profile),
                 RealDiscordFileSystem(),
-                object : DiscordProcessSource { override fun snapshot() = emptyList<DiscordProcess>() },
-                object : DiscordPipeSource { override fun names() = emptyList<String>() },
+                object : DiscordProcessSource {
+                    override fun snapshot() = emptyList<DiscordProcess>()
+                    override fun snapshotComplete() = DiscordProcessSnapshot(emptyList(), complete = true)
+                },
+                object : DiscordPipeSource {
+                    override fun names() = emptyList<String>()
+                    override fun observe() = DiscordPipeObservation(emptyList(), complete = true)
+                },
                 FixedClock(1, 1),
                 vencordCheckout = checkout,
             ).scan(1)
-            val b = inv.bindings.first { it.loaderId == "vencord:data" && it.hostId == "electron:stable:1.0.0" }
+            val b = inv.bindings.first { it.loaderId.startsWith("vencord") }
+            assertNull(b.hostId, "unproven host association must remain unassigned")
             assertEquals(DiscordPluginState.INSTALLED, b.plugin)
             assertEquals(DiscordFilterCoverage.UNVERIFIED, b.coverage)
             assertEquals("HOOK_UNVERIFIED", b.reason)
             assertNotNull(inv.loaders.firstOrNull { it.kind == "VENCORD" })
+            assertEquals(DiscordCompleteness.COMPLETE, inv.completeness)
+        } finally {
+            cleanup(root)
+        }
+    }
+
+    @Test
+    fun incompleteObservationsPreserveUnknownAndLeaveBindingsUnassigned() {
+        val root = tempDir()
+        try {
+            val local = root.resolve("Local")
+            val roaming = root.resolve("Roaming")
+            val profile = root.resolve("Profile")
+            val electronDir = local.resolve("Discord").resolve("app-1.0.0")
+            Files.createDirectories(electronDir.resolve("resources"))
+            Files.writeString(electronDir.resolve("Discord.exe"), "stub")
+            Files.writeString(electronDir.resolve("resources").resolve("app.asar"), "stub")
+            val settings = roaming.resolve("Vencord/settings/settings.json")
+            Files.createDirectories(settings.parent)
+            Files.writeString(settings, """{"plugins":{"XMusicOnlyPresence":{"enabled":true}}}""")
+            val inv = DiscordInventoryScanner(
+                DiscordRoots(local, roaming, profile),
+                RealDiscordFileSystem(),
+                object : DiscordProcessSource {
+                    override fun snapshot() = emptyList<DiscordProcess>()
+                    override fun snapshotComplete() = DiscordProcessSnapshot(emptyList(), complete = false)
+                },
+                object : DiscordPipeSource {
+                    override fun names() = emptyList<String>()
+                    override fun observe() = DiscordPipeObservation(emptyList(), complete = false)
+                },
+                FixedClock(1, 1),
+            ).scan(1)
+            assertEquals(DiscordCompleteness.PARTIAL, inv.completeness)
+            assertTrue(inv.issues.any { it.code == "PROCESS_SNAPSHOT_INCOMPLETE" })
+            assertTrue(inv.issues.any { it.code == "PIPE_OBSERVATION_INCOMPLETE" })
+            val host = inv.hosts.single()
+            assertEquals(DiscordFact.UNKNOWN, host.running)
+            assertFalse(host.verified)
+            val binding = inv.bindings.first { it.loaderId.startsWith("vencord") }
+            assertNull(binding.hostId)
+        } finally {
+            cleanup(root)
+        }
+    }
+
+    @Test
+    fun multipleVerifiedHostsAreNotCartesianBound() {
+        val root = tempDir()
+        try {
+            val local = root.resolve("Local")
+            val roaming = root.resolve("Roaming")
+            val profile = root.resolve("Profile")
+            val dirs = listOf("Discord" to "Discord.exe", "DiscordPTB" to "DiscordPTB.exe")
+            val procs = ArrayList<DiscordProcess>()
+            dirs.forEachIndexed { i, (name, exe) ->
+                val version = local.resolve(name).resolve("app-1.0.$i")
+                Files.createDirectories(version.resolve("resources"))
+                val exePath = Files.writeString(version.resolve(exe), "stub")
+                Files.writeString(version.resolve("resources").resolve("app.asar"), "stub")
+                procs += DiscordProcess(100L + i, exe, exePath.toString())
+            }
+            val settings = roaming.resolve("Vencord/settings/settings.json")
+            Files.createDirectories(settings.parent)
+            Files.writeString(settings, """{"plugins":{"XMusicOnlyPresence":{"enabled":true}}}""")
+            val inv = DiscordInventoryScanner(
+                DiscordRoots(local, roaming, profile),
+                RealDiscordFileSystem(),
+                object : DiscordProcessSource {
+                    override fun snapshot() = procs
+                    override fun snapshotComplete() = DiscordProcessSnapshot(procs, complete = true)
+                },
+                object : DiscordPipeSource {
+                    override fun names() = emptyList<String>()
+                    override fun observe() = DiscordPipeObservation(emptyList(), complete = true)
+                },
+                FixedClock(1, 1),
+            ).scan(1)
+            assertEquals(2, inv.hosts.size)
+            assertTrue(inv.hosts.all { it.verified })
+            val vencordBindings = inv.bindings.filter { it.loaderId.startsWith("vencord") }
+            assertEquals(1, vencordBindings.size)
+            assertNull(vencordBindings.single().hostId)
+        } finally {
+            cleanup(root)
+        }
+    }
+
+    @Test
+    fun phoecordEnabledFalseMissingAndPluginsOffAreHonest() {
+        val root = tempDir()
+        try {
+            val local = root.resolve("Local")
+            val roaming = root.resolve("Roaming")
+            val profile = root.resolve("Profile")
+            Files.createDirectories(local.resolve("PhoeCord"))
+            Files.writeString(local.resolve("PhoeCord/phoecord.exe"), "stub")
+            val data = roaming.resolve("phoecord")
+            val pluginDir = data.resolve("plugins/xmusic_only_presence")
+            Files.createDirectories(pluginDir)
+            Files.writeString(pluginDir.resolve("plugin.toml"), "id = \"xmusic_only_presence\"\n")
+            Files.writeString(pluginDir.resolve("plugin.wasm"), "legacy-wasm")
+            val config = data.resolve("config.toml")
+            fun scan() = DiscordInventoryScanner(
+                DiscordRoots(local, roaming, profile),
+                RealDiscordFileSystem(),
+                object : DiscordProcessSource {
+                    override fun snapshot() = emptyList<DiscordProcess>()
+                    override fun snapshotComplete() = DiscordProcessSnapshot(emptyList(), complete = true)
+                },
+                object : DiscordPipeSource {
+                    override fun names() = emptyList<String>()
+                    override fun observe() = DiscordPipeObservation(emptyList(), complete = true)
+                },
+                FixedClock(1, 1),
+            ).scan(1)
+            Files.writeString(config, "[plugins.xmusic_only_presence]\nenabled = false\n")
+            assertEquals(DiscordFact.NO, scan().bindings.first { it.loaderId == "phoecord:data" }.enabled)
+            Files.writeString(config, "[plugins.xmusic_only_presence]\nallowed_app_ids = [\"42\"]\n")
+            assertEquals(DiscordFact.UNKNOWN, scan().bindings.first { it.loaderId == "phoecord:data" }.enabled)
+            Files.writeString(config, "plugins_off = [\"xmusic_only_presence\"]\n[plugins.xmusic_only_presence]\nenabled = true\n")
+            assertEquals(DiscordFact.NO, scan().bindings.first { it.loaderId == "phoecord:data" }.enabled)
+            Files.writeString(config, "[plugins.xmusic_only_presence]\nenabled = true\n")
+            assertEquals(DiscordFact.YES, scan().bindings.first { it.loaderId == "phoecord:data" }.enabled)
         } finally {
             cleanup(root)
         }
