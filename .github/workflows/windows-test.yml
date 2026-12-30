@@ -227,7 +227,7 @@ jobs:
             -SmtcDir native\win_smtc\build\windows-x64 `
             -SkipLauncherBuild -SkipTests
           if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.5.1-unified) failed" }
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github\scripts\windows-release-lifecycle.ps1 `
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .github\scripts\windows-release-lifecycle.ps1 `
             -DistDir dist\windows `
             -FirstVersion 0.5.0-unified `
             -SecondVersion 0.5.1-unified `
