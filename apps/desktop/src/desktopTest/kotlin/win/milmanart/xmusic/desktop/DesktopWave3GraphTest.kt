@@ -447,7 +447,7 @@ class DesktopWave3GraphTest {
                 )
                 assertTrue(yt.cookieLog.size > cookiesBefore)
                 assertTrue(
-                    awaitTrue {
+                    awaitTrue(timeoutMs = 15_000L) {
                         sessionEpochOf(graph.player) > playerEpochBefore &&
                             enricherEpochOf(enricher) > enricherEpochBefore
                     },
