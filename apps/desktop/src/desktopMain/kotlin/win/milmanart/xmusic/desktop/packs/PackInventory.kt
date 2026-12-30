@@ -81,7 +81,7 @@ class PackInventoryService(
         for (record in records) {
             val manifest = record.manifest ?: catalog.manifest(record.packId, record.version)
             val choice = choices[record.packId]
-            val consent = if (manifest != null && choice?.consentFingerprint == manifest.consentFingerprint()) {
+            val consent = if (manifest != null && hasConsent(choice, manifest)) {
                 PackConsentStatus.GRANTED
             } else {
                 PackConsentStatus.NEEDS_CONSENT
@@ -96,7 +96,7 @@ class PackInventoryService(
                     fallbackFileCount = manifest?.files?.size ?: 0,
                     consent = consent,
                     enabled = record.enabled,
-                    selected = choice?.selectedVersion == record.version && !record.tombstoned,
+                    selected = hasValidPurpose(choice) && choice?.selectedVersion == record.version && !record.tombstoned && !(choice?.tombstoned ?: false),
                     active = record.active,
                     installed = true,
                     health = record.health,
@@ -111,7 +111,7 @@ class PackInventoryService(
             if (!seen.add(manifest.id to manifest.version)) continue
             val compat = manifest.checkCompatibility(env)
             val choice = choices[manifest.id]
-            val consent = if (choice?.consentFingerprint == manifest.consentFingerprint()) {
+            val consent = if (hasConsent(choice, manifest)) {
                 PackConsentStatus.GRANTED
             } else {
                 PackConsentStatus.NEEDS_CONSENT
@@ -137,7 +137,7 @@ class PackInventoryService(
                     fallbackFileCount = manifest.files.size,
                     consent = consent,
                     enabled = false,
-                    selected = choice?.selectedVersion == manifest.version && !(choice?.tombstoned ?: false),
+                    selected = hasValidPurpose(choice) && choice?.selectedVersion == manifest.version && !(choice?.tombstoned ?: false),
                     active = false,
                     installed = false,
                     health = health,
@@ -152,6 +152,16 @@ class PackInventoryService(
 
     fun inventoryFor(packId: String, env: PackEnvironment): List<PackView> =
         inventory(env).filter { it.id == packId }
+
+    private fun hasValidPurpose(choice: PackChoice?): Boolean =
+        choice != null && PackSelectionStore.isValidPurpose(choice.purpose) && choice.purpose == PackSelectionStore.DEFAULT_PURPOSE
+
+    private fun hasConsent(choice: PackChoice?, manifest: PackManifest): Boolean {
+        if (!hasValidPurpose(choice)) return false
+        val c = choice ?: return false
+        val fingerprint = manifest.consentFingerprint()
+        return c.consentFingerprint == fingerprint || c.consents[manifest.version] == fingerprint
+    }
 
     private fun viewOf(
         manifest: PackManifest?,

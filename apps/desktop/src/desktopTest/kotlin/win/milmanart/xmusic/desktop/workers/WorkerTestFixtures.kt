@@ -180,8 +180,11 @@ class FakeChild(override val pid: Long = 4_242L) : WorkerProcessChild {
     var terminateTreeCalls = 0
     var closeCalls = 0
     var sendFailure: Throwable? = null
+    var beforeSend: (() -> Unit)? = null
+    var beforeGracefulStop: (() -> Unit)? = null
 
     override fun send(frame: ByteArray) {
+        beforeSend?.invoke()
         sendFailure?.let { throw it }
         sent.add(frame.copyOf())
     }
@@ -189,6 +192,7 @@ class FakeChild(override val pid: Long = 4_242L) : WorkerProcessChild {
     override fun isAlive(): Boolean = alive && !closed
 
     override fun requestGracefulStop() {
+        beforeGracefulStop?.invoke()
         gracefulStops++
     }
 
@@ -208,8 +212,10 @@ class FakeProcessPort : WorkerProcessPort {
     val children = ArrayList<FakeChild>()
     private val listeners = ArrayList<WorkerChildListener>()
     var launchFailure: Throwable? = null
+    var beforeLaunch: (() -> Unit)? = null
 
     override fun launch(spec: WorkerLaunchSpec, listener: WorkerChildListener): WorkerProcessChild {
+        beforeLaunch?.invoke()
         launches.add(spec)
         launchFailure?.let { throw it }
         val child = FakeChild(pid = 1_000L + launches.size)
