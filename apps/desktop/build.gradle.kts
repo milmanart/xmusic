@@ -256,9 +256,9 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
     group = "application"
     description = "Assembles relocatable release app image versions/$releaseVersion/app with relative jvmArgs.txt."
     dependsOn("desktopJar")
-    into(releaseAppDir.map { it.dir("lib") })
-    from(tasks.named<Jar>("desktopJar").flatMap { it.archiveFile })
-    from(desktopRuntimeClasspath)
+    into(releaseAppDir)
+    from(tasks.named<Jar>("desktopJar").flatMap { it.archiveFile }) { into("lib") }
+    from(desktopRuntimeClasspath) { into("lib") }
     if (releaseXcoreDll != null) from(releaseXcoreDll)
     if (releaseSmtcDll != null) from(releaseSmtcDll)
     if (releaseVideoExe != null) from(releaseVideoExe)
