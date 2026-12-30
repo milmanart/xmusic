@@ -191,6 +191,9 @@ private:
     WebmCueValidationState webm_cue_val_state_;
     int64_t webm_cue_val_need_from_ = 0;
     int64_t webm_cue_val_need_to_ = 0;
+    int64_t webm_scan_need_from_ = 0;
+    int64_t webm_scan_need_to_ = 0;
+    bool webm_endpoint_pending_ = false;
     Mp4Index mp4_;
     std::atomic<bool> header_done_{false};
     bool error_ = false;
