@@ -3478,6 +3478,7 @@ struct Mp4Index::Impl {
             ReadResult bc = count_top_seq(b.off);
             if (bc == ReadResult::Yield) return yield_now();
             if (bc != ReadResult::Ready) return fail(ReadResult::Invalid, "box cap");
+            if (!can_work(1)) return yield_now();
             work_tick();
             if (b.type == FCC_moof) {
                 size_t existing = find_slot_by_offset(b.off);
@@ -3557,6 +3558,7 @@ struct Mp4Index::Impl {
             if (lr == ReadResult::NeedBytes || lr == ReadResult::Yield) return lr;
             if (lr == ReadResult::Invalid || lr == ReadResult::Unsupported) return lr;
             if (lr == ReadResult::End) break;
+            if (!can_work(1)) return yield_now();
             work_tick();
         }
         size_t ti = find_slot_by_offset(target_off);
@@ -4034,6 +4036,7 @@ struct Mp4Index::Impl {
                 *slot_idx = known_slot;
                 return resolve_known(known_slot, tick, sample_idx, need);
             }
+            if (!can_work(1)) return yield_now();
             work_tick();
         }
         // EOF: re-check known spans; clamp before-first only to the FIRST non-empty fragment when the edit
@@ -4851,6 +4854,7 @@ struct Mp4Index::Impl {
                     return ReadResult::End;
                 }
                 if (r != ReadResult::Ready) return r;
+                if (!can_work(1)) return yield_now();
                 work_tick();
             }
             const size_t fi = find_slot_by_offset(first_nonempty_moof);
