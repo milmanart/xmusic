@@ -814,7 +814,7 @@ static void test_evicted_bytes_refetch() {
     const int64_t a = off + (ce - off) / 2, b = ce;  // second half of the second cluster
     t.forget_bytes_for_test(a, b);
     t.orig.clear(&sh->retirer, uint64_t(0));
-    t.playhead.store(48000 * 7);
+    t.set_role_position_and_bump(t.op_role(), 48000 * 7);
     for (int i = 0; i < 40 && t.decode_some(48000 * 7, 48000 * 10, 50); ++i) {
     }
     const int64_t ready = t.orig.ready_run(48000 * 7, 48000 * 3);
@@ -2238,7 +2238,7 @@ static void test_mp4_fragment_ranges() {
         if (t_idx >= frag_start[4]) t_idx = frag_start[4] - 1;
         int64_t tf = static_cast<int64_t>(t_idx) * 1024 - f.trim_delay_ticks + 100;
         if (tf < 0) tf = 0;
-        t.playhead.store(tf);
+        t.set_role_position_and_bump(t.op_role(), tf);
         int loops = 0;
         while (loops < 5000) {
             int64_t from = 0, to = 0;
@@ -2293,7 +2293,7 @@ static void test_mp4_fragment_ranges() {
                 t.orig.evict_outside(0, 0, &sh->retirer, &sh->gen);
                 sh->retirer.collect(~0ull, true);
                 t.forget_bytes_for_test(ar.first, ar.second);
-                t.playhead.store(probe_frame);
+                t.set_role_position_and_bump(t.op_role(), probe_frame);
                 bool refetched = false;
                 for (int k = 0; k < 1000; ++k) {
                     int64_t from = 0, to = 0;
@@ -2732,7 +2732,7 @@ static void test_engine_foreign_tracks() {
         xc::Track t3(4, sh, static_cast<int64_t>(m2.size()), 0, true);
         CHECK(t3.feed(0, m2.data(), m2.size()) == XC_OK);
         t3.forget_bytes_for_test(rg.first + prefix, rg.second);
-        t3.playhead.store(static_cast<int64_t>(10) * 1024);
+        t3.set_role_position_and_bump(t3.op_role(), static_cast<int64_t>(10) * 1024);
         t3.set_fetch_limit_ms(30000);
         int64_t a = 0, b = 0;
         CHECK(t3.next_fetch(64, &a, &b));
@@ -3493,7 +3493,7 @@ static void test_mp4_fragment_integrity() {
             xc_track_info ti{};
             t.info(&ti);
             CHECK(ti.header_ready && ti.error == 0);
-            t.playhead.store(0);
+            t.set_role_position_and_bump(t.op_role(), 0);
             for (int i = 0; i < 100; ++i) {
                 int64_t from = 0, to = 0;
                 if (!t.next_fetch(128 * 1024, &from, &to)) break;
@@ -4898,6 +4898,7 @@ static void test_aac_decode_only_silence() {
         if (mta.ok()) {
             DecoderContext ctx;
             t.set_role_and_bump(kRoleNext);
+            track_test_reset_aac_observability();
             track_test_invalidate_after_decoded_aus(4);
             bool done = false;
             for (int i = 0; i < 4000; ++i) {
@@ -4920,6 +4921,10 @@ static void test_aac_decode_only_silence() {
             CHECK(ti.error == 0);
             CHECK(done);
             CHECK(t.orig.first_missing(0, total48) == total48);
+            // The injected generation change must actually have rejected a stale PCM publication and forced
+            // the subsequent continuation reset (eventual decode alone does not prove the branch ran).
+            CHECK(track_test_stale_pcm_rejects() >= 1);
+            CHECK(track_test_stale_aac_resets() >= 1);
         }
         sh->retirer.collect(~0ull, true);
     }
@@ -5404,7 +5409,7 @@ static void test_w3a_fix3_decode() {
                     for (int k = 0; k < 40; ++k) {
                         if (!t.decode_some(0, 48000ll, 32, &ctx)) break;
                     }
-                    t.evict(t.playhead.load());
+                    t.evict(t.op_position());
                     t.info(&ti);
                     if (ti.error == 0 && ti.duration_samples == total &&
                         t.orig.first_missing(0, total) == total) {
@@ -5831,7 +5836,7 @@ static void test_w3a_fix3_decode() {
             for (const auto& rg : plog.ranges) {
                 CHECK(t.feed(rg.first, mp4.data() + rg.first, static_cast<size_t>(rg.second - rg.first)) == XC_OK);
             }
-            t.playhead.store(seek);
+            t.set_role_position_and_bump(t.op_role(), seek);
             MtaThreadScope mta;
             CHECK(mta.ok());
             if (mta.ok()) {
@@ -5896,7 +5901,7 @@ static void test_w3a_fix3_decode() {
                 t.orig.evict_outside(0, 0, &sh->retirer, &sh->gen);
                 sh->retirer.collect(~0ull, true);
                 t.forget_bytes_for_test(ranges[0].first, ranges.back().second);
-                t.playhead.store(seek);
+                t.set_role_position_and_bump(t.op_role(), seek);
                 bool done = false;
                 for (int it = 0; it < 2000; ++it) {
                     if (t.orig.ready_run(seek, len) == len) { done = true; break; }
@@ -7341,6 +7346,207 @@ static void test_queued_seek_assignment_identity() {
         e.set_track(nullptr, 0);
         e.test_set_fake_device(false);
     }
+    // H1b: A already current; queue seek(S) then set_next(A). The alias is a cancellation-only generation
+    // bump; it must not supersede the queued seek or detach A on same-track promotion.
+    {
+        const int64_t frames = 48000 * 8;
+        std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2, 0);
+        fill_tone_pcm(pcm, frames, 440.0, 8000.0, 48000);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto a = make_pcm_track(e, pcm, frames);
+        CHECK(e.set_track(a, 0) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 960, 0.f);
+        e.render(out.data(), 960);
+        const int64_t target = 192000;
+        CHECK(e.seek(target) == XC_OK);
+        CHECK(e.set_next(a) == XC_OK);
+        e.render(out.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(a->op_role() == kRoleCurrent);
+        CHECK(a->op_snapshot().playhead == target);
+        CHECK(!a->op_pending());
+        CHECK(st.cursor >= target);
+        // Same-track assignment as next must not promote and then detach the same object at end.
+        const int64_t short_frames = 960;
+        std::vector<int16_t> short_pcm(static_cast<size_t>(short_frames) * 2, 0);
+        fill_tone_pcm(short_pcm, short_frames, 500.0, 8000.0, 48000);
+        auto b = make_pcm_track(e, short_pcm, short_frames);
+        CHECK(e.set_track(b, 0) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        CHECK(e.set_next(b) == XC_OK);
+        bool ended_b = false;
+        xc_event ev{};
+        for (int i = 0; i < 40 && !ended_b; ++i) {
+            e.render(out.data(), 960);
+            while (e.poll_event(&ev)) {
+                if (ev.type == XC_EV_TRACK_ENDED && ev.track_id == b->id) ended_b = true;
+            }
+        }
+        CHECK(ended_b);
+        CHECK(b->op_role() == kRoleCurrent);
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // H1a: already assigned next B, then queue set_next(nullptr), set_track(B, 0), seek(192000). The old
+    // callback detachment must not clear B's newer current role, and the final current assignment must
+    // establish kRoleCurrent independently of seek supersession so fresh uncached PCM is decoded.
+    {
+        auto file = tone_webm();
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto b = std::make_shared<Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(file.size()), 0);
+        CHECK(b->feed(0, file.data(), file.size()) == XC_OK);
+        CHECK(b->ready.load());
+        const int64_t target = 192000;
+        CHECK(b->orig.first_missing(target, target + 4800) == target);
+        // Hold the next worker before it decodes the prefetched head so the target stays genuinely uncached.
+        local_test::decode_dispatch_gate_arm(true, kRoleNext);
+        CHECK(e.set_next(b) == XC_OK);
+        std::vector<float> out(2 * 960, 0.f);
+        e.render(out.data(), 960);  // establish cb_.next == B
+        CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
+        CHECK(b->op_role() == kRoleNext);
+        CHECK(b->orig.first_missing(target, target + 4800) == target);
+        CHECK(e.set_next(nullptr) == XC_OK);
+        CHECK(e.set_track(b, 0) == XC_OK);
+        CHECK(e.seek(target) == XC_OK);
+        e.render(out.data(), 960);  // drain detach -> assignment -> seek
+        CHECK(b->op_role() == kRoleCurrent);
+        CHECK(!b->op_pending());
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == b->id);
+        CHECK(st.cursor == target);
+        CHECK(b->op_snapshot().playhead == target);
+        local_test::decode_dispatch_gate_release();
+        local_test::decode_dispatch_gate_arm(false, kRoleNext);
+        bool fresh = false;
+        for (int i = 0; i < 5000; ++i) {
+            if (b->orig.first_missing(target, target + 4800) == target + 4800) {
+                fresh = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(fresh);
+        CHECK(b->op_role() == kRoleCurrent);
+        local_test::decode_dispatch_gate_release();
+        local_test::decode_dispatch_gate_arm(false, kRoleNext);
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+#endif
+}
+
+// W3-G fix6 H2: callback publication must never roll back a generation after a concurrent control update
+// or reservation toggle; the stale snapshot from the publication interval must stay invalid.
+static void test_callback_generation_no_rollback() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    for (int toggle_case = 0; toggle_case < 2; ++toggle_case) {
+        auto sh = std::make_shared<Shared>();
+        Track t(900 + toggle_case, sh, 4096, 0);
+        t.set_role_and_bump(kRoleCurrent);
+        const int64_t target1 = 1000;
+        const int64_t target2 = 2000;
+        const uint64_t expected1 = t.ctrl_request_seek(target1, 1);
+        track_cb_commit_test_arm(true);
+        TrackOpResult cb_res = TrackOpResult::Applied;
+        int64_t cursor = -1;
+        std::thread cb([&] { cb_res = t.cb_apply_seek(1, expected1, target1, &cursor); });
+        const bool cb_paused = track_cb_commit_test_wait_entered(3000);
+        CHECK(cb_paused);
+        const DecodeSnapshot published = t.op_snapshot();
+        CHECK(published.role == kRoleCurrent && published.playhead == target1);
+        track_ctrl_publish_test_arm(true);
+        uint64_t expected2 = 0;
+        std::thread ctrl([&] { expected2 = t.ctrl_request_seek(target2, 2); });
+        const bool ctrl_paused = track_ctrl_publish_test_wait_entered(3000);
+        CHECK(ctrl_paused);
+        if (toggle_case) {
+            const DecodeSnapshot snap = t.op_snapshot();
+            CHECK(snap.gen == published.gen && snap.playhead == target1);
+            CHECK(t.op_reserve_snapshot(snap));  // concurrent reservation toggle during the interval
+        }
+        track_cb_commit_test_release();
+        cb.join();
+        track_cb_commit_test_arm(false);
+        CHECK(cb_res == TrackOpResult::Skipped);
+        CHECK(cursor == -1);
+        // Externally observable generation must not regress to the pre-callback token.
+        CHECK(t.op_generation() == published.gen);
+        CHECK(t.op_snapshot().playhead == target1);
+        track_ctrl_publish_test_release();
+        ctrl.join();
+        track_ctrl_publish_test_arm(false);
+        (void)expected2;
+        CHECK(t.op_role() == kRoleCurrent);
+        CHECK(t.op_snapshot().playhead == target2);
+        CHECK(t.op_generation() > published.gen);
+        CHECK(!t.op_matches(published));
+        CHECK(!t.op_reserve_snapshot(published));
+        sh->retirer.collect(~0ull, true);
+    }
+    track_cb_commit_test_release();
+    track_cb_commit_test_arm(false);
+    track_ctrl_publish_test_release();
+    track_ctrl_publish_test_arm(false);
+#endif
+}
+
+// W3-G fix6 H6: a stopped-device seek must use the writer-lock-protected readiness query (never the
+// lock-free callback pointer dereference whose page can be reclaimed immediately while idle).
+static void test_stopped_seek_readiness_query() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    const int64_t frames = 48000 * 4;
+    std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2, 0);
+    fill_tone_pcm(pcm, frames, 440.0, 8000.0, 48000);
+    Engine e(48000, 0);
+    e.test_set_auto_housekeeping(false);
+    auto t = make_pcm_track(e, pcm, frames);
+    CHECK(e.set_track(t, 0) == XC_OK);
+    CHECK(e.play(0) == XC_OK);
+    std::vector<float> out(2 * 960, 0.f);
+    for (int i = 0; i < 4; ++i) e.render(out.data(), 960);
+    xc_engine_status st{};
+    e.status(&st);
+    CHECK(st.state == XC_PLAYING && st.buffering == 0);
+    CHECK(e.stop() == XC_OK);
+    const int64_t target = 2 * 48000;
+    pcmstore_test_ready_run_gate_arm(true);
+    std::atomic<bool> seek_done{false};
+    int seek_rc = XC_ERR_STATE;
+    std::thread seeker([&] {
+        seek_rc = e.seek(target);
+        seek_done.store(true, std::memory_order_release);
+    });
+    bool gate_entered = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!seek_done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        if (pcmstore_test_ready_run_gate_entered()) {
+            gate_entered = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (gate_entered) pcmstore_test_ready_run_gate_release();
+    seeker.join();
+    pcmstore_test_ready_run_gate_release();
+    pcmstore_test_ready_run_gate_arm(false);
+    CHECK(!gate_entered);  // stopped control path never entered the lock-free ready_run dereference
+    CHECK(seek_rc == XC_OK);
+    e.status(&st);
+    CHECK(st.cursor == target);
+    CHECK(t->op_snapshot().playhead == target);
+    e.set_track(nullptr, 0);
 #endif
 }
 
@@ -7610,6 +7816,8 @@ int main() {
     std::printf("RUN test_next_eviction_completion_gate\n"); std::fflush(stdout); test_next_eviction_completion_gate();
     std::printf("RUN test_sparse_next_eviction_snapshot\n"); std::fflush(stdout); test_sparse_next_eviction_snapshot();
     std::printf("RUN test_queued_seek_assignment_identity\n"); std::fflush(stdout); test_queued_seek_assignment_identity();
+    std::printf("RUN test_callback_generation_no_rollback\n"); std::fflush(stdout); test_callback_generation_no_rollback();
+    std::printf("RUN test_stopped_seek_readiness_query\n"); std::fflush(stdout); test_stopped_seek_readiness_query();
     std::printf("RUN test_pcm_readiness_page_replacement\n"); std::fflush(stdout); test_pcm_readiness_page_replacement();
     std::printf("RUN test_resampler_evidence\n"); std::fflush(stdout); test_resampler_evidence();
     std::printf("RUN test_mp4_progressive_ranges\n"); std::fflush(stdout); test_mp4_progressive_ranges();

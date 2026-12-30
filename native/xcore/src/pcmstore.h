@@ -29,6 +29,12 @@ void pcmstore_test_read_ready_gate_arm(bool on);
 bool pcmstore_test_read_ready_gate_wait_entered(int timeout_ms);
 void pcmstore_test_read_ready_gate_release();
 bool pcmstore_test_read_ready_gate_entered();
+// Deterministic pause point in lock-free ready_run() after loading a page pointer and before reading its
+// readiness mask, used to prove the stopped-device control path uses the writer-lock-protected query.
+void pcmstore_test_ready_run_gate_arm(bool on);
+bool pcmstore_test_ready_run_gate_wait_entered(int timeout_ms);
+void pcmstore_test_ready_run_gate_release();
+bool pcmstore_test_ready_run_gate_entered();
 #endif
 
 // Defers frees until the audio callback can no longer hold a pointer to the memory.
@@ -142,6 +148,9 @@ public:
     // ---- audio callback (lock-free) ----
     // Number of contiguous ready frames starting at pos, up to max.
     int64_t ready_run(int64_t pos, int64_t max) const;
+    // Writer-lock-protected readiness query for the stopped-device control path: page retirement/collection
+    // may free pages immediately when no callback is active, so the pointer must stay owned under wmu_.
+    int64_t ready_run_locked(int64_t pos, int64_t max) const;
     // Copies frames (all must be ready) into dst (interleaved stereo).
     void read(int64_t pos, int64_t frames, int16_t* dst) const;
     struct Page;  // internal immutable PCM page instance (published atomically with per-page readiness)
@@ -155,6 +164,7 @@ private:
     bool write_locked(int64_t start, const int16_t* pcm, int64_t frames);
     void update_blocks(int64_t a, int64_t b);  // writer lock held
     int64_t read_ready_impl(int64_t pos, int64_t max, int16_t* dst, bool gate) const;
+    int64_t ready_run_impl(int64_t pos, int64_t max, bool gate) const;
 
     std::atomic<bool> inited_{false};
     int64_t capacity_ = 0;
@@ -162,7 +172,7 @@ private:
     size_t pages_n_ = 0;
     std::unique_ptr<std::atomic<Page*>[]> pages_;
     size_t blocks_n_ = 0;
-    std::mutex wmu_;
+    mutable std::mutex wmu_;
     IntervalSet written_;
     std::atomic<int64_t> bytes_{0};
 };

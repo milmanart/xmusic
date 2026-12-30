@@ -166,6 +166,8 @@ int64_t vorbis_reads();
 int64_t ogg_pages_loaded();
 int64_t stale_discards();
 int64_t miniaudio_hidden_failures();
+void count_track_destroy_started();
+int64_t tracks_destroy_started();
 void count_track_destroyed();
 int64_t tracks_destroyed();
 void prepare_gate_arm(bool on);

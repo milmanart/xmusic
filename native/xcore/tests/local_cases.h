@@ -2957,13 +2957,30 @@ static void test_ogg_vorbis_gate() {
                                                static_cast<int64_t>(vlong.size()), kDecoderOggVorbis);
             const bool open_blocked = local_test::vorbis_open_gate_wait_entered(5000);
             CHECK(open_blocked);
-            // Pause current dispatch until the next open is already blocked, then let current seek/decode run.
+            // Pause current dispatch until the next open is already blocked, assign the next slot, detach it
+            // and release the caller's reference while the open is still blocked. Retiring the track must not
+            // block the current decoder worker joining its preparation thread.
             local_test::decode_dispatch_gate_arm(true, kRoleCurrent);
             CHECK(e.set_track(cur, target) == XC_OK);
             CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
             CHECK(local_test::vorbis_open_gate_entered());
+            const int64_t destroy_started_before = local_test::tracks_destroy_started();
+            CHECK(e.set_next(nxt) == XC_OK);
+            CHECK(e.set_next(nullptr) == XC_OK);
+            std::weak_ptr<Track> wnxt = nxt;
+            nxt.reset();
             local_test::decode_dispatch_gate_release();
             local_test::decode_dispatch_gate_arm(false, kRoleCurrent);
+            bool destroy_started = false;
+            for (int i = 0; i < 5000; ++i) {
+                if (local_test::tracks_destroy_started() > destroy_started_before) {
+                    destroy_started = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(destroy_started);  // destructor is now blocked joining the still-open prep worker
+            CHECK(local_test::vorbis_open_gate_entered());
             bool fresh = false;
             for (int i = 0; i < 5000 && open_blocked; ++i) {
                 if (cur->orig.first_missing(target, target + 200) == target + 200) {
@@ -2972,21 +2989,20 @@ static void test_ogg_vorbis_gate() {
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            CHECK(fresh);  // fresh current PCM appeared while next open remained blocked
+            CHECK(fresh);  // fresh current PCM appeared while next open/destruction remained blocked
             CHECK(local_test::vorbis_open_gate_entered());
+            const int64_t destroyed_before_release = local_test::tracks_destroyed();
             local_test::vorbis_open_gate_release();
             local_test::vorbis_open_gate_arm(false);
-            xc_track_info ni{};
-            bool next_ready = false;
-            for (int i = 0; i < 15000; ++i) {
-                nxt->info(&ni);
-                if (ni.header_ready || ni.error != 0) {
-                    next_ready = true;
+            bool next_destroyed = false;
+            for (int i = 0; i < 5000; ++i) {
+                if (local_test::tracks_destroyed() > destroyed_before_release && wnxt.expired()) {
+                    next_destroyed = true;
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            CHECK(next_ready && ni.header_ready == 1 && ni.error == 0);
+            CHECK(next_destroyed);
             cur->info(&ci);
             CHECK(ci.error == 0);
             e.stop();
@@ -4074,6 +4090,7 @@ static void test_local_handoff_and_delete() {
             CHECK(pipe.ok);
             if (!pipe.ok) continue;
             local_test::reset_stats();
+            const int64_t destroyed_before = local_test::tracks_destroyed();
             if (!next_role) {
                 xc_engine* xe = xc_engine_create(48000, 0);
                 CHECK(xe != nullptr);
@@ -4108,6 +4125,17 @@ static void test_local_handoff_and_delete() {
                     CHECK(gate_cleared);
                     CHECK(teardown_ms < 1500);
                     xc_track_release(bt);
+                    // Wait until engine retirement actually destroys the track (triggering its deferred reader
+                    // close request) instead of inferring that from a fixed sleep.
+                    bool destroyed = false;
+                    for (int i = 0; i < 5000; ++i) {
+                        if (local_test::tracks_destroyed() > destroyed_before) {
+                            destroyed = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    CHECK(destroyed);
                     // Kernel completion is still outstanding (no CancelIoEx): the reader/handle stay retained.
                     CHECK(local_test::active_readers() == 1);
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -4161,6 +4189,17 @@ static void test_local_handoff_and_delete() {
                 CHECK(gate_cleared);
                 CHECK(teardown_ms < 1500);
                 nt.reset();  // deferred CloseHandle until the delayed completion is reaped
+                // Wait for the engine-retired track destructor acknowledgement before asserting retention:
+                // engine-held references can otherwise independently keep active_readers() at one.
+                bool destroyed = false;
+                for (int i = 0; i < 5000; ++i) {
+                    if (local_test::tracks_destroyed() > destroyed_before) {
+                        destroyed = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(destroyed);
                 CHECK(local_test::active_readers() == 1);
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 CHECK(local_test::active_readers() == 1);

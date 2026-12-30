@@ -173,6 +173,7 @@ struct Command {
     Track* track = nullptr;
     int64_t value = 0;
     uint64_t seq = 0;  // ordered control-command identity (Engine mu_ serialized, strictly increasing)
+    uint64_t expected_token = 0;  // control-published packed token this command must validate before commit
 };
 
 // Base WASAPI latency from the device's own measurements (before EQ pipeline + group delay):
@@ -325,7 +326,9 @@ private:
     void watchdog_reset_locked();
     void terminal_pause_locked(int err);  // device must already be stopped (exclusive cb_/event ownership)
     int send_locked(const Command& c);
-    bool apply(const Command& c);      // callback thread (lock-free bounded), or control thread while stopped
+    bool apply(const Command& c, bool callback_context);  // callback (lock-free bounded) or stopped control path
+    void cleanup_main();
+    void defer_track_release(std::shared_ptr<Track> sp);
     void apply_blocking(const Command& c);
     uint64_t next_cmd_seq_locked() { return ++cmd_seq_; }
     void publish(uint64_t applied_delta = 0);  // same threads as apply()
@@ -361,7 +364,6 @@ private:
     std::atomic<bool> stopping_{false};  // deliberate stop_locked: suppress "stopped" device notifications
     bool user_stopped_ = false;
     std::vector<std::shared_ptr<Track>> held_;
-    std::vector<std::shared_ptr<Track>> garbage_;  // retired tracks destroyed outside mu_
     int64_t idle_since_ms_ = 0;
 
     // Silent-callback watchdog (R2): remembers the last callback progress generation and reopens a frozen
@@ -453,6 +455,11 @@ private:
 
     std::thread dec_thread_;
     std::thread next_dec_thread_;
+    std::thread cleanup_thread_;
+    std::mutex cleanup_mu_;
+    std::condition_variable cleanup_cv_;
+    std::vector<std::shared_ptr<Track>> cleanup_tracks_;
+    bool cleanup_stop_ = false;
     std::mutex dec_mu_;
     std::condition_variable dec_cv_;
     std::atomic<uint64_t> dec_wake_seq_{0};

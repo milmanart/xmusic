@@ -58,6 +58,20 @@ void track_op_commit_test_reach();
 // Arm a one-shot invalidation after the Nth AAC access unit is consumed and before its PCM publication,
 // exercising the stale-publication continuation reset path (Windows MF regression).
 void track_test_invalidate_after_decoded_aus(int count);
+// Stale-publication / continuation-reset observability for the injected AAC generation-change regression.
+void track_test_reset_aac_observability();
+int track_test_stale_pcm_rejects();
+int track_test_stale_aac_resets();
+// Deterministic pause points in the callback command path: after token publication and before control-sequence
+// revalidation, and inside a control mutation after sequence publication and before token mutation.
+void track_cb_commit_test_arm(bool on);
+bool track_cb_commit_test_wait_entered(int timeout_ms);
+void track_cb_commit_test_release();
+void track_cb_commit_test_reach();
+void track_ctrl_publish_test_arm(bool on);
+bool track_ctrl_publish_test_wait_entered(int timeout_ms);
+void track_ctrl_publish_test_release();
+void track_ctrl_publish_test_reach();
 #endif
 
 // Result of a callback-side operation-state mutation. Retry means the bounded atomic sequence could not
@@ -100,24 +114,36 @@ public:
     // token: snapshots never mix fields and writers never take a lock. Publication/eviction validate and
     // reserve the same token.
     uint64_t op_generation() const;
+    uint64_t op_token() const;
     int op_role() const;
+    int64_t op_position() const;
+    bool op_pending() const;
+    uint64_t ctrl_owner_seq() const { return ctrl_seq_.load(std::memory_order_acquire); }
     DecodeSnapshot op_snapshot() const;
     // Direct lock-free mutators retained for host/tests (no command ordering identity).
     void bump_op_generation();
     void set_role_and_bump(int new_role);
     void set_role_position_and_bump(int new_role, int64_t position);
     // ---- control-side ordered mutations (Engine mu_ held, seq strictly increasing) ----
-    void ctrl_bump_op_generation(uint64_t seq);
-    void ctrl_set_role_position_and_bump(int new_role, int64_t position, uint64_t seq);
-    void ctrl_request_seek(int64_t position, uint64_t seq);
+    // Cancellation-only generation invalidation never advances ctrl_seq_ (it cancels in-flight worker
+    // snapshots without superseding a queued semantic command).
+    void ctrl_bump_op_generation();
+    // Semantic control mutations publish the command seq first and return the exact token they published so
+    // callback commands can validate ownership against their expected token.
+    uint64_t ctrl_clear_role(int expected_role, uint64_t seq);
+    uint64_t ctrl_set_role_position_and_bump(int new_role, int64_t position, uint64_t seq);
+    uint64_t ctrl_request_seek(int64_t position, uint64_t seq);
     // ---- callback-side command application (lock-free, bounded CAS; never blocks) ----
-    TrackOpResult cb_clear_role(int new_role, uint64_t cmd_seq) noexcept;
-    TrackOpResult cb_bump_generation(uint64_t cmd_seq) noexcept;
-    TrackOpResult cb_set_role_position(int new_role, int64_t position, uint64_t cmd_seq) noexcept;
-    TrackOpResult cb_assign_current(uint64_t cmd_seq, int64_t fallback, int64_t* cursor_out) noexcept;
-    TrackOpResult cb_apply_seek(uint64_t cmd_seq, int64_t target, int64_t* cursor_out) noexcept;
-    TrackOpResult cb_promote_current(int64_t* cursor_out) noexcept;
-    TrackOpResult cb_detach_promoted() noexcept;
+    TrackOpResult cb_clear_role(int expected_role, int new_role, uint64_t cmd_seq) noexcept;
+    TrackOpResult cb_set_role_position(int new_role, int64_t position, uint64_t cmd_seq,
+                                       uint64_t expected_token) noexcept;
+    TrackOpResult cb_assign_current(uint64_t cmd_seq, uint64_t expected_token, int64_t fallback,
+                                    int64_t* cursor_out) noexcept;
+    TrackOpResult cb_apply_seek(uint64_t cmd_seq, uint64_t expected_token, int64_t target,
+                                int64_t* cursor_out) noexcept;
+    TrackOpResult cb_promote_current(bool inherit_pending, int64_t inherit_pos, uint64_t inherit_seq,
+                                     int64_t* cursor_out) noexcept;
+    TrackOpResult cb_detach_promoted(uint64_t expected_gen) noexcept;
     // Callback progress publication: lock-free CAS succeeds only when no pending request exists and the
     // track's generation still matches the generation captured when this render began.
     bool update_render_progress(uint64_t expected_gen, int64_t cursor) noexcept;
@@ -168,7 +194,9 @@ public:
     // ---- shared with the audio callback ----
     std::atomic<bool> ready{false};        // header parsed, stores initialized
     std::atomic<int64_t> end_samples{0};   // estimate until the last packet is decoded, then exact
-    std::atomic<int64_t> playhead{0};      // mirrored request/progress position for fetch/info (packed token is authoritative)
+    // Legacy requested-position mirror; production fetch/retention/progress paths read the packed token
+    // position directly (op_position()) so a late callback mirror store can never mask a newer seek.
+    std::atomic<int64_t> playhead{0};
     PcmStore orig;
     PcmStore inst;
     PcmStore host_inst;
@@ -245,6 +273,7 @@ private:
     int64_t aac_au_src_pos_ = -1;
     int64_t aac_next_out48_ = -1;   // next track-timeline frame after the last decoder output chunk
     int64_t aac_discard_below_ = 0; // preroll discard boundary on the track timeline
+    bool aac_stale_reset_pending_ = false; // stale AAC publication requires a continuation reset
     std::vector<uint8_t> aac_au_bytes_;
     std::vector<int16_t> aac_pcm_chunk_;
 
