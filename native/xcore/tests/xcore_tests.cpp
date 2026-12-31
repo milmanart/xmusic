@@ -15955,6 +15955,89 @@ static void test_cleanup_destructor_final_drain_alloc_failure() {
 #endif
 }
 
+// Astra M7: the handoff fallback storage must be reusable across more than kHandoffParkedSlots (16)
+// last-reference allocation failures in one engine. The cleanup worker drains parked references so each weak
+// reference expires without decoder-thread destruction, slots are recycled for subsequent failures, and
+// shutdown remains bounded.
+static void test_cleanup_handoff_alloc_failure_many_tracks() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    track_test_reset_decoder_destroy_count();
+    retirer_test_fail_batch_alloc(0);
+    engine_test_fail_handoff_node_alloc(0);
+    engine_test_reset_handoff_node_alloc_failures();
+    Engine* e = new Engine(48000, 0);
+    constexpr int kTrackCount = 20;  // strictly more than kHandoffParkedSlots (16)
+    std::vector<std::weak_ptr<Track>> weaks;
+    weaks.reserve(kTrackCount);
+    engine_test_fail_handoff_node_alloc(1000000);
+    bool setup_ok = true;
+    for (int i = 0; i < kTrackCount && setup_ok; ++i) {
+        auto t = std::make_shared<Track>(e->next_track_id(), e->shared(), 1, 0);
+        t->ready.store(false, std::memory_order_release);
+        std::weak_ptr<Track> wt = t;
+        e->test_worker_gate_arm(true);
+        CHECK(e->set_next(t) == XC_OK);
+        t.reset();  // held_ and the paused next-decoder snapshot retain it
+        const bool worker_entered = e->test_wait_worker_gate_entered(3000);
+        CHECK(worker_entered);
+        e->test_housekeeping_gate_arm(true);
+        CHECK(e->set_next(nullptr) == XC_OK);
+        const bool hk_entered = e->test_housekeeping_gate_wait_entered(5000);
+        CHECK(hk_entered);
+        if (!worker_entered || !hk_entered) {
+            e->test_housekeeping_gate_arm(false);
+            e->test_housekeeping_gate_release();
+            e->test_worker_gate_arm(false);
+            setup_ok = false;
+            break;
+        }
+        e->shared()->retirer.collect(&e->shared()->gen);
+        CHECK(e->test_wait_cleanup_idle(3000));
+        e->test_housekeeping_gate_release();
+        e->test_housekeeping_gate_arm(false);
+        bool only_worker = false;
+        for (int k = 0; k < 5000 && !only_worker; ++k) {
+            if (wt.use_count() == 1 && e->test_wait_cleanup_idle(100)) only_worker = true;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(only_worker);
+        CHECK(!wt.expired());
+        if (!only_worker) {
+            e->test_worker_gate_arm(false);
+            setup_ok = false;
+            break;
+        }
+        e->test_worker_gate_arm(false);  // resume the next decoder into the failing handoff
+        bool expired = false;
+        for (int k = 0; k < 5000 && !expired; ++k) {
+            if (wt.expired() && e->test_wait_cleanup_idle(100)) expired = true;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(expired);
+        CHECK(track_test_decoder_destroy_count() == 0);
+        weaks.push_back(wt);
+        if (!expired) {
+            setup_ok = false;
+            break;
+        }
+    }
+    CHECK(setup_ok);
+    CHECK(static_cast<int>(weaks.size()) == kTrackCount);
+    // Every track exhausted the 64-attempt handoff allocation budget, including tracks past slot 16.
+    CHECK(engine_test_handoff_node_alloc_failures() >= kTrackCount * 64);
+    for (const auto& wt : weaks) CHECK(wt.expired());
+    const auto t0 = std::chrono::steady_clock::now();
+    delete e;
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    engine_test_fail_handoff_node_alloc(0);
+    CHECK(elapsed_ms < 5000);
+    for (const auto& wt : weaks) CHECK(wt.expired());
+    CHECK(track_test_decoder_destroy_count() == 0);
+#endif
+}
+
 // Astra third-final M7: persistent handoff cleanup-node allocation failure must not spin decoder workers
 // during Engine joins; the reference is parked in preallocated fallback storage, shutdown stays bounded
 // and the track expires when the control thread clears it.
@@ -16247,6 +16330,7 @@ int main() {
     std::printf("RUN test_cleanup_worker_collect_alloc_failure\n"); std::fflush(stdout); test_cleanup_worker_collect_alloc_failure();
     std::printf("RUN test_cleanup_destructor_final_drain_alloc_failure\n"); std::fflush(stdout); test_cleanup_destructor_final_drain_alloc_failure();
     std::printf("RUN test_cleanup_handoff_alloc_failure_shutdown\n"); std::fflush(stdout); test_cleanup_handoff_alloc_failure_shutdown();
+    std::printf("RUN test_cleanup_handoff_alloc_failure_many_tracks\n"); std::fflush(stdout); test_cleanup_handoff_alloc_failure_many_tracks();
     std::printf("RUN test_pcm_reclaim_callback_sync\n"); std::fflush(stdout); test_pcm_reclaim_callback_sync();
     std::printf("RUN test_track_cancel_generation_reorder\n"); std::fflush(stdout); test_track_cancel_generation_reorder();
     std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();

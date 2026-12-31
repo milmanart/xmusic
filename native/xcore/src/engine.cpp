@@ -263,14 +263,14 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
         }
         test_mixer_gate_cv_.notify_all();
 #endif
+        if (dec_thread_.joinable()) dec_thread_.join();
+        if (next_dec_thread_.joinable()) next_dec_thread_.join();
+        if (eq_thread_.joinable()) eq_thread_.join();
         {
             std::lock_guard<std::mutex> lk(cleanup_mu_);
             cleanup_stop_ = true;
         }
         cleanup_cv_.notify_all();
-        if (dec_thread_.joinable()) dec_thread_.join();
-        if (next_dec_thread_.joinable()) next_dec_thread_.join();
-        if (eq_thread_.joinable()) eq_thread_.join();
         if (cleanup_thread_.joinable()) cleanup_thread_.join();
         sh_->set_wake(nullptr);
         throw;
@@ -280,12 +280,29 @@ Engine::Engine(int32_t sample_rate, int32_t period_ms)
 void Engine::cleanup_main() {
     for (;;) {
         CleanupNode* list = nullptr;
+        std::shared_ptr<Track> parked[kHandoffParkedSlots];
+        bool any_parked = false;
         {
             std::unique_lock<std::mutex> lk(cleanup_mu_);
-            cleanup_cv_.wait(lk, [this] { return cleanup_stop_ || cleanup_head_ != nullptr; });
+            cleanup_cv_.wait(lk, [this] {
+                if (cleanup_stop_ || cleanup_head_ != nullptr) return true;
+                for (const auto& p : handoff_parked_) {
+                    if (p) return true;
+                }
+                return false;
+            });
             list = cleanup_head_;
             cleanup_head_ = cleanup_tail_ = nullptr;
-            if (!list && cleanup_stop_) {
+            // Reclaim any emergency handoff slots so the preallocated storage is reusable for more than
+            // kHandoffParkedSlots failures over the engine lifetime. Moving shared_ptr values is allocation-free;
+            // the references are dropped below on the cleanup worker, never on a decoder worker.
+            for (size_t i = 0; i < kHandoffParkedSlots; ++i) {
+                if (handoff_parked_[i]) {
+                    parked[i] = std::move(handoff_parked_[i]);
+                    any_parked = true;
+                }
+            }
+            if (!list && !any_parked && cleanup_stop_) {
                 cleanup_cv_.notify_all();
                 break;
             }
@@ -298,6 +315,7 @@ void Engine::cleanup_main() {
             track.reset();  // potentially blocking Track/join work stays on the cleanup worker
             list = next;
         }
+        for (auto& track : parked) track.reset();
         {
             std::lock_guard<std::mutex> lk(cleanup_mu_);
             cleanup_busy_ = false;
@@ -418,9 +436,12 @@ Engine::~Engine() {
     }
     cleanup_cv_.notify_all();
     if (cleanup_thread_.joinable()) cleanup_thread_.join();
-    // Destroy parked handoff fallbacks and tracks (which join their cancellable preparation workers) on
-    // the control thread, outside the control mutex.
-    for (auto& parked : handoff_parked_) parked.reset();
+    // Destroy any remaining parked handoff fallbacks and tracks (which join their cancellable preparation
+    // workers) on the control thread, outside the control mutex; the cleanup worker already drained them.
+    {
+        std::lock_guard<std::mutex> lk(cleanup_mu_);
+        for (auto& parked : handoff_parked_) parked.reset();
+    }
     drop_held.clear();
     if (ctx_inited_) {
         ma_context_uninit(&ctx_);
@@ -2280,17 +2301,44 @@ void Engine::handoff_decoder_tracks(std::vector<std::shared_ptr<Track>>& tracks)
             break;
         }
         if (!handled && t) {
-            // Preallocated fallback storage; lk is held and no allocation can fail here.
-            for (auto& parked : handoff_parked_) {
-                if (!parked) {
-                    parked = std::move(t);
-                    handled = true;
-                    break;
+            // Reusable preallocated emergency storage drained by the cleanup worker. No allocation can fail
+            // here; if all slots are momentarily occupied by an in-progress cleanup drain, release mu_ and
+            // wait for a recycled slot so more than kHandoffParkedSlots failures are still handed off safely.
+            for (;;) {
+                bool parked_now = false;
+                {
+                    std::unique_lock<std::mutex> clk(cleanup_mu_);
+                    for (auto& parked : handoff_parked_) {
+                        if (!parked) {
+                            parked = std::move(t);
+                            parked_now = true;
+                            handled = true;
+                            break;
+                        }
+                    }
+                    if (parked_now) {
+                        clk.unlock();
+                        cleanup_cv_.notify_one();
+                        break;
+                    }
+                    if (cleanup_stop_) break;  // cleanup stays alive through decoder joins
                 }
+                lk.unlock();
+                {
+                    std::unique_lock<std::mutex> clk(cleanup_mu_);
+                    cleanup_cv_.wait(clk, [this] {
+                        if (cleanup_stop_) return true;
+                        for (const auto& parked : handoff_parked_) {
+                            if (!parked) return true;
+                        }
+                        return false;
+                    });
+                }
+                lk.lock();
             }
         }
     }
-    tracks.clear();  // remaining refs are either owned by held_ or parked in preallocated fallback slots
+    tracks.clear();  // remaining refs are either owned by held_ or parked in cleanup-drained fallback slots
 }
 
 void Engine::decoder_main() { decoder_main_worker(false); }
@@ -2503,7 +2551,11 @@ bool Engine::test_wait_worker_passes(uint64_t target, int timeout_ms) {
 bool Engine::test_wait_cleanup_idle(int timeout_ms) {
     std::unique_lock<std::mutex> lk(cleanup_mu_);
     return cleanup_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {
-        return cleanup_head_ == nullptr && !cleanup_busy_;
+        if (cleanup_head_ != nullptr || cleanup_busy_) return false;
+        for (const auto& parked : handoff_parked_) {
+            if (parked) return false;
+        }
+        return true;
     });
 }
 
