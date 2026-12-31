@@ -32,6 +32,7 @@ import win.milmanart.xmusic.app.personalization.PREFS_PENDING_CLEAR_OWNER_BROKER
 import win.milmanart.xmusic.app.personalization.PrefsMetadataBackend
 import win.milmanart.xmusic.app.personalization.PrefsMetadataTx
 import win.milmanart.xmusic.app.personalization.SessionPrefsTransactions
+import win.milmanart.xmusic.connect.CONNECT_SIGNOUT_PENDING_KEY_PREFIX
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.personalization.AccountPreferenceState
 import win.milmanart.xmusic.personalization.AnalyticsEvent
@@ -1531,5 +1532,33 @@ class SessionPrefsSyncTest {
         assertEquals(listOf("B:analytics.clear", "B:prefs.clear"), broker.calls)
         assertTrue(store.events.isEmpty())
         assertEquals(null, store.analyticsCursorForSession("B", "broker-B") { true })
+    }
+
+    @Test
+    fun ownerOnlySignOutMarkerCountsAsPendingAndSuppressesLegacyConnectMigrationGate() {
+        val prefs = MapPrefs()
+        val scopedKey = "$CONNECT_SIGNOUT_PENDING_KEY_PREFIX.0123456789abcdef0123456789abcdef"
+        assertFalse(connectSignOutPendingPresent(prefs, scopedKey))
+        assertFalse(connectSignOutPendingPresent(prefs, CONNECT_SIGNOUT_PENDING_KEY_PREFIX))
+
+        // An interrupted owner-only write (no "1" marker) must still fail closed for migration.
+        prefs.put("$scopedKey.owner", "v1:none:0")
+        assertTrue(
+            connectSignOutPendingPresent(prefs, scopedKey),
+            "scoped owner-only marker must suppress legacy credential migration",
+        )
+        prefs.put("$scopedKey.owner", null)
+        assertFalse(connectSignOutPendingPresent(prefs, scopedKey))
+
+        prefs.put("$scopedKey", "1")
+        assertTrue(connectSignOutPendingPresent(prefs, scopedKey))
+        prefs.put("$scopedKey", null)
+        assertFalse(connectSignOutPendingPresent(prefs, scopedKey))
+
+        prefs.put("${CONNECT_SIGNOUT_PENDING_KEY_PREFIX}.owner", "v1:none:0")
+        assertTrue(
+            connectSignOutPendingPresent(prefs, CONNECT_SIGNOUT_PENDING_KEY_PREFIX),
+            "legacy global owner-only marker must also suppress migration",
+        )
     }
 }

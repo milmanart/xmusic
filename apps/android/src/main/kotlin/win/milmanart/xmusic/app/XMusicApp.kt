@@ -208,6 +208,13 @@ internal fun encodeBrokerOwnerId(endpointId: String?, endpointUrl: String?): Str
 }
 
 /**
+ * True while either the legacy `"1"` pending sign-out marker or its newer owner metadata companion (`"$key.owner"`)
+ * exists. An interrupted owner-only write must still fail closed and suppress legacy credential migration.
+ */
+internal fun connectSignOutPendingPresent(prefs: Prefs, key: String): Boolean =
+    prefs.get(key) == "1" || prefs.get("$key.owner") != null
+
+/**
  * Exact authenticated session captured when a preference/analytics operation is accepted. Every RPC on this
  * channel targets that ticket's client/socket; [isCurrent] drives ownership checks before durable mutations.
  */
@@ -1774,8 +1781,8 @@ class XMusicApp : Application() {
                 }
             }
         }
-        val markerPresent = prefs.get(scopedMarkerKey) == "1"
-        val legacyGlobalPending = prefs.get(pendingPrefix) == "1"
+        val markerPresent = connectSignOutPendingPresent(prefs, scopedMarkerKey)
+        val legacyGlobalPending = connectSignOutPendingPresent(prefs, pendingPrefix)
         // Legacy unscoped credentials carry no trusted broker provenance by default; the scoped store migrates
         // only when the blob itself names this exact endpoint, otherwise it quarantines/invalidates it.
         val allowLegacyMigration = endpointId != null && !markerPresent && !legacyGlobalPending
