@@ -1218,16 +1218,18 @@ class DesktopFolderImportTest {
                             store.closeAndJoin(5_000L)
                         }
                         release.countDown()
-                        withTimeout(10_000L) { closing.await() }
-                        grantJob.join()
-                        withdrawJob.join()
+                        assertTrue(withTimeout(10_000L) { closing.await() }, "$mode: closeAndJoin must complete cleanly")
+                        withTimeout(10_000L) {
+                            grantJob.join()
+                            withdrawJob.join()
+                        }
                     }
                     else -> {
                         val missing = profile.resolve("missing-replacement-root")
                         val replacement = store.selectMusicFolder(missing, expectedGeneration = gen)
                         release.countDown()
-                        replacement?.join()
-                        store.awaitIdle()
+                        withTimeout(10_000L) { replacement?.join() }
+                        withTimeout(10_000L) { store.awaitIdle() }
                     }
                 }
                 assertTrue(releaseReturnedTrue.get(), "$mode: temp-sync gate must be released by countDown, not timeout")

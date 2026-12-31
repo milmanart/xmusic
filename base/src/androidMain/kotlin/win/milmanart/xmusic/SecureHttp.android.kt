@@ -11,7 +11,7 @@ private val androidNoRedirectClient by lazy {
             config {
                 connectTimeout(10, TimeUnit.SECONDS)
                 readTimeout(20, TimeUnit.SECONDS)
-                retryOnConnectionFailure(true)
+                retryOnConnectionFailure(false)
                 followRedirects(false)
                 followSslRedirects(false)
             }

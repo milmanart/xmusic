@@ -456,4 +456,98 @@ class InnerTubeSessionBoundaryTest {
             safe.close()
         }
     }
+
+    @Test
+    fun authenticated401WithRealSessionClearStopsSubsequentRequestsAndNeverReusesOldHeaders() = runBlocking {
+        data class SeenPlayer(val cookie: String?, val authorization: String?)
+        val seenPlayers = ArrayList<SeenPlayer>()
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            when {
+                path == "/iframe_api" -> respond(
+                    "www.youtube.com/s/player/abc123DEF45/tv-player-ias.vflset/tv-player-ias.js",
+                    HttpStatusCode.OK,
+                )
+                path.startsWith("/s/player/") -> respond("signatureTimestamp: 20000;", HttpStatusCode.OK)
+                path.endsWith("/player") -> {
+                    seenPlayers += SeenPlayer(
+                        request.headers[HttpHeaders.Cookie],
+                        request.headers[HttpHeaders.Authorization],
+                    )
+                    respond("", HttpStatusCode.Unauthorized)
+                }
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders())
+            }
+        }
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http, null, FakeSolver(), httpNoRedirect = http)
+            yt.setCookie("SAPISID=old-sid; __Secure-3PAPISID=old-psid")
+            yt.onUnauthorizedForGeneration = { generation ->
+                if (yt.catalogGeneration == generation) yt.setCookie(null)
+            }
+            assertTrue(runCatching { yt.stream("vid401Real1", Quality.HIGH, AudioTier.HIGH) }.isFailure)
+            assertEquals(1, seenPlayers.size, "401 must stop before any further authenticated player request")
+            assertTrue(seenPlayers.single().cookie?.contains("old-sid") == true)
+            assertNotNull(seenPlayers.single().authorization)
+            assertFalse(yt.signedIn.value, "real callback must clear the session")
+            assertTrue(
+                seenPlayers.all { it.cookie?.contains("old-sid") == true },
+                "invalidated credentials must not be reused by a fallback client",
+            )
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun stale401AcrossReplacementLoginCannotClearNewerSession() = runBlocking {
+        val oldStarted = CompletableDeferred<Unit>()
+        val releaseOld = CompletableDeferred<Unit>()
+        val seenCookies = ArrayList<String?>()
+        var calls = 0
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            when {
+                path.endsWith("/account/account_menu") -> {
+                    calls++
+                    seenCookies += request.headers[HttpHeaders.Cookie]
+                    if (calls == 1) {
+                        oldStarted.complete(Unit)
+                        releaseOld.await()
+                        respond("", HttpStatusCode.Unauthorized)
+                    } else {
+                        respond("{}", HttpStatusCode.OK, jsonHeaders())
+                    }
+                }
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders())
+            }
+        }
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http, null)
+            yt.setCookie("SAPISID=old-sid; __Secure-3PAPISID=old-psid")
+            var staleCallbacks = 0
+            yt.onUnauthorizedForGeneration = { generation ->
+                if (yt.catalogGeneration == generation) {
+                    yt.setCookie(null)
+                } else {
+                    staleCallbacks++
+                }
+            }
+            val oldCall = async { runCatching { yt.accountInfo() } }
+            withTimeout(2_000) { oldStarted.await() }
+            yt.setCookie("SAPISID=new-sid; __Secure-3PAPISID=new-psid")
+            releaseOld.complete(Unit)
+            assertTrue(oldCall.await().isFailure)
+            assertEquals(0, staleCallbacks, "late 401 from replaced session must not invoke the expiry callback")
+            assertTrue(yt.signedIn.value, "newer RAM session must survive old 401")
+            assertTrue(runCatching { yt.accountInfo() }.isSuccess)
+            assertEquals(2, seenCookies.size)
+            assertTrue(seenCookies[1]?.contains("new-sid") == true, "subsequent request must use newer credentials")
+            assertTrue(seenCookies[1]?.contains("old-sid") != true)
+        } finally {
+            http.close()
+        }
+    }
 }

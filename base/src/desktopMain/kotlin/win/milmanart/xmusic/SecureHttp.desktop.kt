@@ -10,7 +10,9 @@ private val desktopNoRedirectClient: HttpClient by lazy {
     val ok = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        // Consent-bound resolver/CDN requests must not follow redirects or retry transport attempts internally;
+        // every attempt is authorized explicitly by the caller. Ordinary Platform.httpClient keeps its behavior.
+        .retryOnConnectionFailure(false)
         .followRedirects(false)
         .followSslRedirects(false)
         .build()

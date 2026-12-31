@@ -4,13 +4,17 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import okhttp3.OkHttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import win.milmanart.xmusic.audio.CachedAudioProbe
+import win.milmanart.xmusic.audio.WEBM_OPUS
 import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.JsChallengeSolver
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.DownloadRepresentationLost
@@ -39,6 +43,16 @@ import kotlin.test.fail
  * outgoing request is rewritten to 127.0.0.1 by an OkHttp interceptor, so the test can never reach the network.
  */
 class DesktopRangeTransferTest {
+    private class FakeSolver : JsChallengeSolver {
+        override suspend fun solve(
+            playerKey: String,
+            getPlayerJs: suspend () -> String,
+            nChallenges: List<String>,
+            sigChallenges: List<String>,
+        ): Pair<Map<String, String>, Map<String, String>> =
+            emptyMap<String, String>() to emptyMap()
+    }
+
     private class RangeHarness(
         playerResponse: (Int) -> String,
         cdn: (HttpExchange, Int, String?) -> Unit,
@@ -50,7 +64,9 @@ class DesktopRangeTransferTest {
         val ranges = Collections.synchronizedList(ArrayList<String?>())
         val requests = Collections.synchronizedList(ArrayList<String>())
         val http: HttpClient
+        val httpNoFollow: HttpClient
         val yt: InnerTube
+        val ytNoFollow: InnerTube
 
         init {
             server.createContext("/") { exchange ->
@@ -87,24 +103,38 @@ class DesktopRangeTransferTest {
             }
             server.start()
             val port = server.address.port
+            fun rewriteChain(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+                val original = chain.request()
+                val rewritten = original.url.newBuilder()
+                    .scheme("http")
+                    .host("127.0.0.1")
+                    .port(port)
+                    .build()
+                return chain.proceed(original.newBuilder().url(rewritten).build())
+            }
             http = HttpClient(OkHttp) {
                 engine {
-                    addInterceptor { chain ->
-                        val original = chain.request()
-                        val rewritten = original.url.newBuilder()
-                            .scheme("http")
-                            .host("127.0.0.1")
-                            .port(port)
-                            .build()
-                        chain.proceed(original.newBuilder().url(rewritten).build())
-                    }
+                    addInterceptor { chain -> rewriteChain(chain) }
                 }
             }
-            yt = InnerTube(http, null, null)
+            val okNoFollow = OkHttpClient.Builder()
+                .addInterceptor { chain -> rewriteChain(chain) }
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(false)
+                .build()
+            httpNoFollow = HttpClient(OkHttp) {
+                engine { preconfigured = okNoFollow }
+                followRedirects = false
+                expectSuccess = false
+            }
+            yt = InnerTube(http, null, FakeSolver())
+            ytNoFollow = InnerTube(http, null, FakeSolver(), httpNoRedirect = httpNoFollow)
         }
 
         override fun close() {
             runCatching { http.close() }
+            runCatching { httpNoFollow.close() }
             runCatching { server.stop(0) }
         }
     }
@@ -365,6 +395,7 @@ class DesktopRangeTransferTest {
     fun withdrawalDuringVisitorBootstrapPreventsPlayerAndCdnRequests() = runBlocking<Unit> {
         val bootstrapStarted = CountDownLatch(1)
         val releaseBootstrap = CountDownLatch(1)
+        val bootstrapReleased = AtomicBoolean(false)
         val authorized = AtomicBoolean(true)
         RangeHarness(
             playerResponse = { error("player must not be requested after bootstrap withdrawal") },
@@ -372,7 +403,7 @@ class DesktopRangeTransferTest {
             other = { exchange, path ->
                 if (path.endsWith("/music/get_search_suggestions")) {
                     bootstrapStarted.countDown()
-                    releaseBootstrap.await(10, TimeUnit.SECONDS)
+                    if (releaseBootstrap.await(10, TimeUnit.SECONDS)) bootstrapReleased.set(true)
                 }
                 serveJson(exchange, """{"responseContext":{"visitorData":"VDtest"}}""")
             },
@@ -391,6 +422,7 @@ class DesktopRangeTransferTest {
                 authorized.set(false)
                 releaseBootstrap.countDown()
                 withTimeout(5_000) { job.join() }
+                assertTrue(bootstrapReleased.get(), "bootstrap gate must be released by countDown, not timeout")
                 assertNull(withTimeout(2_000) { result.await() })
                 assertEquals(0, h.playerCalls.get(), "withdrawal during bootstrap must prevent player requests")
                 assertEquals(0, h.cdnCalls.get(), "withdrawal during bootstrap must prevent CDN requests")
@@ -406,12 +438,13 @@ class DesktopRangeTransferTest {
     fun withdrawalDuringFirstFailedPlayerResponsePreventsClientRetryAndCdnRequests() = runBlocking<Unit> {
         val playerStarted = CountDownLatch(1)
         val releasePlayer = CountDownLatch(1)
+        val playerReleased = AtomicBoolean(false)
         val authorized = AtomicBoolean(true)
         RangeHarness(
             playerResponse = { call ->
                 if (call == 1) {
                     playerStarted.countDown()
-                    releasePlayer.await(10, TimeUnit.SECONDS)
+                    if (releasePlayer.await(10, TimeUnit.SECONDS)) playerReleased.set(true)
                     """{"playabilityStatus":{"status":"ERROR"}}"""
                 } else {
                     error("second player client must not be requested after withdrawal")
@@ -436,6 +469,7 @@ class DesktopRangeTransferTest {
                 authorized.set(false)
                 releasePlayer.countDown()
                 withTimeout(5_000) { job.join() }
+                assertTrue(playerReleased.get(), "player gate must be released by countDown, not timeout")
                 assertNull(withTimeout(2_000) { result.await() })
                 assertEquals(1, h.playerCalls.get(), "withdrawal must prevent retry to the next player client")
                 assertEquals(0, h.cdnCalls.get(), "withdrawal must prevent any CDN request")
@@ -451,13 +485,14 @@ class DesktopRangeTransferTest {
     fun productionAdapterWithdrawalDuringVisitorBootstrapStopsResolverNetwork() = runBlocking<Unit> {
         val bootstrapStarted = CountDownLatch(1)
         val releaseBootstrap = CountDownLatch(1)
+        val bootstrapReleased = AtomicBoolean(false)
         RangeHarness(
             playerResponse = { error("player must not be requested after production withdrawal") },
             cdn = { _, _, _ -> error("CDN must not be requested after production withdrawal") },
             other = { exchange, path ->
                 if (path.endsWith("/music/get_search_suggestions")) {
                     bootstrapStarted.countDown()
-                    releaseBootstrap.await(10, TimeUnit.SECONDS)
+                    if (releaseBootstrap.await(10, TimeUnit.SECONDS)) bootstrapReleased.set(true)
                 }
                 serveJson(exchange, """{"responseContext":{"visitorData":"VDtest"}}""")
             },
@@ -490,6 +525,7 @@ class DesktopRangeTransferTest {
                 store.setFolderNetworkFallback(false)
                 releaseBootstrap.countDown()
                 store.awaitIdle()
+                assertTrue(bootstrapReleased.get(), "production bootstrap gate must be released by countDown, not timeout")
                 assertTrue(store.state.value.saved.isEmpty())
                 assertEquals(0, h.playerCalls.get(), "withdrawal during bootstrap must stop resolver player requests")
                 assertEquals(0, h.cdnCalls.get(), "withdrawal during bootstrap must stop CDN requests")
@@ -506,11 +542,12 @@ class DesktopRangeTransferTest {
     fun productionAdapterWithdrawalDuringFirstFailedPlayerResponseStopsRetryAndCdnRequests() = runBlocking<Unit> {
         val playerStarted = CountDownLatch(1)
         val releasePlayer = CountDownLatch(1)
+        val playerReleased = AtomicBoolean(false)
         RangeHarness(
             playerResponse = { call ->
                 if (call == 1) {
                     playerStarted.countDown()
-                    releasePlayer.await(10, TimeUnit.SECONDS)
+                    if (releasePlayer.await(10, TimeUnit.SECONDS)) playerReleased.set(true)
                     """{"playabilityStatus":{"status":"ERROR"}}"""
                 } else {
                     error("retry player request must not be sent after production withdrawal")
@@ -549,6 +586,7 @@ class DesktopRangeTransferTest {
                 store.setFolderNetworkFallback(false)
                 releasePlayer.countDown()
                 store.awaitIdle()
+                assertTrue(playerReleased.get(), "production player gate must be released by countDown, not timeout")
                 assertTrue(store.state.value.saved.isEmpty())
                 assertEquals(1, h.playerCalls.get(), "withdrawal must prevent retry to another player client")
                 assertEquals(0, h.cdnCalls.get(), "withdrawal must prevent CDN requests")
@@ -640,6 +678,186 @@ class DesktopRangeTransferTest {
                 assertEquals(1, h.cdnCalls.get(), "withdrawal propagated into production transfer loop")
             } finally {
                 releaseFirst.countDown()
+                store.closeAndJoin()
+                runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+                runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+            }
+        }
+    }
+
+    @Test
+    fun consentBoundCdnRedirectIsNotFollowedAfterWithdrawalOnProductionAdapter() = runBlocking<Unit> {
+        val redirectEntered = CountDownLatch(1)
+        val releaseRedirect = CountDownLatch(1)
+        val redirectReleased = AtomicBoolean(false)
+        val destinationCalls = AtomicInteger()
+        RangeHarness(
+            playerResponse = { _ -> playerResponse("vidRedirect1", 1_000L) },
+            cdn = { exchange, _, _ ->
+                val path = exchange.requestURI.path
+                if (path == "/cdn/destination") {
+                    destinationCalls.incrementAndGet()
+                    exchange.responseHeaders.add("Content-Range", "bytes 0-999/1000")
+                    exchange.sendResponseHeaders(404, -1)
+                    exchange.close()
+                } else {
+                    redirectEntered.countDown()
+                    if (releaseRedirect.await(10, TimeUnit.SECONDS)) redirectReleased.set(true)
+                    exchange.responseHeaders.add("Location", "https://rr1.googlevideo.com/cdn/destination")
+                    exchange.sendResponseHeaders(302, -1)
+                    exchange.close()
+                }
+            },
+        ).use { h ->
+            val profile = Files.createTempDirectory("xmusic-ap-redirect-")
+            val root = Files.createTempDirectory("xmusic-ap-redirect-root-")
+            val scanner = DesktopMusicFolderScanner(
+                fs = EmptyFolderFs(root),
+                forbiddenRoots = { emptyList() },
+                freeSpace = { Long.MAX_VALUE },
+            )
+            val store = DesktopDownloads.create(
+                profileDir = profile,
+                yt = h.ytNoFollow,
+                http = h.http,
+                consentHttp = h.httpNoFollow,
+                qualityProvider = { Quality.HIGH },
+                toast = {},
+                maskProvider = { 0 },
+                scanner = scanner,
+                ioDispatcher = Dispatchers.IO.limitedParallelism(1),
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                store.setFolderNetworkFallback(true)
+                store.awaitIdle()
+                store.save(listOf(Song("vidRedirect1", "Redirect")))
+                assertTrue(redirectEntered.await(10, TimeUnit.SECONDS), "CDN redirect response should be gated")
+                store.setFolderNetworkFallback(false)
+                releaseRedirect.countDown()
+                withTimeout(5_000L) { store.awaitIdle() }
+                assertTrue(redirectReleased.get(), "redirect gate must be released by countDown, not timeout")
+                assertEquals(0, destinationCalls.get(), "withdrawn consent must not follow redirect destination")
+                assertTrue(h.requests.none { it.contains("/cdn/destination") })
+                assertTrue(store.state.value.saved.isEmpty())
+            } finally {
+                releaseRedirect.countDown()
+                store.closeAndJoin()
+                runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+                runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+            }
+        }
+    }
+
+    @Test
+    fun consentBoundResolverGetRedirectIsNotFollowedAfterWithdrawal() = runBlocking<Unit> {
+        val redirectEntered = CountDownLatch(1)
+        val releaseRedirect = CountDownLatch(1)
+        val redirectReleased = AtomicBoolean(false)
+        val destinationCalls = AtomicInteger()
+        RangeHarness(
+            playerResponse = { error("player must not be requested after resolver GET withdrawal") },
+            cdn = { _, _, _ -> error("CDN must not be requested after resolver GET withdrawal") },
+            other = { exchange, path ->
+                when {
+                    path == "/iframe_api" -> {
+                        redirectEntered.countDown()
+                        if (releaseRedirect.await(10, TimeUnit.SECONDS)) redirectReleased.set(true)
+                        exchange.responseHeaders.add("Location", "https://www.youtube.com/redirected-iframe")
+                        exchange.sendResponseHeaders(302, -1)
+                        exchange.close()
+                    }
+                    path == "/redirected-iframe" -> {
+                        destinationCalls.incrementAndGet()
+                        serveJson(exchange, "{}")
+                    }
+                    else -> serveJson(exchange, """{"responseContext":{"visitorData":"VDtest"}}""")
+                }
+            },
+        ).use { h ->
+            val result = CompletableDeferred<win.milmanart.xmusic.player.DownloadedStream?>()
+            val authorized = AtomicBoolean(true)
+            h.ytNoFollow.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            val job = launch(Dispatchers.IO) {
+                result.complete(
+                    downloadTrackAudioDetailed(
+                        h.ytNoFollow, h.httpNoFollow, "vidRedirect2", Quality.HIGH, 16_000L,
+                        transferHttp = h.httpNoFollow,
+                        writeChunk = { _, _ -> }, authorize = { authorized.get() },
+                    ),
+                )
+            }
+            try {
+                assertTrue(redirectEntered.await(10, TimeUnit.SECONDS), "resolver GET redirect should be gated")
+                authorized.set(false)
+                releaseRedirect.countDown()
+                withTimeout(5_000L) { job.join() }
+                assertTrue(redirectReleased.get(), "redirect gate must be released by countDown, not timeout")
+                assertNull(withTimeout(2_000L) { result.await() })
+                assertEquals(0, destinationCalls.get(), "withdrawn consent must not follow resolver GET redirect")
+                assertEquals(0, h.playerCalls.get())
+                assertEquals(0, h.cdnCalls.get())
+            } finally {
+                releaseRedirect.countDown()
+                withTimeout(3_000L) { job.join() }
+            }
+        }
+    }
+
+    @Test
+    fun repeatedOnClickDuringGatedRangeDoesNotInterruptAuthorizedDownload() = runBlocking<Unit> {
+        val chunk = 1_048_576
+        val total = chunk + 777
+        val bytes = data(total)
+        val firstRangeEntered = CountDownLatch(1)
+        val releaseRange = CountDownLatch(1)
+        val rangeReleased = AtomicBoolean(false)
+        RangeHarness({ _ -> playerResponse("vidRepeatOn1", total.toLong()) }, { exchange, call, range ->
+            if (call == 1) {
+                firstRangeEntered.countDown()
+                if (releaseRange.await(10, TimeUnit.SECONDS)) rangeReleased.set(true)
+            }
+            serve206(exchange, bytes, range)
+        }).use { h ->
+            val profile = Files.createTempDirectory("xmusic-repeat-on-")
+            val root = Files.createTempDirectory("xmusic-repeat-on-root-")
+            val scanner = DesktopMusicFolderScanner(
+                fs = EmptyFolderFs(root),
+                forbiddenRoots = { emptyList() },
+                freeSpace = { Long.MAX_VALUE },
+            )
+            val store = DesktopDownloads.create(
+                profileDir = profile,
+                yt = h.ytNoFollow,
+                http = h.http,
+                consentHttp = h.httpNoFollow,
+                probe = { _, _ -> CachedAudioProbe(WEBM_OPUS, 48_000, 2, 48_000, 0) },
+                qualityProvider = { Quality.HIGH },
+                toast = {},
+                maskProvider = { WEBM_OPUS },
+                scanner = scanner,
+                ioDispatcher = Dispatchers.IO.limitedParallelism(1),
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                store.setFolderNetworkFallback(true)
+                store.awaitIdle()
+                assertTrue(store.state.value.folder.networkFallback)
+                store.save(listOf(Song("vidRepeatOn1", "Repeat")))
+                assertTrue(firstRangeEntered.await(10, TimeUnit.SECONDS), "first range should be in flight")
+                // A duplicate On click must be coalesced at the ordered owner and keep the active consent revision.
+                store.setFolderNetworkFallback(true)
+                releaseRange.countDown()
+                withTimeout(10_000L) { store.awaitIdle() }
+                assertTrue(rangeReleased.get(), "range gate must be released by countDown, not timeout")
+                assertEquals(1, store.state.value.saved.size, "active authorized download must complete")
+                assertTrue(h.cdnCalls.get() >= 2, "second range must still be requested")
+            } finally {
+                releaseRange.countDown()
                 store.closeAndJoin()
                 runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
                 runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }

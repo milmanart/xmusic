@@ -105,6 +105,7 @@ class DesktopYouTubeAuth(
 
     init {
         yt.onUnauthorized = { onSessionUnauthorized() }
+        yt.onUnauthorizedForGeneration = { generation -> onSessionUnauthorized(generation) }
     }
 
     private fun nextOpLocked(): Long {
@@ -480,8 +481,12 @@ class DesktopYouTubeAuth(
      * Called from `yt.onUnauthorized` (HTTP 401 on an authorized call): clears only YouTube cookies and raises a
      * localized "session expired" notice.
      */
-    fun onSessionUnauthorized() {
-        synchronized(stateLock) {
+    fun onSessionUnauthorized() = onSessionUnauthorized(null)
+
+    private fun onSessionUnauthorized(generation: Long?) {
+        val applied = synchronized(stateLock) {
+            // A late 401 from a previous generation must never clear a replacement login published under stateLock.
+            if (generation != null && yt.catalogGeneration != generation) return
             invalidateOpsLocked()
             appliedCookie = null
             yt.setCookie(null)
@@ -493,9 +498,11 @@ class DesktopYouTubeAuth(
             } else if (!clearPendingMarkerLocked()) {
                 _state.value = YouTubeAuthState(sessionExpiredNotice = true, recoveryRequired = true)
             }
+            true
         }
-        publishNotice(expiredMessage())
+        if (applied) publishNotice(expiredMessage())
     }
+
 
     /** Alias matching the earlier audit contract. */
     fun onSessionExpired() = onSessionUnauthorized()

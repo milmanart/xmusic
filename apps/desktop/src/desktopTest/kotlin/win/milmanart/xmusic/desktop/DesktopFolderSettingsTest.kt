@@ -712,8 +712,21 @@ class DesktopFolderSettingsTest {
         }
     }
 
+    private class FailingReadAfterSyncPreferences : AbstractPreferences(null, "") {
+        override fun putSpi(key: String, value: String) = Unit
+        override fun getSpi(key: String): String? = throw IllegalStateException("simulated backing read failure")
+        override fun removeSpi(key: String) = Unit
+        override fun removeNodeSpi() = Unit
+        override fun childSpi(name: String): AbstractPreferences = throw UnsupportedOperationException("no children")
+        override fun keysSpi(): Array<String> = emptyArray()
+        override fun childrenNamesSpi(): Array<String> = emptyArray()
+        override fun flushSpi() = Unit
+        override fun syncSpi() = Unit
+    }
+
     private class WorkingRevocationPreferences : AbstractPreferences(null, "") {
         private val values = HashMap<String, String>()
+        fun stored(key: String): String? = values[key]
         override fun putSpi(key: String, value: String) { values[key] = value }
         override fun getSpi(key: String): String? = values[key]
         override fun removeSpi(key: String) { values.remove(key) }
@@ -763,8 +776,21 @@ class DesktopFolderSettingsTest {
             persistence.read("profile-key"),
             "inaccessible backing store must not be reported as verified NOT_REVOKED",
         )
+        val afterSuccessfulSync = PreferencesFolderRevocationPersistence { FailingReadAfterSyncPreferences() }
+        assertEquals(
+            FolderRevocationState.UNAVAILABLE,
+            afterSuccessfulSync.read("profile-key"),
+            "successful sync followed by failing get must be UNAVAILABLE, not a defaulted NOT_REVOKED",
+        )
         val working = WorkingRevocationPreferences()
         val healthy = PreferencesFolderRevocationPersistence { working }
+        assertEquals(
+            FolderRevocationState.UNAVAILABLE,
+            healthy.read("profile-key"),
+            "missing key is not a verified affirmative not-revoked state",
+        )
+        assertTrue(healthy.clearRevoked("profile-key"), "clear must persist explicit affirmative 0")
+        assertEquals("0", working.stored("profile-key"))
         assertEquals(FolderRevocationState.NOT_REVOKED, healthy.read("profile-key"))
         assertTrue(healthy.markRevoked("profile-key"))
         assertEquals(FolderRevocationState.REVOKED, healthy.read("profile-key"))
@@ -828,6 +854,58 @@ class DesktopFolderSettingsTest {
             assertEquals(canonical, fresh.root)
             assertFalse(fresh.allowNetwork)
         } finally {
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    @Test
+    fun indeterminateMarkerExistenceIsNeverReportedCleared() {
+        val base = tempDir("xmusic-folder-marker-indeterminate-")
+        val folder = tempDir("xmusic-folder-marker-indeterminate-music-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        val marker = prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+        fun realState(path: Path): Boolean? {
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return true
+            if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return false
+            return null
+        }
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            val canonical = folder.toRealPath()
+            val independent = MemoryFolderRevocationPersistence()
+            val settings = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess)
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            Files.writeString(marker, "revoked\n")
+
+            // Denied attribute access before deletion must not be mistaken for a cleared marker.
+            DesktopPathSafety.existsProbeForTest = { path ->
+                if (path == marker) null else realState(path)
+            }
+            assertFalse(
+                settings.save(FolderConfig(canonical, allowNetwork = true)),
+                "indeterminate marker existence must fail closed",
+            )
+            assertTrue(Files.exists(marker, LinkOption.NOFOLLOW_LINKS), "ambiguous marker must be preserved")
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            // Denied attribute access after deletion must still not report a confirmed clear.
+            DesktopPathSafety.existsProbeForTest = { path ->
+                if (path == marker) {
+                    if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) true else null
+                } else {
+                    realState(path)
+                }
+            }
+            assertFalse(
+                settings.save(FolderConfig(canonical, allowNetwork = true)),
+                "indeterminate post-delete existence must not be reported cleared",
+            )
+            assertFalse(Files.exists(marker, LinkOption.NOFOLLOW_LINKS))
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+        } finally {
+            DesktopPathSafety.existsProbeForTest = null
             deleteRecursively(base)
             deleteRecursively(folder)
         }

@@ -208,6 +208,11 @@ open class InnerTube(
     internal var beforeSupportCacheRetire: ((Long) -> Unit)? = null
     /** Called once (10 s debounce) when an authorized call gets HTTP 401. */
     @Volatile var onUnauthorized: (() -> Unit)? = null
+    /**
+     * Generation-aware variant used by hosts that publish/clear credentials concurrently. The callback receives the
+     * session generation whose request got 401 and must serialize compare-and-clear with login publication.
+     */
+    @Volatile var onUnauthorizedForGeneration: ((Long) -> Unit)? = null
     private val _premiumState = MutableStateFlow<Boolean?>(null)
     val premiumState: StateFlow<Boolean?> = _premiumState.asStateFlow()
     /** Current catalog/account generation, including guest sessions. */
@@ -1827,7 +1832,7 @@ open class InnerTube(
         (e as? InnerTubeException)?.playabilityStatus?.takeIf { it in diagnosticStatuses } ?: "resolution_failed"
 
     private fun sanitizeResolutionException(e: Exception): Exception {
-        if (e is CancellationException || e is StreamStaleException) return e
+        if (e is CancellationException || e is StreamStaleException || e is StreamAuthorizationRevoked) return e
         val status = (e as? InnerTubeException)?.playabilityStatus?.takeIf { it in diagnosticStatuses }
         val code = status ?: "resolution_failed"
         val unplayable = status == "LOGIN_REQUIRED" || (e as? InnerTubeException)?.unplayable == true
@@ -1839,7 +1844,7 @@ open class InnerTube(
     }
 
     private fun sanitizeResolutionThrowable(t: Throwable): Throwable = when (t) {
-        is CancellationException, is StreamStaleException, is Error -> t
+        is CancellationException, is StreamStaleException, is StreamAuthorizationRevoked, is Error -> t
         is Exception -> sanitizeResolutionException(t)
         else -> InnerTubeException("resolution_failed", unplayable = true)
     }
@@ -1860,7 +1865,7 @@ open class InnerTube(
                 return@withLock cur
             }
             ensureAuthorized()
-            val iframeResp = http.get("https://www.youtube.com/iframe_api") {
+            val iframeResp = httpNoRedirect.get("https://www.youtube.com/iframe_api") {
                 header("User-Agent", ua)
             }
             if (!iframeResp.status.isSuccess()) {
@@ -1874,7 +1879,7 @@ open class InnerTube(
                 ensureAuthorized()
                 val u = "https://www.youtube.com/s/player/$pid/$variant"
                 try {
-                    val jsResp = http.get(u) { header("User-Agent", ua) }
+                    val jsResp = httpNoRedirect.get(u) { header("User-Agent", ua) }
                     if (!jsResp.status.isSuccess()) error("HTTP ${jsResp.status.value}")
                     playerUrl = u
                     code = jsResp.bodyAsText()
@@ -1902,6 +1907,9 @@ open class InnerTube(
     ): Pair<JsonElement, PlayerBundle?> {
         fun ensureAuthorized() {
             if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+            if (session.signedIn && !isSessionGenerationCurrent(session.generation)) {
+                throw StreamAuthorizationRevoked()
+            }
         }
         ensureAuthorized()
         val ck = if (c.supportsCookies) session.cookie?.takeIf { it.isNotBlank() } else null
@@ -1931,6 +1939,8 @@ open class InnerTube(
             }
         }
         ensureAuthorized()
+        // Revalidate the captured authenticated generation immediately before the wire send (also after JS fetch).
+        if (useAuth && !isSessionGenerationCurrent(session.generation)) throw StreamAuthorizationRevoked()
         val resp = httpNoRedirect.post("$origin/youtubei/v1/player?prettyPrint=false") {
             contentType(ContentType.Application.Json)
             header("User-Agent", c.userAgent)
@@ -2634,6 +2644,12 @@ open class InnerTube(
         val sid = snapshot.sapisid?.takeIf { it.isNotBlank() }
         val authorizedCall = authenticated && ck != null && sid != null
         if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+        if (authorizedCall) {
+            val actual = catalogGeneration
+            if (!isSessionGenerationCurrent(snapshot.generation)) {
+                throw CatalogStaleException(snapshot.generation, actual)
+            }
+        }
         val resp = httpNoRedirect.post("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false") {
             if (continuationToken != null) {
                 parameter("ctoken", continuationToken)
@@ -2689,7 +2705,14 @@ open class InnerTube(
                 }
             }
         }
-        if (invoke && isSessionGenerationCurrent(generation)) onUnauthorized?.invoke()
+        if (invoke && isSessionGenerationCurrent(generation)) {
+            val generationHandler = onUnauthorizedForGeneration
+            if (generationHandler != null) {
+                generationHandler(generation)
+            } else {
+                onUnauthorized?.invoke()
+            }
+        }
     }
 
     // ---- parsing ----

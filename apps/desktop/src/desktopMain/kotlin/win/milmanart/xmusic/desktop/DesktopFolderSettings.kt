@@ -51,10 +51,10 @@ internal class PreferencesFolderRevocationPersistence(
 ) : FolderRevocationPersistence {
     override fun read(profileKey: String): FolderRevocationState = try {
         val n = preferences()
-        // Preferences.get returns its default value when the backing store is inaccessible; sync() makes that
-        // availability failure explicit so an unavailable store is never mistaken for a verified "not revoked".
+        // Successful sync() is not sufficient on its own: get() still has a default-returning failure mode, so
+        // only an explicit affirmative "0"/"1" persisted state is accepted; missing/indeterminate fails closed.
         n.sync()
-        when (n.get(profileKey, "0")) {
+        when (n.get(profileKey, MISSING_VALUE)) {
             "1" -> FolderRevocationState.REVOKED
             "0" -> FolderRevocationState.NOT_REVOKED
             else -> FolderRevocationState.UNAVAILABLE
@@ -68,16 +68,21 @@ internal class PreferencesFolderRevocationPersistence(
         n.put(profileKey, "1")
         // A flush failure means the backing store may still hold the old value; report false durability.
         n.flush()
-        n.get(profileKey, "0") == "1"
+        n.get(profileKey, MISSING_VALUE) == "1"
     }.getOrDefault(false)
 
     override fun clearRevoked(profileKey: String): Boolean = runCatching {
         val n = preferences()
-        n.remove(profileKey)
-        // Do not report a cleared revocation when the durable store was not flushed.
+        // Persist an explicit affirmative "not revoked" state instead of deleting the key; a missing key is
+        // indistinguishable from an unavailable/defaulted read on the next restore.
+        n.put(profileKey, "0")
         n.flush()
-        n.get(profileKey, "0") != "1"
+        n.get(profileKey, MISSING_VALUE) == "0"
     }.getOrDefault(false)
+
+    private companion object {
+        const val MISSING_VALUE = "__xmusic_revocation_missing__"
+    }
 }
 
 /** Immutable status snapshot published under [DesktopFolderSettings]'s lock for lock-free readers. */
@@ -112,6 +117,8 @@ internal class DesktopFolderSettings(
     private val access: MusicFileSystem = WindowsMusicFileAccess(),
 ) {
     private val lock = Any()
+    /** Serializes durable revocation-layer writes/clears without acquiring [lock] (never blocks behind decrypt). */
+    private val revocationIoLock = Any()
     private val profileKey: String = prefs.file.toAbsolutePath().normalize().toString()
     private val preferenceKey: String = MessageDigest.getInstance("SHA-256")
         .digest(profileKey.toByteArray(Charsets.UTF_8))
@@ -309,28 +316,28 @@ internal class DesktopFolderSettings(
         if (networkValue == "1" && !grantStillDesired) {
             // The grant passed the pre-move guard and reached disk, but withdrawal superseded it at/after commit:
             // compensate immediately (durable "0" when possible plus revocation layers) so recovery cannot grant.
-            val reverted = try {
-                prefs.putBatch(mapOf(KEY_NETWORK to "0"))
-            } catch (_: Throwable) {
-                false
-            }
-            if (!reverted) prefs.stageFailClosed(KEY_NETWORK, "0")
-            fallbackRevokedInMemory = true
-            writeDurableRevocationLocked()
-            lastErrorValue = FolderSettingsError.WRITE_FAILED
-            noticeValue = saveFailedMessage()
+            compensateSupersededGrantLocked()
             return false
         }
         if (networkValue == "1" && !clearDurableRevocationsLocked()) {
             // The prefs write alone cannot authorize consent while a durable revocation remains: restore "0"
             // best-effort, keep revocation fail-closed, and report failure instead of a phantom success.
-            runCatching { prefs.putBatch(mapOf(KEY_NETWORK to "0")) }
-            prefs.stageFailClosed(KEY_NETWORK, "0")
-            fallbackRevokedInMemory = true
-            writeDurableRevocationLocked()
-            lastErrorValue = FolderSettingsError.WRITE_FAILED
-            noticeValue = saveFailedMessage()
+            compensateSupersededGrantLocked()
             return false
+        }
+        if (networkValue == "1" && stillDesired != null) {
+            // A withdrawal accepted concurrently with finalization may have written recovery layers after our clear.
+            val stillDesiredAfterClear = try {
+                stillDesired()
+            } catch (e: Error) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+            if (!stillDesiredAfterClear) {
+                compensateSupersededGrantLocked()
+                return false
+            }
         }
         if (networkValue == "0") {
             // A durable "0" wins regardless of any stale revocation; clear all layers best-effort for later grants.
@@ -432,12 +439,17 @@ internal class DesktopFolderSettings(
     private fun writeDurableRevocationLocked(): Boolean {
         // Session invalidation is always recorded first so same-process restart stays revoked even if both disk writes fail.
         FolderConsentSessionRevocations.mark(profileKey)
-        val markerOk = writeRevocationMarkerFileLocked()
-        val independentOk = runCatching { independentRevocation.markRevoked(preferenceKey) }.getOrDefault(false)
-        if (!markerOk && !independentOk) {
+        val layersOk = writeDurableRevocationLayers()
+        if (!layersOk) {
             xlog("folders: revocation marker and independent store both failed; session invalidation active")
         }
-        return markerOk || independentOk
+        return layersOk
+    }
+
+    private fun writeDurableRevocationLayers(): Boolean = synchronized(revocationIoLock) {
+        val markerOk = writeRevocationMarkerFileLocked()
+        val independentOk = runCatching { independentRevocation.markRevoked(preferenceKey) }.getOrDefault(false)
+        markerOk || independentOk
     }
 
     private fun writeRevocationMarkerFileLocked(): Boolean {
@@ -510,28 +522,59 @@ internal class DesktopFolderSettings(
         val target = revocationMarker
         return try {
             if (DesktopPathSafety.pathTraversesLinkOrReparsePoint(target)) return false
-            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) return true
+            // Only an affirmatively absent marker is already cleared; indeterminate attribute access is not success.
+            if (DesktopPathSafety.isConfirmedAbsent(target)) return true
             // Never delete a directory, link, junction or device sitting at the marker path.
-            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) ||
+            if (DesktopPathSafety.existsConfirmed(target) != true ||
+                !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) ||
                 !DesktopPathSafety.isRegularFileOrAbsent(target)
             ) {
                 return false
             }
             Files.deleteIfExists(target)
-            !Files.exists(target, LinkOption.NOFOLLOW_LINKS)
+            DesktopPathSafety.isConfirmedAbsent(target)
         } catch (_: Throwable) {
             false
         }
     }
 
-    private fun clearDurableRevocationsLocked(): Boolean {
+    private fun clearDurableRevocationsLocked(): Boolean = synchronized(revocationIoLock) {
         val markerOk = clearRevocationMarkerFileLocked()
         val independentOk = runCatching { independentRevocation.clearRevoked(preferenceKey) }.getOrDefault(false)
         if (markerOk && independentOk) {
             FolderConsentSessionRevocations.clear(profileKey)
-            return true
+            true
+        } else {
+            false
         }
-        return false
+    }
+
+    private fun compensateSupersededGrantLocked() {
+        val reverted = try {
+            prefs.putBatch(mapOf(KEY_NETWORK to "0"))
+        } catch (_: Throwable) {
+            false
+        }
+        if (!reverted) prefs.stageFailClosed(KEY_NETWORK, "0")
+        fallbackRevokedInMemory = true
+        writeDurableRevocationLocked()
+        lastErrorValue = FolderSettingsError.WRITE_FAILED
+        noticeValue = saveFailedMessage()
+    }
+
+    /**
+     * Records durable fail-closed withdrawal recovery before any slow FIFO/decrypt operation. Safe to call without
+     * [lock] so shutdown budget is never lost behind a blocked credentials decrypt.
+     */
+    internal fun recordAcceptedWithdrawal(root: Path) {
+        FolderConsentSessionRevocations.mark(profileKey)
+        val layersOk = writeDurableRevocationLayers()
+        // Queue durable "0" for the next write as an additional layer; marker/independent state is already durable
+        // even if FilePrefs is currently held by another write.
+        runCatching { prefs.stageFailClosed(KEY_NETWORK, "0") }
+        if (!layersOk) {
+            xlog("folders: early withdrawal recovery layers incomplete; session invalidation active")
+        }
     }
 
     /** Failure to persist a change for an already durable root: keep it usable, surface the error, fail closed. */

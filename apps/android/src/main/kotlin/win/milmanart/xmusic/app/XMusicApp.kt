@@ -128,14 +128,23 @@ class XMusicApp : Application() {
     internal val lastCookieCleanupReport: CookieCleanupReport? get() = WebViewCleanup.lastCookieCleanupReport
     @Volatile private var startupCookieCleanupDone: Boolean = false
 
+    /** Serializes persisted YouTube login publication with generation-checked 401 clearing. */
+    private val ytSessionGate by lazy {
+        YtSessionPublicationGate(
+            catalogGeneration = { yt.catalogGeneration },
+            setCookie = { yt.setCookie(it) },
+            persistSave = { ytPersistence.save(it) },
+            persistClear = { ytPersistence.clear() },
+            recoveryRequired = { ytPersistence.recoveryRequired },
+            sanitize = { sanitizeYouTubeCookieHeader(it) },
+            onEpochPublished = { ytSessionEpoch += 1 },
+        )
+    }
+
     /** Handles authorized YouTube HTTP 401s: clears only the YouTube session and raises the expiry notice. */
     private val ytExpiryNotifier by lazy {
         YouTubeSessionExpiryNotifier(
-            clearSession = {
-                yt.setCookie(null)
-                ytSessionEpoch += 1
-                ytPersistence.clear()
-            },
+            clearSession = { ytSessionGate.clearExplicit() },
             postCleanup = { action ->
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     cleanupWebViewCookies()
@@ -147,6 +156,11 @@ class XMusicApp : Application() {
         )
     }
 
+    private fun handleYtUnauthorized(generation: Long) {
+        val cleared = ytSessionGate.clearForUnauthorized(generation) ?: return
+        ytExpiryNotifier.onUnauthorizedOutcome(cleared)
+    }
+
     val yt: InnerTube by lazy {
         InnerTube(
             Platform.httpClient(),
@@ -156,6 +170,7 @@ class XMusicApp : Application() {
         ).also { tube ->
             tube.setCookie(ytPersistence.restore())
             tube.onUnauthorized = { ytExpiryNotifier.onUnauthorized() }
+            tube.onUnauthorizedForGeneration = { generation -> handleYtUnauthorized(generation) }
         }
     }
 
@@ -275,30 +290,27 @@ class XMusicApp : Application() {
     /** Saves or clears YouTube Music session cookies and updates InnerTube auth in RAM. */
     fun saveYouTubeCookie(cookie: String?): Boolean {
         if (cookie.isNullOrBlank()) {
-            yt.setCookie(null)
-            ytSessionEpoch += 1
-            val cleared = ytPersistence.clear()
+            val cleared = ytSessionGate.clearExplicit()
             ytExpiryNotifier.onSessionStateChangedExplicitly()
             // WebView cleanup is asynchronous and tracked independently from Keystore/marker deletion.
             cleanupWebViewCookies()
             return cleared
         }
-        val saved = ytPersistence.save(cookie)
-        if (!saved) {
-            if (ytPersistence.recoveryRequired) {
-                yt.setCookie(null)
-                ytSessionEpoch += 1
-                xlog("yt: login finalization failed; recovery required")
-            } else {
-                xlog("yt: could not persist cookies")
+        return when (val result = ytSessionGate.save(cookie)) {
+            is YtSessionSaveResult.Saved -> {
+                ytExpiryNotifier.onSessionStateChangedExplicitly()
+                true
             }
-            return false
+            YtSessionSaveResult.Invalid -> false
+            is YtSessionSaveResult.Failed -> {
+                if (result.recoveryRequired) {
+                    xlog("yt: login finalization failed; recovery required")
+                } else {
+                    xlog("yt: could not persist cookies")
+                }
+                false
+            }
         }
-        val sanitized = sanitizeYouTubeCookieHeader(cookie) ?: return false
-        yt.setCookie(sanitized)
-        ytSessionEpoch += 1
-        ytExpiryNotifier.onSessionStateChangedExplicitly()
-        return true
     }
 
     /** On-device neural vocal remover (M4 fallback when no PC GPU host is connected). */

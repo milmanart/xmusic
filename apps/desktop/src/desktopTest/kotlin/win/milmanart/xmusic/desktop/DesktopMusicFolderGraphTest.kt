@@ -118,6 +118,7 @@ class DesktopMusicFolderGraphTest {
 
     private class FakeProtector : SecretProtector {
         val failProtect = AtomicBoolean(false)
+        @Volatile var unprotectHook: (() -> Unit)? = null
 
         override fun protect(plain: ByteArray, entropy: ByteArray, description: String): ByteArray {
             if (failProtect.get()) throw IllegalStateException("simulated protector failure")
@@ -131,6 +132,7 @@ class DesktopMusicFolderGraphTest {
         }
 
         override fun unprotect(blob: ByteArray, entropy: ByteArray): ByteArray {
+            unprotectHook?.invoke()
             if (blob.size < 9 || !blob.copyOfRange(0, 5).contentEquals("FAKE1".toByteArray(Charsets.US_ASCII))) {
                 throw IllegalArgumentException("bad blob")
             }
@@ -152,6 +154,7 @@ class DesktopMusicFolderGraphTest {
         smoke: Boolean = false,
         scanner: DesktopMusicFolderScanner? = null,
         fileSystem: MusicFileSystem? = null,
+        revocation: FolderRevocationPersistence = MemoryFolderRevocationPersistence(),
     ): DesktopGraph {
         val effectiveFs = fileSystem ?: WindowsMusicFileAccess()
         val effectiveScanner = scanner ?: fileSystem?.let {
@@ -171,7 +174,7 @@ class DesktopMusicFolderGraphTest {
             folderSecretProtector = protector,
             folderScanner = effectiveScanner,
             folderFileSystem = effectiveFs,
-            folderRevocationPersistence = MemoryFolderRevocationPersistence(),
+            folderRevocationPersistence = revocation,
             smoke = smoke,
         )
     }
@@ -1219,14 +1222,20 @@ class DesktopMusicFolderGraphTest {
         val profile = tempDir("xmusic-folder-queue-profile-")
         val root = tempDir("xmusic-folder-queue-root-")
         val prefsFile = profile.resolve("prefs.json")
-        val queue = DesktopFolderCommandQueue()
         val graph = createGraph(profile, fileSystem = LocalTestMusicFileSystem())
+        val consumerPaused = CompletableDeferred<Unit>()
+        val consumerGate = CompletableDeferred<Unit>()
+        val commandTrace = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
         try {
             Files.write(root.resolve("keep.webm"), webmBytes("keep"))
             runBlocking {
                 assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
                 graph.selectMusicFolder(root)
                 assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+            }
+            graph.folderCommandConsumerPauseForTest = {
+                consumerPaused.complete(Unit)
+                consumerGate.await()
             }
             runDesktopComposeUiTest(width = 900, height = 1800) {
                 setContent {
@@ -1265,10 +1274,13 @@ class DesktopMusicFolderGraphTest {
                                             clear = {},
                                             rescan = {},
                                             setNetworkFallback = { enabled ->
-                                                queue.enqueue {
+                                                graph.enqueueFolderCommand {
                                                     graph.submitSetFolderNetworkFallback(
                                                         enabled,
                                                         expectedGeneration = snapshot.generation,
+                                                    )
+                                                    commandTrace.add(
+                                                        enabled to graph.folderSnapshot.value.folder.networkFallbackRequested,
                                                     )
                                                 }
                                             },
@@ -1288,17 +1300,21 @@ class DesktopMusicFolderGraphTest {
                     }
                 }
                 waitForIdle()
-                // Hold the production queue consumer: both clicks happen against the same false/off composition.
+                // Hold the graph-owned consumer: both clicks happen against the same false/off composition.
                 onNodeWithText("Вкл").performClick()
+                waitUntil(timeoutMillis = 5_000L) { consumerPaused.isCompleted }
                 onNodeWithText("Выкл").performClick()
                 assertFalse(graph.folderSnapshot.value.folder.networkFallbackRequested)
                 assertFalse(graph.folderSnapshot.value.folder.networkFallback)
 
-                queue.close()
-                val drain = CoroutineScope(Dispatchers.Default).launch { queue.drain() }
-                runBlocking {
-                    withTimeout(5_000L) { drain.join() }
-                    withTimeout(5_000L) { graph.downloads.awaitIdle() }
+                consumerGate.complete(Unit)
+                waitUntil(timeoutMillis = 10_000L) {
+                    commandTrace.size >= 2 &&
+                        commandTrace[0] == (true to true) &&
+                        commandTrace[1] == (false to false) &&
+                        FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK) == "0" &&
+                        !graph.downloads.folderPublication.value.folder.networkFallback &&
+                        !graph.downloads.folderPublication.value.folder.networkFallbackRequested
                 }
                 val downloadsFolder = graph.downloads.folderPublication.value.folder
                 assertFalse(
@@ -1306,18 +1322,134 @@ class DesktopMusicFolderGraphTest {
                     "queued On then Off must leave effective consent disabled",
                 )
                 assertFalse(downloadsFolder.networkFallbackRequested)
+                assertEquals(
+                    listOf(true to true, false to false),
+                    commandTrace.toList(),
+                    "both ordered commands must execute with the intermediate On request observable",
+                )
                 assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
-                waitUntil(timeoutMillis = 5_000L) {
-                    !graph.folderSnapshot.value.folder.networkFallback &&
-                        !graph.folderSnapshot.value.folder.networkFallbackRequested
-                }
             }
         } finally {
-            queue.close()
+            consumerGate.complete(Unit)
+            graph.folderCommandConsumerPauseForTest = null
             runBlocking { runCatching { graph.shutdown() } }
             deleteRecursively(profile)
             deleteRecursively(root)
             Lang.set(previousLang)
+        }
+    }
+
+    @Test
+    fun shutdownDrainsAcceptedOffQueuedBehindSuspendedConsumerAndReconstructsRevoked() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-h5-profile-")
+        val root = tempDir("xmusic-folder-h5-root-")
+        val prefsFile = profile.resolve("prefs.json")
+        val fs = LocalTestMusicFileSystem()
+        val independent = MemoryFolderRevocationPersistence()
+        val graph = createGraph(profile, fileSystem = fs, revocation = independent)
+        val consumerPaused = CompletableDeferred<Unit>()
+        val consumerGate = CompletableDeferred<Unit>()
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+            graph.selectMusicFolder(root)
+            assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+            val gen = graph.folderSnapshot.value.generation
+            graph.setFolderNetworkFallback(true, expectedGeneration = gen)
+            withTimeout(5_000L) { graph.downloads.awaitIdle() }
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            graph.folderCommandConsumerPauseForTest = {
+                consumerPaused.complete(Unit)
+                consumerGate.await()
+            }
+            assertTrue(
+                graph.enqueueFolderCommand {
+                    graph.submitSetFolderNetworkFallback(false, expectedGeneration = gen)
+                },
+            )
+            withTimeout(5_000L) { consumerPaused.await() }
+            // Consumer is suspended; shutdown must drain the accepted command itself before rejecting submissions.
+            assertTrue(withTimeout(8_000L) { graph.shutdown() }, "shutdown should drain accepted Off and succeed")
+
+            val reconstructed = DesktopFolderSettings(
+                FilePrefs(prefsFile),
+                FakeProtector(),
+                independent,
+                access = fs,
+            ).load()
+            assertEquals(root.toRealPath(), reconstructed.root)
+            assertFalse(reconstructed.allowNetwork, "queued Off must survive direct reconstruction after shutdown")
+            assertFalse(reconstructed.blocked)
+        } finally {
+            consumerGate.complete(Unit)
+            graph.folderCommandConsumerPauseForTest = null
+            runBlocking { runCatching { graph.shutdown() } }
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun shutdownSurfacesUnfinishedWithdrawalWhenDecryptionExceedsBudgetAndEarlyRecoveryApplies() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-h5-decrypt-profile-")
+        val root = tempDir("xmusic-folder-h5-decrypt-root-")
+        val prefsFile = profile.resolve("prefs.json")
+        val fs = LocalTestMusicFileSystem()
+        val independent = MemoryFolderRevocationPersistence()
+        val protector = FakeProtector()
+        val graph = createGraph(profile, protector = protector, fileSystem = fs, revocation = independent)
+        val decryptEntered = CountDownLatch(1)
+        val releaseDecrypt = CountDownLatch(1)
+        val decryptReleased = AtomicBoolean(false)
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+            graph.selectMusicFolder(root)
+            assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+            val gen = graph.folderSnapshot.value.generation
+            graph.setFolderNetworkFallback(true, expectedGeneration = gen)
+            withTimeout(5_000L) { graph.downloads.awaitIdle() }
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            protector.unprotectHook = {
+                decryptEntered.countDown()
+                if (releaseDecrypt.await(10, TimeUnit.SECONDS)) decryptReleased.set(true)
+            }
+            assertTrue(
+                graph.enqueueFolderCommand {
+                    graph.submitSetFolderNetworkFallback(false, expectedGeneration = gen)
+                },
+            )
+            assertTrue(decryptEntered.await(10, TimeUnit.SECONDS), "withdrawal should block inside persisted decrypt")
+            val marker = profile.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+            assertTrue(Files.exists(marker), "durable revocation recovery must be written before slow decrypt")
+
+            // Shutdown budget expires while decrypt is still blocked; it must report failure to the owner.
+            assertFalse(
+                withTimeout(10_000L) { graph.shutdown(6_000L) },
+                "unfinished revocation must surface as shutdown failure",
+            )
+
+            // Direct reconstruction without joining the surviving withdrawal job must still fail closed.
+            val reconstructed = DesktopFolderSettings(
+                FilePrefs(prefsFile),
+                FakeProtector(),
+                independent,
+                access = fs,
+            ).load()
+            assertFalse(reconstructed.allowNetwork, "early durable recovery must survive blocked decrypt + shutdown")
+            assertFalse(reconstructed.blocked)
+        } finally {
+            protector.unprotectHook = null
+            releaseDecrypt.countDown()
+            if (decryptEntered.count == 0L) {
+                assertTrue(awaitTrue(2_000L) { decryptReleased.get() }, "decrypt gate must be released by countDown")
+            }
+            runBlocking { runCatching { graph.downloads.awaitIdle() } }
+            runBlocking { runCatching { graph.shutdown() } }
+            deleteRecursively(profile)
+            deleteRecursively(root)
         }
     }
 
@@ -1408,6 +1540,76 @@ class DesktopMusicFolderGraphTest {
         } finally {
             deleteRecursively(profile)
             deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun newerTransitionMarkerSurvivesOlderCompletionClear() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-transition-owner-profile-")
+        val rootA = tempDir("xmusic-folder-transition-owner-a-")
+        val rootB = tempDir("xmusic-folder-transition-owner-b-")
+        val baseFs = LocalTestMusicFileSystem()
+        val rootBReal = rootB.toRealPath()
+        val bListEntered = CountDownLatch(1)
+        val bListRelease = CountDownLatch(1)
+        val bListReleased = AtomicBoolean(false)
+        val gatedFs = object : MusicFileSystem by baseFs {
+            override fun listDirectory(directory: Path): List<String>? {
+                if (FolderPathPolicy.samePath(directory, rootBReal)) {
+                    bListEntered.countDown()
+                    if (bListRelease.await(10, TimeUnit.SECONDS)) bListReleased.set(true)
+                }
+                return baseFs.listDirectory(directory)
+            }
+        }
+        val oldEntered = CountDownLatch(1)
+        val oldRelease = CountDownLatch(1)
+        val oldReleased = AtomicBoolean(false)
+        val oldHookUsed = AtomicBoolean(false)
+        try {
+            Files.write(rootA.resolve("a.webm"), webmBytes("a"))
+            Files.write(rootB.resolve("b.webm"), webmBytes("b"))
+            val graph = createGraph(profile, fileSystem = gatedFs)
+            graph.beforeFolderTransitionClearForTest = {
+                if (oldHookUsed.compareAndSet(false, true)) {
+                    oldEntered.countDown()
+                    if (oldRelease.await(10, TimeUnit.SECONDS)) oldReleased.set(true)
+                }
+            }
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                val oldSelect = launch(Dispatchers.Default) { graph.selectMusicFolder(rootA) }
+                assertTrue(oldEntered.await(10, TimeUnit.SECONDS), "old completion should reach clear gate")
+                val oldMarker = assertNotNull(graph.folderTransitionMarkerForTest)
+                val newSelect = launch(Dispatchers.Default) { graph.selectMusicFolder(rootB) }
+                assertTrue(bListEntered.await(10, TimeUnit.SECONDS), "new selection scan should hold marker")
+                val newMarker = graph.folderTransitionMarkerForTest
+                assertNotNull(newMarker)
+                assertTrue(newMarker != oldMarker, "newer selection must install its own marker")
+
+                oldRelease.countDown()
+                withTimeout(5_000L) { oldSelect.join() }
+                assertTrue(oldReleased.get(), "old transition gate must be released by countDown")
+                assertEquals(
+                    newMarker,
+                    graph.folderTransitionMarkerForTest,
+                    "older completion must not clear a newer transition marker",
+                )
+
+                bListRelease.countDown()
+                withTimeout(5_000L) { newSelect.join() }
+                assertTrue(bListReleased.get(), "new scan gate must be released by countDown")
+                assertTrue(awaitTrue { graph.folderTransitionMarkerForTest == null })
+            } finally {
+                oldRelease.countDown()
+                bListRelease.countDown()
+                graph.beforeFolderTransitionClearForTest = null
+                runCatching { graph.shutdown() }
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(rootA)
+            deleteRecursively(rootB)
         }
     }
 

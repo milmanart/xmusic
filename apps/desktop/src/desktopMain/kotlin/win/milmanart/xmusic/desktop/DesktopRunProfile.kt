@@ -244,19 +244,50 @@ internal object DesktopPathSafety {
      * True when [path] or any existing ancestor is a symbolic link, Windows junction or other reparse point.
      * Missing trailing components are checked lexically through their nearest existing ancestors.
      */
+    /** Test seam for simulating attribute-query denial (null = exists/notExists both false). */
+    @Volatile internal var existsProbeForTest: ((Path) -> Boolean?)? = null
+
+    /** Tri-state existence: true, false, or null when the filesystem could not determine it. */
+    internal fun existsConfirmed(path: Path): Boolean? {
+        existsProbeForTest?.let { probe ->
+            return try {
+                probe(path)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return try {
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) true
+            else if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) false
+            else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** True only when the path is affirmatively absent; an indeterminate probe is treated as present/unsafe. */
+    fun isConfirmedAbsent(path: Path): Boolean = existsConfirmed(path) == false
+
     fun pathTraversesLinkOrReparsePoint(path: Path): Boolean {
         var current: Path? = path.toAbsolutePath().normalize()
         while (current != null) {
-            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS) && isLinkOrReparsePoint(current)) return true
+            when (existsConfirmed(current)) {
+                true -> if (isLinkOrReparsePoint(current)) return true
+                null -> return true
+                false -> Unit
+            }
             current = current.parent
         }
         return false
     }
 
-    /** True when [path] is a regular non-link file, or does not exist at all (including dangling links). */
+    /** True only when [path] is an affirmatively present regular non-link file or affirmatively absent. */
     fun isRegularFileOrAbsent(path: Path): Boolean {
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return true
-        return Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && !isLinkOrReparsePoint(path)
+        return when (existsConfirmed(path)) {
+            false -> true
+            null -> false
+            true -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && !isLinkOrReparsePoint(path)
+        }
     }
 
     /**

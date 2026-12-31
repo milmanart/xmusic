@@ -806,16 +806,8 @@ private fun DesktopApplicationContent(
         val folderSnapshot by graph.folderSnapshot.collectAsState()
         // Immutable snapshot for this composition: controls built from an older snapshot capture its exact generation.
         val folderUiSnapshot = folderSnapshot
-        // Single ordered folder-command queue: UI submissions (including rapid On -> Off consent clicks against
-        // one composition) reach the graph in exact click order off the Compose UI thread.
-        val folderCommandQueue = remember(graph) { DesktopFolderCommandQueue() }
-        LaunchedEffect(graph, folderCommandQueue) {
-            try {
-                folderCommandQueue.drain()
-            } finally {
-                folderCommandQueue.close()
-            }
-        }
+        // Folder commands are enqueued directly into the graph-owned ordered queue, so closing the Compose UI
+        // cannot discard accepted clicks and graph shutdown drains them before rejecting folder submissions.
         val folderPickerRegistration = remember(graph) { DesktopFolderPickerRegistration() }
         val cancelFolderPicker: () -> Unit = remember(graph, folderPickerRegistration) {
             {
@@ -902,7 +894,7 @@ private fun DesktopApplicationContent(
                                 folderPickerRegistration.release(handle)
                             }
                             if (picked != null) {
-                                folderCommandQueue.enqueue {
+                                graph.enqueueFolderCommand {
                                     // Re-check and bind at the actual mutation, not only before dispatch:
                                     // the graph validates the token/generation atomically under its command lock.
                                     if (folderPickerRegistration.isCurrent(requestId) &&
@@ -936,7 +928,7 @@ private fun DesktopApplicationContent(
                         // control is bound to the generation it was constructed from.
                         val expectedGeneration = folderUiSnapshot.generation
                         cancelFolderPicker()
-                        folderCommandQueue.enqueue {
+                        graph.enqueueFolderCommand {
                             runCatching { graph.submitClearMusicFolder(expectedGeneration = expectedGeneration) }
                         }
                     }
@@ -944,7 +936,7 @@ private fun DesktopApplicationContent(
                 rescan = {
                     if (!smoke) {
                         val expectedGeneration = folderUiSnapshot.generation
-                        folderCommandQueue.enqueue {
+                        graph.enqueueFolderCommand {
                             runCatching { graph.submitRescanMusicFolder(expectedGeneration = expectedGeneration) }
                         }
                     }
@@ -952,7 +944,7 @@ private fun DesktopApplicationContent(
                 setNetworkFallback = { enabled ->
                     if (!smoke) {
                         val expectedGeneration = folderUiSnapshot.generation
-                        folderCommandQueue.enqueue {
+                        graph.enqueueFolderCommand {
                             runCatching {
                                 graph.submitSetFolderNetworkFallback(enabled, expectedGeneration = expectedGeneration)
                             }

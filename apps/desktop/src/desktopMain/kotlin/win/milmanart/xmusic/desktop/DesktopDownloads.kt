@@ -708,6 +708,9 @@ class DesktopDownloads internal constructor(
             val current = folderRoot ?: return null
             if (folderBlockedNoNetwork || folderStatus == FolderStatus.BLOCKED) return null
             if (enabled && folderStatus == FolderStatus.UNAVAILABLE) return null
+            // Coalesce redundant explicit On clicks at the ordered owner: re-granting an already requested/
+            // effective consent must not advance the revision and invalidate an authorized in-flight download.
+            if (enabled && (folderFallbackRequested || folderNetworkFallback)) return null
             root = current
             gen = rootGeneration
             rev = ++folderFallbackRevision
@@ -737,6 +740,13 @@ class DesktopDownloads internal constructor(
         if (!enabled) {
             val job = newTrackedJob(JobKind.FOLDER_REVOCATION, rootGen = gen) {
                 try {
+                    // Establish durable fail-closed recovery BEFORE waiting behind slow grants or decrypting the
+                    // persisted folder merely to bind the toggle; shutdown budget cannot erase accepted withdrawal.
+                    try {
+                        settings.recordAcceptedWithdrawal(root)
+                    } catch (t: Throwable) {
+                        xlog("downloads: early folder withdrawal recovery failed (${t::class.simpleName})")
+                    }
                     withFolderSettingsTurn(ticket) {
                         val withdrew = try {
                             settings.withdrawNetworkConsent(root)
@@ -2234,8 +2244,11 @@ class DesktopDownloads internal constructor(
 
     // ---- shutdown -------------------------------------------------------------------------------------------
 
-    /** Cancels queued scans/transfers/final commits, waits boundedly and removes all owned staged parts. */
-    suspend fun closeAndJoin(timeoutMs: Long = CLOSE_TIMEOUT_MS) {
+    /**
+     * Cancels queued scans/transfers/final commits, waits boundedly and removes all owned staged parts.
+     * Returns true only when all cleanup including accepted consent revocations completed within [timeoutMs].
+     */
+    suspend fun closeAndJoin(timeoutMs: Long = CLOSE_TIMEOUT_MS): Boolean {
         if (!closed) {
             val partsToCancel = ArrayList<Path>()
             synchronized(handleLock) {
@@ -2275,8 +2288,9 @@ class DesktopDownloads internal constructor(
                 }
             }
         }
-        if (joined == null) {
-            xlog("downloads: shutdown timed out after ${timeoutMs} ms")
+        val revocationsComplete = joined != null
+        if (!revocationsComplete) {
+            xlog("downloads: shutdown timed out after ${timeoutMs} ms; accepted revocation remains active")
         } else {
             // All accepted revocations completed; release the otherwise independent revocation scope.
             revocationJob.cancel()
@@ -2287,6 +2301,7 @@ class DesktopDownloads internal constructor(
             ownedParts.clear()
         }
         leftovers.forEach { cache.safeDeleteFile(it) }
+        return revocationsComplete
     }
 
     override fun close() {
@@ -4326,21 +4341,29 @@ class DesktopDownloads internal constructor(
             localTrackCreator: (AudioEngine, Path, Long, Int) -> AudioTrack = { engine, file, bytes, kind ->
                 createCachedAudioTrack(engine, file, bytes, kind)
             },
+            /** Non-redirecting/no-retry transport for consent-bound CDN GETs; ordinary playback keeps [http]. */
+            consentHttp: io.ktor.client.HttpClient = http,
         ): DesktopDownloads = DesktopDownloads(
             profileDir = profileDir,
             downloadAudio = { videoId, quality, maxBytes, write ->
-                downloadTrackAudio(yt, http, videoId, quality, maxBytes, writeChunk = write)
+                downloadTrackAudio(
+                    yt, http, videoId, quality, maxBytes,
+                    writeChunk = write, transferHttp = consentHttp,
+                )
             },
             qualityProvider = qualityProvider,
             toast = toast,
             // Production create always uses the detailed adapter so identity/format/refusal restart is available.
             downloadDetailed = { videoId, quality, maxBytes, exclude, write ->
-                downloadTrackAudioDetailed(yt, http, videoId, quality, maxBytes, exclude, writeChunk = write)
+                downloadTrackAudioDetailed(
+                    yt, http, videoId, quality, maxBytes, exclude,
+                    transferHttp = consentHttp, writeChunk = write,
+                )
             },
             downloadDetailedAuthorized = { videoId, quality, maxBytes, exclude, authorize, write ->
                 downloadTrackAudioDetailed(
                     yt, http, videoId, quality, maxBytes, exclude,
-                    authorize = authorize, writeChunk = write,
+                    transferHttp = consentHttp, authorize = authorize, writeChunk = write,
                 )
             },
             maskProvider = maskProvider,

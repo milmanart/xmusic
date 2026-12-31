@@ -18,8 +18,13 @@ internal class YouTubeSessionExpiryNotifier(
         private set
 
     fun onUnauthorized() {
-        sessionExpiredNotice = true
         val cleared = runCatching { clearSession() }.getOrDefault(false)
+        onUnauthorizedOutcome(cleared)
+    }
+
+    /** Records the outcome of a generation-checked clear performed by the host under its publication lock. */
+    fun onUnauthorizedOutcome(cleared: Boolean) {
+        sessionExpiredNotice = true
         if (!cleared) log("yt: session expired; cookie clear will retry on restart")
         runCatching {
             postCleanup {
