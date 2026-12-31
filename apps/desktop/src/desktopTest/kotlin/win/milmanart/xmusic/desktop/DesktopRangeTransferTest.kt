@@ -4,7 +4,11 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import okhttp3.Call
 import okhttp3.OkHttpClient
+import okhttp3.Response
+import java.io.IOException
+import java.util.WeakHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +47,16 @@ import kotlin.test.fail
  * outgoing request is rewritten to 127.0.0.1 by an OkHttp interceptor, so the test can never reach the network.
  */
 class DesktopRangeTransferTest {
+    private class SingleExchangeNetworkInterceptor : okhttp3.Interceptor {
+        private val seen: MutableMap<Call, Boolean> = java.util.Collections.synchronizedMap(WeakHashMap())
+        override fun intercept(chain: okhttp3.Interceptor.Chain): Response {
+            val call = chain.call()
+            val first = synchronized(seen) { seen.put(call, true) == null }
+            if (!first) throw IOException("consent-bound transport blocked an automatic follow-up request")
+            return chain.proceed(chain.request())
+        }
+    }
+
     private class FakeSolver : JsChallengeSolver {
         override suspend fun solve(
             playerKey: String,
@@ -122,6 +136,7 @@ class DesktopRangeTransferTest {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(false)
+                .addNetworkInterceptor(SingleExchangeNetworkInterceptor())
                 .build()
             httpNoFollow = HttpClient(OkHttp) {
                 engine { preconfigured = okNoFollow }
@@ -861,6 +876,114 @@ class DesktopRangeTransferTest {
                 store.closeAndJoin()
                 runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
                 runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+            }
+        }
+    }
+
+    @Test
+    fun consentBoundCdn503RetryAfterZeroIsNotRepeatedAfterWithdrawal() = runBlocking<Unit> {
+        val gateEntered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val released = AtomicBoolean(false)
+        val cdnRequests = AtomicInteger()
+        RangeHarness(
+            playerResponse = { _ -> playerResponse("vid503Cdn01", 1_000L) },
+            cdn = { exchange, _, _ ->
+                cdnRequests.incrementAndGet()
+                gateEntered.countDown()
+                if (release.await(10, TimeUnit.SECONDS)) released.set(true)
+                exchange.responseHeaders.add("Retry-After", "0")
+                exchange.sendResponseHeaders(503, -1)
+                exchange.close()
+            },
+        ).use { h ->
+            val profile = Files.createTempDirectory("xmusic-503-cdn-")
+            val root = Files.createTempDirectory("xmusic-503-cdn-root-")
+            val scanner = DesktopMusicFolderScanner(
+                fs = EmptyFolderFs(root),
+                forbiddenRoots = { emptyList() },
+                freeSpace = { Long.MAX_VALUE },
+            )
+            val store = DesktopDownloads.create(
+                profileDir = profile,
+                yt = h.ytNoFollow,
+                http = h.http,
+                consentHttp = h.httpNoFollow,
+                qualityProvider = { Quality.HIGH },
+                toast = {},
+                maskProvider = { 0 },
+                scanner = scanner,
+                ioDispatcher = Dispatchers.IO.limitedParallelism(1),
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                store.setFolderNetworkFallback(true)
+                store.awaitIdle()
+                store.save(listOf(Song("vid503Cdn01", "Cdn503")))
+                assertTrue(gateEntered.await(10, TimeUnit.SECONDS), "CDN 503 response should be gated")
+                store.setFolderNetworkFallback(false)
+                release.countDown()
+                withTimeout(5_000L) { store.awaitIdle() }
+                assertTrue(released.get(), "CDN 503 gate must be released by countDown, not timeout")
+                assertEquals(1, cdnRequests.get(), "503 Retry-After:0 must not issue a second physical CDN request")
+            } finally {
+                release.countDown()
+                store.closeAndJoin()
+                runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+                runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+            }
+        }
+    }
+
+    @Test
+    fun consentBoundResolver503RetryAfterZeroIsNotRepeatedAfterWithdrawal() = runBlocking<Unit> {
+        val gateEntered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val released = AtomicBoolean(false)
+        val iframeRequests = AtomicInteger()
+        RangeHarness(
+            playerResponse = { error("player must not be requested after resolver 503 withdrawal") },
+            cdn = { _, _, _ -> error("CDN must not be requested after resolver 503 withdrawal") },
+            other = { exchange, path ->
+                if (path == "/iframe_api") {
+                    iframeRequests.incrementAndGet()
+                    gateEntered.countDown()
+                    if (release.await(10, TimeUnit.SECONDS)) released.set(true)
+                    exchange.responseHeaders.add("Retry-After", "0")
+                    exchange.sendResponseHeaders(503, -1)
+                    exchange.close()
+                } else {
+                    serveJson(exchange, """{"responseContext":{"visitorData":"VDtest"}}""")
+                }
+            },
+        ).use { h ->
+            h.ytNoFollow.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            val authorized = AtomicBoolean(true)
+            val result = CompletableDeferred<win.milmanart.xmusic.player.DownloadedStream?>()
+            val job = launch(Dispatchers.IO) {
+                result.complete(
+                    downloadTrackAudioDetailed(
+                        h.ytNoFollow, h.httpNoFollow, "vid503Res01", Quality.HIGH, 16_000L,
+                        transferHttp = h.httpNoFollow,
+                        writeChunk = { _, _ -> }, authorize = { authorized.get() },
+                    ),
+                )
+            }
+            try {
+                assertTrue(gateEntered.await(10, TimeUnit.SECONDS), "resolver 503 response should be gated")
+                authorized.set(false)
+                release.countDown()
+                withTimeout(5_000L) { job.join() }
+                assertTrue(released.get(), "resolver 503 gate must be released by countDown, not timeout")
+                assertNull(withTimeout(2_000L) { result.await() })
+                assertEquals(1, iframeRequests.get(), "503 Retry-After:0 must not issue a second physical resolver request")
+                assertEquals(0, h.playerCalls.get())
+                assertEquals(0, h.cdnCalls.get())
+            } finally {
+                release.countDown()
+                withTimeout(3_000L) { job.join() }
             }
         }
     }

@@ -15,6 +15,7 @@ import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.prefs.Preferences
 
 internal enum class FolderSettingsError {
@@ -117,14 +118,20 @@ internal class DesktopFolderSettings(
     private val access: MusicFileSystem = WindowsMusicFileAccess(),
 ) {
     private val lock = Any()
-    /** Serializes durable revocation-layer writes/clears without acquiring [lock] (never blocks behind decrypt). */
-    private val revocationIoLock = Any()
+    /** Independent layer locks so a blocked marker operation cannot hold up the independent store (and vice versa). */
+    private val markerIoLock = Any()
+    private val independentIoLock = Any()
     private val profileKey: String = prefs.file.toAbsolutePath().normalize().toString()
     private val preferenceKey: String = MessageDigest.getInstance("SHA-256")
         .digest(profileKey.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
     /** Test seam: force the profile-local tombstone write to fail (for simultaneous-failure regression tests). */
     @Volatile internal var revocationMarkerFailureForTest: (() -> Boolean)? = null
+    /** Test seam: runs at the start of marker persistence, before the first filesystem mutation. */
+    @Volatile internal var revocationMarkerWriteHookForTest: (() -> Unit)? = null
+    /** In-memory binding cache for the persisted root, so early recovery can reject another folder without decrypting. */
+    @Volatile private var persistedRootKnown: Boolean = false
+    @Volatile private var persistedRootIdentity: Path? = null
     /**
      * Durable fail-closed revocation tombstone kept beside prefs.json. A failed withdrawal writes this marker
      * independently of [FilePrefs] so a restart cannot restore an old hybrid grant even while prefs writes keep
@@ -188,12 +195,16 @@ internal class DesktopFolderSettings(
         val raw = prefs.get(KEY_FOLDER)
         if (raw == null) {
             // Absent root means the original network mode, regardless of a stray network key.
+            persistedRootKnown = true
+            persistedRootIdentity = null
             lastErrorValue = null
             noticeValue = null
             return FolderConfig(root = null, allowNetwork = true, blocked = false)
         }
         when (val decoded = decodePersistedRoot(raw)) {
             is DecodeResult.Ok -> {
+                persistedRootKnown = true
+                persistedRootIdentity = decoded.canonical
                 val allowNetwork = prefs.get(KEY_NETWORK) == "1" &&
                     !fallbackRevokedInMemory &&
                     !hasDurableRevocationLocked()
@@ -202,6 +213,8 @@ internal class DesktopFolderSettings(
                 FolderConfig(root = decoded.canonical, allowNetwork = allowNetwork, blocked = false)
             }
             is DecodeResult.Failed -> {
+                persistedRootKnown = false
+                persistedRootIdentity = null
                 blockedInMemory = true
                 lastErrorValue = decoded.error
                 noticeValue = null
@@ -302,6 +315,8 @@ internal class DesktopFolderSettings(
                 message = saveFailedMessage(),
             )
         }
+        persistedRootKnown = true
+        persistedRootIdentity = canonical
         val grantStillDesired = if (networkValue == "1" && stillDesired != null) {
             try {
                 stillDesired()
@@ -371,6 +386,8 @@ internal class DesktopFolderSettings(
         val raw = prefs.get(KEY_FOLDER) ?: run {
             // A session-only folder has no durable hybrid consent bound to it, but the session copy must still
             // fail closed so a later load cannot resurrect the in-memory grant.
+            persistedRootKnown = true
+            persistedRootIdentity = null
             failClosedSession()
             fallbackRevokedInMemory = true
             FolderConsentSessionRevocations.mark(profileKey)
@@ -380,13 +397,17 @@ internal class DesktopFolderSettings(
         }
         val persistedPath = decodePersistedLexical(raw)
         if (persistedPath != null) {
+            persistedRootKnown = true
+            persistedRootIdentity = persistedPath
             val normalizedRoot = try {
                 root.toAbsolutePath().normalize()
             } catch (_: Throwable) {
                 null
             }
             if (normalizedRoot != null && !FolderPathPolicy.samePath(persistedPath, normalizedRoot)) {
-                // Another folder is persisted; never alter its consent from a stale/session-only selector.
+                // Another folder is persisted; never alter its consent from a stale/session-only selector, but
+                // fail closed the session-only copy of the requested root.
+                failClosedSession()
                 return true
             }
         }
@@ -446,13 +467,34 @@ internal class DesktopFolderSettings(
         return layersOk
     }
 
-    private fun writeDurableRevocationLayers(): Boolean = synchronized(revocationIoLock) {
-        val markerOk = writeRevocationMarkerFileLocked()
-        val independentOk = runCatching { independentRevocation.markRevoked(preferenceKey) }.getOrDefault(false)
-        markerOk || independentOk
+    private fun writeMarkerLayer(): Boolean = synchronized(markerIoLock) {
+        writeRevocationMarkerFileLocked()
+    }
+
+    private fun writeIndependentLayer(): Boolean = synchronized(independentIoLock) {
+        runCatching { independentRevocation.markRevoked(preferenceKey) }.getOrDefault(false)
+    }
+
+    private fun writeDurableRevocationLayers(): Boolean {
+        // Run both durable layers independently: a blocked marker filesystem call must never prevent the
+        // independent store from recording revocation (and vice versa).
+        val markerTask = recoveryExecutor.submit<Boolean> { writeMarkerLayer() }
+        val independentTask = recoveryExecutor.submit<Boolean> { writeIndependentLayer() }
+        val markerOk = try {
+            markerTask.get()
+        } catch (_: Throwable) {
+            false
+        }
+        val independentOk = try {
+            independentTask.get()
+        } catch (_: Throwable) {
+            false
+        }
+        return markerOk || independentOk
     }
 
     private fun writeRevocationMarkerFileLocked(): Boolean {
+        revocationMarkerWriteHookForTest?.invoke()
         val failure = revocationMarkerFailureForTest
         if (failure != null) {
             val failed = try {
@@ -538,10 +580,12 @@ internal class DesktopFolderSettings(
         }
     }
 
-    private fun clearDurableRevocationsLocked(): Boolean = synchronized(revocationIoLock) {
-        val markerOk = clearRevocationMarkerFileLocked()
-        val independentOk = runCatching { independentRevocation.clearRevoked(preferenceKey) }.getOrDefault(false)
-        if (markerOk && independentOk) {
+    private fun clearDurableRevocationsLocked(): Boolean {
+        val markerOk = synchronized(markerIoLock) { clearRevocationMarkerFileLocked() }
+        val independentOk = synchronized(independentIoLock) {
+            runCatching { independentRevocation.clearRevoked(preferenceKey) }.getOrDefault(false)
+        }
+        return if (markerOk && independentOk) {
             FolderConsentSessionRevocations.clear(profileKey)
             true
         } else {
@@ -567,13 +611,38 @@ internal class DesktopFolderSettings(
      * [lock] so shutdown budget is never lost behind a blocked credentials decrypt.
      */
     internal fun recordAcceptedWithdrawal(root: Path) {
+        val normalizedRoot = try {
+            root.toAbsolutePath().normalize()
+        } catch (_: Throwable) {
+            null
+        }
+        // Bind recovery to the durable folder identity. A session-only replacement must never revoke the
+        // previously persisted folder's consent through profile-wide marker/independent/prefs layers.
+        val known = persistedRootKnown
+        val persisted = persistedRootIdentity
+        if (known) {
+            if (persisted == null) return
+            if (normalizedRoot != null && !FolderPathPolicy.samePath(persisted, normalizedRoot)) return
+        } else {
+            val raw = runCatching { prefs.get(KEY_FOLDER) }.getOrNull() ?: return
+            val decoded = decodePersistedLexical(raw)
+            if (decoded != null) {
+                persistedRootKnown = true
+                persistedRootIdentity = decoded
+                if (normalizedRoot != null && !FolderPathPolicy.samePath(decoded, normalizedRoot)) return
+            }
+            // Unreadable persisted blob falls through fail-closed.
+        }
         FolderConsentSessionRevocations.mark(profileKey)
-        val layersOk = writeDurableRevocationLayers()
-        // Queue durable "0" for the next write as an additional layer; marker/independent state is already durable
-        // even if FilePrefs is currently held by another write.
+        // Start both filesystem paths independently before touching FilePrefs so a blocked marker operation cannot
+        // prevent the independent store or staged fail-closed prefs from progressing.
+        val markerTask = recoveryExecutor.submit<Boolean> { writeMarkerLayer() }
+        val independentTask = recoveryExecutor.submit<Boolean> { writeIndependentLayer() }
         runCatching { prefs.stageFailClosed(KEY_NETWORK, "0") }
-        if (!layersOk) {
-            xlog("folders: early withdrawal recovery layers incomplete; session invalidation active")
+        val markerOk = try { markerTask.get() } catch (_: Throwable) { false }
+        val independentOk = try { independentTask.get() } catch (_: Throwable) { false }
+        if (!markerOk && !independentOk) {
+            xlog("folders: early withdrawal recovery layers incomplete; session/staged-prefs active")
         }
     }
 
@@ -603,6 +672,8 @@ internal class DesktopFolderSettings(
     private fun clearLocked(): Boolean {
         val persisted = prefs.putBatch(mapOf(KEY_FOLDER to null, KEY_NETWORK to null))
         if (persisted) {
+            persistedRootKnown = true
+            persistedRootIdentity = null
             sessionOnlyFlag = false
             sessionConfig = null
             blockedInMemory = false
@@ -644,9 +715,18 @@ internal class DesktopFolderSettings(
         tr("Не удалось сохранить настройку", "Could not save setting")
 
     private fun persistedRootMatches(canonical: Path): Boolean {
-        val raw = prefs.get(KEY_FOLDER) ?: return false
+        val raw = prefs.get(KEY_FOLDER) ?: run {
+            persistedRootKnown = true
+            persistedRootIdentity = null
+            return false
+        }
         val decoded = decodePersistedRoot(raw)
-        return decoded is DecodeResult.Ok && FolderPathPolicy.samePath(decoded.canonical, canonical)
+        if (decoded is DecodeResult.Ok) {
+            persistedRootKnown = true
+            persistedRootIdentity = decoded.canonical
+            return FolderPathPolicy.samePath(decoded.canonical, canonical)
+        }
+        return false
     }
 
     /** Decodes the protected blob to a safe normalized path without touching the filesystem (works unplugged). */
@@ -744,6 +824,8 @@ internal class DesktopFolderSettings(
         const val MAX_BLOB_BYTES = 64 * 1024
         val ENTROPY: ByteArray = ENTROPY_TEXT.toByteArray(Charsets.UTF_8)
         private val REVOCATION_MARKER_BYTES: ByteArray = "revoked\n".toByteArray(Charsets.UTF_8)
+        private val recoveryExecutor: java.util.concurrent.ExecutorService =
+            Executors.newCachedThreadPool { r -> Thread(r, "xmusic-folder-recovery").apply { isDaemon = true } }
 
         /** Test hook: clears in-process session invalidation to simulate an actual new process for independent-store tests. */
         internal fun clearSessionRevocationsForTest(prefsFile: Path) {

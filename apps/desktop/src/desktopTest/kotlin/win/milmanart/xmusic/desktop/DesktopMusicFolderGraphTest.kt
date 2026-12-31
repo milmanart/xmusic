@@ -1446,8 +1446,132 @@ class DesktopMusicFolderGraphTest {
             if (decryptEntered.count == 0L) {
                 assertTrue(awaitTrue(2_000L) { decryptReleased.get() }, "decrypt gate must be released by countDown")
             }
-            runBlocking { runCatching { graph.downloads.awaitIdle() } }
+            runBlocking { runCatching { withTimeout(5_000L) { graph.downloads.awaitIdle() } } }
             runBlocking { runCatching { graph.shutdown() } }
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun blockedMarkerRecoveryStillCompletesIndependentRevocationBeforeShutdownBudgetExpires() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-h5-marker-block-profile-")
+        val root = tempDir("xmusic-folder-h5-marker-block-root-")
+        val prefsFile = profile.resolve("prefs.json")
+        val fs = LocalTestMusicFileSystem()
+        val independent = MemoryFolderRevocationPersistence()
+        val graph = createGraph(profile, fileSystem = fs, revocation = independent)
+        val markerEntered = CountDownLatch(1)
+        val releaseMarker = CountDownLatch(1)
+        val markerReleased = AtomicBoolean(false)
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+            graph.selectMusicFolder(root)
+            assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+            val gen = graph.folderSnapshot.value.generation
+            graph.setFolderNetworkFallback(true, expectedGeneration = gen)
+            withTimeout(5_000L) { graph.downloads.awaitIdle() }
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            val settings = assertNotNull(graph.folderSettingsForTest)
+            settings.revocationMarkerWriteHookForTest = {
+                markerEntered.countDown()
+                if (releaseMarker.await(10, TimeUnit.SECONDS)) markerReleased.set(true)
+            }
+            assertTrue(
+                graph.enqueueFolderCommand {
+                    graph.submitSetFolderNetworkFallback(false, expectedGeneration = gen)
+                },
+            )
+            assertTrue(markerEntered.await(10, TimeUnit.SECONDS), "marker write should block before first persistent change")
+            assertTrue(awaitTrue(2_000L) { independent.keys().size == 1 }, "independent revocation must progress past blocked marker")
+
+            assertFalse(
+                withTimeout(10_000L) { graph.shutdown(6_000L) },
+                "blocked revocation must surface as shutdown failure",
+            )
+
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
+            val reconstructed = DesktopFolderSettings(
+                FilePrefs(prefsFile),
+                FakeProtector(),
+                independent,
+                access = fs,
+            ).load()
+            assertFalse(reconstructed.allowNetwork, "independent revocation must survive with process-local state cleared")
+        } finally {
+            graph.folderSettingsForTest?.revocationMarkerWriteHookForTest = null
+            releaseMarker.countDown()
+            if (markerEntered.count == 0L) {
+                assertTrue(awaitTrue(2_000L) { markerReleased.get() }, "marker gate must be released by countDown")
+            }
+            runBlocking { runCatching { withTimeout(5_000L) { graph.downloads.awaitIdle() } } }
+            runBlocking { runCatching { graph.shutdown() } }
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun blockedIndependentStoreRecoveryStillPersistsMarkerBeforeShutdownBudgetExpires() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-h5-independent-block-profile-")
+        val root = tempDir("xmusic-folder-h5-independent-block-root-")
+        val prefsFile = profile.resolve("prefs.json")
+        val fs = LocalTestMusicFileSystem()
+        val blockEntered = CountDownLatch(1)
+        val releaseBlock = CountDownLatch(1)
+        val blockReleased = AtomicBoolean(false)
+        val blockingIndependent = object : FolderRevocationPersistence {
+            override fun read(profileKey: String): FolderRevocationState = FolderRevocationState.NOT_REVOKED
+            override fun markRevoked(profileKey: String): Boolean {
+                blockEntered.countDown()
+                if (releaseBlock.await(10, TimeUnit.SECONDS)) blockReleased.set(true)
+                return false
+            }
+            override fun clearRevoked(profileKey: String): Boolean = true
+        }
+        val graph = createGraph(profile, fileSystem = fs, revocation = blockingIndependent)
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+            graph.selectMusicFolder(root)
+            assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+            val gen = graph.folderSnapshot.value.generation
+            graph.setFolderNetworkFallback(true, expectedGeneration = gen)
+            withTimeout(5_000L) { graph.downloads.awaitIdle() }
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            assertTrue(
+                graph.enqueueFolderCommand {
+                    graph.submitSetFolderNetworkFallback(false, expectedGeneration = gen)
+                },
+            )
+            assertTrue(blockEntered.await(10, TimeUnit.SECONDS), "independent revocation should block")
+            val marker = profile.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+            assertTrue(awaitTrue(2_000L) { Files.exists(marker) }, "marker must be written past blocked independent store")
+
+            assertFalse(
+                withTimeout(10_000L) { graph.shutdown(6_000L) },
+                "blocked independent store must surface as shutdown failure",
+            )
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
+            val reconstructed = DesktopFolderSettings(
+                FilePrefs(prefsFile),
+                FakeProtector(),
+                MemoryFolderRevocationPersistence(),
+                access = fs,
+            ).load()
+            assertFalse(reconstructed.allowNetwork, "marker/prefs recovery must survive blocked independent store")
+        } finally {
+            releaseBlock.countDown()
+            if (blockEntered.count == 0L) {
+                assertTrue(awaitTrue(2_000L) { blockReleased.get() }, "independent gate must be released by countDown")
+            }
+            runBlocking { runCatching { withTimeout(5_000L) { graph.downloads.awaitIdle() } } }
+            runBlocking { runCatching { graph.shutdown() } }
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
             deleteRecursively(profile)
             deleteRecursively(root)
         }
