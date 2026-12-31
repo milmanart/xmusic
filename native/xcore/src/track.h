@@ -210,6 +210,9 @@ public:
     bool has_error() const;
     // Nonallocating terminal error publication from any worker thread (used by local prepare/decode catches).
     void mark_worker_error(int code, const char* msg) noexcept;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    bool test_webm_scan_need_active() const;
+#endif
 
     // ---- shared with the audio callback ----
     std::atomic<bool> ready{false};        // header parsed, stores initialized
@@ -265,6 +268,8 @@ private:
     bool webm_try_parse_cluster_locked(size_t i);
     void webm_clear_scan_need_locked();
     void webm_schedule_cluster_fetch_locked(size_t index);
+    bool webm_scan_need_owner_allowed_locked(int64_t owner, int64_t limit_end) const;
+    bool webm_scan_need_serviceable_locked(int64_t owner, int64_t nf, int64_t nt) const;
     bool webm_prefix_offset_locked(size_t ci, size_t pi, bool include_target_lead, int64_t* offset,
                                    bool* audible_started, size_t* missing_cluster);
     WebmEndResult webm_compute_exact_end_locked(int64_t* exact, size_t* missing_cluster);

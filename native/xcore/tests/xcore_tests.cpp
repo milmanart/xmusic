@@ -14559,6 +14559,200 @@ static void test_sparse_next_eviction_snapshot() {
 #endif
 }
 
+// Neon native final review: >48 MiB cued WebM sparse cold seek/eviction livelock and first-audible
+// malformed leading-gap consistency.
+static void test_neon_native_final() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    namespace eb = xc::ebml;
+    const std::vector<uint8_t> head = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 0x01,
+                                       0x80, 0xBB, 0, 0, 0, 0, 0};
+    auto info_el = [&](uint64_t scale, float dur_units) {
+        uint32_t u = 0;
+        std::memcpy(&u, &dur_units, 4);
+        std::vector<uint8_t> db = {static_cast<uint8_t>(u >> 24), static_cast<uint8_t>(u >> 16),
+                                   static_cast<uint8_t>(u >> 8), static_cast<uint8_t>(u)};
+        return el(eb::kInfo, cat({uint_el(eb::kTimecodeScale, scale, 4), el(eb::kDuration, db)}));
+    };
+    auto tracks_el = [&]() {
+        auto track = el(eb::kTrackEntry,
+                        cat({uint_el(eb::kTrackNumber, 1, 1), uint_el(eb::kTrackType, 2, 1),
+                             el(eb::kCodecID, {'A', '_', 'O', 'P', 'U', 'S'}), el(eb::kCodecPrivate, head),
+                             uint_el(eb::kCodecDelay, 6500000, 4)}));
+        return el(eb::kTracks, track);
+    };
+    auto block_el = [&](int16_t rel, const std::vector<uint8_t>& p) {
+        std::vector<uint8_t> b = {0x81, static_cast<uint8_t>(rel >> 8), static_cast<uint8_t>(rel & 0xFF), 0x80};
+        b.insert(b.end(), p.begin(), p.end());
+        return el(eb::kSimpleBlock, b);
+    };
+    auto cue_point4 = [&](uint32_t t_units, uint32_t pos) {
+        return el(eb::kCuePoint,
+                  cat({uint_el(eb::kCueTime, t_units, 4),
+                       el(eb::kCueTrackPositions,
+                          cat({uint_el(0xF7, 1, 1), uint_el(eb::kCueClusterPosition, pos, 4)}))}));
+    };
+    auto cluster4 = [&](uint32_t tc, const std::vector<uint8_t>& body) {
+        return el(eb::kCluster, cat({uint_el(eb::kTimecode, tc, 4), body}));
+    };
+    const std::vector<uint8_t> pkt = {0xF8, 0, 0};
+    auto audio_n = [&](int count, bool trim_first) {
+        std::vector<uint8_t> body;
+        for (int i = 0; i < count; ++i) {
+            if (i == 0 && trim_first) {
+                std::vector<uint8_t> blk = {0x81, 0, 0, 0x80};
+                blk.insert(blk.end(), pkt.begin(), pkt.end());
+                auto bg = el(eb::kBlockGroup,
+                             cat({el(eb::kBlock, blk), uint_el(eb::kDiscardPadding, 500000ull, 8)}));
+                body.insert(body.end(), bg.begin(), bg.end());
+            } else {
+                auto bl = block_el(static_cast<int16_t>(i * 20), pkt);
+                body.insert(body.end(), bl.begin(), bl.end());
+            }
+        }
+        return body;
+    };
+
+    // H1: >48 MiB cued WebM with trimmed Cluster 0 at <64 KiB, an intermediate cluster at >48 MiB and a
+    // target cluster past it. Cold seek near the target must service Cluster 0 metadata first, survive
+    // evict_if_snapshot without a fetch/evict livelock, publish the exact trimmed timeline and clear pins.
+    {
+        auto cl0 = cluster4(0, audio_n(8, true));
+        auto cmid = cluster4(40000, audio_n(2, false));
+        auto ctgt = cluster4(100000, audio_n(8, false));
+        auto header_pad = el(eb::kVoid, std::vector<uint8_t>(8192, 0));
+        auto info = info_el(1000000, 100320.0f);
+        auto tr = tracks_el();
+        const size_t ebml_sz = el(eb::kEBML, {}).size();
+        const size_t seg_header_sz = 4 + 8;
+        auto mk_cues = [&](uint64_t c0_rel, uint64_t cmid_rel, uint64_t ctgt_rel) {
+            return el(eb::kCues, cat({cue_point4(0, static_cast<uint32_t>(c0_rel)),
+                                      cue_point4(40000, static_cast<uint32_t>(cmid_rel)),
+                                      cue_point4(100000, static_cast<uint32_t>(ctgt_rel))}));
+        };
+        auto cues0 = mk_cues(0, 0, 0);
+        const uint64_t c0_rel = cues0.size() + info.size() + tr.size() + header_pad.size();
+        const int64_t want_cmid_rel = (48ll * 1024 * 1024) + (128ll * 1024);
+        const int64_t void_header = 1 + 8;
+        const int64_t gap_body = want_cmid_rel - static_cast<int64_t>(c0_rel + cl0.size()) - void_header;
+        CHECK(gap_body > 0);
+        const uint64_t cmid_rel = c0_rel + cl0.size() + static_cast<uint64_t>(void_header + gap_body);
+        const uint64_t ctgt_rel = cmid_rel + cmid.size();
+        CHECK(cues0.size() == mk_cues(0, cmid_rel, ctgt_rel).size());
+        auto cues = mk_cues(c0_rel, cmid_rel, ctgt_rel);
+        const uint64_t seg_body_sz =
+            cues.size() + info.size() + tr.size() + header_pad.size() + cl0.size() +
+            static_cast<uint64_t>(void_header + gap_body) + cmid.size() + ctgt.size();
+        std::vector<uint8_t> bytes;
+        bytes.reserve(ebml_sz + seg_header_sz + seg_body_sz);
+        auto append = [&](const std::vector<uint8_t>& v) {
+            bytes.insert(bytes.end(), v.begin(), v.end());
+        };
+        append(el(eb::kEBML, {}));
+        put_id(bytes, eb::kSegment);
+        put_size8(bytes, seg_body_sz);
+        append(cues);
+        append(info);
+        append(tr);
+        append(header_pad);
+        append(cl0);
+        put_id(bytes, eb::kVoid);
+        put_size8(bytes, static_cast<uint64_t>(gap_body));
+        bytes.resize(bytes.size() + static_cast<size_t>(gap_body), 0);
+        append(cmid);
+        append(ctgt);
+        CHECK(bytes.size() > 48ll * 1024 * 1024);
+        const int64_t segment_data = static_cast<int64_t>(ebml_sz + seg_header_sz);
+        const int64_t c0_off = segment_data + static_cast<int64_t>(c0_rel);
+        const int64_t cmid_off = segment_data + static_cast<int64_t>(cmid_rel);
+        const int64_t ctgt_off = segment_data + static_cast<int64_t>(ctgt_rel);
+        CHECK(c0_off > 0 && c0_off < 64 * 1024);
+        CHECK(cl0.size() < 64 * 1024);
+        CHECK(cmid_off > 48ll * 1024 * 1024);
+        CHECK(ctgt_off > cmid_off);
+        const int64_t seek_pos = 4805000;  // inside the 100 s target cluster, beyond 48 MiB in bytes
+        const int64_t exact_end = (100000ll * 48 - 312) + 8 * 960 - 24;
+        auto sh = std::make_shared<Shared>();
+        Track t(9800, sh, static_cast<int64_t>(bytes.size()), 0, false);
+        CHECK(t.feed(0, bytes.data(), static_cast<size_t>(c0_off + 12)) == XC_OK);
+        t.set_role_position_and_bump(kRoleCurrent, seek_pos);
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(ti.header_ready && ti.error == 0);
+        bool cluster0_fetched = false;
+        int cluster0_fetches = 0;
+        bool completed = false;
+        int iterations = 0;
+        for (; iterations < 256; ++iterations) {
+            DecodeSnapshot snap = t.op_snapshot();
+            snap.from = seek_pos;
+            snap.to = seek_pos + 48000;
+            t.decode_some_snapshot(snap, 25, nullptr);
+            t.evict_if_snapshot(snap.from, snap);
+            t.info(&ti);
+            if (ti.error != 0) break;
+            if (ti.duration_samples == exact_end &&
+                t.orig.first_missing(4804800, exact_end) == exact_end) {
+                completed = true;
+                break;
+            }
+            int64_t lo = 0, hi = 0;
+            if (!t.next_fetch(64 * 1024, &lo, &hi)) continue;
+            CHECK(lo >= 0 && hi > lo && hi <= static_cast<int64_t>(bytes.size()));
+            if (lo < c0_off + static_cast<int64_t>(cl0.size()) && hi > c0_off) {
+                cluster0_fetched = true;
+                ++cluster0_fetches;
+            }
+            CHECK(t.feed(lo, bytes.data() + lo, static_cast<size_t>(hi - lo)) == XC_OK);
+        }
+        if (!completed || ti.error != 0 || !cluster0_fetched) {
+            std::printf("  neon H1 completed=%d err=%d iter=%d c0_fetched=%d fetches=%d dur=%lld miss=%lld\n",
+                        completed ? 1 : 0, (int)ti.error, iterations, cluster0_fetched ? 1 : 0, cluster0_fetches,
+                        (long long)ti.duration_samples, (long long)t.orig.first_missing(4804800, exact_end));
+        }
+        CHECK(completed);
+        CHECK(iterations < 256);
+        CHECK(ti.error == 0 && !t.has_error());
+        CHECK(cluster0_fetched);
+        CHECK(ti.duration_samples == exact_end);
+        CHECK(t.orig.first_missing(4804800, exact_end) == exact_end);
+        CHECK(t.orig.ready_run(4804800, exact_end - 4804800) == exact_end - 4804800);
+        // After resolution the explicit scan pin must be cleared and must not displace/evict the active
+        // target cluster bytes during eviction.
+        CHECK(!t.test_webm_scan_need_active());
+        DecodeSnapshot final_snap = t.op_snapshot();
+        final_snap.from = seek_pos;
+        final_snap.to = seek_pos + 48000;
+        t.evict_if_snapshot(final_snap.from, final_snap);
+        CHECK(!t.test_webm_scan_need_active());
+        std::vector<uint8_t> ctgt_buf(ctgt.size());
+        CHECK(t.read_bytes(ctgt_off, ctgt_buf.data(), ctgt_buf.size()) == ctgt_buf.size());
+    }
+
+    // Hardening 1: malformed first audible packet with pk.start > 48 must not bypass the leading-gap
+    // error when a cold seek lands directly on it with need close to its start.
+    {
+        auto tr = el(eb::kTracks,
+                     el(eb::kTrackEntry,
+                        cat({uint_el(eb::kTrackNumber, 1, 1), uint_el(eb::kTrackType, 2, 1),
+                             el(eb::kCodecID, {'A', '_', 'O', 'P', 'U', 'S'}), el(eb::kCodecPrivate, head),
+                             uint_el(eb::kCodecDelay, 6500000, 4)})));
+        auto cl = cluster4(40, block_el(0, pkt));
+        auto info = info_el(1000000, 100.0f);
+        auto bytes = cat({el(eb::kEBML, {}), el(eb::kSegment, cat({info, tr, cl}))});
+        auto sh = std::make_shared<Shared>();
+        Track t(9801, sh, static_cast<int64_t>(bytes.size()), 0, false);
+        CHECK(t.feed(0, bytes.data(), bytes.size()) == XC_OK);
+        const bool worked = t.decode_some(1600, 2000, 64, nullptr);
+        xc_track_info ti{};
+        t.info(&ti);
+        CHECK(!worked);
+        CHECK(ti.error == XC_ERR_FORMAT && t.has_error());
+        CHECK(t.orig.first_missing(1600, 2000) == 1600);
+    }
+#endif
+}
+
 // W3-G fix6 H1: ordered queued assignments/seeks carry control identities; an earlier assignment must not
 // consume/clear a newer pending seek, including across gapless promotion in an in-flight render.
 static void test_queued_seek_assignment_identity() {
@@ -14736,17 +14930,83 @@ static void test_queued_seek_assignment_identity() {
         std::thread seeker([&] { seek_rc = e.seek(target); });
         const bool ctrl_paused = track_ctrl_publish_test_wait_entered(3000);
         CHECK(ctrl_paused);
-        // Let the promotion complete while control seek is paused between sequence and token publication.
-        e.test_mixer_after_commands_release();
-        renderer.join();
-        e.test_mixer_after_commands_arm(false);
-        CHECK(nxt->op_role() == kRoleCurrent);
-        CHECK(cur->op_role() == kRoleNone);
+        // Seek holds slot_transition_ through token publication: release the seek first, then let the
+        // promotion complete (it inherits the pending seek) before the next callback consumes it.
         track_ctrl_publish_test_release();
         seeker.join();
         track_ctrl_publish_test_arm(false);
         track_ctrl_publish_test_release();
         CHECK(seek_rc == XC_OK);
+        CHECK(nxt->op_role() == kRoleNext);
+        CHECK(cur->op_role() == kRoleCurrent);
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        CHECK(nxt->op_role() == kRoleCurrent);
+        CHECK(cur->op_role() == kRoleNone);
+        std::vector<float> out2(2 * 960, 0.f);
+        e.render(out2.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == nxt->id);
+        CHECK(st.cursor == target + 960);
+        CHECK(nxt->op_snapshot().playhead == target);
+        for (int i = 0; i < 960; ++i) {
+            const float want = next_pcm[static_cast<size_t>(target + i) * 2] / 32768.0f;
+            CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
+            CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
+        }
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // H2 (Neon native final): B precedes A in held_; pause seek after observing B as kRoleNext via the
+    // generation-bump commit hook (while it still owns slot_transition_), verify promotion is serialized,
+    // then let seek publish on A and A->B promotion complete; the queued seek must apply to promoted B.
+    {
+        const int64_t cur_frames = 960;
+        const int64_t next_frames = 48000 * 8;
+        std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
+        fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
+        std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
+        fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(e, next_pcm, next_frames);
+        CHECK(e.set_next(nxt) == XC_OK);  // B first in held_
+        CHECK(e.set_track(cur, 0) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 1920, 0.f);
+        e.test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e.render(out.data(), 1920); });
+        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        const int64_t target = 192000;
+        track_op_commit_test_arm(true);
+        int seek_rc = XC_ERR_STATE;
+        std::thread seeker([&] { seek_rc = e.seek(target); });
+        const bool paused_at_b = track_op_commit_test_wait_entered(3000);
+        CHECK(paused_at_b);
+        // We are paused in B's kRoleNext generation bump, before A is inspected, while seek owns the
+        // slot-transition serialization.
+        CHECK(e.test_slot_transition_held());
+        CHECK(nxt->op_role() == kRoleNext);
+        CHECK(cur->op_role() == kRoleCurrent);
+        // Resume seek first: it routes to A and publishes the pending seek; then release the paused
+        // renderer so promotion A->B inherits the pending seek and the next callback consumes it on B.
+        track_op_commit_test_release();
+        seeker.join();
+        track_op_commit_test_arm(false);
+        CHECK(seek_rc == XC_OK);
+        CHECK(!e.test_slot_transition_held());
+        CHECK(nxt->op_role() == kRoleNext);
+        CHECK(cur->op_role() == kRoleCurrent);
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        CHECK(nxt->op_role() == kRoleCurrent);
+        CHECK(cur->op_role() == kRoleNone);
         std::vector<float> out2(2 * 960, 0.f);
         e.render(out2.data(), 960);
         xc_engine_status st{};
@@ -15451,6 +15711,7 @@ int main() {
     std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();
     std::printf("RUN test_next_eviction_completion_gate\n"); std::fflush(stdout); test_next_eviction_completion_gate();
     std::printf("RUN test_sparse_next_eviction_snapshot\n"); std::fflush(stdout); test_sparse_next_eviction_snapshot();
+    std::printf("RUN test_neon_native_final\n"); std::fflush(stdout); test_neon_native_final();
     std::printf("RUN test_queued_seek_assignment_identity\n"); std::fflush(stdout); test_queued_seek_assignment_identity();
     std::printf("RUN test_callback_generation_no_rollback\n"); std::fflush(stdout); test_callback_generation_no_rollback();
     std::printf("RUN test_stopped_seek_readiness_query\n"); std::fflush(stdout); test_stopped_seek_readiness_query();

@@ -278,6 +278,7 @@ public:
     void test_mixer_after_commands_arm(bool on);
     bool test_wait_mixer_after_commands_entered(int timeout_ms);
     void test_mixer_after_commands_release();
+    bool test_slot_transition_held() const { return slot_transition_.load(std::memory_order_acquire); }
     // Device-change rollback hooks.
     void test_fake_set_available(const char* id, bool available);
     void test_fake_fail_start(int count);
