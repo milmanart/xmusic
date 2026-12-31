@@ -735,37 +735,45 @@ int Engine::pause(int32_t fade_ms) {
 
 int Engine::seek(int64_t sample) {
     std::lock_guard<std::mutex> lk(mu_);
-    // The current-slot seek has one owner: validate role at token publication and retry routing if a
-    // concurrent gapless promotion moved kRoleCurrent to another track before publication completed.
+    // The current-slot seek has one owner: serialize role discovery and seek-token publication with
+    // slot transitions (set_track/set_next and callback promotion) so a promotion cannot move
+    // kRoleCurrent between visiting held_ entries and lose the queued seek.
     const uint64_t seq = next_cmd_seq_locked();
     uint64_t expected = 0;
     bool routed = false;
-    for (int attempt = 0; attempt < 64 && !routed; ++attempt) {
-        bool saw_current = false;
-        for (auto& t : held_) {
-            const int r = t->op_role();
-            if (r == kRoleCurrent) {
-                saw_current = true;
-                if (!routed) {
-                    bool published = false;
-                    const uint64_t token =
-                        t->ctrl_request_seek_current(std::max<int64_t>(0, sample), seq, &published);
-                    if (published) {
-                        expected = token;
-                        routed = true;
+    {
+        lock_slot_transition_locked();
+        struct SlotUnlock {
+            Engine* e;
+            ~SlotUnlock() { e->unlock_slot_transition_locked(); }
+        } slot_unlock{this};
+        for (int attempt = 0; attempt < 64 && !routed; ++attempt) {
+            bool saw_current = false;
+            for (auto& t : held_) {
+                const int r = t->op_role();
+                if (r == kRoleCurrent) {
+                    saw_current = true;
+                    if (!routed) {
+                        bool published = false;
+                        const uint64_t token =
+                            t->ctrl_request_seek_current(std::max<int64_t>(0, sample), seq, &published);
+                        if (published) {
+                            expected = token;
+                            routed = true;
+                        }
                     }
+                } else if (r == kRoleNext) {
+                    // Current seek invalidates in-flight next-slot work without superseding its assignment.
+                    t->ctrl_bump_op_generation();
                 }
-            } else if (r == kRoleNext) {
-                // Current seek invalidates in-flight next-slot work without superseding its assignment.
-                t->ctrl_bump_op_generation();
             }
-        }
-        if (!routed) {
-            if (saw_current || slot_transition_.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-                continue;
+            if (!routed) {
+                if (saw_current) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                break;
             }
-            break;
         }
     }
     Command c{Command::Seek, nullptr, sample, seq, expected};
@@ -2324,10 +2332,25 @@ void Engine::decoder_main_worker(bool next_worker) {
             if (!tracks.empty()) {
                 // Any local reference to a track already retired from held_ is handed to the cleanup worker
                 // so this decoder worker can never drop the final reference and join its prep thread here.
-                std::lock_guard<std::mutex> lk(mu_);
+                // Allocation/retry yield happens outside mu_ so OOM cannot stall control mutations.
+                std::unique_lock<std::mutex> lk(mu_);
                 for (auto& t : tracks) {
-                    if (std::find(held_.begin(), held_.end(), t) == held_.end()) {
-                        while (!defer_track_release(std::move(t))) std::this_thread::yield();
+                    if (!t) continue;
+                    for (;;) {
+                        if (std::find(held_.begin(), held_.end(), t) != held_.end()) break;
+                        std::shared_ptr<Track> moving = t;
+                        lk.unlock();
+                        CleanupNode* node = new (std::nothrow) CleanupNode();
+                        if (node) {
+                            node->track = std::move(moving);
+                            enqueue_cleanup_node(node);
+                            lk.lock();
+                            t.reset();
+                            break;
+                        }
+                        std::this_thread::yield();
+                        lk.lock();
+                        if (!t) break;
                     }
                 }
                 tracks.clear();  // remaining refs are still owned by held_
