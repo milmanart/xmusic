@@ -119,9 +119,27 @@ class DurableKeystoreSecretStore internal constructor(
     private val recoveryMarkerKey: String? =
         if (prefKey == YT_COOKIE_PREF_KEY) YT_COOKIE_RECOVERY_MARKER_KEY else null
 
+    /**
+     * True while a legacy `xmusic.secure` cookie migration could not be durably finalized. The isolated slot may
+     * contain unverified RAM residue or a copy without its migration marker, so reads stay fail-closed until a later
+     * verified put, logout tombstone, or migration resolves the state.
+     */
+    private var legacyMigrationUnverified: Boolean = false
+    private var legacyCookiePrefs: SecurePreferences? = null
+
+    /** Wires the optional legacy `xmusic.secure` file before the initial one-time migration. */
+    internal fun attachLegacyCookiePrefs(legacy: SecurePreferences?): DurableKeystoreSecretStore {
+        synchronized(lock) { legacyCookiePrefs = legacy }
+        return this
+    }
+
+    private fun hasDistinctLegacyCookiePrefs(): Boolean =
+        legacyCookiePrefs != null && legacyCookiePrefs !== prefs
+
     override val credentialTransactionLock: Any get() = lock
 
     override fun readRawSnapshot(): String? = synchronized(lock) {
+        check(!legacyMigrationUnverified) { "unverified YouTube legacy cookie migration" }
         prefs.getString(prefKey)
     }
 
@@ -152,6 +170,9 @@ class DurableKeystoreSecretStore internal constructor(
     }
 
     override fun readStrict(): SecretReadResult = synchronized(lock) {
+        if (legacyMigrationUnverified) {
+            return SecretReadResult.Unreadable(IllegalStateException("unverified YouTube legacy cookie migration"))
+        }
         val packed = try {
             prefs.getString(prefKey)
         } catch (t: Throwable) {
@@ -187,14 +208,97 @@ class DurableKeystoreSecretStore internal constructor(
             if (!prefs.commitPut(prefKey, packed)) {
                 throw IllegalStateException("DurableKeystoreSecretStore commit failed")
             }
+            // A verified replacement supersedes any unverified legacy-migration residue in the isolated slot.
+            legacyMigrationUnverified = false
         }
     }
 
     override fun clear() {
         synchronized(lock) {
+            if (hasDistinctLegacyCookiePrefs()) {
+                val legacy = legacyCookiePrefs!!
+                val hadTombstone = runCatching {
+                    prefs.getString(YT_COOKIE_LEGACY_MIGRATED_KEY) == "1"
+                }.getOrDefault(false)
+                // Establish a durable tombstone BEFORE clearing the isolated slot so a failed legacy migration can
+                // never be retried into a later resurrection after logout. Only a verified commit reports success.
+                val marked = runCatching {
+                    prefs.commitPut(YT_COOKIE_LEGACY_MIGRATED_KEY, "1")
+                }.getOrDefault(false)
+                val tombstoneVerified = marked && runCatching {
+                    prefs.getString(YT_COOKIE_LEGACY_MIGRATED_KEY) == "1"
+                }.getOrDefault(false)
+                if (!tombstoneVerified) {
+                    legacyMigrationUnverified = true
+                    if (!hadTombstone) {
+                        runCatching { prefs.commitRemove(YT_COOKIE_LEGACY_MIGRATED_KEY) }
+                    }
+                    throw IllegalStateException("DurableKeystoreSecretStore legacy migration tombstone commit failed")
+                }
+                legacyMigrationUnverified = false
+                // The durable tombstone already prohibits import; legacy removal is best-effort cleanup.
+                runCatching { legacy.commitRemove(YT_COOKIE_PREF_KEY) }
+            }
             if (!prefs.commitRemove(prefKey)) {
                 throw IllegalStateException("DurableKeystoreSecretStore clear commit failed")
             }
+        }
+    }
+
+    /**
+     * Migrates a legacy `xmusic.secure` `yt_cookie` blob once. The legacy key is removed only after the copy and
+     * its migration marker are durably committed, so a failed write keeps the old login for retry; any unverified
+     * residue is rejected until a later verified migration, login, or logout tombstone resolves it.
+     */
+    internal fun migrateLegacyYouTubeCookie() {
+        val legacy = legacyCookiePrefs ?: return
+        if (legacy === prefs) return
+        synchronized(lock) {
+            val legacyRaw = runCatching { legacy.getString(YT_COOKIE_PREF_KEY) }.getOrNull() ?: return
+            val migrated = runCatching {
+                prefs.getString(YT_COOKIE_LEGACY_MIGRATED_KEY) == "1"
+            }.getOrDefault(false)
+            if (migrated) {
+                // A previously migrated/tombstoned blob is stale even if the user later logged out.
+                legacyMigrationUnverified = false
+                runCatching { legacy.commitRemove(YT_COOKIE_PREF_KEY) }
+                return
+            }
+            val existing = runCatching { prefs.getString(YT_COOKIE_PREF_KEY) }.getOrNull()
+            var copied = false
+            if (existing == null) {
+                val committed = runCatching { prefs.commitPut(YT_COOKIE_PREF_KEY, legacyRaw) }.getOrDefault(false)
+                val verified = committed && runCatching {
+                    prefs.getString(YT_COOKIE_PREF_KEY) == legacyRaw
+                }.getOrDefault(false)
+                if (!verified) {
+                    // A failed commit can still update SharedPreferences RAM; remove that optimistic copy so it
+                    // cannot be exposed before a retry or logout.
+                    runCatching {
+                        if (prefs.getString(YT_COOKIE_PREF_KEY) == legacyRaw) {
+                            prefs.commitRemove(YT_COOKIE_PREF_KEY)
+                        }
+                    }
+                    legacyMigrationUnverified = true
+                    return // keep legacy for a later retry
+                }
+                copied = true
+            }
+            val marked = runCatching {
+                prefs.commitPut(YT_COOKIE_LEGACY_MIGRATED_KEY, "1")
+            }.getOrDefault(false)
+            val markerVerified = marked && runCatching {
+                prefs.getString(YT_COOKIE_LEGACY_MIGRATED_KEY) == "1"
+            }.getOrDefault(false)
+            if (!markerVerified) {
+                // Remove any optimistically cached marker first: a later successful rollback commit flushes the whole map.
+                runCatching { prefs.commitRemove(YT_COOKIE_LEGACY_MIGRATED_KEY) }
+                if (copied) runCatching { prefs.commitRemove(YT_COOKIE_PREF_KEY) }
+                legacyMigrationUnverified = true
+                return // keep legacy for retry until migration state is durable
+            }
+            legacyMigrationUnverified = false
+            runCatching { legacy.commitRemove(YT_COOKIE_PREF_KEY) }
         }
     }
 
@@ -229,8 +333,6 @@ class DurableKeystoreSecretStore internal constructor(
     }
 }
 
-private val youTubeLegacyMigrationLock = Any()
-
 /** Android factory for the isolated YouTube cookie preference file, with one-time legacy migration. */
 internal fun youTubeCookieSecretStore(c: Context): DurableKeystoreSecretStore {
     val app = c.applicationContext
@@ -242,7 +344,7 @@ internal fun youTubeCookieSecretStore(c: Context): DurableKeystoreSecretStore {
 /**
  * Opens the isolated YouTube cookie store and migrates a legacy `xmusic.secure` `yt_cookie` blob once. The legacy
  * key is removed only after the copy and its migration marker are committed, so a failed write keeps the old login
- * for retry while a completed migration can never resurrect it after logout/clear.
+ * for retry while a completed migration or a successful logout can never resurrect it.
  */
 internal fun youTubeCookieSecretStore(
     prefs: SecurePreferences,
@@ -250,41 +352,8 @@ internal fun youTubeCookieSecretStore(
     keyProvider: () -> SecretKey,
 ): DurableKeystoreSecretStore {
     val store = DurableKeystoreSecretStore(prefs, YT_COOKIE_PREF_KEY, keyProvider)
-    migrateLegacyYouTubeCookie(prefs, legacyPrefs)
+    store.attachLegacyCookiePrefs(legacyPrefs).migrateLegacyYouTubeCookie()
     return store
-}
-
-private fun migrateLegacyYouTubeCookie(prefs: SecurePreferences, legacyPrefs: SecurePreferences?) {
-    if (legacyPrefs == null || legacyPrefs === prefs) return
-    synchronized(youTubeLegacyMigrationLock) {
-        val legacyRaw = runCatching { legacyPrefs.getString(YT_COOKIE_PREF_KEY) }.getOrNull() ?: return
-        val migrated = runCatching { prefs.getString(YT_COOKIE_LEGACY_MIGRATED_KEY) == "1" }.getOrDefault(false)
-        if (migrated) {
-            // A previously migrated blob is stale even if the user later logged out of the isolated file.
-            runCatching { legacyPrefs.commitRemove(YT_COOKIE_PREF_KEY) }
-            return
-        }
-        val existing = runCatching { prefs.getString(YT_COOKIE_PREF_KEY) }.getOrNull()
-        var copied = false
-        if (existing == null) {
-            val committed = runCatching { prefs.commitPut(YT_COOKIE_PREF_KEY, legacyRaw) }.getOrDefault(false)
-            if (!committed) return // keep legacy for a later retry
-            val verified = runCatching { prefs.getString(YT_COOKIE_PREF_KEY) == legacyRaw }.getOrDefault(false)
-            if (!verified) return
-            copied = true
-        }
-        val marked = runCatching { prefs.commitPut(YT_COOKIE_LEGACY_MIGRATED_KEY, "1") }.getOrDefault(false)
-        val markerVerified = marked && runCatching {
-            prefs.getString(YT_COOKIE_LEGACY_MIGRATED_KEY) == "1"
-        }.getOrDefault(false)
-        if (!markerVerified) {
-            // Remove any optimistically cached marker first: a later successful rollback commit flushes the whole map.
-            runCatching { prefs.commitRemove(YT_COOKIE_LEGACY_MIGRATED_KEY) }
-            if (copied) runCatching { prefs.commitRemove(YT_COOKIE_PREF_KEY) }
-            return // keep legacy for retry until migration state is durable
-        }
-        runCatching { legacyPrefs.commitRemove(YT_COOKIE_PREF_KEY) }
-    }
 }
 
 internal const val LEGACY_CONNECT_SECRET_PREF_KEY = "token"
