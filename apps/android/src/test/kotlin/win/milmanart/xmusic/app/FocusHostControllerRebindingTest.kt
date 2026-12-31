@@ -61,16 +61,24 @@ class FocusHostControllerRebindingTest {
         override val identity: Any = Any()
         private val uiState = MutableStateFlow(ConnectUi(linked = true, ready = true, deviceId = "me"))
         override val ui: StateFlow<ConnectUi> get() = uiState
-        @Volatile var currentTicket: Any? = null
+        private val ticketState = MutableStateFlow<Any?>(null)
         @Volatile var current: Boolean = true
-        override val ticket: Any? get() = currentTicket
-        override fun isCurrent(ticket: Any?): Boolean = current && ticket != null && ticket === currentTicket
+        var currentTicket: Any?
+            get() = ticketState.value
+            set(value) {
+                ticketState.value = value
+            }
+        override val ticket: Any? get() = ticketState.value
+        override val sessionFlow: StateFlow<Any?> get() = ticketState
+        override fun isCurrent(ticket: Any?): Boolean = current && ticket != null && ticket === ticketState.value
         val capsUpdates = CopyOnWriteArrayList<Boolean>()
         override fun updateCaps(hostTakeover: Boolean) {
             capsUpdates.add(hostTakeover)
         }
+        @Volatile var beforeSend: (suspend (t: String, sid: String) -> Unit)? = null
         val sends = CopyOnWriteArrayList<RtcSend>()
         override suspend fun sendRtcScoped(ticket: Any, t: String, to: String, sid: String, extra: JsonObject) {
+            beforeSend?.invoke(t, sid)
             sends.add(RtcSend(ticket, t, to, sid, extra))
         }
         @Volatile var capsHandler: (() -> JsonObject)? = null
@@ -101,6 +109,7 @@ class FocusHostControllerRebindingTest {
         private val releaseAccept: CompletableDeferred<Unit>? = null,
     ) : RtcAnswerer {
         val closed = AtomicBoolean(false)
+        val remoteIce = CopyOnWriteArrayList<IceCand>()
         private val localIceFlow = MutableSharedFlow<IceCand?>(replay = 1, extraBufferCapacity = 8)
         private val stateFlow = MutableStateFlow(LinkState.CONNECTING)
         override suspend fun accept(offerSdp: String): String {
@@ -108,7 +117,9 @@ class FocusHostControllerRebindingTest {
             releaseAccept?.await()
             return "v=0 answer"
         }
-        override fun addRemoteIce(candidate: String, sdpMid: String?, sdpMLineIndex: Int) = Unit
+        override fun addRemoteIce(candidate: String, sdpMid: String?, sdpMLineIndex: Int) {
+            remoteIce.add(IceCand(candidate, sdpMid, sdpMLineIndex))
+        }
         override val localIce: Flow<IceCand?> get() = localIceFlow
         override val state: StateFlow<LinkState> get() = stateFlow
         override fun sendXa(bytes: ByteArray): Boolean = false
@@ -138,6 +149,21 @@ class FocusHostControllerRebindingTest {
         put("from", from)
         put("sid", sid)
         put("sdp", sdp)
+    }
+
+    private fun ice(from: String, sid: String, candidate: String): JsonObject = buildJsonObject {
+        put("t", "rtc.ice")
+        put("from", from)
+        put("sid", sid)
+        put("candidate", candidate)
+        put("sdp_mid", "0")
+        put("sdp_mline_index", 0)
+    }
+
+    private fun close(from: String, sid: String): JsonObject = buildJsonObject {
+        put("t", "rtc.close")
+        put("from", from)
+        put("sid", sid)
     }
 
     @Test
@@ -295,6 +321,183 @@ class FocusHostControllerRebindingTest {
             assertEquals("ticket-a", iceSend.ticket)
             assertEquals("laptop", iceSend.to)
             assertEquals("sid-live", iceSend.sid)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sameClientAccountReplacementClosesEstablishedPeersAndRejectsStaleSignalling() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val answerers = CopyOnWriteArrayList<TestAnswerer>()
+        val endpoint = FakeEndpoint().apply { currentTicket = "ticket-a" }
+        var provider: FocusHostEndpoint? = endpoint
+        val controller = FocusHostController(
+            scope = scope,
+            prefs = MapPrefs(),
+            localFocus = FakeLocalFocus(),
+            endpointProvider = { provider },
+            answererFactory = { TestAnswerer().also { answerers.add(it) } },
+            log = {},
+        )
+        try {
+            controller.rebindEndpoint(endpoint)
+            controller.enable(byUser = true)
+            assertTrue(awaitTrue { controller.isEnabled })
+            val rtcHandler = assertNotNull(endpoint.rtcHandler)
+            rtcHandler.invoke(offer("laptop", "sid-a", "v=0 offer-a"))
+            assertTrue(awaitTrue { endpoint.sends.any { it.t == "rtc.answer" && it.sid == "sid-a" } })
+            val peerAnswerer = answerers.single()
+            assertFalse(peerAnswerer.closed.get())
+
+            // Sign out on the same client: established A peer must be closed/invalidated immediately.
+            endpoint.currentTicket = null
+            assertTrue(awaitTrue { peerAnswerer.closed.get() }, "sign-out must close established Focus peers")
+            assertTrue(
+                awaitTrue {
+                    endpoint.ticket == null
+                },
+            )
+
+            // Authenticate B on the same client; a stale A signalling message must not revive or address A's peer.
+            endpoint.currentTicket = "ticket-b"
+            rtcHandler.invoke(close("laptop", "sid-a"))
+            rtcHandler.invoke(ice("laptop", "sid-a", "candidate:1 1 udp 2122260223 192.168.1.2 54400 typ host"))
+            delay(100)
+            assertTrue(peerAnswerer.closed.get(), "A peer must stay closed after B authentication")
+            assertTrue(endpoint.sends.none { it.t == "rtc.ice" && it.sid == "sid-a" })
+
+            // A fresh B offer can still be answered with B's ticket; stale A ticket is never reused.
+            val before = answerers.size
+            rtcHandler.invoke(offer("laptop", "sid-b", "v=0 offer-b"))
+            assertTrue(awaitTrue { answerers.size > before })
+            val bAnswerer = answerers.last()
+            assertTrue(awaitTrue { endpoint.sends.any { it.t == "rtc.answer" && it.sid == "sid-b" } })
+            val bAnswer = endpoint.sends.last { it.t == "rtc.answer" && it.sid == "sid-b" }
+            assertEquals("ticket-b", bAnswer.ticket)
+            assertFalse(bAnswerer.closed.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun suspendedAnswerDeliveryRetainsReservationQueuesIceAndClosesOnRtcClose() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val answerers = CopyOnWriteArrayList<TestAnswerer>()
+        val endpoint = FakeEndpoint().apply { currentTicket = "ticket-a" }
+        val answerSendsEntered = CopyOnWriteArrayList<String>()
+        val releaseSends = HashMap<String, CompletableDeferred<Unit>>()
+        val sendEntered = HashMap<String, CompletableDeferred<Unit>>()
+        endpoint.beforeSend = { t, sid ->
+            if (t == "rtc.answer") {
+                val entered = synchronized(releaseSends) { sendEntered.getOrPut(sid) { CompletableDeferred() } }
+                val release = synchronized(releaseSends) { releaseSends.getOrPut(sid) { CompletableDeferred() } }
+                answerSendsEntered.add(sid)
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        val controller = FocusHostController(
+            scope = scope,
+            prefs = MapPrefs(),
+            localFocus = FakeLocalFocus(),
+            endpointProvider = { endpoint },
+            answererFactory = { TestAnswerer().also { answerers.add(it) } },
+            log = {},
+        )
+        try {
+            controller.rebindEndpoint(endpoint)
+            controller.enable(byUser = true)
+            assertTrue(awaitTrue { controller.isEnabled })
+            val rtcHandler = assertNotNull(endpoint.rtcHandler)
+
+            // Offer whose answer delivery is suspended: ICE during the gap must be queued and delivered on resume.
+            rtcHandler.invoke(offer("laptop", "sid-ice", "v=0 offer-ice"))
+            val iceEntered = synchronized(releaseSends) { sendEntered.getOrPut("sid-ice") { CompletableDeferred() } }
+            withTimeout(3_000) { iceEntered.await() }
+            val iceAnswerer = answerers.single()
+            val candidate = "candidate:1 1 udp 2122260223 192.168.1.2 54400 typ host"
+            rtcHandler.invoke(ice("laptop", "sid-ice", candidate))
+            delay(100)
+            assertTrue(iceAnswerer.remoteIce.isEmpty(), "ICE must wait for registration during suspended send")
+            synchronized(releaseSends) { releaseSends.getValue("sid-ice") }.complete(Unit)
+            assertTrue(awaitTrue { iceAnswerer.remoteIce.any { it.candidate == candidate } }, "queued ICE must reach answerer")
+            assertFalse(iceAnswerer.closed.get())
+
+            // Offer whose answer delivery is suspended: rtc.close during the gap closes it immediately and it never registers.
+            rtcHandler.invoke(offer("laptop", "sid-close", "v=0 offer-close"))
+            val closeEntered = synchronized(releaseSends) { sendEntered.getOrPut("sid-close") { CompletableDeferred() } }
+            withTimeout(3_000) { closeEntered.await() }
+            val closeAnswerer = answerers.last()
+            assertFalse(closeAnswerer.closed.get())
+            rtcHandler.invoke(close("laptop", "sid-close"))
+            assertTrue(awaitTrue { closeAnswerer.closed.get() }, "rtc.close must close a suspended answerer immediately")
+            synchronized(releaseSends) { releaseSends.getValue("sid-close") }.complete(Unit)
+            delay(150)
+            assertTrue(closeAnswerer.closed.get(), "cancelled suspended offer must not register")
+            assertEquals(2, endpoint.sends.count { it.t == "rtc.answer" }, "cancelled offer must not start duplicate sends")
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun suspendedAnswerDeliveryReservationCountsAgainstMaxPeers() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val answerers = CopyOnWriteArrayList<TestAnswerer>()
+        val endpoint = FakeEndpoint().apply { currentTicket = "ticket-a" }
+        val entered = HashMap<String, CompletableDeferred<Unit>>()
+        val releases = HashMap<String, CompletableDeferred<Unit>>()
+        endpoint.beforeSend = { t, sid ->
+            if (t == "rtc.answer") {
+                val (e, r) = synchronized(releases) {
+                    entered.getOrPut(sid) { CompletableDeferred() } to releases.getOrPut(sid) { CompletableDeferred() }
+                }
+                e.complete(Unit)
+                r.await()
+            }
+        }
+        val controller = FocusHostController(
+            scope = scope,
+            prefs = MapPrefs(),
+            localFocus = FakeLocalFocus(),
+            endpointProvider = { endpoint },
+            answererFactory = { TestAnswerer().also { answerers.add(it) } },
+            log = {},
+        )
+        try {
+            controller.rebindEndpoint(endpoint)
+            controller.enable(byUser = true)
+            assertTrue(awaitTrue { controller.isEnabled })
+            val rtcHandler = assertNotNull(endpoint.rtcHandler)
+
+            for (i in 1..4) {
+                rtcHandler.invoke(offer("phone$i", "sid-$i", "v=0 offer-$i"))
+                val e = synchronized(releases) { entered.getOrPut("sid-$i") { CompletableDeferred() } }
+                withTimeout(3_000) { e.await() }
+            }
+            assertEquals(4, answerers.size)
+            assertTrue(answerers.none { it.closed.get() })
+
+            // Fifth distinct offer while four answers are suspended: oldest reservation makes room, never five live.
+            rtcHandler.invoke(offer("phone5", "sid-5", "v=0 offer-5"))
+            val e5 = synchronized(releases) { entered.getOrPut("sid-5") { CompletableDeferred() } }
+            withTimeout(3_000) { e5.await() }
+            assertTrue(awaitTrue { answerers.first().closed.get() }, "fifth offer must evict/close the oldest reservation")
+            assertEquals(5, answerers.size)
+            assertEquals(4, answerers.count { !it.closed.get() }, "at most four reservations may stay live")
+
+            synchronized(releases) {
+                for (r in releases.values) r.complete(Unit)
+            }
+            assertTrue(
+                awaitTrue {
+                    endpoint.sends.count { it.t == "rtc.answer" } == 5 && answerers.count { !it.closed.get() } == 4
+                },
+                "four surviving offers must register and the evicted one must stay closed",
+            )
+            assertEquals(4, answerers.count { !it.closed.get() }, "four surviving offers register")
         } finally {
             scope.cancel()
         }
