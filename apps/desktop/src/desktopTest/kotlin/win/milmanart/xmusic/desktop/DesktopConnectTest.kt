@@ -39,6 +39,7 @@ import win.milmanart.xmusic.connect.ConnectException
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
+import win.milmanart.xmusic.connect.SecretStore
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.innertube.Song
@@ -170,6 +171,13 @@ class DesktopConnectTest {
             return value == SECRET_STORE_TOMBSTONE
         }
         override fun close() = Unit
+    }
+
+    /** Plain non-provider SecretStore used to exercise ConnectClient's fallback identity lock (L1). */
+    private class PlainSecretStore(var value: String? = null) : SecretStore {
+        override fun get(): String? = value
+        override fun put(json: String) { value = json }
+        override fun clear() { value = null }
     }
 
     /** Distinct store wrapper instances sharing one durable backing and one transaction lock (models Android endpoint stores). */
@@ -3600,8 +3608,8 @@ class DesktopConnectTest {
         }
     }
 
-    private fun createDiscardableFallbackClient(): Pair<WeakReference<BlockingSecretStore>, WeakReference<ConnectClient>> {
-        val store = BlockingSecretStore("""{"device_token":"tok","account_id":"a1","device_id":"me"}""")
+    private fun createDiscardableFallbackClient(): Pair<WeakReference<PlainSecretStore>, WeakReference<ConnectClient>> {
+        val store = PlainSecretStore("""{"device_token":"tok","account_id":"a1","device_id":"me"}""")
         val http = HttpClient { install(WebSockets) }
         val client = ConnectClient(
             http = http,
@@ -3618,14 +3626,307 @@ class DesktopConnectTest {
     }
 
     @Test
+    fun fallbackCredentialLockSerializesByPlainStoreIdentity() = runBlocking<Unit> {
+        val saved = """{"device_token":"tok","account_id":"a1","device_id":"me"}"""
+        val store = PlainSecretStore(saved)
+        val http = HttpClient { install(WebSockets) }
+        val client = ConnectClient(
+            http = http,
+            secrets = store,
+            prefs = MemoryPrefs(),
+            device = { DeviceInfo("pc", "windows", "model", "1.0") },
+            urlProvider = { "ws://127.0.0.1:9/never-connected" },
+            userAgent = "xMusic/test",
+        )
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holderTimedOut = AtomicBoolean(false)
+        val holder = thread(isDaemon = true, name = "fallback-lock-holder") {
+            synchronized(store) {
+                held.countDown()
+                if (!release.await(60, TimeUnit.SECONDS)) holderTimedOut.set(true)
+            }
+        }
+        try {
+            assertTrue(client.ui.value.linked)
+            assertTrue(held.await(60, TimeUnit.SECONDS), "test thread must hold the plain store identity monitor")
+            val reachedClear = CountDownLatch(1)
+            client.onBeforeCredentialClear = { reachedClear.countDown() }
+            val signOut = async(Dispatchers.Default) { client.signOut() }
+            assertTrue(reachedClear.await(60, TimeUnit.SECONDS), "signOut must reach the credential clear boundary")
+            delay(150)
+            assertFalse(signOut.isCompleted, "fallback credential lock must block on the plain store identity monitor")
+            assertEquals(saved, store.value, "credential must not be cleared while the identity lock is held")
+            release.countDown()
+            withTimeout(15_000) { signOut.await() }
+            assertFalse(holderTimedOut.get(), "identity lock holder must release cleanly")
+            assertNull(store.value)
+            assertFalse(client.ui.value.linked)
+            assertFalse(client.ui.value.signOutPending)
+        } finally {
+            release.countDown()
+            holder.join(1_000)
+            client.onBeforeCredentialClear = null
+            client.close()
+            runCatching { http.close() }
+        }
+    }
+
+    @Test
     fun fallbackCredentialLockRegistryDoesNotRetainDiscardedStoresOrClients() {
         val (storeRef, clientRef) = createDiscardableFallbackClient()
-        val deadline = System.nanoTime() + 10_000_000_000L
-        while (System.nanoTime() < deadline && (storeRef.get() != null || clientRef.get() != null)) {
+        var attempts = 0
+        while ((storeRef.get() != null || clientRef.get() != null) && attempts < 200) {
             System.gc()
-            Thread.sleep(25)
+            Thread.sleep(10)
+            attempts++
         }
-        assertNull(storeRef.get(), "discarded non-provider secret store must be collectable")
-        assertNull(clientRef.get(), "discarded ConnectClient must be collectable")
+        assertNull(storeRef.get(), "discarded plain SecretStore must be collectable after $attempts GC attempts")
+        assertNull(clientRef.get(), "discarded ConnectClient must be collectable after $attempts GC attempts")
+    }
+
+    @Test
+    fun credentialReadFailureDuringSignOutAndRevokedTokenPathsInvalidatesLocallyAndRecoversSafely() = runBlocking<Unit> {
+        val saved = """{"device_token":"tok-saved","account_id":"a1","device_id":"me"}"""
+        val replacement = """{"device_token":"tok-replacement","account_id":"a2","device_id":"me2"}"""
+        fun offlineClient(secrets: SecretStore, prefs: Prefs): ConnectClient = ConnectClient(
+            http = HttpClient { install(WebSockets) },
+            secrets = secrets,
+            prefs = prefs,
+            device = { DeviceInfo("pc", "windows", "model", "1.0") },
+            urlProvider = { "ws://127.0.0.1:9/never-connected" },
+            userAgent = "xMusic/test",
+        )
+
+        // Offline sign-out with an unreadable ownership check must still unlink locally and recover safely.
+        for (outcome in listOf("delete", "preserve")) {
+            val prefs = MemoryPrefs()
+            val secrets = BlockingSecretStore(saved)
+            val client = offlineClient(secrets, prefs)
+            try {
+                assertTrue(client.ui.value.linked)
+                secrets.failGet = true
+                withTimeout(15_000) { client.signOut() }
+                assertFalse(client.ui.value.linked, "offline sign-out must unlink locally despite unreadable storage")
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertTrue(client.ui.value.signOutPending, "unreadable sign-out must surface pending persistence honestly")
+                assertNull(client.syncSession.value)
+                assertEquals("1", prefs.get("connect.signout.pending"))
+            } finally {
+                secrets.failGet = false
+                client.close()
+            }
+            assertEquals(saved, secrets.get(), "unreadable ownership must not delete shared storage")
+            if (outcome == "preserve") secrets.put(replacement)
+            val fresh = offlineClient(secrets, prefs)
+            try {
+                if (outcome == "delete") {
+                    assertFalse(fresh.ui.value.linked, "restart recovery must delete the recorded credential")
+                    assertFalse(fresh.ui.value.signOutPending)
+                    assertNull(secrets.get())
+                    assertNull(prefs.get("connect.signout.pending"))
+                    assertEquals("1", prefs.get("connect.manual.unlink"), "recovery completes explicit sign-out unlink")
+                } else {
+                    assertTrue(fresh.ui.value.linked, "restart recovery must not delete a replacement credential")
+                    assertEquals("a2", fresh.ui.value.accountId)
+                    assertEquals("me2", fresh.ui.value.deviceId)
+                    assertFalse(fresh.ui.value.signOutPending)
+                    assertEquals(replacement, secrets.get())
+                    assertNull(prefs.get("connect.signout.pending"))
+                    assertNull(prefs.get("connect.manual.unlink"), "replacement must not inherit the stale sign-out flag")
+                }
+            } finally {
+                fresh.close()
+            }
+        }
+
+        // Each revoked-token path must locally invalidate, settle without tight-loop reconnect, and recover safely.
+        for (mode in listOf("close4001", "close4002", "bad_token")) {
+            for (outcome in listOf("delete", "preserve")) {
+                DesktopTestBroker().use { broker ->
+                    val prefs = MemoryPrefs()
+                    val secrets = BlockingSecretStore(saved)
+                    val client = clientFor(broker, secrets, prefs)
+                    val idle = CountDownLatch(1)
+                    client.onLoopWaitingForWork = { idle.countDown() }
+                    try {
+                        assertTrue(client.ui.value.linked)
+                        broker.nextIdentity("a1", "me", "tok-saved")
+                        if (mode == "bad_token") {
+                            broker.failNextAuth("bad_token")
+                        } else {
+                            broker.closeNextReply("auth.token", if (mode == "close4001") 4001 else 4002, "revoked")
+                        }
+                        secrets.failGet = true
+                        client.start()
+                        assertTrue(
+                            awaitTrue(10_000) { client.ui.value.signOutPending && !client.ui.value.linked },
+                            "$mode must clear local link and surface pending recovery",
+                        )
+                        assertFalse(client.ui.value.connected)
+                        assertFalse(client.ui.value.ready)
+                        assertNull(client.syncSession.value)
+                        assertTrue(
+                            idle.await(10_000, TimeUnit.MILLISECONDS),
+                            "$mode loop must settle idle after fatal cleanup",
+                        )
+                        val connectionsAfterIdle = broker.connections.get()
+                        val attemptsAfterIdle = broker.receivedMessages("auth.token").size
+                        assertEquals(1, attemptsAfterIdle, "$mode must attempt the saved token only once")
+                        delay(800)
+                        assertEquals(connectionsAfterIdle, broker.connections.get(), "$mode must not tight-loop reconnect")
+                        assertEquals(attemptsAfterIdle, broker.receivedMessages("auth.token").size)
+                        assertEquals("1", prefs.get("connect.signout.pending"))
+                        assertNull(client.ui.value.error, "$mode cleanup failure must not leave a stale attempt error")
+                    } finally {
+                        secrets.failGet = false
+                        client.close()
+                    }
+                    assertEquals(saved, secrets.get(), "$mode unreadable ownership must not delete shared storage")
+                    if (outcome == "preserve") secrets.put(replacement)
+                    val fresh = clientFor(broker, secrets, prefs)
+                    try {
+                        if (outcome == "delete") {
+                            assertFalse(fresh.ui.value.linked, "$mode restart recovery must delete the recorded credential")
+                            assertFalse(fresh.ui.value.signOutPending)
+                            assertNull(secrets.get())
+                            assertNull(prefs.get("connect.signout.pending"))
+                        } else {
+                            assertTrue(fresh.ui.value.linked, "$mode restart recovery must preserve a replacement credential")
+                            assertEquals("a2", fresh.ui.value.accountId)
+                            assertEquals("me2", fresh.ui.value.deviceId)
+                            assertFalse(fresh.ui.value.signOutPending)
+                            assertEquals(replacement, secrets.get())
+                            assertNull(prefs.get("connect.signout.pending"))
+                            assertNull(prefs.get("connect.manual.unlink"), "$mode replacement must keep shared prefs clean")
+                        }
+                    } finally {
+                        fresh.close()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun destructiveRpcsPinOriginAndRejectReplacementAtAdmission() = runBlocking<Unit> {
+        for (operation in listOf("revoke", "delete", "signOut")) {
+            DesktopTestBroker().use { broker ->
+                val secrets = BlockingSecretStore()
+                val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+                val client = clientFor(broker, secrets, prefs)
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val timedOut = AtomicBoolean(false)
+                val destructiveType = if (operation == "delete") "account.delete" else "device.revoke"
+                try {
+                    assertTrue(client.pair("123456").isSuccess)
+                    assertTrue(awaitTrue(5_000) { client.ui.value.ready && client.syncSession.value != null })
+                    client.onDestructiveRpcAdmissionForTest = { type ->
+                        if (type == destructiveType) {
+                            entered.countDown()
+                            if (!release.await(60, TimeUnit.SECONDS)) timedOut.set(true)
+                        }
+                    }
+                    val action = async<Result<Unit>?>(Dispatchers.Default) {
+                        when (operation) {
+                            "revoke" -> {
+                                client.revoke("peer-device")
+                                null
+                            }
+                            "delete" -> client.deleteAccount("id-token", "challenge-delete")
+                            else -> {
+                                client.signOut()
+                                null
+                            }
+                        }
+                    }
+                    assertTrue(entered.await(60, TimeUnit.SECONDS), "$operation must reach destructive RPC admission")
+                    broker.nextIdentity("a2", "dev2", "tok-b")
+                    assertTrue(
+                        withTimeout(15_000) { client.pair("654321") }.isSuccess,
+                        "$operation replacement login must succeed while the old operation is gated",
+                    )
+                    assertTrue(
+                        awaitTrue(5_000) {
+                            client.ui.value.ready && client.ui.value.accountId == "a2" &&
+                                client.ui.value.deviceId == "dev2"
+                        },
+                        "$operation replacement must become ready",
+                    )
+                    val ticketB = assertNotNull(client.syncSession.value)
+                    release.countDown()
+                    val result = withTimeout(15_000) { action.await() }
+                    if (operation == "delete") {
+                        assertTrue(result?.isFailure == true, "deleteAccount must fail when its origin is replaced")
+                        assertEquals("stale_session", (result.exceptionOrNull() as? ConnectException)?.code)
+                    }
+                    assertFalse(timedOut.get(), "$operation admission gate must release cleanly")
+                    assertTrue(
+                        broker.receivedMessages(destructiveType).isEmpty(),
+                        "$operation destructive request must not reach replacement session B",
+                    )
+                    assertTrue(client.ui.value.linked && client.ui.value.ready, "$operation must preserve B's session")
+                    assertTrue(client.isCurrent(ticketB))
+                    val stored = assertNotNull(secrets.get())
+                    assertTrue("\"account_id\":\"a2\"" in stored && "\"device_token\":\"tok-b\"" in stored)
+                    assertNull(prefs.get("connect.signout.pending"), "$operation must not write a pending marker for B")
+                    assertNull(client.ui.value.error, "$operation stale failure must not pollute B's UI")
+                } finally {
+                    release.countDown()
+                    client.onDestructiveRpcAdmissionForTest = null
+                    client.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun identicalConsecutivePairConfirmPromptsDeliverNewIdentityAndRequireFreshApproval() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = clientFor(broker, BlockingSecretStore(), MemoryPrefs(mapOf("connect.manual.unlink" to "1")))
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                awaitSyncSession(client)
+                val payload = buildJsonObject {
+                    put("t", "pair.confirm")
+                    put("req_id", "same-prompt")
+                    put("ip", "10.0.0.7")
+                    put("device", buildJsonObject { put("name", "Same Phone"); put("platform", "android") })
+                }
+                broker.pushRaw(payload)
+                assertTrue(awaitTrue(5_000) { client.ui.value.pendingPairConfirm?.reqId == "same-prompt" })
+                val first = assertNotNull(client.ui.value.pendingPairConfirm)
+                assertEquals("Same Phone", first.deviceName)
+                assertEquals("android", first.platform)
+                assertEquals("10.0.0.7", first.ip)
+
+                broker.pushRaw(payload)
+                assertTrue(
+                    awaitTrue(5_000) { client.ui.value.pendingPairConfirm?.let { it !== first } == true },
+                    "identical repeated pairing prompt must update the observable request identity",
+                )
+                val second = assertNotNull(client.ui.value.pendingPairConfirm)
+                assertEquals(first.reqId, second.reqId)
+                assertEquals(first.deviceName, second.deviceName)
+                assertEquals(first.platform, second.platform)
+                assertEquals(first.ip, second.ip)
+                assertTrue(first !== second)
+
+                val stale = client.respondPairConfirm(first, true)
+                assertTrue(stale.isFailure, "old identical prompt identity must be stale")
+                assertEquals("stale_pair_confirm", (stale.exceptionOrNull() as? ConnectException)?.code)
+                assertTrue(broker.receivedMessages("pair.approve").isEmpty())
+                assertTrue(client.ui.value.pendingPairConfirm === second)
+
+                val accepted = client.respondPairConfirm(second, true)
+                assertTrue(accepted.isSuccess, "current identical prompt identity must be accepted: ${accepted.exceptionOrNull()}")
+                assertEquals(1, broker.receivedMessages("pair.approve").size)
+                assertNull(client.ui.value.pendingPairConfirm)
+            } finally {
+                client.close()
+            }
+        }
     }
 }
