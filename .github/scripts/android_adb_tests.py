@@ -481,7 +481,7 @@ class AdbTester:
             raise RuntimeError(f"Not a cookie probe line: {line}")
         body = line.split("cookie_probe:", 1)[1]
         fields: dict[str, str] = {}
-        for match in re.finditer(r"(?:^|\s)([a-z_]+)=([^\s]+)", body):
+        for match in re.finditer(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)", body):
             key, value = match.group(1), match.group(2)
             if key in fields:
                 raise RuntimeError(f"Duplicate cookie probe field {key!r}: {line}")
