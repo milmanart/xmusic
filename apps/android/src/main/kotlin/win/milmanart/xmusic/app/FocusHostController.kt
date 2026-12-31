@@ -8,7 +8,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -233,6 +235,7 @@ class FocusHostController private constructor(
     private val pendingFrom = LinkedHashMap<String, String>()
     private val offerGens = HashMap<String, Long>()
     private val offerAuth = HashMap<String, OfferAuth>()
+    private val offerJobs = HashMap<String, Job>()
     private var controllerGen = 0L
     private var started = false
     private var capsJob: Job? = null
@@ -244,6 +247,16 @@ class FocusHostController private constructor(
     /** Deterministic test barriers for stale callback completion. */
     internal var onRtcFinishedForTest: (() -> Unit)? = null
     internal var onReleaseFinishedForTest: (() -> Unit)? = null
+    /** Per-message completion seam (never set in production). */
+    internal var onRtcMessageFinishedForTest: ((t: String, sid: String) -> Unit)? = null
+    /** Test seams around the actual scoped RTC send admission boundary (never set in production). */
+    internal var beforeRtcSendAdmissionForTest: (suspend (t: String, sid: String) -> Unit)? = null
+    internal var afterRtcSendSettledForTest: ((t: String, sid: String, sent: Boolean) -> Unit)? = null
+    /** Test seams around the endpoint session-ticket collector observation (never set in production). */
+    internal var beforeTicketObservationForTest: (suspend (ticket: Any?) -> Unit)? = null
+    internal var afterTicketObservationForTest: ((ticket: Any?) -> Unit)? = null
+
+    internal fun pendingOffersForTest(): Int = synchronized(lock) { pendingFrom.size }
 
     private data class PendingIce(
         val from: String,
@@ -639,6 +652,19 @@ class FocusHostController private constructor(
         return isBindingValidLocked(endpoint, ticket, bindingGen)
     }
 
+    private fun isPendingOfferBrokerOwnerLocked(
+        sid: String,
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ): Boolean {
+        if (ticket == null || !offerGens.containsKey(sid)) return false
+        val owner = offerAuth[sid] ?: return false
+        if (owner.endpoint.identity !== endpoint.identity) return false
+        if (owner.ticket !== ticket || owner.bindingGen != bindingGen) return false
+        return isBindingValidLocked(endpoint, ticket, bindingGen)
+    }
+
     private fun isAnswerAuthorizedLocked(
         sid: String,
         myGen: Long,
@@ -657,10 +683,14 @@ class FocusHostController private constructor(
     private fun removeOfferLocked(sid: String) {
         offerGens.remove(sid)
         offerAuth.remove(sid)
+        offerJobs.remove(sid)
     }
 
     private fun invalidateSignallingLocked() {
         controllerGen += 1
+        val jobs = offerJobs.values.toList()
+        offerJobs.clear()
+        for (job in jobs) job.cancel()
         pendingFrom.clear()
         pendingIce.clear()
         offerGens.clear()
@@ -671,13 +701,22 @@ class FocusHostController private constructor(
         for (sid in answerers.keys.toList()) detachLocked(sid)
     }
 
-    private fun onEndpointTicketChanged(endpointBound: BoundEndpoint, ticket: Any?) {
-        synchronized(lock) {
-            if (bound !== endpointBound) return
-            if (endpointBound.ticket === ticket) return
-            endpointBound.ticket = ticket
-            // Sign-out or a replacement account on the same client loses every old offer, peer and channel.
-            invalidateSignallingLocked()
+    private suspend fun onEndpointTicketChanged(endpointBound: BoundEndpoint, ticket: Any?) {
+        try {
+            beforeTicketObservationForTest?.invoke(ticket)
+            synchronized(lock) {
+                if (bound !== endpointBound) return
+                // A collector observation can be suspended past a newer message-driven binding. Ignore it unless
+                // it still matches the endpoint's current session ticket.
+                val current = runCatching { endpointBound.endpoint.ticket }.getOrNull()
+                if (current !== ticket) return
+                if (endpointBound.ticket === ticket) return
+                endpointBound.ticket = ticket
+                // Sign-out or a replacement account on the same client loses every old offer, peer and channel.
+                invalidateSignallingLocked()
+            }
+        } finally {
+            runCatching { afterTicketObservationForTest?.invoke(ticket) }
         }
     }
 
@@ -704,6 +743,9 @@ class FocusHostController private constructor(
             onRtcHostInternal(msg, endpoint, ticket, bindingGen)
         } finally {
             onRtcFinishedForTest?.invoke()
+            val t = msg.str("t") ?: ""
+            val sid = msg.str("sid") ?: ""
+            runCatching { onRtcMessageFinishedForTest?.invoke(t, sid) }
         }
     }
 
@@ -770,6 +812,9 @@ class FocusHostController private constructor(
                 if (msg.str("from") == null) {
                     synchronized(lock) {
                         if (!isMessageOwnerLocked(endpoint, ticket, bindingGen)) return
+                        if (isPendingOfferBrokerOwnerLocked(sid, endpoint, ticket, bindingGen)) {
+                            detachLocked(sid)
+                        }
                         val peer = answerers[sid]
                         if (peer != null) {
                             if (isPeerMessageOwnerLocked(peer, endpoint, ticket, bindingGen)) {
@@ -818,139 +863,197 @@ class FocusHostController private constructor(
             pendingFrom[sid] = from
             pendingIce[sid] = mutableListOf()
         }
-        val answerer = try {
-            answererFactory()
-        } catch (e: CancellationException) {
-            clearOffer(sid, from, myGen, null)
-            throw e
-        } catch (t: Throwable) {
-            clearOffer(sid, from, myGen, null)
-            updateReadiness { it.copy(rtcReady = false) }
-            lane.launch { updateAvailabilityAndCaps() }
-            log("focusHost: answerer unavailable (${t::class.simpleName})")
-            return
+        val delivery = lane.launch(start = CoroutineStart.LAZY) {
+            deliverOffer(from, sid, sdp, myGen, endpoint, sessionTicket, bindingGen)
         }
-        if (answerer == null) {
-            clearOffer(sid, from, myGen, null)
-            updateReadiness { it.copy(rtcReady = false) }
-            lane.launch { updateAvailabilityAndCaps() }
-            log("focusHost: answerer unavailable")
-            return
-        }
-        val admitted = synchronized(lock) {
-            if (isOfferCurrentLocked(sid, from, myGen, endpoint, sessionTicket, bindingGen)) {
-                pendingAnswerers[sid] = answerer
+        val owned = synchronized(lock) {
+            if (offerGens[sid] == myGen && offerAuth.containsKey(sid)) {
+                offerJobs[sid] = delivery
                 true
             } else {
                 false
             }
         }
-        if (!admitted) {
-            clearOffer(sid, from, myGen, answerer)
-            answerer.close()
+        if (!owned) {
+            delivery.cancel()
             return
         }
-        val answer = try {
-            answerer.accept(sdp)
-        } catch (e: CancellationException) {
-            clearOffer(sid, from, myGen, answerer)
-            answerer.close()
-            throw e
-        } catch (t: Throwable) {
-            clearOffer(sid, from, myGen, answerer)
-            answerer.close()
-            log("focusHost: offer failed (${t::class.simpleName})")
-            return
-        }
-        // Keep the reservation and answerer owned through answer delivery: ICE queues, rtc.close/rebinding can
-        // cancel it immediately, and it still counts against MAX_PEERS until registration or terminal cleanup.
-        val authorized = synchronized(lock) {
-            isOfferCurrentLocked(sid, from, myGen, endpoint, sessionTicket, bindingGen) &&
-                pendingAnswerers[sid] === answerer &&
-                pendingFrom[sid] == from
-        }
-        if (!authorized) {
-            clearOffer(sid, from, myGen, answerer)
-            answerer.close()
-            return
-        }
-        // Obtain and check the current Connect provider after the suspended accept against the captured binding.
-        val providerEndpoint = runCatching { endpointProvider() }.getOrNull()
-        val sendAllowed = synchronized(lock) {
-            isAnswerAuthorizedLocked(sid, myGen, endpoint, sessionTicket, bindingGen) &&
-                pendingAnswerers[sid] === answerer &&
-                pendingFrom[sid] == from &&
-                providerEndpoint?.identity === endpoint.identity
-        }
-        if (!sendAllowed || providerEndpoint == null) {
-            clearOffer(sid, from, myGen, answerer)
-            answerer.close()
-            return
-        }
-        val answered = runCatching {
-            providerEndpoint.sendRtcScoped(
-                sessionTicket,
-                "rtc.answer",
-                from,
-                sid,
-                buildJsonObject { put("sdp", answer) },
-            )
-        }.isSuccess
-        if (!answered) {
-            clearOffer(sid, from, myGen, answerer)
-            answerer.close()
-            return
-        }
-        var early: List<PendingIce> = emptyList()
-        val currentProvider = runCatching { endpointProvider() }.getOrNull()
-        val registered = synchronized(lock) {
-            val stillAllowed = isAnswerAuthorizedLocked(sid, myGen, endpoint, sessionTicket, bindingGen) &&
-                pendingAnswerers[sid] === answerer &&
-                pendingFrom[sid] == from &&
-                currentProvider?.identity === endpoint.identity
-            if (!stillAllowed) {
-                false
-            } else {
-                early = pendingIce.remove(sid) ?: emptyList()
-                pendingFrom.remove(sid)
-                pendingAnswerers.remove(sid)
-                removeOfferLocked(sid)
-                // Local candidates: `typ host` only, then the empty end-of-candidates; never logged.
-                val iceJob = lane.launch(start = CoroutineStart.LAZY) {
-                    try {
-                        answerer.localIce.collect { candidate ->
-                            sendIce(endpoint, sessionTicket, bindingGen, answerer, from, sid, candidate)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (t: Throwable) {
-                        log("focusHost: ICE signalling failed (${t::class.simpleName})")
-                    }
+        delivery.start()
+        delivery.join()
+    }
+
+    private suspend fun deliverOffer(
+        from: String,
+        sid: String,
+        sdp: String,
+        myGen: Long,
+        endpoint: FocusHostEndpoint,
+        sessionTicket: Any,
+        bindingGen: Long,
+    ) {
+        var answerer: RtcAnswerer? = null
+        var registered = false
+        try {
+            val created = try {
+                answererFactory()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                updateReadiness { it.copy(rtcReady = false) }
+                lane.launch { updateAvailabilityAndCaps() }
+                log("focusHost: answerer unavailable (${t::class.simpleName})")
+                return
+            }
+            if (created == null) {
+                updateReadiness { it.copy(rtcReady = false) }
+                lane.launch { updateAvailabilityAndCaps() }
+                log("focusHost: answerer unavailable")
+                return
+            }
+            answerer = created
+            val admitted = synchronized(lock) {
+                if (isOfferCurrentLocked(sid, from, myGen, endpoint, sessionTicket, bindingGen)) {
+                    pendingAnswerers[sid] = created
+                    true
+                } else {
+                    false
                 }
-                val stateJob = lane.launch(start = CoroutineStart.LAZY) {
-                    answerer.state.collect { state ->
-                        if (state == LinkState.FAILED || state == LinkState.CLOSED) {
-                            synchronized(lock) {
-                                if (answerers[sid]?.answerer === answerer) detachLocked(sid)
+            }
+            if (!admitted) return
+            val answer = try {
+                created.accept(sdp)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log("focusHost: offer failed (${t::class.simpleName})")
+                return
+            }
+            // Keep the reservation and answerer owned through answer delivery: ICE queues, rtc.close/rebinding can
+            // cancel it immediately, and it still counts against MAX_PEERS until registration or terminal cleanup.
+            val authorized = synchronized(lock) {
+                isOfferCurrentLocked(sid, from, myGen, endpoint, sessionTicket, bindingGen) &&
+                    pendingAnswerers[sid] === created &&
+                    pendingFrom[sid] == from
+            }
+            if (!authorized) return
+            // Obtain and check the current Connect provider after the suspended accept against the captured binding.
+            val providerEndpoint = runCatching { endpointProvider() }.getOrNull()
+            val sendAllowed = synchronized(lock) {
+                isAnswerAuthorizedLocked(sid, myGen, endpoint, sessionTicket, bindingGen) &&
+                    pendingAnswerers[sid] === created &&
+                    pendingFrom[sid] == from &&
+                    providerEndpoint?.identity === endpoint.identity
+            }
+            if (!sendAllowed || providerEndpoint == null) return
+            val answered = sendAnswerScoped(
+                providerEndpoint = providerEndpoint,
+                sessionTicket = sessionTicket,
+                from = from,
+                sid = sid,
+                answer = answer,
+                stillAllowed = {
+                    synchronized(lock) {
+                        val currentProvider = runCatching { endpointProvider() }.getOrNull()
+                        isAnswerAuthorizedLocked(sid, myGen, endpoint, sessionTicket, bindingGen) &&
+                            pendingAnswerers[sid] === created &&
+                            pendingFrom[sid] == from &&
+                            currentProvider?.identity === endpoint.identity
+                    }
+                },
+            )
+            if (!answered) return
+            var early: List<PendingIce> = emptyList()
+            val currentProvider = runCatching { endpointProvider() }.getOrNull()
+            val didRegister = synchronized(lock) {
+                val stillAllowed = isAnswerAuthorizedLocked(sid, myGen, endpoint, sessionTicket, bindingGen) &&
+                    pendingAnswerers[sid] === created &&
+                    pendingFrom[sid] == from &&
+                    currentProvider?.identity === endpoint.identity
+                if (!stillAllowed) {
+                    false
+                } else {
+                    early = pendingIce.remove(sid) ?: emptyList()
+                    pendingFrom.remove(sid)
+                    pendingAnswerers.remove(sid)
+                    removeOfferLocked(sid)
+                    // Local candidates: `typ host` only, then the empty end-of-candidates; never logged.
+                    val iceJob = lane.launch(start = CoroutineStart.LAZY) {
+                        try {
+                            created.localIce.collect { candidate ->
+                                sendIce(endpoint, sessionTicket, bindingGen, created, from, sid, candidate)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            log("focusHost: ICE signalling failed (${t::class.simpleName})")
+                        }
+                    }
+                    val stateJob = lane.launch(start = CoroutineStart.LAZY) {
+                        created.state.collect { state ->
+                            if (state == LinkState.FAILED || state == LinkState.CLOSED) {
+                                synchronized(lock) {
+                                    if (answerers[sid]?.answerer === created) detachLocked(sid)
+                                }
                             }
                         }
                     }
+                    val peer = Peer(sid, from, created, iceJob, stateJob, endpoint, sessionTicket, bindingGen)
+                    answerers[sid] = peer
+                    for (p in early) if (p.from == from) created.addRemoteIce(p.candidate, p.mid, p.index)
+                    core.attach(from, sid, AnswererHostLink(created), isAuthorized = { isPeerAuthorized(sid, peer) })
+                    iceJob.start()
+                    stateJob.start()
+                    true
                 }
-                val peer = Peer(sid, from, answerer, iceJob, stateJob, endpoint, sessionTicket, bindingGen)
-                answerers[sid] = peer
-                for (p in early) if (p.from == from) answerer.addRemoteIce(p.candidate, p.mid, p.index)
-                core.attach(from, sid, AnswererHostLink(answerer), isAuthorized = { isPeerAuthorized(sid, peer) })
-                iceJob.start()
-                stateJob.start()
-                true
+            }
+            if (!didRegister) return
+            registered = true
+            log("focusHost: answered ${sid.take(12)}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            log("focusHost: offer failed (${t::class.simpleName})")
+        } finally {
+            if (!registered) {
+                val a = answerer
+                clearOffer(sid, from, myGen, a)
+                if (a != null) runCatching { a.close() }
             }
         }
-        if (!registered) {
-            clearOffer(sid, from, myGen, answerer)
-            answerer.close()
-            return
+    }
+
+    private suspend fun sendAnswerScoped(
+        providerEndpoint: FocusHostEndpoint,
+        sessionTicket: Any,
+        from: String,
+        sid: String,
+        answer: String,
+        stillAllowed: () -> Boolean,
+    ): Boolean {
+        var sent = false
+        try {
+            beforeRtcSendAdmissionForTest?.invoke("rtc.answer", sid)
+            currentCoroutineContext().ensureActive()
+            if (stillAllowed()) {
+                sent = try {
+                    providerEndpoint.sendRtcScoped(
+                        sessionTicket,
+                        "rtc.answer",
+                        from,
+                        sid,
+                        buildJsonObject { put("sdp", answer) },
+                    )
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        } finally {
+            runCatching { afterRtcSendSettledForTest?.invoke("rtc.answer", sid, sent) }
         }
-        log("focusHost: answered ${sid.take(12)}")
+        return sent
     }
 
     private fun clearOffer(sid: String, from: String, myGen: Long, answerer: RtcAnswerer?) {
@@ -1007,6 +1110,7 @@ class FocusHostController private constructor(
     }
 
     private fun detachLocked(sid: String) {
+        offerJobs.remove(sid)?.cancel()
         removeOfferLocked(sid)
         pendingFrom.remove(sid)
         pendingIce.remove(sid)
