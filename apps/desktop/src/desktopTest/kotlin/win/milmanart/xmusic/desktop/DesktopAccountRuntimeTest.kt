@@ -14,6 +14,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.capability.FeatureState
@@ -40,6 +42,8 @@ import java.security.Signature
 import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -493,6 +497,177 @@ class DesktopAccountRuntimeTest {
     }
 
     @Test
+    fun threeOverlappingOidcAttemptsSerializeLoopbackCleanupOnSinglePort() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            val port = freePort()
+            try {
+                val openedNonces = CopyOnWriteArrayList<String>()
+                val aOpened = CompletableDeferred<Unit>()
+                val releaseA = CountDownLatch(1)
+                val bRelease = CompletableDeferred<Unit>()
+                val bEnteredHook = CompletableDeferred<Unit>()
+                val hookBlocked = AtomicBoolean(false)
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(port),
+                    ),
+                    googleAuthFactory = { cfg -> DesktopGoogleAuth(cfg, jwksFetcher = TestJwksFetcher(testJwks())) },
+                    openBrowser = { url ->
+                        val query = parseQuery(url)
+                        val nonce = query["nonce"].orEmpty()
+                        openedNonces += nonce
+                        when (nonce) {
+                            "challenge-A" -> {
+                                aOpened.complete(Unit)
+                                releaseA.await(5, TimeUnit.SECONDS)
+                                true
+                            }
+                            "challenge-C" -> {
+                                assertEquals(
+                                    "http://127.0.0.1:$port/",
+                                    query["redirect_uri"],
+                                    "replacement must reuse the single configured port after cleanup",
+                                )
+                                val token = jwt("web-client-123.apps.googleusercontent.com", nonce)
+                                LoopbackHttpTestClient.postDone(
+                                    port,
+                                    formEncode(mapOf("id_token" to token, "state" to query.getValue("state"))),
+                                    csrf = LoopbackHttpTestClient.authPageCsrf(port),
+                                ).status == 200
+                            }
+                            else -> false
+                        }
+                    },
+                )
+                val a = async { runtime.signInWithGoogle("challenge-A") }
+                withTimeout(5_000) { aOpened.await() }
+                runtime.beforeOidcRegisterForTest = {
+                    if (hookBlocked.compareAndSet(false, true)) {
+                        bEnteredHook.complete(Unit)
+                        bRelease.await()
+                    }
+                }
+                // B registers and cancels A, but is held before it can start its lazy attempt.
+                val b = async { runtime.signInWithGoogle("challenge-B") }
+                withTimeout(3_000) { bEnteredHook.await() }
+                // C replaces B before B starts; C must still wait for A's loopback server cleanup.
+                val c = async { runtime.signInWithGoogle("challenge-C") }
+                delay(150)
+                assertFalse(c.isCompleted, "C must not bypass A's outstanding loopback cleanup")
+                assertFalse(b.isCompleted)
+                assertEquals(listOf("challenge-A"), openedNonces.toList(), "only A opened the browser so far")
+                releaseA.countDown()
+                val cResult = withTimeout(6_000) { c.await() }
+                assertTrue(cResult.isSuccess, "C must reuse the single port after A cleanup: ${cResult.exceptionOrNull()?.message}")
+                assertTrue(cResult.getOrNull().orEmpty().startsWith("eyJ"))
+                bRelease.complete(Unit)
+                val aResult = withTimeout(3_000) { a.await() }
+                val bResult = withTimeout(3_000) { b.await() }
+                assertTrue(aResult.isFailure, "cancelled A must fail")
+                assertTrue(bResult.isFailure, "B cancelled before start must fail")
+                assertEquals(listOf("challenge-A", "challenge-C"), openedNonces.toList(), "B must never open a browser")
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
+    fun oidcCleanupTimeoutFailsExplicitlyWithoutStartingReplacement() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            val port = freePort()
+            val entered = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val opened = CopyOnWriteArrayList<String>()
+            try {
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(port),
+                    ),
+                    googleAuthFactory = { cfg -> DesktopGoogleAuth(cfg, jwksFetcher = TestJwksFetcher(testJwks())) },
+                    openBrowser = { url ->
+                        val query = parseQuery(url)
+                        val nonce = query["nonce"].orEmpty()
+                        opened += nonce
+                        if (nonce == "blocked-A") {
+                            entered.complete(Unit)
+                            release.await(5, TimeUnit.SECONDS)
+                            true
+                        } else {
+                            val token = jwt("web-client-123.apps.googleusercontent.com", nonce)
+                            LoopbackHttpTestClient.postDone(
+                                port,
+                                formEncode(mapOf("id_token" to token, "state" to query.getValue("state"))),
+                                csrf = LoopbackHttpTestClient.authPageCsrf(port),
+                            ).status == 200
+                        }
+                    },
+                )
+                runtime.oidcCleanupTimeoutMsForTest = 250L
+                try {
+                    val blocked = async { runtime.signInWithGoogle("blocked-A") }
+                    withTimeout(5_000) { entered.await() }
+                    val timedOut = withTimeout(3_000) { runtime.signInWithGoogle("blocked-B") }
+                    assertTrue(timedOut.isFailure, "cleanup timeout must be reported as failure")
+                    val error = timedOut.exceptionOrNull()
+                    assertTrue(error is SignInError)
+                    assertFalse("blocked-B" in opened, "replacement must not open a browser before cleanup")
+                    release.countDown()
+                    val aResult = withTimeout(3_000) { blocked.await() }
+                    assertTrue(aResult.isFailure)
+                    runtime.oidcCleanupTimeoutMsForTest = null
+                    // After cleanup, a fresh attempt can reuse the same port normally.
+                    val next = withTimeout(3_000) { runtime.signInWithGoogle("challenge-next") }
+                    assertTrue(next.isSuccess, "fresh attempt should work: ${next.exceptionOrNull()}")
+                    assertTrue(next.getOrNull().orEmpty().startsWith("eyJ"))
+                    assertFalse("blocked-B" in opened)
+                    runtime.stopAndJoin()
+                } finally {
+                    release.countDown()
+                    runCatching { runtime.stopAndJoin() }
+                }
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
     fun completedButUndeliveredOidcResultCannotWinAfterReplacement() = runBlocking {
         withLang("en") {
             val dir = tempDir()
@@ -912,6 +1087,123 @@ class DesktopAccountRuntimeTest {
             } finally {
                 cancelled.set(true)
             }
+        }
+    }
+
+    private class StallingShowHost(
+        connect: ConnectClient,
+        scope: CoroutineScope,
+        auth: DesktopYouTubeAuth,
+        private val onCookieRead: () -> Unit,
+    ) : DesktopYtSyncHost(
+        connect = connect,
+        scope = scope,
+        cookiesProvider = {
+            onCookieRead()
+            auth.currentCookieHeader()
+        },
+        onCookiesReceived = { auth.applySyncedCookies(it) },
+        sessionIdentity = { auth.sessionEpoch },
+    )
+
+    @Test
+    fun cancelQrInvalidatesAuthorizationSynchronouslyWhileQrConsumerStalled() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val validCookie = "SAPISID=abc; __Secure-3PAPISID=def"
+            val store = FakeSecretStore(validCookie)
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            DesktopTestBroker().use { broker ->
+                broker.nextIdentity("a1", "pc1")
+                val http = HttpClient { install(WebSockets) }
+                val client = ConnectClient(
+                    http = http,
+                    secrets = InMemorySecretStore(),
+                    prefs = MemoryPrefs(),
+                    device = { DeviceInfo("pc1", "windows", "model", "1.0") },
+                    urlProvider = { broker.url() },
+                    userAgent = "xMusic/test",
+                )
+                try {
+                    assertTrue(client.pair("123456").isSuccess)
+                    assertTrue(awaitTrue(5_000) { client.ui.value.ready && client.ui.value.deviceId == "pc1" })
+                    val stallRefresh = AtomicBoolean(false)
+                    val showStalled = CountDownLatch(1)
+                    val releaseShow = CountDownLatch(1)
+                    var hostRef: DesktopYtSyncHost? = null
+                    val runtime = DesktopAccountRuntime(
+                        yt = yt,
+                        youtubeSecrets = store,
+                        solver = solver,
+                        scope = scope,
+                        prefs = FilePrefs(dir.resolve("prefs.json")),
+                        connect = client,
+                        connectConfigured = true,
+                        googleConfig = GoogleOAuthConfig(null, null, GoogleOAuthConfig.DEFAULT_PORTS),
+                        hostFactory = { c, s, a ->
+                            StallingShowHost(c, s, a) {
+                                if (stallRefresh.compareAndSet(true, false)) {
+                                    showStalled.countDown()
+                                    releaseShow.await(5, TimeUnit.SECONDS)
+                                }
+                            }.also { hostRef = it }
+                        },
+                    )
+                    try {
+                        runtime.restoreOnce()
+                        assertTrue(awaitTrue { runtime.accountUi.value.signedIn && !runtime.accountUi.value.loading })
+                        val host = assertNotNull(hostRef)
+                        runtime.showQr()
+                        assertTrue(awaitTrue(5_000) { host.ui.value.uri != null }, "initial QR offer was not published")
+                        val parsed = assertNotNull(parseYtSyncUri(assertNotNull(host.ui.value.uri)))
+                        // Stall the single QR consumer inside a refresh's cookie read, then close the sheet.
+                        stallRefresh.set(true)
+                        runtime.refreshQr()
+                        assertTrue(showStalled.await(5, TimeUnit.SECONDS), "refresh did not reach the stalled consumer")
+                        runtime.cancelQr()
+                        // Cancellation must revoke and clear the offer synchronously even while the single QR
+                        // consumer remains blocked inside the suspended refresh's cookie read.
+                        assertNull(host.ui.value.uri, "cancelQr must clear the offer while the QR consumer is stalled")
+                        assertNull(host.activeOfferKeyForTest(), "cancelQr must wipe the one-time key synchronously")
+                        broker.pushRaw(buildJsonObject {
+                            put("t", "yt.sync.req")
+                            put("from", "phone1")
+                            put("id", 91)
+                            put("sid", parsed.sid)
+                            put("challenge", "ch-stalled-cancel")
+                        })
+                        assertTrue(
+                            awaitTrue(5_000) { broker.receivedMessages("yt.sync.res").isNotEmpty() },
+                            "request against a cancelled offer must receive the expired refusal",
+                        )
+                        val refusal = broker.receivedMessages("yt.sync.res").last()
+                        assertEquals("expired", refusal["error"]?.jsonPrimitive?.contentOrNull)
+                        assertNull(refusal["nonce"]?.jsonPrimitive?.contentOrNull)
+                        assertNull(refusal["ct"]?.jsonPrimitive?.contentOrNull)
+                        releaseShow.countDown()
+                        // The stalled refresh must validate ownership at publication and never publish a new offer.
+                        delay(250)
+                        assertNull(host.ui.value.uri, "suspended refresh must not publish after cancellation")
+                        assertNull(host.activeOfferKeyForTest())
+                        assertTrue(
+                            awaitTrue(5_000) { host.ui.value.uri == null && host.activeOfferKeyForTest() == null },
+                            "cancelled QR offer must remain ended after the consumer resumes: ${host.ui.value}",
+                        )
+                    } finally {
+                        releaseShow.countDown()
+                        runtime.stopAndJoin()
+                    }
+                } finally {
+                    runCatching { client.close() }
+                    runCatching { http.close() }
+                }
+            }
+            runCatching { solver.close() }
+            yt.http.close()
+            scope.cancel()
+            delete(dir)
         }
     }
 

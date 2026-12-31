@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
@@ -124,6 +125,8 @@ class DesktopGoogleAuth internal constructor(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val idTokenVerifier = GoogleIdTokenVerifier(jwksFetcher)
+    /** Serializes the complete loopback-server lifetime (bind -> browser -> callback -> stop/executor cleanup). */
+    private val lifetimeMutex = Mutex()
 
     init {
         // Endpoint injection is internal (tests only); production always uses Google's HTTPS endpoints. Loopback
@@ -147,6 +150,8 @@ class DesktopGoogleAuth internal constructor(
         val verifier = if (usePkce) randomToken(32) else null
         val challenge = verifier?.let { pkceChallenge(it) }
 
+        // A loopback server from an earlier attempt must finish its cleanup before this attempt may bind a port.
+        lifetimeMutex.lock()
         var server: HttpServer? = null
         var executor: ExecutorService? = null
         var boundPort = -1
@@ -200,9 +205,13 @@ class DesktopGoogleAuth internal constructor(
             return withTimeoutOrNull(timeoutMs) { result.await() }
                 ?: Result.failure(SignInError(tr("Время ожидания входа истекло", "Sign-in timed out")))
         } finally {
-            // A short grace lets an already-written HTTP response drain after the exchange was closed explicitly.
-            runCatching { server?.stop(1) }
-            executor?.shutdownNow()
+            try {
+                // A short grace lets an already-written HTTP response drain after the exchange was closed explicitly.
+                runCatching { server?.stop(1) }
+                executor?.shutdownNow()
+            } finally {
+                lifetimeMutex.unlock()
+            }
         }
     }
 
