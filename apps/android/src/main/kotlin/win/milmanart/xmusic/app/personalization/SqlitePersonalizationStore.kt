@@ -907,16 +907,53 @@ class SqlitePersonalizationStore(context: Context) :
     }
 
     override fun applyRemotePreferenceState(state: AccountPreferenceState): Boolean = synchronized(lock) {
+        applyRemotePreferenceStateLocked(state, expectedAccountId = null, guard = null)
+    }
+
+    /**
+     * Session-scoped preference push application: [guard] (live Connect ticket/client/account) and the stored
+     * [accountId] are validated both before and inside the SQLite transaction so a handler resuming after sign-out
+     * or account replacement cannot apply a stale erase epoch or delete the new account's history.
+     */
+    fun applyRemotePreferenceStateForSession(
+        state: AccountPreferenceState,
+        accountId: String,
+        guard: () -> Boolean,
+    ): Boolean = synchronized(lock) {
+        val expected = accountId.trim()
+        if (expected.isEmpty()) return@synchronized false
+        val stored = getMeta("prefs_account_id", "")
+        if (stored.isNotEmpty() && stored != expected) return@synchronized false
+        applyRemotePreferenceStateLocked(state, expectedAccountId = expected, guard = guard)
+    }
+
+    private fun applyRemotePreferenceStateLocked(
+        state: AccountPreferenceState,
+        expectedAccountId: String?,
+        guard: (() -> Boolean)?,
+    ): Boolean {
         val db = writableDatabase
+        if (guard != null && !guard()) return false
+        if (expectedAccountId != null) {
+            val stored = getMeta("prefs_account_id", "")
+            if (stored.isNotEmpty() && stored != expectedAccountId) return false
+        }
         val pendingClear = getMeta("prefs_pending_clear_epoch", "0").toLongOrNull() ?: 0L
-        if (pendingClear > 0L && state.eraseEpoch < pendingClear) return@synchronized false
+        if (pendingClear > 0L && state.eraseEpoch < pendingClear) return false
         val localEpoch = getMeta("prefs_erase_epoch", "0").toLongOrNull() ?: 0L
         val localRev = getMeta("prefs_state_rev", "0").toLongOrNull() ?: 0L
-        if (state.eraseEpoch < localEpoch) return@synchronized false
-        if (state.eraseEpoch == localEpoch && state.stateRev > 0L && state.stateRev < localRev) return@synchronized false
+        if (state.eraseEpoch < localEpoch) return false
+        if (state.eraseEpoch == localEpoch && state.stateRev > 0L && state.stateRev < localRev) return false
         var wiped = false
         db.beginTransaction()
         try {
+            // Revalidate at the transaction boundary: if the session/account changed while waiting for the lock,
+            // roll back cleanly before any erase occurs.
+            if (guard != null && !guard()) return false
+            if (expectedAccountId != null) {
+                val storedNow = getMeta("prefs_account_id", "")
+                if (storedNow.isNotEmpty() && storedNow != expectedAccountId) return false
+            }
             if (state.eraseEpoch > localEpoch) {
                 val nextGen = dataGenerationLocked() + 1L
                 listOf("sessions", "snapshots", "predictions", "choices", "events", "training_examples", "mood_impressions")
@@ -935,7 +972,7 @@ class SqlitePersonalizationStore(context: Context) :
         } finally {
             db.endTransaction()
         }
-        wiped
+        return wiped
     }
 
     override fun mergedPreferenceBuckets(nowUtcMs: Long, ownDeviceId: String): Map<String, DevicePreferenceBucket> =

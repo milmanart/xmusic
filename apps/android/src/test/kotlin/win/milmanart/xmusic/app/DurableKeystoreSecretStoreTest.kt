@@ -13,6 +13,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
+import win.milmanart.xmusic.connect.SecretReadResult
 
 class DurableKeystoreSecretStoreTest {
     private class FakePrefs : SecurePreferences {
@@ -93,6 +94,35 @@ class DurableKeystoreSecretStoreTest {
         // Swapping the migrated ciphertext back to the token key fails.
         prefs.map["token"] = migrated
         assertNull(tokenStore.get())
+    }
+
+    @Test
+    fun readStrictClassifiesTransientKeyFailureAsUnreadableInsteadOfAbsent() {
+        val prefs = FakePrefs()
+        val key = aesKey()
+        var failKey = false
+        val store = DurableKeystoreSecretStore(prefs, "token", {
+            if (failKey) throw IllegalStateException("simulated transient key/decrypt failure")
+            key
+        })
+        assertTrue(store.readStrict() is SecretReadResult.Missing)
+        store.put("SECRET-READ-STRICT")
+        assertEquals(SecretReadResult.Present("SECRET-READ-STRICT"), store.readStrict())
+
+        failKey = true
+        assertTrue(store.readStrict() is SecretReadResult.Unreadable, "transient key failure must be explicit Unreadable")
+        assertNull(store.get(), "legacy get stays null-compatible")
+        failKey = false
+        assertEquals(
+            SecretReadResult.Present("SECRET-READ-STRICT"),
+            store.readStrict(),
+            "transient failure must not modify or delete the prior ciphertext",
+        )
+
+        prefs.map["token"] = "not-a-valid-envelope"
+        assertTrue(store.readStrict() is SecretReadResult.Unreadable)
+        prefs.map.remove("token")
+        assertTrue(store.readStrict() is SecretReadResult.Missing)
     }
 
     @Test

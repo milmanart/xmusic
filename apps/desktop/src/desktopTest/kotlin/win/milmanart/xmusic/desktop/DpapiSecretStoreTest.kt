@@ -16,6 +16,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import win.milmanart.xmusic.connect.SecretReadResult
 
 class DpapiSecretStoreTest {
     private fun tempDir(): Path = Files.createTempDirectory("xmusic-dpapi-store-test-")
@@ -40,6 +41,7 @@ class DpapiSecretStoreTest {
     /** Deterministic fake protector for file/thread tests: marker + XOR; throws on anything it did not produce. */
     private class FakeProtector : SecretProtector {
         val failProtect = AtomicBoolean(false)
+        val failUnprotect = AtomicBoolean(false)
         var protectCalls = 0
 
         override fun protect(plain: ByteArray, entropy: ByteArray, description: String): ByteArray {
@@ -55,6 +57,7 @@ class DpapiSecretStoreTest {
         }
 
         override fun unprotect(blob: ByteArray, entropy: ByteArray): ByteArray {
+            if (failUnprotect.get()) throw java.io.IOException("simulated transient unprotect failure")
             if (blob.size < MAGIC.size + TAG || !blob.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) {
                 throw IllegalArgumentException("bad blob")
             }
@@ -224,6 +227,40 @@ class DpapiSecretStoreTest {
                     DesktopSecretStores.connectToken(dir, "../../escape", DesktopOs.WINDOWS)
                 }
             }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun readStrictReportsMissingPresentAndTransientUnreadableThroughRealFileStore() {
+        val dir = tempDir()
+        try {
+            val file = dir.resolve("secret.bin")
+            val protector = FakeProtector()
+            val store = DpapiSecretStore(file = file, purpose = "test", protector = protector, description = "test")
+            val secret = """{"device_token":"tok-read-strict"}"""
+            assertIs<SecretReadResult.Missing>(store.readStrict())
+            store.put(secret)
+            assertEquals(SecretReadResult.Present(secret), store.readStrict())
+
+            // Transient protector failure must be reported Unreadable, not absence, and must not mutate the file.
+            protector.failUnprotect.set(true)
+            val failed = store.readStrict()
+            assertIs<SecretReadResult.Unreadable>(failed)
+            assertNull(store.get(), "legacy get stays null-compatible")
+            assertEquals(secret, store.run {
+                protector.failUnprotect.set(false)
+                assertIs<SecretReadResult.Present>(readStrict()).value
+            })
+            assertTrue(Files.isRegularFile(file), "transient read failure must not delete the prior credential")
+
+            Files.write(file, "garbage".toByteArray(Charsets.UTF_8))
+            assertIs<SecretReadResult.Unreadable>(store.readStrict())
+            Files.write(file, ByteArray(0))
+            assertIs<SecretReadResult.Unreadable>(store.readStrict())
+            store.clear()
+            assertIs<SecretReadResult.Missing>(store.readStrict())
         } finally {
             deleteRecursively(dir)
         }

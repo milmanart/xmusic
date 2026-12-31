@@ -3,6 +3,7 @@ package win.milmanart.xmusic.desktop
 import com.sun.jna.platform.win32.Crypt32Util
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
+import win.milmanart.xmusic.connect.SecretReadResult
 import win.milmanart.xmusic.xlog
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -133,9 +134,20 @@ class DpapiSecretStore(
     /** Persistent values live on disk; closing only forgets any session state (there is none to forget). */
     override fun close() = Unit
 
-    override fun get(): String? = synchronized(lock) {
-        if (readPathUnsafe()) return null
-        if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) return null
+    override fun readStrict(): SecretReadResult = synchronized(lock) {
+        if (readPathUnsafe()) {
+            return SecretReadResult.Unreadable(IOException("secret path is a symbolic link or reparse point"))
+        }
+        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            return if (Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) {
+                SecretReadResult.Missing
+            } else {
+                SecretReadResult.Unreadable(IOException("secret existence could not be determined"))
+            }
+        }
+        if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+            return SecretReadResult.Unreadable(IOException("secret target is not a regular file"))
+        }
         val blob = try {
             val options: Set<OpenOption> = setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
             Files.newByteChannel(target, options).use { channel ->
@@ -145,29 +157,37 @@ class DpapiSecretStore(
                     buffer.clear()
                     val n = channel.read(buffer)
                     if (n < 0) break
-                    if (out.size() + n > MAX_BLOB_BYTES) return null
+                    if (out.size() + n > MAX_BLOB_BYTES) {
+                        return SecretReadResult.Unreadable(IOException("secret blob exceeds size limit"))
+                    }
                     out.write(buffer.array(), 0, n)
                 }
                 out.toByteArray()
             }
-        } catch (_: IOException) {
-            return null
-        } catch (_: SecurityException) {
-            return null
+        } catch (e: IOException) {
+            return SecretReadResult.Unreadable(e)
+        } catch (e: SecurityException) {
+            return SecretReadResult.Unreadable(e)
         }
-        if (blob.isEmpty()) return null
+        if (blob.isEmpty()) return SecretReadResult.Unreadable(IOException("secret blob is empty"))
         val plain = try {
             protector.unprotect(blob, entropy)
-        } catch (_: Throwable) {
-            return null
+        } catch (t: Throwable) {
+            return SecretReadResult.Unreadable(t)
         }
         if (plain.isEmpty() || plain.size > MAX_PLAIN_BYTES) {
             plain.fill(0)
-            return null
+            return SecretReadResult.Unreadable(IOException("secret plaintext has invalid size"))
         }
         val text = runCatching { String(plain, Charsets.UTF_8) }.getOrNull()
         plain.fill(0)
-        text?.takeIf { it.isNotEmpty() }
+        if (text.isNullOrEmpty()) return SecretReadResult.Unreadable(IOException("secret plaintext is invalid UTF-8"))
+        SecretReadResult.Present(text)
+    }
+
+    override fun get(): String? = when (val result = readStrict()) {
+        is SecretReadResult.Present -> result.value
+        else -> null
     }
 
     override fun put(json: String) {

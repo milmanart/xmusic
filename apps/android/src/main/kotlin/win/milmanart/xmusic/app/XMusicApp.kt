@@ -30,6 +30,7 @@ import win.milmanart.xmusic.app.update.Resume
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -44,6 +45,7 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.CONNECT_SIGNOUT_PENDING_KEY_PREFIX
 import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.connect.connectHttpClient
 import win.milmanart.xmusic.crashLogger
@@ -72,8 +74,6 @@ import win.milmanart.xmusic.ui.SubtitleTranslator
  * Small main-thread WebView bridge for the emulator probe: loads an HTTPS-origin page without network resources and
  * reads/writes one localStorage key so the harness can verify persistence and deletion across real process restarts.
  */
-private data class ProbeStorageRead(val ok: Boolean, val value: String?)
-
 private class ProbeWebStorageWindow(
     private val webView: WebView?,
     private val handler: android.os.Handler,
@@ -131,23 +131,19 @@ private class ProbeWebStorageWindow(
         return text
     }
 
-    private fun decodeRead(raw: String?): ProbeStorageRead {
-        val text = raw?.trim() ?: return ProbeStorageRead(false, null)
-        if (text == "null") return ProbeStorageRead(true, null)
-        val value = decodeString(text) ?: return ProbeStorageRead(false, null)
-        return ProbeStorageRead(true, value)
-    }
-
     fun read(key: String, onResult: (ProbeStorageRead) -> Unit) {
         val wv = webView
         if (wv == null) {
-            onResult(ProbeStorageRead(false, null))
+            onResult(ProbeStorageRead.Error)
             return
         }
-        val js = "(function(){try{return localStorage.getItem(${jsString(key)})}catch(e){return null}})()"
+        val js = "(function(){try{var v=localStorage.getItem(${jsString(key)});" +
+            "if(v===null)return JSON.stringify({status:'missing'});" +
+            "return JSON.stringify({status:'value',value:String(v)})}" +
+            "catch(e){return JSON.stringify({status:'error'})}})()"
         runCatching {
-            wv.evaluateJavascript(js) { raw -> handler.post { onResult(decodeRead(raw)) } }
-        }.onFailure { onResult(ProbeStorageRead(false, null)) }
+            wv.evaluateJavascript(js) { raw -> handler.post { onResult(decodeProbeStorageRead(raw)) } }
+        }.onFailure { onResult(ProbeStorageRead.Error) }
     }
 
     fun write(key: String, value: String, onResult: (Boolean) -> Unit) {
@@ -231,6 +227,8 @@ class XMusicApp : Application() {
     private val ytSessionGate by lazy {
         YtSessionPublicationGate(
             catalogGeneration = { yt.catalogGeneration },
+            currentEpoch = { ytSessionEpoch },
+            currentCookie = { ytPersistence.current() },
             setCookie = { yt.setCookie(it) },
             persistSave = { ytPersistence.save(it) },
             persistClear = { ytPersistence.clear() },
@@ -318,7 +316,7 @@ class XMusicApp : Application() {
         fun pollStorageCleared(remaining: Int, onDone: (Boolean) -> Unit) {
             webStorage.read(storageKey) { storageAfter ->
                 when {
-                    storageAfter.ok && storageAfter.value == null -> onDone(false)
+                    storageAfter is ProbeStorageRead.Missing -> onDone(false)
                     remaining <= 0 -> onDone(true)
                     else -> handler.postDelayed({ pollStorageCleared(remaining - 1, onDone) }, 200)
                 }
@@ -353,7 +351,8 @@ class XMusicApp : Application() {
                                 val present = hasProbeCookie()
                                 val seeded = seededWrite && present == true
                                 webStorage.read(storageKey) { storageRead ->
-                                    val storageSeeded = storageWritten && storageRead.ok &&
+                                    val storageSeeded = storageWritten &&
+                                        storageRead is ProbeStorageRead.Value &&
                                         storageRead.value == storageValue
                                     val skipRestarts = if (seeded && storageSeeded && runCatching {
                                             prefs.putDurable(PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS, "2")
@@ -374,7 +373,7 @@ class XMusicApp : Application() {
                     webStorage.prepare {
                         val cookiePresent = hasProbeCookie()
                         webStorage.read(storageKey) { storageNow ->
-                            val storagePresent: Boolean? = if (storageNow.ok) storageNow.value == storageValue else null
+                            val storagePresent = probeStoragePresence(storageNow, expectedPresent = true, expectedValue = storageValue)
                             xlog("cookie_probe: survive present=$cookiePresent storage_present=$storagePresent")
                             cleanupWebViewCookies { report -> logCleanupAfterStorage("cleanup", report) }
                         }
@@ -386,7 +385,7 @@ class XMusicApp : Application() {
                     webStorage.prepare {
                         val cookiePresent = hasProbeCookie()
                         webStorage.read(storageKey) { storageNow ->
-                            val storagePresent: Boolean? = if (storageNow.ok) storageNow.value == storageValue else null
+                            val storagePresent = probeStoragePresence(storageNow, expectedPresent = false, expectedValue = storageValue)
                             xlog("cookie_probe: verify present=$cookiePresent storage_present=$storagePresent")
                             cleanupWebViewCookies { report -> logCleanupAfterStorage("verify_cleanup", report) }
                         }
@@ -423,7 +422,13 @@ class XMusicApp : Application() {
     }
 
     /** Cookie header currently valid for QR sender purposes, or null when signed out or logout is pending. */
-    fun currentYouTubeCookie(): String? = ytPersistence.current()
+    fun currentYouTubeCookie(): String? = currentYouTubeCookieSnapshot()?.cookie
+
+    /** Atomic generation-bound cookie snapshot; null when signed out, recovery-pending or unreadable. */
+    internal fun currentYouTubeCookieSnapshot(): YtCookieSnapshot? = ytSessionGate.cookieSnapshot()
+
+    /** Reads the QR cookie only if [expectedEpoch] still owns the published YouTube session. */
+    internal fun youtubeCookieForEpoch(expectedEpoch: Long): String? = ytSessionGate.cookieForEpoch(expectedEpoch)
 
     /** Saves or clears YouTube Music session cookies and updates InnerTube auth in RAM. */
     fun saveYouTubeCookie(cookie: String?): Boolean {
@@ -657,24 +662,30 @@ class XMusicApp : Application() {
         ) { state, npu, module, runtime ->
             LocalFocusSignals(state, npu, module, runtime)
         }
-        val host = combine(
-            focusHost.ui,
-            focusHost.readiness,
-            connect.ui,
-        ) { ui, readiness, connectUi ->
-            HostConnectSignals(ui, readiness, connectUi)
-        }
         capabilityScope.launch {
-            combine(
-                local,
-                host,
-                player.ui.map { it.audioDeviceError }.distinctUntilChanged(),
-                historyEnabledFlow,
-                snapshotFlow { Lang.current },
-            ) { localSignals, hostSignals, audioError, historyEnabled, language ->
-                CapabilityPublishInputs(localSignals, hostSignals, audioError, historyEnabled, language)
-            }.distinctUntilChanged().collect { input ->
-                capabilities.setAll(capabilityStates(input, capabilityEnvironment()))
+            // Rebind to every replacement Connect client (A -> B -> A). Never capture the initial client at startup:
+            // the debug URL override in MainActivity is applied before the first binding is created.
+            connectClientsFlow.collectLatest { client ->
+                val host = if (client != null) {
+                    combine(focusHost.ui, focusHost.readiness, client.ui) { ui, readiness, connectUi ->
+                        HostConnectSignals(ui, readiness, connectUi)
+                    }
+                } else {
+                    combine(focusHost.ui, focusHost.readiness) { ui, readiness ->
+                        HostConnectSignals(ui, readiness, ConnectUi())
+                    }
+                }
+                combine(
+                    local,
+                    host,
+                    player.ui.map { it.audioDeviceError }.distinctUntilChanged(),
+                    historyEnabledFlow,
+                    snapshotFlow { Lang.current },
+                ) { localSignals, hostSignals, audioError, historyEnabled, language ->
+                    CapabilityPublishInputs(localSignals, hostSignals, audioError, historyEnabled, language)
+                }.distinctUntilChanged().collect { input ->
+                    capabilities.setAll(capabilityStates(input, capabilityEnvironment()))
+                }
             }
         }
     }
@@ -780,14 +791,26 @@ class XMusicApp : Application() {
         }
     }
 
-    private fun applyRemotePrefs(msg: JsonObject) {
-        val state = runCatching {
+    private fun decodeRemotePrefs(msg: JsonObject): win.milmanart.xmusic.personalization.AccountPreferenceState? =
+        runCatching {
             candidateJson.decodeFromJsonElement(
                 win.milmanart.xmusic.personalization.AccountPreferenceState.serializer(),
                 msg,
             )
-        }.getOrNull() ?: return
-        val wiped = personalizationStore.applyRemotePreferenceState(state)
+        }.getOrNull()
+
+    private fun applyRemotePrefsForSession(
+        client: ConnectClient,
+        ticket: ConnectClient.SyncSession,
+        msg: JsonObject,
+    ) {
+        if (connectBinding?.client !== client) return
+        if (client.syncSession.value !== ticket || !client.isCurrent(ticket)) return
+        val state = decodeRemotePrefs(msg) ?: return
+        val wiped = personalizationStore.applyRemotePreferenceStateForSession(state, ticket.accountId) {
+            connectBinding?.client === client &&
+                client.syncSession.value === ticket && client.isCurrent(ticket)
+        }
         if (wiped) {
             homeSession.refreshMetrics()
         }
@@ -797,14 +820,16 @@ class XMusicApp : Application() {
         analyticsUploadScope.launch {
             runCatching {
                 val c = connect
+                if (connectBinding?.client !== c) return@launch
                 if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return@launch
-                if (personalizationStore.setAccountId(c.ui.value.accountId)) {
+                val accountId = c.ui.value.accountId
+                if (personalizationStore.setAccountId(accountId)) {
                     homeSession.refreshMetrics()
                 }
                 val pending = personalizationStore.pendingClearEpoch()
                 if (pending > 0L) {
                     val clr = c.clearPrefs(pending)
-                    if (clr != null) {
+                    if (clr != null && accountId != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
                         val sEpoch = clr["erase_epoch"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: pending
                         val sRev = clr["state_rev"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
                         personalizationStore.confirmPrefsClear(sEpoch, sRev)
@@ -820,7 +845,13 @@ class XMusicApp : Application() {
                     ).jsonObject
                     val res = c.putPrefs(obj)
                     if (res != null && res["t"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } == "prefs.state") {
-                        applyRemotePrefs(res)
+                        val state = decodeRemotePrefs(res)
+                        if (state != null && accountId != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
+                            if (personalizationStore.applyRemotePreferenceStateForSession(state, accountId) {
+                                    connectBinding?.client === c && c.ui.value.ready && c.ui.value.accountId == accountId
+                                }
+                            ) homeSession.refreshMetrics()
+                        }
                     }
                 }
             }.onFailure { xlog("prefs push failed (${it::class.simpleName})") }
@@ -829,14 +860,18 @@ class XMusicApp : Application() {
 
     private suspend fun syncPrefsOnce() {
         val c = connect
+        if (connectBinding?.client !== c) return
         if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return
-        if (personalizationStore.setAccountId(c.ui.value.accountId)) {
+        val initialAccountId = c.ui.value.accountId
+        if (personalizationStore.setAccountId(initialAccountId)) {
             homeSession.refreshMetrics()
         }
         val pending = personalizationStore.pendingClearEpoch()
         if (pending > 0L) {
             val clr = c.clearPrefs(pending)
-            if (clr != null) {
+            if (clr != null && initialAccountId != null && connectBinding?.client === c &&
+                c.ui.value.accountId == initialAccountId
+            ) {
                 val sEpoch = clr["erase_epoch"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: pending
                 val sRev = clr["state_rev"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
                 personalizationStore.confirmPrefsClear(sEpoch, sRev)
@@ -844,8 +879,17 @@ class XMusicApp : Application() {
             return
         }
         val did = c.ui.value.deviceId ?: return
+        val accountId = c.ui.value.accountId
         val remote = c.getPrefs()
-        if (remote != null) applyRemotePrefs(remote)
+        if (remote != null && accountId != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
+            val state = decodeRemotePrefs(remote)
+            if (state != null && personalizationStore.applyRemotePreferenceStateForSession(state, accountId) {
+                    connectBinding?.client === c && c.ui.value.ready && c.ui.value.accountId == accountId
+                }
+            ) {
+                homeSession.refreshMetrics()
+            }
+        }
         val bucket = personalizationStore.buildLocalPreferenceBucket(Platform.nowMs(), did)
         if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
             val remoteDevices = remote?.get("devices") as? JsonObject
@@ -858,7 +902,13 @@ class XMusicApp : Application() {
                 ).jsonObject
                 val res = c.putPrefs(obj)
                 if (res != null && res["t"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } == "prefs.state") {
-                    applyRemotePrefs(res)
+                    val state = decodeRemotePrefs(res)
+                    if (state != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
+                        if (personalizationStore.applyRemotePreferenceStateForSession(state, accountId) {
+                                connectBinding?.client === c && c.ui.value.ready && c.ui.value.accountId == accountId
+                            }
+                        ) homeSession.refreshMetrics()
+                    }
                 }
             }
         }
@@ -969,6 +1019,7 @@ class XMusicApp : Application() {
 
     private val connectBindingLock = Any()
     @Volatile private var connectBinding: ConnectBinding? = null
+    private val connectClientsFlow = MutableStateFlow<ConnectClient?>(null)
 
     /**
      * The Connect link (docs/ARCHITECTURE.md §6): URL, credential store and pending sign-out marker are bound to one
@@ -1000,10 +1051,17 @@ class XMusicApp : Application() {
                     },
                 )
                 connectBinding = binding
+                connectClientsFlow.value = client
+                // Rebind every consumer to the replacement before the new client starts its greeting, so its
+                // hello carries the Focus caps and both RTC + YouTube QR handlers target the live client.
+                runCatching { player.attachConnect(client) }
+                runCatching { focusHost.rebindConnect(client) }
+                runCatching { ytSyncHost.rebindConnect(client) }
                 if (existing != null) {
                     runCatching { player.detachConnect(existing.client) }
                     existing.close()
                 }
+                runCatching { client.start() }
                 return client
             }
         }
@@ -1027,13 +1085,12 @@ class XMusicApp : Application() {
                 }
             }
         }
-        val defaultEndpointId = AndroidConnectConfig.endpointId(DEFAULT_URL)
-        // Legacy unscoped credentials have no broker provenance; migrate only into the built-in default endpoint.
-        val trustedDefault = endpointId == defaultEndpointId
         val markerPresent = prefs.get(scopedMarkerKey) == "1"
         val legacyGlobalPending = prefs.get(pendingPrefix) == "1"
-        val allowLegacyMigration = endpointId != null && trustedDefault && !markerPresent && !legacyGlobalPending
-        val ownsLegacyData = endpointId != null && trustedDefault
+        // Legacy unscoped credentials carry no trusted broker provenance by default; the scoped store migrates
+        // only when the blob itself names this exact endpoint, otherwise it quarantines/invalidates it.
+        val allowLegacyMigration = endpointId != null && !markerPresent && !legacyGlobalPending
+        val ownsLegacyData = endpointId != null
         val secrets = if (endpointUrl != null && endpointId != null) {
             connectScopedSecretStore(
                 this,
@@ -1044,7 +1101,7 @@ class XMusicApp : Application() {
         } else {
             DisabledConnectSecretStore
         }
-        return ConnectClient(
+        val client = ConnectClient(
             http = http,
             secrets = secrets,
             prefs = prefs,
@@ -1052,23 +1109,21 @@ class XMusicApp : Application() {
             urlProvider = { endpointUrl.orEmpty() },
             userAgent = "xMusic/$version (android)",
             signOutPendingKey = scopedMarkerKey,
-        ).also {
-            it.verifyConfigSignature = { body, sigHex ->
-                val pub = win.milmanart.xmusic.app.update.FEED_PUBLIC_KEY_HEX
-                    .chunked(2).map { hex -> hex.toInt(16).toByte() }.toByteArray()
-                val sig = runCatching {
-                    sigHex.trim().chunked(2).map { hex -> hex.toInt(16).toByte() }.toByteArray()
-                }.getOrNull()
-                sig != null && win.milmanart.xmusic.app.update.Ed25519.verify(pub, body, sig)
-            }
-            it.onConfigApplied = { params ->
-                params.forEach { (k, v) -> prefs.put("config.$k", v) }
-                xlog("connect: applied ${params.size} signed config overrides")
-            }
-            it.onPrefsState = { msg -> applyRemotePrefs(msg) }
-            player.attachConnect(it)
-            it.start()
+        )
+        client.verifyConfigSignature = { body, sigHex ->
+            val pub = win.milmanart.xmusic.app.update.FEED_PUBLIC_KEY_HEX
+                .chunked(2).map { hex -> hex.toInt(16).toByte() }.toByteArray()
+            val sig = runCatching {
+                sigHex.trim().chunked(2).map { hex -> hex.toInt(16).toByte() }.toByteArray()
+            }.getOrNull()
+            sig != null && win.milmanart.xmusic.app.update.Ed25519.verify(pub, body, sig)
         }
+        client.onConfigApplied = { params ->
+            params.forEach { (k, v) -> prefs.put("config.$k", v) }
+            xlog("connect: applied ${params.size} signed config overrides")
+        }
+        client.onSessionPrefsState = { ticket, msg -> applyRemotePrefsForSession(client, ticket, msg) }
+        return client
     }
 
     private fun deviceInfo(): DeviceInfo {

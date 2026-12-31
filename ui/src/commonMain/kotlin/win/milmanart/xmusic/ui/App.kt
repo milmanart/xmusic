@@ -531,16 +531,22 @@ fun App(
         suspend fun runQuickGoogleQrSignIn(): Boolean {
             val c = connect ?: return false
             val picker = gatedGoogleSignIn ?: return false
+            // Capture both the immutable client and its sign-out generation before requesting the challenge; both
+            // must stay current through picker completion and the terminal auth commit.
+            val authGeneration = c.authorizationGeneration()
+            if (!c.isAuthorizationCurrent(authGeneration)) return false
             val ch = c.requestAuthChallenge("sign_in").getOrElse { err ->
                 pushToast(err.message ?: tr("Нет связи с сервером", "No connection to the server"), ToastKind.ERROR)
                 return false
             }
+            if (!c.isAuthorizationCurrent(authGeneration)) return false
             val tok = picker(ch).getOrElse { err ->
                 val msg = err.message ?: tr("Ошибка входа", "Sign-in error")
                 if (msg != tr("Вход отменён", "Sign-in cancelled")) pushToast(msg, ToastKind.ERROR)
                 return false
             }
-            val res = c.signInGoogle(tok, ch)
+            if (!c.isAuthorizationCurrent(authGeneration)) return false
+            val res = c.signInGoogle(tok, ch, expectedAuthGeneration = authGeneration)
             if (res.isFailure) {
                 pushToast(res.exceptionOrNull()?.message ?: tr("Ошибка входа", "Sign-in error"), ToastKind.ERROR)
                 return false

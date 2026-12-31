@@ -109,6 +109,28 @@ class YouTubeSessionPersistenceTest {
     }
 
     @Test
+    fun transientKeyFailureIsTreatedAsUnavailableAndNeverClearsStoredCookie() {
+        val prefs = FakePrefs()
+        val secure = FakeSecurePrefs()
+        val key = aesKey()
+        var failKey = false
+        val store = DurableKeystoreSecretStore(secure, "yt_cookie", {
+            if (failKey) throw IllegalStateException("simulated transient key failure")
+            key
+        })
+        val cookie = "SAPISID=persist; __Secure-3PAPISID=persist-psid"
+        val persistence = YouTubeSessionPersistence(prefs, store)
+        assertTrue(persistence.save(cookie))
+        failKey = true
+        assertNull(persistence.current(), "unreadable cookie must be unavailable")
+        assertNull(persistence.restore(), "unreadable cookie must not restore")
+        assertNotNull(secure.map["yt_cookie"], "transient read failure must not delete ciphertext")
+        assertFalse(persistence.recoveryRequired)
+        failKey = false
+        assertEquals(cookie, persistence.current(), "ciphertext must remain recoverable after transient failure")
+    }
+
+    @Test
     fun successfulReloginAfterFailedClearClearsMarkerAndSurvivesRestart() {
         val prefs = FakePrefs()
         val secure = FakeSecurePrefs()

@@ -145,6 +145,8 @@ internal class DesktopAccountRuntime(
     private val activeOidc = AtomicReference<Job?>(null)
     private val activeReceive = AtomicReference<Job?>(null)
     private val oidcGeneration = AtomicLong(0L)
+    /** Serializes OIDC generation allocation, active-job registration and invalidation. */
+    private val oidcRegistrationLock = Any()
     /** Test seams for deterministic overlapping-OIDC ownership checks (never set in production). */
     internal var beforeOidcRegisterForTest: (suspend () -> Unit)? = null
     internal var beforeOidcResultCheckForTest: (suspend () -> Unit)? = null
@@ -391,28 +393,42 @@ internal class DesktopAccountRuntime(
         if (closed || !runtimeScope.isActive) {
             return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
         }
-        val attemptGeneration = oidcGeneration.incrementAndGet()
-        val job = runtimeScope.async(start = CoroutineStart.LAZY) {
-            try {
-                if (runner != null) {
-                    runner(challenge) { url -> openBrowser(url) }
-                } else {
-                    google!!.signIn(nonce = challenge, openBrowser = { url -> openBrowser(url) })
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                Result.failure(SignInError(tr("Не удалось войти", "Sign-in failed")))
+        // Generation allocation and active-job ownership registration are one atomic decision. An older
+        // invocation that resumes later can never replace or cancel a newer owner.
+        val (attemptGeneration, job, previous) = synchronized(oidcRegistrationLock) {
+            if (closed || !runtimeScope.isActive) {
+                return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
             }
+            val gen = oidcGeneration.incrementAndGet()
+            val created = runtimeScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    if (runner != null) {
+                        runner(challenge) { url -> openBrowser(url) }
+                    } else {
+                        google!!.signIn(nonce = challenge, openBrowser = { url -> openBrowser(url) })
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    Result.failure(SignInError(tr("Не удалось войти", "Sign-in failed")))
+                }
+            }
+            val prev = activeOidc.getAndSet(created)
+            Triple(gen, created, prev)
         }
-        // Publish ownership (lazy) and invalidate the previous attempt before any work can start.
-        val previous = activeOidc.getAndSet(job)
         previous?.cancel()
         try {
+            // Await previous cleanup outside the lock so its loopback HTTP server releases a configured port
+            // before the replacement attempt starts.
+            if (previous != null) {
+                withTimeoutOrNull(OIDC_CLEANUP_JOIN_TIMEOUT_MS) { previous.join() }
+            }
             beforeOidcRegisterForTest?.invoke()
-            if (closed || !runtimeScope.isActive || oidcGeneration.get() != attemptGeneration ||
-                activeOidc.get() !== job
-            ) {
+            val owns = synchronized(oidcRegistrationLock) {
+                !closed && runtimeScope.isActive && oidcGeneration.get() == attemptGeneration &&
+                    activeOidc.get() === job
+            }
+            if (!owns) {
                 job.cancel()
                 return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
             }
@@ -420,16 +436,29 @@ internal class DesktopAccountRuntime(
             val result = job.await()
             beforeOidcResultCheckForTest?.invoke()
             // Consume the result only while this exact attempt still owns the OIDC slot and generation.
-            if (closed || oidcGeneration.get() != attemptGeneration || activeOidc.get() !== job) {
+            val stillOwns = synchronized(oidcRegistrationLock) {
+                !closed && oidcGeneration.get() == attemptGeneration && activeOidc.get() === job
+            }
+            if (!stillOwns) {
                 return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
             }
             return result
         } catch (ce: CancellationException) {
             job.cancel()
-            if (!currentCoroutineContext().isActive) throw ce
+            if (!currentCoroutineContext().isActive) {
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(OIDC_CLEANUP_JOIN_TIMEOUT_MS) { job.join() }
+                }
+                throw ce
+            }
             return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
+        } catch (_: Throwable) {
+            job.cancel()
+            return Result.failure(SignInError(tr("Не удалось войти", "Sign-in failed")))
         } finally {
-            activeOidc.compareAndSet(job, null)
+            synchronized(oidcRegistrationLock) {
+                if (activeOidc.get() === job) activeOidc.set(null)
+            }
         }
     }
 
@@ -497,8 +526,14 @@ internal class DesktopAccountRuntime(
     /** Single sign-out owner: stops exchange, then runs one checked YouTube + Connect sign-out. */
     suspend fun signOutAll(): Result<Unit> {
         activeReceive.getAndSet(null)?.cancel()
-        oidcGeneration.incrementAndGet()
-        activeOidc.getAndSet(null)?.cancel()
+        val priorOidc = synchronized(oidcRegistrationLock) {
+            oidcGeneration.incrementAndGet()
+            activeOidc.getAndSet(null)
+        }
+        priorOidc?.cancel()
+        if (priorOidc != null) {
+            withTimeoutOrNull(OIDC_CLEANUP_JOIN_TIMEOUT_MS) { priorOidc.join() }
+        }
         runCatching { host?.cancel() }
         val result = auth.signOutAllChecked()
         refreshSnapshot()
@@ -515,8 +550,11 @@ internal class DesktopAccountRuntime(
             closed = true
             qrToken.incrementAndGet()
             qrOps.close()
-            oidcGeneration.incrementAndGet()
-            activeOidc.getAndSet(null)?.cancel()
+            val priorOidc = synchronized(oidcRegistrationLock) {
+                oidcGeneration.incrementAndGet()
+                activeOidc.getAndSet(null)
+            }
+            priorOidc?.cancel()
             activeReceive.getAndSet(null)?.cancel()
             runCatching { host?.cancel() }
             runtimeJob.cancel()
@@ -532,5 +570,6 @@ internal class DesktopAccountRuntime(
 
     private companion object {
         const val STOP_JOIN_TIMEOUT_MS = 2_500L
+        const val OIDC_CLEANUP_JOIN_TIMEOUT_MS = 5_000L
     }
 }

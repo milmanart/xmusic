@@ -2,12 +2,14 @@ package win.milmanart.xmusic.desktop
 
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.websocket.Frame
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -703,9 +705,13 @@ class DesktopYtSyncTest {
                     val parsed = assertNotNull(parseYtSyncUri(assertNotNull(host.ui.value.uri)))
                     val entered = CompletableDeferred<Unit>()
                     val release = CompletableDeferred<Unit>()
+                    val settled = CompletableDeferred<Unit>()
                     host.beforeFinalDeliveryForTest = {
                         entered.complete(Unit)
                         release.await()
+                    }
+                    host.onFinalDeliveryFinishedForTest = {
+                        if (!settled.isCompleted) settled.complete(Unit)
                     }
                     broker.push(buildJsonObject {
                         put("t", "yt.sync.req")
@@ -731,12 +737,68 @@ class DesktopYtSyncTest {
                         }
                     }
                     release.complete(Unit)
-                    delay(400)
+                    withTimeout(5_000) { settled.await() }
                     assertTrue(
                         broker.framesOfType("yt.sync.res").isEmpty(),
                         "$scenario must drop final sealed delivery instead of sending: ${broker.framesOfType("yt.sync.res")}",
                     )
                 } finally {
+                    scope.cancel()
+                    client.close()
+                    http.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun blockedOutgoingChannelDropsFinalDeliveryAcrossCancelAndExpireAndCapacityRestore() = runBlocking {
+        for (scenario in listOf("cancel", "expire")) {
+            YtSyncTestBroker().use { broker ->
+                val (client, http) = connectPc(broker)
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val cookies = "__Secure-3PAPISID=abc; SAPISID=def"
+                    val host = DesktopYtSyncHost(client, scope, { cookies }, { true })
+                    var now = 1_000_000L
+                    host.nowMs = { now }
+                    host.start()
+                    host.show()
+                    val parsed = assertNotNull(parseYtSyncUri(assertNotNull(host.ui.value.uri)))
+                    val blocked = Channel<Frame>(1)
+                    assertTrue(blocked.trySend(Frame.Text("sentinel")).isSuccess)
+                    val enqueueAttempted = CompletableDeferred<Unit>()
+                    client.ytSyncResEnqueueForTest = { _, frame ->
+                        if (!enqueueAttempted.isCompleted) enqueueAttempted.complete(Unit)
+                        blocked.trySend(frame).isSuccess
+                    }
+                    val settled = CompletableDeferred<Unit>()
+                    host.onFinalDeliveryFinishedForTest = {
+                        if (!settled.isCompleted) settled.complete(Unit)
+                    }
+                    broker.push(buildJsonObject {
+                        put("t", "yt.sync.req")
+                        put("from", "phone1")
+                        put("id", 81)
+                        put("sid", parsed.sid)
+                        put("challenge", "ch-blocked-$scenario")
+                    })
+                    withTimeout(5_000) { enqueueAttempted.await() }
+                    when (scenario) {
+                        "cancel" -> host.cancel()
+                        "expire" -> now += 90_001L
+                    }
+                    // Restore outgoing capacity after revocation; the bounded admission must never retry later.
+                    assertNotNull(blocked.tryReceive().getOrNull())
+                    withTimeout(5_000) { settled.await() }
+                    assertTrue(blocked.tryReceive().isFailure, "blocked final frame must not appear after capacity restores")
+                    assertTrue(
+                        broker.framesOfType("yt.sync.res").isEmpty(),
+                        "$scenario must not deliver a blocked final frame after capacity is restored: " +
+                            broker.framesOfType("yt.sync.res"),
+                    )
+                } finally {
+                    client.ytSyncResEnqueueForTest = null
                     scope.cancel()
                     client.close()
                     http.close()

@@ -112,6 +112,23 @@ class FocusHostController(
     private var controllerGen = 0L
     private var started = false
     private var capsJob: Job? = null
+    private val bindLock = Any()
+    private var uiCollector: Job? = null
+    private val signalling = ConnectBindingSlot<ConnectClient>(
+        caps = { capsJson() },
+        onRelease = { host -> lane.launch { onHostRelease(host) } },
+        onRtc = { msg -> lane.launch { onRtcHost(msg) } },
+        attach = { client, caps, release, rtc ->
+            client.capsProvider = caps
+            client.onHostRelease = release
+            client.onRtcHost = rtc
+        },
+        detach = { client, caps, release, rtc ->
+            runCatching { if (client.onHostRelease === release) client.onHostRelease = null }
+            runCatching { if (client.onRtcHost === rtc) client.onRtcHost = null }
+            runCatching { if (client.capsProvider === caps) client.capsProvider = { buildJsonObject { } } }
+        },
+    )
 
     @Volatile private var servicePending = false
     @Volatile private var lastCapsSignature = ""
@@ -125,16 +142,49 @@ class FocusHostController(
         val stateJob: Job,
     )
 
+    /**
+     * Rebind caps and RTC signalling handlers whenever the Connect client is replaced (A -> B -> A). Safe to call
+     * before [start] (installs the caps provider before the new client greets the broker) and after it.
+     */
+    internal fun rebindConnect(client: ConnectClient? = connectProvider()) {
+        val c = client ?: return
+        val changed = signalling.bind(c)
+        var previousCollector: Job? = null
+        if (!changed) {
+            synchronized(bindLock) {
+                previousCollector = null
+                if (started && uiCollector == null) {
+                    uiCollector = lane.launch { c.ui.collect { refreshUi() } }
+                }
+            }
+        } else {
+            synchronized(bindLock) {
+                previousCollector = uiCollector
+                uiCollector = null
+                lastCapsSignature = ""
+                if (started) uiCollector = lane.launch { c.ui.collect { refreshUi() } }
+            }
+        }
+        previousCollector?.cancel()
+        if (changed && started) {
+            lane.launch {
+                refreshUi()
+                updateAvailabilityAndCaps()
+                // A replacement client connected while already enabled needs its caps refreshed on the new link.
+                if (_enabled.value) c.updateCaps(hostTakeover = false)
+            }
+        }
+    }
+
     /** Idempotent app start: install the caps, route signalling and (with the pref on) re-claim without a takeover. */
     fun start() {
-        if (started) return
+        if (started) {
+            rebindConnect(connectProvider())
+            return
+        }
         started = true
         localFocus.probeNpu()
-        val c = connectProvider()
-        c?.capsProvider = { capsJson() }
-        c?.onHostRelease = { host -> lane.launch { onHostRelease(host) } }
-        c?.onRtcHost = { msg -> lane.launch { onRtcHost(msg) } }
-        if (c != null) lane.launch { c.ui.collect { refreshUi() } }
+        rebindConnect(connectProvider())
         lane.launch { localFocus.npuAvailableFlow.collect { refreshUi(); updateAvailabilityAndCaps() } }
         lane.launch {
             localFocus.runtime.collect {

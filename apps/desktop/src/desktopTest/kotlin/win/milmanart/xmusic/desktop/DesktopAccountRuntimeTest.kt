@@ -363,6 +363,136 @@ class DesktopAccountRuntimeTest {
     }
 
     @Test
+    fun olderGatedOidcRegistrationCannotCancelNewerOwnedAttempt() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val registerEntered = CompletableDeferred<Unit>()
+                val releaseRegister = CompletableDeferred<Unit>()
+                val hookOnce = AtomicBoolean(true)
+                val newerStarted = CompletableDeferred<Unit>()
+                val releaseNewer = CompletableDeferred<Unit>()
+                val calls = AtomicInteger()
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(freePort()),
+                    ),
+                    googleSignInRunner = { nonce, _ ->
+                        calls.incrementAndGet()
+                        if (nonce == "challenge-newer") {
+                            newerStarted.complete(Unit)
+                            releaseNewer.await()
+                            Result.success("token-$nonce")
+                        } else {
+                            Result.success("token-$nonce")
+                        }
+                    },
+                )
+                runtime.beforeOidcRegisterForTest = {
+                    if (hookOnce.compareAndSet(true, false)) {
+                        registerEntered.complete(Unit)
+                        releaseRegister.await()
+                    }
+                }
+                val older = async { runtime.signInWithGoogle("challenge-older") }
+                withTimeout(3_000) { registerEntered.await() }
+                val newer = async { runtime.signInWithGoogle("challenge-newer") }
+                withTimeout(3_000) { newerStarted.await() }
+                releaseRegister.complete(Unit)
+                val olderResult = withTimeout(3_000) { older.await() }
+                assertTrue(olderResult.isFailure, "older invocation must lose ownership without cancelling newer")
+                releaseNewer.complete(Unit)
+                val newerResult = withTimeout(3_000) { newer.await() }
+                assertTrue(newerResult.isSuccess, "newer attempt must remain owned: ${newerResult.exceptionOrNull()}")
+                assertEquals("token-challenge-newer", newerResult.getOrNull())
+                assertEquals(1, calls.get(), "only the owned newer OIDC attempt may start")
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
+    fun overlappingOidcOnSingleConfiguredPortWaitsForCleanupAndReusesPort() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            val port = freePort()
+            try {
+                val opened = AtomicInteger()
+                val firstOpened = CompletableDeferred<Unit>()
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(port),
+                    ),
+                    googleAuthFactory = { cfg -> DesktopGoogleAuth(cfg, jwksFetcher = TestJwksFetcher(testJwks())) },
+                    openBrowser = { url ->
+                        when (opened.incrementAndGet()) {
+                            1 -> {
+                                firstOpened.complete(Unit)
+                                true // keep the first loopback server waiting for a callback
+                            }
+                            else -> {
+                                val query = parseQuery(url)
+                                val token = jwt("web-client-123.apps.googleusercontent.com", query.getValue("nonce"))
+                                LoopbackHttpTestClient.postDone(
+                                    port,
+                                    formEncode(mapOf("id_token" to token, "state" to query.getValue("state"))),
+                                    csrf = LoopbackHttpTestClient.authPageCsrf(port),
+                                ).status == 200
+                            }
+                        }
+                    },
+                )
+                val first = async { runtime.signInWithGoogle("challenge-port-first") }
+                withTimeout(3_000) { firstOpened.await() }
+                val second = async { runtime.signInWithGoogle("challenge-port-second") }
+                val secondResult = withTimeout(6_000) { second.await() }
+                assertTrue(secondResult.isSuccess, "replacement must reuse the single configured port: ${secondResult.exceptionOrNull()}")
+                assertTrue(secondResult.getOrNull().orEmpty().startsWith("eyJ"))
+                val firstResult = withTimeout(3_000) { first.await() }
+                assertTrue(firstResult.isFailure, "cancelled first attempt must fail")
+                assertEquals(2, opened.get(), "both attempts opened the browser exactly once")
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
     fun completedButUndeliveredOidcResultCannotWinAfterReplacement() = runBlocking {
         withLang("en") {
             val dir = tempDir()

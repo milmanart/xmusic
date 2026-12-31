@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.app
 
 import win.milmanart.xmusic.connect.DurableSecretStore
+import win.milmanart.xmusic.connect.SecretReadResult
 import win.milmanart.xmusic.connect.isSecretStoreTombstone
 import win.milmanart.xmusic.innertube.Prefs
 
@@ -41,7 +42,7 @@ internal class YouTubeSessionPersistence(
                 return null
             }
         }
-        val stored = runCatching { secrets.get() }.getOrNull() ?: return null
+        val stored = storedSecretOrNull() ?: return null
         if (isSecretStoreTombstone(stored)) {
             runCatching { secrets.clear() }
             return null
@@ -54,7 +55,7 @@ internal class YouTubeSessionPersistence(
     fun current(): String? {
         if (recoveryRequired) return null
         if (pendingClearMarkerPresent()) return null
-        val stored = runCatching { secrets.get() }.getOrNull() ?: return null
+        val stored = storedSecretOrNull() ?: return null
         if (isSecretStoreTombstone(stored)) return null
         return sanitizeYouTubeCookieHeader(stored)?.takeIf(::hasYouTubeSessionCookie)
     }
@@ -99,6 +100,15 @@ internal class YouTubeSessionPersistence(
         // Keep recoveryRequired true while cleanup is still pending or the old secret remains restorable.
         recoveryRequired = pendingClearMarkerPresent() || marker || !tombstoned
         return false
+    }
+
+    /** Only a genuine present value is returned; transient/decrypt/I/O failures are treated as unavailable, never absent. */
+    private fun storedSecretOrNull(): String? = when (
+        val read = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
+    ) {
+        is SecretReadResult.Present -> read.value
+        SecretReadResult.Missing -> null
+        is SecretReadResult.Unreadable -> null
     }
 
     private fun pendingClearMarkerPresent(): Boolean {

@@ -10,8 +10,14 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
+import win.milmanart.xmusic.connect.SecretReadResult
 import win.milmanart.xmusic.connect.isSecretStoreTombstone
 
 /** Minimal synchronous preference boundary used by [DurableKeystoreSecretStore] (also testable on the JVM). */
@@ -75,23 +81,33 @@ class DurableKeystoreSecretStore internal constructor(
 
     private val lock = Any()
 
-    override fun get(): String? = synchronized(lock) {
-        val packed = prefs.getString(prefKey) ?: return null
-        val envelope = parseKeystoreEnvelope(packed) ?: return null
+    override fun readStrict(): SecretReadResult = synchronized(lock) {
+        val packed = try {
+            prefs.getString(prefKey)
+        } catch (t: Throwable) {
+            return SecretReadResult.Unreadable(t)
+        } ?: return SecretReadResult.Missing
+        val envelope = parseKeystoreEnvelope(packed)
+            ?: return SecretReadResult.Unreadable(IllegalStateException("malformed keystore envelope"))
         val plain = try {
             if (envelope.version2) {
                 decrypt(envelope.ivB64, envelope.ctB64, keystoreAad(prefKey))
             } else {
                 decrypt(envelope.ivB64, envelope.ctB64, aad = null)
             }
-        } catch (_: Exception) {
-            return null
+        } catch (t: Throwable) {
+            return SecretReadResult.Unreadable(t)
         }
         if (!envelope.version2) {
             // Best-effort migration of legacy unbound ciphertext to the AAD-bound versioned envelope.
             runCatching { put(plain) }
         }
-        plain
+        SecretReadResult.Present(plain)
+    }
+
+    override fun get(): String? = when (val result = readStrict()) {
+        is SecretReadResult.Present -> result.value
+        else -> null
     }
 
     override fun put(json: String) {
@@ -146,10 +162,13 @@ class DurableKeystoreSecretStore internal constructor(
 internal const val LEGACY_CONNECT_SECRET_PREF_KEY = "token"
 internal const val CONNECT_SECRET_PREF_KEY_PREFIX = "token_"
 internal const val LEGACY_CONNECT_MIGRATED_PREF_KEY = "connect_legacy_migrated"
+private const val LEGACY_CONNECT_QUARANTINE_MARKER = "quarantined"
+private const val LEGACY_CONNECT_MIGRATED_MARKER = "1"
 
 /** Fail-closed secret store for a disabled/invalid endpoint configuration: restores nothing, never persists. */
 internal object DisabledConnectSecretStore : DurableSecretStore {
     override fun get(): String? = null
+    override fun readStrict(): SecretReadResult = SecretReadResult.Missing
     override fun put(json: String) = throw IllegalStateException("Connect endpoint is disabled")
     override fun clear() = Unit
     override fun tombstone(): Boolean = false
@@ -183,7 +202,7 @@ internal fun connectScopedSecretStore(
     c: Context,
     endpointId: String,
     allowLegacyMigration: Boolean = false,
-    ownsLegacyData: Boolean = allowLegacyMigration,
+    ownsLegacyData: Boolean = true,
 ): DurableSecretStore {
     require(AndroidConnectConfig.isValidEndpointId(endpointId)) { "invalid Connect endpoint id" }
     val prefs = AndroidSecurePreferences(
@@ -205,7 +224,7 @@ internal fun scopedConnectSecretStore(
     prefs: SecurePreferences,
     endpointId: String,
     allowLegacyMigration: Boolean = false,
-    ownsLegacyData: Boolean = allowLegacyMigration,
+    ownsLegacyData: Boolean = true,
     keyProvider: () -> SecretKey,
 ): DurableSecretStore {
     require(AndroidConnectConfig.isValidEndpointId(endpointId)) { "invalid Connect endpoint id" }
@@ -214,45 +233,98 @@ internal fun scopedConnectSecretStore(
 
 private class EndpointConnectSecretStore(
     private val prefs: SecurePreferences,
-    endpointId: String,
-    allowLegacyMigration: Boolean,
+    private val endpointId: String,
+    private val allowLegacyMigration: Boolean,
     private val ownsLegacyData: Boolean,
     keyProvider: () -> SecretKey,
 ) : DurableSecretStore {
     private val scoped = DurableKeystoreSecretStore(prefs, "$CONNECT_SECRET_PREF_KEY_PREFIX$endpointId", keyProvider)
     private val legacy = DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, keyProvider)
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     init {
-        if (allowLegacyMigration) migrateLegacyOnce()
+        handleLegacyOnce()
     }
 
-    private fun migrateLegacyOnce() {
-        if (prefs.getString(LEGACY_CONNECT_MIGRATED_PREF_KEY) != null) return
-        val legacyValue = runCatching { legacy.get() }.getOrNull()
-        if (legacyValue == null) return
+    /** Legacy unscoped blobs have no trusted broker evidence, so they are never migrated by destination alone. */
+    private fun legacyEvidenceEndpointId(raw: String): String? {
+        val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+        return listOf("endpoint_id", "broker_endpoint_id")
+            .mapNotNull { key -> (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull }
+            .firstOrNull()
+    }
+
+    private fun handleLegacyOnce() {
+        val marker = prefs.getString(LEGACY_CONNECT_MIGRATED_PREF_KEY)
+        if (marker != null) {
+            if (marker == LEGACY_CONNECT_QUARANTINE_MARKER) invalidateLegacyBestEffort()
+            return
+        }
+        val legacyRead = legacy.readStrict()
+        val legacyValue = when (legacyRead) {
+            is SecretReadResult.Missing -> return
+            // Never overwrite/delete when the legacy slot is transiently unreadable; fail closed without migration.
+            is SecretReadResult.Unreadable -> return
+            is SecretReadResult.Present -> legacyRead.value
+        }
         if (isSecretStoreTombstone(legacyValue)) {
             runCatching { legacy.clear() }
             return
         }
-        val existing = runCatching { scoped.get() }.getOrNull()
-        if (existing != null) {
-            // Existing scoped credential wins; record that legacy must never be considered for migration again.
-            runCatching { legacy.clear() }
-            runCatching { prefs.commitPut(LEGACY_CONNECT_MIGRATED_PREF_KEY, "1") }
-            return
+        val evidenceEndpoint = legacyEvidenceEndpointId(legacyValue)
+        when {
+            evidenceEndpoint == null -> {
+                // Ambiguous historical credential (no broker provenance): quarantine/invalidate it.
+                quarantineLegacy()
+            }
+            evidenceEndpoint == endpointId -> {
+                // Explicit evidence for this broker: migrate only when policy allows it; otherwise leave untouched.
+                if (allowLegacyMigration) migrateWithEvidence(legacyValue)
+            }
+            else -> {
+                // Explicit evidence for another broker: never copy into this endpoint and never destroy it here;
+                // the owning endpoint may migrate it, while any endpoint's sign-out still invalidates legacy data.
+            }
         }
-        if (runCatching { scoped.put(legacyValue) }.isFailure) return // keep legacy for a retry
-        val marked = runCatching { prefs.commitPut(LEGACY_CONNECT_MIGRATED_PREF_KEY, "1") }.getOrDefault(false)
+    }
+
+    private fun migrateWithEvidence(legacyValue: String) {
+        when (val scopedRead = scoped.readStrict()) {
+            is SecretReadResult.Unreadable -> return // M1: never overwrite an unreadable scoped credential
+            is SecretReadResult.Present -> {
+                runCatching { legacy.clear() }
+                runCatching { prefs.commitPut(LEGACY_CONNECT_MIGRATED_PREF_KEY, LEGACY_CONNECT_MIGRATED_MARKER) }
+                return
+            }
+            is SecretReadResult.Missing -> Unit
+        }
+        if (runCatching { scoped.put(legacyValue) }.isFailure) return // keep legacy for retry
+        val marked = runCatching {
+            prefs.commitPut(LEGACY_CONNECT_MIGRATED_PREF_KEY, LEGACY_CONNECT_MIGRATED_MARKER)
+        }.getOrDefault(false)
         if (!marked) {
             val cleared = runCatching { scoped.clear() }.isSuccess
             if (!cleared) runCatching { scoped.tombstone() }
             return
         }
-        // If legacy deletion fails, the durable migration marker still prevents re-migration; sign-out owns cleanup.
+        // If legacy deletion fails, the durable marker prevents re-migration; sign-out owns cleanup.
         runCatching { legacy.clear() }
     }
 
+    private fun quarantineLegacy() {
+        // Persist the quarantine decision before cleanup so a surviving ambiguous blob can never migrate later.
+        runCatching { prefs.commitPut(LEGACY_CONNECT_MIGRATED_PREF_KEY, LEGACY_CONNECT_QUARANTINE_MARKER) }
+        invalidateLegacyBestEffort()
+    }
+
+    private fun invalidateLegacyBestEffort() {
+        val cleared = runCatching { legacy.clear() }.isSuccess
+        if (!cleared) runCatching { legacy.tombstone() }
+    }
+
     override fun get(): String? = scoped.get()
+
+    override fun readStrict(): SecretReadResult = scoped.readStrict()
 
     override fun put(json: String) {
         scoped.put(json)

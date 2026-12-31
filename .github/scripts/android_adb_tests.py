@@ -476,10 +476,31 @@ class AdbTester:
         )
 
     @staticmethod
-    def _require_probe_tokens(line: str, tokens: list[str]) -> None:
-        missing = [token for token in tokens if token not in line]
-        if missing:
-            raise RuntimeError(f"Cookie probe line missing {missing}: {line}")
+    def _parse_probe_fields(line: str) -> dict[str, str]:
+        if "cookie_probe:" not in line:
+            raise RuntimeError(f"Not a cookie probe line: {line}")
+        body = line.split("cookie_probe:", 1)[1]
+        fields: dict[str, str] = {}
+        for match in re.finditer(r"(?:^|\s)([a-z_]+)=([^\s]+)", body):
+            key, value = match.group(1), match.group(2)
+            if key in fields:
+                raise RuntimeError(f"Duplicate cookie probe field {key!r}: {line}")
+            fields[key] = value
+        return fields
+
+    @classmethod
+    def _require_probe_tokens(cls, line: str, tokens: list[str]) -> None:
+        fields = cls._parse_probe_fields(line)
+        mismatched: list[str] = []
+        for token in tokens:
+            if "=" not in token:
+                raise RuntimeError(f"Expected key=value probe token, got {token!r}")
+            key, expected = token.split("=", 1)
+            actual = fields.get(key)
+            if actual != expected:
+                mismatched.append(f"{token} (got {key}={actual!r})")
+        if mismatched:
+            raise RuntimeError(f"Cookie probe line mismatched {mismatched}: {line}")
 
     def stop_package_and_assert(self) -> None:
         self.shell("am", "force-stop", PACKAGE, timeout=30)
@@ -647,6 +668,59 @@ class AdbTester:
         self.log("PASS: all ADB UI steps completed")
 
 
+def run_probe_parser_self_tests() -> None:
+    """Negative tests: exact field parsing must reject substring collisions, contradictions and error tokens."""
+    def must_pass(line: str, tokens: list[str]) -> None:
+        AdbTester._require_probe_tokens(line, tokens)
+
+    def must_fail(line: str, tokens: list[str], label: str) -> None:
+        try:
+            AdbTester._require_probe_tokens(line, tokens)
+        except RuntimeError:
+            return
+        raise AssertionError(f"self-test {label} unexpectedly passed: {line}")
+
+    must_pass(
+        "cookie_probe: cleanup requested=true remaining=false storage_remaining=false",
+        ["remaining=false", "storage_remaining=false"],
+    )
+    # Substring collision: storage_remaining=false must NOT satisfy remaining=false.
+    must_fail(
+        "cookie_probe: cleanup requested=true storage_remaining=false",
+        ["remaining=false"],
+        "substring remaining",
+    )
+    # Substring collision: storage_present=false must NOT satisfy present=false.
+    must_fail(
+        "cookie_probe: verify storage_present=false",
+        ["present=false"],
+        "substring present",
+    )
+    # Contradictory fields must fail the exact check for the contradictory key.
+    must_fail(
+        "cookie_probe: verify present=false storage_present=true",
+        ["present=false", "storage_present=false"],
+        "contradictory storage present",
+    )
+    # Read exception and unexpected stored value must never be accepted as absence.
+    must_fail(
+        "cookie_probe: verify present=false storage_present=error",
+        ["present=false", "storage_present=false"],
+        "read error token",
+    )
+    must_fail(
+        "cookie_probe: survive present=true storage_present=unexpected",
+        ["present=true", "storage_present=true"],
+        "unexpected value token",
+    )
+    # Duplicate keys are ambiguous and fail closed.
+    must_fail(
+        "cookie_probe: verify present=false present=true storage_present=false",
+        ["present=false"],
+        "duplicate key",
+    )
+
+
 def resolve_adb() -> str:
     explicit = os.environ.get("ADB")
     if explicit and Path(explicit).is_file():
@@ -663,9 +737,16 @@ def resolve_adb() -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--apk", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--apk", type=Path)
+    parser.add_argument("--out-dir", type=Path)
     args = parser.parse_args()
+    if args.self_test:
+        run_probe_parser_self_tests()
+        print("probe parser self-tests passed")
+        return 0
+    if args.apk is None or args.out_dir is None:
+        parser.error("--apk and --out-dir are required unless --self-test is used")
 
     tester = AdbTester(args.apk, args.out_dir, resolve_adb())
     try:

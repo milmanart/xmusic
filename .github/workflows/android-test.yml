@@ -207,6 +207,7 @@ jobs:
             exit 1
           fi
           echo "Using APK: $APK_FILE"
+          python3 .github/scripts/android_adb_tests.py --self-test
           python3 .github/scripts/android_adb_tests.py \
             --apk "$APK_FILE" \
             --out-dir results

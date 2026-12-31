@@ -39,6 +39,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -168,6 +169,9 @@ class ConnectClient(
     /** Optional diagnostic/test hook invoked when the loop is about to wait with no auth work and no token. */
     @Volatile
     var onLoopWaitingForWork: (() -> Unit)? = null
+    /** Optional test seam for simulating a full/blocked outgoing channel in final QR frame admission. */
+    @Volatile
+    var ytSyncResEnqueueForTest: ((DefaultClientWebSocketSession, Frame) -> Boolean)? = null
     /** Optional diagnostic/test hook invoked immediately after a pending auth is published. */
     @Volatile
     var onPendingAuthPublished: (() -> Unit)? = null
@@ -253,6 +257,9 @@ class ConnectClient(
         /** Set under [authCommitLock] only after durable credentials + terminal welcome/UI commit succeeded. */
         @Volatile
         var committed: Boolean = false
+        /** Token of the committed replacement session; used to scope destructive close handling to its owner. */
+        @Volatile
+        var committedToken: String? = null
         /** True when this auth was cancelled by sign-out/credential clearing (never restore prior creds). */
         @Volatile
         var signedOutCancellation: Boolean = false
@@ -264,7 +271,7 @@ class ConnectClient(
         val socket: DefaultClientWebSocketSession,
         val epoch: Long,
     ) {
-        val queue = Channel<JsonObject>(Channel.UNLIMITED)
+        val queue = Channel<JsonObject>(PUSH_QUEUE_CAPACITY)
         val gate = CompletableDeferred<Boolean>()
     }
 
@@ -310,12 +317,24 @@ class ConnectClient(
                 signOutPending = !markerCleared
             }
         } else {
-            val saved = try {
-                secrets.get()
-            } catch (t: Throwable) {
-                log("secret read failed (${t::class.simpleName ?: "error"})")
-                notifySecretStoreFailure("read", t)
-                null
+            val saved = when (val read = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }) {
+                SecretReadResult.Missing -> null
+                is SecretReadResult.Unreadable -> {
+                    val t = read.error ?: IllegalStateException("secret read failed")
+                    log("secret read failed (${t::class.simpleName ?: "error"})")
+                    notifySecretStoreFailure("read", t)
+                    null
+                }
+                is SecretReadResult.Present -> when (val active = activeCredentialFromStored(read.value)) {
+                    SecretReadResult.Missing -> null
+                    is SecretReadResult.Unreadable -> {
+                        val t = active.error ?: IllegalStateException("staged credential malformed")
+                        log("secret read failed (${t::class.simpleName ?: "error"})")
+                        notifySecretStoreFailure("read", t)
+                        null
+                    }
+                    is SecretReadResult.Present -> active.value
+                }
             }
             if (isSecretStoreTombstone(saved)) {
                 // A tombstoned credential is never restored; try to finish deleting it and stay fail-closed.
@@ -551,6 +570,9 @@ class ConnectClient(
     /** Monotonic sign-out generation; capture before issuing an auth challenge and pin it through OIDC commit. */
     fun authorizationGeneration(): Long = signOutEpoch
 
+    /** True only while this exact client is open and still at the captured authorization generation. */
+    fun isAuthorizationCurrent(expectedGeneration: Long): Boolean = !closed && signOutEpoch == expectedGeneration
+
     /** Links with a Google ID token (`auth.google`) bound to a broker [challenge]; never clears old creds on failure. */
     suspend fun signInGoogle(
         idToken: String,
@@ -781,6 +803,60 @@ class ConnectClient(
      * When [expectedSession] is set, delivery is pinned to that exact live ticket/socket and never falls back to a
      * replacement socket; [authorize] is rechecked immediately before the frame is written.
      */
+    private fun ytSyncResPayload(
+        targetDeviceId: String,
+        reqId: Int,
+        sid: String,
+        nonce: String?,
+        ct: String?,
+        error: String?,
+    ): JsonObject = buildJsonObject {
+        put("t", "yt.sync.res")
+        put("to", targetDeviceId)
+        put("re", reqId)
+        put("sid", sid)
+        if (error != null) {
+            put("error", error.take(64))
+        } else {
+            put("nonce", nonce.orEmpty())
+            put("ct", ct.orEmpty())
+        }
+    }
+
+    /**
+     * Non-suspending final-frame admission: checks live ticket + caller authorization and enqueues via trySend.
+     * Callers serialize this with revocation (usually while holding their offer lock), so an admitted frame is
+     * ordered before revocation and a revoked/backpressured send can never deliver later.
+     */
+    private fun enqueueYtSyncRes(socket: DefaultClientWebSocketSession, frame: Frame): Boolean =
+        ytSyncResEnqueueForTest?.invoke(socket, frame)
+            ?: runCatching { socket.outgoing.trySend(frame).isSuccess }.getOrDefault(false)
+
+    fun trySendYtSyncRes(
+        targetDeviceId: String,
+        reqId: Int,
+        sid: String,
+        nonce: String? = null,
+        ct: String? = null,
+        error: String? = null,
+        expectedSession: SyncSession? = null,
+        authorize: (() -> Boolean)? = null,
+    ): Boolean {
+        val payload = ytSyncResPayload(targetDeviceId, reqId, sid, nonce, ct, error)
+        val frame = Frame.Text(payload.toString())
+        if (expectedSession != null) {
+            if (!isCurrent(expectedSession)) return false
+            if (authorize != null && !authorize()) return false
+            if (!isCurrent(expectedSession)) return false
+            if (authorize != null && !authorize()) return false
+            return enqueueYtSyncRes(expectedSession.socket, frame)
+        }
+        if (!_ui.value.ready) return false
+        if (authorize != null && !authorize()) return false
+        val socket = session.value ?: return false
+        return enqueueYtSyncRes(socket, frame)
+    }
+
     suspend fun sendYtSyncRes(
         targetDeviceId: String,
         reqId: Int,
@@ -791,25 +867,10 @@ class ConnectClient(
         expectedSession: SyncSession? = null,
         authorize: (() -> Boolean)? = null,
     ): Boolean {
-        val payload = buildJsonObject {
-            put("t", "yt.sync.res")
-            put("to", targetDeviceId)
-            put("re", reqId)
-            put("sid", sid)
-            if (error != null) {
-                put("error", error.take(64))
-            } else {
-                put("nonce", nonce.orEmpty())
-                put("ct", ct.orEmpty())
-            }
-        }
         if (expectedSession != null) {
-            if (!isCurrent(expectedSession)) return false
-            if (authorize != null && !authorize()) return false
-            if (!isCurrent(expectedSession)) return false
-            if (authorize != null && !authorize()) return false
-            return runCatching { expectedSession.socket.send(Frame.Text(payload.toString())) }.isSuccess
+            return trySendYtSyncRes(targetDeviceId, reqId, sid, nonce, ct, error, expectedSession, authorize)
         }
+        val payload = ytSyncResPayload(targetDeviceId, reqId, sid, nonce, ct, error)
         if (!_ui.value.ready) return false
         if (authorize != null && !authorize()) return false
         return runCatching {
@@ -1234,15 +1295,24 @@ class ConnectClient(
                 }
                 throw e
             } catch (e: WsClosed) {
-                val current = withLock { signOutEpoch == snapshot.epoch }
-                if (current) {
-                    if (e.code == 4001 || e.code == 4002) {
+                if (e.code == 4001 || e.code == 4002) {
+                    // Only the authenticated owner of the persisted credential may delete it. An uncommitted
+                    // replacement auth (pair/Google/token) closing during hello/time must leave the old login intact.
+                    val ownsCredential = withLock {
+                        signOutEpoch == snapshot.epoch && when {
+                            auth == null -> snapshot.token != null && deviceToken == snapshot.token
+                            else -> auth.committed && deviceToken != null && deviceToken == auth.committedToken
+                        }
+                    }
+                    if (ownsCredential) {
                         log("device removed or account deleted")
                         runCatching { clearCreds() }
                         fatal = true
-                    } else if (started.value && e.code != 1000 && e.code != 0) {
-                        publishAttemptError(snapshot, auth, errorMessage("ws_closed_${e.code}"), terminalRace = false)
+                    } else {
+                        log("uncommitted replacement session closed (${e.code})")
                     }
+                } else if (withLock { signOutEpoch == snapshot.epoch } && started.value && e.code != 1000 && e.code != 0) {
+                    publishAttemptError(snapshot, auth, errorMessage("ws_closed_${e.code}"), terminalRace = false)
                 }
                 failAuth(auth, e)
             } catch (e: ConnectException) {
@@ -1254,7 +1324,10 @@ class ConnectClient(
                 failAuth(auth, e)
                 // Only a rejected saved credential invalidates it; a failed explicit replacement preserves the
                 // previous valid login (and its stored credential).
-                if (e.code == "bad_token" && auth == null && withLock { signOutEpoch == snapshot.epoch }) {
+                if (e.code == "bad_token" && auth == null && withLock {
+                        signOutEpoch == snapshot.epoch && snapshot.token != null && deviceToken == snapshot.token
+                    }
+                ) {
                     runCatching { clearCreds() }
                     fatal = true
                 }
@@ -1308,7 +1381,6 @@ class ConnectClient(
     private suspend fun runSession(url: String, snapshot: AttemptSnapshot) {
         val auth = snapshot.auth
         val token = snapshot.token
-        val attemptJob = currentCoroutineContext()[Job]
         throwIfAttemptStale(snapshot)
         val gen = withLock { ++sessionGen }
         val s = http.webSocketSession {
@@ -1326,6 +1398,7 @@ class ConnectClient(
             val pushes = SessionPushes(gen, s, snapshot.epoch)
             try {
                 coroutineScope {
+                    val sessionJob = currentCoroutineContext()[Job]
                     val pushPump = launch { runPushPump(pushes) }
                     val reader = launch { readLoop(s, gen, pushes) }
 
@@ -1374,7 +1447,9 @@ class ConnectClient(
                         welcome = welcomePayload,
                         socket = s,
                         gen = gen,
-                        attemptJob = attemptJob,
+                        // The session scope job is cancelled immediately when the inner reader fails, unlike the
+                        // outer loop job; terminal validation therefore requires this live session coroutine.
+                        attemptJob = sessionJob,
                         account = newAccount,
                         device = newDevice,
                         token = newToken,
@@ -1439,7 +1514,12 @@ class ConnectClient(
                     if (msg.str("t") == "prefs.state") continue
                 }
                 // Never apply session-bound pushes before the terminal auth commit; enqueue in wire order.
-                pushes.queue.trySend(msg)
+                if (!pushes.queue.trySend(msg).isSuccess) {
+                    // Bounded backlog overflow: drop the socket so reconnect resynchronizes from a fresh welcome.
+                    log("push queue overflow")
+                    runCatching { s.close(CloseReason(CloseReason.Codes.GOING_AWAY, "push backlog")) }
+                    break
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -1451,40 +1531,69 @@ class ConnectClient(
     }
 
     private suspend fun runPushPump(pushes: SessionPushes) {
-        if (!pushes.gate.await()) {
-            pushes.queue.cancel()
-            return
-        }
-        for (msg in pushes.queue) {
-            if (!pushSessionCurrent(pushes)) return
-            dispatch(msg, pushes.socket, pushes.gen)
-        }
-    }
-
-    private suspend fun pushSessionCurrent(pushes: SessionPushes): Boolean = withLock {
-        signOutEpoch == pushes.epoch && sessionGen == pushes.gen && session.value === pushes.socket &&
-            started.value && !closed
-    }
-
-    private suspend fun dispatch(msg: JsonObject, socket: DefaultClientWebSocketSession, gen: Long) {
-        when (val t = msg.str("t")) {
-            "devices" -> applyDevices(msg["devices"] as? JsonArray, msg["host"])
-            "state" -> (msg["state"] as? JsonObject)?.let { applyStateObject(it) }
-            "queue" -> (msg["queue"] as? JsonObject)?.let { applyQueueObject(it) }
-            "cmd" -> handlers.launch { execCmd(msg) }
-            "yield" -> handlers.launch { execYield(msg) }
-            "take" -> {
-                applyTake(msg)
-                handlers.launch { execTake(msg) }
+        try {
+            if (!pushes.gate.await()) return
+            for (msg in pushes.queue) {
+                if (!pushSessionCurrent(pushes)) return
+                dispatch(msg, pushes)
+                if (!pushSessionCurrent(pushes)) return
             }
+        } finally {
+            pushes.queue.cancel()
+        }
+    }
+
+    private suspend fun pushSessionCurrent(pushes: SessionPushes): Boolean = withLock { pushSessionCurrentLocked(pushes) }
+
+    private fun pushSessionCurrentLocked(pushes: SessionPushes): Boolean =
+        signOutEpoch == pushes.epoch && sessionGen == pushes.gen && session.value === pushes.socket &&
+            started.value && !closed && socketOpen(pushes.socket) &&
+            platformLocked(syncSessionLock) {
+                val ticket = _syncSession.value
+                ticket != null && ticket.gen == pushes.gen && ticket.socket === pushes.socket
+            }
+
+    private suspend fun mutateIfSession(pushes: SessionPushes, block: () -> Unit): Boolean = lock.withLock {
+        if (!pushSessionCurrentLocked(pushes)) return@withLock false
+        block()
+        _ui.value = snapshotUi()
+        true
+    }
+
+    private suspend fun sendSessionAck(pushes: SessionPushes, obj: JsonObject): Boolean = lock.withLock {
+        if (!pushSessionCurrentLocked(pushes)) return@withLock false
+        runCatching { pushes.socket.outgoing.trySend(Frame.Text(obj.toString())).isSuccess }.getOrDefault(false)
+    }
+
+    private inline fun runCallback(block: () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Session callbacks are isolated; cancellation must still cancel the owning session.
+        }
+    }
+
+    private suspend fun dispatch(msg: JsonObject, pushes: SessionPushes) {
+        val socket = pushes.socket
+        val gen = pushes.gen
+        when (val t = msg.str("t")) {
+            "devices" -> applyDevices(msg["devices"] as? JsonArray, msg["host"], pushes)
+            "state" -> (msg["state"] as? JsonObject)?.let { applyStateObject(it, pushes) }
+            "queue" -> (msg["queue"] as? JsonObject)?.let { applyQueueObject(it, pushes) }
+            "cmd" -> execCmd(msg, pushes)
+            "yield" -> execYield(msg, pushes)
+            "take" -> if (applyTake(msg, pushes)) execTake(msg, pushes)
             "host.release" -> {
+                if (!pushSessionCurrent(pushes)) return
                 val released = dispatchHostRelease(msg, json, onHostRelease)
-                mutate { host = released }
+                mutateIfSession(pushes) { host = released }
             }
             "pair.confirm" -> {
                 val reqId = msg.str("req_id") ?: return
                 val dev = msg["device"] as? JsonObject
-                mutate {
+                mutateIfSession(pushes) {
                     pendingPairConfirm = PairConfirmRequest(
                         reqId = reqId,
                         deviceName = dev?.str("name") ?: tr("Новое устройство", "New device"),
@@ -1493,45 +1602,46 @@ class ConnectClient(
                     )
                 }
             }
-            "yt.sync.req" -> handlers.launch {
-                val from = msg.str("from") ?: return@launch
-                val reqId = msg.int("id") ?: return@launch
-                val sid = msg.str("sid") ?: return@launch
-                val challenge = msg.str("challenge") ?: return@launch
-                runCatching { onYtSyncRequest?.invoke(from, reqId, sid, challenge) }
+            "yt.sync.req" -> {
+                if (!pushSessionCurrent(pushes)) return
+                val from = msg.str("from") ?: return
+                val reqId = msg.int("id") ?: return
+                val sid = msg.str("sid") ?: return
+                val challenge = msg.str("challenge") ?: return
+                val handler = onYtSyncRequest ?: return
+                runCallback { handler(from, reqId, sid, challenge) }
             }
-            "yt.sync.ack" -> handlers.launch {
-                val from = msg.str("from") ?: return@launch
-                val sid = msg.str("sid") ?: return@launch
+            "yt.sync.ack" -> {
+                if (!pushSessionCurrent(pushes)) return
+                val from = msg.str("from") ?: return
+                val sid = msg.str("sid") ?: return
                 val ok = (msg["ok"] as? JsonPrimitive)?.booleanOrNull == true
-                runCatching { onYtSyncAck?.invoke(from, sid, ok, msg.str("error").orEmpty()) }
+                val handler = onYtSyncAck ?: return
+                runCallback { handler(from, sid, ok, msg.str("error").orEmpty()) }
             }
             "prefs.state" -> {
-                // Capture the reader's exact ticket (matching this socket/generation) and handler before
-                // launching; never infer the push's owner at callback execution.
+                // Capture the reader's exact ticket (matching this socket/generation) and handler; never infer the
+                // push's owner at callback execution. The session-owned pump executes it in FIFO order.
                 val scopedHandler = onSessionPrefsState
                 val ticket = platformLocked(syncSessionLock) {
                     val cur = _syncSession.value
                     if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
                 }
-                if (scopedHandler != null && ticket != null) {
-                    handlers.launch {
-                        if (isCurrent(ticket)) runCatching { scopedHandler.invoke(ticket, msg) }
-                    }
+                if (scopedHandler != null && ticket != null && pushSessionCurrent(pushes) && isCurrent(ticket)) {
+                    runCallback { scopedHandler.invoke(ticket, msg) }
                 }
-                // Original unscoped push path (Android host).
+                // Legacy unscoped push path (compatibility; validated against the live session before invocation).
                 val legacyHandler = onPrefsState
-                if (legacyHandler != null) {
-                    handlers.launch {
-                        runCatching { legacyHandler.invoke(msg) }
-                    }
+                if (legacyHandler != null && pushSessionCurrent(pushes)) {
+                    runCallback { legacyHandler.invoke(msg) }
                 }
             }
             else -> if (t != null) {
+                if (!pushSessionCurrent(pushes)) return
                 val hasSid = (msg["sid"] as? JsonPrimitive)?.contentOrNull?.isNotEmpty() == true
                 val targets = rtcTargets(t, hasSid)
-                if (RtcTarget.CLIENT in targets) runCatching { onRtc?.invoke(msg) }
-                if (RtcTarget.HOST in targets) runCatching { onRtcHost?.invoke(msg) }
+                if (RtcTarget.CLIENT in targets) runCallback { onRtc?.invoke(msg) }
+                if (RtcTarget.HOST in targets) runCallback { onRtcHost?.invoke(msg) }
             }
         }
     }
@@ -1539,7 +1649,13 @@ class ConnectClient(
     private suspend fun clockLoop() {
         while (true) {
             delay(CLOCK_SYNC_INTERVAL_MS)
-            runCatching { syncClock() }
+            try {
+                syncClock()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // A failed periodic clock sync leaves the previous offset in place.
+            }
         }
     }
 
@@ -1563,11 +1679,19 @@ class ConnectClient(
         var bestRtt: Long? = null
         var bestOffset = clockOffset.value
         repeat(5) {
+            currentCoroutineContext().ensureActive()
             val c0 = Platform.nowMs()
-            val res = runCatching { rpc(buildJsonObject { put("t", "time"); put("c0", c0) }) }.getOrNull() ?: return@repeat
+            val res = try {
+                rpc(buildJsonObject { put("t", "time"); put("c0", c0) })
+            } catch (e: CancellationException) {
+                throw e // reader/session cancellation must never be swallowed during handshake
+            } catch (_: Throwable) {
+                return
+            }
+            currentCoroutineContext().ensureActive()
             val c3 = Platform.nowMs()
-            val s1 = res.long("s1") ?: return@repeat
-            val s2 = res.long("s2") ?: return@repeat
+            val s1 = res.long("s1") ?: return
+            val s2 = res.long("s2") ?: return
             val rtt = ((c3 - c0) - (s2 - s1).coerceAtLeast(0)).coerceAtLeast(0)
             val offset = ((s1 - c0) + (s2 - c3)) / 2
             val best = bestRtt
@@ -1623,14 +1747,15 @@ class ConnectClient(
         onConfigApplied?.invoke(params)
     }
 
-    private suspend fun applyDevices(arr: JsonArray?, hostElement: JsonElement?) {
+    private suspend fun applyDevices(arr: JsonArray?, hostElement: JsonElement?, pushes: SessionPushes? = null) {
         if (arr == null) return
         val list = parseDevices(arr)
         val hostInfo = json.decodeHostInfo(hostElement)
-        mutate {
+        val apply = {
             devices = list
             host = hostInfo
         }
+        if (pushes != null) mutateIfSession(pushes, apply) else mutate(apply)
     }
 
     private fun applyStateLocked(st: RemoteState, force: Boolean = false) {
@@ -1639,24 +1764,26 @@ class ConnectClient(
         }
     }
 
-    private suspend fun applyStateObject(obj: JsonObject) {
+    private suspend fun applyStateObject(obj: JsonObject, pushes: SessionPushes? = null) {
         val st = parseState(obj) ?: return
-        mutate { applyStateLocked(st, force = false) }
+        val apply = { applyStateLocked(st, force = false) }
+        if (pushes != null) mutateIfSession(pushes, apply) else mutate(apply)
     }
 
-    private suspend fun applyQueueObject(obj: JsonObject) {
+    private suspend fun applyQueueObject(obj: JsonObject, pushes: SessionPushes? = null) {
         val q = parseQueue(obj) ?: return
-        mutate {
+        val apply = {
             if (q.ver <= 0 || _queue.value.ver <= 0 || q.ver >= _queue.value.ver) {
                 _queue.value = q
             }
         }
+        if (pushes != null) mutateIfSession(pushes, apply) else mutate(apply)
     }
 
-    private suspend fun applyTake(msg: JsonObject) {
+    private suspend fun applyTake(msg: JsonObject, pushes: SessionPushes): Boolean {
         val st = (msg["state"] as? JsonObject)?.let { parseState(it) }
         val q = (msg["queue"] as? JsonObject)?.let { parseQueue(it) }
-        mutate {
+        return mutateIfSession(pushes) {
             if (st != null) applyStateLocked(st, force = true)
             if (q != null) _queue.value = q
         }
@@ -1677,7 +1804,8 @@ class ConnectClient(
         if (queue != null) _queue.value = queue.copy(ver = maxOf(_queue.value.ver + 1, 1))
     }
 
-    private suspend fun execCmd(msg: JsonObject) {
+    private suspend fun execCmd(msg: JsonObject, pushes: SessionPushes) {
+        if (!pushSessionCurrent(pushes)) return
         val action = msg.str("action").orEmpty()
         val args = msg["args"] as? JsonObject ?: JsonObject(emptyMap())
         var ok = false
@@ -1685,51 +1813,69 @@ class ConnectClient(
         val handler = onCmd
         if (envHandler != null) {
             val env = CmdEnvelope(msg.str("id"), msg.str("from"), action, args)
-            ok = runCatching { envHandler(env) }.getOrElse {
-                log("cmd $action failed: ${it::class.simpleName ?: "error"}")
+            ok = try {
+                envHandler(env)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log("cmd $action failed: ${t::class.simpleName ?: "error"}")
                 false
             }
         } else if (handler != null) {
-            ok = runCatching { handler(action, args) }.getOrElse {
-                log("cmd $action failed: ${it::class.simpleName ?: "error"}")
+            ok = try {
+                handler(action, args)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log("cmd $action failed: ${t::class.simpleName ?: "error"}")
                 false
             }
         }
-        runCatching {
-            send(
-                buildJsonObject {
-                    put("t", "cmd.result")
-                    msg["id"]?.let { put("re", it) }
-                    msg["from"]?.let { put("to", it) }
-                    put("ok", ok)
-                },
-            )
-        }
+        currentCoroutineContext().ensureActive()
+        if (!pushSessionCurrent(pushes)) return
+        sendSessionAck(
+            pushes,
+            buildJsonObject {
+                put("t", "cmd.result")
+                msg["id"]?.let { put("re", it) }
+                msg["from"]?.let { put("to", it) }
+                put("ok", ok)
+            },
+        )
     }
 
-    private suspend fun execYield(msg: JsonObject) {
+    private suspend fun execYield(msg: JsonObject, pushes: SessionPushes) {
+        if (!pushSessionCurrent(pushes)) return
         var patch: JsonObject? = null
         val handler = onYield
         if (handler != null) {
-            patch = runCatching { handler() }.getOrNull()
+            patch = try {
+                handler()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         }
-        runCatching {
-            send(
-                buildJsonObject {
-                    put("t", "yielded")
-                    msg["xfer"]?.let { put("xfer", it) }
-                    patch?.let { p ->
-                        (p["position_ms"] as? JsonPrimitive)?.longOrNull?.let { put("position_ms", it) }
-                        if ("track_id" in p) p["track_id"]?.let { put("track_id", it) }
-                        (p["index"] as? JsonPrimitive)?.intOrNull?.let { put("index", it) }
-                        (p["queue"] as? JsonObject)?.let { put("queue", it) }
-                    }
-                },
-            )
-        }
+        currentCoroutineContext().ensureActive()
+        if (!pushSessionCurrent(pushes)) return
+        sendSessionAck(
+            pushes,
+            buildJsonObject {
+                put("t", "yielded")
+                msg["xfer"]?.let { put("xfer", it) }
+                patch?.let { p ->
+                    (p["position_ms"] as? JsonPrimitive)?.longOrNull?.let { put("position_ms", it) }
+                    if ("track_id" in p) p["track_id"]?.let { put("track_id", it) }
+                    (p["index"] as? JsonPrimitive)?.intOrNull?.let { put("index", it) }
+                    (p["queue"] as? JsonObject)?.let { put("queue", it) }
+                }
+            },
+        )
     }
 
-    private suspend fun execTake(msg: JsonObject) {
+    private suspend fun execTake(msg: JsonObject, pushes: SessionPushes) {
+        if (!pushSessionCurrent(pushes)) return
         val st = (msg["state"] as? JsonObject)?.let { parseState(it) } ?: _state.value
         val q = (msg["queue"] as? JsonObject)?.let { parseQueue(it) } ?: _queue.value
         val play = (msg["play"] as? JsonPrimitive)?.booleanOrNull ?: true
@@ -1738,22 +1884,28 @@ class ConnectClient(
         var ok = false
         var errMsg: String? = null
         if (handler != null) {
-            runCatching { handler(st, q, play) }
-                .onSuccess { ok = it; if (!ok) errMsg = "take refused" }
-                .onFailure {
-                    log("take failed: ${it::class.simpleName ?: "error"}")
-                    errMsg = it::class.simpleName ?: "error"
-                }
+            try {
+                ok = handler(st, q, play)
+                if (!ok) errMsg = "take refused"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log("take failed: ${t::class.simpleName ?: "error"}")
+                errMsg = t::class.simpleName ?: "error"
+            }
         }
+        currentCoroutineContext().ensureActive()
+        if (!pushSessionCurrent(pushes)) return
         if (xfer != null) {
-            runCatching {
-                send(buildJsonObject {
+            sendSessionAck(
+                pushes,
+                buildJsonObject {
                     put("t", "take.ack")
                     put("xfer", xfer)
                     put("ok", ok)
-                    if (!ok && !errMsg.isNullOrBlank()) put("error", errMsg!!.take(200))
-                })
-            }
+                    if (!ok && !errMsg.isNullOrBlank()) put("error", errMsg.take(200))
+                },
+            )
         }
     }
 
@@ -1878,14 +2030,20 @@ class ConnectClient(
     private fun evaluateTerminalLocked(
         attempt: AttemptSnapshot,
         attemptJob: Job?,
+        socket: DefaultClientWebSocketSession? = null,
+        gen: Long? = null,
     ): Pair<ConnectException?, CancellationException?> {
         val cancelled = attempt.auth?.cancelled == true
         val stopped = attemptJob?.isActive == false || closed || !started.value
+        val sessionDead = socket != null && gen != null && (
+            session.value !== socket || sessionGen != gen || !socketOpen(socket)
+        )
         val epochChanged = signOutEpoch != attempt.epoch
         val tokenChanged = attempt.auth == null && deviceToken != attempt.token
         return when {
             cancelled -> ConnectException("cancelled", "Authentication cancelled") to null
             stopped -> null to CancellationException("Session stopped during authentication")
+            sessionDead -> ConnectException("disconnected", "Session closed during authentication") to null
             epochChanged || tokenChanged -> ConnectException("signed_out", "Signed out during authentication") to null
             else -> null to null
         }
@@ -1894,8 +2052,10 @@ class ConnectClient(
     private fun terminalFailureLocked(
         attempt: AttemptSnapshot,
         attemptJob: Job?,
+        socket: DefaultClientWebSocketSession? = null,
+        gen: Long? = null,
     ): Pair<ConnectException?, CancellationException?> = platformLocked(authCommitLock) {
-        evaluateTerminalLocked(attempt, attemptJob)
+        evaluateTerminalLocked(attempt, attemptJob, socket, gen)
     }
 
     private suspend fun commitAuthenticatedSession(
@@ -1910,54 +2070,69 @@ class ConnectClient(
         googleSubOverride: String?,
         googleAuth: Boolean,
     ) {
-        // Terminal handshake (hello + welcome + clock) succeeded. Candidate credentials stayed in memory until
-        // here; only this serialized commit may touch the active credential store or publish linked UI.
+        // Terminal handshake succeeded. Candidate stays non-restorable in a durable staged envelope (which preserves
+        // the prior active credential or absence) until a serialized final decision promotes it to the active slot.
         withContext(NonCancellable) {
             invalidateSyncSession()
             lock.withLock {
                 var failure: ConnectException? = null
                 var stoppedCancellation: CancellationException? = null
                 var markerClearFailed = false
-                var wroteSecret = false
+                var stagedWritten = false
                 var previousSecret: String? = null
+                var promoteError: Throwable? = null
+                var hadPendingSignOutMarker = false
+                var newSub: String? = null
 
-                val pre = terminalFailureLocked(attempt, attemptJob)
+                val pre = terminalFailureLocked(attempt, attemptJob, socket, gen)
                 failure = pre.first
                 stoppedCancellation = pre.second
                 if (failure == null && stoppedCancellation == null) {
-                    val hadPendingSignOutMarker = signOutPending || prefs.get(signOutPendingKey) == "1"
-                    val previousRead = try {
-                        Result.success(secrets.get())
+                    hadPendingSignOutMarker = signOutPending || prefs.get(signOutPendingKey) == "1"
+                    val previousResult = try {
+                        secrets.readStrict()
                     } catch (t: Throwable) {
-                        Result.failure(t)
+                        SecretReadResult.Unreadable(t)
                     }
-                    if (previousRead.isFailure) {
-                        val err = previousRead.exceptionOrNull() ?: IllegalStateException("secret read failed")
+                    val previousActive: SecretReadResult = when (previousResult) {
+                        SecretReadResult.Missing -> SecretReadResult.Missing
+                        is SecretReadResult.Unreadable -> previousResult
+                        is SecretReadResult.Present -> activeCredentialFromStored(previousResult.value)
+                    }
+                    if (previousActive is SecretReadResult.Unreadable) {
+                        val err = previousActive.error ?: IllegalStateException("secret read failed")
                         log("secret read failed (${err::class.simpleName ?: "error"})")
                         notifySecretStoreFailure("read", err)
                         // Never convert a read failure into absence: abort without writing or clearing the prior login.
                         failure = ConnectException("secret_read_failed", "Stored credential could not be read")
                     } else {
-                        previousSecret = previousRead.getOrNull()
+                        previousSecret = (previousActive as? SecretReadResult.Present)?.value
                         val newAccount = account ?: accountId
                         val newDevice = device ?: deviceId
                         // A non-Google pair that switches accounts must not carry the previous account's google_sub.
                         val crossAccountPair = !googleAuth && account != null && account != accountId
-                        val newSub = if (crossAccountPair) null else googleSubOverride ?: googleSub
+                        newSub = if (crossAccountPair) null else googleSubOverride ?: googleSub
                         val payload = buildJsonObject {
                             put("account_id", newAccount)
                             put("device_id", newDevice)
                             put("device_token", token)
                             newSub?.let { put("google_sub", it) }
                         }.toString()
+                        val stagedEnvelope = stagedCredentialEnvelope(previousSecret, payload)
                         try {
-                            secrets.put(payload)
-                            wroteSecret = true
+                            // Durable but non-restorable: fresh clients restore only the preserved active credential.
+                            secrets.put(stagedEnvelope)
+                            stagedWritten = true
                         } catch (t: Throwable) {
-                            log("secret write failed (${t::class.simpleName ?: "error"})")
+                            log("secret staging write failed (${t::class.simpleName ?: "error"})")
                             notifySecretStoreFailure("write", t)
-                            val current = runCatching { secrets.get() }.getOrNull()
-                            if (current != previousSecret) {
+                            val current = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
+                            val currentActive: SecretReadResult = when (current) {
+                                SecretReadResult.Missing -> SecretReadResult.Missing
+                                is SecretReadResult.Unreadable -> current
+                                is SecretReadResult.Present -> activeCredentialFromStored(current.value)
+                            }
+                            if (currentActive !is SecretReadResult.Unreadable && currentActive != previousActive) {
                                 rollbackAuthenticationLocked(
                                     previousSecret,
                                     preservePrevious = shouldPreservePreviousLocked(attempt),
@@ -1966,13 +2141,14 @@ class ConnectClient(
                             throw t
                         }
 
-                        // Caller cancellation/sign-out/stop may race the blocking secret write above.
-                        val post = terminalFailureLocked(attempt, attemptJob)
+                        // Caller cancellation/sign-out/stop may race the staging write above; the staged envelope
+                        // never exposes the candidate if the process dies before this final decision.
+                        val post = terminalFailureLocked(attempt, attemptJob, socket, gen)
                         failure = post.first
                         stoppedCancellation = post.second
                         if (failure == null && stoppedCancellation == null) {
                             platformLocked(authCommitLock) {
-                                val finalCheck = evaluateTerminalLocked(attempt, attemptJob)
+                                val finalCheck = evaluateTerminalLocked(attempt, attemptJob, socket, gen)
                                 if (finalCheck.first != null || finalCheck.second != null) {
                                     failure = finalCheck.first
                                     stoppedCancellation = finalCheck.second
@@ -1980,29 +2156,37 @@ class ConnectClient(
                                     markerClearFailed = true
                                     failure = ConnectException("sign_out_pending", "Sign-out marker could not be cleared")
                                 } else {
-                                    val finalAccount = welcome.account ?: newAccount
-                                    val finalDevice = welcome.device ?: newDevice
-                                    signOutPending = false
-                                    accountId = finalAccount
-                                    deviceId = finalDevice
-                                    deviceToken = token
-                                    googleSub = newSub
-                                    if (googleAuth) runCatching { prefs.put(KEY_MANUAL_UNLINK, null) }
-                                    bufferingClock.value = welcome.bufferingClock
-                                    playbackMetadata.value = welcome.playbackMetadata
-                                    welcome.state?.let { applyStateLocked(it, force = true) }
-                                    welcome.queue?.let { _queue.value = it }
-                                    welcome.devices?.let { devices = it }
-                                    host = welcome.host
-                                    welcome.profileName?.let { profileName = it }
-                                    welcome.profileEmail?.let { profileEmail = it }
-                                    ready = true
-                                    error = null
-                                    _ui.value = snapshotUi()
-                                    publishSyncSession(socket, gen, finalAccount, finalDevice, attempt.epoch)
-                                    attempt.auth?.let { pending ->
-                                        pending.committed = true
-                                        if (!pending.result.isCompleted) pending.result.complete(Result.success(Unit))
+                                    try {
+                                        // Promotion to the active slot shares the cancellation decision lock: a
+                                        // cancellation can only win before staging or after this promotion commits.
+                                        secrets.put(payload)
+                                        val finalAccount = welcome.account ?: newAccount
+                                        val finalDevice = welcome.device ?: newDevice
+                                        signOutPending = false
+                                        accountId = finalAccount
+                                        deviceId = finalDevice
+                                        deviceToken = token
+                                        googleSub = newSub
+                                        if (googleAuth) runCatching { prefs.put(KEY_MANUAL_UNLINK, null) }
+                                        bufferingClock.value = welcome.bufferingClock
+                                        playbackMetadata.value = welcome.playbackMetadata
+                                        welcome.state?.let { applyStateLocked(it, force = true) }
+                                        welcome.queue?.let { _queue.value = it }
+                                        welcome.devices?.let { devices = it }
+                                        host = welcome.host
+                                        welcome.profileName?.let { profileName = it }
+                                        welcome.profileEmail?.let { profileEmail = it }
+                                        ready = true
+                                        error = null
+                                        _ui.value = snapshotUi()
+                                        publishSyncSession(socket, gen, finalAccount, finalDevice, attempt.epoch)
+                                        attempt.auth?.let { pending ->
+                                            pending.committed = true
+                                            pending.committedToken = token
+                                            if (!pending.result.isCompleted) pending.result.complete(Result.success(Unit))
+                                        }
+                                    } catch (t: Throwable) {
+                                        promoteError = t
                                     }
                                 }
                             }
@@ -2010,6 +2194,18 @@ class ConnectClient(
                     }
                 }
 
+                val promoteFailure = promoteError
+                if (promoteFailure != null) {
+                    log("secret promotion failed (${promoteFailure::class.simpleName ?: "error"})")
+                    notifySecretStoreFailure("write", promoteFailure)
+                    if (stagedWritten) {
+                        rollbackAuthenticationLocked(
+                            previousSecret,
+                            preservePrevious = shouldPreservePreviousLocked(attempt),
+                        )
+                    }
+                    throw promoteFailure
+                }
                 val failed = failure
                 val stopped = stoppedCancellation
                 if (failed != null || stopped != null) {
@@ -2021,7 +2217,7 @@ class ConnectClient(
                         signOutPending = true
                         clearCredentialFieldsLocked()
                         _ui.value = snapshotUi()
-                    } else if (wroteSecret) {
+                    } else if (stagedWritten) {
                         rollbackAuthenticationLocked(
                             previousSecret,
                             preservePrevious = shouldPreservePreviousLocked(attempt),
@@ -2037,16 +2233,63 @@ class ConnectClient(
     private fun shouldPreservePreviousLocked(attempt: AttemptSnapshot): Boolean =
         attempt.auth?.signedOutCancellation != true && signOutEpoch == attempt.epoch
 
+    private sealed interface StoredCredential {
+        data class Active(val value: String?) : StoredCredential
+        data class Malformed(val error: Throwable) : StoredCredential
+    }
+
+    private fun parseStoredCredential(raw: String): StoredCredential {
+        val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            ?: return StoredCredential.Active(raw) // preserve opaque legacy blobs as prior value
+        if (!obj.containsKey(KEY_CREDENTIAL_STAGE)) return StoredCredential.Active(raw)
+        val activeEl = obj[KEY_CREDENTIAL_ACTIVE]
+            ?: return StoredCredential.Malformed(IllegalStateException("staged credential missing active"))
+        if (activeEl is JsonNull) return StoredCredential.Active(null)
+        val prim = activeEl as? JsonPrimitive
+        if (prim == null || !prim.isString) {
+            return StoredCredential.Malformed(IllegalStateException("staged credential active is malformed"))
+        }
+        return StoredCredential.Active(prim.contentOrNull)
+    }
+
+    /** Maps a persisted blob to its active credential (unwrapping a non-restorable staged transaction). */
+    private fun activeCredentialFromStored(raw: String): SecretReadResult = when (val parsed = parseStoredCredential(raw)) {
+        is StoredCredential.Active -> parsed.value?.let(SecretReadResult::Present) ?: SecretReadResult.Missing
+        is StoredCredential.Malformed -> SecretReadResult.Unreadable(parsed.error)
+    }
+
+    private fun stagedCredentialEnvelope(active: String?, pending: String): String = buildJsonObject {
+        put(KEY_CREDENTIAL_STAGE, 1)
+        if (active != null) put(KEY_CREDENTIAL_ACTIVE, active) else put(KEY_CREDENTIAL_ACTIVE, JsonNull)
+        put(KEY_CREDENTIAL_PENDING, pending)
+    }.toString()
+
     /**
      * Rolls a cancelled/failed replacement back to the prior valid persisted credential when possible, else
-     * invalidates the new blob via clear/tombstone. A failed clear durably records pending recovery and clears
-     * in-memory linked state fail-closed.
+     * invalidates the new blob via clear/tombstone. A failed restore keeps a staged envelope preserving prior data
+     * and never deletes the previous login merely because a read failed. A failed clear durably records recovery.
      */
     private fun rollbackAuthenticationLocked(previousSecret: String?, preservePrevious: Boolean) {
         if (preservePrevious && previousSecret != null && !isSecretStoreTombstone(previousSecret)) {
-            val restored = runCatching { secrets.put(previousSecret) }.isSuccess &&
-                runCatching { secrets.get() }.getOrNull() == previousSecret
-            if (restored) return
+            val putOk = runCatching { secrets.put(previousSecret) }.isSuccess
+            if (putOk) return
+            when (val current = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }) {
+                SecretReadResult.Missing -> Unit
+                is SecretReadResult.Unreadable -> {
+                    val err = current.error ?: IllegalStateException("secret read failed")
+                    log("secret rollback read failed (${err::class.simpleName ?: "error"})")
+                    notifySecretStoreFailure("read", err)
+                    return
+                }
+                is SecretReadResult.Present -> when (val active = activeCredentialFromStored(current.value)) {
+                    is SecretReadResult.Present -> if (active.value == previousSecret) return
+                    is SecretReadResult.Unreadable -> {
+                        log("secret rollback read failed (malformed)")
+                        return
+                    }
+                    SecretReadResult.Missing -> Unit
+                }
+            }
         }
         val clearResult = runCatching { secrets.clear() }
         if (clearResult.isSuccess) {
@@ -2365,6 +2608,10 @@ class ConnectClient(
     private fun log(msg: String) = xlog("connect: $msg")
 
     private companion object {
+        const val PUSH_QUEUE_CAPACITY = 256
+        const val KEY_CREDENTIAL_STAGE = "xmusic_connect_staged_v1"
+        const val KEY_CREDENTIAL_ACTIVE = "active"
+        const val KEY_CREDENTIAL_PENDING = "pending"
         const val PROTO = 2
         const val AUTH_TIMEOUT_MS = 15_000L
         const val AUTH_WAIT_MS = 25_000L

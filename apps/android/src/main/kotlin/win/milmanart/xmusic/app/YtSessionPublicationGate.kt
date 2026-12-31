@@ -6,12 +6,17 @@ internal sealed interface YtSessionSaveResult {
     data class Failed(val recoveryRequired: Boolean) : YtSessionSaveResult
 }
 
+internal data class YtCookieSnapshot(val epoch: Long, val cookie: String)
+
 /**
- * Serializes durable YouTube login publication with generation-checked 401 clearing. A late 401 from an older
- * InnerTube generation can never clear a replacement login once publication acquires the same lock.
+ * Serializes durable YouTube login publication with generation-checked 401 clearing and generation-bound cookie
+ * snapshots. A late 401 from an older InnerTube generation can never clear a replacement login, and a QR sender
+ * holding an older offer epoch cannot read a replacement login while it is being published.
  */
 internal class YtSessionPublicationGate(
     private val catalogGeneration: () -> Long,
+    private val currentEpoch: () -> Long,
+    private val currentCookie: () -> String?,
     private val setCookie: (String?) -> Unit,
     private val persistSave: (String) -> Boolean,
     private val persistClear: () -> Boolean,
@@ -50,5 +55,20 @@ internal class YtSessionPublicationGate(
         setCookie(null)
         onEpochPublished()
         persistClear()
+    }
+
+    /**
+     * Atomic epoch+cookie snapshot through the publication lock. Never observes a half-published replacement login:
+     * either it returns the cookie owned by [YtCookieSnapshot.epoch], or (during publication) waits for completion.
+     */
+    fun cookieSnapshot(): YtCookieSnapshot? = synchronized(lock) {
+        val cookie = currentCookie() ?: return null
+        YtCookieSnapshot(currentEpoch(), cookie)
+    }
+
+    /** Reads the persisted cookie only while [expectedEpoch] still owns the published YouTube session. */
+    fun cookieForEpoch(expectedEpoch: Long): String? = synchronized(lock) {
+        if (currentEpoch() != expectedEpoch) return null
+        currentCookie()
     }
 }

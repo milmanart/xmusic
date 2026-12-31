@@ -106,6 +106,27 @@ internal class DesktopTestBroker : AutoCloseable {
             synchronized(writeLock) { writeTextFrame(output, msg.toString()) }
             true
         }.getOrDefault(false)
+
+        fun sendClose(code: Int, reason: String) {
+            runCatching {
+                synchronized(writeLock) {
+                    val reasonBytes = reason.take(120).toByteArray(Charsets.UTF_8)
+                    val len = 2 + reasonBytes.size
+                    output.write(0x88)
+                    if (len < 126) {
+                        output.write(len)
+                    } else {
+                        output.write(126)
+                        output.write((len shr 8) and 0xFF)
+                        output.write(len and 0xFF)
+                    }
+                    output.write((code shr 8) and 0xFF)
+                    output.write(code and 0xFF)
+                    output.write(reasonBytes)
+                    output.flush()
+                }
+            }
+        }
     }
 
     private class Outgoing(
@@ -143,6 +164,9 @@ internal class DesktopTestBroker : AutoCloseable {
     private val analyticsByDevice = HashMap<Pair<String, String>, MutableList<JsonObject>>()
     private val auditIds = HashMap<Pair<String, String>, MutableList<String>>()
     private var dropClearReplyNext = false
+    private var closeReplyType: String? = null
+    private var closeReplyCode: Int = 0
+    private var closeReplyReason: String = ""
     private var failAnalyticsClearNext = false
     private var nextAnalyticsCount: Int? = null
     private val replyGates = Collections.synchronizedList(ArrayList<AuthReplyGate>())
@@ -232,6 +256,15 @@ internal class DesktopTestBroker : AutoCloseable {
     /** Commits the next prefs.clear transition, then disconnects the requester without sending the reply. */
     fun dropNextPrefsClearReply() {
         synchronized(stateLock) { dropClearReplyNext = true }
+    }
+
+    /** Replaces the next reply to [type] with a WebSocket close frame (e.g. 4001/4002) and closes the socket. */
+    fun closeNextReply(type: String, code: Int, reason: String = "closed") {
+        synchronized(stateLock) {
+            closeReplyType = type
+            closeReplyCode = code
+            closeReplyReason = reason
+        }
     }
 
     /** Answers the next analytics.clear with a correlated error instead of committing. */
@@ -374,6 +407,13 @@ internal class DesktopTestBroker : AutoCloseable {
                             val c0 = msg["c0"]?.jsonPrimitive?.longOrNull ?: 0L
                             val now = Platform.nowMs()
                             put("c0", c0); put("s1", now); put("s2", now)
+                        },
+                    )
+                    "auth.challenge" -> Outgoing(
+                        reply = buildJsonObject {
+                            if (id != null) put("re", id)
+                            put("t", "auth.challenge")
+                            put("challenge", "challenge-test")
                         },
                     )
                     "pair.create" -> Outgoing(
@@ -537,6 +577,19 @@ internal class DesktopTestBroker : AutoCloseable {
                 }
                 // Hook and all output happen outside the state lock; Conn.send serializes frames per socket.
                 hook?.invoke()
+                val closeNow = synchronized(stateLock) {
+                    val type = closeReplyType
+                    if (type == t) {
+                        closeReplyType = null
+                        closeReplyCode to closeReplyReason
+                    } else {
+                        null
+                    }
+                }
+                if (closeNow != null) {
+                    c.sendClose(closeNow.first, closeNow.second)
+                    break
+                }
                 if (out.reply != null) c.send(out.reply)
                 // A device becomes push-ready only after its welcome frame was written.
                 if (t == "hello") synchronized(stateLock) { c.ready = true }
