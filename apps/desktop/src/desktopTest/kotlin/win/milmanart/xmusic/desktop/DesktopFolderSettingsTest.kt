@@ -6,6 +6,8 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.prefs.AbstractPreferences
+import java.util.prefs.BackingStoreException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -105,7 +107,12 @@ class DesktopFolderSettingsTest {
     ): Pair<DesktopFolderSettings, FilePrefs> {
         Files.createDirectories(prefsFile.parent)
         val prefs = FilePrefs(prefsFile)
-        return DesktopFolderSettings(prefs, protector, access = access) to prefs
+        return DesktopFolderSettings(
+            prefs,
+            protector,
+            independentRevocation = MemoryFolderRevocationPersistence(),
+            access = access,
+        ) to prefs
     }
 
     @Test
@@ -228,7 +235,7 @@ class DesktopFolderSettingsTest {
             val prefsFile = base.resolve("profile").resolve("prefs.json")
             Files.createDirectories(prefsFile.parent)
             val prefs = FilePrefs(prefsFile)
-            val settings = DesktopFolderSettings(prefs, protector)
+            val settings = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
 
             // Invalid base64, with network key even "1": must be BLOCKED, not network-only mode.
             prefs.put(DesktopFolderSettings.KEY_FOLDER, "!!!not-base64!!!")
@@ -249,7 +256,7 @@ class DesktopFolderSettingsTest {
                 protector.protect("not a path".toByteArray(), "wrong entropy".toByteArray(), "x"),
             )) {
                 prefs.put(DesktopFolderSettings.KEY_FOLDER, Base64.getEncoder().encodeToString(badBlob))
-                val fresh = DesktopFolderSettings(prefs, protector)
+                val fresh = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
                 val result = fresh.load()
                 assertTrue(result.blocked)
                 assertNull(result.root)
@@ -258,7 +265,7 @@ class DesktopFolderSettingsTest {
 
             // Oversized encoded value is rejected before decoding.
             prefs.put(DesktopFolderSettings.KEY_FOLDER, "A".repeat(DesktopFolderSettings.MAX_ENCODED_CHARS + 8))
-            val oversizedSettings = DesktopFolderSettings(prefs, protector)
+            val oversizedSettings = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
             val oversized = oversizedSettings.load()
             assertTrue(oversized.blocked)
             assertEquals(FolderSettingsError.SAVED_BLOB_UNREADABLE, oversizedSettings.lastError)
@@ -270,13 +277,13 @@ class DesktopFolderSettingsTest {
                 DesktopFolderSettings.DESCRIPTION,
             )
             prefs.put(DesktopFolderSettings.KEY_FOLDER, Base64.getEncoder().encodeToString(invalidUtf8))
-            assertTrue(DesktopFolderSettings(prefs, protector).load().blocked)
+            assertTrue(DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence()).load().blocked)
 
             // Encrypted path traversal/ADS/relative forms are blocked.
             for (unsafe in listOf("relative\\folder", "C:\\music\\..\\secret", "C:\\music:ads", "\\\\server\\share")) {
                 val blob = protector.protect(unsafe.toByteArray(Charsets.UTF_8), DesktopFolderSettings.ENTROPY, DesktopFolderSettings.DESCRIPTION)
                 prefs.put(DesktopFolderSettings.KEY_FOLDER, Base64.getEncoder().encodeToString(blob))
-                val result = DesktopFolderSettings(prefs, protector).load()
+                val result = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence()).load()
                 assertTrue(result.blocked, "unsafe path must block: $unsafe")
                 assertNull(result.root)
             }
@@ -288,7 +295,7 @@ class DesktopFolderSettingsTest {
                 DesktopFolderSettings.DESCRIPTION,
             )
             prefs.put(DesktopFolderSettings.KEY_FOLDER, Base64.getEncoder().encodeToString(missingBlob))
-            val missing = DesktopFolderSettings(prefs, protector)
+            val missing = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
             val missingConfig = missing.load()
             assertTrue(missingConfig.blocked)
             assertNull(missingConfig.root)
@@ -385,7 +392,7 @@ class DesktopFolderSettingsTest {
             Files.createDirectories(blockedTarget.resolve("child"))
             Files.writeString(blockedTarget.resolve("child").resolve("x.txt"), "x")
             val prefs = FilePrefs(blockedTarget)
-            val settings = DesktopFolderSettings(prefs, protector)
+            val settings = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
             val canonical = folder.toRealPath()
 
             assertFalse(settings.save(FolderConfig(canonical, allowNetwork = false)))
@@ -435,7 +442,7 @@ class DesktopFolderSettingsTest {
             assertNull(freshFile.get(DesktopFolderSettings.KEY_FOLDER))
             assertNull(freshFile.get(DesktopFolderSettings.KEY_NETWORK))
             assertEquals("dark", freshFile.get("ui.theme"))
-            assertEquals(cleared, DesktopFolderSettings(freshFile, protector).load())
+            assertEquals(cleared, DesktopFolderSettings(freshFile, protector, MemoryFolderRevocationPersistence()).load())
 
             // Failed clear: replace the prefs target with a non-empty directory so the atomic replace fails.
             assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
@@ -486,7 +493,7 @@ class DesktopFolderSettingsTest {
             prefs.writeFailureForTest = null
             assertTrue(prefs.flush())
             assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
-            assertFalse(DesktopFolderSettings(FilePrefs(prefsFile), protector).load().allowNetwork)
+            assertFalse(DesktopFolderSettings(FilePrefs(prefsFile), protector, MemoryFolderRevocationPersistence()).load().allowNetwork)
 
             // Successful grant, then failed withdrawal: durable grant remains visible until flush, while the
             // withdrawal is queued fail-closed and wins after the next successful flush/restart.
@@ -503,7 +510,7 @@ class DesktopFolderSettingsTest {
             assertTrue(prefs.flush())
             assertEquals("0", prefs.get(DesktopFolderSettings.KEY_NETWORK))
             assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
-            val restarted = DesktopFolderSettings(FilePrefs(prefsFile), protector)
+            val restarted = DesktopFolderSettings(FilePrefs(prefsFile), protector, MemoryFolderRevocationPersistence())
             val restored = restarted.load()
             assertEquals(canonical, restored.root)
             assertFalse(restored.allowNetwork)
@@ -536,7 +543,7 @@ class DesktopFolderSettingsTest {
             // Restart while writes remain unavailable: automatic restoration must stay revoked/fail closed.
             val restartedPrefs = FilePrefs(prefsFile)
             restartedPrefs.writeFailureForTest = { true }
-            val restarted = DesktopFolderSettings(restartedPrefs, protector, access = LocalAccess)
+            val restarted = DesktopFolderSettings(restartedPrefs, protector, independentRevocation = MemoryFolderRevocationPersistence(), access = LocalAccess)
             val loaded = restarted.load()
             assertEquals(canonical, loaded.root)
             assertFalse(loaded.allowNetwork)
@@ -691,6 +698,35 @@ class DesktopFolderSettingsTest {
         }
     }
 
+    private class FailingFlushPreferences : AbstractPreferences(null, "") {
+        private val values = HashMap<String, String>()
+        var flushAttempts = 0
+
+        override fun putSpi(key: String, value: String) { values[key] = value }
+        override fun getSpi(key: String): String? = values[key]
+        override fun removeSpi(key: String) { values.remove(key) }
+        override fun removeNodeSpi() = Unit
+        override fun childSpi(name: String): AbstractPreferences = throw UnsupportedOperationException("no children")
+        override fun keysSpi(): Array<String> = values.keys.toTypedArray()
+        override fun childrenNamesSpi(): Array<String> = emptyArray()
+        override fun flushSpi() {
+            flushAttempts++
+            throw BackingStoreException("simulated flush failure")
+        }
+        override fun syncSpi() { throw BackingStoreException("simulated sync failure") }
+    }
+
+    @Test
+    fun preferencesRevocationReportsFalseWhenFlushFailsForMarkAndClear() {
+        val prefs = FailingFlushPreferences()
+        val persistence = PreferencesFolderRevocationPersistence { prefs }
+
+        assertFalse(persistence.markRevoked("profile-key"), "unflushed revocation must not report durable success")
+        assertEquals(1, prefs.flushAttempts)
+        assertFalse(persistence.clearRevoked("profile-key"), "unflushed clear must not report durable success")
+        assertEquals(2, prefs.flushAttempts)
+    }
+
     @Test
     fun realDpapiRoundTripPersistsProtectedCanonicalPath() {
         if (DesktopOs.current() != DesktopOs.WINDOWS) return
@@ -701,7 +737,7 @@ class DesktopFolderSettingsTest {
             Files.createDirectories(prefsFile.parent)
             val canonical = folder.toRealPath()
             val prefs = FilePrefs(prefsFile)
-            val settings = DesktopFolderSettings(prefs, DpapiSecretProtector)
+            val settings = DesktopFolderSettings(prefs, DpapiSecretProtector, MemoryFolderRevocationPersistence())
             assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
             val raw = Files.readString(prefsFile)
             assertFalse(raw.contains(canonical.toString()))
@@ -709,7 +745,7 @@ class DesktopFolderSettingsTest {
             assertNotNull(encoded)
             assertTrue(encoded.isNotBlank())
             assertFalse(String(Base64.getDecoder().decode(encoded), Charsets.ISO_8859_1).contains(canonical.toString()))
-            val restored = DesktopFolderSettings(FilePrefs(prefsFile), DpapiSecretProtector).load()
+            val restored = DesktopFolderSettings(FilePrefs(prefsFile), DpapiSecretProtector, MemoryFolderRevocationPersistence()).load()
             assertEquals(canonical, restored.root)
             assertFalse(restored.allowNetwork)
             assertFalse(restored.blocked)

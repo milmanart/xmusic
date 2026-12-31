@@ -36,29 +36,39 @@ internal interface FolderRevocationPersistence {
     fun clearRevoked(profileKey: String): Boolean
 }
 
-internal object PreferencesFolderRevocationPersistence : FolderRevocationPersistence {
-    private const val NODE = "xmusic-folder-consent-revoked"
+private const val PREF_FOLDER_REVOCATION_NODE = "xmusic-folder-consent-revoked"
 
-    private fun node(): Preferences = Preferences.userRoot().node(NODE)
-
+internal class PreferencesFolderRevocationPersistence(
+    private val preferences: () -> Preferences = { Preferences.userRoot().node(PREF_FOLDER_REVOCATION_NODE) },
+) : FolderRevocationPersistence {
     override fun isRevoked(profileKey: String): Boolean = runCatching {
-        node().get(profileKey, "0") == "1"
+        preferences().get(profileKey, "0") == "1"
     }.getOrDefault(true)
 
     override fun markRevoked(profileKey: String): Boolean = runCatching {
-        val n = node()
+        val n = preferences()
         n.put(profileKey, "1")
-        runCatching { n.flush() }
+        // A flush failure means the backing store may still hold the old value; report false durability.
+        n.flush()
         n.get(profileKey, "0") == "1"
     }.getOrDefault(false)
 
     override fun clearRevoked(profileKey: String): Boolean = runCatching {
-        val n = node()
+        val n = preferences()
         n.remove(profileKey)
-        runCatching { n.flush() }
+        // Do not report a cleared revocation when the durable store was not flushed.
+        n.flush()
         n.get(profileKey, "0") != "1"
     }.getOrDefault(false)
 }
+
+/** Immutable status snapshot published under [DesktopFolderSettings]'s lock for lock-free readers. */
+internal data class FolderSettingsStatus(
+    val sessionOnly: Boolean,
+    val blocked: Boolean,
+    val lastError: FolderSettingsError?,
+    val notice: String?,
+)
 
 /** Session-lifetime durable invalidation: survives recreating settings/prefs objects in this process even if all disk writes fail. */
 internal object FolderConsentSessionRevocations {
@@ -80,7 +90,7 @@ internal object FolderConsentSessionRevocations {
 internal class DesktopFolderSettings(
     private val prefs: FilePrefs,
     private val protector: SecretProtector,
-    private val independentRevocation: FolderRevocationPersistence = PreferencesFolderRevocationPersistence,
+    private val independentRevocation: FolderRevocationPersistence = PreferencesFolderRevocationPersistence(),
     private val access: MusicFileSystem = WindowsMusicFileAccess(),
 ) {
     private val lock = Any()
@@ -106,23 +116,43 @@ internal class DesktopFolderSettings(
     private var fallbackRevokedInMemory = false
     private var lastErrorValue: FolderSettingsError? = null
     private var noticeValue: String? = null
+    /** Published under [lock] on every mutation; readers never acquire [lock] (no disk/DPAPI blocking). */
+    @Volatile private var status = FolderSettingsStatus(
+        sessionOnly = false,
+        blocked = false,
+        lastError = null,
+        notice = null,
+    )
+
+    /** Atomic lock-free status view for snapshot publication and UI readers. */
+    internal val statusSnapshot: FolderSettingsStatus get() = status
 
     /** True while the active folder is usable only for this process because protection or persistence failed. */
-    val sessionOnly: Boolean get() = synchronized(lock) { sessionOnlyFlag }
+    val sessionOnly: Boolean get() = status.sessionOnly
 
     /** Last settings failure; null after a clean load/save/clear. */
-    val lastError: FolderSettingsError? get() = synchronized(lock) { lastErrorValue }
+    val lastError: FolderSettingsError? get() = status.lastError
 
     /** Localized notice for session-only use or a failed save/clear; null otherwise. */
-    val notice: String? get() = synchronized(lock) { noticeValue }
+    val notice: String? get() = status.notice
 
     /** True while the configured root is blocked and requires an explicit user action (choose/clear). */
-    val blocked: Boolean
-        get() = synchronized(lock) {
-            clearFailedBlocked || blockedInMemory || sessionConfig?.blocked == true
-        }
+    val blocked: Boolean get() = status.blocked
 
-    fun load(): FolderConfig = synchronized(lock) {
+    private inline fun <T> locked(block: () -> T): T = synchronized(lock) {
+        try {
+            block()
+        } finally {
+            status = FolderSettingsStatus(
+                sessionOnly = sessionOnlyFlag,
+                blocked = clearFailedBlocked || blockedInMemory || sessionConfig?.blocked == true,
+                lastError = lastErrorValue,
+                notice = noticeValue,
+            )
+        }
+    }
+
+    fun load(): FolderConfig = locked {
         if (clearFailedBlocked) return FolderConfig(root = null, allowNetwork = false, blocked = true)
         if (sessionOnlyFlag) {
             val config = sessionConfig
@@ -155,7 +185,10 @@ internal class DesktopFolderSettings(
         }
     }
 
-    fun save(config: FolderConfig): Boolean = synchronized(lock) {
+    fun save(
+        config: FolderConfig,
+        stillDesired: (() -> Boolean)? = null,
+    ): Boolean = locked {
         if (config.blocked) {
             lastErrorValue = FolderSettingsError.INVALID_ROOT
             noticeValue = saveFailedMessage()
@@ -179,9 +212,8 @@ internal class DesktopFolderSettings(
             noticeValue = saveFailedMessage()
             return false
         }
-        val canvas = canonical
         val sameSessionRoot = sessionOnlyFlag &&
-            sessionConfig?.root?.let { FolderPathPolicy.samePath(it, canvas) } == true
+            sessionConfig?.root?.let { FolderPathPolicy.samePath(it, canonical) } == true
         val canonicalText = canonical.toString()
         val plain = canonicalText.toByteArray(Charsets.UTF_8)
         if (canonicalText.length > FolderPathPolicy.MAX_PATH_TEXT_CHARS ||
@@ -230,7 +262,10 @@ internal class DesktopFolderSettings(
         // silently persisting "0"). Both keys are updated in one transactional putBatch call.
         val alreadyPersisted = persistedRootMatches(canonical) || sameSessionRoot
         val networkValue = if (config.allowNetwork && alreadyPersisted) "1" else "0"
-        val persisted = prefs.putBatch(mapOf(KEY_FOLDER to encoded, KEY_NETWORK to networkValue))
+        val persisted = prefs.putBatch(
+            mapOf(KEY_FOLDER to encoded, KEY_NETWORK to networkValue),
+            writeGuard = stillDesired,
+        )
         if (!persisted) {
             if (alreadyPersisted) {
                 return persistedWriteFailureLocked(canonical, config.allowNetwork, FolderSettingsError.WRITE_FAILED)
@@ -272,7 +307,7 @@ internal class DesktopFolderSettings(
      * The persisted blob is decrypted only to bind the toggle to the same configured folder; a failed write is
      * fail-closed: the effective caller state stays disabled and the next successful flush writes "0".
      */
-    internal fun withdrawNetworkConsent(root: Path): Boolean = synchronized(lock) {
+    internal fun withdrawNetworkConsent(root: Path): Boolean = locked {
         fun failClosedSession() {
             val cfg = sessionConfig
             if (sessionOnlyFlag && cfg != null) {
@@ -418,7 +453,7 @@ internal class DesktopFolderSettings(
         return false
     }
 
-    fun clear(): Boolean = synchronized(lock) { clearLocked() }
+    fun clear(): Boolean = locked { clearLocked() }
 
     private fun clearLocked(): Boolean {
         val persisted = prefs.putBatch(mapOf(KEY_FOLDER to null, KEY_NETWORK to null))

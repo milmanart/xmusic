@@ -1,5 +1,16 @@
 package win.milmanart.xmusic.desktop
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.runDesktopComposeUiTest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,11 +29,24 @@ import win.milmanart.xmusic.audio.PlayState
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.player.FolderState
 import win.milmanart.xmusic.player.FolderStatus
 import win.milmanart.xmusic.player.SaveIssue
+import win.milmanart.xmusic.ui.ChromeState
+import win.milmanart.xmusic.ui.DesktopAccountUi
+import win.milmanart.xmusic.ui.DesktopAudioUi
+import win.milmanart.xmusic.ui.DesktopFolderActions
+import win.milmanart.xmusic.ui.DesktopUiBindings
+import win.milmanart.xmusic.ui.LocalChrome
+import win.milmanart.xmusic.ui.LocalWindowLayout
+import win.milmanart.xmusic.ui.SettingsPage
+import win.milmanart.xmusic.ui.SettingsTab
+import win.milmanart.xmusic.ui.WindowLayout
+import win.milmanart.xmusic.ui.XTheme
 import java.awt.Component
 import java.nio.file.Files
 import java.nio.file.Path
@@ -127,17 +151,30 @@ class DesktopMusicFolderGraphTest {
         protector: SecretProtector? = FakeProtector(),
         smoke: Boolean = false,
         scanner: DesktopMusicFolderScanner? = null,
-    ): DesktopGraph = DesktopGraph.create(
-        profileDir = profile,
-        audioEngineFactory = { FakeEngine() },
-        connectConfig = DesktopConnectConfig.Disabled,
-        solverFactory = { DesktopJsSolver(denoPath = null) },
-        youtubeSecretsFactory = { FakeSecretStore() },
-        innerTubeFactory = { http, prefs, solver -> InnerTube(http, prefs, solver) },
-        folderSecretProtector = protector,
-        folderScanner = scanner,
-        smoke = smoke,
-    )
+        fileSystem: MusicFileSystem? = null,
+    ): DesktopGraph {
+        val effectiveFs = fileSystem ?: WindowsMusicFileAccess()
+        val effectiveScanner = scanner ?: fileSystem?.let {
+            DesktopMusicFolderScanner(
+                fs = it,
+                forbiddenRoots = { emptyList() },
+                freeSpace = { Long.MAX_VALUE },
+            )
+        }
+        return DesktopGraph.create(
+            profileDir = profile,
+            audioEngineFactory = { FakeEngine() },
+            connectConfig = DesktopConnectConfig.Disabled,
+            solverFactory = { DesktopJsSolver(denoPath = null) },
+            youtubeSecretsFactory = { FakeSecretStore() },
+            innerTubeFactory = { http, prefs, solver -> InnerTube(http, prefs, solver) },
+            folderSecretProtector = protector,
+            folderScanner = effectiveScanner,
+            folderFileSystem = effectiveFs,
+            folderRevocationPersistence = MemoryFolderRevocationPersistence(),
+            smoke = smoke,
+        )
+    }
 
     private class FakeDialog : FolderPickerDialogHandle {
         @Volatile var onResult: ((Path?) -> Unit)? = null
@@ -977,9 +1014,12 @@ class DesktopMusicFolderGraphTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val blockFirst = AtomicBoolean(true)
+        val releaseReturnedTrue = AtomicBoolean(false)
+        val observedDiskNetwork = CopyOnWriteArrayList<String?>()
+        val prefsFile = profile.resolve("prefs.json")
         try {
             Files.write(root.resolve("keep.webm"), webmBytes("keep"))
-            val graph = createGraph(profile)
+            val graph = createGraph(profile, fileSystem = LocalTestMusicFileSystem())
             try {
                 assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
                 graph.selectMusicFolder(root)
@@ -987,9 +1027,10 @@ class DesktopMusicFolderGraphTest {
                 val gen = graph.folderSnapshot.value.generation
                 val prefs = filePrefsOf(graph)
                 prefs.beforeWriteSnapshotForTest = {
+                    observedDiskNetwork.add(FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
                     if (blockFirst.compareAndSet(true, false)) {
                         entered.countDown()
-                        release.await(10, TimeUnit.SECONDS)
+                        if (release.await(10, TimeUnit.SECONDS)) releaseReturnedTrue.set(true)
                     }
                 }
                 graph.submitSetFolderNetworkFallback(true, expectedGeneration = gen)
@@ -997,14 +1038,34 @@ class DesktopMusicFolderGraphTest {
                 assertTrue(graph.folderSnapshot.value.folder.networkFallbackRequested)
                 assertFalse(graph.folderSnapshot.value.folder.networkFallback)
 
-                // Withdrawal is submitted synchronously in order while the grant persistence is still pending.
+                // Withdrawal is submitted synchronously in order while the On persistence write gate is still held.
+                val submitStartedNs = System.nanoTime()
                 graph.submitSetFolderNetworkFallback(false, expectedGeneration = gen)
+                val submitElapsedMs = (System.nanoTime() - submitStartedNs) / 1_000_000L
+                assertTrue(
+                    submitElapsedMs < 1_000L,
+                    "withdrawal submit must not block on held settings write (took ${submitElapsedMs}ms)",
+                )
                 assertFalse(graph.folderSnapshot.value.folder.networkFallbackRequested)
                 assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+                assertEquals(
+                    "0",
+                    FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK),
+                    "withdrawal while the On write is held must leave durable consent at 0",
+                )
 
                 release.countDown()
+                withTimeout(5_000L) { graph.downloads.awaitIdle() }
+                assertTrue(
+                    releaseReturnedTrue.get(),
+                    "On write gate must have been released by release.countDown(), not a 10s timeout",
+                )
+                assertTrue(
+                    observedDiskNetwork.none { it == "1" },
+                    "stale grant '1' must never reach disk: observed $observedDiskNetwork",
+                )
                 assertTrue(awaitTrue {
-                    FilePrefs(profile.resolve("prefs.json")).get(DesktopFolderSettings.KEY_NETWORK) == "0" &&
+                    FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK) == "0" &&
                         !graph.folderSnapshot.value.folder.networkFallbackRequested
                 })
                 assertFalse(graph.folderSnapshot.value.folder.networkFallback)
@@ -1015,6 +1076,138 @@ class DesktopMusicFolderGraphTest {
         } finally {
             deleteRecursively(profile)
             deleteRecursively(root)
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun composeFolderOffDuringHeldGrantNeverBlocksUiAndLeavesConsentOff() {
+        val previousLang = Lang.current
+        Lang.set("ru")
+        val profile = tempDir("xmusic-folder-compose-profile-")
+        val root = tempDir("xmusic-folder-compose-root-")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blockFirst = AtomicBoolean(true)
+        val releaseReturnedTrue = AtomicBoolean(false)
+        val offSubmitReturned = AtomicBoolean(false)
+        val offSubmitElapsedMs = java.util.concurrent.atomic.AtomicLong(-1L)
+        val observedDiskNetwork = CopyOnWriteArrayList<String?>()
+        val prefsFile = profile.resolve("prefs.json")
+        val graph = createGraph(profile, fileSystem = LocalTestMusicFileSystem())
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            runBlocking {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+            }
+            val prefs = filePrefsOf(graph)
+            prefs.beforeWriteSnapshotForTest = {
+                observedDiskNetwork.add(FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+                if (blockFirst.compareAndSet(true, false)) {
+                    entered.countDown()
+                    if (release.await(10, TimeUnit.SECONDS)) releaseReturnedTrue.set(true)
+                }
+            }
+            runDesktopComposeUiTest(width = 900, height = 1800) {
+                setContent {
+                    XTheme("dark") {
+                        CompositionLocalProvider(
+                            LocalChrome provides ChromeState(),
+                            LocalWindowLayout provides WindowLayout.EXPANDED,
+                            LocalUriHandler provides object : UriHandler {
+                                override fun openUri(uri: String) = Unit
+                            },
+                        ) {
+                            val snapshotState = graph.folderSnapshot.collectAsState()
+                            val snapshot = snapshotState.value
+                            Box(Modifier.fillMaxSize()) {
+                                SettingsPage(
+                                    theme = "dark",
+                                    onTheme = {},
+                                    quality = Quality.AUTO,
+                                    onQuality = {},
+                                    version = "test",
+                                    developerMode = false,
+                                    onDeveloperMode = {},
+                                    tab = SettingsTab.DOWNLOADS,
+                                    onTab = {},
+                                    downloads = graph.downloads,
+                                    desktop = DesktopUiBindings(
+                                        audio = DesktopAudioUi(),
+                                        account = DesktopAccountUi(),
+                                        hotkeys = null,
+                                        quality = Quality.AUTO,
+                                        onQualityChange = {},
+                                        onOpenExternalLink = {},
+                                        onThemeChanged = {},
+                                        folder = DesktopFolderActions(
+                                            choose = {},
+                                            clear = {},
+                                            rescan = {},
+                                            setNetworkFallback = { enabled ->
+                                                val submitStartedNs = System.nanoTime()
+                                                graph.submitSetFolderNetworkFallback(
+                                                    enabled,
+                                                    expectedGeneration = snapshot.generation,
+                                                )
+                                                if (!enabled) {
+                                                    offSubmitElapsedMs.set(
+                                                        (System.nanoTime() - submitStartedNs) / 1_000_000L,
+                                                    )
+                                                    offSubmitReturned.set(true)
+                                                }
+                                            },
+                                            name = snapshot.folder.name,
+                                            status = snapshot.folder.status,
+                                            networkFallback = snapshot.folder.networkFallback,
+                                            networkFallbackRequested = snapshot.folder.networkFallbackRequested,
+                                            issue = snapshot.folder.issue,
+                                            sessionOnly = snapshot.sessionOnly,
+                                            notice = snapshot.notice,
+                                            generation = snapshot.generation,
+                                        ),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Вкл").performClick()
+                waitUntil(timeoutMillis = 5_000L) { entered.getCount() == 0L }
+                assertTrue(graph.folderSnapshot.value.folder.networkFallbackRequested)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+
+                onNodeWithText("Выкл").performClick()
+                waitUntil(timeoutMillis = 5_000L) { offSubmitReturned.get() }
+                val clickElapsedMs = offSubmitElapsedMs.get()
+                assertTrue(
+                    clickElapsedMs in 0L..999L,
+                    "Compose Off UI-thread submit blocked for ${clickElapsedMs}ms on held grant persistence",
+                )
+                assertFalse(graph.folderSnapshot.value.folder.networkFallbackRequested)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+                assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+                release.countDown()
+                runBlocking { withTimeout(5_000L) { graph.downloads.awaitIdle() } }
+                waitUntil(timeoutMillis = 5_000L) { releaseReturnedTrue.get() }
+                assertTrue(
+                    observedDiskNetwork.none { it == "1" },
+                    "stale Compose grant '1' must never reach disk: observed $observedDiskNetwork",
+                )
+                assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+                assertFalse(graph.folderSnapshot.value.folder.networkFallbackRequested)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+            }
+        } finally {
+            release.countDown()
+            runBlocking { runCatching { graph.shutdown() } }
+            deleteRecursively(profile)
+            deleteRecursively(root)
+            Lang.set(previousLang)
         }
     }
 
@@ -1173,7 +1366,7 @@ class DesktopMusicFolderGraphTest {
             val canonical = root.toRealPath()
             val prefs = FilePrefs(profile.resolve("prefs.json"))
             assertTrue(
-                DesktopFolderSettings(prefs, FakeProtector()).save(
+                DesktopFolderSettings(prefs, FakeProtector(), MemoryFolderRevocationPersistence()).save(
                     FolderConfig(root = canonical, allowNetwork = true),
                 ),
             )

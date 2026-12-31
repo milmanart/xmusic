@@ -811,7 +811,7 @@ class DesktopFolderImportTest {
             Files.write(root2.resolve("two.wav"), wavBytes("two"))
             val prefs = FilePrefs(profile.resolve("prefs.json"))
             val protector = FakeProtector()
-            val settings = DesktopFolderSettings(prefs, protector)
+            val settings = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
             val downloader = RecordingDownloader()
             val store = store(profile, downloader, folderSettings = settings)
             try {
@@ -841,7 +841,7 @@ class DesktopFolderImportTest {
 
                 // Persisted folder restores on a fresh store; initialization is not blocked on tree walking.
                 store.closeAndJoin()
-                val restoreSettings = DesktopFolderSettings(FilePrefs(profile.resolve("prefs.json")), protector)
+                val restoreSettings = DesktopFolderSettings(FilePrefs(profile.resolve("prefs.json")), protector, MemoryFolderRevocationPersistence())
                 val restoreStore = store(profile, RecordingDownloader(), folderSettings = restoreSettings)
                 try {
                     assertEquals(DownloadsInitState.READY, restoreStore.awaitInitialized())
@@ -852,7 +852,7 @@ class DesktopFolderImportTest {
                     restoreStore.closeAndJoin()
                 }
 
-                val thirdSettings = DesktopFolderSettings(FilePrefs(profile.resolve("prefs.json")), protector)
+                val thirdSettings = DesktopFolderSettings(FilePrefs(profile.resolve("prefs.json")), protector, MemoryFolderRevocationPersistence())
                 val thirdStore = store(profile, RecordingDownloader(), folderSettings = thirdSettings)
                 try {
                     assertEquals(DownloadsInitState.READY, thirdStore.awaitInitialized())
@@ -1101,7 +1101,7 @@ class DesktopFolderImportTest {
             val prefsFile = profile.resolve("prefs.json")
             val prefs = FilePrefs(prefsFile)
             val protector = FakeProtector()
-            val settings = DesktopFolderSettings(prefs, protector)
+            val settings = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
             val downloader = RecordingDownloader()
             val store = store(profile, downloader, folderSettings = settings)
             try {
@@ -1143,7 +1143,7 @@ class DesktopFolderImportTest {
                 store.awaitIdle()
                 assertFalse(store.state.value.folder.networkFallback)
                 assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
-                val restarted = DesktopFolderSettings(FilePrefs(prefsFile), protector).load()
+                val restarted = DesktopFolderSettings(FilePrefs(prefsFile), protector, MemoryFolderRevocationPersistence()).load()
                 assertEquals(root.toRealPath(), restarted.root)
                 assertFalse(restarted.allowNetwork)
                 assertEquals(0, downloader.calls)
@@ -1167,7 +1167,7 @@ class DesktopFolderImportTest {
             val prefsFile = profile.resolve("prefs.json")
             val prefs = FilePrefs(prefsFile)
             val protector = FakeProtector()
-            val settings = DesktopFolderSettings(prefs, protector)
+            val settings = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
             val store = store(profile, RecordingDownloader(), folderSettings = settings)
             try {
                 assertEquals(DownloadsInitState.READY, store.awaitInitialized())
@@ -1193,7 +1193,7 @@ class DesktopFolderImportTest {
                 selectJob.join()
                 store.awaitIdle()
 
-                val persisted = DesktopFolderSettings(FilePrefs(prefsFile), protector).load()
+                val persisted = DesktopFolderSettings(FilePrefs(prefsFile), protector, MemoryFolderRevocationPersistence()).load()
                 assertEquals(rootB.toRealPath(), persisted.root)
                 assertFalse(persisted.allowNetwork)
                 assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
@@ -1217,7 +1217,7 @@ class DesktopFolderImportTest {
             val prefsFile = profile.resolve("prefs.json")
             val prefs = FilePrefs(prefsFile)
             val protector = FakeProtector()
-            val settings = DesktopFolderSettings(prefs, protector)
+            val settings = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence())
             val downloader = RecordingDownloader()
             val store = store(profile, downloader, folderSettings = settings)
             try {
@@ -1294,7 +1294,7 @@ class DesktopFolderImportTest {
         try {
             Files.write(root.resolve("slow.wav"), wavBytes("slow"))
             val prefs = FilePrefs(profile.resolve("prefs.json"))
-            val settings = DesktopFolderSettings(prefs, FakeProtector())
+            val settings = DesktopFolderSettings(prefs, FakeProtector(), MemoryFolderRevocationPersistence())
             assertTrue(settings.save(FolderConfig(root = root.toRealPath(), allowNetwork = false)))
             val canonicalRoot = root.toRealPath()
             val fs = FakeMusicFs(mapOf(canonicalRoot to linkedMapOf("slow.wav" to wavBytes("slow"))))
@@ -1308,7 +1308,7 @@ class DesktopFolderImportTest {
                     return fs.listDirectory(directory)
                 }
             }
-            val restoreSettings = DesktopFolderSettings(FilePrefs(profile.resolve("prefs.json")), FakeProtector())
+            val restoreSettings = DesktopFolderSettings(FilePrefs(profile.resolve("prefs.json")), FakeProtector(), MemoryFolderRevocationPersistence())
             val store = store(profile, RecordingDownloader(), scanner = scanner(gateFs), folderSettings = restoreSettings)
             try {
                 // Cache init reaches READY while the folder tree walk is still blocked.

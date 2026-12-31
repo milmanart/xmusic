@@ -743,7 +743,20 @@ class DesktopDownloads internal constructor(
                 if (!stillTarget) return@withFolderSettingsTurn
                 if (enabled) {
                     val saved = try {
-                        settings.save(FolderConfig(root = root, allowNetwork = true))
+                        settings.save(
+                            FolderConfig(root = root, allowNetwork = true),
+                            stillDesired = {
+                                // Last-moment gate inside the prefs write lock: if the user withdrew while this
+                                // grant was blocked behind DPAPI/disk I/O, never let stale "1" reach disk.
+                                synchronized(handleLock) {
+                                    val current = folderRoot
+                                    !closed && rootGeneration == gen && folderFallbackRevision == rev &&
+                                        folderFallbackRequested && !folderBlockedNoNetwork &&
+                                        folderStatus != FolderStatus.BLOCKED && current != null &&
+                                        FolderPathPolicy.samePath(current, root)
+                                }
+                            },
+                        )
                     } catch (t: Throwable) {
                         xlog("downloads: folder fallback grant failed (${t::class.simpleName})")
                         false
