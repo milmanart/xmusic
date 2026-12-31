@@ -1297,7 +1297,9 @@ fun App(
                         PairConfirmDialog(req) { approve ->
                             pairClient?.let { c ->
                                 appScope.launch {
-                                    c.respondPairConfirm(req.reqId, approve).onFailure { err ->
+                                    // Carry the exact pending request instance as the opaque identity so a delayed
+                                    // callback from an older account/session can never approve a reused req_id.
+                                    c.respondPairConfirm(req, approve).onFailure { err ->
                                         pushToast(connectErrorText(err, Lang.isRu), ToastKind.ERROR)
                                     }
                                 }

@@ -71,18 +71,12 @@ interface CredentialTransactionLockProvider {
     val credentialTransactionLock: Any
 }
 
-private val fallbackCredentialLocksGuard = Any()
-private val fallbackCredentialLocks = ArrayList<Pair<SecretStore, Any>>()
-
-/** Dedicated lock per store instance used only when the store does not expose its own shared transaction lock. */
-private fun fallbackCredentialLock(secrets: SecretStore): Any = platformLocked(fallbackCredentialLocksGuard) {
-    for ((store, lock) in fallbackCredentialLocks) {
-        if (store === secrets) return@platformLocked lock
-    }
-    val lock = Any()
-    fallbackCredentialLocks.add(secrets to lock)
-    lock
-}
+/**
+ * Lock per store instance used only when the store does not expose its own shared transaction lock. The store
+ * object itself is the identity monitor: clients sharing the exact store instance serialize on it by identity,
+ * while no process-wide registry retains discarded stores or clients (L3).
+ */
+private fun fallbackCredentialLock(secrets: SecretStore): Any = secrets
 
 class ConnectException(
     val code: String,
@@ -148,6 +142,8 @@ class ConnectClient(
         val deviceId: String,
         internal val gen: Long,
         internal val socket: DefaultClientWebSocketSession,
+        /** Sign-out generation captured when this ticket was published; see [isCurrent]. */
+        internal val epoch: Long,
     )
 
     /**
@@ -225,6 +221,21 @@ class ConnectClient(
     /** Optional diagnostic/test hook invoked after a staged credential write completed and the shared lock is free. */
     @Volatile
     var onStagedCredentialWritten: (() -> Unit)? = null
+    /** Optional diagnostic/test hook invoked before a destructive credential clear verifies ownership/clears. */
+    @Volatile
+    var onBeforeCredentialClear: (() -> Unit)? = null
+    /** Optional diagnostic/test hook invoked inside publish serialization before a publication attempt runs. */
+    @Volatile
+    var onPublishAdmissionForTest: ((SyncSession) -> Unit)? = null
+    /** Optional diagnostic/test hook invoked after a state.put reply and before applying its echo. */
+    @Volatile
+    var onBeforePublishedEchoForTest: ((SyncSession) -> Unit)? = null
+    /** Optional diagnostic/test hook invoked at the final RTC send admission boundary. */
+    @Volatile
+    var rtcSendAdmissionForTest: ((SyncSession) -> Unit)? = null
+    /** Optional diagnostic/test hook invoked after sign-out cancellation, before ticket/epoch invalidation. */
+    @Volatile
+    var onSignOutInvalidationAttempt: (() -> Unit)? = null
 
     private val lock = Mutex()
     /** Serializes credential storage transactions across clients sharing one endpoint/credential slot. */
@@ -268,12 +279,15 @@ class ConnectClient(
     private var closed = false
     private val closeLock = Any()
     private val lifecycleLock = Any()
-    private val syncSessionLock = Any()
+    /** Shared monitor guarding ticket publication/invalidation and sign-out epoch changes; see [withSessionOwnership]. */
+    private val sessionOwnershipLock = Any()
 
     // guarded by [lock]
     private var accountId: String? = null
     private var deviceId: String? = null
     private var deviceToken: String? = null
+    /** Exact durable active credential this client last restored or committed; guarded by [lock]. */
+    private var ownedCredential: String? = null
     private var googleSub: String? = null
     private var profileName: String? = null
     private var profileEmail: String? = null
@@ -440,6 +454,7 @@ class ConnectClient(
                 accountId = obj.str("account_id")
                 deviceId = obj.str("device_id")
                 googleSub = obj.str("google_sub")
+                ownedCredential = saved
             }
         }
     }
@@ -473,7 +488,7 @@ class ConnectClient(
     /** Closes the socket and stops reconnecting. The token stays, so a later [start] links again. */
     fun stop() {
         val snapshot: Triple<Job?, PendingAuth?, DefaultClientWebSocketSession?>? = platformLocked(lifecycleLock) {
-            platformLocked(syncSessionLock) { _syncSession.value = null }
+            platformLocked(sessionOwnershipLock) { _syncSession.value = null }
             if (!started.value) {
                 null
             } else {
@@ -520,7 +535,7 @@ class ConnectClient(
             }
         }
         // Non-suspend invalidation guard shared with ticket publication. Never resurrect after close.
-        platformLocked(syncSessionLock) { _syncSession.value = null }
+        platformLocked(sessionOwnershipLock) { _syncSession.value = null }
         if (!first) return
         val job: Job? = platformLocked(lifecycleLock) {
             started.value = false
@@ -710,26 +725,35 @@ class ConnectClient(
         code
     }
 
+    private suspend fun revokeRemote(deviceId: String) {
+        if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
+        rpc(buildJsonObject { put("t", "device.revoke"); put("device_id", deviceId) }, PAIR_TIMEOUT_MS)
+    }
+
     /** Unlinks one device; unlinking this device signs it out. */
     suspend fun revoke(deviceId: String) {
         runCatching {
             if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
-            rpc(buildJsonObject { put("t", "device.revoke"); put("device_id", deviceId) }, PAIR_TIMEOUT_MS)
-            if (deviceId == selfId()) clearCreds()
+            val selfBefore = selfId()
+            val ownership = if (deviceId == selfBefore) captureOwnedCredential() else CredentialOwnership.Unproven
+            revokeRemote(deviceId)
+            if (deviceId == selfBefore) clearCreds(ownership)
         }.onFailure { setError(it) }
     }
 
     /** Unlinks this device (`device.revoke` on itself) and forgets the token. */
     suspend fun signOut() {
-        // An explicit sign-out cancels any in-flight pairing/Google authentication and invalidates its epoch before
-        // any network work, so a broker response racing with this call can never commit credentials.
+        // An explicit sign-out cancels any in-flight pairing/Google authentication, invalidates its epoch and the
+        // live sync ticket before any network work, so a broker response racing with this call can never commit
+        // credentials or keep the old ticket current while device.revoke is outstanding.
         invalidateAuthGenerationForSignOut()
+        // Capture the durable credential this sign-out owns after cancelling in-flight auth, before network work.
+        val ownership = captureOwnedCredential()
         val me = selfId()
-        if (me != null) runCatching { revoke(me) }
-        // revoke(self) already cleared credentials when online; clear locally when offline or revoke failed.
-        runCatching { clearCreds() }
-        // An explicit unlink must not auto-link again on the next launch: the Google button stays.
-        prefs.put(KEY_MANUAL_UNLINK, "1")
+        if (me != null) runCatching { revokeRemote(me) }
+        // revokeRemote does not clear; clear locally only if this client still owns the durable credential. A stale
+        // retired client must never clear or mark preferences belonging to a newer client.
+        runCatching { clearCreds(ownership, markManualUnlink = true) }
     }
 
     /** Hands playback to [to] (`transfer`); the target starts playing when [play]. */
@@ -743,6 +767,7 @@ class ConnectClient(
     /** Deletes the Connect account and all server data after fresh Google re-auth bound to [challenge]. */
     suspend fun deleteAccount(idToken: String, challenge: String): Result<Unit> = runCatching {
         if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
+        val ownership = captureOwnedCredential()
         rpc(
             buildJsonObject {
                 put("t", "account.delete")
@@ -752,8 +777,7 @@ class ConnectClient(
             },
             AUTH_TIMEOUT_MS,
         )
-        clearCreds()
-        prefs.put(KEY_MANUAL_UNLINK, "1")
+        clearCreds(ownership, markManualUnlink = true)
     }
 
     /** Renames this device on the Connect account (`device.update`). */
@@ -764,13 +788,30 @@ class ConnectClient(
         rpc(buildJsonObject { put("t", "device.update"); put("name", clean) }, RPC_TIMEOUT_MS)
     }
 
-    /** Responds to an incoming 6-digit pairing confirmation prompt (`pair.approve`), scoped to its session ticket. */
-    suspend fun respondPairConfirm(reqId: String, approve: Boolean): Result<Unit> = runCatching {
+    /**
+     * Responds to an incoming 6-digit pairing confirmation prompt (`pair.approve`), scoped to its session ticket.
+     *
+     * The exact [PairConfirmRequest] instance received in `ConnectUi.pendingPairConfirm` is the opaque request
+     * identity: it must be carried from the dialog callback so a stale callback cannot consume or approve a newer
+     * request that happens to reuse the same `req_id` on another account/session.
+     */
+    suspend fun respondPairConfirm(request: PairConfirmRequest, approve: Boolean): Result<Unit> =
+        respondPairConfirmInternal(request.reqId, approve) { pending -> pending === request }
+
+    /** Compatibility overload matching by `req_id`; UI callers must use [respondPairConfirm] with the request. */
+    suspend fun respondPairConfirm(reqId: String, approve: Boolean): Result<Unit> =
+        respondPairConfirmInternal(reqId, approve) { pending -> pending?.reqId == reqId }
+
+    private suspend fun respondPairConfirmInternal(
+        reqId: String,
+        approve: Boolean,
+        matches: (PairConfirmRequest?) -> Boolean,
+    ): Result<Unit> = runCatching {
         var matched = false
         var ticket: SyncSession? = null
         lock.withLock {
             val pending = pendingPairConfirm
-            if (pending?.reqId == reqId) {
+            if (matches(pending)) {
                 matched = true
                 ticket = pendingPairConfirmSession
                 pendingPairConfirm = null
@@ -1019,6 +1060,27 @@ class ConnectClient(
     }
 
     /**
+     * Ticket-scoped RTC signalling: authorizes against [ticket] and sends only through that ticket's captured
+     * socket, never falling back to the current `session.value`. Throws `stale_session` when the ticket is no
+     * longer live before admission or immediately before the actual socket write.
+     */
+    suspend fun sendRtcScoped(
+        ticket: SyncSession,
+        t: String,
+        to: String,
+        sid: String,
+        extra: JsonObject = JsonObject(emptyMap()),
+    ) {
+        if (!isCurrent(ticket)) throw staleSession()
+        val payload = JsonObject(buildJsonObject { put("t", t); put("to", to); put("sid", sid) } + extra)
+        val text = payload.toString()
+        if (!isCurrent(ticket)) throw staleSession()
+        runCatching { rtcSendAdmissionForTest?.invoke(ticket) }
+        if (!isCurrent(ticket)) throw staleSession()
+        sendOnSocket(ticket.socket, text)
+    }
+
+    /**
      * Uploads one batch of local analytics events to the broker's per-account storage so the owner (and the
      * assistant, with the owner's consent) can inspect model/action diagnostics without manual export.
      */
@@ -1203,8 +1265,19 @@ class ConnectClient(
             onResult?.invoke(false)
             return
         }
+        // Capture the originating session ticket before launching; both attempts and the echo stay pinned to it.
+        val ticket = syncSession.value
+        if (ticket == null) {
+            onResult?.invoke(false)
+            return
+        }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val ok = runCatching { publishLock.withLock { publishNow(patch, queue, actionTs, forceLastAction) } }
+            val ok = runCatching {
+                publishLock.withLock {
+                    runCatching { onPublishAdmissionForTest?.invoke(ticket) }
+                    publishNow(ticket, patch, queue, actionTs, forceLastAction)
+                }
+            }
                 .onFailure {
                     if (it is ConnectException && it.code != "offline" && it.code != "disconnected") {
                         log("state.put failed (${it.code})")
@@ -1391,15 +1464,20 @@ class ConnectClient(
                 if (e.code == 4001 || e.code == 4002) {
                     // Only the authenticated owner of the persisted credential may delete it. An uncommitted
                     // replacement auth (pair/Google/token) closing during hello/time must leave the old login intact.
-                    val ownsCredential = withLock {
-                        signOutEpoch == snapshot.epoch && when {
+                    var ownsCredential = false
+                    val ownership = withLock {
+                        ownsCredential = signOutEpoch == snapshot.epoch && when {
                             auth == null -> snapshot.token != null && deviceToken == snapshot.token
                             else -> auth.committed && deviceToken != null && deviceToken == auth.committedToken
                         }
+                        if (!ownsCredential) CredentialOwnership.Unproven
+                        else if (deviceToken != null) ownedCredential?.let { CredentialOwnership.Owned(it) }
+                            ?: CredentialOwnership.Unproven
+                        else CredentialOwnership.Owned(null)
                     }
                     if (ownsCredential) {
                         log("device removed or account deleted")
-                        runCatching { clearCreds() }
+                        if (ownership is CredentialOwnership.Owned) runCatching { clearCreds(ownership) }
                         fatal = true
                     } else {
                         log("uncommitted replacement session closed (${e.code})")
@@ -1417,12 +1495,17 @@ class ConnectClient(
                 failAuth(auth, e)
                 // Only a rejected saved credential invalidates it; a failed explicit replacement preserves the
                 // previous valid login (and its stored credential).
-                if (e.code == "bad_token" && auth == null && withLock {
-                        signOutEpoch == snapshot.epoch && snapshot.token != null && deviceToken == snapshot.token
+                if (e.code == "bad_token" && auth == null) {
+                    var matched = false
+                    val ownership = withLock {
+                        matched = signOutEpoch == snapshot.epoch && snapshot.token != null && deviceToken == snapshot.token
+                        if (!matched) CredentialOwnership.Unproven
+                        else ownedCredential?.let { CredentialOwnership.Owned(it) } ?: CredentialOwnership.Unproven
                     }
-                ) {
-                    runCatching { clearCreds() }
-                    fatal = true
+                    if (matched) {
+                        if (ownership is CredentialOwnership.Owned) runCatching { clearCreds(ownership) }
+                        fatal = true
+                    }
                 }
             } catch (e: Throwable) {
                 if (withLock { signOutEpoch == snapshot.epoch } && started.value) {
@@ -1647,7 +1730,7 @@ class ConnectClient(
     private fun pushSessionCurrentLocked(pushes: SessionPushes): Boolean =
         signOutEpoch == pushes.epoch && sessionGen == pushes.gen && session.value === pushes.socket &&
             started.value && !closed && socketOpen(pushes.socket) &&
-            platformLocked(syncSessionLock) {
+            platformLocked(sessionOwnershipLock) {
                 val ticket = _syncSession.value
                 ticket != null && ticket.gen == pushes.gen && ticket.socket === pushes.socket
             }
@@ -1692,7 +1775,7 @@ class ConnectClient(
             "pair.confirm" -> {
                 val reqId = msg.str("req_id") ?: return
                 val dev = msg["device"] as? JsonObject
-                val ticket = platformLocked(syncSessionLock) {
+                val ticket = platformLocked(sessionOwnershipLock) {
                     val cur = _syncSession.value
                     if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
                 } ?: return
@@ -1727,7 +1810,7 @@ class ConnectClient(
                 // Capture the reader's exact ticket (matching this socket/generation) and handler; never infer the
                 // push's owner at callback execution. The session-owned pump executes it in FIFO order.
                 val scopedHandler = onSessionPrefsState
-                val ticket = platformLocked(syncSessionLock) {
+                val ticket = platformLocked(sessionOwnershipLock) {
                     val cur = _syncSession.value
                     if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
                 }
@@ -1874,6 +1957,17 @@ class ConnectClient(
         if (pushes != null) mutateIfSession(pushes, apply) else mutate(apply)
     }
 
+    /** Applies a `stale_rev` state payload only while its originating ticket is still current. */
+    private suspend fun applyStateObjectForTicket(ticket: SyncSession, obj: JsonObject): Boolean {
+        val st = parseState(obj) ?: return false
+        return lock.withLock {
+            if (!isCurrent(ticket)) return@withLock false
+            applyStateLocked(st, force = false)
+            _ui.value = snapshotUi()
+            true
+        }
+    }
+
     private suspend fun applyQueueObject(obj: JsonObject, pushes: SessionPushes? = null) {
         val q = parseQueue(obj) ?: return
         val apply = {
@@ -1893,23 +1987,31 @@ class ConnectClient(
         }
     }
 
-    /** Our own `state.put` echo: the broker answers with the new `rev` instead of pushing to us. */
-    private suspend fun applyPublished(patch: JsonObject, queue: RemoteQueue?, rev: Int?) = mutate {
-        val cur = _state.value
-        val merged = JsonObject(
-            cur.toJson() + patch + buildJsonObject {
-                put("rev", rev ?: cur.rev)
-                put("active_device_id", deviceId)
-                put("server_ts", serverNowMs())
-            },
-        )
-        _state.value = runCatching { json.decodeFromJsonElement(RemoteState.serializer(), merged) }
-            .getOrDefault(cur)
-        if (queue != null) _queue.value = queue.copy(ver = maxOf(_queue.value.ver + 1, 1))
-    }
+    /**
+     * Our own `state.put` echo: the broker answers with the new `rev` instead of pushing to us. The echo is only
+     * applied while the originating ticket is still current under the state lock, so a delayed A reply can never
+     * mutate B's reset state after account replacement.
+     */
+    private suspend fun applyPublished(ticket: SyncSession, patch: JsonObject, queue: RemoteQueue?, rev: Int?): Boolean =
+        lock.withLock {
+            if (!isCurrent(ticket)) return@withLock false
+            val cur = _state.value
+            val merged = JsonObject(
+                cur.toJson() + patch + buildJsonObject {
+                    put("rev", rev ?: cur.rev)
+                    put("active_device_id", deviceId)
+                    put("server_ts", serverNowMs())
+                },
+            )
+            _state.value = runCatching { json.decodeFromJsonElement(RemoteState.serializer(), merged) }
+                .getOrDefault(cur)
+            if (queue != null) _queue.value = queue.copy(ver = maxOf(_queue.value.ver + 1, 1))
+            _ui.value = snapshotUi()
+            true
+        }
 
     private fun callbackAuthorization(pushes: SessionPushes): CallbackAuthorization {
-        val ticket = platformLocked(syncSessionLock) {
+        val ticket = platformLocked(sessionOwnershipLock) {
             val cur = _syncSession.value
             if (cur != null && cur.gen == pushes.gen && cur.socket === pushes.socket) cur else null
         }
@@ -1919,13 +2021,15 @@ class ConnectClient(
     /** True only while [auth] still identifies this exact live session ticket, generation, socket and sign-out epoch. */
     fun isCallbackAuthorized(auth: CallbackAuthorization): Boolean {
         if (auth.owner !== this) return false
-        val ticket = auth.ticket ?: return false
-        if (!isCurrent(ticket)) return false
-        if (signOutEpoch != auth.epoch) return false
-        if (sessionGen != auth.gen) return false
-        if (session.value !== auth.socket) return false
-        if (!socketOpen(auth.socket)) return false
-        return platformLocked(syncSessionLock) { _syncSession.value === ticket }
+        return platformLocked(sessionOwnershipLock) {
+            val ticket = auth.ticket ?: return@platformLocked false
+            if (!isCurrent(ticket)) return@platformLocked false
+            if (signOutEpoch != auth.epoch) return@platformLocked false
+            if (sessionGen != auth.gen) return@platformLocked false
+            if (session.value !== auth.socket) return@platformLocked false
+            if (!socketOpen(auth.socket)) return@platformLocked false
+            _syncSession.value === ticket
+        }
     }
 
     private suspend fun execCmd(msg: JsonObject, pushes: SessionPushes) {
@@ -2139,14 +2243,19 @@ class ConnectClient(
     }
 
     private suspend fun publishNow(
+        ticket: SyncSession,
         patch: JsonObject,
         queue: RemoteQueue?,
         actionTs: Long? = null,
         forceLastAction: Boolean = false,
     ): Boolean {
+        if (!isCurrent(ticket)) return false
         repeat(2) { attempt ->
             try {
-                val baseRev = withLock { _state.value.rev }
+                val baseRev = lock.withLock {
+                    if (!isCurrent(ticket)) return@withLock null
+                    _state.value.rev
+                } ?: return false
                 val res = rpc(
                     buildJsonObject {
                         put("t", "state.put")
@@ -2158,16 +2267,22 @@ class ConnectClient(
                         if (actionTs != null) put("action_ts", actionTs)
                         if (forceLastAction) put("force_last_action", true)
                     },
+                    expectedSession = ticket,
                 )
-                applyPublished(patch, queue, res.int("rev"))
-                return true
+                runCatching { onBeforePublishedEchoForTest?.invoke(ticket) }
+                return applyPublished(ticket, patch, queue, res.int("rev"))
             } catch (e: ConnectException) {
+                if (e.code == "stale_session") return false
                 if (e.code == "stale_rev" && attempt == 0) {
-                    (e.payload?.get("state") as? JsonObject)?.let { applyStateObject(it) }
-                    val curActive = _state.value.activeDeviceId
-                    val me = selfId()
-                    val claimingPlay = (patch["is_playing"] as? JsonPrimitive)?.booleanOrNull == true
-                    val mayRetry = curActive == null || curActive == me || (!_state.value.isPlaying && claimingPlay)
+                    val stateObj = e.payload?.get("state") as? JsonObject
+                    if (stateObj != null && !applyStateObjectForTicket(ticket, stateObj)) return false
+                    val mayRetry = lock.withLock {
+                        if (!isCurrent(ticket)) return@withLock false
+                        val curActive = _state.value.activeDeviceId
+                        val me = deviceId
+                        val claimingPlay = (patch["is_playing"] as? JsonPrimitive)?.booleanOrNull == true
+                        curActive == null || curActive == me || (!_state.value.isPlaying && claimingPlay)
+                    }
                     if (!mayRetry) return false
                 } else {
                     throw e
@@ -2179,7 +2294,12 @@ class ConnectClient(
 
     private suspend fun send(obj: JsonObject) {
         val s = session.value ?: throw ConnectException("offline", "not connected")
-        s.send(Frame.Text(obj.toString()))
+        sendOnSocket(s, obj.toString())
+    }
+
+    /** Single socket write path shared by unscoped sends and ticket-scoped RTC delivery. */
+    private suspend fun sendOnSocket(socket: DefaultClientWebSocketSession, text: String) {
+        socket.send(Frame.Text(text))
     }
 
     private suspend fun teardown(sessionGen: Long) {
@@ -2194,6 +2314,53 @@ class ConnectClient(
     }
 
     // ---- credentials ---------------------------------------------------------------------------------------------
+
+    /** Expected durable credential ownership captured under [lock] before a potentially suspending operation. */
+    private sealed interface CredentialOwnership {
+        /** This client owns exactly [active] (null means it legitimately owns absence/has no credential). */
+        data class Owned(val active: String?) : CredentialOwnership
+        /** Ownership could not be proven, so destructive clearing must be skipped. */
+        data object Unproven : CredentialOwnership
+    }
+
+    private suspend fun captureOwnedCredential(): CredentialOwnership = lock.withLock {
+        if (deviceToken != null) {
+            ownedCredential?.let { CredentialOwnership.Owned(it) } ?: CredentialOwnership.Unproven
+        } else {
+            CredentialOwnership.Owned(null)
+        }
+    }
+
+    /**
+     * Reads the active durable credential under [credentialLock] for ownership comparison. Returns null when the
+     * store cannot be read (ownership is unprovable); missing/tombstoned values map to [CredentialOwnership.Owned]
+     * with `active == null`.
+     */
+    private fun storedActiveCredentialForOwnership(): CredentialOwnership? {
+        val read = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
+        return when (read) {
+            SecretReadResult.Missing -> CredentialOwnership.Owned(null)
+            is SecretReadResult.Unreadable -> {
+                val err = read.error ?: IllegalStateException("secret read failed")
+                log("secret ownership read failed (${err::class.simpleName ?: "error"})")
+                notifySecretStoreFailure("read", err)
+                null
+            }
+            is SecretReadResult.Present -> when (val active = activeCredentialFromStored(read.value)) {
+                SecretReadResult.Missing -> CredentialOwnership.Owned(null)
+                is SecretReadResult.Unreadable -> {
+                    val err = active.error ?: IllegalStateException("staged credential malformed")
+                    log("secret ownership read failed (${err::class.simpleName ?: "error"})")
+                    notifySecretStoreFailure("read", err)
+                    null
+                }
+                is SecretReadResult.Present -> {
+                    val value = active.value
+                    CredentialOwnership.Owned(if (isSecretStoreTombstone(value)) null else value)
+                }
+            }
+        }
+    }
 
     private fun evaluateTerminalLocked(
         attempt: AttemptSnapshot,
@@ -2368,6 +2535,7 @@ class ConnectClient(
                                                         // Promotion to the active slot shares the cancellation decision lock: a
                                                         // cancellation can only win before staging or after this promotion commits.
                                                         secrets.put(payload)
+                                                        ownedCredential = payload
                                                         val finalAccount = welcome.account ?: account ?: accountId
                                                         val finalDevice = welcome.device ?: device ?: deviceId
                                                         val ownershipChanged = finalAccount != accountId
@@ -2531,7 +2699,10 @@ class ConnectClient(
     private fun rollbackAuthenticationLocked(previousSecret: String?, preservePrevious: Boolean) {
         if (preservePrevious && previousSecret != null && !isSecretStoreTombstone(previousSecret)) {
             val putOk = runCatching { secrets.put(previousSecret) }.isSuccess
-            if (putOk) return
+            if (putOk) {
+                ownedCredential = previousSecret
+                return
+            }
             when (val current = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }) {
                 SecretReadResult.Missing -> Unit
                 is SecretReadResult.Unreadable -> {
@@ -2541,7 +2712,10 @@ class ConnectClient(
                     return
                 }
                 is SecretReadResult.Present -> when (val active = activeCredentialFromStored(current.value)) {
-                    is SecretReadResult.Present -> if (active.value == previousSecret) return
+                    is SecretReadResult.Present -> if (active.value == previousSecret) {
+                        ownedCredential = previousSecret
+                        return
+                    }
                     is SecretReadResult.Unreadable -> {
                         log("secret rollback read failed (malformed)")
                         return
@@ -2584,6 +2758,7 @@ class ConnectClient(
         accountId = null
         deviceId = null
         deviceToken = null
+        ownedCredential = null
         googleSub = null
         connected = false
         ready = false
@@ -2651,17 +2826,50 @@ class ConnectClient(
 
     private suspend fun invalidateAuthGenerationForSignOut() {
         cancelPendingAuth("signed_out", "Signed out")
-        lock.withLock { bumpSignOutEpochLocked() }
+        runCatching { onSignOutInvalidationAttempt?.invoke() }
+        lock.withLock {
+            // Ticket invalidation and epoch advance share the ownership monitor, so a session-ownership block either
+            // completes before sign-out is observed or sees the old ticket/epoch invalid immediately afterwards.
+            platformLocked(sessionOwnershipLock) {
+                bumpSignOutEpochLocked()
+                _syncSession.value = null
+            }
+        }
     }
 
-    private suspend fun clearCreds() {
-        cancelPendingAuth("signed_out", "Signed out")
-        // Clear any ticket before credentials are removed.
-        invalidateSyncSession()
+    /**
+     * Destructive local sign-out. Verifies under the shared [credentialLock] that the durable active credential is
+     * still exactly the one this client owns before clearing storage, writing sign-out markers or mutating shared
+     * preferences. Returns false without touching shared state when ownership is stale/unprovable.
+     */
+    private suspend fun clearCreds(
+        ownership: CredentialOwnership,
+        markManualUnlink: Boolean = false,
+    ): Boolean {
+        if (ownership !is CredentialOwnership.Owned) return false
+        val expectedActive = ownership.active
+        var applied = false
         var closedSession: DefaultClientWebSocketSession? = null
         lock.withLock {
+            runCatching { onBeforeCredentialClear?.invoke() }
             platformLocked(credentialLock) {
-                bumpSignOutEpochLocked()
+                val stored = storedActiveCredentialForOwnership()
+                if (stored !is CredentialOwnership.Owned) {
+                    log("credential clear skipped: stored credential unreadable")
+                    return@platformLocked
+                }
+                if (stored.active != expectedActive) {
+                    log("credential clear skipped: durable credential belongs to a newer owner")
+                    return@platformLocked
+                }
+                // Ownership proven under the shared credential lock: cancel this client's auth, advance the epoch and
+                // invalidate its live ticket atomically under the ownership monitor before clearing credentials.
+                cancelPendingAuth("signed_out", "Signed out")
+                platformLocked(sessionOwnershipLock) {
+                    bumpSignOutEpochLocked()
+                    _syncSession.value = null
+                }
+                applied = true
                 val hadPendingSignOutMarker = signOutPending || prefs.get(signOutPendingKey) == "1"
                 // Durable sign-out: if the store cannot delete the persisted token, remember a pending sign-out and
                 // proactively tombstone the blob so a restart can never restore the old credential.
@@ -2676,17 +2884,20 @@ class ConnectClient(
                 }
                 runCatching { prefs.put(KEY_PROFILE_NAME, null) }
                 runCatching { prefs.put(KEY_PROFILE_EMAIL, null) }
+                // An explicit unlink must not auto-link again on the next launch: the Google button stays. This pref is
+                // only written while ownership was just proven, under the same lock as the credential deletion.
+                if (markManualUnlink) runCatching { prefs.put(KEY_MANUAL_UNLINK, "1") }
                 // Do not bump sessionGen mid-session: runSession/teardown own that generation for pending RPC cleanup.
                 signOutPending = !cleared || !markerCleared
                 clearCredentialFieldsLocked()
-                // Invalidate under the state lock so an in-flight welcome commit cannot publish a ticket after sign-out.
-                invalidateSyncSession()
                 _ui.value = snapshotUi()
                 closedSession = session.value
             }
         }
+        if (!applied) return false
         takeoverPending.welcomeApplied()
         runCatching { closedSession?.close(CloseReason(CloseReason.Codes.NORMAL, "signed out")) }
+        return true
     }
 
     private suspend fun selfId(): String? = withLock { deviceId }
@@ -2695,20 +2906,35 @@ class ConnectClient(
 
     /**
      * True only while [s] is the exact reference ticket of the live, authenticated, linked and ready session:
-     * reference equality, socket equality, generation, open socket, started, ready, linked and matching IDs.
+     * reference equality, socket equality, generation, sign-out epoch, open socket, started, ready, linked and
+     * matching IDs. The entire check is atomic with respect to ticket publication/invalidation and sign-out epoch
+     * changes via [sessionOwnershipLock]; it never acquires the suspension [lock].
      */
-    fun isCurrent(s: SyncSession): Boolean {
-        if (platformLocked(syncSessionLock) { _syncSession.value !== s }) return false
-        if (closed) return false
-        if (session.value !== s.socket) return false
-        if (sessionGen != s.gen) return false
-        if (!socketOpen(s.socket)) return false
-        if (!started.value) return false
+    fun isCurrent(s: SyncSession): Boolean = platformLocked(sessionOwnershipLock) {
+        if (_syncSession.value !== s) return@platformLocked false
+        if (closed) return@platformLocked false
+        if (signOutEpoch != s.epoch) return@platformLocked false
+        if (session.value !== s.socket) return@platformLocked false
+        if (sessionGen != s.gen) return@platformLocked false
+        if (!socketOpen(s.socket)) return@platformLocked false
+        if (!started.value) return@platformLocked false
         val ui = _ui.value
-        if (!ui.connected || !ui.ready || !ui.linked) return false
-        if (ui.accountId != s.accountId || ui.deviceId != s.deviceId) return false
-        return s.accountId.isNotBlank() && s.deviceId.isNotBlank()
+        if (!ui.connected || !ui.ready || !ui.linked) return@platformLocked false
+        if (ui.accountId != s.accountId || ui.deviceId != s.deviceId) return@platformLocked false
+        s.accountId.isNotBlank() && s.deviceId.isNotBlank()
     }
+
+    /**
+     * Runs [block] while holding the monitor shared by all ticket publication/invalidation and sign-out epoch
+     * mutations. A final [isCurrent] check plus a durable commit inside [block] therefore cannot race sign-out or
+     * ticket invalidation. [block] may call [isCurrent] (the monitor is reentrant) and must not acquire other
+     * ConnectClient locks or suspend.
+     */
+    fun <T> withSessionOwnership(ticket: SyncSession, block: () -> T): T =
+        platformLocked(sessionOwnershipLock) {
+            // The ticket is carried for the caller's guard; ownership is decided by isCurrent(ticket) inside block.
+            block()
+        }
 
     private fun socketOpen(socket: DefaultClientWebSocketSession): Boolean =
         runCatching { socket.isActive && !socket.closeReason.isCompleted }.getOrDefault(false)
@@ -2725,23 +2951,25 @@ class ConnectClient(
         expectedEpoch: Long? = null,
     ) {
         if (account.isNullOrBlank() || device.isNullOrBlank()) return
-        platformLocked(syncSessionLock) {
+        platformLocked(sessionOwnershipLock) {
             val ui = _ui.value
-            val epochOk = expectedEpoch == null || signOutEpoch == expectedEpoch
+            // Capture the sign-out epoch under the ownership monitor at publication time.
+            val epoch = signOutEpoch
+            val epochOk = expectedEpoch == null || epoch == expectedEpoch
             val valid = epochOk && !closed && started.value && sessionGen == gen && session.value === socket &&
                 socketOpen(socket) && ui.ready && ui.linked && ui.accountId == account && ui.deviceId == device
-            if (valid) _syncSession.value = SyncSession(account, device, gen, socket)
+            if (valid) _syncSession.value = SyncSession(account, device, gen, socket, epoch)
         }
     }
 
     private fun invalidateSyncSession() {
-        platformLocked(syncSessionLock) {
+        platformLocked(sessionOwnershipLock) {
             if (_syncSession.value != null) _syncSession.value = null
         }
     }
 
     private fun clearSyncSessionFor(gen: Long, socket: DefaultClientWebSocketSession) {
-        platformLocked(syncSessionLock) {
+        platformLocked(sessionOwnershipLock) {
             val cur = _syncSession.value
             if (cur != null && cur.gen == gen && cur.socket === socket) _syncSession.value = null
         }
