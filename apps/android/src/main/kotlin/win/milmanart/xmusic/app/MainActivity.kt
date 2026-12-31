@@ -149,6 +149,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
         val app = application as XMusicApp
+        // Debug-only WebView cookie probe: run the probe without bringing up the full app UI/connect/Google flows.
+        if (BuildConfig.DEV_EXTRAS) {
+            intent?.getStringExtra("cookie_cleanup_probe")?.takeIf { it.isNotBlank() }?.let { mode ->
+                app.debugWebViewCookieCleanupProbe(mode)
+                setContent { }
+                return
+            }
+        }
         // Dev builds only: an intent extra points the app at the local broker (`ws://10.0.2.2:8095/v1/ws`).
         // The cleartext rule for 10.0.2.2 comes from androidApp/debug-net (or dev-ca), not from here.
         if (BuildConfig.DEV_EXTRAS) {
@@ -177,9 +185,6 @@ class MainActivity : ComponentActivity() {
         // The code is never logged; only the outcome is.
         if (BuildConfig.DEV_EXTRAS) {
             intent?.getStringExtra("solver_probe")?.takeIf { it.isNotBlank() }?.let { app.debugSolverProbe(it) }
-            intent?.getStringExtra("cookie_cleanup_probe")?.takeIf { it.isNotBlank() }?.let {
-                app.debugWebViewCookieCleanupProbe(it)
-            }
             intent?.getStringExtra("connect_pair")?.takeIf { it.isNotBlank() }?.let { code ->
                 lifecycleScope.launch {
                     val r = app.connect.pair(code)

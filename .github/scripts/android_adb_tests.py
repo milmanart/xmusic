@@ -172,6 +172,12 @@ class AdbTester:
         exact_component = re.compile(r"(?:^|\s)win\.milmanart\.xmusic/\.app\.MainActivity(?:[\s}]|$)")
         return any(exact_component.search(line) for line in resumed)
 
+    @staticmethod
+    def _system_gms_overlay(resumed: list[str]) -> bool:
+        return any(
+            "com.google.android.gms" in line or "com.google.android.gsf" in line for line in resumed
+        )
+
     def launch(self) -> None:
         self.log("Launching MainActivity")
         self.run("logcat", "-c", check=False)
@@ -186,6 +192,18 @@ class AdbTester:
             resumed = self._resumed_lines(dump)
             if self._main_activity_resumed(resumed):
                 break
+            if self._system_gms_overlay(resumed):
+                # A cold google_apis emulator can raise the GMS sign-in overlay over a freshly started app.
+                # Dismiss it and bring MainActivity back instead of failing the smoke run.
+                self.log("System Google overlay during launch; dismissing and restoring xMusic")
+                self.shell("input", "keyevent", "4", check=False)
+                time.sleep(1.0)
+                dump = self.shell("dumpsys", "activity", "activities", check=False)
+                resumed = self._resumed_lines(dump)
+                if self._main_activity_resumed(resumed):
+                    break
+                self.shell("am", "force-stop", "com.google.android.gms", check=False)
+                self.shell("am", "start", "-n", ACTIVITY, timeout=60, check=False)
             time.sleep(1.5)
         else:
             raise RuntimeError(f"MainActivity did not become the resumed activity: {resumed[:5]}")
