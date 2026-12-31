@@ -279,11 +279,27 @@ internal class YouTubeSessionPersistence(
         val marker = markerStore()
         if (marker == null) return !recoveryMarkerLatched && pendingRecoverySnapshot == null
         val cleared = runCatching { marker.clearRawMarker() }.getOrDefault(false)
-        if (!cleared) return false
-        if (runCatching { marker.readRawMarker() != null }.getOrDefault(true)) return false
+        if (!cleared) {
+            restoreRecoveryEvidenceAfterFailedClear(marker)
+            return false
+        }
+        if (runCatching { marker.readRawMarker() != null }.getOrDefault(true)) {
+            restoreRecoveryEvidenceAfterFailedClear(marker)
+            return false
+        }
         pendingRecoverySnapshot = null
         recoveryMarkerLatched = false
         return true
+    }
+
+    /**
+     * A failed marker removal may have deleted the evidence from the backing store's RAM map. Put the evidence back
+     * before any intermediate commit can flush the isolated preferences file without its recovery marker.
+     */
+    private fun restoreRecoveryEvidenceAfterFailedClear(marker: SecretRecoveryMarker) {
+        val snapshot = pendingRecoverySnapshot ?: RecoverySnapshot.Unknown
+        recoveryMarkerLatched = true
+        runCatching { marker.writeRawMarker(encodeRecoverySnapshot(snapshot)) }
     }
 
     private fun resolveRecoveryMarker(): Boolean {

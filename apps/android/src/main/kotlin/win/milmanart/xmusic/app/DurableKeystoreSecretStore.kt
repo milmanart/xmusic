@@ -165,7 +165,16 @@ class DurableKeystoreSecretStore internal constructor(
     override fun clearRawMarker(): Boolean {
         val key = recoveryMarkerKey ?: return true
         return synchronized(lock) {
-            runCatching { prefs.commitRemove(key) && prefs.getString(key) == null }.getOrDefault(false)
+            val previous = runCatching { prefs.getString(key) }.getOrNull()
+            val cleared = runCatching {
+                prefs.commitRemove(key) && prefs.getString(key) == null
+            }.getOrDefault(false)
+            if (!cleared && previous != null) {
+                // SharedPreferences can update RAM before a commit reports failure. Restore the recovery evidence
+                // so a later whole-map write cannot flush a rejected credential without its marker.
+                runCatching { prefs.commitPut(key, previous) }
+            }
+            cleared
         }
     }
 

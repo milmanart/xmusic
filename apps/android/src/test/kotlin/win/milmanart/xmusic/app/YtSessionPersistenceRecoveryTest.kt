@@ -60,6 +60,7 @@ class YtSessionPersistenceRecoveryTest {
         var failCommitPut = false
         var failCommitRemove = false
         var failCommitPutWhen: ((String, String) -> Boolean)? = null
+        var failCommitRemoveWhen: ((String) -> Boolean)? = null
         var onFailedCommitPut: (() -> Unit)? = null
         var onFailedCommitRemove: (() -> Unit)? = null
         var afterCommitPut: ((String, String) -> Unit)? = null
@@ -79,8 +80,9 @@ class YtSessionPersistenceRecoveryTest {
 
         override fun commitRemove(key: String): Boolean {
             ram.remove(key)
-            if (failCommitPut || failCommitRemove) {
-                if (failCommitRemove) onFailedCommitRemove?.invoke() else onFailedCommitPut?.invoke()
+            val failRemove = failCommitRemove || failCommitRemoveWhen?.invoke(key) == true
+            if (failCommitPut || failRemove) {
+                if (failRemove) onFailedCommitRemove?.invoke() else onFailedCommitPut?.invoke()
                 return false
             }
             flushWholeMap()
@@ -523,10 +525,11 @@ class YtSessionPersistenceRecoveryTest {
     fun failedPendingMarkerFinalizationKeepsRejectedLoginUnavailableAfterUnrelatedSettingsFlush() {
         val prefs = DiskRamPrefs(mapOf(PREF_YOUTUBE_CLEAR_PENDING to "1"))
         val secure = DiskRamSecurePrefs()
+        val legacy = DiskRamSecurePrefs()
         val key = aesKey()
         val persistence = YouTubeSessionPersistence(
             prefs,
-            DurableKeystoreSecretStore(secure, "yt_cookie", { key }),
+            youTubeCookieSecretStore(secure, legacy) { key },
         )
         var failuresArmed = false
         secure.afterCommitPut = { keyName, _ ->
@@ -557,16 +560,71 @@ class YtSessionPersistenceRecoveryTest {
         // Reconstruct both files: durable recovery evidence must still invalidate rejected B.
         val restartedPrefs = prefs.restartedFromDisk()
         val restartedSecure = secure.restartedFromDisk()
+        val restartedLegacy = legacy.restartedFromDisk()
         assertNull(restartedPrefs.get(PREF_YOUTUBE_CLEAR_PENDING))
         val restarted = YouTubeSessionPersistence(
             restartedPrefs,
-            DurableKeystoreSecretStore(restartedSecure, "yt_cookie", { key }),
+            youTubeCookieSecretStore(restartedSecure, restartedLegacy) { key },
         )
         assertNull(restarted.restore(), "rejected B must remain unavailable after restart")
         assertNull(restarted.current())
         assertFalse(restarted.recoveryRequired)
         assertNull(restartedSecure.diskValue("yt_cookie"))
         assertNull(restartedSecure.diskValue(YT_COOKIE_RECOVERY_MARKER_KEY))
+        assertNull(restartedLegacy.diskValue("yt_cookie"))
+    }
+
+    @Test
+    fun failedRecoveryEvidenceRemovalWithLegacyTombstoneCommitNeverExposesRejectedLogin() {
+        val prefs = DiskRamPrefs(mapOf(PREF_YOUTUBE_CLEAR_PENDING to "1"))
+        val secure = DiskRamSecurePrefs()
+        val legacy = DiskRamSecurePrefs()
+        val key = aesKey()
+        val store = youTubeCookieSecretStore(secure, legacy) { key }
+        val persistence = YouTubeSessionPersistence(prefs, store)
+        var failuresArmed = false
+        secure.afterCommitPut = { keyName, _ ->
+            if (keyName == YT_COOKIE_PREF_KEY && !failuresArmed) {
+                failuresArmed = true
+                // Ordinary pending-marker removal is allowed to succeed. Recovery-marker removal fails after RAM
+                // deletion; the migration tombstone still commits, while cookie deletion and tombstoning fail.
+                secure.failCommitRemoveWhen = { removedKey ->
+                    removedKey == YT_COOKIE_RECOVERY_MARKER_KEY || removedKey == YT_COOKIE_PREF_KEY
+                }
+                secure.failCommitPutWhen = { putKey, _ -> putKey == YT_COOKIE_PREF_KEY }
+            }
+        }
+
+        assertFalse(persistence.save(cookieB), "login B must fail when recovery evidence cannot be finalized")
+        assertTrue(failuresArmed, "replacement B reached its commit before recovery finalization failed")
+        assertTrue(persistence.recoveryRequired)
+        assertNull(persistence.current())
+        assertNull(prefs.diskValue(PREF_YOUTUBE_CLEAR_PENDING), "ordinary pending marker removal succeeded")
+        assertEquals(
+            "1",
+            secure.diskValue(YT_COOKIE_LEGACY_MIGRATED_KEY),
+            "legacy-import preference committed before cookie deletion failed",
+        )
+        assertNotNull(
+            secure.diskValue(YT_COOKIE_RECOVERY_MARKER_KEY),
+            "failed recovery-evidence removal must not leave rejected B without durable evidence",
+        )
+        assertNotNull(secure.diskValue(YT_COOKIE_PREF_KEY), "rejected B may remain on disk only behind evidence")
+
+        // Reconstruct both preference files from disk: the durable recovery marker must invalidate rejected B.
+        val restartedPrefs = prefs.restartedFromDisk()
+        val restartedYt = secure.restartedFromDisk()
+        val restartedLegacy = legacy.restartedFromDisk()
+        val restarted = YouTubeSessionPersistence(
+            restartedPrefs,
+            youTubeCookieSecretStore(restartedYt, restartedLegacy) { key },
+        )
+        assertNull(restarted.restore(), "rejected B must remain unavailable after restart")
+        assertNull(restarted.current())
+        assertFalse(restarted.recoveryRequired)
+        assertNull(restartedYt.diskValue(YT_COOKIE_PREF_KEY))
+        assertNull(restartedYt.diskValue(YT_COOKIE_RECOVERY_MARKER_KEY))
+        assertNull(restartedLegacy.diskValue(YT_COOKIE_PREF_KEY))
     }
 
     @Test
