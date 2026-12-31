@@ -108,6 +108,8 @@ class DesktopConnectTest {
         @Volatile var blockPutNumber: Int? = null
         /** Absolute put call number (1-based) whose write persists and then throws (failed commit after memory update). */
         @Volatile var failPutAfterWriteNumber: Int? = null
+        /** Absolute put call number (1-based) after whose write subsequent reads fail, simulating post-write I/O loss. */
+        @Volatile var failGetAfterPutNumber: Int? = null
         val putEntered = CountDownLatch(1)
         val putWrittenEntered = CountDownLatch(1)
         val releasePut = CountDownLatch(1)
@@ -145,6 +147,10 @@ class DesktopConnectTest {
                     if (!releasePut.await(15, TimeUnit.SECONDS)) putReleaseTimedOut.set(true)
                 }
                 value = json
+                if (failGetAfterPutNumber == call) {
+                    failGetAfterPutNumber = null
+                    failGet = true
+                }
                 if (blockPutAfterWrite) {
                     blockPutAfterWrite = false
                     blockAfterWrite = true
@@ -4192,6 +4198,14 @@ class DesktopConnectTest {
             assertTrue(fallback.ui.value.signOutPendingDurable)
             assertEquals("1", prefs.get("connect.signout.pending"), "fallback launch must keep durable marker")
             assertNotNull(prefs.get("connect.signout.pending.owner"), "fallback launch must keep owner metadata")
+            // Production signOutAll may call signOut on this unlinked RAM-only fallback: it must clear only RAM and
+            // never erase durable pending evidence that still protects persistent credential A.
+            withTimeout(15_000) { fallback.signOut() }
+            assertTrue(fallback.ui.value.signOutPending, "fallback signOut must stay pending")
+            assertTrue(fallback.ui.value.signOutPendingDurable, "durable pending evidence remains authoritative")
+            assertEquals("1", prefs.get("connect.signout.pending"), "fallback signOut must not clear durable marker")
+            assertNotNull(prefs.get("connect.signout.pending.owner"), "fallback signOut must not clear durable owner metadata")
+            assertEquals(saved, backing.get(), "fallback signOut must not touch persistent backing")
         } finally {
             fallback.close()
         }
@@ -4327,6 +4341,152 @@ class DesktopConnectTest {
             } finally {
                 client.close()
             }
+        }
+    }
+
+
+    @Test
+    fun promotionReevaluatesPendingSignOutAfterStagingAndAutoTokenNeverResurrectsRotatedCredential() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val saved = """{"device_token":"tok-saved","account_id":"a1","device_id":"me"}"""
+            val prefs = MemoryPrefs()
+            val backing = BlockingSecretStore(saved)
+            val endpointLock = Any()
+            val other = clientFor(broker, SharedEndpointSecretStore(backing, endpointLock), prefs)
+            val client = clientFor(broker, SharedEndpointSecretStore(backing, endpointLock), prefs)
+            try {
+                assertTrue(other.ui.value.linked)
+                assertTrue(client.ui.value.linked)
+                broker.nextIdentity("a1", "me", "tok-rotated")
+                var hookRan = false
+                client.onStagedCredentialWritten = {
+                    hookRan = true
+                    backing.failClear = true
+                    backing.failTombstone = true
+                    // Client 2 establishes durable pending sign-out while Client 1 is between staging and promotion.
+                    runBlocking { other.signOut() }
+                }
+                client.start()
+                assertTrue(
+                    awaitTrue(10_000) { hookRan && !client.ui.value.linked && client.ui.value.signOutPending },
+                    "automatic token auth must reject promotion after another client establishes pending sign-out",
+                )
+                assertTrue(other.ui.value.signOutPending)
+                assertEquals("1", prefs.get("connect.signout.pending"), "Client 1 must preserve Client 2's durable marker")
+                val owner = assertNotNull(prefs.get("connect.signout.pending.owner"))
+                assertFalse("none" in owner, "pending marker must keep credential ownership")
+                assertTrue(client.ui.value.signOutPendingDurable)
+                assertTrue(client.syncSession.value == null)
+            } finally {
+                client.onStagedCredentialWritten = null
+                client.close()
+                other.close()
+            }
+            backing.failClear = false
+            backing.failTombstone = false
+            val fresh = offlineClient(SharedEndpointSecretStore(backing, endpointLock), prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "neither original A nor rotated token may restore after pending sign-out")
+                assertFalse(fresh.ui.value.signOutPending)
+                assertNull(backing.get())
+                assertNull(prefs.get("connect.signout.pending"))
+                assertNull(prefs.get("connect.signout.pending.owner"))
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun unprovenPendingPersistenceMergesUnknownIntoPriorMetadataAndFailsClosed() = runBlocking<Unit> {
+        val savedB = """{"device_token":"tok-b","account_id":"b2","device_id":"me2"}"""
+        for (initialOwner in listOf("v2:0:none", "v2:1:0123456789abcdef")) {
+            DesktopTestBroker().use { broker ->
+                val secrets = BlockingSecretStore().apply {
+                    failClear = true
+                    failTombstone = true
+                    failPutAfterWriteNumber = 1
+                    failGetAfterPutNumber = 1
+                }
+                val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+                val client = clientFor(broker, secrets, prefs)
+                try {
+                    prefs.put("connect.signout.pending", "1")
+                    prefs.put("connect.signout.pending.owner", initialOwner)
+                    val result = withTimeout(15_000) { client.pair("123456") }
+                    assertTrue(result.isFailure, "failed staged write must abort replacement auth")
+                    val merged = assertNotNull(prefs.get("connect.signout.pending.owner"))
+                    assertTrue(
+                        "unknown" in merged,
+                        "unproven pending persistence must merge Unknown into prior $initialOwner, got $merged",
+                    )
+                    assertTrue(client.ui.value.signOutPending)
+                } finally {
+                    secrets.failGet = false
+                    secrets.failClear = false
+                    secrets.failTombstone = false
+                    client.close()
+                }
+                secrets.put(savedB)
+                val fresh = offlineClient(secrets, prefs)
+                try {
+                    assertFalse(
+                        fresh.ui.value.linked,
+                        "fail-closed unknown metadata ($initialOwner) must not restore replacement B",
+                    )
+                    assertTrue(fresh.ui.value.signOutPending)
+                    assertEquals(savedB, secrets.get(), "unidentifiable replacement must not be deleted")
+                } finally {
+                    fresh.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun unprovenAndUnlinkedSignOutNeverTombstonesReplacementCredentialWhenMarkerPersistenceFails() = runBlocking<Unit> {
+        val savedB = """{"device_token":"tok-b","account_id":"b2","device_id":"me2"}"""
+        // Case 1: unlinked/retired client while the shared slot read fails and durable writes fail.
+        val prefs1 = MemoryPrefs()
+        val backing1 = BlockingSecretStore()
+        val endpointLock1 = Any()
+        val unlinked = offlineClient(SharedEndpointSecretStore(backing1, endpointLock1), prefs1)
+        try {
+            assertFalse(unlinked.ui.value.linked)
+            backing1.put(savedB)
+            prefs1.failDurableWrite = { _, _ -> true }
+            backing1.failGet = true
+            withTimeout(15_000) { unlinked.signOut() }
+            assertTrue(unlinked.ui.value.signOutPending)
+            assertFalse(unlinked.ui.value.signOutPendingDurable, "unproven durability must surface manual cleanup")
+            backing1.failGet = false
+            assertEquals(savedB, backing1.get(), "unlinked sign-out must not tombstone replacement credential B")
+            assertEquals(0, backing1.tombstoneCalls.get(), "no destructive tombstone without ownership proof")
+        } finally {
+            prefs1.failDurableWrite = null
+            backing1.failGet = false
+            unlinked.close()
+        }
+
+        // Case 2: client with a token but unproven durable ownership while the store is readable.
+        val prefs2 = MemoryPrefs()
+        val backing2 = BlockingSecretStore(savedB)
+        val unproven = offlineClient(SharedEndpointSecretStore(backing2, Any()), prefs2)
+        try {
+            assertTrue(unproven.ui.value.linked)
+            val ownedField = ConnectClient::class.java.getDeclaredField("ownedCredential")
+            ownedField.isAccessible = true
+            ownedField.set(unproven, null)
+            prefs2.failDurableWrite = { _, _ -> true }
+            withTimeout(15_000) { unproven.signOut() }
+            assertTrue(unproven.ui.value.signOutPending)
+            assertFalse(unproven.ui.value.signOutPendingDurable, "unproven durability must surface manual cleanup")
+            assertEquals(savedB, backing2.get(), "Unproven sign-out must not tombstone readable credential B")
+            assertEquals(0, backing2.tombstoneCalls.get(), "no destructive tombstone without ownership proof")
+        } finally {
+            prefs2.failDurableWrite = null
+            unproven.close()
         }
     }
 
