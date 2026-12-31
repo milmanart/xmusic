@@ -375,7 +375,7 @@ class YouTubeLoginActivity : ComponentActivity() {
         if (app != null) {
             app.cleanupWebViewCookies()
         } else {
-            WebViewCleanup.clearAllCookies(AndroidCookieCleanupTarget(CookieManager.getInstance()))
+            WebViewCleanup.clearAllCookies(AndroidCookieCleanupTarget { CookieManager.getInstance() })
         }
         webView = null
         super.onDestroy()

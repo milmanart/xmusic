@@ -1113,7 +1113,12 @@ class ConnectClient(
                 failAuth(auth, e)
             } catch (e: ConnectException) {
                 log("auth failed (${e.code})")
-                setError(e)
+                // Sign-out/cancellation races must not re-pollute ui.error after clearCreds() reset it.
+                val terminalRace = e.code == "signed_out" || e.code == "cancelled"
+                val suppressError = terminalRace && withLock {
+                    deviceToken == null || (auth != null && signOutEpoch != auth.authEpoch)
+                }
+                if (!suppressError) setError(e)
                 failAuth(auth, e)
                 if (e.code == "bad_token") {
                     runCatching { clearCreds() }
@@ -1728,7 +1733,9 @@ class ConnectClient(
             val hadPendingSignOutMarker = prefs.get(signOutPendingKey) == "1"
             val newAccount = account ?: accountId
             val newDevice = device ?: deviceId
-            val newSub = googleSubOverride ?: googleSub
+            // A non-Google pair that switches accounts must not carry the previous account's google_sub over.
+            val crossAccountPair = !googleAuth && account != null && account != accountId
+            val newSub = if (crossAccountPair) null else googleSubOverride ?: googleSub
             val payload = buildJsonObject {
                 put("account_id", newAccount)
                 put("device_id", newDevice)
@@ -1741,6 +1748,18 @@ class ConnectClient(
                 log("secret write failed (${t::class.simpleName ?: "error"})")
                 notifySecretStoreFailure("write", t)
                 throw t
+            }
+            // Cancellation/timeout or sign-out can race the blocking secret write above. Never commit or clear
+            // manual-unlink state for a cancelled authentication: roll the written blob back and fail closed.
+            val cancelledAfterPut = authPending?.cancelled == true
+            val epochChangedAfterPut = expectedSignOutEpoch != null && signOutEpoch != expectedSignOutEpoch
+            if (cancelledAfterPut || epochChangedAfterPut) {
+                clearSecretsWithTombstoneFallback()
+                throw if (cancelledAfterPut) {
+                    ConnectException("cancelled", "Authentication cancelled")
+                } else {
+                    ConnectException("signed_out", "Signed out during authentication")
+                }
             }
             if (hadPendingSignOutMarker && !clearSignOutPendingMarker()) {
                 // The durable pending-clear marker still shadows the newly written credential. Fail closed:

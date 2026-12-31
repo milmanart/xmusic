@@ -55,11 +55,17 @@ internal class YouTubeSessionPersistence(
 
     @Synchronized
     fun save(rawCookie: String): Boolean {
-        recoveryRequired = false
-        val sanitized = sanitizeYouTubeCookieHeader(rawCookie) ?: return false
-        if (!hasYouTubeSessionCookie(sanitized)) return false
+        val sanitized = sanitizeYouTubeCookieHeader(rawCookie)
+        if (sanitized == null || !hasYouTubeSessionCookie(sanitized)) {
+            // A previously failed cleanup marker still requires recovery even if this save is invalid.
+            recoveryRequired = pendingClearMarkerPresent()
+            return false
+        }
         val persisted = runCatching { secrets.put(sanitized) }
-        if (persisted.isFailure) return false
+        if (persisted.isFailure) {
+            recoveryRequired = pendingClearMarkerPresent()
+            return false
+        }
         if (!clearPendingMarkerIfPresent()) {
             // The old clear marker still shadows this credential on the next restore: fail closed and invalidate it.
             val cleared = runCatching { secrets.clear() }.isSuccess
@@ -67,28 +73,30 @@ internal class YouTubeSessionPersistence(
             recoveryRequired = true
             return false
         }
+        recoveryRequired = false
         return true
     }
 
     @Synchronized
     fun clear(): Boolean {
-        recoveryRequired = false
         val cleared = runCatching { secrets.clear() }
         if (cleared.isSuccess) {
             if (!clearPendingMarkerIfPresent()) {
                 recoveryRequired = true
                 return false
             }
+            recoveryRequired = false
             return true
         }
         val marker = runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, "1") }.getOrDefault(false)
         val tombstoned = runCatching { secrets.tombstone() }.getOrDefault(false)
-        if (!marker && !tombstoned) {
-            recoveryRequired = true
-            return false
-        }
+        // Keep recoveryRequired true while cleanup is still pending or the old secret remains restorable.
+        recoveryRequired = pendingClearMarkerPresent() || marker || !tombstoned
         return false
     }
+
+    private fun pendingClearMarkerPresent(): Boolean =
+        runCatching { prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1" }.getOrDefault(true)
 
     private fun clearPendingMarkerIfPresent(): Boolean {
         if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) != "1") return true

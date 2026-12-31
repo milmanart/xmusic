@@ -58,11 +58,11 @@ internal object FilesystemTestFixtures {
         }
     }
 
-    fun skipUnlessWindows(label: String) {
+    fun skipUnlessWindows(label: String, kind: String = "windows-specific") {
         if (DesktopOs.current() == DesktopOs.WINDOWS) return
-        println("FILESYSTEM_FIXTURE windows-junction skipped label=$label os=${DesktopOs.current()}")
+        println("FILESYSTEM_FIXTURE $kind skipped label=$label os=${DesktopOs.current()}")
         println(summaryLine())
-        Assume.assumeTrue("Windows-specific junction fixture ($label)", false)
+        Assume.assumeTrue("$kind fixture ($label)", false)
     }
 
     fun summaryLine(): String = synchronized(lock) {

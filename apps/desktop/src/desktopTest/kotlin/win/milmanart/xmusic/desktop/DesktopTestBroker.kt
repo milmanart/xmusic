@@ -20,6 +20,8 @@ import java.net.Socket
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -40,6 +42,23 @@ import kotlin.concurrent.thread
  *   replies `prefs.cleared` and pushes uncorrelated `prefs.state` to other ready devices.
  */
 internal class DesktopTestBroker : AutoCloseable {
+    /** Deterministic gate that holds the broker thread just before it sends one auth reply. */
+    class AuthReplyGate internal constructor() {
+        private val entered = CountDownLatch(1)
+        private val release = CountDownLatch(1)
+
+        fun awaitEntered(timeoutMs: Long = 15_000): Boolean = entered.await(timeoutMs, TimeUnit.MILLISECONDS)
+
+        fun release() {
+            release.countDown()
+        }
+
+        internal fun block() {
+            entered.countDown()
+            release.await(30, TimeUnit.SECONDS)
+        }
+    }
+
     private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
     private val running = AtomicBoolean(true)
     private val sockets = Collections.synchronizedList(ArrayList<Socket>())
@@ -105,6 +124,7 @@ internal class DesktopTestBroker : AutoCloseable {
     private var dropClearReplyNext = false
     private var failAnalyticsClearNext = false
     private var nextAnalyticsCount: Int? = null
+    private val replyGates = Collections.synchronizedList(ArrayList<AuthReplyGate>())
     @Volatile
     private var signed: SignedConfig? = null
 
@@ -197,6 +217,20 @@ internal class DesktopTestBroker : AutoCloseable {
             hooks.getOrPut(type) { ArrayDeque() }.addLast(hook)
         }
     }
+
+    /**
+     * Holds the next `auth.pair`/`auth.google` reply before it is sent, so tests can deterministically complete
+     * sign-out while the broker has not yet replied (and before the client can reach storeCreds()).
+     */
+    fun gateNextAuthReply(type: String): AuthReplyGate {
+        val gate = AuthReplyGate()
+        replyGates.add(gate)
+        beforeReply(type) { gate.block() }
+        return gate
+    }
+
+    /** Live broker-side sockets; used to observe auth-session teardown after a gated reply. */
+    fun liveConnections(): Int = synchronized(stateLock) { conns.size }
 
     /** Chronological audit IDs received in analytics batches for [account]/[device]; never erased by clear. */
     fun receivedIds(account: String, device: String): List<String> =
@@ -589,6 +623,8 @@ internal class DesktopTestBroker : AutoCloseable {
 
     override fun close() {
         running.set(false)
+        for (gate in replyGates) gate.release()
+        replyGates.clear()
         runCatching { server.close() }
         synchronized(stateLock) {
             for (c in conns) c.ready = false

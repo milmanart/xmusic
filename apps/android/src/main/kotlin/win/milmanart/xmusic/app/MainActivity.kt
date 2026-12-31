@@ -177,6 +177,9 @@ class MainActivity : ComponentActivity() {
         // The code is never logged; only the outcome is.
         if (BuildConfig.DEV_EXTRAS) {
             intent?.getStringExtra("solver_probe")?.takeIf { it.isNotBlank() }?.let { app.debugSolverProbe(it) }
+            intent?.getStringExtra("cookie_cleanup_probe")?.takeIf { it.isNotBlank() }?.let {
+                app.debugWebViewCookieCleanupProbe(it)
+            }
             intent?.getStringExtra("connect_pair")?.takeIf { it.isNotBlank() }?.let { code ->
                 lifecycleScope.launch {
                     val r = app.connect.pair(code)
