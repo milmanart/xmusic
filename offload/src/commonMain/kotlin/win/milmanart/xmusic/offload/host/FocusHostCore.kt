@@ -115,10 +115,17 @@ class FocusHostCore(
     fun setAvailable(value: Boolean) = post {
         if (available == value) return@post
         available = value
-        for (peer in peersBySid.values) sendStateLocked(peer)
+        for (peer in peersBySid.values.toList()) {
+            if (peer.authorized()) sendStateLocked(peer) else closePeerLocked(peer)
+        }
     }
 
-    fun attach(peerId: String, sid: String, link: HostLink) = post { attachLocked(peerId, sid, link) }
+    fun attach(
+        peerId: String,
+        sid: String,
+        link: HostLink,
+        isAuthorized: () -> Boolean = { true },
+    ) = post { attachLocked(peerId, sid, link, isAuthorized) }
 
     fun detach(sid: String) = post { peersBySid[sid]?.let { closePeerLocked(it) } }
 
@@ -156,7 +163,12 @@ class FocusHostCore(
 
     // ---- peers ---------------------------------------------------------------------------------------------------
 
-    private inner class HostPeer(val peerId: String, val sid: String, val link: HostLink) {
+    private inner class HostPeer(
+        val peerId: String,
+        val sid: String,
+        val link: HostLink,
+        private val isAuthorized: () -> Boolean,
+    ) {
         val jobs = LinkedHashMap<Int, HostJob>()
         val early = LinkedHashMap<Int, MutableList<XaFrame>>()
         val earlySince = HashMap<Int, Long>()
@@ -168,15 +180,18 @@ class FocusHostCore(
 
         fun launch(block: suspend CoroutineScope.() -> Unit): Job = scope.launch { block() }
 
+        fun authorized(): Boolean = runCatching { isAuthorized() }.getOrDefault(false)
+
         fun cancel() {
             lane.cancel()
         }
     }
 
-    private fun attachLocked(peerId: String, sid: String, link: HostLink) {
+    private fun attachLocked(peerId: String, sid: String, link: HostLink, isAuthorized: () -> Boolean) {
         if (sid.isEmpty()) return
+        if (!runCatching { isAuthorized() }.getOrDefault(false)) return
         peersBySid.remove(sid)?.let { closePeerLocked(it) }
-        val peer = HostPeer(peerId, sid, link)
+        val peer = HostPeer(peerId, sid, link, isAuthorized)
         peer.lastActivity = clock()
         peersBySid[sid] = peer
         peerCount.value = peersBySid.size
@@ -186,13 +201,15 @@ class FocusHostCore(
             link.state.collect { state ->
                 when (state) {
                     // The channels are usable only now: a host.state sent at attach time had nowhere to go.
-                    LinkState.OPEN -> guard { sendStateLocked(peer) }
+                    LinkState.OPEN -> guard {
+                        if (peer.authorized()) sendStateLocked(peer) else closePeerLocked(peer)
+                    }
                     LinkState.FAILED, LinkState.CLOSED -> closePeerLocked(peer)
                     else -> Unit
                 }
             }
         }
-        sendStateLocked(peer)
+        if (peer.authorized()) sendStateLocked(peer) else closePeerLocked(peer)
     }
 
     private fun closePeerLocked(peer: HostPeer) {
@@ -211,6 +228,7 @@ class FocusHostCore(
     }
 
     private fun sendStateLocked(peer: HostPeer) {
+        if (peer.closed || !peer.authorized()) return
         peer.link.sendXc(
             buildJsonObject {
                 put("t", "host.state")
@@ -223,6 +241,10 @@ class FocusHostCore(
     private fun sweepIdleLocked() {
         val now = clock()
         for (peer in peersBySid.values.toList()) {
+            if (!peer.authorized()) {
+                closePeerLocked(peer)
+                continue
+            }
             pruneEarlyLocked(peer, now)
             for (job in peer.jobs.values.toList()) {
                 if (now - job.lastProgressAt >= timing.jobStallMs) {
@@ -248,6 +270,10 @@ class FocusHostCore(
 
     private fun onXaLocked(peer: HostPeer, bytes: ByteArray) {
         if (peer.closed) return
+        if (!peer.authorized()) {
+            closePeerLocked(peer)
+            return
+        }
         peer.lastActivity = clock()
         val frame = try {
             XaFrame.unpack(bytes)
@@ -294,6 +320,10 @@ class FocusHostCore(
 
     private fun onXcLocked(peer: HostPeer, text: String) {
         if (peer.closed) return
+        if (!peer.authorized()) {
+            closePeerLocked(peer)
+            return
+        }
         peer.lastActivity = clock()
         if (text.encodeToByteArray().size > MAX_CONTROL_BYTES) return
         val msg = try {
@@ -558,6 +588,10 @@ class FocusHostCore(
         private suspend fun runWorker() {
             try {
                 while (!closed) {
+                    if (!peer.authorized()) {
+                        closePeerLocked(peer)
+                        return
+                    }
                     stepEpoch(epoch)
                     yield()  // one lane for every peer: let control messages in between two segments
                 }
@@ -620,6 +654,10 @@ class FocusHostCore(
                 noteBusyLocked(startedMs)
             }
             if (closed || epoch != myEpoch) return  // a seek landed while the model ran: throw the result away
+            if (!peer.authorized()) {
+                closePeerLocked(peer)
+                return
+            }
             if (!separated) {
                 failures++
                 if (failures >= MAX_SEPARATION_FAILURES) {
@@ -673,6 +711,10 @@ class FocusHostCore(
          */
         private suspend fun emitLocked(myEpoch: Int) {
             while (!closed && epoch == myEpoch) {
+                if (!peer.authorized()) {
+                    closePeerLocked(peer)
+                    return
+                }
                 val start = emitAt
                 val k = (start / HostGrid.STEP_48).toInt()
                 val data = stored[k] ?: return
@@ -701,6 +743,10 @@ class FocusHostCore(
                 var sendWaitStart = 0L
                 while (pos < frames) {
                     if (closed || epoch != myEpoch) return
+                    if (!peer.authorized()) {
+                        closePeerLocked(peer)
+                        return
+                    }
                     while (peer.link.xaBuffered > BUFFER_HIGH_WATER) {
                         if (sendWaitStart == 0L) sendWaitStart = clock()
                         if (clock() - sendWaitStart >= timing.sendBackpressureMs) {
@@ -711,6 +757,10 @@ class FocusHostCore(
                         }
                         delay(timing.bufferPollMs)
                         if (closed || epoch != myEpoch) return
+                        if (!peer.authorized()) {
+                            closePeerLocked(peer)
+                            return
+                        }
                     }
                     val n = min(frames - pos, MAX_PCM_FRAMES)
                     val first = (start + pos - segStart).toInt()
