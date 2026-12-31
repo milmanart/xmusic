@@ -21,13 +21,8 @@ class YouTubeSessionPersistenceTest {
         var failDurableRemove = false
         override fun get(key: String): String? = ram[key]
         override fun put(key: String, value: String?) {
-            if (value == null) {
-                ram.remove(key)
-                disk.remove(key)
-            } else {
-                ram[key] = value
-                disk[key] = value
-            }
+            if (value == null) ram.remove(key) else ram[key] = value
+            flushWholeMap()
         }
         override fun putDurable(key: String, value: String?): Boolean {
             if (value == null && disk[key] == "1" && failDurableRemove) {
@@ -35,14 +30,13 @@ class YouTubeSessionPersistenceTest {
                 ram.remove(key)
                 return false
             }
-            if (value == null) {
-                ram.remove(key)
-                disk.remove(key)
-            } else {
-                ram[key] = value
-                disk[key] = value
-            }
+            if (value == null) ram.remove(key) else ram[key] = value
+            flushWholeMap()
             return true
+        }
+        private fun flushWholeMap() {
+            disk.clear()
+            disk.putAll(ram)
         }
         fun diskMarker(): String? = disk[PREF_YOUTUBE_CLEAR_PENDING]
         fun restartedFromDisk(): FakePrefs = FakePrefs(disk)

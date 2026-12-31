@@ -18,6 +18,11 @@ import win.milmanart.xmusic.innertube.Prefs
  * successful commit flushes that whole map to disk. If rollback cannot be confirmed, a durable recovery marker
  * records the previous ciphertext snapshot (or that it was absent); restart restores that exact snapshot and clears
  * the marker before any credential may be accepted again.
+ *
+ * When a replacement login is saved while a pending logout marker is still present, durable recovery evidence is
+ * established BEFORE the replacement secret commits. That evidence is discarded only after pending-marker removal
+ * is durably verified; otherwise the replacement is invalidated and restart rejects it even if an unrelated whole-map
+ * preferences flush drops the pending marker from disk.
  */
 internal class YouTubeSessionPersistence(
     private val prefs: Prefs,
@@ -105,6 +110,7 @@ internal class YouTubeSessionPersistence(
                 return false
             }
         }
+        val pendingLogout = pendingClearMarkerPresent()
         val previous = readStrictResult()
         var previousRawAvailable = false
         var previousRawValue: String? = null
@@ -114,23 +120,63 @@ internal class YouTubeSessionPersistence(
                 previousRawValue = it
             }
         }
+        var pendingLogoutEvidence = false
+        if (pendingLogout) {
+            // A replacement login under an unresolved pending logout must be guarded BEFORE its ciphertext commits.
+            // If marker finalization later fails (even if an unrelated whole-map flush drops the pending marker from
+            // disk), restart resolves this durable evidence and clears the replacement instead of accepting it.
+            if (!persistRecoveryEvidence(RecoverySnapshot.Unknown)) {
+                recoveryRequired = true
+                return false
+            }
+            pendingLogoutEvidence = true
+        }
         val persisted = runCatching { secrets.put(sanitized) }
         if (persisted.isFailure) {
             // SharedPreferences/Keystore commit may update the in-memory map before reporting failure. Restore the
             // previously committed secret (or absence) and fail closed with durable evidence if that cannot be verified.
             val restored = restorePrevious(previous)
             if (!restored) {
-                val snapshot = if (previousRawAvailable) {
-                    RecoverySnapshot.Known(previousRawValue)
+                if (pendingLogoutEvidence) {
+                    // Keep the pre-established fail-closed evidence; never replace it with a possibly stale snapshot.
+                    persistRecoveryEvidence(RecoverySnapshot.Unknown)
                 } else {
-                    RecoverySnapshot.Unknown
+                    val snapshot = if (previousRawAvailable) {
+                        RecoverySnapshot.Known(previousRawValue)
+                    } else {
+                        RecoverySnapshot.Unknown
+                    }
+                    persistRecoveryEvidence(snapshot)
                 }
-                persistRecoveryEvidence(snapshot)
+                recoveryRequired = true
+                return false
+            }
+            if (pendingLogoutEvidence) {
+                // Rollback is verified, but the pending logout is still unresolved; keep the evidence until logout.
                 recoveryRequired = true
                 return false
             }
             recoveryRequired = pendingClearMarkerPresent() || hasRecoveryMarker()
             return false
+        }
+        if (pendingLogoutEvidence) {
+            if (!clearPendingMarkerIfPresent() || pendingClearMarkerPresent()) {
+                // The old clear marker still shadows this credential on the next restore: keep the durable recovery
+                // evidence and invalidate the replacement so it cannot be accepted on restart.
+                val cleared = runCatching { secrets.clear() }.isSuccess
+                if (!cleared) runCatching { secrets.tombstone() }
+                recoveryRequired = true
+                return false
+            }
+            // Pending-marker removal is durably verified; only now may the recovery evidence be discarded.
+            if (!discardRecoveryEvidenceDurably()) {
+                val cleared = runCatching { secrets.clear() }.isSuccess
+                if (!cleared) runCatching { secrets.tombstone() }
+                recoveryRequired = true
+                return false
+            }
+            recoveryRequired = false
+            return true
         }
         if (!clearPendingMarkerIfPresent()) {
             // The old clear marker still shadows this credential on the next restore: fail closed and invalidate it.
@@ -226,6 +272,18 @@ internal class YouTubeSessionPersistence(
         recoveryMarkerLatched = true
         val marker = markerStore() ?: return false
         return runCatching { marker.writeRawMarker(encodeRecoverySnapshot(snapshot)) }.getOrDefault(false)
+    }
+
+    /** Removes recovery evidence only after finalization is durably verified; latches fail closed otherwise. */
+    private fun discardRecoveryEvidenceDurably(): Boolean {
+        val marker = markerStore()
+        if (marker == null) return !recoveryMarkerLatched && pendingRecoverySnapshot == null
+        val cleared = runCatching { marker.clearRawMarker() }.getOrDefault(false)
+        if (!cleared) return false
+        if (runCatching { marker.readRawMarker() != null }.getOrDefault(true)) return false
+        pendingRecoverySnapshot = null
+        recoveryMarkerLatched = false
+        return true
     }
 
     private fun resolveRecoveryMarker(): Boolean {
